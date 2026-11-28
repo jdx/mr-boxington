@@ -124,14 +124,26 @@ test_binary() {
 
 @test "a -fuse-ld selection restores a linked test binary" {
   # Any alternate linker proves the path: the selection must resolve, join
-  # the linker identity, and still restore. Skip where none is installed.
-  local selection
-  if command -v ld.mold >/dev/null; then
-    selection=mold
-  elif command -v ld.lld >/dev/null; then
-    selection=lld
-  else
-    skip "no alternate linker (ld.mold or ld.lld) on PATH"
+  # the linker identity, and still restore. Skip where none works here. Two
+  # environments must agree. mbx identifies ld.<linker> from this shell's
+  # PATH, so it must run here; a version manager's shim can be on PATH and
+  # still fail once HOME is isolated. The build links through the toolchain,
+  # which may run with another PATH (a wrapper can rebuild it, and rustc
+  # supplies its own ld.lld), so a small program must also link that way.
+  local probe="$BATS_TEST_TMPDIR/fuse-ld-probe"
+  mkdir -p "$probe"
+  printf 'fn main() {}\n' >"$probe/main.rs"
+  local selection candidate
+  for candidate in mold lld; do
+    if "ld.$candidate" --version >/dev/null 2>&1 &&
+      rustc -C "link-arg=-fuse-ld=$candidate" -o "$probe/$candidate" \
+        "$probe/main.rs" >/dev/null 2>&1; then
+      selection=$candidate
+      break
+    fi
+  done
+  if [[ -z ${selection:-} ]]; then
+    skip "no alternate linker (mold or lld) works here"
   fi
 
   local first_target="$BATS_TEST_TMPDIR/fuse-ld-first"
