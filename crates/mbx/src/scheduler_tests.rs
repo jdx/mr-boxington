@@ -6129,17 +6129,23 @@ fn a_charge_that_is_not_renewed_lapses_to_the_full_grant() {
     let pool = pool_at(dir.path(), 8, 1024);
     let permit = pool.reserve(Some(4), Some(1024)).unwrap();
     permit.charge_cpu(1).unwrap();
-    age_charge(&permit, CHARGE_LAPSE - Duration::from_secs(2));
+    age_charge(&permit, CHARGE_LAPSE - CHARGE_SKEW - Duration::from_secs(1));
     assert_eq!(counted(dir.path()).0, Some(1), "still renewed in time");
-    age_charge(&permit, CHARGE_LAPSE + Duration::from_secs(2));
+    age_charge(&permit, CHARGE_LAPSE - CHARGE_SKEW + Duration::from_secs(1));
     assert_eq!(counted(dir.path()), (Some(4), Some(1024), 4));
-    // A clock set back puts the charge in the future, which lapses too.
-    std::fs::File::options()
-        .write(true)
-        .open(charge_file(&permit))
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() + CHARGE_LAPSE + Duration::from_secs(2))
-        .unwrap();
+    // A charge dated ahead of the clock counts only within the skew, so it
+    // cannot outlast the lapse either.
+    let date_ahead = |ahead| {
+        std::fs::File::options()
+            .write(true)
+            .open(charge_file(&permit))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + ahead)
+            .unwrap();
+    };
+    date_ahead(CHARGE_SKEW / 2);
+    assert_eq!(counted(dir.path()).0, Some(1));
+    date_ahead(CHARGE_SKEW + Duration::from_secs(1));
     assert_eq!(counted(dir.path()).0, Some(4));
 }
 

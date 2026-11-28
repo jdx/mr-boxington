@@ -75,6 +75,10 @@ const CHARGES_DIR: &str = "charges";
 /// it every second, so one it can no longer write -- a failed write, a stuck
 /// or dead follower -- lapses, and the lease counts its full grant again.
 const CHARGE_LAPSE: Duration = Duration::from_secs(10);
+/// How far ahead of the clock a charge may be dated and still count, for a
+/// file system whose clock runs a little ahead. A charge counts for at most
+/// `CHARGE_LAPSE` after it was written, however it is dated within this.
+const CHARGE_SKEW: Duration = Duration::from_secs(1);
 /// Subdirectory holding one locked flight file per compiling invocation.
 const INFLIGHT_DIR: &str = "inflight";
 /// Registrar lock serializing admission scans.
@@ -4334,13 +4338,16 @@ fn apply_charge(lease: &mut Lease, charge: &Path) {
         return;
     };
     let written = std::fs::metadata(charge).and_then(|metadata| metadata.modified());
-    // Either way from now: a clock set back must not keep a charge forever.
-    let age = written.map(|written| {
-        std::time::SystemTime::now()
-            .duration_since(written)
-            .unwrap_or_else(|ahead| ahead.duration())
-    });
-    if !age.is_ok_and(|age| age <= CHARGE_LAPSE) {
+    // A charge dated further ahead than the skew, as after the clock is set
+    // back, lapses too, rather than counting until the clock catches up.
+    let current =
+        written.is_ok_and(
+            |written| match std::time::SystemTime::now().duration_since(written) {
+                Ok(behind) => behind <= CHARGE_LAPSE - CHARGE_SKEW,
+                Err(ahead) => ahead.duration() <= CHARGE_SKEW,
+            },
+        );
+    if !current {
         return;
     }
     let Some(cpu) = std::fs::read_to_string(charge)
