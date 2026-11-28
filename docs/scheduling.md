@@ -406,7 +406,9 @@ of the last five, at least one, and the cores it gives up go to other builds
 and tests. When the test needs more again, its charge rises at once, up to
 what it was admitted for. The charge is bookkeeping, not a limit, so a test is
 never slowed down. When it takes cores back that another build was admitted
-into, the machine is briefly busier than the pool allows. On other platforms,
+into, the machine is briefly busier than the pool allows. If mbx stops
+updating a lower charge, for example because it can no longer write it, the
+test counts for all it was admitted for again within ten seconds. On other platforms,
 a test keeps the cores it was admitted for until it exits.
 
 A Cargo test binary that waits ten seconds for permits says so on stderr and

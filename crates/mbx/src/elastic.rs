@@ -69,6 +69,12 @@ impl Follower {
             charge
         })
     }
+
+    /// The charge to write again although it has not changed: one below the
+    /// grant lapses unless it is renewed.
+    pub(crate) fn renewal(&self) -> Option<u64> {
+        (self.charged < self.granted).then_some(self.charged)
+    }
 }
 
 /// Keep `permit` charged for the cores `sample` reports used, until `done`
@@ -107,7 +113,7 @@ pub(crate) fn follow(
             0.0
         };
         (used, at) = (now_used, now);
-        if let Some(charge) = follower.observe(cores)
+        if let Some(charge) = follower.observe(cores).or_else(|| follower.renewal())
             && let Err(error) = permit.charge_cpu(charge)
         {
             log::debug!("a running test keeps the cores it was admitted for: {error:#}");
@@ -243,6 +249,19 @@ mod tests {
             .map(|cores| follower.observe(cores))
             .collect();
         assert_eq!(changes, [None, None, None, None, Some(3), Some(1), None]);
+        assert_eq!(follower.renewal(), Some(1));
+    }
+
+    #[test]
+    fn only_a_charge_below_the_grant_is_renewed() {
+        let mut follower = Follower::new(4);
+        assert_eq!(follower.renewal(), None);
+        for _ in 0..WINDOW {
+            follower.observe(2.0);
+        }
+        assert_eq!(follower.renewal(), Some(2));
+        follower.observe(8.0);
+        assert_eq!(follower.renewal(), None);
     }
 
     #[test]

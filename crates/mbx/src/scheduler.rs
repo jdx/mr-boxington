@@ -71,6 +71,10 @@ const WAITERS_DIR: &str = "waiters";
 /// one file per lease, named after it. Kept out of `leases`, where a file
 /// nobody holds a lock on is a dead holder's lease.
 const CHARGES_DIR: &str = "charges";
+/// How long a charge counts without being written again. Its follower writes
+/// it every second, so one it can no longer write -- a failed write, a stuck
+/// or dead follower -- lapses, and the lease counts its full grant again.
+const CHARGE_LAPSE: Duration = Duration::from_secs(10);
 /// Subdirectory holding one locked flight file per compiling invocation.
 const INFLIGHT_DIR: &str = "inflight";
 /// Registrar lock serializing admission scans.
@@ -448,8 +452,10 @@ impl Permit {
     /// gives the rest back this way, and takes them again when it needs them.
     /// The lease record is never rewritten: the charge goes in a file of its
     /// own, replaced whole by a rename, so a scan reads either the old charge
-    /// or the new one. When the charge cannot be written, it is removed, and
-    /// the lease counts all it was admitted for again.
+    /// or the new one. A charge below the grant lapses unless it is written
+    /// again within `CHARGE_LAPSE`, so one that can no longer be written gives
+    /// way to the full grant. When the charge cannot be written, it is also
+    /// removed, which restores the full grant at once.
     pub(crate) fn charge_cpu(&self, cpu: u64) -> Result<()> {
         let granted = self
             .granted_cpu
@@ -457,6 +463,15 @@ impl Permit {
         let cpu = cpu.clamp(1, granted.max(1));
         let (charge, staged) = charge_paths(&self.path)
             .ok_or_else(|| eyre::eyre!("{} is not in a pool", self.path.display()))?;
+        if cpu == granted.max(1) {
+            // No charge is the full grant.
+            return match std::fs::remove_file(&charge) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    Err(error).wrap_err_with(|| format!("failed to remove {}", charge.display()))
+                }
+                _ => Ok(()),
+            };
+        }
         let written = charge
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
@@ -4312,12 +4327,22 @@ fn remove_charge(lease: &Path) {
 }
 
 /// Charge `lease` for the cores in the charge file at `charge`, and for the
-/// memory it was admitted with. A missing or unreadable charge leaves the
-/// lease at what it was admitted for, and no charge goes past that.
+/// memory it was admitted with. A missing, unreadable or lapsed charge leaves
+/// the lease at what it was admitted for, and no charge goes past that.
 fn apply_charge(lease: &mut Lease, charge: &Path) {
     let Some(granted) = lease.cpu else {
         return;
     };
+    let written = std::fs::metadata(charge).and_then(|metadata| metadata.modified());
+    // Either way from now: a clock set back must not keep a charge forever.
+    let age = written.map(|written| {
+        std::time::SystemTime::now()
+            .duration_since(written)
+            .unwrap_or_else(|ahead| ahead.duration())
+    });
+    if !age.is_ok_and(|age| age <= CHARGE_LAPSE) {
+        return;
+    }
     let Some(cpu) = std::fs::read_to_string(charge)
         .ok()
         .and_then(|text| text.trim().parse::<u64>().ok())

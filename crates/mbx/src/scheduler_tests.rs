@@ -6112,6 +6112,76 @@ fn a_charge_that_cannot_be_read_counts_the_full_grant() {
     }
 }
 
+/// Date the charge of `permit` `age` ago, as if its follower last wrote it
+/// then.
+fn age_charge(permit: &Permit, age: Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(charge_file(permit))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+}
+
+#[test]
+fn a_charge_that_is_not_renewed_lapses_to_the_full_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = pool.reserve(Some(4), Some(1024)).unwrap();
+    permit.charge_cpu(1).unwrap();
+    age_charge(&permit, CHARGE_LAPSE - Duration::from_secs(2));
+    assert_eq!(counted(dir.path()).0, Some(1), "still renewed in time");
+    age_charge(&permit, CHARGE_LAPSE + Duration::from_secs(2));
+    assert_eq!(counted(dir.path()), (Some(4), Some(1024), 4));
+    // A clock set back puts the charge in the future, which lapses too.
+    std::fs::File::options()
+        .write(true)
+        .open(charge_file(&permit))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + CHARGE_LAPSE + Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(counted(dir.path()).0, Some(4));
+}
+
+#[test]
+fn a_charge_at_the_full_grant_leaves_no_charge_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let permit = pool.reserve(Some(4), None).unwrap();
+    permit.charge_cpu(1).unwrap();
+    permit.charge_cpu(4).unwrap();
+    assert!(!charge_file(&permit).exists());
+    assert_eq!(counted(dir.path()).0, Some(4));
+}
+
+/// A reduced charge that can be neither replaced nor removed stays readable
+/// and counts until it lapses, and then the full grant does.
+#[cfg(unix)]
+#[test]
+fn a_stranded_charge_lapses_to_the_full_grant() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // SAFETY: `geteuid` only reads the caller's identity.
+    if unsafe { libc::geteuid() } == 0 {
+        // Root writes into a directory whatever its permissions.
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = pool.reserve(Some(4), Some(1024)).unwrap();
+    permit.charge_cpu(1).unwrap();
+    let charges = dir.path().join(CHARGES_DIR);
+    std::fs::set_permissions(&charges, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let raised = permit.charge_cpu(3);
+    let rewritten = std::fs::read_to_string(charge_file(&permit));
+    age_charge(&permit, CHARGE_LAPSE + Duration::from_secs(2));
+    let lapsed = counted(dir.path());
+    std::fs::set_permissions(&charges, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(raised.is_err());
+    assert_eq!(rewritten.unwrap(), "1", "the old charge is still there");
+    assert_eq!(lapsed, (Some(4), Some(1024), 4));
+}
+
 #[test]
 fn a_charge_goes_with_its_lease() {
     let dir = tempfile::tempdir().unwrap();

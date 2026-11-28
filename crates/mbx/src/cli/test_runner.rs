@@ -343,7 +343,8 @@ impl RunFollower<'_> {
         if !self.tests_started {
             return true;
         }
-        match self.follower.observe(demand as f64) {
+        let observed = self.follower.observe(demand as f64);
+        match observed.or_else(|| self.follower.renewal()) {
             Some(charge) => match self.permit.charge_cpu(charge) {
                 Ok(()) => true,
                 Err(error) => {
