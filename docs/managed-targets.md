@@ -426,7 +426,31 @@ its Cargo lock.
 The next build that needs a removed unit restores it from the cache or
 compiles it again. Unused units go before the size budget is weighed, so they
 are removed ahead of whole target directories. `target.max_age = "none"` keeps
-them.
+them, apart from the replaced executables below.
+
+### Replaced test binaries
+
+Test binaries, examples, benchmarks, and programs are the largest units in a
+target directory, and each edit to a package links them again under a new
+hash. A checkout in daily use can build several copies of each test binary a
+day, and the copies would otherwise wait the full `target.max_age` to go.
+
+With Cargo 1.100 or later, collection keeps the most recently used build of
+each executable and removes the older ones once no build has used them for a
+day, plus the day of slack `relatime` needs. A checkout that switches between
+two feature sets or branches during the day keeps both builds. Libraries,
+build scripts, and `cargo check` output are not affected; they wait for
+`target.max_age`. The same access-time and Cargo-lock conditions as above
+apply.
+
+`target.max_executable_builds` sets how many builds of each executable to keep:
+
+```toml
+[target]
+max_executable_builds = 3   # keep the three most recently used builds of each
+```
+
+`"none"` keeps every build until `target.max_age` removes it.
 
 ### Object files
 
@@ -589,7 +613,7 @@ min_free_size = "20GiB"
 ```
 
 `"none"` turns off `target.max_size`, `target.max_age`,
-`gc.incremental_max_size`, `gc.incremental_max_age`, `gc.max_total_size`, or
+`target.max_executable_builds`, `gc.incremental_max_size`, `gc.incremental_max_age`, `gc.max_total_size`, or
 `gc.min_free_size`. Invalid sizes and durations are errors, so a typo cannot
 disable collection. `gc.max_size` does not accept `"none"`; the action store
 is always bounded. To stop creating managed targets, see

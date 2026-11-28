@@ -261,6 +261,7 @@ fn a_lease_taken_after_the_selection_is_kept() {
         &config.target.root,
         None,
         Some(Duration::from_secs(10)),
+        None,
         &Precedence::default(),
         RunningPrograms::Spare,
         false,
@@ -308,6 +309,7 @@ fn a_command_arriving_during_the_removal_waits_and_finds_the_view_gone() {
         &config.target.root,
         None,
         Some(Duration::from_secs(10)),
+        None,
         &Precedence::default(),
         RunningPrograms::Spare,
         false,
@@ -641,6 +643,7 @@ fn a_command_waiting_on_the_removal_keeps_the_record_it_writes() {
         &config.target.root,
         None,
         Some(Duration::from_secs(10)),
+        None,
         &Precedence::default(),
         RunningPrograms::Spare,
         false,
@@ -1267,7 +1270,16 @@ impl Drop for Program {
 /// live and its record old, so only the budget selects it.
 #[cfg(target_os = "linux")]
 fn collect_to_nothing(root: &Path, programs: RunningPrograms) -> CollectionOutcome {
-    collect_by(root, Some(0), None, &Precedence::default(), programs, false).unwrap()
+    collect_by(
+        root,
+        Some(0),
+        None,
+        None,
+        &Precedence::default(),
+        programs,
+        false,
+    )
+    .unwrap()
 }
 
 /// The original report: a harness ran `target/debug/<bin>` for a long time,
@@ -1291,6 +1303,7 @@ fn a_program_running_from_a_view_keeps_it_from_a_budget() {
     let preview = collect_by(
         &config.target.root,
         Some(0),
+        None,
         None,
         &Precedence::default(),
         RunningPrograms::Spare,
@@ -1541,6 +1554,7 @@ fn a_record_written_during_the_removal_keeps_the_directory() {
         &config.target.root,
         None,
         Some(Duration::from_secs(24 * 60 * 60)),
+        None,
         &Precedence::default(),
         RunningPrograms::Spare,
         false,
@@ -1578,6 +1592,7 @@ fn a_view_without_a_record_written_after_selection_is_kept() {
         &config.target.root,
         None,
         Some(Duration::from_secs(24 * 60 * 60)),
+        None,
         &Precedence::default(),
         RunningPrograms::Spare,
         false,
@@ -1641,6 +1656,7 @@ fn a_write_past_the_sweeps_clock_keeps_a_view_without_a_record() {
     let outcome = collect_with(
         &config.target.root,
         Some(0),
+        None,
         None,
         &Precedence::default(),
         RunningPrograms::Spare,

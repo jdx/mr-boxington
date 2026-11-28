@@ -350,6 +350,7 @@ fn the_first_run_notice_states_the_resolved_caps() {
     let retention = RetentionSettings {
         target_max_bytes: Some(25 * 1024 * 1024 * 1024),
         target_max_age: Some(std::time::Duration::from_secs(30 * 86_400)),
+        target_max_executable_builds: None,
         incremental_max_bytes: Some(20 * 1024 * 1024 * 1024),
         incremental_max_age: Some(std::time::Duration::from_secs(30 * 86_400)),
         events_max_age: Some(std::time::Duration::from_secs(7 * 86_400)),
@@ -378,6 +379,7 @@ fn the_first_run_notice_omits_limits_that_are_off() {
     let config = managed_target_config(directory.path());
     let retention = RetentionSettings {
         target_max_bytes: None,
+        target_max_executable_builds: None,
         target_max_age: None,
         incremental_max_bytes: None,
         incremental_max_age: None,

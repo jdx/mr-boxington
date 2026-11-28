@@ -1492,6 +1492,7 @@ pub(crate) fn collect(
         root,
         max_bytes,
         max_age,
+        None,
         &Precedence::default(),
         RunningPrograms::Spare,
         dry_run,
@@ -1537,11 +1538,14 @@ fn refused_while_open(error: &std::io::Error) -> bool {
 }
 
 /// [`collect`], keeping the checkouts `precedence` keeps and taking the ones
-/// it evicts first ahead of the rest.
+/// it evicts first ahead of the rest, and keeping `max_executable_builds` builds of
+/// each executable in a target that stays.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_by(
     root: &Path,
     max_bytes: Option<u64>,
     max_age: Option<Duration>,
+    max_executable_builds: Option<usize>,
     precedence: &Precedence,
     programs: RunningPrograms,
     dry_run: bool,
@@ -1550,6 +1554,7 @@ pub(crate) fn collect_by(
         root,
         max_bytes,
         max_age,
+        max_executable_builds,
         precedence,
         programs,
         dry_run,
@@ -1574,6 +1579,7 @@ fn collect_with(
     root: &Path,
     max_bytes: Option<u64>,
     max_age: Option<Duration>,
+    max_executable_builds: Option<usize>,
     precedence: &Precedence,
     programs: RunningPrograms,
     dry_run: bool,
@@ -1612,7 +1618,11 @@ fn collect_with(
     // A record is refreshed by builds only, so a program run from `target/`
     // between them, by a hook or a link on `PATH`, would otherwise leave its
     // target ranked as unused as one nobody has touched since.
-    let runs_tracked = (max_bytes.is_some() || max_age.is_some())
+    let unit_limits = crate::target_units::UnitLimits {
+        max_age,
+        max_executable_builds,
+    };
+    let runs_tracked = (max_bytes.is_some() || unit_limits.any())
         && crate::target_units::access_times_tracked(&views_root(root));
     for (record_path, directory) in views(root)? {
         total_views += 1;
@@ -1709,7 +1719,7 @@ fn collect_with(
     };
     // Before the budget is weighed, so a checkout's unused units go ahead of
     // a whole directory somebody may still be using.
-    if let Some(max_age) = max_age
+    if unit_limits.any()
         && entries.iter().any(|entry| {
             entry.4 && !entry.7 && entry.5 != Standing::Keep && !expired(entry.2, entry.5)
         })
@@ -1803,7 +1813,7 @@ fn collect_with(
             before_unit_pruning(directory);
             let units = crate::target_units::prune(
                 &profiles,
-                max_age,
+                unit_limits,
                 UNIX_EPOCH + Duration::from_secs(now),
                 dry_run,
                 &mut ledger,

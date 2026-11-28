@@ -1235,6 +1235,7 @@ fn a_view_claimed_since_the_selection_is_kept() {
         &config.target.root,
         None,
         Some(Duration::from_secs(10)),
+        None,
         &Precedence::default(),
         RunningPrograms::Spare,
         false,
@@ -1290,6 +1291,7 @@ fn a_checkout_recreated_since_the_selection_is_kept() {
         &config.target.root,
         None,
         None,
+        None,
         &Precedence::default(),
         RunningPrograms::Spare,
         false,
@@ -1337,6 +1339,7 @@ fn a_view_refreshed_within_the_last_seconds_is_kept() {
         &config.target.root,
         None,
         Some(Duration::ZERO),
+        None,
         &Precedence::default(),
         RunningPrograms::Spare,
         false,
@@ -1375,6 +1378,7 @@ fn a_record_rewritten_during_the_removal_is_kept() {
     let root = config.target.root.clone();
     let outcome = collect_with(
         &config.target.root,
+        None,
         None,
         None,
         &Precedence::default(),
@@ -1481,6 +1485,7 @@ fn a_kept_most_recent_target_does_not_spare_an_older_one() {
         &config.target.root,
         Some(1),
         None,
+        None,
         &precedence,
         RunningPrograms::Spare,
         false,
@@ -1526,6 +1531,7 @@ fn over_budget_takes_evict_first_targets_before_older_ones_and_never_kept_ones()
         &config.target.root,
         Some(21),
         None,
+        None,
         &precedence,
         RunningPrograms::Spare,
         false,
@@ -1545,6 +1551,7 @@ fn over_budget_takes_evict_first_targets_before_older_ones_and_never_kept_ones()
     let outcome = collect_by(
         &config.target.root,
         Some(0),
+        None,
         None,
         &precedence,
         RunningPrograms::Spare,
@@ -1570,6 +1577,7 @@ fn the_most_recent_target_is_collected_when_it_is_evict_first() {
     let outcome = collect_by(
         &config.target.root,
         Some(0),
+        None,
         None,
         &precedence,
         RunningPrograms::Spare,
@@ -1599,6 +1607,7 @@ fn a_kept_target_outlives_its_age_but_not_its_checkout() {
         &config.target.root,
         None,
         Some(Duration::from_secs(60)),
+        None,
         &precedence,
         RunningPrograms::Spare,
         false,
@@ -1613,6 +1622,7 @@ fn a_kept_target_outlives_its_age_but_not_its_checkout() {
     std::fs::remove_dir_all(&kept.0).unwrap();
     let outcome = collect_by(
         &config.target.root,
+        None,
         None,
         None,
         &precedence,
@@ -1868,6 +1878,7 @@ fn a_file_written_after_the_measure_is_not_credited() {
         &config.target.root,
         None,
         Some(Duration::from_secs(10)),
+        None,
         &Precedence::default(),
         RunningPrograms::Spare,
         false,
@@ -2148,6 +2159,7 @@ fn collect_inactive(
         root,
         max_bytes,
         max_age,
+        None,
         &Precedence::default(),
         RunningPrograms::Ignore,
         dry_run,
@@ -2285,6 +2297,7 @@ fn plain_cargo_writes_after_selection_keep_a_recorded_view() {
                 &config.target.root,
                 budget.then_some(0),
                 (!budget).then_some(Duration::from_secs(60)),
+                None,
                 &Precedence::default(),
                 RunningPrograms::Ignore,
                 false,
@@ -2355,6 +2368,7 @@ fn plain_cargo_writes_while_acquiring_locks_are_not_absorbed_by_pruning() {
             &config.target.root,
             Some(0),
             Some(Duration::from_secs(60)),
+            None,
             &Precedence::default(),
             RunningPrograms::Ignore,
             false,
@@ -2407,6 +2421,7 @@ fn a_new_profile_after_the_pruning_snapshot_keeps_the_view() {
         &config.target.root,
         Some(0),
         Some(Duration::from_secs(60)),
+        None,
         &Precedence::default(),
         RunningPrograms::Ignore,
         false,
@@ -2622,4 +2637,61 @@ fn plain_cargo_writes_allow_pruning_with_an_expired_record() {
             .updated_secs,
         1
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn collection_removes_replaced_test_binaries_from_a_target_in_use() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let config = test_config(root.path(), true);
+    let workspace = checkout(root.path(), "superseded");
+    let view = place(&config, &workspace, &workspace.join("target"), false).unwrap();
+    if !crate::target_units::access_times_tracked(&view) {
+        return;
+    }
+    let profile = view.join("debug");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join(".cargo-lock"), b"").unwrap();
+    let replaced = profile.join("build/widget/0000000000000001");
+    let newest = profile.join("build/widget/0000000000000002");
+    for unit in [&replaced, &newest] {
+        std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+        std::fs::create_dir_all(unit.join("out")).unwrap();
+        std::fs::write(unit.join("fingerprint/test-lib-widget"), b"hash").unwrap();
+        std::fs::write(unit.join("fingerprint/test-lib-widget.json"), b"{}").unwrap();
+        let binary = unit.join("out/widget");
+        std::fs::write(&binary, b"binary").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let week_ago = filetime::FileTime::from_unix_time(now_secs() as i64 - 7 * 86_400, 0);
+    for path in [
+        replaced.join("fingerprint/test-lib-widget"),
+        replaced.join("fingerprint/test-lib-widget.json"),
+        replaced.join("fingerprint"),
+    ] {
+        filetime::set_file_times(path, week_ago, week_ago).unwrap();
+    }
+
+    let collect = |max_executable_builds| {
+        collect_by(
+            &config.target.root,
+            None,
+            None,
+            max_executable_builds,
+            &Precedence::default(),
+            RunningPrograms::Ignore,
+            false,
+        )
+        .unwrap()
+    };
+    let outcome = collect(None);
+    assert_eq!(outcome.removed_units, 0, "no limit keeps every build");
+    assert!(replaced.is_dir());
+
+    let outcome = collect(Some(1));
+    assert_eq!(outcome.removed_views, 0);
+    assert_eq!(outcome.removed_units, 1);
+    assert!(!replaced.exists());
+    assert!(newest.join("out/widget").is_file());
 }
