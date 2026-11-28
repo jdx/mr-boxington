@@ -4351,6 +4351,13 @@ fn scan_waiters(directory: &Path) -> Result<Vec<Waiting>> {
     scan_waiters_logged(directory, None, &mut Vec::new())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Fails a waiter scan once it has reclaimed a dead waiter, as an
+    /// unreadable record found later in the same scan would.
+    static FAIL_AFTER_RECLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn scan_waiters_logged(
     directory: &Path,
     pool: Option<&Pool>,
@@ -4370,6 +4377,10 @@ fn scan_waiters_logged(
             }
             drop(lock);
             let _ = std::fs::remove_file(&path);
+            #[cfg(test)]
+            if FAIL_AFTER_RECLAIM.with(std::cell::Cell::get) {
+                eyre::bail!("a waiter scan failed after reclaiming a wait");
+            }
         } else if let Some(mut record) = read_waiter(&path)? {
             if pool.is_some_and(|pool| pool.events) && record.first_arrival_ms.is_none() {
                 record.first_arrival_ms = waiter_mtime_ms(&path);

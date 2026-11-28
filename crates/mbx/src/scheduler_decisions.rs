@@ -1139,28 +1139,30 @@ mod tests {
 
     #[test]
     fn a_runs_demand_that_fails_still_records_the_waits_it_reclaimed() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::super::FAIL_AFTER_RECLAIM.with(|fail| fail.set(false));
+            }
+        }
         let dir = tempfile::tempdir().unwrap();
         let pool = pool(dir.path(), 4);
         let slice = pool.within_reservation(dir.path().join("run"), 4, None);
         let waiters = dir.path().join("run").join(WAITERS_DIR);
         std::fs::create_dir_all(&waiters).unwrap();
-        // A live waiter whose record cannot be read fails the scan, however
-        // many dead ones it has already reclaimed by then.
-        let malformed = waiters.join("malformed");
-        std::fs::write(&malformed, b"bad json").unwrap();
-        let mut lock = fslock::LockFile::open(&malformed).unwrap();
-        lock.lock().unwrap();
-        let dead: Vec<_> = (0..8).map(|n| waiters.join(format!("dead-{n}"))).collect();
-        for path in &dead {
-            std::fs::write(path, serde_json::to_vec(&record(1, 2)).unwrap()).unwrap();
-        }
+        let path = waiters.join("dead");
+        std::fs::write(&path, serde_json::to_vec(&record(1, 2)).unwrap()).unwrap();
 
+        let _reset = Reset;
+        super::super::FAIL_AFTER_RECLAIM.with(|fail| fail.set(true));
         assert!(slice.demand().is_err());
-        let reclaimed = dead.iter().filter(|path| !path.exists()).count();
+        assert!(
+            !path.exists(),
+            "the wait was reclaimed before the scan failed"
+        );
         let events = events(dir.path());
-        assert_eq!(events.len(), reclaimed);
-        assert!(events.iter().all(|event| event.event == "abandoned"));
-        lock.unlock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "abandoned");
     }
 
     #[test]
