@@ -2670,7 +2670,7 @@ fn collection_removes_replaced_test_binaries_from_a_target_in_use() {
         replaced.join("fingerprint/test-lib-widget.json"),
         replaced.join("fingerprint"),
     ] {
-        filetime::set_file_times(path, week_ago, week_ago).unwrap();
+        crate::filetime_compat::set_file_times(path, week_ago, week_ago).unwrap();
     }
 
     let collect = |max_executable_builds| {

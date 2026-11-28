@@ -719,7 +719,7 @@ Collect managed targets, and build units inside them, unused this long, or `"non
 
 Builds of each test binary, example, benchmark, and program a managed target keeps, or `"none"`.
 
-Each change to a package links these again under a new hash and leaves the previous build behind. Collection keeps this many of the most recently used and removes the others once no build has used them for a day. Needs Cargo 1.100 or later and a filesystem that records access times.
+A change to a package's features, profile, or dependencies links these again under a new hash and leaves the previous build behind. Collection keeps this many of the most recently used and removes the others once no build has used them for a day. Needs Cargo 1.100 or later and a filesystem that records access times.
 
 ### `target.max_size`
 

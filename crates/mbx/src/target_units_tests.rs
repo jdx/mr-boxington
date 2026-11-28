@@ -19,7 +19,11 @@ fn unit(directory: &Path, files: &[&str], age: Duration) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, file.as_bytes()).unwrap();
     }
-    let time = FileTime::from_system_time(now() - age);
+    date(directory, FileTime::from_system_time(now() - age));
+}
+
+/// Date `directory` and every file and directory below it `time`.
+fn date(directory: &Path, time: FileTime) {
     let mut pending = vec![directory.to_path_buf()];
     while let Some(next) = pending.pop() {
         for entry in std::fs::read_dir(&next).unwrap().flatten() {
@@ -756,4 +760,98 @@ fn a_build_limit_alone_leaves_other_units_and_the_old_layout() {
     assert!(library.is_dir());
     assert!(profile.join(".fingerprint").is_dir());
     assert!(profile.join("deps").is_dir());
+}
+
+/// Run Cargo itself on `project`, building into `target`, away from any
+/// wrapper or target directory the test run was given.
+#[cfg(unix)]
+fn real_cargo(project: &Path, target: &Path, args: &[&str]) {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut command = std::process::Command::new(cargo);
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if name.starts_with("MBX_") || name.starts_with("CARGO_BUILD_") {
+            command.env_remove(&*name);
+        }
+    }
+    let output = command
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_BUILD_BUILD_DIR", target)
+        .current_dir(project)
+        .args(args)
+        .args(["--offline", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "cargo {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Cargo's own output rather than files written to look like it: a test
+/// binary and a program built under two feature sets, and the same tests
+/// under `cargo check`, which links nothing.
+#[cfg(unix)]
+#[test]
+fn real_cargo_builds_replaced_by_another_feature_set_are_found() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("widget");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"widget\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nextra = []\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let lib = project.join("src/lib.rs");
+    std::fs::write(&lib, "#[test]\nfn adds() { assert_eq!(1 + 1, 2); }\n").unwrap();
+    let target = root.path().join("target");
+    let package = target.join("debug/build/widget");
+    let units = || subdirectories(&package).into_iter().collect::<HashSet<_>>();
+
+    real_cargo(&project, &target, &["build"]);
+    real_cargo(&project, &target, &["test", "--no-run"]);
+    real_cargo(&project, &target, &["check", "--tests"]);
+    let first = units();
+    if first.is_empty() {
+        // An older Cargo, whose layout keeps no unit directories.
+        return;
+    }
+    // An edit builds the same units again in place.
+    std::fs::write(&lib, "#[test]\nfn adds() { assert_eq!(2 + 2, 4); }\n").unwrap();
+    real_cargo(&project, &target, &["test", "--no-run"]);
+    assert_eq!(units(), first);
+
+    let week_ago = FileTime::from_system_time(SystemTime::now() - 7 * DAY);
+    for unit in &first {
+        date(unit, week_ago);
+    }
+    real_cargo(&project, &target, &["build", "--features", "extra"]);
+    real_cargo(
+        &project,
+        &target,
+        &["test", "--no-run", "--features", "extra"],
+    );
+    assert!(units().len() > first.len());
+
+    let (removed, doomed) = unused(
+        &target.join("debug"),
+        None,
+        Some((1, SystemTime::now() - DAY)),
+    );
+    assert_eq!(removed, 3);
+    assert!(doomed.iter().all(|unit| first.contains(unit)), "{doomed:?}");
+    let mut replaced: Vec<_> = doomed.iter().map(|unit| executable_unit(unit)).collect();
+    replaced.sort();
+    assert_eq!(
+        replaced,
+        [
+            Some("bin-widget".to_string()),
+            Some("test-bin-widget".to_string()),
+            Some("test-lib-widget".to_string()),
+        ]
+    );
 }

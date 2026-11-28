@@ -431,9 +431,11 @@ them, apart from the replaced executables below.
 ### Replaced test binaries
 
 Test binaries, examples, benchmarks, and programs are the largest units in a
-target directory, and each edit to a package links them again under a new
-hash. A checkout in daily use can build several copies of each test binary a
-day, and the copies would otherwise wait the full `target.max_age` to go.
+target directory. An edit to a package's source rebuilds them in place, but a
+change to its features, profile settings, or dependencies links them again
+under a new hash. Switching between feature sets, bumping a dependency, or
+checking out a branch with a different lockfile leaves the previous builds
+behind, and they would otherwise wait the full `target.max_age` to go.
 
 With Cargo 1.100 or later, collection keeps the most recently used build of
 each executable and removes the older ones once no build has used them for a
