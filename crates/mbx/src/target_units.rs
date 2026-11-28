@@ -20,6 +20,12 @@
 //! by file name, so those units are not removed one at a time. Once no build
 //! has used any of them for the age limit, which is what happens after the
 //! toolchain moves to Cargo 1.100, that whole layout is removed at once.
+//!
+//! Executables go sooner. Every change to a package's sources or dependencies
+//! links its test binaries, examples, and programs again under a new hash, and
+//! each copy can run to hundreds of megabytes. Of the units that build the same
+//! executable, `target.max_executable_builds` keeps the newest, and the older ones
+//! go once no build has used them for a day.
 
 use crate::disk_usage::{Ledger, Removal, remove_tree_counting_with_keys};
 use std::io::Read;
@@ -31,6 +37,10 @@ use std::time::{Duration, SystemTime};
 const REMOVAL_PREFIX: &str = ".mbx-removing-";
 /// `relatime` refreshes an access time once it is a day old.
 const ACCESS_TIME_SLACK: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long an executable a newer build replaced stays, so a checkout that
+/// switches between two feature sets or branches during a day rebuilds
+/// neither.
+const SUPERSEDED_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct UnitOutcome {
@@ -64,8 +74,25 @@ pub(crate) fn probe_access_times(directory: &Path) -> std::io::Result<bool> {
     Ok(std::fs::metadata(file.path())?.accessed()? > past + ACCESS_TIME_SLACK)
 }
 
-/// Remove units in the supplied Cargo profiles that no build has used for
-/// `max_age`. The caller supplies exactly the profiles it locked.
+/// Which units [`prune`] removes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UnitLimits {
+    /// Remove any unit no build has used for this long.
+    pub max_age: Option<Duration>,
+    /// Of the units that build one executable, keep this many of the most
+    /// recently used, and remove the rest once no build has used them for
+    /// [`SUPERSEDED_GRACE`].
+    pub max_executable_builds: Option<usize>,
+}
+
+impl UnitLimits {
+    pub(crate) fn any(&self) -> bool {
+        self.max_age.is_some() || self.max_executable_builds.is_some()
+    }
+}
+
+/// Remove the units in the supplied Cargo profiles that `limits` select. The
+/// caller supplies exactly the profiles it locked.
 ///
 /// The caller holds Cargo's locks for these profiles, so no build reads a unit while
 /// it goes. A dry run reports what would be removed and touches nothing on
@@ -73,15 +100,20 @@ pub(crate) fn probe_access_times(directory: &Path) -> std::io::Result<bool> {
 /// from it once it is gone, or as if gone in a dry run.
 pub(crate) fn prune(
     profiles: &[PathBuf],
-    max_age: Duration,
+    limits: UnitLimits,
     now: SystemTime,
     dry_run: bool,
     ledger: &mut Ledger,
 ) -> UnitOutcome {
     let mut outcome = UnitOutcome::default();
-    let Some(cutoff) = now.checked_sub(max_age.saturating_add(ACCESS_TIME_SLACK)) else {
+    let cutoff = |age: Duration| now.checked_sub(age.saturating_add(ACCESS_TIME_SLACK));
+    let unused_since = limits.max_age.and_then(cutoff);
+    let superseded = limits
+        .max_executable_builds
+        .and_then(|keep| Some((keep, cutoff(SUPERSEDED_GRACE)?)));
+    if unused_since.is_none() && superseded.is_none() {
         return outcome;
-    };
+    }
     for profile in profiles {
         // Cargo's locks exclude builds while pruning. Preserve the directory
         // mtimes so GC's own deletions do not count as a later build.
@@ -91,7 +123,7 @@ pub(crate) fn prune(
         outcome
             .removal
             .add(remove_abandoned_removals(profile, dry_run, ledger));
-        let (units, doomed) = unused(profile, cutoff);
+        let (units, doomed) = unused(profile, unused_since, superseded);
         if doomed.is_empty() {
             continue;
         }
@@ -340,12 +372,104 @@ pub(crate) fn profiles(view: &Path) -> Vec<PathBuf> {
     profiles
 }
 
-/// The unused units in `profile`, counted, and the paths that hold them, with
-/// every pre-1.100 fingerprint ahead of the outputs it vouches for.
-fn unused(profile: &Path, cutoff: SystemTime) -> (u64, Vec<PathBuf>) {
+/// The units in `profile` to remove, counted, and the paths that hold them,
+/// with every pre-1.100 fingerprint ahead of the outputs it vouches for.
+///
+/// `cutoff` selects units no build has used since then. `superseded` keeps
+/// the given number of the most recently used units of each executable and
+/// selects the others no build has used since its time.
+fn unused(
+    profile: &Path,
+    cutoff: Option<SystemTime>,
+    superseded: Option<(usize, SystemTime)>,
+) -> (u64, Vec<PathBuf>) {
     let mut units = 0;
     let mut doomed = Vec::new();
+    if let Some(cutoff) = cutoff {
+        unused_old_layout(profile, cutoff, &mut units, &mut doomed);
+    }
 
+    for package in subdirectories(&profile.join("build")) {
+        let mut executables = std::collections::HashMap::<String, Vec<_>>::new();
+        for unit in subdirectories(&package) {
+            let fingerprint = unit.join("fingerprint");
+            if !fingerprint.is_dir() {
+                continue;
+            }
+            let used = last_use(&fingerprint);
+            if cutoff.is_some_and(|cutoff| used < cutoff) {
+                units += 1;
+                doomed.push(unit);
+            } else if superseded.is_some()
+                && let Some(name) = executable_unit(&unit)
+            {
+                executables.entry(name).or_default().push((used, unit));
+            }
+        }
+        let Some((keep, cutoff)) = superseded else {
+            continue;
+        };
+        for mut builds in executables.into_values() {
+            // Newest first; a tie falls to the path so a rerun picks the same.
+            builds.sort_by(|a, b| b.cmp(a));
+            for (used, unit) in builds.into_iter().skip(keep) {
+                if used < cutoff {
+                    units += 1;
+                    doomed.push(unit);
+                }
+            }
+        }
+    }
+    (units, doomed)
+}
+
+/// What a 1.100 unit links, as its fingerprint names it, when that is a test
+/// binary, a program, an example, or a benchmark: `test-lib-app`,
+/// `bin-app`, `test-integration-test-api`. Libraries, build scripts, and
+/// `cargo check` units, which leave no executable in `out/`, have none.
+fn executable_unit(unit: &Path) -> Option<String> {
+    let name = std::fs::read_dir(unit.join("fingerprint"))
+        .ok()?
+        .flatten()
+        .find_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let stem = name.strip_suffix(".json")?;
+            ["test-", "bin-", "example-", "bench-"]
+                .iter()
+                .any(|kind| stem.starts_with(kind))
+                .then(|| stem.to_string())
+        })?;
+    std::fs::read_dir(unit.join("out"))
+        .ok()?
+        .flatten()
+        .any(|entry| {
+            entry
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && executable(&entry.path(), &metadata))
+        })
+        .then_some(name)
+}
+
+#[cfg(unix)]
+fn executable(_path: &Path, metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(path: &Path, _metadata: &std::fs::Metadata) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+}
+
+/// The pre-1.100 layout, removed whole once no build has used any of it since
+/// `cutoff`, and the outputs an interrupted removal of it left.
+fn unused_old_layout(
+    profile: &Path,
+    cutoff: SystemTime,
+    units: &mut u64,
+    doomed: &mut Vec<PathBuf>,
+) {
     let fingerprints = profile.join(".fingerprint");
     let old_units = subdirectories(&fingerprints);
     let old_last_use = old_units
@@ -354,7 +478,7 @@ fn unused(profile: &Path, cutoff: SystemTime) -> (u64, Vec<PathBuf>) {
         .max()
         .or_else(|| modified(&fingerprints));
     if old_last_use.is_some_and(|used| used < cutoff) {
-        units += old_units.len() as u64;
+        *units += old_units.len() as u64;
         doomed.push(fingerprints);
         let deps = profile.join("deps");
         if deps.is_dir() {
@@ -379,17 +503,6 @@ fn unused(profile: &Path, cutoff: SystemTime) -> (u64, Vec<PathBuf>) {
                 .filter(|directory| is_old_unit(directory)),
         );
     }
-
-    for package in subdirectories(&profile.join("build")) {
-        for unit in subdirectories(&package) {
-            let fingerprint = unit.join("fingerprint");
-            if fingerprint.is_dir() && last_use(&fingerprint) < cutoff {
-                units += 1;
-                doomed.push(unit);
-            }
-        }
-    }
-    (units, doomed)
 }
 
 /// Whether a directory in `build/` is a pre-1.100 unit, `<package>-<hash>`,

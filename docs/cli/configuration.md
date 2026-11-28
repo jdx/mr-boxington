@@ -711,6 +711,16 @@ They then run beside a build instead of waiting for Cargo's target lock.
 
 Collect managed targets, and build units inside them, unused this long, or `"none"`.
 
+### `target.max_executable_builds`
+
+- **Type:** `string`
+- **Default:** `1`
+- **Set with:** `MBX_TARGET_MAX_EXECUTABLE_BUILDS`
+
+Builds of each test binary, example, benchmark, and program a managed target keeps, or `"none"`.
+
+A change to a package's features, profile, or dependencies links these again under a new hash and leaves the previous build behind. Collection keeps this many of the most recently used and removes the others once no build has used them for a day. Needs Cargo 1.100 or later and a filesystem that records access times.
+
 ### `target.max_size`
 
 - **Type:** `option<string>`

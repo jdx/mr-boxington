@@ -21,6 +21,8 @@ const DEFAULT_HTTP_RETRIES: i64 = 3;
 const DEFAULT_GC_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How long a managed target directory may sit unused before collection.
 const DEFAULT_TARGET_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// How many builds of each executable a managed target keeps.
+const DEFAULT_MAX_EXECUTABLE_BUILDS: usize = 1;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -608,6 +610,16 @@ struct RawTarget {
     /// or `"none"`.
     #[usage(env = "MBX_TARGET_MAX_AGE", default = "30d", ty = "duration")]
     max_age: String,
+    /// Builds of each test binary, example, benchmark, and program a managed
+    /// target keeps, or `"none"`.
+    ///
+    /// A change to a package's features, profile, or dependencies links these
+    /// again under a new hash and leaves the previous build behind. Collection keeps this many of the most
+    /// recently used and removes the others once no build has used them for a
+    /// day. Needs Cargo 1.100 or later and a filesystem that records access
+    /// times.
+    #[usage(env = "MBX_TARGET_MAX_EXECUTABLE_BUILDS", default = "1")]
+    max_executable_builds: String,
     /// Checkouts whose managed targets are never collected for age or size.
     ///
     /// An absolute path covers the checkouts under it; a relative one matches
@@ -1047,6 +1059,9 @@ pub struct GcSettings {
 pub(crate) struct RetentionSettings {
     pub target_max_bytes: Option<u64>,
     pub target_max_age: Option<Duration>,
+    /// Builds of each executable collection keeps in a managed target;
+    /// `None` keeps all of them until `target_max_age`.
+    pub target_max_executable_builds: Option<usize>,
     pub incremental_max_bytes: Option<u64>,
     pub incremental_max_age: Option<Duration>,
     pub events_max_age: Option<Duration>,
@@ -1228,6 +1243,7 @@ impl Default for RetentionSettings {
         Self {
             target_max_bytes: Some(TARGET_BUDGET.fallback),
             target_max_age: Some(DEFAULT_TARGET_MAX_AGE),
+            target_max_executable_builds: Some(DEFAULT_MAX_EXECUTABLE_BUILDS),
             incremental_max_bytes: Some(INCREMENTAL_BUDGET.fallback),
             incremental_max_age: Some(DEFAULT_TARGET_MAX_AGE),
             events_max_age: crate::store::SessionRetention::default().max_age,
@@ -1450,6 +1466,10 @@ impl Config {
             }),
             target_max_age: parse_optional_duration(&raw.target.max_age)
                 .wrap_err(Invalid("target.max_age"))?,
+            target_max_executable_builds: parse_max_executable_builds(
+                &raw.target.max_executable_builds,
+            )
+            .wrap_err(Invalid("target.max_executable_builds"))?,
             incremental_max_bytes: incremental_budget.unwrap_or_else(|| {
                 Some(total_budget.map_or_else(
                     || INCREMENTAL_BUDGET.resolve(store_disk),
@@ -1935,6 +1955,17 @@ fn checkout_patterns(entries: Option<&[String]>, home: Option<PathBuf>) -> Resul
             })
         })
         .collect()
+}
+
+fn parse_max_executable_builds(value: &str) -> Result<Option<usize>> {
+    if is_no_limit(value) {
+        return Ok(None);
+    }
+    value
+        .trim()
+        .parse::<usize>()
+        .map(Some)
+        .wrap_err_with(|| format!("{value:?} is not a count of builds or \"none\""))
 }
 
 fn parse_optional_duration(value: &str) -> Result<Option<Duration>> {
@@ -3736,6 +3767,24 @@ default = "rust-lld"
         // The declared log default is the filter the logger actually installs.
         assert!(spec.contains(&format!(r#"default="{}""#, crate::logging::DEFAULT_FILTER)));
     }
+    #[test]
+    fn executable_build_limit_parses_defaults_files_and_environment() {
+        let (_, retention) = configured_retention(None, &[]).unwrap();
+        assert_eq!(retention.target_max_executable_builds, Some(1));
+        let (_, retention) =
+            configured_retention(Some("[target]\nmax_executable_builds = 3"), &[]).unwrap();
+        assert_eq!(retention.target_max_executable_builds, Some(3));
+        let (_, retention) = configured_retention(
+            Some("[target]\nmax_executable_builds = 3"),
+            &[("MBX_TARGET_MAX_EXECUTABLE_BUILDS", "none")],
+        )
+        .unwrap();
+        assert_eq!(retention.target_max_executable_builds, None);
+        assert!(
+            configured_retention(None, &[("MBX_TARGET_MAX_EXECUTABLE_BUILDS", "some")]).is_err()
+        );
+    }
+
     #[test]
     fn session_retention_settings_parse_defaults_files_and_environment() {
         let (_, retention) = configured_retention(None, &[]).unwrap();

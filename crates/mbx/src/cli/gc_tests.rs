@@ -9,6 +9,7 @@ fn combined_budget_respects_component_caps_and_occupied_reserves() {
     let retention = RetentionSettings {
         target_max_bytes: Some(80),
         target_max_age: None,
+        target_max_executable_builds: None,
         incremental_max_bytes: Some(20),
         incremental_max_age: None,
         events_max_age: Some(Duration::from_secs(7 * 86_400)),
@@ -208,6 +209,7 @@ fn relief_lowers_a_budget_by_the_shortfall_and_never_raises_it() {
 fn always_short() -> RetentionSettings {
     RetentionSettings {
         target_max_bytes: None,
+        target_max_executable_builds: None,
         target_max_age: None,
         incremental_max_bytes: None,
         incremental_max_age: None,
