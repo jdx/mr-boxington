@@ -6039,13 +6039,25 @@ fn holders_are_named_and_counted_busiest_first() {
 fn a_runs_demand_counts_its_tests_and_nothing_else() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool_at(dir.path(), 16, 0);
-    let scope = dir.path().join("run");
-    assert_eq!(scope_demand(&scope).unwrap(), 0, "no test has started");
+    let slice = pool.within_reservation(dir.path().join("run"), 4, None);
+    assert_eq!(slice.demand().unwrap(), 0, "no test has started");
 
     let _machine = pool.reserve(Some(5), None).unwrap();
-    let slice = pool.within_reservation(scope.clone(), 4, None);
     let test = slice.reserve(Some(3), None).unwrap();
-    assert_eq!(scope_demand(&scope).unwrap(), 3);
+    assert_eq!(slice.demand().unwrap(), 3);
     test.charge_cpu(1).unwrap();
-    assert_eq!(scope_demand(&scope).unwrap(), 1);
+    assert_eq!(slice.demand().unwrap(), 1);
+}
+
+#[test]
+fn a_charge_that_shrinks_the_record_leaves_it_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 16, 0);
+    let permit = pool.reserve(Some(12), None).unwrap();
+    let before = std::fs::read(&permit.path).unwrap().len();
+    permit.charge_cpu(1).unwrap();
+    let after = std::fs::read(&permit.path).unwrap();
+    assert_eq!(after.len(), before, "padded to the old length");
+    let lease: Lease = serde_json::from_slice(&after).unwrap();
+    assert_eq!(lease.cpu, Some(1));
 }

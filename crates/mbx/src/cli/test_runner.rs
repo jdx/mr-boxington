@@ -292,7 +292,11 @@ fn hold_run_reservation(
             .and_then(|permit| Some((permit, permit.granted_cpu()?)))
             .map(|(permit, granted)| RunFollower {
                 permit,
-                scope: dir.join("pool"),
+                slice: pool.within_reservation(
+                    dir.join("pool"),
+                    weight,
+                    memory.filter(|memory| *memory > 0),
+                ),
                 follower: crate::elastic::Follower::new(granted),
                 tests_started: false,
             });
@@ -318,7 +322,8 @@ fn hold_run_reservation(
 /// given back before the first test starts, while nextest is still listing.
 struct RunFollower<'a> {
     permit: &'a crate::scheduler::Permit,
-    scope: PathBuf,
+    /// The pool the run's tests draw from, as their shims build it.
+    slice: crate::scheduler::Pool,
     follower: crate::elastic::Follower,
     tests_started: bool,
 }
@@ -327,7 +332,7 @@ impl RunFollower<'_> {
     /// Charge the reservation for what its tests use now. `false` once it
     /// cannot be charged, which leaves it at its last charge.
     fn sample(&mut self) -> bool {
-        let demand = match crate::scheduler::scope_demand(&self.scope) {
+        let demand = match self.slice.demand() {
             Ok(demand) => demand,
             Err(error) => {
                 log::debug!("this run's reservation keeps its cores: {error:#}");

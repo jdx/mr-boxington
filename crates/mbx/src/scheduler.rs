@@ -457,18 +457,28 @@ impl Permit {
             .ok_or_else(|| eyre::eyre!("{} is not in a pool", self.path.display()))?;
         let mut registrar = fslock::LockFile::open(&scope.join(POOL_LOCK))?;
         registrar.lock()?;
-        let mut lease: Lease = serde_json::from_slice(
-            &std::fs::read(&self.path)
-                .wrap_err_with(|| format!("failed to read {}", self.path.display()))?,
-        )?;
+        let previous = std::fs::read(&self.path)
+            .wrap_err_with(|| format!("failed to read {}", self.path.display()))?;
+        let mut lease: Lease = serde_json::from_slice(&previous)?;
         let memory_permits = match lease.memory_bytes {
             Some(memory) if lease.bytes_per_permit > 0 => memory.div_ceil(lease.bytes_per_permit),
             _ => 0,
         };
         lease.cpu = Some(cpu);
         lease.weight = cpu.max(memory_permits);
-        std::fs::write(&self.path, serde_json::to_vec(&lease)?)
-            .wrap_err_with(|| format!("failed to write {}", self.path.display()))
+        let mut record = serde_json::to_vec(&lease)?;
+        // Overwrite the record without truncating it first, padded with
+        // whitespace to its old length, so a write that fails partway, such
+        // as on a full disk, can put the old record back in the space it had.
+        // A truncated or half-written lease would count as one core and no
+        // memory while its test still runs.
+        record.resize(record.len().max(previous.len()), b' ');
+        overwrite(&self.path, &record).or_else(|error| {
+            let _ = overwrite(&self.path, &previous)
+                .and_then(|()| File::options().write(true).open(&self.path))
+                .and_then(|file| file.set_len(previous.len() as u64));
+            Err(error).wrap_err_with(|| format!("failed to write {}", self.path.display()))
+        })
     }
 
     /// Tell a compiler this permit pays for that it need not ask for another.
@@ -1951,34 +1961,6 @@ pub(crate) fn record_test_run(demand: &Demand, status: &ExitStatus, cores: Optio
     }
 }
 
-/// The cores the pool under `scope` is charging its holders for, plus what
-/// its waiters ask for. A nextest run's reservation is such a pool, and this
-/// is how much of the reservation its tests are using or want.
-pub(crate) fn scope_demand(scope: &Path) -> Result<u64> {
-    // Made by the first admission; until then nothing holds or waits.
-    if !scope.is_dir() {
-        return Ok(0);
-    }
-    let mut registrar = fslock::LockFile::open(&scope.join(POOL_LOCK))?;
-    registrar.lock()?;
-    let leases = scope.join(LEASES_DIR);
-    let held = if leases.is_dir() {
-        scope_used(scan_leases(&leases)?.iter()).cpu
-    } else {
-        0
-    };
-    let waiters = scope.join(WAITERS_DIR);
-    let waiting = if waiters.is_dir() {
-        scan_waiters_logged(&waiters, None, &mut Vec::new())?
-            .iter()
-            .map(|waiter| waiter.resources().cpu)
-            .fold(0, u64::saturating_add)
-    } else {
-        0
-    };
-    Ok(held.saturating_add(waiting))
-}
-
 /// Cores kept busy on average: CPU time over the wall time it took, to the
 /// nearest whole core and never less than one. The nearest rather than the
 /// next, because a suite that averaged just over one core is a one-core suite
@@ -2423,6 +2405,44 @@ impl Pool {
 
     fn scope_dir(&self) -> &Path {
         self.scope.as_deref().unwrap_or(&self.dir)
+    }
+
+    /// The cores this pool is charging its holders for, plus what its
+    /// waiters ask for. A nextest run's reservation is such a pool, and this
+    /// is how much of the reservation its tests are using or want.
+    ///
+    /// Like an admission scan, this reclaims what dead holders and waiters
+    /// left and records the waits they abandoned.
+    pub(crate) fn demand(&self) -> Result<u64> {
+        let scope = self.scope_dir();
+        // Made by the first admission; until then nothing holds or waits.
+        if !scope.is_dir() {
+            return Ok(0);
+        }
+        let mut events = Vec::new();
+        let demand = {
+            let mut registrar = fslock::LockFile::open(&scope.join(POOL_LOCK))?;
+            registrar.lock()?;
+            let leases = scope.join(LEASES_DIR);
+            let held = if leases.is_dir() {
+                scope_used(scan_leases(&leases)?.iter()).cpu
+            } else {
+                0
+            };
+            let waiters = scope.join(WAITERS_DIR);
+            let waiting = if waiters.is_dir() {
+                scan_waiters_logged(&waiters, Some(self), &mut events)?
+                    .iter()
+                    .map(|waiter| waiter.resources().cpu)
+                    .fold(0, u64::saturating_add)
+            } else {
+                0
+            };
+            held.saturating_add(waiting)
+        };
+        // Written once the registrar lock is released, as admission does.
+        self.write_decisions(events);
+        Ok(demand)
     }
 
     pub(crate) fn reserve(&self, cpus: Option<u64>, memory_bytes: Option<u64>) -> Result<Permit> {
@@ -4276,6 +4296,12 @@ fn raise_measurement(current: TestMeasurement, incoming: TestMeasurement) -> Tes
             (current, incoming) => current.or(incoming),
         },
     }
+}
+
+/// Write `bytes` over the start of `path` without truncating it.
+fn overwrite(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    File::options().write(true).open(path)?.write_all(bytes)
 }
 
 /// Queue entries have the same kernel-owned lifetime as leases. A crashed or
