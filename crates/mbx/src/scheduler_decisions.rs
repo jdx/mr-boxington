@@ -1138,6 +1138,32 @@ mod tests {
     }
 
     #[test]
+    fn a_runs_demand_that_fails_still_records_the_waits_it_reclaimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool(dir.path(), 4);
+        let slice = pool.within_reservation(dir.path().join("run"), 4, None);
+        let waiters = dir.path().join("run").join(WAITERS_DIR);
+        std::fs::create_dir_all(&waiters).unwrap();
+        // A live waiter whose record cannot be read fails the scan, however
+        // many dead ones it has already reclaimed by then.
+        let malformed = waiters.join("malformed");
+        std::fs::write(&malformed, b"bad json").unwrap();
+        let mut lock = fslock::LockFile::open(&malformed).unwrap();
+        lock.lock().unwrap();
+        let dead: Vec<_> = (0..8).map(|n| waiters.join(format!("dead-{n}"))).collect();
+        for path in &dead {
+            std::fs::write(path, serde_json::to_vec(&record(1, 2)).unwrap()).unwrap();
+        }
+
+        assert!(slice.demand().is_err());
+        let reclaimed = dead.iter().filter(|path| !path.exists()).count();
+        let events = events(dir.path());
+        assert_eq!(events.len(), reclaimed);
+        assert!(events.iter().all(|event| event.event == "abandoned"));
+        lock.unlock().unwrap();
+    }
+
+    #[test]
     fn abandoned_long_waits_count_time_since_first_arrival() {
         let dir = tempfile::tempdir().unwrap();
         let mut pool = pool(dir.path(), 4);

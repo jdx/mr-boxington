@@ -67,6 +67,10 @@ const SCHEDULER_DIR: &str = "scheduler";
 /// Subdirectory holding one locked lease file per admitted compilation.
 const LEASES_DIR: &str = "leases";
 const WAITERS_DIR: &str = "waiters";
+/// Subdirectory holding what each running test's lease is charged for now,
+/// one file per lease, named after it. Kept out of `leases`, where a file
+/// nobody holds a lock on is a dead holder's lease.
+const CHARGES_DIR: &str = "charges";
 /// Subdirectory holding one locked flight file per compiling invocation.
 const INFLIGHT_DIR: &str = "inflight";
 /// Registrar lock serializing admission scans.
@@ -442,42 +446,26 @@ impl Permit {
     ///
     /// A running test that keeps fewer cores busy than it was admitted for
     /// gives the rest back this way, and takes them again when it needs them.
-    /// The record is rewritten in place under the registrar lock, which every
-    /// admission scan holds, so no scan reads it half-written. Replacing the
-    /// file instead would leave the holder's lock on a file nobody scans.
+    /// The lease record is never rewritten: the charge goes in a file of its
+    /// own, replaced whole by a rename, so a scan reads either the old charge
+    /// or the new one. When the charge cannot be written, it is removed, and
+    /// the lease counts all it was admitted for again.
     pub(crate) fn charge_cpu(&self, cpu: u64) -> Result<()> {
         let granted = self
             .granted_cpu
             .ok_or_else(|| eyre::eyre!("only an admitted permit can be charged"))?;
         let cpu = cpu.clamp(1, granted.max(1));
-        let scope = self
-            .path
-            .parent()
-            .and_then(Path::parent)
+        let (charge, staged) = charge_paths(&self.path)
             .ok_or_else(|| eyre::eyre!("{} is not in a pool", self.path.display()))?;
-        let mut registrar = fslock::LockFile::open(&scope.join(POOL_LOCK))?;
-        registrar.lock()?;
-        let previous = std::fs::read(&self.path)
-            .wrap_err_with(|| format!("failed to read {}", self.path.display()))?;
-        let mut lease: Lease = serde_json::from_slice(&previous)?;
-        let memory_permits = match lease.memory_bytes {
-            Some(memory) if lease.bytes_per_permit > 0 => memory.div_ceil(lease.bytes_per_permit),
-            _ => 0,
-        };
-        lease.cpu = Some(cpu);
-        lease.weight = cpu.max(memory_permits);
-        let mut record = serde_json::to_vec(&lease)?;
-        // Overwrite the record without truncating it first, padded with
-        // whitespace to its old length, so a write that fails partway, such
-        // as on a full disk, can put the old record back in the space it had.
-        // A truncated or half-written lease would count as one core and no
-        // memory while its test still runs.
-        record.resize(record.len().max(previous.len()), b' ');
-        overwrite(&self.path, &record).or_else(|error| {
-            let _ = overwrite(&self.path, &previous)
-                .and_then(|()| File::options().write(true).open(&self.path))
-                .and_then(|file| file.set_len(previous.len() as u64));
-            Err(error).wrap_err_with(|| format!("failed to write {}", self.path.display()))
+        let written = charge
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&staged, cpu.to_string()))
+            .and_then(|()| std::fs::rename(&staged, &charge));
+        written.or_else(|error| {
+            let _ = std::fs::remove_file(&staged);
+            let _ = std::fs::remove_file(&charge);
+            Err(error).wrap_err_with(|| format!("failed to write {}", charge.display()))
         })
     }
 
@@ -497,6 +485,11 @@ impl Drop for Permit {
         // Unlocking and closing makes the lease stale to anyone scanning,
         // which is exactly what it is: its holder has finished. The worst a
         // concurrent scan does is remove it first.
+        // The charge goes first: a scan that still finds the lease then
+        // counts all it was admitted for, never a charge left by nobody.
+        if self.granted_cpu.is_some() {
+            remove_charge(&self.path);
+        }
         drop(self.lock.take());
         let _ = std::fs::remove_file(&self.path);
     }
@@ -2420,7 +2413,7 @@ impl Pool {
             return Ok(0);
         }
         let mut events = Vec::new();
-        let demand = {
+        let mut scan = || -> Result<u64> {
             let mut registrar = fslock::LockFile::open(&scope.join(POOL_LOCK))?;
             registrar.lock()?;
             let leases = scope.join(LEASES_DIR);
@@ -2438,11 +2431,13 @@ impl Pool {
             } else {
                 0
             };
-            held.saturating_add(waiting)
+            Ok(held.saturating_add(waiting))
         };
-        // Written once the registrar lock is released, as admission does.
+        let demand = scan();
+        // Written once the registrar lock is released, as admission does, and
+        // even when the scan failed: a wait it reclaimed is gone from disk.
         self.write_decisions(events);
-        Ok(demand)
+        demand
     }
 
     pub(crate) fn reserve(&self, cpus: Option<u64>, memory_bytes: Option<u64>) -> Result<Permit> {
@@ -3763,7 +3758,10 @@ fn scheduler_snapshot(
                 .and_then(|t| t.elapsed().ok())
                 .map(|d| d.as_secs());
             let record = if kind == "lease" {
-                serde_json::from_slice::<Lease>(&bytes).ok().map(|l| {
+                serde_json::from_slice::<Lease>(&bytes).ok().map(|mut l| {
+                    if let Some(name) = path.file_name() {
+                        apply_charge(&mut l, &dir.join(CHARGES_DIR).join(name));
+                    }
                     (
                         l.resources(),
                         l.name,
@@ -4298,10 +4296,52 @@ fn raise_measurement(current: TestMeasurement, incoming: TestMeasurement) -> Tes
     }
 }
 
-/// Write `bytes` over the start of `path` without truncating it.
-fn overwrite(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    File::options().write(true).open(path)?.write_all(bytes)
+/// Where the charge of the lease at `lease` is kept, and where a new one is
+/// written before it replaces it.
+fn charge_paths(lease: &Path) -> Option<(PathBuf, PathBuf)> {
+    let name = lease.file_name()?.to_str()?;
+    let charges = lease.parent()?.parent()?.join(CHARGES_DIR);
+    Some((charges.join(name), charges.join(format!("{name}.new"))))
+}
+
+fn remove_charge(lease: &Path) {
+    if let Some((charge, staged)) = charge_paths(lease) {
+        let _ = std::fs::remove_file(staged);
+        let _ = std::fs::remove_file(charge);
+    }
+}
+
+/// Charge `lease` for the cores in the charge file at `charge`, and for the
+/// memory it was admitted with. A missing or unreadable charge leaves the
+/// lease at what it was admitted for, and no charge goes past that.
+fn apply_charge(lease: &mut Lease, charge: &Path) {
+    let Some(granted) = lease.cpu else {
+        return;
+    };
+    let Some(cpu) = std::fs::read_to_string(charge)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+    else {
+        return;
+    };
+    let cpu = cpu.clamp(1, granted.max(1));
+    let memory_permits = match lease.memory_bytes {
+        Some(memory) if lease.bytes_per_permit > 0 => memory.div_ceil(lease.bytes_per_permit),
+        _ => 0,
+    };
+    lease.cpu = Some(cpu);
+    lease.weight = cpu.max(memory_permits);
+}
+
+/// The leases in `leases` that have a charge file beside them.
+fn charged_leases(leases: &Path) -> std::collections::HashSet<std::ffi::OsString> {
+    leases
+        .parent()
+        .and_then(|scope| std::fs::read_dir(scope.join(CHARGES_DIR)).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        .collect()
 }
 
 /// Queue entries have the same kernel-owned lifetime as leases. A crashed or
@@ -4371,14 +4411,21 @@ fn read_waiter(path: &Path) -> Result<Option<Waiting>> {
 /// The live lease weights, reclaiming any lease whose holder has died.
 fn scan_leases(leases: &Path) -> Result<Vec<Lease>> {
     let mut live = Vec::new();
+    let charged = charged_leases(leases);
     for entry in std::fs::read_dir(leases)? {
-        let path = entry?.path();
+        let entry = entry?;
+        let path = entry.path();
+        let charge = charged
+            .contains(&entry.file_name())
+            .then(|| leases.with_file_name(CHARGES_DIR).join(entry.file_name()));
         let mut lock = fslock::LockFile::open(&path)?;
         if lock.try_lock()? {
             // Nobody holds it: the process that created it is gone. Closed
             // before the removal, because Windows will not delete a file that
-            // is still open anywhere.
+            // is still open anywhere. Its charge goes first, so none is left
+            // without a lease.
             drop(lock);
+            remove_charge(&path);
             let _ = std::fs::remove_file(&path);
             continue;
         }
@@ -4403,6 +4450,9 @@ fn scan_leases(leases: &Path) -> Result<Vec<Lease>> {
                     bytes_per_permit: 0,
                 },
                 |mut lease| {
+                    if let Some(charge) = &charge {
+                        apply_charge(&mut lease, charge);
+                    }
                     lease.weight = lease.weight.max(1);
                     lease
                 },

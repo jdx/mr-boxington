@@ -6049,15 +6049,89 @@ fn a_runs_demand_counts_its_tests_and_nothing_else() {
     assert_eq!(slice.demand().unwrap(), 1);
 }
 
+/// The charge of `permit`'s lease, where `charge_cpu` keeps it.
+fn charge_file(permit: &Permit) -> PathBuf {
+    charge_paths(&permit.path).unwrap().0
+}
+
+/// What the one live lease in `dir` counts for: cores, memory and weight.
+fn counted(dir: &Path) -> (Option<u64>, Option<u64>, u64) {
+    let live = scan_leases(&dir.join(LEASES_DIR)).unwrap();
+    assert_eq!(live.len(), 1);
+    (live[0].cpu, live[0].memory_bytes, live[0].weight)
+}
+
 #[test]
-fn a_charge_that_shrinks_the_record_leaves_it_readable() {
+fn a_charge_leaves_the_lease_record_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool_at(dir.path(), 16, 0);
     let permit = pool.reserve(Some(12), None).unwrap();
-    let before = std::fs::read(&permit.path).unwrap().len();
+    let before = std::fs::read(&permit.path).unwrap();
     permit.charge_cpu(1).unwrap();
-    let after = std::fs::read(&permit.path).unwrap();
-    assert_eq!(after.len(), before, "padded to the old length");
-    let lease: Lease = serde_json::from_slice(&after).unwrap();
-    assert_eq!(lease.cpu, Some(1));
+    assert_eq!(std::fs::read(&permit.path).unwrap(), before);
+    assert_eq!(counted(dir.path()).0, Some(1));
+}
+
+#[test]
+fn a_charge_that_cannot_be_written_counts_the_full_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = pool.reserve(Some(4), Some(3 * 1024)).unwrap();
+    permit.charge_cpu(1).unwrap();
+    assert_eq!(counted(dir.path()), (Some(1), Some(3 * 1024), 3));
+    // The new charge cannot be staged, and the old one is taken away.
+    std::fs::create_dir(charge_paths(&permit.path).unwrap().1).unwrap();
+    assert!(permit.charge_cpu(2).is_err());
+    assert_eq!(counted(dir.path()), (Some(4), Some(3 * 1024), 4));
+}
+
+#[test]
+fn a_charge_that_can_be_neither_written_nor_removed_counts_the_full_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = pool.reserve(Some(4), Some(3 * 1024)).unwrap();
+    // Nothing can be renamed over a directory that holds a file, nor can it
+    // be removed as one.
+    let charge = charge_file(&permit);
+    std::fs::create_dir_all(charge.join("in-the-way")).unwrap();
+    assert!(permit.charge_cpu(1).is_err());
+    assert!(charge.is_dir());
+    assert_eq!(counted(dir.path()), (Some(4), Some(3 * 1024), 4));
+}
+
+#[test]
+fn a_charge_that_cannot_be_read_counts_the_full_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = pool.reserve(Some(4), Some(1024)).unwrap();
+    permit.charge_cpu(1).unwrap();
+    let charge = charge_file(&permit);
+    for (written, cpu) in [("half a", 4), ("", 4), ("100", 4), ("0", 1), ("2\n", 2)] {
+        std::fs::write(&charge, written).unwrap();
+        assert_eq!(counted(dir.path()).0, Some(cpu), "{written:?}");
+    }
+}
+
+#[test]
+fn a_charge_goes_with_its_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let permit = pool.reserve(Some(4), None).unwrap();
+    permit.charge_cpu(1).unwrap();
+    let charge = charge_file(&permit);
+    drop(permit);
+    assert!(!charge.exists());
+
+    // A dead holder's lease and the charge it left.
+    let dead = dir.path().join(LEASES_DIR).join("dead");
+    std::fs::write(&dead, b"{}").unwrap();
+    let left = dir.path().join(CHARGES_DIR).join("dead");
+    std::fs::write(&left, b"1").unwrap();
+    assert!(
+        scan_leases(&dir.path().join(LEASES_DIR))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!dead.exists());
+    assert!(!left.exists());
 }
