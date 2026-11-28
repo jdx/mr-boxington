@@ -1121,6 +1121,51 @@ mod tests {
     }
 
     #[test]
+    fn a_runs_demand_records_the_waits_it_reclaims() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool(dir.path(), 4);
+        let slice = pool.within_reservation(dir.path().join("run"), 4, None);
+        let waiters = dir.path().join("run").join(WAITERS_DIR);
+        std::fs::create_dir_all(&waiters).unwrap();
+        let path = waiters.join("dead");
+        std::fs::write(&path, serde_json::to_vec(&record(1, 2)).unwrap()).unwrap();
+
+        assert_eq!(slice.demand().unwrap(), 0);
+        assert!(!path.exists());
+        let events = events(dir.path());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "abandoned");
+    }
+
+    #[test]
+    fn a_runs_demand_that_fails_still_records_the_waits_it_reclaimed() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::super::FAIL_AFTER_RECLAIM.with(|fail| fail.set(false));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool(dir.path(), 4);
+        let slice = pool.within_reservation(dir.path().join("run"), 4, None);
+        let waiters = dir.path().join("run").join(WAITERS_DIR);
+        std::fs::create_dir_all(&waiters).unwrap();
+        let path = waiters.join("dead");
+        std::fs::write(&path, serde_json::to_vec(&record(1, 2)).unwrap()).unwrap();
+
+        let _reset = Reset;
+        super::super::FAIL_AFTER_RECLAIM.with(|fail| fail.set(true));
+        assert!(slice.demand().is_err());
+        assert!(
+            !path.exists(),
+            "the wait was reclaimed before the scan failed"
+        );
+        let events = events(dir.path());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "abandoned");
+    }
+
+    #[test]
     fn abandoned_long_waits_count_time_since_first_arrival() {
         let dir = tempfile::tempdir().unwrap();
         let mut pool = pool(dir.path(), 4);

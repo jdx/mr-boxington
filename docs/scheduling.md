@@ -399,6 +399,25 @@ mbx measures CPU and memory on Unix only. On Windows, a Cargo test binary asks
 for its stated thread count or half the pool; an unmeasured nextest test asks
 for one core and, when memory scheduling is on, two default memory shares.
 
+On Linux, a running test gives back cores it is not using. Every second, mbx
+measures the CPU time of the test binary and every process it starts. It
+charges the test's permit for the most cores the test kept busy in any second
+of the last five, at least one, and the cores it gives up go to other builds
+and tests. When the test needs more again, its charge rises at once, up to
+what it was admitted for. The charge is bookkeeping, not a limit, so a test is
+never slowed down. When it takes cores back that another build was admitted
+into, the machine is briefly busier than the pool allows. If mbx stops
+updating a lower charge, for example because it can no longer write it, the
+test counts for all it was admitted for again within ten seconds. On other platforms,
+a test keeps the cores it was admitted for until it exits.
+
+A Cargo test binary that waits ten seconds for permits says so on stderr and
+names what holds the pool:
+
+```text
+mbx: this test binary has waited 10s for scheduler capacity; held by app [test] (8 cores), 2 reservations (4 cores)
+```
+
 History is kept per Git repository, package, and test binary. Worktrees of one
 repository share it; separate clones and unrelated projects do not. Outside
 Git, projects that share a package and test name share history. A run with a
@@ -422,7 +441,11 @@ so mbx holds the run's cores there: the number of tests nextest runs at once
 times the cores a test in the run's first binary has used, never more than the
 pool. The tests then draw from that reservation, not from the machine, so a
 busy host never counts toward `slow-timeout` or `terminate-after`. If the pool
-is busy, mbx says on stderr that the run is waiting. When the reservation is
+is busy, mbx says on stderr that the run is waiting and names what holds the
+pool. On Linux, the reservation follows what the run's tests hold and wait
+for. Once fewer tests are left than nextest runs at once, the cores the
+finished ones held go back to the machine after five seconds. They are not
+given back before the first test starts. When the reservation is
 smaller than the run's demand, because the pool is smaller than
 `--test-threads` times a test's cores, tests wait for one another's cores and
 that wait does count. Lower `--test-threads` to match. The reservation is
@@ -434,7 +457,8 @@ first, still waits for its own permits. nextest starts that test's clock when
 it starts mbx's runner and offers no way to pause it, so the wait counts as
 test time. The test can be reported as SLOW, and with `terminate-after` it can
 be killed before it starts. After one second of waiting, mbx writes a note to
-the test's stderr, which nextest shows beside the report. In that case, leave
+the test's stderr naming what holds the pool, which nextest shows beside the
+report. In that case, leave
 room in `terminate-after`, or lower nextest's `--test-threads`.
 
 Builds a test starts, such as trybuild or compile-fail suites, are charged to

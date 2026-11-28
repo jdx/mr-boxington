@@ -5963,3 +5963,251 @@ fn new_priority_domains_prune_old_hints_without_removing_fresh_ones() {
     assert!(new.domain_priority_wait_is_fresh());
     assert!(unrelated.exists());
 }
+
+#[test]
+fn a_charged_permit_gives_cores_back_and_takes_them_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let test = pool.reserve(Some(6), None).unwrap();
+    assert_eq!(test.granted_cpu(), Some(6));
+    assert!(
+        pool.try_admit(4, None).unwrap().is_none(),
+        "6 of 8 are held"
+    );
+
+    test.charge_cpu(2).unwrap();
+    let other = pool.try_admit(4, None).unwrap();
+    assert!(other.is_some(), "the 4 cores given back are free");
+
+    test.charge_cpu(100).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    let mut cores: Vec<_> = live.iter().map(|lease| lease.resources().cpu).collect();
+    cores.sort_unstable();
+    assert_eq!(cores, [4, 6], "never past the grant, and still held");
+
+    test.charge_cpu(0).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    assert!(live.iter().any(|lease| lease.cpu == Some(1)));
+}
+
+#[test]
+fn a_charged_permit_keeps_its_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let test = pool.reserve(Some(4), Some(3 * 1024)).unwrap();
+    test.charge_cpu(1).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].cpu, Some(1));
+    assert_eq!(live[0].memory_bytes, Some(3 * 1024));
+    assert_eq!(live[0].weight, 3, "the memory still costs three permits");
+}
+
+#[test]
+fn a_waiters_record_cannot_be_charged() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let record = pool.lock_record(dir.path(), b"{}").unwrap();
+    assert!(record.charge_cpu(1).is_err());
+}
+
+#[test]
+fn holders_are_named_and_counted_busiest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 16, 0);
+    let _first = pool.reserve(Some(1), None).unwrap();
+    let _second = pool.reserve(Some(1), None).unwrap();
+    let _suite = pool.admit(&Demand::test("suite", Some(3))).unwrap();
+    assert_eq!(
+        pool.holders().unwrap(),
+        [
+            Holder {
+                name: Some("suite [test, 3 threads]".into()),
+                cpu: 3,
+                leases: 1,
+            },
+            Holder {
+                name: None,
+                cpu: 2,
+                leases: 2,
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_runs_demand_counts_its_tests_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 16, 0);
+    let slice = pool.within_reservation(dir.path().join("run"), 4, None);
+    assert_eq!(slice.demand().unwrap(), 0, "no test has started");
+
+    let _machine = pool.reserve(Some(5), None).unwrap();
+    let test = slice.reserve(Some(3), None).unwrap();
+    assert_eq!(slice.demand().unwrap(), 3);
+    test.charge_cpu(1).unwrap();
+    assert_eq!(slice.demand().unwrap(), 1);
+}
+
+/// The charge of `permit`'s lease, where `charge_cpu` keeps it.
+fn charge_file(permit: &Permit) -> PathBuf {
+    charge_paths(&permit.path).unwrap().0
+}
+
+/// What the one live lease in `dir` counts for: cores, memory and weight.
+fn counted(dir: &Path) -> (Option<u64>, Option<u64>, u64) {
+    let live = scan_leases(&dir.join(LEASES_DIR)).unwrap();
+    assert_eq!(live.len(), 1);
+    (live[0].cpu, live[0].memory_bytes, live[0].weight)
+}
+
+#[test]
+fn a_charge_leaves_the_lease_record_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 16, 0);
+    let permit = pool.reserve(Some(12), None).unwrap();
+    let before = std::fs::read(&permit.path).unwrap();
+    permit.charge_cpu(1).unwrap();
+    assert_eq!(std::fs::read(&permit.path).unwrap(), before);
+    assert_eq!(counted(dir.path()).0, Some(1));
+}
+
+#[test]
+fn a_charge_that_cannot_be_written_counts_the_full_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = pool.reserve(Some(4), Some(3 * 1024)).unwrap();
+    permit.charge_cpu(1).unwrap();
+    assert_eq!(counted(dir.path()), (Some(1), Some(3 * 1024), 3));
+    // The new charge cannot be staged, and the old one is taken away.
+    std::fs::create_dir(charge_paths(&permit.path).unwrap().1).unwrap();
+    assert!(permit.charge_cpu(2).is_err());
+    assert_eq!(counted(dir.path()), (Some(4), Some(3 * 1024), 4));
+}
+
+#[test]
+fn a_charge_that_can_be_neither_written_nor_removed_counts_the_full_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = pool.reserve(Some(4), Some(3 * 1024)).unwrap();
+    // Nothing can be renamed over a directory that holds a file, nor can it
+    // be removed as one.
+    let charge = charge_file(&permit);
+    std::fs::create_dir_all(charge.join("in-the-way")).unwrap();
+    assert!(permit.charge_cpu(1).is_err());
+    assert!(charge.is_dir());
+    assert_eq!(counted(dir.path()), (Some(4), Some(3 * 1024), 4));
+}
+
+#[test]
+fn a_charge_that_cannot_be_read_counts_the_full_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = pool.reserve(Some(4), Some(1024)).unwrap();
+    permit.charge_cpu(1).unwrap();
+    let charge = charge_file(&permit);
+    for (written, cpu) in [("half a", 4), ("", 4), ("100", 4), ("0", 1), ("2\n", 2)] {
+        std::fs::write(&charge, written).unwrap();
+        assert_eq!(counted(dir.path()).0, Some(cpu), "{written:?}");
+    }
+}
+
+/// Date the charge of `permit` `age` ago, as if its follower last wrote it
+/// then.
+fn age_charge(permit: &Permit, age: Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(charge_file(permit))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+}
+
+#[test]
+fn a_charge_that_is_not_renewed_lapses_to_the_full_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = pool.reserve(Some(4), Some(1024)).unwrap();
+    permit.charge_cpu(1).unwrap();
+    age_charge(&permit, CHARGE_LAPSE - CHARGE_SKEW - Duration::from_secs(1));
+    assert_eq!(counted(dir.path()).0, Some(1), "still renewed in time");
+    age_charge(&permit, CHARGE_LAPSE - CHARGE_SKEW + Duration::from_secs(1));
+    assert_eq!(counted(dir.path()), (Some(4), Some(1024), 4));
+    // A charge dated ahead of the clock counts only within the skew, so it
+    // cannot outlast the lapse either.
+    let date_ahead = |ahead| {
+        std::fs::File::options()
+            .write(true)
+            .open(charge_file(&permit))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + ahead)
+            .unwrap();
+    };
+    date_ahead(CHARGE_SKEW / 2);
+    assert_eq!(counted(dir.path()).0, Some(1));
+    date_ahead(CHARGE_SKEW + Duration::from_secs(1));
+    assert_eq!(counted(dir.path()).0, Some(4));
+}
+
+#[test]
+fn a_charge_at_the_full_grant_leaves_no_charge_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let permit = pool.reserve(Some(4), None).unwrap();
+    permit.charge_cpu(1).unwrap();
+    permit.charge_cpu(4).unwrap();
+    assert!(!charge_file(&permit).exists());
+    assert_eq!(counted(dir.path()).0, Some(4));
+}
+
+/// A reduced charge that can be neither replaced nor removed stays readable
+/// and counts until it lapses, and then the full grant does.
+#[cfg(unix)]
+#[test]
+fn a_stranded_charge_lapses_to_the_full_grant() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // SAFETY: `geteuid` only reads the caller's identity.
+    if unsafe { libc::geteuid() } == 0 {
+        // Root writes into a directory whatever its permissions.
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let permit = pool.reserve(Some(4), Some(1024)).unwrap();
+    permit.charge_cpu(1).unwrap();
+    let charges = dir.path().join(CHARGES_DIR);
+    std::fs::set_permissions(&charges, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let raised = permit.charge_cpu(3);
+    let rewritten = std::fs::read_to_string(charge_file(&permit));
+    age_charge(&permit, CHARGE_LAPSE + Duration::from_secs(2));
+    let lapsed = counted(dir.path());
+    std::fs::set_permissions(&charges, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(raised.is_err());
+    assert_eq!(rewritten.unwrap(), "1", "the old charge is still there");
+    assert_eq!(lapsed, (Some(4), Some(1024), 4));
+}
+
+#[test]
+fn a_charge_goes_with_its_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let permit = pool.reserve(Some(4), None).unwrap();
+    permit.charge_cpu(1).unwrap();
+    let charge = charge_file(&permit);
+    drop(permit);
+    assert!(!charge.exists());
+
+    // A dead holder's lease and the charge it left.
+    let dead = dir.path().join(LEASES_DIR).join("dead");
+    std::fs::write(&dead, b"{}").unwrap();
+    let left = dir.path().join(CHARGES_DIR).join("dead");
+    std::fs::write(&left, b"1").unwrap();
+    assert!(
+        scan_leases(&dir.path().join(LEASES_DIR))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!dead.exists());
+    assert!(!left.exists());
+}

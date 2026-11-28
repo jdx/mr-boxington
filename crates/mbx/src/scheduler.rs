@@ -67,6 +67,18 @@ const SCHEDULER_DIR: &str = "scheduler";
 /// Subdirectory holding one locked lease file per admitted compilation.
 const LEASES_DIR: &str = "leases";
 const WAITERS_DIR: &str = "waiters";
+/// Subdirectory holding what each running test's lease is charged for now,
+/// one file per lease, named after it. Kept out of `leases`, where a file
+/// nobody holds a lock on is a dead holder's lease.
+const CHARGES_DIR: &str = "charges";
+/// How long a charge counts without being written again. Its follower writes
+/// it every second, so one it can no longer write -- a failed write, a stuck
+/// or dead follower -- lapses, and the lease counts its full grant again.
+const CHARGE_LAPSE: Duration = Duration::from_secs(10);
+/// How far ahead of the clock a charge may be dated and still count, for a
+/// file system whose clock runs a little ahead. A charge counts for at most
+/// `CHARGE_LAPSE` after it was written, however it is dated within this.
+const CHARGE_SKEW: Duration = Duration::from_secs(1);
 /// Subdirectory holding one locked flight file per compiling invocation.
 const INFLIGHT_DIR: &str = "inflight";
 /// Registrar lock serializing admission scans.
@@ -417,9 +429,65 @@ pub(crate) struct Permit {
     path: PathBuf,
     /// The build whose permit this is, when children should be told so.
     held_for_build: Option<String>,
+    /// The cores this permit was admitted for; `None` for a waiter's record.
+    granted_cpu: Option<u64>,
+}
+
+/// Leases of one name, and the cores they are charged for together.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Holder {
+    /// The demand's name, or `None` for a reservation, which has none.
+    pub(crate) name: Option<String>,
+    pub(crate) cpu: u64,
+    pub(crate) leases: usize,
 }
 
 impl Permit {
+    /// The cores this permit was admitted for, which `charge_cpu` never
+    /// exceeds.
+    pub(crate) fn granted_cpu(&self) -> Option<u64> {
+        self.granted_cpu
+    }
+
+    /// Charge this permit for `cpu` cores from now on, at least one and never
+    /// more than it was admitted for. Its memory charge stays as admitted.
+    ///
+    /// A running test that keeps fewer cores busy than it was admitted for
+    /// gives the rest back this way, and takes them again when it needs them.
+    /// The lease record is never rewritten: the charge goes in a file of its
+    /// own, replaced whole by a rename, so a scan reads either the old charge
+    /// or the new one. A charge below the grant lapses unless it is written
+    /// again within `CHARGE_LAPSE`, so one that can no longer be written gives
+    /// way to the full grant. When the charge cannot be written, it is also
+    /// removed, which restores the full grant at once.
+    pub(crate) fn charge_cpu(&self, cpu: u64) -> Result<()> {
+        let granted = self
+            .granted_cpu
+            .ok_or_else(|| eyre::eyre!("only an admitted permit can be charged"))?;
+        let cpu = cpu.clamp(1, granted.max(1));
+        let (charge, staged) = charge_paths(&self.path)
+            .ok_or_else(|| eyre::eyre!("{} is not in a pool", self.path.display()))?;
+        if cpu == granted.max(1) {
+            // No charge is the full grant.
+            return match std::fs::remove_file(&charge) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    Err(error).wrap_err_with(|| format!("failed to remove {}", charge.display()))
+                }
+                _ => Ok(()),
+            };
+        }
+        let written = charge
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&staged, cpu.to_string()))
+            .and_then(|()| std::fs::rename(&staged, &charge));
+        written.or_else(|error| {
+            let _ = std::fs::remove_file(&staged);
+            let _ = std::fs::remove_file(&charge);
+            Err(error).wrap_err_with(|| format!("failed to write {}", charge.display()))
+        })
+    }
+
     /// Tell a compiler this permit pays for that it need not ask for another.
     /// A wrapper such as `cargo-llvm-cov` can run a second `mbx-rustc` beneath
     /// it; that process does the same work, so it must not wait for a slot
@@ -436,6 +504,11 @@ impl Drop for Permit {
         // Unlocking and closing makes the lease stale to anyone scanning,
         // which is exactly what it is: its holder has finished. The worst a
         // concurrent scan does is remove it first.
+        // The charge goes first: a scan that still finds the lease then
+        // counts all it was admitted for, never a charge left by nobody.
+        if self.granted_cpu.is_some() {
+            remove_charge(&self.path);
+        }
         drop(self.lock.take());
         let _ = std::fs::remove_file(&self.path);
     }
@@ -2058,6 +2131,32 @@ impl Pool {
         }
     }
 
+    /// Who holds this pool's capacity, the most cores first, with every lease
+    /// of one name counted together.
+    pub(crate) fn holders(&self) -> Result<Vec<Holder>> {
+        let mut registrar = fslock::LockFile::open(&self.scope_dir().join(POOL_LOCK))?;
+        registrar.lock()?;
+        let live = scan_leases(&self.scope_dir().join(LEASES_DIR))?;
+        drop(registrar);
+        let mut holders: Vec<Holder> = Vec::new();
+        for lease in live {
+            let cpu = lease.resources().cpu;
+            match holders.iter_mut().find(|holder| holder.name == lease.name) {
+                Some(holder) => {
+                    holder.cpu = holder.cpu.saturating_add(cpu);
+                    holder.leases += 1;
+                }
+                None => holders.push(Holder {
+                    name: lease.name,
+                    cpu,
+                    leases: 1,
+                }),
+            }
+        }
+        holders.sort_by(|a, b| b.cpu.cmp(&a.cpu).then_with(|| a.name.cmp(&b.name)));
+        Ok(holders)
+    }
+
     /// Rewrite the lease this process was last granted to say its compiler
     /// now sits in `cgroup`, after compiler supervision moved it there, or,
     /// with `None` once that compiler is done, back where it was granted:
@@ -2318,6 +2417,46 @@ impl Pool {
 
     fn scope_dir(&self) -> &Path {
         self.scope.as_deref().unwrap_or(&self.dir)
+    }
+
+    /// The cores this pool is charging its holders for, plus what its
+    /// waiters ask for. A nextest run's reservation is such a pool, and this
+    /// is how much of the reservation its tests are using or want.
+    ///
+    /// Like an admission scan, this reclaims what dead holders and waiters
+    /// left and records the waits they abandoned.
+    pub(crate) fn demand(&self) -> Result<u64> {
+        let scope = self.scope_dir();
+        // Made by the first admission; until then nothing holds or waits.
+        if !scope.is_dir() {
+            return Ok(0);
+        }
+        let mut events = Vec::new();
+        let mut scan = || -> Result<u64> {
+            let mut registrar = fslock::LockFile::open(&scope.join(POOL_LOCK))?;
+            registrar.lock()?;
+            let leases = scope.join(LEASES_DIR);
+            let held = if leases.is_dir() {
+                scope_used(scan_leases(&leases)?.iter()).cpu
+            } else {
+                0
+            };
+            let waiters = scope.join(WAITERS_DIR);
+            let waiting = if waiters.is_dir() {
+                scan_waiters_logged(&waiters, Some(self), &mut events)?
+                    .iter()
+                    .map(|waiter| waiter.resources().cpu)
+                    .fold(0, u64::saturating_add)
+            } else {
+                0
+            };
+            Ok(held.saturating_add(waiting))
+        };
+        let demand = scan();
+        // Written once the registrar lock is released, as admission does, and
+        // even when the scan failed: a wait it reclaimed is gone from disk.
+        self.write_decisions(events);
+        demand
     }
 
     pub(crate) fn reserve(&self, cpus: Option<u64>, memory_bytes: Option<u64>) -> Result<Permit> {
@@ -2839,7 +2978,8 @@ impl Pool {
             bytes_per_permit: self.bytes_per_permit,
             written: Some(crate::util::Stamp::now()),
         })?;
-        let permit = self.lock_record(leases, &lease)?;
+        let mut permit = self.lock_record(leases, &lease)?;
+        permit.granted_cpu = Some(resources.cpu);
         LAST_GRANT
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -2873,6 +3013,7 @@ impl Pool {
                         lock: Some(lock),
                         path,
                         held_for_build: None,
+                        granted_cpu: None,
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -3636,7 +3777,10 @@ fn scheduler_snapshot(
                 .and_then(|t| t.elapsed().ok())
                 .map(|d| d.as_secs());
             let record = if kind == "lease" {
-                serde_json::from_slice::<Lease>(&bytes).ok().map(|l| {
+                serde_json::from_slice::<Lease>(&bytes).ok().map(|mut l| {
+                    if let Some(name) = path.file_name() {
+                        apply_charge(&mut l, &dir.join(CHARGES_DIR).join(name));
+                    }
                     (
                         l.resources(),
                         l.name,
@@ -4171,11 +4315,79 @@ fn raise_measurement(current: TestMeasurement, incoming: TestMeasurement) -> Tes
     }
 }
 
+/// Where the charge of the lease at `lease` is kept, and where a new one is
+/// written before it replaces it.
+fn charge_paths(lease: &Path) -> Option<(PathBuf, PathBuf)> {
+    let name = lease.file_name()?.to_str()?;
+    let charges = lease.parent()?.parent()?.join(CHARGES_DIR);
+    Some((charges.join(name), charges.join(format!("{name}.new"))))
+}
+
+fn remove_charge(lease: &Path) {
+    if let Some((charge, staged)) = charge_paths(lease) {
+        let _ = std::fs::remove_file(staged);
+        let _ = std::fs::remove_file(charge);
+    }
+}
+
+/// Charge `lease` for the cores in the charge file at `charge`, and for the
+/// memory it was admitted with. A missing, unreadable or lapsed charge leaves
+/// the lease at what it was admitted for, and no charge goes past that.
+fn apply_charge(lease: &mut Lease, charge: &Path) {
+    let Some(granted) = lease.cpu else {
+        return;
+    };
+    let written = std::fs::metadata(charge).and_then(|metadata| metadata.modified());
+    // A charge dated further ahead than the skew, as after the clock is set
+    // back, lapses too, rather than counting until the clock catches up.
+    let current =
+        written.is_ok_and(
+            |written| match std::time::SystemTime::now().duration_since(written) {
+                Ok(behind) => behind <= CHARGE_LAPSE - CHARGE_SKEW,
+                Err(ahead) => ahead.duration() <= CHARGE_SKEW,
+            },
+        );
+    if !current {
+        return;
+    }
+    let Some(cpu) = std::fs::read_to_string(charge)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+    else {
+        return;
+    };
+    let cpu = cpu.clamp(1, granted.max(1));
+    let memory_permits = match lease.memory_bytes {
+        Some(memory) if lease.bytes_per_permit > 0 => memory.div_ceil(lease.bytes_per_permit),
+        _ => 0,
+    };
+    lease.cpu = Some(cpu);
+    lease.weight = cpu.max(memory_permits);
+}
+
+/// The leases in `leases` that have a charge file beside them.
+fn charged_leases(leases: &Path) -> std::collections::HashSet<std::ffi::OsString> {
+    leases
+        .parent()
+        .and_then(|scope| std::fs::read_dir(scope.join(CHARGES_DIR)).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        .collect()
+}
+
 /// Queue entries have the same kernel-owned lifetime as leases. A crashed or
 /// cancelled waiter cannot leave a permanent head-of-line blocker.
 #[cfg(test)]
 fn scan_waiters(directory: &Path) -> Result<Vec<Waiting>> {
     scan_waiters_logged(directory, None, &mut Vec::new())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fails a waiter scan once it has reclaimed a dead waiter, as an
+    /// unreadable record found later in the same scan would.
+    static FAIL_AFTER_RECLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn scan_waiters_logged(
@@ -4197,6 +4409,10 @@ fn scan_waiters_logged(
             }
             drop(lock);
             let _ = std::fs::remove_file(&path);
+            #[cfg(test)]
+            if FAIL_AFTER_RECLAIM.with(std::cell::Cell::get) {
+                eyre::bail!("a waiter scan failed after reclaiming a wait");
+            }
         } else if let Some(mut record) = read_waiter(&path)? {
             if pool.is_some_and(|pool| pool.events) && record.first_arrival_ms.is_none() {
                 record.first_arrival_ms = waiter_mtime_ms(&path);
@@ -4238,14 +4454,21 @@ fn read_waiter(path: &Path) -> Result<Option<Waiting>> {
 /// The live lease weights, reclaiming any lease whose holder has died.
 fn scan_leases(leases: &Path) -> Result<Vec<Lease>> {
     let mut live = Vec::new();
+    let charged = charged_leases(leases);
     for entry in std::fs::read_dir(leases)? {
-        let path = entry?.path();
+        let entry = entry?;
+        let path = entry.path();
+        let charge = charged
+            .contains(&entry.file_name())
+            .then(|| leases.with_file_name(CHARGES_DIR).join(entry.file_name()));
         let mut lock = fslock::LockFile::open(&path)?;
         if lock.try_lock()? {
             // Nobody holds it: the process that created it is gone. Closed
             // before the removal, because Windows will not delete a file that
-            // is still open anywhere.
+            // is still open anywhere. Its charge goes first, so none is left
+            // without a lease.
             drop(lock);
+            remove_charge(&path);
             let _ = std::fs::remove_file(&path);
             continue;
         }
@@ -4270,6 +4493,9 @@ fn scan_leases(leases: &Path) -> Result<Vec<Lease>> {
                     bytes_per_permit: 0,
                 },
                 |mut lease| {
+                    if let Some(charge) = &charge {
+                        apply_charge(&mut lease, charge);
+                    }
                     lease.weight = lease.weight.max(1);
                     lease
                 },
