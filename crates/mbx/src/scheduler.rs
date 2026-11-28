@@ -417,9 +417,60 @@ pub(crate) struct Permit {
     path: PathBuf,
     /// The build whose permit this is, when children should be told so.
     held_for_build: Option<String>,
+    /// The cores this permit was admitted for; `None` for a waiter's record.
+    granted_cpu: Option<u64>,
+}
+
+/// Leases of one name, and the cores they are charged for together.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Holder {
+    /// The demand's name, or `None` for a reservation, which has none.
+    pub(crate) name: Option<String>,
+    pub(crate) cpu: u64,
+    pub(crate) leases: usize,
 }
 
 impl Permit {
+    /// The cores this permit was admitted for, which `charge_cpu` never
+    /// exceeds.
+    pub(crate) fn granted_cpu(&self) -> Option<u64> {
+        self.granted_cpu
+    }
+
+    /// Charge this permit for `cpu` cores from now on, at least one and never
+    /// more than it was admitted for. Its memory charge stays as admitted.
+    ///
+    /// A running test that keeps fewer cores busy than it was admitted for
+    /// gives the rest back this way, and takes them again when it needs them.
+    /// The record is rewritten in place under the registrar lock, which every
+    /// admission scan holds, so no scan reads it half-written. Replacing the
+    /// file instead would leave the holder's lock on a file nobody scans.
+    pub(crate) fn charge_cpu(&self, cpu: u64) -> Result<()> {
+        let granted = self
+            .granted_cpu
+            .ok_or_else(|| eyre::eyre!("only an admitted permit can be charged"))?;
+        let cpu = cpu.clamp(1, granted.max(1));
+        let scope = self
+            .path
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| eyre::eyre!("{} is not in a pool", self.path.display()))?;
+        let mut registrar = fslock::LockFile::open(&scope.join(POOL_LOCK))?;
+        registrar.lock()?;
+        let mut lease: Lease = serde_json::from_slice(
+            &std::fs::read(&self.path)
+                .wrap_err_with(|| format!("failed to read {}", self.path.display()))?,
+        )?;
+        let memory_permits = match lease.memory_bytes {
+            Some(memory) if lease.bytes_per_permit > 0 => memory.div_ceil(lease.bytes_per_permit),
+            _ => 0,
+        };
+        lease.cpu = Some(cpu);
+        lease.weight = cpu.max(memory_permits);
+        std::fs::write(&self.path, serde_json::to_vec(&lease)?)
+            .wrap_err_with(|| format!("failed to write {}", self.path.display()))
+    }
+
     /// Tell a compiler this permit pays for that it need not ask for another.
     /// A wrapper such as `cargo-llvm-cov` can run a second `mbx-rustc` beneath
     /// it; that process does the same work, so it must not wait for a slot
@@ -1900,6 +1951,34 @@ pub(crate) fn record_test_run(demand: &Demand, status: &ExitStatus, cores: Optio
     }
 }
 
+/// The cores the pool under `scope` is charging its holders for, plus what
+/// its waiters ask for. A nextest run's reservation is such a pool, and this
+/// is how much of the reservation its tests are using or want.
+pub(crate) fn scope_demand(scope: &Path) -> Result<u64> {
+    // Made by the first admission; until then nothing holds or waits.
+    if !scope.is_dir() {
+        return Ok(0);
+    }
+    let mut registrar = fslock::LockFile::open(&scope.join(POOL_LOCK))?;
+    registrar.lock()?;
+    let leases = scope.join(LEASES_DIR);
+    let held = if leases.is_dir() {
+        scope_used(scan_leases(&leases)?.iter()).cpu
+    } else {
+        0
+    };
+    let waiters = scope.join(WAITERS_DIR);
+    let waiting = if waiters.is_dir() {
+        scan_waiters_logged(&waiters, None, &mut Vec::new())?
+            .iter()
+            .map(|waiter| waiter.resources().cpu)
+            .fold(0, u64::saturating_add)
+    } else {
+        0
+    };
+    Ok(held.saturating_add(waiting))
+}
+
 /// Cores kept busy on average: CPU time over the wall time it took, to the
 /// nearest whole core and never less than one. The nearest rather than the
 /// next, because a suite that averaged just over one core is a one-core suite
@@ -2056,6 +2135,32 @@ impl Pool {
             clock: crate::pressure::now_ms,
             lease_nonce: next_lease_nonce,
         }
+    }
+
+    /// Who holds this pool's capacity, the most cores first, with every lease
+    /// of one name counted together.
+    pub(crate) fn holders(&self) -> Result<Vec<Holder>> {
+        let mut registrar = fslock::LockFile::open(&self.scope_dir().join(POOL_LOCK))?;
+        registrar.lock()?;
+        let live = scan_leases(&self.scope_dir().join(LEASES_DIR))?;
+        drop(registrar);
+        let mut holders: Vec<Holder> = Vec::new();
+        for lease in live {
+            let cpu = lease.resources().cpu;
+            match holders.iter_mut().find(|holder| holder.name == lease.name) {
+                Some(holder) => {
+                    holder.cpu = holder.cpu.saturating_add(cpu);
+                    holder.leases += 1;
+                }
+                None => holders.push(Holder {
+                    name: lease.name,
+                    cpu,
+                    leases: 1,
+                }),
+            }
+        }
+        holders.sort_by(|a, b| b.cpu.cmp(&a.cpu).then_with(|| a.name.cmp(&b.name)));
+        Ok(holders)
     }
 
     /// Rewrite the lease this process was last granted to say its compiler
@@ -2839,7 +2944,8 @@ impl Pool {
             bytes_per_permit: self.bytes_per_permit,
             written: Some(crate::util::Stamp::now()),
         })?;
-        let permit = self.lock_record(leases, &lease)?;
+        let mut permit = self.lock_record(leases, &lease)?;
+        permit.granted_cpu = Some(resources.cpu);
         LAST_GRANT
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -2873,6 +2979,7 @@ impl Pool {
                         lock: Some(lock),
                         path,
                         held_for_build: None,
+                        granted_cpu: None,
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {

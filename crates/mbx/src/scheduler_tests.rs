@@ -5963,3 +5963,89 @@ fn new_priority_domains_prune_old_hints_without_removing_fresh_ones() {
     assert!(new.domain_priority_wait_is_fresh());
     assert!(unrelated.exists());
 }
+
+#[test]
+fn a_charged_permit_gives_cores_back_and_takes_them_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let test = pool.reserve(Some(6), None).unwrap();
+    assert_eq!(test.granted_cpu(), Some(6));
+    assert!(
+        pool.try_admit(4, None).unwrap().is_none(),
+        "6 of 8 are held"
+    );
+
+    test.charge_cpu(2).unwrap();
+    let other = pool.try_admit(4, None).unwrap();
+    assert!(other.is_some(), "the 4 cores given back are free");
+
+    test.charge_cpu(100).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    let mut cores: Vec<_> = live.iter().map(|lease| lease.resources().cpu).collect();
+    cores.sort_unstable();
+    assert_eq!(cores, [4, 6], "never past the grant, and still held");
+
+    test.charge_cpu(0).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    assert!(live.iter().any(|lease| lease.cpu == Some(1)));
+}
+
+#[test]
+fn a_charged_permit_keeps_its_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 1024);
+    let test = pool.reserve(Some(4), Some(3 * 1024)).unwrap();
+    test.charge_cpu(1).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].cpu, Some(1));
+    assert_eq!(live[0].memory_bytes, Some(3 * 1024));
+    assert_eq!(live[0].weight, 3, "the memory still costs three permits");
+}
+
+#[test]
+fn a_waiters_record_cannot_be_charged() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let record = pool.lock_record(dir.path(), b"{}").unwrap();
+    assert!(record.charge_cpu(1).is_err());
+}
+
+#[test]
+fn holders_are_named_and_counted_busiest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 16, 0);
+    let _first = pool.reserve(Some(1), None).unwrap();
+    let _second = pool.reserve(Some(1), None).unwrap();
+    let _suite = pool.admit(&Demand::test("suite", Some(3))).unwrap();
+    assert_eq!(
+        pool.holders().unwrap(),
+        [
+            Holder {
+                name: Some("suite [test, 3 threads]".into()),
+                cpu: 3,
+                leases: 1,
+            },
+            Holder {
+                name: None,
+                cpu: 2,
+                leases: 2,
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_runs_demand_counts_its_tests_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 16, 0);
+    let scope = dir.path().join("run");
+    assert_eq!(scope_demand(&scope).unwrap(), 0, "no test has started");
+
+    let _machine = pool.reserve(Some(5), None).unwrap();
+    let slice = pool.within_reservation(scope.clone(), 4, None);
+    let test = slice.reserve(Some(3), None).unwrap();
+    assert_eq!(scope_demand(&scope).unwrap(), 3);
+    test.charge_cpu(1).unwrap();
+    assert_eq!(scope_demand(&scope).unwrap(), 1);
+}
