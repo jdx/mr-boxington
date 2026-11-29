@@ -947,9 +947,61 @@ fn sdk_identity_for(root: Option<String>) -> Result<Option<String>> {
         };
         Some(format!("{path} {version} ({build})"))
     };
-    describe().map(Some).ok_or_else(|| {
+    let from_store = || {
+        let root = root.as_deref()?;
+        store_sdk_identity(Path::new(root), Path::new(NIX_STORE))
+    };
+    describe().or_else(from_store).map(Some).ok_or_else(|| {
         eyre::eyre!("the macOS SDK could not be identified, so its links cannot be either")
     })
+}
+
+const NIX_STORE: &str = "/nix/store";
+
+/// Identity of an SDK that `xcrun` cannot describe but that lives in a Nix
+/// store, which is what nixpkgs' `apple-sdk` puts in `SDKROOT`.
+///
+/// A store entry is immutable and its name is derived from everything that
+/// built it, so the entry's path already tells two SDKs apart; the version and
+/// build read from the SDK's own files only make the key legible. Anything
+/// outside the store, or not an SDK at all, is still refused: a path outside
+/// the store can change under an unchanged name.
+fn store_sdk_identity(root: &Path, store: &Path) -> Option<String> {
+    let root = root.canonicalize().ok()?;
+    let store = store.canonicalize().ok()?;
+    // The entry itself, `<store>/<hash>-<name>`, has to be part of the path,
+    // or the store directory would vouch for whatever is put directly in it.
+    let entry = root.strip_prefix(&store).ok()?.components().next()?;
+    if !entry.as_os_str().to_str()?.contains('-') {
+        return None;
+    }
+    let settings = std::fs::read(root.join("SDKSettings.json")).ok()?;
+    let settings: serde_json::Value = serde_json::from_slice(&settings).ok()?;
+    let version = settings.get("Version")?.as_str()?.trim();
+    if version.is_empty() {
+        return None;
+    }
+    let build =
+        std::fs::read_to_string(root.join("System/Library/CoreServices/SystemVersion.plist"))
+            .ok()
+            .and_then(|plist| plist_string(&plist, "ProductBuildVersion"))
+            .unwrap_or_else(|| "build unreported".to_owned());
+    Some(format!("{} {version} ({build})", root.display()))
+}
+
+/// The string value of `key` in an XML property list. Binary plists yield
+/// nothing, which leaves the build out of a key the store path already pins.
+fn plist_string(plist: &str, key: &str) -> Option<String> {
+    let after_key = plist
+        .split_once(&format!("<key>{key}</key>"))?
+        .1
+        .trim_start();
+    let value = after_key
+        .strip_prefix("<string>")?
+        .split_once("</string>")?
+        .0
+        .trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 fn xcrun(arguments: &[&str]) -> Option<String> {

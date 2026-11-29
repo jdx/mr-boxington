@@ -544,6 +544,151 @@ fn the_sdk_identity_follows_sdkroot() {
     );
 }
 
+/// Lay out the parts of an SDK the store fallback reads, the way nixpkgs'
+/// `apple-sdk` does, under `<store>/<entry>/…/MacOSX.sdk`.
+fn store_sdk(store: &Path, entry: &str, plist: Option<&str>) -> PathBuf {
+    let sdk = store
+        .join(entry)
+        .join("Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk");
+    std::fs::create_dir_all(sdk.join("System/Library/CoreServices")).unwrap();
+    std::fs::write(
+        sdk.join("SDKSettings.json"),
+        r#"{"Version":"14.4","CanonicalName":"macosx14.4"}"#,
+    )
+    .unwrap();
+    if let Some(plist) = plist {
+        std::fs::write(
+            sdk.join("System/Library/CoreServices/SystemVersion.plist"),
+            plist,
+        )
+        .unwrap();
+    }
+    sdk
+}
+
+const SYSTEM_VERSION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>ProductBuildVersion</key>
+	<string>23E208</string>
+	<key>ProductVersion</key>
+	<string>14.4</string>
+</dict>
+</plist>"#;
+
+/// nixpkgs' `apple-sdk` is an SDK `xcrun` cannot describe, so it is
+/// identified by its store entry, with the version and build its own files
+/// report.
+#[test]
+fn an_sdk_in_the_nix_store_is_identified_by_its_store_path() {
+    let store = tempfile::tempdir().unwrap();
+    let sdk = store_sdk(store.path(), "abc123-apple-sdk-14.4", Some(SYSTEM_VERSION));
+
+    let identity = store_sdk_identity(&sdk, store.path()).unwrap();
+
+    let canonical = sdk.canonicalize().unwrap();
+    assert_eq!(identity, format!("{} 14.4 (23E208)", canonical.display()));
+}
+
+/// Two store entries are two SDKs even when they report the same version.
+#[test]
+fn store_sdks_with_the_same_version_get_different_identities() {
+    let store = tempfile::tempdir().unwrap();
+    let one = store_sdk(store.path(), "abc123-apple-sdk-14.4", Some(SYSTEM_VERSION));
+    let other = store_sdk(store.path(), "def456-apple-sdk-14.4", Some(SYSTEM_VERSION));
+
+    let one = store_sdk_identity(&one, store.path()).unwrap();
+    let other = store_sdk_identity(&other, store.path()).unwrap();
+
+    assert_ne!(one, other);
+}
+
+/// The store path already pins the SDK, so a build the SDK does not report
+/// is said to be missing rather than refused.
+#[test]
+fn a_store_sdk_without_a_build_is_still_identified() {
+    let store = tempfile::tempdir().unwrap();
+    let sdk = store_sdk(store.path(), "abc123-apple-sdk-14.4", None);
+
+    let identity = store_sdk_identity(&sdk, store.path()).unwrap();
+
+    assert!(identity.ends_with("14.4 (build unreported)"), "{identity}");
+}
+
+/// The fallback trusts the store's immutability and nothing else, so an SDK
+/// outside the store, a path that only looks like it is in the store, or a
+/// directory that is not an SDK is still refused.
+#[test]
+fn the_store_fallback_refuses_what_it_cannot_vouch_for() {
+    let store = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let outside = store_sdk(
+        elsewhere.path(),
+        "abc123-apple-sdk-14.4",
+        Some(SYSTEM_VERSION),
+    );
+    assert_eq!(store_sdk_identity(&outside, store.path()), None);
+
+    let escaping = store.path().join("..").join(
+        outside
+            .strip_prefix(elsewhere.path().parent().unwrap())
+            .unwrap(),
+    );
+    assert_eq!(store_sdk_identity(&escaping, store.path()), None);
+
+    assert_eq!(
+        store_sdk_identity(&store.path().join("missing-apple-sdk"), store.path()),
+        None
+    );
+    assert_eq!(store_sdk_identity(store.path(), store.path()), None);
+
+    let not_an_sdk = store.path().join("abc123-hello");
+    std::fs::create_dir_all(&not_an_sdk).unwrap();
+    assert_eq!(store_sdk_identity(&not_an_sdk, store.path()), None);
+
+    let blank = store_sdk(store.path(), "abc123-apple-sdk-blank", None);
+    std::fs::write(blank.join("SDKSettings.json"), r#"{"Version":" "}"#).unwrap();
+    assert_eq!(store_sdk_identity(&blank, store.path()), None);
+}
+
+/// The store fallback reads the same version and build `xcrun` reports, when
+/// it is given the files of the SDK `xcrun` describes.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_store_fallback_agrees_with_xcrun() {
+    let (Some(path), Some(version), Some(build)) = (
+        xcrun(&["--sdk", "macosx", "--show-sdk-path"]),
+        xcrun(&["--sdk", "macosx", "--show-sdk-version"]),
+        xcrun(&["--sdk", "macosx", "--show-sdk-build-version"]),
+    ) else {
+        // No usable SDK on this machine; there is nothing to compare with.
+        return;
+    };
+    let store = tempfile::tempdir().unwrap();
+    let sdk = store_sdk(store.path(), "abc123-apple-sdk", None);
+    let real = Path::new(&path);
+    std::fs::copy(real.join("SDKSettings.json"), sdk.join("SDKSettings.json")).unwrap();
+    let plist = "System/Library/CoreServices/SystemVersion.plist";
+    std::fs::copy(real.join(plist), sdk.join(plist)).unwrap();
+
+    let identity = store_sdk_identity(&sdk, store.path()).unwrap();
+
+    assert!(
+        identity.ends_with(&format!(" {version} ({build})")),
+        "{identity}"
+    );
+}
+
+#[test]
+fn a_plist_string_is_read_by_its_key() {
+    assert_eq!(
+        plist_string(SYSTEM_VERSION, "ProductVersion").as_deref(),
+        Some("14.4")
+    );
+    assert_eq!(plist_string(SYSTEM_VERSION, "ProductName"), None);
+    assert_eq!(plist_string("bplist00", "ProductBuildVersion"), None);
+}
+
 /// A shim installed by `mbx setup` is driven by plain cargo, with no session
 /// to have applied the platform gate, so the shim applies it itself rather
 /// than trusting the variable it was handed.

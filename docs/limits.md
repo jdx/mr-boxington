@@ -142,7 +142,11 @@ native links are cached:
 - On Linux, mbx asks the driver to place a startup object and a libc. A host
   where either one does not resolve is refused.
 - On macOS, a host is refused when `xcrun` cannot report the SDK's version,
-  its build version, or (when `SDKROOT` is unset) its path.
+  its build version, or (when `SDKROOT` is unset) its path. An `SDKROOT` in
+  the Nix store, such as nixpkgs' `apple-sdk` in a `mkShell`, is the one
+  exception: store entries never change, so mbx identifies it by its store
+  path and the version and build in the SDK's own `SDKSettings.json` and
+  `SystemVersion.plist`, and requires only the version.
 - On Windows, a host is refused when mbx cannot identify the MSVC toolset and
   Windows SDK versions, or cannot find both the VC and Universal CRT libraries.
 
