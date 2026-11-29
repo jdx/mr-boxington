@@ -452,6 +452,12 @@ that wait does count. Lower `--test-threads` to match. The reservation is
 released when the run ends, so another run can start only after it. Tests are
 still measured, and their history sizes later runs.
 
+Inside `mbx reserve`, or anywhere `MBX_SCHED_DISABLE` is set, `cargo nextest
+run` takes no reservation of its own: the enclosing lease already pays for its
+tests, which start without waiting. nextest still picks its own width, so pass
+`--test-threads "$MBX_RESERVED_CPUS"` to keep it within the lease. Those runs
+do not record test history.
+
 A test run any other way, such as a run that nextest starts without listing
 first, still waits for its own permits. nextest starts that test's clock when
 it starts mbx's runner and offers no way to pause it, so the wait counts as
