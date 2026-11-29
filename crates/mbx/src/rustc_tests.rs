@@ -2151,6 +2151,20 @@ fn a_link_bypass_keeps_state_for_any_unit_but_a_build_script() {
         &arguments("bin", "build_script_build"),
         Bypass::LinkOnly
     ));
+    // Only a `bin` is a build script; another unit that shares the name is
+    // not.
+    assert!(bypassed_unit_keeps_incremental_state(
+        &arguments("proc-macro", "build_script_helper"),
+        Bypass::LinkOnly
+    ));
+    let named_test = ["--test", "--crate-name=build_script_helper"]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+    assert!(bypassed_unit_keeps_incremental_state(
+        &named_test,
+        Bypass::LinkOnly
+    ));
     // An uncacheable library keeps state whatever bypassed it.
     assert!(bypassed_unit_keeps_incremental_state(
         &arguments("staticlib", "library"),

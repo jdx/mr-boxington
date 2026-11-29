@@ -2115,8 +2115,10 @@ pub(crate) fn bypassed_library_incremental_flag(
 fn bypassed_unit_keeps_incremental_state(arguments: &[OsString], bypass: Bypass) -> bool {
     session::compiles_an_uncacheable_library(arguments)
         || (bypass == Bypass::LinkOnly
-            && session::crate_name_argument(arguments)
-                .is_some_and(|name| !name.starts_with("build_script_")))
+            && session::crate_name_argument(arguments).is_some_and(|name| {
+                !(session::is_cargo_build_script(&name)
+                    && session::compiles_only_a_binary(arguments))
+            }))
 }
 
 /// The flag that gives an uncacheable workspace unit private incremental
@@ -2139,8 +2141,10 @@ pub(crate) fn bypassed_library_incremental(
     {
         return None;
     }
-    // Build scripts never reach here: their crate type is `bin`, and a link
-    // bypass names them out above.
+    // Build scripts never reach here: an uncacheable library is never a
+    // `bin`, and a link bypass rules out a Cargo build script above, by its
+    // name and its `bin` crate type together, so a test, proc macro, or
+    // `[[bin]]` that merely shares the name is still covered.
     let crate_name = session::crate_name_argument(arguments)?;
     let root = std::fs::canonicalize(std::env::var_os(session::WORKSPACE_ROOT_ENV)?).ok()?;
     let working_dir = std::env::current_dir().ok()?;
