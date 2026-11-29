@@ -2067,11 +2067,25 @@ fn instruments_coverage(arguments: &[OsString]) -> bool {
     enabled
 }
 
-/// The incremental flag for a workspace library that mbx cannot cache.
+/// Why the cache declined a compilation, as far as private incremental state
+/// is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bypass {
+    /// Only the native link could not be described: an unidentified linker or
+    /// SDK, an unportable link option, or an unmodeled link argument or
+    /// native library.
+    LinkOnly,
+    /// Anything else, such as a `staticlib` crate type.
+    Other,
+}
+
+/// The incremental flag for a workspace unit that mbx cannot cache.
 ///
 /// A `staticlib`, `cdylib`, or `dylib` bypasses the cache before any learned
-/// plan exists, and mbx has already told Cargo not to compile incrementally,
-/// so such a crate would otherwise recompile from scratch on every edit. It
+/// plan exists, and so does any unit whose native link cannot be described,
+/// such as a test binary linked against an SDK mbx cannot identify. mbx has
+/// already told Cargo not to compile incrementally, so such a crate would
+/// otherwise recompile from scratch on every edit. It
 /// never restores from the store, so settled sources have nothing to lose by
 /// keeping state, and the churn streak that gates cacheable crates has
 /// nothing to decide here.
@@ -2088,21 +2102,37 @@ fn bypassed_library_incremental_is_enabled(
 }
 
 #[cfg(test)]
-pub(crate) fn bypassed_library_incremental_flag(arguments: &[OsString]) -> Option<OsString> {
-    bypassed_library_incremental(arguments).map(|(flag, _)| flag)
+pub(crate) fn bypassed_library_incremental_flag(
+    arguments: &[OsString],
+    bypass: Bypass,
+) -> Option<OsString> {
+    bypassed_library_incremental(arguments, bypass).map(|(flag, _)| flag)
 }
 
-/// The flag that gives an uncacheable workspace library private incremental
+/// Whether a bypassed unit is one private incremental state is kept for:
+/// an uncacheable library, or any unit but a build script whose link alone
+/// kept it out of the cache.
+fn bypassed_unit_keeps_incremental_state(arguments: &[OsString], bypass: Bypass) -> bool {
+    session::compiles_an_uncacheable_library(arguments)
+        || (bypass == Bypass::LinkOnly
+            && session::crate_name_argument(arguments).is_some_and(|name| {
+                !(session::is_cargo_build_script(&name)
+                    && session::compiles_only_a_binary(arguments))
+            }))
+}
+
+/// The flag that gives an uncacheable workspace unit private incremental
 /// state, and where that state came from for the compilation's event row.
 /// The state either already existed in this checkout or starts empty.
 pub(crate) fn bypassed_library_incremental(
     arguments: &[OsString],
+    bypass: Bypass,
 ) -> Option<(OsString, Option<IncrementalState>)> {
     if !bypassed_library_incremental_is_enabled(
         arguments,
         session::learned_incremental_requested(),
         session::verify_requested(),
-    ) || !session::compiles_an_uncacheable_library(arguments)
+    ) || !bypassed_unit_keeps_incremental_state(arguments, bypass)
         || arguments.iter().any(|argument| {
             argument
                 .to_str()
@@ -2111,8 +2141,10 @@ pub(crate) fn bypassed_library_incremental(
     {
         return None;
     }
-    // Only library crate types reach here, which a build script never has, so
-    // a library that merely shares a build script's name is still covered.
+    // Build scripts never reach here: an uncacheable library is never a
+    // `bin`, and a link bypass rules out a Cargo build script above, by its
+    // name and its `bin` crate type together, so a test, proc macro, or
+    // `[[bin]]` that merely shares the name is still covered.
     let crate_name = session::crate_name_argument(arguments)?;
     let root = std::fs::canonicalize(std::env::var_os(session::WORKSPACE_ROOT_ENV)?).ok()?;
     let working_dir = std::env::current_dir().ok()?;
