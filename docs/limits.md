@@ -152,6 +152,13 @@ hosts failing the same probe would otherwise agree on a key without either
 having pinned what it stood for. Those links appear in `mbx explain` like any
 other bypass.
 
+A workspace test, binary, example, or proc macro whose link bypasses for one
+of these reasons, or for any reason in the next section, still compiles with
+its own incremental state, as an uncached library does. Only the link stays
+out of the cache; an edit recompiles only what changed. Build scripts are
+left out, and [`learned_incremental`](/incremental) (`MBX_LEARNED_INCREMENTAL=0`)
+turns it off.
+
 ### Linker overrides and link arguments
 
 Even on a host mbx can describe, a link bypasses when it:

@@ -1872,7 +1872,7 @@ pub fn run_rustc_shim() -> ExitCode {
     let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
     let (unit_id, dependencies) = crate::unit_graph::rustc_unit(&described, out_dir.as_deref());
     crate::phase_timing::identify(unit_id, dependencies);
-    let mut bypassed = false;
+    let mut bypassed = None;
     if std::env::var_os(PREVIOUS_RUSTC_WRAPPER_ENV).is_none()
         && (!is_workspace_wrapper || cacheable_workspace_wrapper)
     {
@@ -1885,7 +1885,11 @@ pub fn run_rustc_shim() -> ExitCode {
             Ok(exit_code) => return exit_code,
             Err(error) => {
                 record_bypass(&error);
-                bypassed = true;
+                bypassed = Some(if bypassed_only_for_its_link(&error) {
+                    crate::rustc::Bypass::LinkOnly
+                } else {
+                    crate::rustc::Bypass::Other
+                });
             }
         }
     }
@@ -2111,7 +2115,7 @@ fn run_transparent_rustc(
     rustc: OsString,
     arguments: Vec<OsString>,
     described: &[OsString],
-    bypassed: bool,
+    bypassed: Option<crate::rustc::Bypass>,
     opaque_workspace_wrapper: bool,
 ) -> ExitCode {
     let wrapped = opaque_workspace_wrapper || compiler_runs_through_wrapper(&rustc);
@@ -2127,8 +2131,7 @@ fn run_transparent_rustc(
     // placeholder name `___` alongside `--print`, and compile nothing.
     let is_query = is_compiler_query(described);
     let (incremental_flag, incremental_state) = bypassed
-        .then(|| crate::rustc::bypassed_library_incremental(described))
-        .flatten()
+        .and_then(|bypass| crate::rustc::bypassed_library_incremental(described, bypass))
         .map_or((None, None), |(flag, state)| (Some(flag), state));
     let demand = crate_name.as_deref().filter(|_| !is_query).map(|name| {
         transparent_compiler_demand(
@@ -2613,6 +2616,25 @@ pub(crate) fn incremental_budget() -> Option<u64> {
 /// Bypasses never reach the agent otherwise, so without this they are invisible
 /// outside a debug build. Reported by reason kind rather than message, since
 /// several reasons carry a path or a flag.
+/// Whether the cache declined this compilation only because of what its
+/// native link reads or embeds. rustc's front end and code generation are
+/// those of a unit the cache could have keyed, so private incremental state
+/// serves it as well as any other workspace crate; only its result stays out
+/// of the store.
+fn bypassed_only_for_its_link(error: &eyre::Report) -> bool {
+    use mbx_cache_rustc::BypassReason::*;
+    matches!(
+        error.downcast_ref::<mbx_cache_rustc::BypassReason>(),
+        Some(
+            UnportableNativeLink(_)
+                | UnmodeledLinkArgument(_)
+                | NativeLibrary(_)
+                | MissingNativeLibrary(_)
+                | CustomTargetNativeLibrary(_)
+        )
+    )
+}
+
 fn record_bypass(error: &eyre::Report) {
     let reason = error.downcast_ref::<mbx_cache_rustc::BypassReason>();
     let kind = reason.map_or("other", mbx_cache_rustc::BypassReason::kind);

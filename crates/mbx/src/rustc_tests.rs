@@ -2101,7 +2101,7 @@ fn bypassed_library_incremental_gate_keeps_safe_and_rejects_optimized_invocation
     .into_iter()
     .map(OsString::from)
     .collect::<Vec<_>>();
-    assert!(bypassed_library_incremental_flag(&arguments).is_none());
+    assert!(bypassed_library_incremental_flag(&arguments, Bypass::Other).is_none());
     assert!(!bypassed_library_incremental_is_enabled(
         &arguments, true, false
     ));
@@ -2119,6 +2119,43 @@ fn bypassed_library_incremental_gate_keeps_safe_and_rejects_optimized_invocation
         &safe, false, false
     ));
     assert!(!bypassed_library_incremental_is_enabled(&safe, true, true));
+}
+
+#[test]
+fn a_link_bypass_keeps_state_for_any_unit_but_a_build_script() {
+    let arguments = |crate_type: &str, name: &str| {
+        [
+            format!("--crate-type={crate_type}"),
+            format!("--crate-name={name}"),
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>()
+    };
+    // A test binary is not an uncacheable library, so only a bypass caused by
+    // its link gives it state.
+    let test = ["--test", "--crate-name=rind"]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+    assert!(bypassed_unit_keeps_incremental_state(
+        &test,
+        Bypass::LinkOnly
+    ));
+    assert!(!bypassed_unit_keeps_incremental_state(&test, Bypass::Other));
+    assert!(bypassed_unit_keeps_incremental_state(
+        &arguments("bin", "tool"),
+        Bypass::LinkOnly
+    ));
+    assert!(!bypassed_unit_keeps_incremental_state(
+        &arguments("bin", "build_script_build"),
+        Bypass::LinkOnly
+    ));
+    // An uncacheable library keeps state whatever bypassed it.
+    assert!(bypassed_unit_keeps_incremental_state(
+        &arguments("staticlib", "library"),
+        Bypass::Other
+    ));
 }
 
 /// A quote in a root is escaped in JSON diagnostics; it must still normalize to

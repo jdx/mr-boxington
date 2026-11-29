@@ -3409,6 +3409,50 @@ fn a_staticlib_the_cache_bypasses_still_compiles_incrementally() {
 }
 
 #[test]
+fn a_binary_whose_link_bypasses_still_compiles_incrementally() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let main = project.path().join("src/main.rs");
+    std::fs::write(
+        &main,
+        "fn main() {\n    println!(\"{}\", fixture::double(1));\n}\n",
+    )
+    .unwrap();
+    // `-C rpath` embeds this checkout's target directory in every native link,
+    // on every platform, so the binary bypasses only because of its link.
+    let settings = [("RUSTFLAGS", "-Crpath")];
+
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("cold.json"),
+        &settings,
+    );
+    std::fs::write(
+        &main,
+        "fn main() {\n    println!(\"{}\", fixture::double(2));\n}\n",
+    )
+    .unwrap();
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("edit.json"),
+        &settings,
+    );
+    // The library is cached as usual; only the binary bypasses, and it keeps
+    // the state its first build started.
+    assert_eq!(
+        bypassed_incremental_states(store.path()),
+        [
+            ("cold".to_string(), Some("empty-directory".to_string())),
+            ("existing".to_string(), None),
+        ]
+    );
+}
+
+#[test]
 fn learned_incremental_can_be_turned_off() {
     let store = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
