@@ -418,7 +418,8 @@ fn work() { event("start"); std::thread::sleep(std::time::Duration::from_millis(
             "schedule-enclosed",
             r#"#[test] fn holds_until_released() {
     let scheduler = std::env::var("MBX_SCHEDULER").unwrap_or_default();
-    std::fs::write(std::env::var_os("TEST_RUNNING").unwrap(), scheduler).unwrap();
+    let run = std::env::var("MBX_NEXTEST_RUN").unwrap_or_else(|_| "unset".into());
+    std::fs::write(std::env::var_os("TEST_RUNNING").unwrap(), format!("{scheduler}|{run}")).unwrap();
     let release = std::path::PathBuf::from(std::env::var_os("TEST_RELEASE").unwrap());
     for _ in 0..600 {
         if release.exists() { return; }
@@ -444,6 +445,10 @@ fn work() { event("start"); std::thread::sleep(std::time::Duration::from_millis(
             ("whole-pool", 2, &[], false),
             ("sibling", 2, &["--test-threads", "2"], true),
         ];
+        // An outer run's reservation directory, as a process an outer scheduled
+        // `mbx nextest run` started would pass down. Nothing may post to it.
+        let inherited = temp.path().join("outer-nextest-run");
+        fs::create_dir_all(&inherited).unwrap();
         for (name, cpus, extra, sibling) in cases {
             let running = temp.path().join(format!("{name}.running"));
             let release = temp.path().join(format!("{name}.release"));
@@ -465,7 +470,8 @@ fn work() { event("start"); std::thread::sleep(std::time::Duration::from_millis(
                 run.args(["reserve", "--cpus", &cpus_text, "--"])
                     .arg(env!("CARGO_BIN_EXE_mbx"));
             }
-            run.env("TEST_RUNNING", &running)
+            run.env("MBX_NEXTEST_RUN", &inherited)
+                .env("TEST_RUNNING", &running)
                 .env("TEST_RELEASE", &release)
                 .args(["nextest", "run", "--offline"])
                 .args(extra);
@@ -482,11 +488,9 @@ fn work() { event("start"); std::thread::sleep(std::time::Duration::from_millis(
             // Only the enclosing lease is held: the run took none of its own.
             let held = locked_lease_files(&cache);
             assert_eq!(held.len(), 1, "{name}: leases held: {held:?}");
-            assert_eq!(
-                fs::read_to_string(&running).unwrap(),
-                "0",
-                "{name}: the test did not run through mbx's runner"
-            );
+            // `0` shows the test ran through mbx's runner; the empty run
+            // directory shows the outer run's was not passed on.
+            assert_eq!(fs::read_to_string(&running).unwrap(), "0|", "{name}");
             fs::write(&release, "release").unwrap();
             let (status, output) = child.wait(Duration::from_secs(20));
             assert!(status.success(), "{name}: {output}");
@@ -498,6 +502,11 @@ fn work() { event("start"); std::thread::sleep(std::time::Duration::from_millis(
                 holder.release();
             }
             assert_no_live_leases(&cache, &format!("after {name}"));
+            let posted: Vec<_> = fs::read_dir(&inherited).unwrap().flatten().collect();
+            assert!(
+                posted.is_empty(),
+                "{name}: posted to the inherited run directory: {posted:?}"
+            );
         }
     }
 
