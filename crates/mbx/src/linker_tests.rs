@@ -595,13 +595,24 @@ fn an_sdk_in_the_nix_store_is_identified_by_its_store_path() {
 fn store_sdks_with_the_same_version_get_different_identities() {
     let store = tempfile::tempdir().unwrap();
     let one = store_sdk(store.path(), "abc123-apple-sdk-14.4", Some(SYSTEM_VERSION));
-    let other = store_sdk(store.path(), "def456-apple-sdk-14.4", None);
+    let other = store_sdk(store.path(), "def456-apple-sdk-14.4", Some(SYSTEM_VERSION));
 
     let one = store_sdk_identity(&one, store.path()).unwrap();
     let other = store_sdk_identity(&other, store.path()).unwrap();
 
     assert_ne!(one, other);
-    assert!(other.ends_with("14.4 (build unreported)"), "{other}");
+}
+
+/// The store path already pins the SDK, so a build the SDK does not report
+/// is said to be missing rather than refused.
+#[test]
+fn a_store_sdk_without_a_build_is_still_identified() {
+    let store = tempfile::tempdir().unwrap();
+    let sdk = store_sdk(store.path(), "abc123-apple-sdk-14.4", None);
+
+    let identity = store_sdk_identity(&sdk, store.path()).unwrap();
+
+    assert!(identity.ends_with("14.4 (build unreported)"), "{identity}");
 }
 
 /// The fallback trusts the store's immutability and nothing else, so an SDK
