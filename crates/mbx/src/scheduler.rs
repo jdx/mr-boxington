@@ -113,6 +113,13 @@ pub(crate) const SCHED_DIR_ENV: &str = "MBX_SCHED_DIR";
 /// A nested `mbx` command otherwise constructs a new session and re-resolves
 /// configuration, which would replace an inherited empty `MBX_SCHED_DIR`.
 pub(crate) const SCHED_DISABLE_ENV: &str = "MBX_SCHED_DISABLE";
+
+/// Whether an enclosing reservation, such as `mbx reserve`, already pays for
+/// this process's work, so nothing it does on a Cargo command's behalf should
+/// take capacity of its own. The marker is trusted whatever its value.
+pub(crate) fn covered_by_enclosing_reservation() -> bool {
+    std::env::var_os(SCHED_DISABLE_ENV).is_some()
+}
 /// Machine-wide CPU budget after reserving cores for other work.
 pub(crate) const SCHED_SLOTS_ENV: &str = "MBX_SCHED_SLOTS";
 /// Configured CPU count before reserve_cpus, for the local CPU ceiling.
@@ -1852,7 +1859,7 @@ pub(crate) fn session_environment_with_jobs(
     cargo_jobs: Option<u64>,
 ) -> Vec<(String, String)> {
     let scheduler = &config.scheduler;
-    if !scheduler.enabled || std::env::var_os(SCHED_DISABLE_ENV).is_some() {
+    if !scheduler.enabled || covered_by_enclosing_reservation() {
         return vec![(SCHED_DIR_ENV.into(), String::new())];
     }
     let permits = scheduler.permits();

@@ -171,12 +171,15 @@ impl TestRunner {
             project: self.project.clone(),
         };
         environment.insert(RUNNERS.into(), serde_json::to_string(&overlay)?);
-        if let Some(reservation) = &self.reservation {
-            environment.insert(
-                RUN_DIR.into(),
-                reservation.dir.to_string_lossy().into_owned(),
-            );
-        }
+        // Stated even when empty, so a run without a reservation never
+        // inherits an outer run's and posts its listings there.
+        environment.insert(
+            RUN_DIR.into(),
+            self.reservation
+                .as_ref()
+                .map(|reservation| reservation.dir.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
         Ok(())
     }
 }
@@ -197,8 +200,12 @@ struct RunReservation {
 
 impl RunReservation {
     /// `None` unless this is `cargo nextest run` with a pool to draw from.
+    ///
+    /// Inside an enclosing reservation the run takes nothing: that lease
+    /// already pays for its tests, and asking the pool again would wait for
+    /// capacity the enclosing reservation holds.
     fn start(config: &crate::config::Config, arguments: &[String], session: &Path) -> Option<Self> {
-        if !is_nextest_run(arguments) {
+        if !is_nextest_run(arguments) || crate::scheduler::covered_by_enclosing_reservation() {
             return None;
         }
         let pool = crate::scheduler::reservation_pool(config, config.scheduler.priority)?;
@@ -545,7 +552,9 @@ pub fn dispatch() -> Option<ExitCode> {
             });
         // nextest does not time a listing, so the wait for the run's
         // reservation belongs here rather than in a test's own clock.
-        let run_dir = std::env::var_os(RUN_DIR).map(PathBuf::from);
+        let run_dir = std::env::var_os(RUN_DIR)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from);
         if nextest_phase.as_deref() == Some("list")
             && let Some(dir) = &run_dir
             && let Some(binary) = nextest_binary(

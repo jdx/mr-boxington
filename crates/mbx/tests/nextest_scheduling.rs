@@ -395,6 +395,121 @@ fn work() { event("start"); std::thread::sleep(std::time::Duration::from_millis(
         peak
     }
 
+    /// Lets a held test finish even when an assertion fails first.
+    struct ReleaseOnDrop(PathBuf);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, "release");
+        }
+    }
+
+    #[test]
+    fn a_nextest_run_inside_an_enclosing_reservation_takes_no_lease_of_its_own() {
+        if !nextest_available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("fixture");
+        fs::create_dir_all(&root).unwrap();
+        let cache = temp.path().join("shared-cache");
+        project(
+            &root,
+            "schedule-enclosed",
+            r#"#[test] fn holds_until_released() {
+    let scheduler = std::env::var("MBX_SCHEDULER").unwrap_or_default();
+    let run = std::env::var("MBX_NEXTEST_RUN").unwrap_or_else(|_| "unset".into());
+    std::fs::write(std::env::var_os("TEST_RUNNING").unwrap(), format!("{scheduler}|{run}")).unwrap();
+    let release = std::path::PathBuf::from(std::env::var_os("TEST_RELEASE").unwrap());
+    for _ in 0..600 {
+        if release.exists() { return; }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("the harness never released this test");
+}"#,
+        );
+        prepare_nextest(&root, &cache);
+        let scheduled = |command: &mut Command| {
+            command
+                .env("MBX_CACHE_DIR", &cache)
+                .env("MBX_SCHEDULER", "1")
+                .env("MBX_SCHEDULER_TESTS", "1")
+                .env("MBX_SCHEDULER_CPUS", "2")
+                .env("MBX_SCHEDULER_MEMORY", "none");
+        };
+
+        // (name, cores the enclosing lease holds, extra nextest arguments,
+        // whether a separate `mbx reserve` holds the lease, as a wrapper does)
+        let cases: [(&str, u64, &[&str], bool); 3] = [
+            ("one-of-two", 1, &["--test-threads", "1"], false),
+            ("whole-pool", 2, &[], false),
+            ("sibling", 2, &["--test-threads", "2"], true),
+        ];
+        // An outer run's reservation directory, as a process an outer scheduled
+        // `mbx nextest run` started would pass down. Nothing may post to it.
+        let inherited = temp.path().join("outer-nextest-run");
+        fs::create_dir_all(&inherited).unwrap();
+        for (name, cpus, extra, sibling) in cases {
+            let running = temp.path().join(format!("{name}.running"));
+            let release = temp.path().join(format!("{name}.release"));
+            let _release = ReleaseOnDrop(release.clone());
+            let cpus_text = cpus.to_string();
+            let mut holder = None;
+            let mut run = mbx(&root);
+            scheduled(&mut run);
+            if sibling {
+                holder = Some(Reservation::start(
+                    temp.path(),
+                    &cache,
+                    cpus,
+                    &format!("{name}-holder"),
+                ));
+                run.env("MBX_SCHED_DISABLE", "1")
+                    .env("MBX_RESERVED_CPUS", &cpus_text);
+            } else {
+                run.args(["reserve", "--cpus", &cpus_text, "--"])
+                    .arg(env!("CARGO_BIN_EXE_mbx"));
+            }
+            run.env("MBX_NEXTEST_RUN", &inherited)
+                .env("TEST_RUNNING", &running)
+                .env("TEST_RELEASE", &release)
+                .args(["nextest", "run", "--offline"])
+                .args(extra);
+            let child = LoggedChild::spawn(&mut run, temp.path(), name);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !running.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if !running.exists() {
+                fs::write(&release, "release").unwrap();
+                let (_, output) = child.wait(Duration::from_secs(5));
+                panic!("{name}: the test did not start within 20s:\n{output}");
+            }
+            // Only the enclosing lease is held: the run took none of its own.
+            let held = locked_lease_files(&cache);
+            assert_eq!(held.len(), 1, "{name}: leases held: {held:?}");
+            // `0` shows the test ran through mbx's runner; the empty run
+            // directory shows the outer run's was not passed on.
+            assert_eq!(fs::read_to_string(&running).unwrap(), "0|", "{name}");
+            fs::write(&release, "release").unwrap();
+            let (status, output) = child.wait(Duration::from_secs(20));
+            assert!(status.success(), "{name}: {output}");
+            assert!(
+                !output.contains("waiting for machine-wide scheduler capacity"),
+                "{name}: {output}"
+            );
+            if let Some(mut holder) = holder {
+                holder.release();
+            }
+            assert_no_live_leases(&cache, &format!("after {name}"));
+            let posted: Vec<_> = fs::read_dir(&inherited).unwrap().flatten().collect();
+            assert!(
+                posted.is_empty(),
+                "{name}: posted to the inherited run directory: {posted:?}"
+            );
+        }
+    }
+
     #[test]
     fn listing_never_waits_for_a_permit_but_execution_does() {
         if !nextest_available() {
