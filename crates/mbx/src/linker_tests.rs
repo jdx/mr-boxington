@@ -640,6 +640,34 @@ fn the_store_fallback_refuses_what_it_cannot_vouch_for() {
     assert_eq!(store_sdk_identity(&blank, store.path()), None);
 }
 
+/// The store fallback reads the same version and build `xcrun` reports, when
+/// it is given the files of the SDK `xcrun` describes.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_store_fallback_agrees_with_xcrun() {
+    let (Some(path), Some(version), Some(build)) = (
+        xcrun(&["--sdk", "macosx", "--show-sdk-path"]),
+        xcrun(&["--sdk", "macosx", "--show-sdk-version"]),
+        xcrun(&["--sdk", "macosx", "--show-sdk-build-version"]),
+    ) else {
+        // No usable SDK on this machine; there is nothing to compare with.
+        return;
+    };
+    let store = tempfile::tempdir().unwrap();
+    let sdk = store_sdk(store.path(), "abc123-apple-sdk", None);
+    let real = Path::new(&path);
+    std::fs::copy(real.join("SDKSettings.json"), sdk.join("SDKSettings.json")).unwrap();
+    let plist = "System/Library/CoreServices/SystemVersion.plist";
+    std::fs::copy(real.join(plist), sdk.join(plist)).unwrap();
+
+    let identity = store_sdk_identity(&sdk, store.path()).unwrap();
+
+    assert!(
+        identity.ends_with(&format!(" {version} ({build})")),
+        "{identity}"
+    );
+}
+
 #[test]
 fn a_plist_string_is_read_by_its_key() {
     assert_eq!(
