@@ -391,6 +391,15 @@ compressed downloads, and it compresses uploads when the server's capabilities
 list `zstd` among its compressors. Failed requests are retried according to
 `MBX_HTTP_RETRIES`, and a stalled attempt is cut short by `MBX_HTTP_TIMEOUT`.
 
+On an S3 remote, HTTP 429 and 503 responses can include a `Retry-After`
+header. mbx waits at least that long before retrying, within the configured
+retry count and any applicable operation deadline.
+
+If the connectivity probe ends with HTTP 429 or S3 `503 SlowDown`,
+`mbx doctor --json` includes `"reason": "throttled"` on the failed `remote`
+check. CI can use this field to handle throttling separately from other probe
+failures. The check still has `"severity": "fail"` and doctor exits nonzero.
+
 `MBX_HTTP_DOWNLOAD_TIMEOUT` exists separately because artifacts can be much
 larger than metadata responses. It is a deadline for the whole download and
 spans every retry and the backoff between them, which bounds how long one blob

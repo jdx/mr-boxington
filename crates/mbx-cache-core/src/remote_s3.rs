@@ -24,7 +24,7 @@ use crate::{
 use eyre::{Result, bail, eyre};
 use log::warn;
 use reqwest::StatusCode;
-use reqwest::header::{CONTENT_LENGTH, ETAG, IF_MATCH, IF_NONE_MATCH};
+use reqwest::header::{CONTENT_LENGTH, ETAG, IF_MATCH, IF_NONE_MATCH, RETRY_AFTER};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -927,7 +927,7 @@ impl S3RemoteCache {
 
 /// A concurrent conditional write, which S3 asks callers to retry.
 fn conditional_request_conflict(url: &Url) -> eyre::Report {
-    eyre::Report::new(TransientRequest("conditional request conflict")).wrap_err(format!(
+    eyre::Report::new(TransientRequest::Other("conditional request conflict")).wrap_err(format!(
         "a concurrent conditional write to {url} conflicted"
     ))
 }
@@ -939,11 +939,20 @@ fn conditional_request_conflict(url: &Url) -> eyre::Report {
 struct FailedRequest {
     status: StatusCode,
     code: Option<String>,
+    retry_after: Option<Duration>,
 }
 
 impl FailedRequest {
     async fn read(mut response: reqwest::Response) -> Self {
         let status = response.status();
+        let retry_after = match status {
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_retry_after),
+            _ => None,
+        };
         // Bounded like every other body this client reads. An error document is
         // a diagnostic, and a store that streams without end must not be able to
         // exhaust this process through one.
@@ -958,6 +967,7 @@ impl FailedRequest {
         Self {
             status,
             code: error_code(&String::from_utf8_lossy(&body)).map(str::to_string),
+            retry_after,
         }
     }
 
@@ -1019,11 +1029,29 @@ impl FailedRequest {
             // `is_transient` a `reqwest::Error` carrying the status. Nothing
             // here produces one, so a retryable status has to say so itself,
             // or a `503` under load would fail a build that asked for retries.
-            return eyre::Report::new(TransientRequest("the store asked to be retried"))
-                .wrap_err(detail);
+            return eyre::Report::new(TransientRequest::S3 {
+                throttled: self.status == StatusCode::TOO_MANY_REQUESTS
+                    || (self.status == StatusCode::SERVICE_UNAVAILABLE
+                        && self.code.as_deref() == Some("SlowDown")),
+                retry_after: self.retry_after,
+            })
+            .wrap_err(detail);
         }
         eyre!(detail)
     }
+}
+
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        let delay = Duration::from_secs(value.parse().ok()?);
+        // Ignore values too large to represent as a timer deadline.
+        return Instant::now().checked_add(delay).map(|_| delay);
+    }
+    httpdate::parse_http_date(value)
+        .ok()?
+        .duration_since(SystemTime::now())
+        .ok()
 }
 
 /// Extract the `<Code>` of an S3 error document.
