@@ -662,7 +662,15 @@ impl Inner {
         }
         // The server reads the descriptor's kind and schema and rejects a
         // schema newer than it knows, so an upload it would refuse is not sent.
-        if let Some(ActionSchema { kind, version }) = descriptor.and_then(action_schema)
+        let schema = match descriptor.map(Path::to_path_buf) {
+            // A slow CAS read must not hold a runtime worker.
+            Some(path) => tokio::task::spawn_blocking(move || action_schema(&path))
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        if let Some(ActionSchema { kind, version }) = schema
             && !self.remote.accepts_action_schema(&kind, version).await
         {
             return UploadOutcome::Skipped;
