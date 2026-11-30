@@ -4027,6 +4027,16 @@ fn a_ci_target_restored_at_another_path_still_runs_its_build_scripts() {
         !stderr.contains("never executed"),
         "the build script should have run from the restored directory: {stderr}"
     );
+    for launcher in find_files(&restored.join("target/debug/build"), |path| {
+        std::fs::read(path).is_ok_and(|contents| contents.starts_with(b"#!/"))
+    }) {
+        let contents = std::fs::read_to_string(&launcher).unwrap();
+        assert!(
+            !contents.contains("/saved/"),
+            "{} should name the mbx pinned where it is now: {contents:?}",
+            launcher.display()
+        );
+    }
 }
 
 /// Write a fixture that relies on Cargo's implicit package-wide build-script
