@@ -713,11 +713,38 @@ fn is_dns_error(error: &(dyn std::error::Error + 'static)) -> bool {
 /// concurrent conditional write to the same key is in flight, and asks that it
 /// be retried -- attaches this instead of teaching that function about it.
 #[derive(Debug)]
-pub(crate) struct TransientRequest(pub(crate) &'static str);
+pub(crate) enum TransientRequest {
+    Other(&'static str),
+    S3 {
+        throttled: bool,
+        retry_after: Option<Duration>,
+    },
+}
+
+/// Whether a remote request failed because the server rate limited it.
+///
+/// S3 throttling is reported as HTTP 429 or HTTP 503 with the `SlowDown` code.
+pub fn is_remote_throttled(error: &eyre::Report) -> bool {
+    matches!(
+        error.downcast_ref::<TransientRequest>(),
+        Some(TransientRequest::S3 {
+            throttled: true,
+            ..
+        })
+    ) || error.chain().any(|source| {
+        source
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+            == Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
+    })
+}
 
 impl std::fmt::Display for TransientRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.0)
+        formatter.write_str(match self {
+            Self::Other(message) => message,
+            Self::S3 { .. } => "the store asked to be retried",
+        })
     }
 }
 
@@ -760,6 +787,13 @@ where
             Err(error) if is_transient(&error) => {
                 let Some(delay) = delays.next() else {
                     return Err(error);
+                };
+                let delay = match error.downcast_ref::<TransientRequest>() {
+                    Some(TransientRequest::S3 {
+                        retry_after: Some(retry_after),
+                        ..
+                    }) => delay.max(*retry_after),
+                    _ => delay,
                 };
                 warn!(
                     "HTTP {verb} {url} attempt {attempt} failed after {:?} (transient): {error}; retrying in {delay:?}",

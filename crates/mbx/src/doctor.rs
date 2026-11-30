@@ -20,6 +20,14 @@ struct Check {
     severity: Severity,
     name: &'static str,
     detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<FailureReason>,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FailureReason {
+    Throttled,
 }
 
 impl Check {
@@ -28,6 +36,7 @@ impl Check {
             severity: Severity::Pass,
             name,
             detail: detail.into(),
+            reason: None,
         }
     }
 
@@ -36,6 +45,7 @@ impl Check {
             severity: Severity::Warn,
             name,
             detail: detail.into(),
+            reason: None,
         }
     }
 
@@ -44,6 +54,7 @@ impl Check {
             severity: Severity::Fail,
             name,
             detail: detail.into(),
+            reason: None,
         }
     }
 
@@ -792,7 +803,13 @@ async fn remote_checks_with_policy(
         .wrap_err("connection check failed")
     {
         Ok(()) => Check::pass("remote", format!("{base_url} ({namespace}) is compatible")),
-        Err(error) => Check::fail("remote", format!("{error:#}")),
+        Err(error) => {
+            let mut check = Check::fail("remote", format!("{error:#}"));
+            if mbx_cache_core::is_remote_throttled(&error) {
+                check.reason = Some(FailureReason::Throttled);
+            }
+            check
+        }
     };
     let mut checks = vec![policy];
     checks.extend(credentials.map(|origin| Check::pass("credentials", origin.describe())));

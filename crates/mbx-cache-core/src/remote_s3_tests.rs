@@ -683,6 +683,55 @@ async fn a_reachable_bucket_passes_the_connection_probe() {
 }
 
 #[tokio::test]
+async fn connection_probe_waits_for_retry_after_before_retrying() {
+    let mut server = mockito::Server::new_async().await;
+    let path = "/cache-bucket/acme/v1/connectivity-probe";
+    let throttled = server
+        .mock("GET", path)
+        .with_status(503)
+        .with_body(s3_error_body("SlowDown"))
+        .with_header("Retry-After", "1")
+        .expect(1)
+        .create_async()
+        .await;
+    let reachable = server
+        .mock("GET", path)
+        .with_status(404)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let store = test_store_with(&server, Duration::from_secs(1), 1);
+    let start = Instant::now();
+    store.check_connection().await.unwrap();
+
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    throttled.assert_async().await;
+    reachable.assert_async().await;
+}
+
+#[test]
+fn retry_after_accepts_http_dates_and_ignores_invalid_values() {
+    let now = httpdate::parse_http_date("Sun, 06 Nov 1994 08:50:00 GMT").unwrap();
+    assert_eq!(
+        parse_retry_after("Sun, 06 Nov 1994 08:51:00 GMT", now),
+        Some(Duration::from_secs(60))
+    );
+    assert_eq!(parse_retry_after("60", now), Some(Duration::from_secs(60)));
+
+    for value in [
+        "",
+        "-1",
+        "+1",
+        "1.5",
+        "soon",
+        "Sun, 06 Nov 1994 08:49:37 GMT",
+    ] {
+        assert_eq!(parse_retry_after(value, now), None, "{value}");
+    }
+}
+
+#[tokio::test]
 async fn rejected_credentials_are_named_in_the_connection_probe() {
     let mut server = mockito::Server::new_async().await;
     server
@@ -1421,7 +1470,9 @@ async fn a_failed_manifest_refresh_is_not_retried_again() {
     let error = store
         .put_action_manifest_unconditionally(&key, || async {
             attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Err(eyre::Report::new(TransientRequest("refresh timed out")))
+            Err(eyre::Report::new(TransientRequest::Other(
+                "refresh timed out",
+            )))
         })
         .await
         .unwrap_err();

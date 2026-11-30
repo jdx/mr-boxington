@@ -22,6 +22,7 @@ eyre = "0.6"
 fslock = "0.2"
 futures-util = "0.3"
 hex = "0.4"
+httpdate = "1"
 log = "0.4"
 memchr = "2"
 mbx-cache-protocol = { path = "../mbx-cache-protocol", version = "0.5.23" }
