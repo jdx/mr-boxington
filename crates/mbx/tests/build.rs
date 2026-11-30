@@ -3936,6 +3936,99 @@ fn build_script_shim_does_not_redirty_its_compilation() {
     );
 }
 
+/// A CI job's cache step restores `target/` wherever that job checked the
+/// repository out, which is not always where the job that saved it did: a
+/// fork, a renamed repository and a second checkout of the same job all mount
+/// the directory at a new path. A build-script launcher names its pinned mbx
+/// by absolute path, so every launcher in the restored directory names a file
+/// that is not there, and running one fails with "No such file or directory"
+/// although the launcher itself exists.
+///
+/// Cargo runs such a launcher whenever it reruns a build script it did not
+/// recompile. In a real job that is a `cc`-using dependency whose `HOST_CC`
+/// changed, because mbx points it at a shim directory named for mbx's own
+/// path. The fixture names its trigger outright.
+#[cfg(unix)]
+#[test]
+fn a_ci_target_restored_at_another_path_still_runs_its_build_scripts() {
+    // A short root with no whitespace, since a long or spaced `TMPDIR` gets
+    // the relative shell launcher, which survives a move.
+    let root = tempfile::Builder::new()
+        .prefix("m")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let saved = root.path().join("saved");
+    let restored = root.path().join("restored");
+    // The dependency stays put, as a registry crate does, so Cargo gives its
+    // build script the same unit at both checkouts and does not recompile it.
+    let dependency = root.path().join("dependency");
+    std::fs::create_dir_all(dependency.join("src")).unwrap();
+    std::fs::write(
+        dependency.join("Cargo.toml"),
+        "[package]\nname = \"scripted\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dependency.join("build.rs"),
+        "fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:rerun-if-env-changed=FIXTURE_TRIGGER\");\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dependency.join("src/lib.rs"),
+        "pub fn value() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(saved.join("src")).unwrap();
+    std::fs::write(
+        saved.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"moved-target-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nscripted = {{ path = {:?} }}\n",
+            dependency.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        saved.join("src/lib.rs"),
+        "pub fn value() -> u32 { scripted::value() }\n",
+    )
+    .unwrap();
+    generate_lockfile(&saved);
+    // The cache step leaves a real directory, and in CI mbx builds into the
+    // one it finds rather than replacing it with a managed view.
+    std::fs::create_dir(saved.join("target")).unwrap();
+
+    let first_store = tempfile::tempdir().unwrap();
+    build_with(
+        &saved,
+        first_store.path(),
+        &reports.path().join("saved.json"),
+        &[("CI", "true"), ("FIXTURE_TRIGGER", "1")],
+    );
+    let launchers = find_files(&saved.join("target/debug/build"), |path| {
+        std::fs::read(path).is_ok_and(|contents| contents.starts_with(b"#!/"))
+    });
+    assert!(
+        !launchers.is_empty(),
+        "the first build should leave an absolute launcher for the build script"
+    );
+
+    // The next job: the same `target/` at another path, on a runner whose
+    // store is empty.
+    std::fs::rename(&saved, &restored).unwrap();
+    let second_store = tempfile::tempdir().unwrap();
+    let (_, stderr) = build_with(
+        &restored,
+        second_store.path(),
+        &reports.path().join("restored.json"),
+        &[("CI", "true"), ("FIXTURE_TRIGGER", "2")],
+    );
+    assert!(
+        !stderr.contains("never executed"),
+        "the build script should have run from the restored directory: {stderr}"
+    );
+}
+
 /// Write a fixture that relies on Cargo's implicit package-wide build-script
 /// input. Its execution log lives outside the package so observing a run does
 /// not itself invalidate that input.
