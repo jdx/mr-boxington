@@ -32,6 +32,7 @@ use eyre::{Result, bail, eyre};
 use log::warn;
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -374,6 +375,30 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.check_connection().await,
             Backend::S3(store) => store.check_connection().await,
+        }
+    }
+
+    /// The newest action descriptor schema the service accepts, per action kind.
+    ///
+    /// Taken from the service's capability advertisement. An empty map means
+    /// the service advertises no schemas, as an object store never does, which
+    /// says nothing about what it accepts.
+    pub async fn action_schemas(&self) -> Result<BTreeMap<String, u8>> {
+        match &self.backend {
+            Backend::Http(client) => client.action_schemas().await,
+            Backend::S3(_) => Ok(BTreeMap::new()),
+        }
+    }
+
+    /// Whether to publish a `kind` action described with schema `schema`.
+    ///
+    /// `false` when the service advertises an older schema for `kind`, which it
+    /// would reject. The first refusal for a kind in a session is logged.
+    pub(crate) async fn accepts_action_schema(&self, kind: &str, schema: u8) -> bool {
+        match &self.backend {
+            Backend::Http(client) => client.accepts_action_schema(kind, schema).await,
+            // An object store stores whatever it is given.
+            Backend::S3(_) => true,
         }
     }
 

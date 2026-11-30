@@ -4225,6 +4225,128 @@ async fn an_action_result_is_published_after_the_blobs_it_references() {
     );
 }
 
+/// Warnings logged by any test in this binary, kept so a test can check what
+/// it reported. Each test filters for its own messages.
+fn captured_warnings() -> &'static std::sync::Mutex<Vec<String>> {
+    struct Capture;
+    static WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    impl log::Log for Capture {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                WARNINGS.lock().unwrap().push(record.args().to_string());
+            }
+        }
+        fn flush(&self) {}
+    }
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        static CAPTURE: Capture = Capture;
+        log::set_logger(&CAPTURE).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+    &WARNINGS
+}
+
+/// A server that advertises an older schema for an action kind would reject
+/// every result of that kind, so the session skips them and says once why.
+/// Other kinds the server accepts still publish.
+#[tokio::test]
+async fn results_of_a_kind_whose_schema_the_server_predates_are_skipped_with_one_warning() {
+    let warnings = captured_warnings();
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("GET", "/v1/capabilities")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            serde_json::json!({
+                "protocol": {"major": 1},
+                "action_kinds": {
+                    "build-script": {"action_schema": 5, "metadata_schema": 1},
+                    "rustc": {"action_schema": 1, "metadata_schema": 1},
+                },
+            })
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    let descriptors = [
+        br#"{"kind":"build-script","script":"first","version":6}"#.as_slice(),
+        br#"{"kind":"build-script","script":"second","version":6}"#.as_slice(),
+        br#"{"kind":"rustc","version":1}"#.as_slice(),
+    ];
+    let actions: Vec<CacheDigest> = descriptors
+        .iter()
+        .map(|bytes| CacheDigest::blake3(bytes))
+        .collect();
+    for action in &actions {
+        server
+            .mock("PUT", blob_path(action).as_str())
+            .with_status(200)
+            .create_async()
+            .await;
+    }
+    let refused: Vec<_> = futures_util::future::join_all(actions[..2].iter().map(|action| {
+        server
+            .mock("PUT", action_path(action).as_str())
+            .with_status(422)
+            .expect(0)
+            .create_async()
+    }))
+    .await;
+    let accepted = server
+        .mock("PUT", action_path(&actions[2]).as_str())
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+    let agent = remote_agent(
+        &server,
+        directory.path().join("writer"),
+        RemoteCacheMode::WriteOnly,
+    );
+
+    let mut requests = Vec::new();
+    for (index, (bytes, action)) in descriptors.iter().zip(&actions).enumerate() {
+        let source = directory.path().join(format!("descriptor-{index}"));
+        fs::write(&source, bytes).unwrap();
+        requests.push(AgentRequest::StoreBlob {
+            digest: action.clone(),
+            source,
+        });
+        requests.push(AgentRequest::StoreActionResult {
+            result: RemoteActionResult {
+                action: action.clone(),
+                metadata: None,
+                output_root: None,
+                version: 1,
+            },
+        });
+    }
+    agent.handle_requests(requests).await;
+    agent.wait_for_uploads().await;
+
+    for mock in refused {
+        mock.assert_async().await;
+    }
+    accepted.assert_async().await;
+    let reported: Vec<String> = warnings
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|warning| warning.contains("build-script uploads skipped"))
+        .cloned()
+        .collect();
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    for expected in ["schema 6", "at most schema 5", "upgrade the cache server"] {
+        assert!(reported[0].contains(expected), "{}", reported[0]);
+    }
+}
+
 /// A hit-only run must not retract or needlessly republish what an earlier
 /// session advertised, even if a speculative re-upload fails.
 #[tokio::test]

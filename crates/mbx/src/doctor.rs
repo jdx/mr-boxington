@@ -3,6 +3,7 @@
 use crate::config::Config;
 use crate::policy;
 use eyre::{Context, Result};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -811,10 +812,61 @@ async fn remote_checks_with_policy(
             check
         }
     };
+    let compatible = remote.severity == Severity::Pass;
     let mut checks = vec![policy];
     checks.extend(credentials.map(|origin| Check::pass("credentials", origin.describe())));
     checks.push(remote);
+    // Only an upload can be refused for its schema; a read of an older
+    // schema is simply a miss.
+    if compatible && effective_mode.is_some_and(|mode| mode.writes()) {
+        match client.action_schemas().await {
+            Ok(advertised) => checks.extend(action_schema_check(&advertised)),
+            Err(error) => checks.push(Check::warn(
+                "action schemas",
+                format!("could not read the server's action schemas: {error:#}"),
+            )),
+        }
+    }
     checks
+}
+
+/// The action descriptor schema this client writes for each kind it publishes.
+fn client_action_schemas() -> [(&'static str, u8); 3] {
+    [
+        (
+            crate::build_script::ADAPTER,
+            crate::build_script::ACTION_SCHEMA_VERSION,
+        ),
+        ("cc", mbx_cache_cc::ACTION_SCHEMA_VERSION),
+        ("rustc", mbx_cache_rustc::ACTION_SCHEMA_VERSION),
+    ]
+}
+
+/// A warning naming each action kind whose schema the server predates.
+///
+/// Builds skip uploads of those kinds, so their results are never shared until
+/// the server is upgraded. A kind the server does not advertise is not judged.
+fn action_schema_check(advertised: &BTreeMap<String, u8>) -> Option<Check> {
+    let outdated: Vec<String> = client_action_schemas()
+        .into_iter()
+        .filter_map(|(kind, schema)| {
+            let accepted = *advertised.get(kind)?;
+            (schema > accepted).then(|| {
+                format!(
+                    "{kind} (mbx writes schema {schema}, the server accepts at most {accepted})"
+                )
+            })
+        })
+        .collect();
+    (!outdated.is_empty()).then(|| {
+        Check::warn(
+            "action schemas",
+            format!(
+                "uploads skipped for {}; upgrade the cache server to share these results",
+                outdated.join(", ")
+            ),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1179,6 +1231,32 @@ mod tests {
 
     #[cfg(not(unix))]
     fn make_executable(_path: &Path) {}
+
+    #[test]
+    fn an_older_server_action_schema_warns_for_that_kind_only() {
+        let current = BTreeMap::from(
+            client_action_schemas().map(|(kind, schema)| (kind.to_string(), schema)),
+        );
+        assert!(action_schema_check(&current).is_none());
+        assert!(action_schema_check(&BTreeMap::new()).is_none());
+
+        let mut older = current;
+        older.insert(
+            crate::build_script::ADAPTER.into(),
+            crate::build_script::ACTION_SCHEMA_VERSION - 1,
+        );
+        let check = action_schema_check(&older).expect("an older schema should warn");
+        assert_eq!(check.severity, Severity::Warn);
+        assert_eq!(check.name, "action schemas");
+        let expected = format!(
+            "build-script (mbx writes schema {}, the server accepts at most {})",
+            crate::build_script::ACTION_SCHEMA_VERSION,
+            crate::build_script::ACTION_SCHEMA_VERSION - 1,
+        );
+        assert!(check.detail.contains(&expected), "{}", check.detail);
+        assert!(check.detail.contains("upgrade the cache server"));
+        assert!(!check.detail.contains("rustc"));
+    }
 
     #[test]
     fn missing_remote_namespace_fails() {

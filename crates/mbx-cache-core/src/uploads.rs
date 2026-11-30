@@ -26,8 +26,9 @@ use crate::{
 use futures_util::future::{BoxFuture, Shared};
 use futures_util::{FutureExt, StreamExt, stream};
 use log::warn;
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -149,6 +150,9 @@ enum QueuedUpload {
     },
     ActionResult {
         result: RemoteActionResult,
+        /// The local copy of the action descriptor, read for its kind and
+        /// schema before the upload. `None` when the CAS does not hold it.
+        descriptor: Option<PathBuf>,
         prerequisites: Vec<UploadTicket>,
         done: tokio::sync::oneshot::Sender<UploadOutcome>,
     },
@@ -294,6 +298,7 @@ impl UploadQueue {
     pub(crate) fn queue_action_result(
         &self,
         result: &RemoteActionResult,
+        descriptor: Option<PathBuf>,
         connection: &ConnectionUploads,
     ) {
         let mut prerequisites = connection.prerequisites();
@@ -319,6 +324,7 @@ impl UploadQueue {
             .insert(result.action.clone(), ticket);
         self.push(QueuedUpload::ActionResult {
             result: result.clone(),
+            descriptor,
             prerequisites,
             done,
         });
@@ -556,10 +562,13 @@ impl Inner {
             }
             QueuedUpload::ActionResult {
                 result,
+                descriptor,
                 prerequisites,
                 done,
             } => {
-                let outcome = self.upload_action_result(&result, prerequisites).await;
+                let outcome = self
+                    .upload_action_result(&result, descriptor.as_deref(), prerequisites)
+                    .await;
                 let _ = done.send(outcome);
             }
         }
@@ -630,6 +639,7 @@ impl Inner {
     async fn upload_action_result(
         &self,
         result: &RemoteActionResult,
+        descriptor: Option<&Path>,
         prerequisites: Vec<UploadTicket>,
     ) -> UploadOutcome {
         for prerequisite in prerequisites {
@@ -649,6 +659,13 @@ impl Inner {
                 );
                 return UploadOutcome::Skipped;
             }
+        }
+        // The server reads the descriptor's kind and schema and rejects a
+        // schema newer than it knows, so an upload it would refuse is not sent.
+        if let Some(ActionSchema { kind, version }) = descriptor.and_then(action_schema)
+            && !self.remote.accepts_action_schema(&kind, version).await
+        {
+            return UploadOutcome::Skipped;
         }
         let _permit = match self.transfers.acquire().await {
             Ok(permit) => permit,
@@ -681,6 +698,20 @@ impl Inner {
             }
         }
     }
+}
+
+/// The fields a cache server reads from an action descriptor to choose its
+/// validator.
+#[derive(Deserialize)]
+struct ActionSchema {
+    kind: String,
+    version: u8,
+}
+
+/// The kind and schema an action descriptor declares, or `None` for a
+/// descriptor that is gone or does not declare both.
+fn action_schema(path: &Path) -> Option<ActionSchema> {
+    serde_json::from_slice(&crate::local::read_untouched(path).ok()?).ok()
 }
 
 fn ticket_channel() -> (tokio::sync::oneshot::Sender<UploadOutcome>, UploadTicket) {

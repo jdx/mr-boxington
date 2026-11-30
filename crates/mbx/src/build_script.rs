@@ -24,7 +24,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Instant, SystemTime};
 
-const ADAPTER: &str = "build-script";
+pub(crate) const ADAPTER: &str = "build-script";
+
+/// The build-script action descriptor schema this client writes.
+///
+/// Results stored before resolved stream roots were normalized may still
+/// contain the publishing checkout's canonical target paths. Keys before 6
+/// named no profile, so profiles that compile a script identically shared
+/// their runs.
+pub(crate) const ACTION_SCHEMA_VERSION: u8 = 6;
 
 #[derive(Debug, Serialize)]
 struct Invocation<'a> {
@@ -883,11 +891,7 @@ fn build_action(
         kind: ADAPTER,
         out_dir: out_dir.as_deref(),
         profile: &profile,
-        // Results stored before resolved stream roots were normalized may
-        // still contain the publishing checkout's canonical target paths.
-        // Keys before 6 named no profile, so profiles that compile a script
-        // identically shared its runs.
-        version: 6,
+        version: ACTION_SCHEMA_VERSION,
     })?;
     let digest = CacheDigest::blake3(&bytes);
     Ok(Some((bytes, digest)))

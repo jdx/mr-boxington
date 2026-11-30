@@ -2549,7 +2549,10 @@ impl CacheAgent {
             .unwrap()
             .insert(result.action.clone());
         if let Some(uploads) = &self.uploads {
-            uploads.queue_action_result(result, connection);
+            // The descriptor is read on the upload worker, off this request; a
+            // missing one leaves the server to judge the upload.
+            let descriptor = self.cas.path_for(&result.action).ok();
+            uploads.queue_action_result(result, descriptor, connection);
         }
         Ok(AgentResponse::ActionStored { path })
     }

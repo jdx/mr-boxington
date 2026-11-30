@@ -28,11 +28,11 @@ use reqwest::header::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use url::{Host, Url};
@@ -140,13 +140,18 @@ const MAX_UPLOAD_BLOB_PACK_BYTES: u64 = 64 * 1024 * 1024;
 /// `Default` is also the answer for a server with no capabilities endpoint:
 /// no blob packs and no compression, which is exactly how every request
 /// behaved before either feature existed.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct NegotiatedCapabilities {
     blob_packs: Option<BlobPackLimits>,
     blob_pack_uploads: Option<BlobPackLimits>,
     action_batches: Option<usize>,
     zstd_uploads: bool,
     action_promises: bool,
+    /// The newest action descriptor schema the server accepts, per action kind.
+    ///
+    /// Empty when the server advertises none, which says nothing about what it
+    /// accepts rather than that it accepts nothing.
+    action_schemas: Arc<BTreeMap<String, u8>>,
 }
 
 #[derive(Serialize)]
@@ -180,6 +185,9 @@ pub(crate) struct HttpRemoteCache {
     blob_pack_uploads_disabled: AtomicBool,
     action_batches_disabled: AtomicBool,
     action_promises_disabled: AtomicBool,
+    /// Action kinds whose uploads this session skipped because the server
+    /// accepts only an older descriptor schema, so each is reported once.
+    outdated_action_kinds: Mutex<BTreeSet<String>>,
     /// Wall clock this session may lose to reads that fail before it stops
     /// asking.
     ///
@@ -270,6 +278,7 @@ impl HttpRemoteCache {
             blob_pack_uploads_disabled: AtomicBool::new(false),
             action_batches_disabled: AtomicBool::new(false),
             action_promises_disabled: AtomicBool::new(false),
+            outdated_action_kinds: Mutex::new(BTreeSet::new()),
             read_stall: StallBudget::new(),
             write_stall: StallBudget::new(),
         })
@@ -317,7 +326,7 @@ impl HttpRemoteCache {
         self.capabilities
             .get_or_try_init(|| self.write_attempt(self.fetch_capabilities(true)))
             .await
-            .copied()
+            .cloned()
     }
 
     /// Run one upload attempt against the write budget.
@@ -349,6 +358,49 @@ impl HttpRemoteCache {
     pub(crate) async fn check_connection(&self) -> Result<()> {
         self.fetch_capabilities(false).await?;
         Ok(())
+    }
+
+    /// The newest action descriptor schema the server accepts, per action kind.
+    ///
+    /// Empty when the server advertises none.
+    pub(crate) async fn action_schemas(&self) -> Result<BTreeMap<String, u8>> {
+        Ok(self
+            .negotiated_capabilities()
+            .await?
+            .action_schemas
+            .as_ref()
+            .clone())
+    }
+
+    /// Whether the server accepts `kind` actions described with `schema`.
+    ///
+    /// The server rejects a descriptor newer than it understands, so sending
+    /// one only fails. A refusal is reported once per kind for the session,
+    /// naming both schemas, so a client that outpaced its server says so
+    /// rather than silently missing the cache. A server that advertises
+    /// nothing for `kind`, or whose capabilities cannot be read, is given the
+    /// upload and left to answer for itself.
+    pub(crate) async fn accepts_action_schema(&self, kind: &str, schema: u8) -> bool {
+        let Ok(capabilities) = self.upload_capabilities().await else {
+            return true;
+        };
+        let Some(&accepted) = capabilities.action_schemas.get(kind) else {
+            return true;
+        };
+        if schema <= accepted {
+            return true;
+        }
+        if self
+            .outdated_action_kinds
+            .lock()
+            .unwrap()
+            .insert(kind.to_owned())
+        {
+            warn!(
+                "remote cache {kind} uploads skipped: this mbx writes {kind} action schema {schema}, but the server accepts at most schema {accepted}; upgrade the cache server to share {kind} results"
+            );
+        }
+        false
     }
 
     fn action_result_endpoint(&self, action: &CacheDigest) -> Result<Url> {
@@ -443,7 +495,7 @@ impl HttpRemoteCache {
         self.capabilities
             .get_or_try_init(|| self.fetch_capabilities(true))
             .await
-            .copied()
+            .cloned()
     }
 
     async fn fetch_capabilities(&self, allow_missing: bool) -> Result<NegotiatedCapabilities> {
@@ -523,6 +575,13 @@ impl HttpRemoteCache {
             action_batches,
             zstd_uploads,
             action_promises: capabilities.features.action_promises,
+            action_schemas: Arc::new(
+                capabilities
+                    .action_kinds
+                    .iter()
+                    .map(|(kind, capability)| (kind.clone(), capability.action_schema))
+                    .collect(),
+            ),
         })
     }
 
