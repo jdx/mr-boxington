@@ -712,9 +712,12 @@ async fn connection_probe_waits_for_retry_after_before_retrying() {
 
 #[test]
 fn retry_after_accepts_http_dates_and_ignores_invalid_values() {
-    let future = SystemTime::now() + Duration::from_secs(60);
-    let delay = parse_retry_after(&httpdate::fmt_http_date(future)).unwrap();
-    assert!(delay <= Duration::from_secs(60));
+    let now = httpdate::parse_http_date("Sun, 06 Nov 1994 08:50:00 GMT").unwrap();
+    assert_eq!(
+        parse_retry_after("Sun, 06 Nov 1994 08:51:00 GMT", now),
+        Some(Duration::from_secs(60))
+    );
+    assert_eq!(parse_retry_after("60", now), Some(Duration::from_secs(60)));
 
     for value in [
         "",
@@ -724,7 +727,7 @@ fn retry_after_accepts_http_dates_and_ignores_invalid_values() {
         "soon",
         "Sun, 06 Nov 1994 08:49:37 GMT",
     ] {
-        assert_eq!(parse_retry_after(value), None, "{value}");
+        assert_eq!(parse_retry_after(value, now), None, "{value}");
     }
 }
 

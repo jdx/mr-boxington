@@ -950,7 +950,7 @@ impl FailedRequest {
                 .headers()
                 .get(RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
-                .and_then(parse_retry_after),
+                .and_then(|value| parse_retry_after(value, SystemTime::now())),
             _ => None,
         };
         // Bounded like every other body this client reads. An error document is
@@ -1041,7 +1041,7 @@ impl FailedRequest {
     }
 }
 
-fn parse_retry_after(value: &str) -> Option<Duration> {
+fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
     let value = value.trim();
     if value.bytes().all(|byte| byte.is_ascii_digit()) {
         let delay = Duration::from_secs(value.parse().ok()?);
@@ -1050,7 +1050,7 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
     }
     httpdate::parse_http_date(value)
         .ok()?
-        .duration_since(SystemTime::now())
+        .duration_since(now)
         .ok()
 }
 
