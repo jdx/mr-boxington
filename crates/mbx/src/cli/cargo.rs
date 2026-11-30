@@ -453,7 +453,7 @@ fn cargo_with_settings_bypass_log_and_roots(
         #[cfg(unix)]
         crate::target_seed::repair_all_launchers(
             &view.join(lane),
-            &crate::target_seed::profile_directories(arguments),
+            &crate::target_seed::profile_directories(&expanded),
         );
         if config.target.seed {
             seed_target_view(
@@ -471,6 +471,15 @@ fn cargo_with_settings_bypass_log_and_roots(
         // build is about to write through. Keep that directory's record fresh
         // so collection does not treat it as idle.
         target::touch_managed(config, &roots.workspace_root, &placement.touch_path);
+        // A directory mbx does not manage moves too, and in CI it does so
+        // routinely: a job's cache step restores `target/` wherever that job
+        // checked the repository out. Build scripts live in the build
+        // directory when Cargo keeps one apart from the target directory.
+        #[cfg(unix)]
+        crate::target_seed::repair_all_launchers(
+            roots.build_dir.as_deref().unwrap_or(&roots.target_dir),
+            &crate::target_seed::profile_directories(&expanded),
+        );
     }
 
     // Probed rather than assumed, and only on the one run that will say
