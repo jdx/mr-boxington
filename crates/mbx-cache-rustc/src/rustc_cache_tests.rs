@@ -242,7 +242,7 @@ fn tracks_native_search_path_contents_and_hashes_a_named_static_library() {
         ..context(&[])
     };
     let prediction = invocation.prediction(&action_context, &discovered).unwrap();
-    assert_eq!(prediction.version, 4);
+    assert_eq!(prediction.version, PREDICTION_VERSION);
     std::fs::write(native.join("added.lib"), "second").unwrap();
     let predicted = prediction
         .discover(
@@ -1606,6 +1606,7 @@ fn compact_prediction_keeps_large_source_lists_recordable() {
         environment: vec!["OUT_DIR".into()],
         compiler_duration_ns: 42,
         crate_name: "mise".into(),
+        prefetch_group: String::new(),
     };
 
     let mut uncompressed = prediction.clone();
@@ -1639,6 +1640,106 @@ fn rejects_noncanonical_compact_prediction_prefixes() {
     ] {
         assert!(serde_json::from_str::<RustcInputPrediction>(payload).is_err());
     }
+}
+
+/// A unit of `widget` as Cargo compiles it under one profile, with the
+/// profile's own code-generation options and anything else appended.
+fn profile_invocation(crate_name: &str, extra: &[&str]) -> RustcInvocation {
+    let output = workspace().join("target/debug/deps");
+    let mut arguments = args(&[
+        "--crate-name",
+        crate_name,
+        "--edition=2024",
+        "src/lib.rs",
+        "--crate-type",
+        "lib",
+        "--emit=dep-info,metadata,link",
+        "-C",
+        "metadata=abc123",
+    ]);
+    arguments.extend(args(extra));
+    arguments.push("--out-dir".into());
+    arguments.push(output.as_os_str().to_owned());
+    RustcInvocation::parse(&arguments).unwrap()
+}
+
+#[test]
+fn prefetch_group_follows_the_profile_not_the_crate() {
+    let dev = ["-C", "debuginfo=2", "-C", "embed-bitcode=no"];
+    let release = ["-C", "opt-level=3", "-C", "embed-bitcode=no"];
+    assert_eq!(
+        profile_invocation("widget", &dev).prefetch_group(),
+        profile_invocation("gadget", &dev).prefetch_group(),
+        "crates of one profile share a group"
+    );
+    assert_ne!(
+        profile_invocation("widget", &dev).prefetch_group(),
+        profile_invocation("widget", &release).prefetch_group(),
+        "a release unit is not prefetched by a dev build"
+    );
+    // Options that vary between the units of one profile do not split it.
+    assert_eq!(
+        profile_invocation("widget", &release).prefetch_group(),
+        profile_invocation("widget", &["-C", "opt-level=3", "-C", "lto"]).prefetch_group()
+    );
+    // A shorthand names the same setting as its long form.
+    assert_eq!(
+        profile_invocation("widget", &["-O"]).prefetch_group(),
+        profile_invocation("widget", &["-C", "opt-level=2"]).prefetch_group()
+    );
+    assert_ne!(
+        profile_invocation("widget", &dev).prefetch_group(),
+        profile_invocation(
+            "widget",
+            &[&dev[..], &["--target", "wasm32-unknown-unknown"]].concat()
+        )
+        .prefetch_group(),
+        "another target is another group"
+    );
+}
+
+#[test]
+fn predictions_record_their_prefetch_group() {
+    let invocation = common_invocation();
+    let context = context(&[("src/lib.rs", "pub fn widget() {}")]);
+    let discovered = DiscoveredInputs::from_paths(
+        &workspace(),
+        BTreeSet::new(),
+        BTreeMap::new(),
+        &mbx_cache_core::NoFileDigestCache,
+    )
+    .unwrap();
+    let prediction = invocation.prediction(&context, &discovered).unwrap();
+    assert_eq!(prediction.version, PREDICTION_VERSION);
+    assert_eq!(prediction.prefetch_group, invocation.prefetch_group());
+    let payload = canonical_json(&prediction).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<RustcInputPrediction>(&payload).unwrap(),
+        prediction
+    );
+}
+
+#[test]
+fn a_prefetch_group_must_match_its_prediction_version() {
+    for payload in [
+        // Version 5 always names its group.
+        r#"{"version":5,"inputs":[],"environment":[]}"#,
+        // A group is lowercase hex of a fixed length.
+        r#"{"version":5,"inputs":[],"environment":[],"prefetch_group":"ABCDEF0123456789"}"#,
+        r#"{"version":5,"inputs":[],"environment":[],"prefetch_group":"abc"}"#,
+        // Earlier versions have none.
+        r#"{"version":4,"inputs":[],"environment":[],"prefetch_group":"0123456789abcdef"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<RustcInputPrediction>(payload).is_err(),
+            "{payload}"
+        );
+    }
+    let accepted: RustcInputPrediction = serde_json::from_str(
+        r#"{"version":5,"inputs":["0:a"],"environment":[],"prefetch_group":"0123456789abcdef"}"#,
+    )
+    .unwrap();
+    assert_eq!(accepted.inputs, ["a"]);
 }
 
 #[test]
@@ -2202,6 +2303,7 @@ fn nix_store_prediction_rediscovers_files_and_checks_symlink_targets() {
             environment: Vec::new(),
             compiler_duration_ns: 0,
             crate_name: "core".into(),
+            prefetch_group: String::new(),
         };
         let serialized = serde_json::to_vec(&prediction).unwrap();
         let restored: RustcInputPrediction = serde_json::from_slice(&serialized).unwrap();

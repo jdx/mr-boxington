@@ -81,6 +81,53 @@ impl<'de> serde::Deserialize<'de> for CompilerTiming {
     }
 }
 
+/// The prefetch group an adapter recorded in a prediction's payload, if any.
+///
+/// Read without knowing the adapter's payload schema, the same way the
+/// compiler timing is: only a `prefetch_group` string at the top level of a
+/// JSON object counts. Anything else, including a payload that is not JSON,
+/// has no group and is prefetched with the adapter's other ungrouped
+/// predictions.
+pub(super) fn prediction_prefetch_group(prediction: &ActionPrediction) -> Option<String> {
+    serde_json::from_str::<PrefetchGroup>(&prediction.payload)
+        .ok()
+        .and_then(|group| group.0)
+}
+
+struct PrefetchGroup(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for PrefetchGroup {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct GroupVisitor;
+        impl<'de> serde::de::Visitor<'de> for GroupVisitor {
+            type Value = PrefetchGroup;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a prediction object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut group = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "prefetch_group" {
+                        group = match map.next_value::<serde_json::Value>()? {
+                            serde_json::Value::String(value) if !value.is_empty() => Some(value),
+                            _ => None,
+                        };
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(PrefetchGroup(group))
+            }
+        }
+        deserializer.deserialize_map(GroupVisitor)
+    }
+}
+
 pub(crate) fn select_prefetch_actions<'a>(
     predictions: impl Iterator<Item = &'a ActionPrediction>,
 ) -> BTreeMap<CacheDigest, PrefetchCandidate> {

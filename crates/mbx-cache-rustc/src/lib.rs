@@ -107,6 +107,26 @@ impl From<PathNormalizationError> for BypassReason {
     }
 }
 
+/// Code-generation options that a Cargo profile sets on every unit it builds.
+/// Options Cargo varies from unit to unit within one profile, such as `lto`
+/// and `embed-bitcode`, would split a profile into groups that each wait for
+/// their own first hit, so they are left out. The group keeps these in the
+/// invocation's order, because a later spelling of one option wins.
+const PREFETCH_GROUP_CODEGEN_OPTIONS: &[&str] = &[
+    "debug-assertions",
+    "debuginfo",
+    "opt-level",
+    "overflow-checks",
+    "panic",
+];
+
+/// Hex digits kept from a prefetch group's digest. A group only has to tell
+/// the few profiles of one workspace apart, and every prediction carries it.
+const PREFETCH_GROUP_LEN: usize = 16;
+
+/// The rustc prediction schema this release records.
+pub const PREDICTION_VERSION: u8 = 5;
+
 const SUPPORTED_CODEGEN_OPTIONS: &[&str] = &[
     "codegen-units",
     "control-flow-guard",
@@ -611,6 +631,45 @@ impl RustcInvocation {
         self.target.as_deref()
     }
 
+    /// Name the build settings this compilation shares with the rest of its
+    /// profile: the target and the profile's code-generation options.
+    ///
+    /// A dev and a release build of one workspace record their predictions in
+    /// one manifest, so that `build`, `test`, and Clippy runs can share them.
+    /// Prefetching every prediction there makes a release build download the
+    /// dev build's outputs, and the reverse. The group lets a build prefetch
+    /// only the predictions recorded with settings it is actually compiling
+    /// with. Build scripts and procedural macros get their own group within a
+    /// profile, because Cargo compiles them with the build-override settings;
+    /// the first of them to hit prefetches the rest.
+    ///
+    /// The group selects what to download ahead of time, never what to
+    /// restore: action keys do not depend on it.
+    pub fn prefetch_group(&self) -> String {
+        let mut material = vec![format!("target={}", self.target.as_deref().unwrap_or(""))];
+        for argument in &self.arguments {
+            let Argument::Plain(value) = argument else {
+                continue;
+            };
+            let option = match value.as_str() {
+                "-O" => "opt-level=2",
+                "-g" => "debuginfo=2",
+                value => match value.strip_prefix("--codegen=") {
+                    Some(option) => option,
+                    None => continue,
+                },
+            };
+            let name = option.split_once('=').map_or(option, |(name, _)| name);
+            if PREFETCH_GROUP_CODEGEN_OPTIONS.contains(&name) {
+                material.push(option.to_string());
+            }
+        }
+        let digest = CacheDigest::blake3(
+            format!("rustc-prefetch-group-v1\0{}", material.join("\0")).as_bytes(),
+        );
+        digest.hash[..PREFETCH_GROUP_LEN].to_string()
+    }
+
     /// Return the crate name rustc will assign to this compilation.
     pub fn crate_name(&self) -> &str {
         &self.crate_name
@@ -869,11 +928,12 @@ impl RustcInvocation {
                 .map(|directory| format!("{NATIVE_DIRECTORY_PREDICTION_PREFIX}{directory}")),
         );
         Ok(RustcInputPrediction {
-            version: 4,
+            version: PREDICTION_VERSION,
             inputs: inputs.into_iter().collect(),
             environment: discovered.environment.keys().cloned().collect(),
             compiler_duration_ns: 0,
             crate_name: String::new(),
+            prefetch_group: self.prefetch_group(),
         })
     }
 }
@@ -1075,6 +1135,10 @@ pub struct RustcInputPrediction {
     pub compiler_duration_ns: u64,
     /// Crate name associated with the timing hint.
     pub crate_name: String,
+    /// Build settings group from [`RustcInvocation::prefetch_group`], which
+    /// selects the predictions a build prefetches together. Recorded from
+    /// version 5; empty before it.
+    pub prefetch_group: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1087,6 +1151,8 @@ struct RustcInputPredictionWire {
     compiler_duration_ns: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     crate_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    prefetch_group: String,
 }
 
 impl Serialize for RustcInputPrediction {
@@ -1096,7 +1162,7 @@ impl Serialize for RustcInputPrediction {
     {
         RustcInputPredictionWire {
             version: self.version,
-            inputs: if self.version == 4 {
+            inputs: if self.version >= 4 {
                 compact_prediction_inputs(&self.inputs)
             } else {
                 self.inputs.clone()
@@ -1104,6 +1170,7 @@ impl Serialize for RustcInputPrediction {
             environment: self.environment.clone(),
             compiler_duration_ns: self.compiler_duration_ns,
             crate_name: self.crate_name.clone(),
+            prefetch_group: self.prefetch_group.clone(),
         }
         .serialize(serializer)
     }
@@ -1115,7 +1182,21 @@ impl<'de> Deserialize<'de> for RustcInputPrediction {
         D: Deserializer<'de>,
     {
         let wire = RustcInputPredictionWire::deserialize(deserializer)?;
-        let inputs = if wire.version == 4 {
+        let group_is_valid = if wire.version >= 5 {
+            wire.prefetch_group.len() == PREFETCH_GROUP_LEN
+                && wire
+                    .prefetch_group
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        } else {
+            wire.prefetch_group.is_empty()
+        };
+        if !group_is_valid {
+            return Err(serde::de::Error::custom(
+                "rustc prediction prefetch group is invalid for its version",
+            ));
+        }
+        let inputs = if wire.version >= 4 {
             expand_prediction_inputs(&wire.inputs).map_err(serde::de::Error::custom)?
         } else {
             wire.inputs
@@ -1126,6 +1207,7 @@ impl<'de> Deserialize<'de> for RustcInputPrediction {
             environment: wire.environment,
             compiler_duration_ns: wire.compiler_duration_ns,
             crate_name: wire.crate_name,
+            prefetch_group: wire.prefetch_group,
         })
     }
 }
@@ -1206,7 +1288,7 @@ impl RustcInputPrediction {
         digests: &dyn FileDigestCache,
         store_root: &str,
     ) -> Result<DiscoveredInputs, BypassReason> {
-        if !matches!(self.version, 2..=4) {
+        if !matches!(self.version, 2..=PREDICTION_VERSION) {
             return Err(BypassReason::UnsupportedPrediction);
         }
         if self.inputs.len() > MAX_PREDICTED_INPUTS || self.environment.len() > 4 * 1024 {

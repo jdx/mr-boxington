@@ -518,6 +518,7 @@ fn compiler_timing_survives_a_changed_action_key() {
         environment: Vec::new(),
         compiler_duration_ns: 42,
         crate_name: "demo".into(),
+        prefetch_group: String::new(),
     };
     let prediction = ActionPrediction {
         invocation: invocation.clone(),
@@ -532,6 +533,51 @@ fn compiler_timing_survives_a_changed_action_key() {
 }
 
 #[test]
+fn a_restored_v4_prediction_is_re_recorded_with_its_prefetch_group() {
+    let invocation = RustcInvocation::parse(&[
+        "--crate-name".into(),
+        "demo".into(),
+        "src/lib.rs".into(),
+        "--crate-type".into(),
+        "lib".into(),
+        "--emit=dep-info,metadata,link".into(),
+        "-C".into(),
+        "opt-level=3".into(),
+        "--out-dir".into(),
+        "/work/target/release/deps".into(),
+    ])
+    .unwrap();
+    let restored = RustcInputPrediction {
+        version: 4,
+        inputs: vec!["${workspace}/src/lib.rs".into()],
+        environment: vec!["OUT_DIR".into()],
+        compiler_duration_ns: 42,
+        crate_name: "demo".into(),
+        prefetch_group: String::new(),
+    };
+
+    let payload = grouped_prediction_payload(&restored, &invocation).unwrap();
+    let grouped: RustcInputPrediction = serde_json::from_str(&payload).unwrap();
+    assert_eq!(
+        grouped,
+        RustcInputPrediction {
+            version: mbx_cache_rustc::PREDICTION_VERSION,
+            prefetch_group: invocation.prefetch_group(),
+            ..restored.clone()
+        }
+    );
+
+    // A prediction that already names its group, or predates version 4's
+    // input encoding, is re-recorded exactly as it was restored.
+    assert_eq!(grouped_prediction_payload(&grouped, &invocation), None);
+    let older = RustcInputPrediction {
+        version: 3,
+        ..restored
+    };
+    assert_eq!(grouped_prediction_payload(&older, &invocation), None);
+}
+
+#[test]
 fn prediction_v1_does_not_supply_timing() {
     let invocation = CacheDigest::blake3(b"invocation");
     let timing = RustcInputPrediction {
@@ -540,6 +586,7 @@ fn prediction_v1_does_not_supply_timing() {
         environment: Vec::new(),
         compiler_duration_ns: 42,
         crate_name: "demo".into(),
+        prefetch_group: String::new(),
     };
     let prediction = ActionPrediction {
         invocation: invocation.clone(),

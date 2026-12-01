@@ -3040,7 +3040,8 @@ fn restore_prediction_payload(
             record_prediction_value(
                 invocation_digest.clone(),
                 action,
-                payload.to_string(),
+                grouped_prediction_payload(&input_prediction, invocation)
+                    .unwrap_or_else(|| payload.to_string()),
                 invocation.crate_name(),
             );
             Ok(Some(cached))
@@ -3651,6 +3652,23 @@ fn refresh_prediction(
     Ok(timing)
 }
 
+/// The version-5 form of a version-4 prediction this build just restored
+/// through, so a manifest whose crates keep hitting still learns which
+/// prefetch group each belongs to. The two versions encode inputs alike, so
+/// only the version and the group change.
+fn grouped_prediction_payload(
+    restored: &RustcInputPrediction,
+    invocation: &RustcInvocation,
+) -> Option<String> {
+    if restored.version != 4 {
+        return None;
+    }
+    let mut grouped = restored.clone();
+    grouped.version = mbx_cache_rustc::PREDICTION_VERSION;
+    grouped.prefetch_group = invocation.prefetch_group();
+    String::from_utf8(canonical_json(&grouped).ok()?).ok()
+}
+
 fn decode_prediction_timing(
     prediction: &ActionPrediction,
     invocation: &CacheDigest,
@@ -3659,7 +3677,7 @@ fn decode_prediction_timing(
         bail!("cache agent returned an incompatible rustc timing prediction");
     }
     let timing: RustcInputPrediction = serde_json::from_str(&prediction.payload)?;
-    if !matches!(timing.version, 2..=4)
+    if !matches!(timing.version, 2..=mbx_cache_rustc::PREDICTION_VERSION)
         || timing.crate_name.len() > 256
         || timing.crate_name.contains(['\0', '\n', '\r'])
         || String::from_utf8(canonical_json(&timing)?)? != prediction.payload
