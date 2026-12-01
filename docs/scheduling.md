@@ -277,7 +277,9 @@ machine, as shown by kswapd scans and direct-reclaim stalls in `/proc/vmstat`.
 A cgroup that reclaims against its own `memory.high` or `memory.max`, such as
 an unrelated service on a shared machine, stalls in the host's PSI too, but
 another compilation would not add to that. Such stalls still count when they
-are in one of the cgroups mbx runs in, and so does low headroom.
+are in one of the cgroups mbx runs in, and so does low headroom. Under
+cgroup v1, or in the root cgroup, mbx has no stall figures of its own, so host
+stalls always count there.
 
 After five healthy
 seconds, mbx admits at most one compilation every half second for five seconds,
