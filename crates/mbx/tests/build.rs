@@ -4583,6 +4583,88 @@ fn main() {
     );
 }
 
+/// An output that embeds only roots both checkouts share, here `CARGO_HOME`,
+/// is keyed on those roots rather than on the output directory, so a second
+/// checkout reuses it. One that embeds its own package directory is not.
+#[cfg(unix)]
+#[test]
+fn build_script_output_embedding_a_shared_root_crosses_checkouts() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let cargo_home = tempfile::tempdir().unwrap();
+    let cargo_home = cargo_home.path().to_str().unwrap();
+    let settings = [
+        ("MBX_TARGET_VIEWS", "1"),
+        ("MBX_BUILD_SCRIPT_EXECUTION", "1"),
+        ("MBX_CACHE_LINKS", "0"),
+        ("MBX_INCREMENTAL", "0"),
+        ("MBX_SEED_INCREMENTAL", "0"),
+        ("CARGO_HOME", cargo_home),
+    ];
+    for (variable, shared) in [("CARGO_HOME", true), ("CARGO_MANIFEST_DIR", false)] {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        for project in [first.path(), second.path()] {
+            std::fs::create_dir_all(project.join("src")).unwrap();
+            std::fs::write(
+                project.join("Cargo.toml"),
+                "[package]\nname = \"embedded-root-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                project.join("build.rs"),
+                format!(
+                    r#"fn main() {{
+    println!("cargo:rerun-if-changed=build.rs");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("root.txt"), std::env::var("{variable}").unwrap()).unwrap();
+    std::fs::write("ran", "executed").unwrap();
+}}
+"#
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                project.join("src/main.rs"),
+                "fn main() { println!(\"{}\", include_str!(concat!(env!(\"OUT_DIR\"), \"/root.txt\"))); }\n",
+            )
+            .unwrap();
+            generate_lockfile(project);
+        }
+        build_with(
+            first.path(),
+            store.path(),
+            &reports.path().join(format!("{variable}-first.json")),
+            &settings,
+        );
+        let (warm, stderr) = build_with(
+            second.path(),
+            store.path(),
+            &reports.path().join(format!("{variable}-second.json")),
+            &settings,
+        );
+        assert!(first.path().join("ran").exists());
+        assert_eq!(
+            !second.path().join("ran").exists(),
+            shared,
+            "embedding {variable}: {warm}\n{stderr}"
+        );
+        let output = Command::new(second.path().join("target/debug/embedded-root-fixture"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let expected = if shared {
+            cargo_home.to_owned()
+        } else {
+            std::fs::canonicalize(second.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+    }
+}
+
 /// Canonical OUT_DIR strings in directives must follow the receiving checkout,
 /// even though Cargo's target path names a symlink to a different managed view.
 #[cfg(unix)]
