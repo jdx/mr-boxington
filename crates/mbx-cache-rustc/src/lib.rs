@@ -141,6 +141,9 @@ const SUPPORTED_CODEGEN_OPTIONS: &[&str] = &[
     "target-cpu",
     "target-feature",
     "tls-model",
+    // Only lets rustc link crates whose target modifiers differ, without
+    // refusing or warning; it does not change the code generated.
+    "unsafe-allow-abi-mismatch",
 ];
 
 const NATIVE_DIRECTORY_PREDICTION_PREFIX: &str = "@native-directory:";
