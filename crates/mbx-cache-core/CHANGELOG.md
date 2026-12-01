@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.22.0...mbx-cache-core-v0.23.0) - 2026-12-01
+
+### Fixed
+
+- *(remote)* skip uploads and warn when the cache server predates an action schema ([#1050](https://github.com/jdx/mr-boxington/pull/1050))
+- *(remote)* report S3 throttling in doctor and honor Retry-After ([#1045](https://github.com/jdx/mr-boxington/pull/1045))
+- *(cache)* [**breaking**] keep concurrent task manifest updates on S3 buckets without conditional writes ([#1031](https://github.com/jdx/mr-boxington/pull/1031))
+
 ## [0.22.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.21.0...mbx-cache-core-v0.22.0) - 2026-11-24
 
 ### Added
