@@ -3628,6 +3628,37 @@ fn linker_plugin_lto_is_keyed_and_a_plugin_path_bypasses() {
     );
 }
 
+/// rustc suggests `-C unsafe-allow-abi-mismatch` to silence a target-feature
+/// mismatch warning, for instance between Cranelift-built crates and an
+/// LLVM-built `std`. It is keyed as text rather than bypassing every crate.
+#[test]
+fn unsafe_allow_abi_mismatch_is_keyed() {
+    let parse = |extra: &[&str]| {
+        let mut arguments = vec!["--crate-type=lib", "--emit=dep-info,metadata,link"];
+        arguments.extend_from_slice(extra);
+        arguments.push("src/lib.rs");
+        RustcInvocation::parse(&args(&arguments)).unwrap()
+    };
+    let plain = parse(&[]);
+    for (flags, keyed) in [
+        (
+            &["-Cunsafe-allow-abi-mismatch=target-feature"][..],
+            "--codegen=unsafe-allow-abi-mismatch=target-feature",
+        ),
+        (
+            &["-C", "unsafe-allow-abi-mismatch=fixed-x18"][..],
+            "--codegen=unsafe-allow-abi-mismatch=fixed-x18",
+        ),
+    ] {
+        let allowed = parse(flags);
+        assert_ne!(allowed.arguments, plain.arguments, "{flags:?} is keyed");
+        assert!(
+            allowed.arguments.contains(&Argument::Plain(keyed.into())),
+            "{flags:?} is keyed as text"
+        );
+    }
+}
+
 #[test]
 fn install_names_are_only_modeled_for_macos_proc_macros() {
     for kind in ["bin", "rlib", "proc-macro"] {
