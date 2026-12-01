@@ -1270,6 +1270,28 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl RustcInputPrediction {
+    /// This prediction re-recorded at the current version with `group`, when
+    /// it was restored from an older version whose inputs mean the same thing
+    /// at the current one. Versions 3 and 4 differ from it only in how inputs
+    /// are encoded on the wire. Version 2 read every input as a plain path, so
+    /// it converts unless an input carries the native-directory prefix that
+    /// version 3 gave a meaning. Anything else gets `None`.
+    pub fn with_prefetch_group(&self, group: String) -> Option<Self> {
+        let converts = match self.version {
+            3 | 4 => true,
+            2 => !self
+                .inputs
+                .iter()
+                .any(|input| input.starts_with(NATIVE_DIRECTORY_PREDICTION_PREFIX)),
+            _ => false,
+        };
+        converts.then(|| Self {
+            version: PREDICTION_VERSION,
+            prefetch_group: group,
+            ..self.clone()
+        })
+    }
+
     /// Rehash the predicted paths and read the current environment. The caller
     /// still recomputes the full action digest, so changed inputs are misses.
     pub fn discover(

@@ -533,7 +533,7 @@ fn compiler_timing_survives_a_changed_action_key() {
 }
 
 #[test]
-fn a_restored_v4_prediction_is_re_recorded_with_its_prefetch_group() {
+fn a_restored_older_prediction_is_re_recorded_with_its_prefetch_group() {
     let invocation = RustcInvocation::parse(&[
         "--crate-name".into(),
         "demo".into(),
@@ -567,14 +567,31 @@ fn a_restored_v4_prediction_is_re_recorded_with_its_prefetch_group() {
         }
     );
 
-    // A prediction that already names its group, or predates version 4's
-    // input encoding, is re-recorded exactly as it was restored.
+    // A prediction that already names its group is re-recorded exactly as it
+    // was restored.
     assert_eq!(grouped_prediction_payload(&grouped, &invocation), None);
-    let older = RustcInputPrediction {
-        version: 3,
+
+    // Versions 2 and 3, which encode inputs uncompacted, convert as well.
+    for version in [2, 3] {
+        let older = RustcInputPrediction {
+            version,
+            ..restored.clone()
+        };
+        let payload = grouped_prediction_payload(&older, &invocation).unwrap();
+        let grouped: RustcInputPrediction = serde_json::from_str(&payload).unwrap();
+        assert_eq!(grouped.version, mbx_cache_rustc::PREDICTION_VERSION);
+        assert_eq!(grouped.prefetch_group, invocation.prefetch_group());
+        assert_eq!(grouped.inputs, restored.inputs);
+    }
+
+    // Version 2 read a native-directory entry as a plain path; version 3 gave
+    // that prefix a meaning, so such a prediction stays as it was.
+    let ambiguous = RustcInputPrediction {
+        version: 2,
+        inputs: vec!["@native-directory:${workspace}/native".into()],
         ..restored
     };
-    assert_eq!(grouped_prediction_payload(&older, &invocation), None);
+    assert_eq!(grouped_prediction_payload(&ambiguous, &invocation), None);
 }
 
 #[test]

@@ -298,9 +298,8 @@ compilation, so a dev build and a release build that share a manifest do not
 download each other's outputs. Each group starts downloading when its first
 compilation hits, so build scripts and procedural macros, which Cargo compiles
 with different settings from the libraries they serve, are fetched once one of
-them is restored. Predictions recorded before
-mbx tracked these settings are all fetched together, and each is updated the
-next time a build restores it.
+them is restored. Predictions recorded before mbx tracked these settings are
+all fetched together, and each is updated the next time a build restores it.
 
 After a build has published the action manifest for its lockfile, another
 machine can warm its own store from that manifest without running Cargo:

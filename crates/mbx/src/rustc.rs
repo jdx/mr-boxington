@@ -3652,20 +3652,14 @@ fn refresh_prediction(
     Ok(timing)
 }
 
-/// The version-5 form of a version-4 prediction this build just restored
+/// The current-version form of an older prediction this build just restored
 /// through, so a manifest whose crates keep hitting still learns which
-/// prefetch group each belongs to. The two versions encode inputs alike, so
-/// only the version and the group change.
+/// prefetch group each belongs to.
 fn grouped_prediction_payload(
     restored: &RustcInputPrediction,
     invocation: &RustcInvocation,
 ) -> Option<String> {
-    if restored.version != 4 {
-        return None;
-    }
-    let mut grouped = restored.clone();
-    grouped.version = mbx_cache_rustc::PREDICTION_VERSION;
-    grouped.prefetch_group = invocation.prefetch_group();
+    let grouped = restored.with_prefetch_group(invocation.prefetch_group())?;
     String::from_utf8(canonical_json(&grouped).ok()?).ok()
 }
 
