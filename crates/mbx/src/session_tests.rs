@@ -1373,6 +1373,22 @@ fn a_session_that_only_failed_its_remote_is_reportable() {
 }
 
 #[test]
+fn a_session_that_skipped_an_unreachable_remote_is_reportable() {
+    // The outage was reported in one line as the build ran. The summary is
+    // the only place that says how much of the build went without the remote.
+    let stats = agent_stats(|stats| stats.remote_skipped = 3);
+
+    assert!(should_display_stats(&stats));
+    assert!(should_display_short_stats(&stats));
+    let summary = short_summary(&stats);
+    assert!(
+        summary.contains("3 skipped while the remote was unreachable"),
+        "{summary}"
+    );
+    assert!(!summary.contains("remote failures"), "{summary}");
+}
+
+#[test]
 fn short_summary_omits_routine_compiler_probe_bypasses() {
     let routine = agent_stats(|stats| {
         stats.bypasses = BTreeMap::from([

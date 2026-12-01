@@ -1482,3 +1482,99 @@ async fn a_failed_manifest_refresh_is_not_retried_again() {
     never.assert_async().await;
     assert!(store.conditionals_enabled());
 }
+
+/// A store whose endpoint is not running.
+fn refusing_store(retries: i64) -> S3RemoteCache {
+    S3RemoteCache::new(S3RemoteCacheConfig {
+        bucket: "cache-bucket".into(),
+        prefix: String::new(),
+        namespace: "acme".into(),
+        region: "us-east-1".into(),
+        endpoint: Some(crate::reachability::tests::refusing_url()),
+        force_path_style: None,
+        conditional_writes: S3ConditionalWrites::Auto,
+        credentials: credentials(),
+        connect_timeout: Duration::from_secs(1),
+        read_timeout: Duration::from_secs(1),
+        download_timeout: Duration::from_secs(1),
+        retries,
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_endpoint_that_refuses_connections_stops_being_asked() {
+    let store = refusing_store(0);
+    let action = CacheDigest::blake3(b"an action nobody can serve");
+
+    // Without retries each lookup is one connection. Two refusals are still
+    // two failed requests; the third is an outage.
+    for _ in 0..2 {
+        let error = store.get_action_result(&action).await.unwrap_err();
+        assert!(!is_remote_unreachable(&error), "{error:#}");
+        assert!(!store.is_unreachable());
+    }
+    let error = store.get_action_result(&action).await.unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+    assert!(store.is_unreachable());
+
+    // From here every kind of request is turned away before it is sent.
+    let error = store.get_action_result(&action).await.unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+    let error = store
+        .put_blob(&BlobUpload {
+            digest: action.clone(),
+            source: BlobSource::Bytes(b"an action nobody can serve".to_vec()),
+        })
+        .await
+        .unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+    let error = store.check_connection().await.unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+}
+
+#[tokio::test]
+async fn one_lookup_s_retries_are_enough_to_find_the_outage() {
+    // The first request of a build meets a dead endpoint with its retries
+    // still to spend. The third refused connection ends them.
+    let store = refusing_store(5);
+    let action = CacheDigest::blake3(b"an action nobody can serve");
+
+    let error = store.get_action_result(&action).await.unwrap_err();
+
+    assert!(is_remote_unreachable(&error), "{error:#}");
+    assert!(store.is_unreachable());
+}
+
+#[tokio::test]
+async fn a_store_that_answers_with_misses_and_errors_stays_reachable() {
+    let mut server = mockito::Server::new_async().await;
+    let missing = CacheDigest::blake3(b"a miss");
+    let failing = CacheDigest::blake3(b"a server error");
+    let path = |action: &CacheDigest| {
+        format!(
+            "/cache-bucket/acme/v1/action-results/blake3/{}/{}",
+            action.hash, action.size
+        )
+    };
+    server
+        .mock("GET", path(&missing).as_str())
+        .with_status(404)
+        .with_body(s3_error_body("NoSuchKey"))
+        .create_async()
+        .await;
+    server
+        .mock("GET", path(&failing).as_str())
+        .with_status(503)
+        .with_body(s3_error_body("SlowDown"))
+        .create_async()
+        .await;
+    let store = test_store(&server);
+
+    for _ in 0..5 {
+        assert!(store.get_action_result(&missing).await.unwrap().is_none());
+        assert!(store.get_action_result(&failing).await.is_err());
+    }
+
+    assert!(!store.is_unreachable());
+}

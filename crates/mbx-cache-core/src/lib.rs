@@ -43,6 +43,7 @@ mod client;
 mod imds;
 mod local;
 mod path_mapping;
+mod reachability;
 mod remote_http;
 mod remote_s3;
 mod shared_file;
@@ -81,6 +82,7 @@ pub use path_mapping::{
     PathAliases, PathMapping, PathNormalizationError, normalize_mapped_path,
     normalize_resolved_mapped_path, normalize_resolved_mapped_path_with, resolve_path_mappings,
 };
+pub use reachability::is_remote_unreachable;
 use remote_http::HttpRemoteCache;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -334,6 +336,21 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.writes_abandoned(),
             Backend::S3(_) => false,
+        }
+    }
+
+    /// Whether requests are being skipped because the remote cannot be reached.
+    ///
+    /// A few connections in a row that could not be opened, with no response
+    /// between them, make the remote unreachable. Until it answers a background
+    /// probe, every operation on this client fails at once with an error
+    /// [`is_remote_unreachable`] recognises, instead of each being sent and
+    /// retried against a server that is not there. This is reported once, when
+    /// it happens and when it ends.
+    pub fn is_unreachable(&self) -> bool {
+        match &self.backend {
+            Backend::Http(client) => client.is_unreachable(),
+            Backend::S3(store) => store.is_unreachable(),
         }
     }
 
@@ -776,6 +793,11 @@ impl std::fmt::Display for TransientRequest {
 impl std::error::Error for TransientRequest {}
 
 pub(crate) fn is_transient(error: &eyre::Report) -> bool {
+    // The connection failure underneath is transient, but the remote has been
+    // found unreachable, and another attempt would only be refused.
+    if is_remote_unreachable(error) {
+        return false;
+    }
     // An unavailable hostname is a deterministic configuration error. reqwest
     // categorizes it as a connect error, but retrying only delays the diagnosis.
     if is_dns_error(error.as_ref()) {

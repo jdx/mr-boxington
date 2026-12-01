@@ -89,6 +89,14 @@ pub struct AgentStats {
     /// remote that is failing every request from reading as one that merely had
     /// nothing to offer.
     pub remote_failures: u64,
+    /// Remote cache lookups and uploads not attempted because the remote was
+    /// unreachable.
+    ///
+    /// Once a few connections in a row fail, the session stops asking until
+    /// the remote answers again. What it left out in the meantime is counted
+    /// here rather than in `remote_failures`, which counts requests that were
+    /// tried.
+    pub remote_skipped: u64,
     /// Number of task manifest requests made to the remote cache.
     pub remote_manifest_lookups: u64,
     /// Cumulative time spent requesting remote task manifests.

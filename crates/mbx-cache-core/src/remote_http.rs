@@ -4,6 +4,7 @@
 //! implements the full v1 protocol, including the negotiated blob-pack and
 //! batched-lookup extensions that only a protocol server offers.
 
+use crate::reachability::Reachability;
 use crate::{
     ACTION_PROMISE_MEDIA_TYPE, ACTION_RESULT_BATCH_MEDIA_TYPE, ACTION_RESULT_MEDIA_TYPE,
     ActionPromiseCompletion, ActionPromiseJoin, ActionPromiseState, BLOB_MEDIA_TYPE,
@@ -200,6 +201,8 @@ pub(crate) struct HttpRemoteCache {
     /// The same bound for uploads, charged per failed attempt rather than per
     /// object so concurrent uploads stop retrying together.
     write_stall: StallBudget,
+    /// Whether the server has been accepting connections.
+    reachability: Reachability,
 }
 
 /// Wall clock a session may lose to failed requests of one kind before it
@@ -266,8 +269,10 @@ impl HttpRemoteCache {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let credential = remote_credential(&config, client.clone())?;
+        let base_url = normalized_base_url(config.base_url);
         Ok(Self {
-            base_url: normalized_base_url(config.base_url),
+            reachability: Reachability::new(client.clone(), base_url.clone()),
+            base_url,
             namespace: config.namespace,
             client,
             credential,
@@ -302,6 +307,16 @@ impl HttpRemoteCache {
     /// Whether this session has given up on uploading to the remote.
     pub(crate) fn writes_abandoned(&self) -> bool {
         self.write_stall.abandoned()
+    }
+
+    /// Whether requests are being skipped because the server is unreachable.
+    pub(crate) fn is_unreachable(&self) -> bool {
+        self.reachability.is_unreachable()
+    }
+
+    /// Send a request to the cache server, unless it is unreachable.
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        self.reachability.send(request).await
     }
 
     /// Charge a failed read against the session's stall budget.
@@ -500,11 +515,10 @@ impl HttpRemoteCache {
 
     async fn fetch_capabilities(&self, allow_missing: bool) -> Result<NegotiatedCapabilities> {
         let url = self.capabilities_endpoint()?;
-        let response = self
+        let request = self
             .request(reqwest::Method::GET, url, "application/json")
-            .await?
-            .send()
             .await?;
+        let response = self.send(request).await?;
         if allow_missing
             && matches!(
                 response.status(),
@@ -601,13 +615,12 @@ impl HttpRemoteCache {
         };
         join.validate()?;
         let body = serde_json::to_vec(&join)?;
-        let response = self
+        let request = self
             .request(reqwest::Method::POST, url, ACTION_PROMISE_MEDIA_TYPE)
             .await?
             .header(CONTENT_TYPE, ACTION_PROMISE_MEDIA_TYPE)
-            .body(body)
-            .send()
-            .await?;
+            .body(body);
+        let response = self.send(request).await?;
         if matches!(
             response.status(),
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
@@ -647,13 +660,12 @@ impl HttpRemoteCache {
         }
         let url = self.action_promise_endpoint(invocation)?;
         let body = serde_json::to_vec(completion)?;
-        let response = self
+        let request = self
             .request(reqwest::Method::PUT, url, ACTION_PROMISE_MEDIA_TYPE)
             .await?
             .header(CONTENT_TYPE, ACTION_PROMISE_MEDIA_TYPE)
-            .body(body)
-            .send()
-            .await?;
+            .body(body);
+        let response = self.send(request).await?;
         if matches!(
             response.status(),
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
@@ -732,13 +744,12 @@ impl HttpRemoteCache {
         let body = serde_json::to_vec(&DigestList { digests })?;
         let download_timeout = blob_pack_download_timeout(self.download_timeout, digests);
         let download = retry_async("POST", &url, self.retries, || async {
-            let response = self
+            let request = self
                 .request(reqwest::Method::POST, url.clone(), BLOB_PACK_MEDIA_TYPE)
                 .await?
                 .header(CONTENT_TYPE, DIGEST_LIST_MEDIA_TYPE)
-                .body(body.clone())
-                .send()
-                .await?;
+                .body(body.clone());
+            let response = self.send(request).await?;
             if matches!(
                 response.status(),
                 StatusCode::NOT_FOUND
@@ -785,11 +796,10 @@ impl HttpRemoteCache {
     ) -> Result<Option<RemoteActionResult>> {
         let url = self.action_result_endpoint(action)?;
         let result = retry_async("GET", &url, self.retries, || async {
-            let response = self
+            let request = self
                 .request(reqwest::Method::GET, url.clone(), ACTION_RESULT_MEDIA_TYPE)
-                .await?
-                .send()
                 .await?;
+            let response = self.send(request).await?;
             if response.status() == StatusCode::NOT_FOUND {
                 return Ok(None);
             }
@@ -845,7 +855,7 @@ impl HttpRemoteCache {
         let body = serde_json::to_vec(&DigestList { digests: actions })?;
         let bound = MAX_ACTION_RESULT_BYTES.saturating_mul(actions.len() as u64);
         let batch = retry_async("POST", &url, self.retries, || async {
-            let response = self
+            let request = self
                 .request(
                     reqwest::Method::POST,
                     url.clone(),
@@ -853,9 +863,8 @@ impl HttpRemoteCache {
                 )
                 .await?
                 .header(CONTENT_TYPE, DIGEST_LIST_MEDIA_TYPE)
-                .body(body.clone())
-                .send()
-                .await?;
+                .body(body.clone());
+            let response = self.send(request).await?;
             if matches!(
                 response.status(),
                 StatusCode::NOT_FOUND
@@ -899,14 +908,13 @@ impl HttpRemoteCache {
         let body = serde_json::to_vec(result)?;
         retry_async("PUT", &url, self.retries, || {
             self.write_attempt(async {
-                let response = self
+                let request = self
                     .request(reqwest::Method::PUT, url.clone(), ACTION_RESULT_MEDIA_TYPE)
                     .await?
                     .header(CONTENT_TYPE, ACTION_RESULT_MEDIA_TYPE)
                     .header(IF_NONE_MATCH, "*")
-                    .body(body.clone())
-                    .send()
-                    .await?;
+                    .body(body.clone());
+                let response = self.send(request).await?;
                 if !matches!(
                     response.status(),
                     StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT
@@ -925,15 +933,14 @@ impl HttpRemoteCache {
     ) -> Result<Option<RemoteActionManifest>> {
         let url = self.action_manifest_endpoint(key)?;
         retry_async("GET", &url, self.retries, || async {
-            let response = self
+            let request = self
                 .request(
                     reqwest::Method::GET,
                     url.clone(),
                     TASK_ACTION_MANIFEST_MEDIA_TYPE,
                 )
-                .await?
-                .send()
                 .await?;
+            let response = self.send(request).await?;
             if response.status() == StatusCode::NOT_FOUND {
                 return Ok(None);
             }
@@ -970,7 +977,7 @@ impl HttpRemoteCache {
                 } else {
                     request.header(IF_NONE_MATCH, "*")
                 };
-                let response = request.send().await?;
+                let response = self.send(request).await?;
                 if response.status() == StatusCode::PRECONDITION_FAILED {
                     return Ok(ManifestPutOutcome::PreconditionFailed);
                 }
@@ -996,11 +1003,10 @@ impl HttpRemoteCache {
         }
         let url = self.blob_endpoint(digest)?;
         retry_async("GET", &url, self.retries, || async {
-            let response = self
+            let request = self
                 .request(reqwest::Method::GET, url.clone(), media_type)
-                .await?
-                .send()
                 .await?;
+            let response = self.send(request).await?;
             let mut response = error_for_status_with_body(response).await?;
             // Stop reading as soon as the response outgrows the digest it claims
             // to satisfy. A server that streams more than it promised must not be
@@ -1038,11 +1044,10 @@ impl HttpRemoteCache {
         }
         let url = self.blob_endpoint(digest)?;
         let download = retry_async("GET", &url, self.retries, || async {
-            let response = self
+            let request = self
                 .request(reqwest::Method::GET, url.clone(), BLOB_MEDIA_TYPE)
-                .await?
-                .send()
                 .await?;
+            let response = self.send(request).await?;
             let mut response = error_for_status_with_body(response).await?;
             fs::create_dir_all(staging_dir)?;
             let temporary = crate::shared_tempfile_builder().tempfile_in(staging_dir)?;
@@ -1161,7 +1166,7 @@ impl HttpRemoteCache {
                         .header(CONTENT_LENGTH, framed_bytes)
                         .body(reqwest::Body::wrap_stream(stream))
                 };
-                let response = request.send().await?;
+                let response = self.send(request).await?;
                 if matches!(
                     response.status(),
                     StatusCode::NOT_FOUND
@@ -1240,7 +1245,7 @@ impl HttpRemoteCache {
                     };
                     request.header(CONTENT_LENGTH, length).body(body)
                 };
-                let response = request.send().await?;
+                let response = self.send(request).await?;
                 if response.status() != StatusCode::PRECONDITION_FAILED {
                     error_for_status_with_body(response).await?;
                 }

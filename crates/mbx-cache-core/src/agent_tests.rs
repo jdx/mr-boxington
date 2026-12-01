@@ -8046,3 +8046,110 @@ async fn waiting_callers_read_a_racy_file_digest_independently() {
     assert!(agent.file_digests.lock().unwrap().is_empty());
     assert!(flight.resolution.lock().unwrap().is_none());
 }
+
+/// An agent whose cache server is not running.
+fn refusing_remote_agent(cache_dir: PathBuf, mode: RemoteCacheMode) -> CacheAgent {
+    remote_agent_url(crate::reachability::tests::refusing_url(), cache_dir, mode)
+}
+
+/// An agent whose S3 endpoint is not running.
+fn refusing_s3_remote_agent(cache_dir: PathBuf, mode: RemoteCacheMode) -> CacheAgent {
+    let client = RemoteCacheClient::new_s3(crate::S3RemoteCacheConfig {
+        bucket: "cache-bucket".into(),
+        prefix: String::new(),
+        namespace: "test".into(),
+        region: "us-east-1".into(),
+        endpoint: Some(crate::reachability::tests::refusing_url()),
+        force_path_style: None,
+        conditional_writes: crate::S3ConditionalWrites::Auto,
+        credentials: crate::S3Credentials {
+            access_key_id: "AKIDEXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into(),
+            session_token: None,
+        },
+        connect_timeout: Duration::from_secs(1),
+        read_timeout: Duration::from_secs(1),
+        download_timeout: Duration::from_secs(1),
+        retries: 0,
+    })
+    .unwrap();
+    CacheAgent::new_remote_with_download_limit(
+        &cache_dir,
+        "test-version",
+        AgentRemoteCache {
+            client,
+            mode,
+            staging_dir: cache_dir.join("remote"),
+        },
+        DEFAULT_MAX_REMOTE_DOWNLOAD_BYTES,
+    )
+}
+
+/// What a build asks of its remote: many lookups, then uploads of what it
+/// compiled. Against a remote that is down, every one of them must come back
+/// as a miss or an unpublished object, and only the first few may be tried.
+async fn a_build_carries_on_without_an_unreachable_remote(agent: CacheAgent, directory: &Path) {
+    const LOOKUPS: u64 = 40;
+    for index in 0..LOOKUPS {
+        let action = CacheDigest::blake3(format!("an action nobody can serve {index}").as_bytes());
+        let response = agent
+            .respond(AgentRequest::FindActionResult { action })
+            .await;
+        assert!(
+            matches!(response, AgentResponse::ActionResult { result: None }),
+            "an unreachable remote is a miss, not a failed build"
+        );
+    }
+    let stats = agent.stats();
+    // Each lookup here is one connection. Two fail as requests before the
+    // third shows the outage; everything after that is not sent.
+    assert_eq!(stats.remote_failures, 2);
+    assert_eq!(stats.remote_skipped, LOOKUPS - 2);
+
+    let bytes = b"compiled without the remote".to_vec();
+    let digest = CacheDigest::blake3(&bytes);
+    let source = directory.join("source");
+    fs::write(&source, &bytes).unwrap();
+    let result = RemoteActionResult {
+        action: digest.clone(),
+        metadata: None,
+        output_root: None,
+        version: 1,
+    };
+    agent
+        .handle_requests([
+            AgentRequest::StoreBlob {
+                digest: digest.clone(),
+                source,
+            },
+            AgentRequest::StoreActionResult { result },
+        ])
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), agent.wait_for_uploads())
+        .await
+        .expect("draining uploads waited on a remote that is down");
+
+    // The build keeps what it compiled; only publishing was left out.
+    assert!(agent.actions.find(&digest).unwrap().is_some());
+    let stats = agent.stats();
+    assert_eq!(stats.background_uploads, 0);
+    assert_eq!(stats.background_upload_failures, 2);
+    // Neither upload was tried, so neither is a failed request.
+    assert_eq!(stats.remote_failures, 2);
+    assert_eq!(stats.remote_skipped, LOOKUPS);
+}
+
+#[tokio::test]
+async fn a_build_carries_on_without_an_unreachable_cache_server() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent = refusing_remote_agent(directory.path().join("cache"), RemoteCacheMode::ReadWrite);
+    a_build_carries_on_without_an_unreachable_remote(agent, directory.path()).await;
+}
+
+#[tokio::test]
+async fn a_build_carries_on_without_an_unreachable_s3_endpoint() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent =
+        refusing_s3_remote_agent(directory.path().join("cache"), RemoteCacheMode::ReadWrite);
+    a_build_carries_on_without_an_unreachable_remote(agent, directory.path()).await;
+}

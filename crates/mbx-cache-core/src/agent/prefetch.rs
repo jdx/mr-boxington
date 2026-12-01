@@ -239,8 +239,9 @@ impl CacheAgent {
             Ok(true) => return,
             Ok(false) => {}
             Err(error) => {
-                self.note_remote_failure();
-                warn!("remote action batch lookup failed: {error}");
+                if self.note_remote_failure(&error) {
+                    warn!("remote action batch lookup failed: {error}");
+                }
             }
         }
         let mut actions = ranked_prefetch_actions(&actions).into_iter();
@@ -273,11 +274,12 @@ impl CacheAgent {
                 Ok(Ok(Some(action))) => resolved.push(action),
                 Ok(Ok(None)) => {}
                 Ok(Err(error)) => {
-                    self.note_remote_failure();
-                    warn!("remote action prefetch failed: {error}");
+                    if self.note_remote_failure(&error) {
+                        warn!("remote action prefetch failed: {error}");
+                    }
                 }
                 Err(error) => {
-                    self.note_remote_failure();
+                    self.stats.remote_failures.fetch_add(1, Ordering::Relaxed);
                     warn!("remote action prefetch task failed: {error}");
                 }
             }
@@ -350,8 +352,9 @@ impl CacheAgent {
                     continue;
                 }
                 Err(error) => {
-                    self.note_remote_failure();
-                    warn!("remote action batch lookup failed: {error}");
+                    if self.note_remote_failure(&error) {
+                        warn!("remote action batch lookup failed: {error}");
+                    }
                     answered = false;
                     continue;
                 }
@@ -665,7 +668,9 @@ impl CacheAgent {
             Ok(Some(limits)) => Some(limits),
             Ok(None) => None,
             Err(error) => {
-                warn!("remote cache blob pack negotiation failed: {error}");
+                if !self.skipped_as_unreachable(&error) {
+                    warn!("remote cache blob pack negotiation failed: {error}");
+                }
                 None
             }
         };
@@ -701,6 +706,7 @@ impl CacheAgent {
                 Ok(path) => {
                     verified.insert(digest, path);
                 }
+                Err(error) if self.skipped_as_unreachable(&error) => {}
                 Err(error) => warn!(
                     "remote cache blob prefetch failed for {}: {error}",
                     digest.hash
@@ -789,7 +795,11 @@ impl CacheAgent {
             Ok(Some(pack)) => pack,
             Ok(None) => return Vec::new(),
             Err(error) => {
-                warn!("remote cache blob pack failed; falling back to individual blobs: {error}");
+                if !self.skipped_as_unreachable(&error) {
+                    warn!(
+                        "remote cache blob pack failed; falling back to individual blobs: {error}"
+                    );
+                }
                 return Vec::new();
             }
         };

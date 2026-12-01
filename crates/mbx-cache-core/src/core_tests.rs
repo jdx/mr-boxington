@@ -1819,3 +1819,111 @@ async fn uploads_queued_behind_a_failing_capability_lookup_do_not_repeat_it() {
     assert!(client.writes_abandoned());
     capabilities.assert_async().await;
 }
+
+/// A client for a cache server that is not running.
+fn refusing_client(retries: i64) -> HttpRemoteCache {
+    HttpRemoteCache::new(RemoteCacheConfig {
+        base_url: crate::reachability::tests::refusing_url(),
+        namespace: "test".into(),
+        token: Some("test-token".into()),
+        token_file: None,
+        oidc_audience: None,
+        connect_timeout: Duration::from_secs(1),
+        read_timeout: Duration::from_secs(1),
+        download_timeout: Duration::from_secs(1),
+        retries,
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_cache_server_that_refuses_connections_stops_being_asked() {
+    let client = refusing_client(0);
+    let action = CacheDigest::blake3(b"an action nobody can serve");
+
+    // Without retries each lookup is one connection. Two refusals are still
+    // two failed requests; the third is an outage.
+    for _ in 0..2 {
+        let error = client.get_action_result(&action).await.unwrap_err();
+        assert!(!is_remote_unreachable(&error), "{error:#}");
+        assert!(!client.is_unreachable());
+    }
+    let error = client.get_action_result(&action).await.unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+    assert!(client.is_unreachable());
+
+    // From here every kind of request is turned away before it is sent.
+    let error = client.get_action_result(&action).await.unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+    let staging = tempfile::tempdir().unwrap();
+    let error = client
+        .get_blob_file(&action, staging.path())
+        .await
+        .unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+    let error = client
+        .put_blob(&BlobUpload {
+            digest: action.clone(),
+            source: BlobSource::Bytes(b"an action nobody can serve".to_vec()),
+        })
+        .await
+        .unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+    // The write budget is for a server that answers badly. An outage leaves it
+    // unspent, so uploads resume when the server does.
+    assert!(!client.writes_abandoned());
+}
+
+#[tokio::test]
+async fn one_lookup_s_retries_are_enough_to_find_the_outage() {
+    // The first request of a build meets a dead server with its retries still
+    // to spend. The third refused connection ends them.
+    let client = refusing_client(5);
+    let action = CacheDigest::blake3(b"an action nobody can serve");
+
+    let error = client.get_action_result(&action).await.unwrap_err();
+
+    assert!(is_remote_unreachable(&error), "{error:#}");
+    assert!(client.is_unreachable());
+}
+
+#[tokio::test]
+async fn a_cache_server_that_answers_with_misses_and_errors_stays_reachable() {
+    let mut server = mockito::Server::new_async().await;
+    let missing = CacheDigest::blake3(b"a miss");
+    let failing = CacheDigest::blake3(b"a server error");
+    server
+        .mock(
+            "GET",
+            format!(
+                "/v1/action-results/blake3/{}/{}",
+                missing.hash, missing.size
+            )
+            .as_str(),
+        )
+        .match_query(mockito::Matcher::Any)
+        .with_status(404)
+        .create_async()
+        .await;
+    server
+        .mock(
+            "GET",
+            format!(
+                "/v1/action-results/blake3/{}/{}",
+                failing.hash, failing.size
+            )
+            .as_str(),
+        )
+        .match_query(mockito::Matcher::Any)
+        .with_status(500)
+        .create_async()
+        .await;
+    let client = test_client(&server);
+
+    for _ in 0..5 {
+        assert!(client.get_action_result(&missing).await.unwrap().is_none());
+        assert!(client.get_action_result(&failing).await.is_err());
+    }
+
+    assert!(!client.is_unreachable());
+}
