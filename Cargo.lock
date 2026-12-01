@@ -1413,7 +1413,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "mbx"
-version = "1.31.0"
+version = "1.32.0"
 dependencies = [
  "bytesize",
  "cargo-config2",
@@ -1460,7 +1460,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-cargo"
-version = "0.3.23"
+version = "0.3.24"
 dependencies = [
  "dirs",
  "log",
@@ -1473,7 +1473,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-cc"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "mbx-cache-core",
  "memchr",
@@ -1486,7 +1486,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-core"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "async-compression",
  "base64",
@@ -1533,7 +1533,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-rustc"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "mbx-cache-core",
  "serde",
@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-store"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "eyre",
  "filetime",
@@ -2450,9 +2450,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures",
