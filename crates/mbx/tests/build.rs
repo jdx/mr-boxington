@@ -4585,23 +4585,37 @@ fn main() {
 
 /// An output that embeds only roots both checkouts share, here `CARGO_HOME`,
 /// is keyed on those roots rather than on the output directory, so a second
-/// checkout reuses it. One that embeds its own package directory is not.
+/// checkout reuses it, unless that checkout's Cargo home differs. One that
+/// embeds its own package directory is not reused.
 #[cfg(unix)]
 #[test]
 fn build_script_output_embedding_a_shared_root_crosses_checkouts() {
-    let store = tempfile::tempdir().unwrap();
     let reports = tempfile::tempdir().unwrap();
-    let cargo_home = tempfile::tempdir().unwrap();
-    let cargo_home = cargo_home.path().to_str().unwrap();
-    let settings = [
-        ("MBX_TARGET_VIEWS", "1"),
-        ("MBX_BUILD_SCRIPT_EXECUTION", "1"),
-        ("MBX_CACHE_LINKS", "0"),
-        ("MBX_INCREMENTAL", "0"),
-        ("MBX_SEED_INCREMENTAL", "0"),
-        ("CARGO_HOME", cargo_home),
-    ];
-    for (variable, shared) in [("CARGO_HOME", true), ("CARGO_MANIFEST_DIR", false)] {
+    let homes = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let [cargo_home, other_home] = [0, 1].map(|index| homes[index].path().to_str().unwrap());
+    let settings = |home| {
+        [
+            ("MBX_TARGET_VIEWS", "1"),
+            ("MBX_BUILD_SCRIPT_EXECUTION", "1"),
+            ("MBX_CACHE_LINKS", "0"),
+            ("MBX_INCREMENTAL", "0"),
+            ("MBX_SEED_INCREMENTAL", "0"),
+            ("CARGO_HOME", home),
+        ]
+    };
+    // The script does not declare CARGO_HOME as an input, so only the
+    // embedded root keeps a different Cargo home from restoring this one's.
+    for (case, (variable, second_home, shared)) in [
+        ("CARGO_HOME", cargo_home, true),
+        ("CARGO_HOME", other_home, false),
+        ("CARGO_MANIFEST_DIR", cargo_home, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Each case starts from its own store: they share one script, so a
+        // later case would otherwise restore an earlier case's result.
+        let store = tempfile::tempdir().unwrap();
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
         for project in [first.path(), second.path()] {
@@ -4634,27 +4648,27 @@ fn build_script_output_embedding_a_shared_root_crosses_checkouts() {
         build_with(
             first.path(),
             store.path(),
-            &reports.path().join(format!("{variable}-first.json")),
-            &settings,
+            &reports.path().join(format!("{case}-first.json")),
+            &settings(cargo_home),
         );
         let (warm, stderr) = build_with(
             second.path(),
             store.path(),
-            &reports.path().join(format!("{variable}-second.json")),
-            &settings,
+            &reports.path().join(format!("{case}-second.json")),
+            &settings(second_home),
         );
         assert!(first.path().join("ran").exists());
         assert_eq!(
             !second.path().join("ran").exists(),
             shared,
-            "embedding {variable}: {warm}\n{stderr}"
+            "embedding {variable} with CARGO_HOME={second_home}: {warm}\n{stderr}"
         );
         let output = Command::new(second.path().join("target/debug/embedded-root-fixture"))
             .output()
             .unwrap();
         assert!(output.status.success());
-        let expected = if shared {
-            cargo_home.to_owned()
+        let expected = if variable == "CARGO_HOME" {
+            second_home.to_owned()
         } else {
             std::fs::canonicalize(second.path())
                 .unwrap()
