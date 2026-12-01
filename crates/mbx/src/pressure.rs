@@ -43,6 +43,11 @@ pub(crate) struct Reading {
     /// here describes the whole host.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stall_cgroups: BTreeMap<String, String>,
+    /// Pages scanned by kswapd plus direct-reclaim stalls, counting only
+    /// reclaim for the machine's memory, not for any cgroup's limit. `None`
+    /// where the kernel does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_reclaim: Option<u64>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -161,9 +166,13 @@ pub(crate) fn probe() -> Reading {
             .and_then(|s| full_total(&s))
         {
             let source = path.to_string_lossy().into_owned();
+            // The root cgroup has no `cgroup.type` and reports the whole
+            // host, like `/proc/pressure/memory`. A container's namespace
+            // root has one and reports the container.
             if let Some(cgroup) = path
                 .parent()
                 .filter(|_| !path.starts_with("/proc"))
+                .filter(|directory| directory.join("cgroup.type").exists())
                 .and_then(crate::cgroup::identity)
             {
                 reading.stall_cgroups.insert(source.clone(), cgroup);
@@ -171,7 +180,40 @@ pub(crate) fn probe() -> Reading {
             reading.stalls.insert(source, total);
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        reading.global_reclaim = std::fs::read_to_string("/proc/vmstat")
+            .ok()
+            .and_then(|s| global_reclaim(&s));
+    }
     reading
+}
+
+/// The global-reclaim activity counters in `/proc/vmstat`, summed.
+///
+/// kswapd reclaims only for the machine's own watermarks, and the kernel
+/// counts `allocstall_*` only for direct reclaim that is not on behalf of a
+/// cgroup limit, so neither moves while one cgroup reclaims against its own
+/// `memory.high` or `memory.max`. `pgscan_direct` cannot be used: current
+/// kernels count cgroup-limit reclaim in it too. khugepaged reclaims for the
+/// machine as well. Proactive reclaim, requested through `memory.reclaim`, is
+/// not a shortage and is left out.
+#[cfg(any(target_os = "linux", test))]
+fn global_reclaim(vmstat: &str) -> Option<u64> {
+    let mut found = false;
+    let mut sum = 0u64;
+    for line in vmstat.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(name), Some(value)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if matches!(name, "pgscan_kswapd" | "pgscan_khugepaged") || name.starts_with("allocstall_")
+        {
+            sum = sum.wrapping_add(value.parse().ok()?);
+            found = true;
+        }
+    }
+    found.then_some(sum)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -207,10 +249,24 @@ impl State {
             .checked_sub(self.sampled_ms)
             .filter(|n| *n > 0 && *n <= STALE_MS);
         let comparable = self.version == VERSION && elapsed.is_some();
+        // Host-wide stalls without global reclaim come from cgroups reclaiming
+        // against their own limits, such as a sibling over its `memory.high`.
+        // Another compilation would not add to them, and the cgroups this
+        // process sits in report their own stalls. Where the counters are
+        // missing or went backwards, host stalls count as before.
+        let host_reclaim_idle = comparable
+            && self
+                .reading
+                .global_reclaim
+                .zip(reading.global_reclaim)
+                .is_some_and(|(before, now)| before == now);
         let stalls: Vec<(&String, f64)> = if comparable {
             reading
                 .stalls
                 .iter()
+                .filter(|(source, _)| {
+                    !host_reclaim_idle || reading.stall_cgroups.contains_key(*source)
+                })
                 .filter_map(|(source, value)| {
                     let delta = value.checked_sub(*self.reading.stalls.get(source)?)?;
                     Some((source, delta as f64 / (elapsed.unwrap() as f64 * 10.0)))
@@ -485,6 +541,7 @@ mod tests {
                 "/sys/fs/cgroup/memory.pressure".into(),
                 "0:7".into(),
             )]),
+            global_reclaim: None,
         };
         let mut state = State::default();
         state.update(1_000, reading(0));
@@ -687,5 +744,97 @@ mod tests {
         assert!(!gone.exists(), "a day without samples");
         assert!(path.exists(), "a domain that sampled recently stays");
         assert!(!domain().is_empty());
+    }
+
+    /// The reporter's sibling case from discussion 1054: a sibling cgroup over
+    /// its `memory.high` makes the host and root cgroup stall heavily while
+    /// this process's own cgroup is calm and headroom is ample.
+    fn sibling_reclaim(step: u64, reclaim: Option<u64>) -> Reading {
+        let own = "/sys/fs/cgroup/build/holder/memory.pressure";
+        Reading {
+            total: Some(1_000),
+            available: Some(870),
+            stalls: BTreeMap::from([
+                ("/proc/pressure/memory".into(), step * 450_000),
+                ("/sys/fs/cgroup/memory.pressure".into(), step * 450_000),
+                (own.into(), 0),
+            ]),
+            stall_cgroups: BTreeMap::from([(own.into(), "0:9".into())]),
+            global_reclaim: reclaim,
+            ..Reading::default()
+        }
+    }
+
+    #[test]
+    fn host_stalls_without_global_reclaim_do_not_gate() {
+        let mut state = State::default();
+        for step in 0..6 {
+            state.update(1_000 + step * 500, sibling_reclaim(step, Some(1_234)));
+            assert!(!state.pressured, "sample {step}");
+        }
+        assert!(state.valid);
+    }
+
+    #[test]
+    fn host_stalls_with_global_reclaim_still_gate() {
+        let mut state = State::default();
+        for step in 0..3 {
+            state.update(1_000 + step * 500, sibling_reclaim(step, Some(step * 64)));
+        }
+        assert!(state.pressured);
+        assert_eq!(state.short_scopes(), None, "the host is blamed");
+    }
+
+    #[test]
+    fn host_stalls_gate_when_reclaim_counters_are_unknown() {
+        // Missing, or gone backwards as if reset.
+        for counters in [[Some(100), None, None], [Some(100), Some(50), Some(10)]] {
+            let mut state = State::default();
+            for (step, reclaim) in counters.into_iter().enumerate() {
+                state.update(
+                    1_000 + step as u64 * 500,
+                    sibling_reclaim(step as u64, reclaim),
+                );
+            }
+            assert!(state.pressured, "{counters:?}");
+        }
+    }
+
+    #[test]
+    fn own_cgroup_stalls_and_headroom_gate_without_global_reclaim() {
+        let own = "/sys/fs/cgroup/build/memory.pressure";
+        let stalled = |step: u64| Reading {
+            total: Some(100),
+            available: Some(50),
+            stalls: BTreeMap::from([(own.into(), step * 450_000)]),
+            stall_cgroups: BTreeMap::from([(own.into(), "0:9".into())]),
+            global_reclaim: Some(7),
+            ..Reading::default()
+        };
+        let mut state = State::default();
+        for step in 0..3 {
+            state.update(1_000 + step * 500, stalled(step));
+        }
+        assert!(state.pressured);
+        assert_eq!(state.short_scopes(), Some(vec!["0:9".into()]));
+
+        // The reporter's ancestor-cap case: little headroom, no stalls.
+        let short = Reading {
+            global_reclaim: Some(7),
+            ..memory(3)
+        };
+        let mut state = State::default();
+        state.update(1_000, short.clone());
+        state.update(1_500, short);
+        assert!(state.pressured);
+    }
+
+    #[test]
+    fn global_reclaim_sums_kswapd_khugepaged_and_allocstalls() {
+        let vmstat = "pgscan_kswapd 100\npgscan_direct 9999\npgscan_khugepaged 5\n\
+                      pgscan_proactive 777\nallocstall_normal 3\nallocstall_movable 2\n";
+        assert_eq!(global_reclaim(vmstat), Some(110));
+        assert_eq!(global_reclaim("nr_free_pages 1\n"), None);
+        assert_eq!(global_reclaim("pgscan_kswapd x\n"), None);
     }
 }
