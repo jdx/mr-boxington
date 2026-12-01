@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.32.0](https://github.com/jdx/mr-boxington/compare/v1.31.0...v1.32.0) - 2026-12-01
+
+### Added
+
+- *(scheduler)* give back test cores a running test is not using ([#1036](https://github.com/jdx/mr-boxington/pull/1036))
+- *(target)* remove test binaries a newer build replaced ([#1035](https://github.com/jdx/mr-boxington/pull/1035))
+
+### Fixed
+
+- *(scheduler)* stop pausing compiles for other cgroups' memory-limit stalls ([#1060](https://github.com/jdx/mr-boxington/pull/1060))
+- *(remote)* skip uploads and warn when the cache server predates an action schema ([#1050](https://github.com/jdx/mr-boxington/pull/1050))
+- *(build-script)* run build scripts after CI restores target/ at another path ([#1046](https://github.com/jdx/mr-boxington/pull/1046))
+- *(remote)* report S3 throttling in doctor and honor Retry-After ([#1045](https://github.com/jdx/mr-boxington/pull/1045))
+- *(linker)* cache macOS links built against a Nix store SDK ([#1042](https://github.com/jdx/mr-boxington/pull/1042))
+- *(incremental)* compile tests and binaries whose link bypasses the cache incrementally ([#1041](https://github.com/jdx/mr-boxington/pull/1041))
+- *(scheduler)* stop nextest runs inside mbx reserve from waiting on their own lease ([#1040](https://github.com/jdx/mr-boxington/pull/1040))
+- *(cache)* cache Rust builds that use Nix store paths ([#1028](https://github.com/jdx/mr-boxington/pull/1028))
+- *(config)* honor XDG_CONFIG_HOME on macOS ([#1027](https://github.com/jdx/mr-boxington/pull/1027))
+- *(cli)* stop cargo run passing --message-format to the program ([#1024](https://github.com/jdx/mr-boxington/pull/1024))
+- *(linker)* use workspace policy for wasm-pack builds that set CARGO_BUILD_TARGET ([#1022](https://github.com/jdx/mr-boxington/pull/1022))
+- *(session)* fall back to FIFO transport when TMPDIR is too long for a socket ([#1023](https://github.com/jdx/mr-boxington/pull/1023))
+- *(deps)* update rust crate jiff to v1 ([#1018](https://github.com/jdx/mr-boxington/pull/1018))
+- *(scheduler)* size a shared pool from the machine, not each container ([#965](https://github.com/jdx/mr-boxington/pull/965))
+- *(cargo)* stop recursive explicit mbx wrappers ([#977](https://github.com/jdx/mr-boxington/pull/977))
+- *(gc)* count writes inside a target directory as use, and leave an empty directory when collecting one ([#981](https://github.com/jdx/mr-boxington/pull/981))
+
 ## [1.31.0](https://github.com/jdx/mr-boxington/compare/v1.30.0...v1.31.0) - 2026-11-24
 
 ### Added
