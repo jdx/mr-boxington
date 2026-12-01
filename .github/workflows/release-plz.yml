@@ -185,6 +185,7 @@ jobs:
       # reviewed Communiqué build. Bump it deliberately with `mise lock`.
       - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
         with:
+          version: 2026.12.0
           install_args: communique
           cache: false
         env:
@@ -258,6 +259,8 @@ jobs:
 
       - name: Install documentation tools
         uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+        with:
+          version: 2026.12.0
 
       # Builds `mbx` at the version currently on `main`. The release branch
       # differs only in version numbers and changelogs, so the render below
