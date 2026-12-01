@@ -1578,3 +1578,35 @@ async fn a_store_that_answers_with_misses_and_errors_stays_reachable() {
 
     assert!(!store.is_unreachable());
 }
+
+#[tokio::test]
+async fn a_skipped_request_does_not_renew_its_credentials() {
+    let mut metadata = mockito::Server::new_async().await;
+    let lookup = metadata
+        .mock("PUT", "/latest/api/token")
+        .expect(0)
+        .create_async()
+        .await;
+    let store = refusing_store(0).with_instance_role(
+        InstanceRoleCredentials::new(metadata.url().parse().unwrap()).unwrap(),
+        SystemTime::now() + Duration::from_secs(3_600),
+    );
+    let action = CacheDigest::blake3(b"an action nobody can serve");
+    for _ in 0..3 {
+        assert!(store.get_action_result(&action).await.is_err());
+    }
+    assert!(store.is_unreachable());
+
+    // The credentials run out during the outage. A request that is not going
+    // to be sent has no use for new ones.
+    {
+        let CredentialSource::InstanceRole(role) = &store.credentials else {
+            unreachable!()
+        };
+        role.state.lock().unwrap().expires_at = SystemTime::now();
+    }
+    let error = store.get_action_result(&action).await.unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+
+    lookup.assert_async().await;
+}

@@ -373,6 +373,9 @@ impl S3RemoteCache {
         url: &Url,
         payload: &PayloadHash,
     ) -> Result<reqwest::RequestBuilder> {
+        // Before the credentials: a request that will not be sent has no use
+        // for a signature, and must not wait for a renewal.
+        self.reachability.check()?;
         let credentials = self.credentials.current().await;
         let context = SigningContext {
             credentials: &credentials,

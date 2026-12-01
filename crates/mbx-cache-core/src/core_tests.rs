@@ -1927,3 +1927,33 @@ async fn a_cache_server_that_answers_with_misses_and_errors_stays_reachable() {
 
     assert!(!client.is_unreachable());
 }
+
+#[tokio::test]
+async fn a_skipped_request_does_not_wait_for_its_credential() {
+    let directory = tempfile::tempdir().unwrap();
+    let token = directory.path().join("cache-token");
+    fs::write(&token, "test-token\n").unwrap();
+    let client = HttpRemoteCache::new(RemoteCacheConfig {
+        base_url: crate::reachability::tests::refusing_url(),
+        namespace: "test".into(),
+        token: None,
+        token_file: Some(token.clone()),
+        oidc_audience: None,
+        connect_timeout: Duration::from_secs(1),
+        read_timeout: Duration::from_secs(1),
+        download_timeout: Duration::from_secs(1),
+        retries: 0,
+    })
+    .unwrap();
+    let action = CacheDigest::blake3(b"an action nobody can serve");
+    for _ in 0..3 {
+        assert!(client.get_action_result(&action).await.is_err());
+    }
+    assert!(client.is_unreachable());
+
+    // The credential cannot be had any more either. A request that is not
+    // going to be sent never finds that out.
+    fs::remove_file(&token).unwrap();
+    let error = client.get_action_result(&action).await.unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+}

@@ -489,6 +489,9 @@ impl HttpRemoteCache {
         url: Url,
         media_type: &'static str,
     ) -> Result<reqwest::RequestBuilder> {
+        // Before the credential: a request that will not be sent has no use
+        // for a token, and must not wait for one to be read or renewed.
+        self.reachability.check()?;
         let request = self
             .client
             .request(method, url)

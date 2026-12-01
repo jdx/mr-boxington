@@ -111,6 +111,19 @@ impl Reachability {
         self.state.unreachable.load(Ordering::Relaxed)
     }
 
+    /// Refuse a request that is about to be prepared, if the remote is
+    /// unreachable.
+    ///
+    /// Preparing a request can mean fetching or renewing the credentials it
+    /// carries. A request that will not be sent must not wait on that, least of
+    /// all during an outage that may have taken the credential service too.
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.is_unreachable() {
+            return Err(RemoteUnreachable { cause: None }.into());
+        }
+        Ok(())
+    }
+
     /// Send a request, unless the remote is unreachable.
     ///
     /// Any response counts as reaching the remote, whatever its status: a 404
@@ -118,9 +131,7 @@ impl Reachability {
     /// server that is there. Only a connection that could not be opened counts
     /// against it, so neither a miss nor one slow request reads as an outage.
     pub(crate) async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
-        if self.is_unreachable() {
-            return Err(RemoteUnreachable { cause: None }.into());
-        }
+        self.check()?;
         match request.send().await {
             Ok(response) => {
                 self.state.failed_connections.store(0, Ordering::Relaxed);
