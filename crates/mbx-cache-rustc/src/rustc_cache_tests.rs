@@ -1685,7 +1685,7 @@ fn prefetch_group_follows_the_profile_not_the_crate() {
     // A shorthand names the same setting as its long form.
     assert_eq!(
         profile_invocation("widget", &["-O"]).prefetch_group(),
-        profile_invocation("widget", &["-C", "opt-level=2"]).prefetch_group()
+        profile_invocation("widget", &["-C", "opt-level=3"]).prefetch_group()
     );
     assert_ne!(
         profile_invocation("widget", &dev).prefetch_group(),

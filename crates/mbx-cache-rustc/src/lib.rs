@@ -643,6 +643,11 @@ impl RustcInvocation {
     /// profile, because Cargo compiles them with the build-override settings;
     /// the first of them to hit prefetches the rest.
     ///
+    /// `-O` is read as `opt-level=3`, as current compilers define it. Cargo
+    /// spells the level out, so this only matters for hand-written
+    /// invocations, and a compiler that reads `-O` differently merely groups
+    /// them apart.
+    ///
     /// The group selects what to download ahead of time, never what to
     /// restore: action keys do not depend on it.
     pub fn prefetch_group(&self) -> String {
@@ -652,7 +657,7 @@ impl RustcInvocation {
                 continue;
             };
             let option = match value.as_str() {
-                "-O" => "opt-level=2",
+                "-O" => "opt-level=3",
                 "-g" => "debuginfo=2",
                 value => match value.strip_prefix("--codegen=") {
                     Some(option) => option,

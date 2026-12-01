@@ -4766,6 +4766,26 @@ fn a_later_unrelated_commit_withholds_a_prior_local_only_prediction() {
 }
 
 #[test]
+fn a_payload_upgrade_for_a_published_action_is_not_unproven() {
+    let published = seeded_predictions(&["published action"]).remove(0);
+    let upgraded = ActionPrediction {
+        payload: r#"{"upgraded":true}"#.into(),
+        ..published.clone()
+    };
+    let replaced = ActionPrediction {
+        action: CacheDigest::blake3(b"a different action"),
+        ..published.clone()
+    };
+    let remote = BTreeMap::from([(published.invocation.clone(), published)]);
+
+    assert!(unproven_task_predictions([&upgraded], &remote).is_empty());
+    assert_eq!(
+        unproven_task_predictions([&replaced], &remote),
+        BTreeMap::from([(replaced.invocation.clone(), replaced.action.clone())])
+    );
+}
+
+#[test]
 fn a_write_only_publication_preserves_remote_history() {
     let task = "8".repeat(64);
     let remote = seeded_predictions(&["remote history"]).remove(0);

@@ -765,13 +765,23 @@ fn unpublished_task_actions(
 }
 
 /// Find final values the task's remote baseline does not prove were published.
+///
+/// A prediction is proven by the remote naming the same action for its
+/// invocation, whatever else its payload says: the remote manifest only
+/// advertises actions whose results were published, so a payload that merely
+/// gained metadata, such as a prefetch group, needs no new upload to be safe
+/// to advertise.
 fn unproven_task_predictions<'a>(
     predictions: impl IntoIterator<Item = &'a ActionPrediction>,
     remote: &BTreeMap<CacheDigest, ActionPrediction>,
 ) -> BTreeMap<CacheDigest, CacheDigest> {
     predictions
         .into_iter()
-        .filter(|prediction| remote.get(&prediction.invocation) != Some(*prediction))
+        .filter(|prediction| {
+            remote
+                .get(&prediction.invocation)
+                .is_none_or(|published| published.action != prediction.action)
+        })
         .map(|prediction| (prediction.invocation.clone(), prediction.action.clone()))
         .collect()
 }
