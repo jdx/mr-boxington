@@ -827,6 +827,7 @@ where
 {
     let mut delays = retry_delays(retries);
     let mut attempt = 1;
+    let mut failed_attempt = None;
     loop {
         let started_at = Instant::now();
         match operation().await {
@@ -848,6 +849,17 @@ where
                 );
                 tokio::time::sleep(delay).await;
                 attempt += 1;
+                failed_attempt = Some(error);
+            }
+            // The remote became unreachable while this operation waited to
+            // retry, so the retry was refused unsent. The operation itself was
+            // sent and failed, and has to reach its caller as that rather than
+            // as one that was skipped.
+            Err(error) if was_skipped_as_unreachable(&error) => {
+                return Err(match failed_attempt {
+                    Some(earlier) => reachability::RemoteUnreachable::after_failed_attempt(earlier),
+                    None => error,
+                });
             }
             Err(error) => return Err(error),
         }

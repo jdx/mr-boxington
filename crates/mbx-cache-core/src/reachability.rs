@@ -39,9 +39,23 @@ const MAX_PROBE_DELAY: Duration = Duration::from_secs(30);
 /// cache cannot be reached.
 #[derive(Debug)]
 pub(crate) struct RemoteUnreachable {
-    /// The failed connection that showed the remote to be unreachable. `None`
-    /// for a request that was not sent because that was already known.
-    cause: Option<reqwest::Error>,
+    /// The failure of the attempt that was made: the failed connection that
+    /// showed the remote to be unreachable, or the earlier attempt of an
+    /// operation whose retry was refused. `None` for an operation that was
+    /// not attempted at all because the outage was already known.
+    cause: Option<eyre::Report>,
+}
+
+impl RemoteUnreachable {
+    /// The error of an operation that was attempted, failed with `earlier`,
+    /// and was not tried again because the remote had become unreachable by
+    /// then. It stays an operation that was sent and failed.
+    pub(crate) fn after_failed_attempt(earlier: eyre::Report) -> eyre::Report {
+        Self {
+            cause: Some(earlier),
+        }
+        .into()
+    }
 }
 
 impl std::fmt::Display for RemoteUnreachable {
@@ -53,7 +67,7 @@ impl std::fmt::Display for RemoteUnreachable {
 impl std::error::Error for RemoteUnreachable {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.cause
-            .as_ref()
+            .as_deref()
             .map(|cause| cause as &(dyn std::error::Error + 'static))
     }
 }
@@ -70,8 +84,9 @@ pub fn is_remote_unreachable(error: &eyre::Report) -> bool {
 /// Whether a remote operation was not attempted at all, because the remote
 /// cache was already known to be unreachable.
 ///
-/// False for the operation whose own failed connection showed the outage: that
-/// one was sent, and failed.
+/// False for an operation that was sent and failed: the one whose own failed
+/// connection showed the outage, and one that failed before the outage was
+/// known and found it on its way to retry.
 pub fn was_skipped_as_unreachable(error: &eyre::Report) -> bool {
     unreachable_in(error).is_some_and(|unreachable| unreachable.cause.is_none())
 }
@@ -169,7 +184,10 @@ impl Reachability {
                     // Marked so the caller stops retrying now, rather than
                     // backing off to be refused on its next attempt. The cause
                     // stays in the chain for a caller that reports it.
-                    Err(RemoteUnreachable { cause: Some(error) }.into())
+                    Err(RemoteUnreachable {
+                        cause: Some(error.into()),
+                    }
+                    .into())
                 } else {
                     Err(error.into())
                 }
@@ -272,13 +290,26 @@ fn root_cause(error: &reqwest::Error) -> String {
 pub(crate) mod tests {
     use super::*;
 
-    /// A loopback URL that refuses connections: the port was free a moment ago
-    /// and nothing listens on it now.
+    /// A loopback URL that refuses connections for the rest of the test run.
+    ///
+    /// Its port is bound and never listened on, so connections to it are
+    /// refused and no other test's server can be given it. A port that was
+    /// only free a moment ago can be: tests run side by side, and a server
+    /// that lands on it answers the requests that were meant to be refused.
     pub(crate) fn refusing_url() -> Url {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        format!("http://127.0.0.1:{port}").parse().unwrap()
+        let (socket, url) = refused_port();
+        // Kept open, and so bound, until the test process exits.
+        std::mem::forget(socket);
+        url
+    }
+
+    /// A bound socket that is not listening, and the URL of its port. The
+    /// port refuses connections until the socket is listened on.
+    fn refused_port() -> (tokio::net::TcpSocket, Url) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        (socket, format!("http://127.0.0.1:{port}").parse().unwrap())
     }
 
     fn client() -> reqwest::Client {
@@ -402,7 +433,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn requests_resume_once_the_remote_answers_again() {
-        let url = refusing_url();
+        let (socket, url) = refused_port();
         let reachability = Reachability::new(client(), url.clone())
             .with_first_probe_delay(Duration::from_millis(10));
         for _ in 0..UNREACHABLE_AFTER {
@@ -410,13 +441,10 @@ pub(crate) mod tests {
         }
         assert!(reachability.is_unreachable());
 
-        // The server comes back on the address it left. Nothing registers a
-        // route for the check: any response at all is an answer.
-        let mut server = mockito::Server::new_with_opts_async(mockito::ServerOpts {
-            port: url.port().unwrap(),
-            ..Default::default()
-        })
-        .await;
+        // The server comes back on the address it left, and answers whatever
+        // it is asked: any response at all is an answer to the check.
+        let (_release, never) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve_holding_one_request(socket.listen(16).unwrap(), never));
         tokio::time::timeout(Duration::from_secs(10), async {
             while reachability.is_unreachable() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -425,14 +453,47 @@ pub(crate) mod tests {
         .await
         .expect("the remote answered and was still treated as unreachable");
 
-        let served = server
-            .mock("GET", "/")
-            .with_status(200)
-            .expect(1)
-            .create_async()
-            .await;
-        ask(&reachability, &url).await.unwrap();
-        served.assert_async().await;
+        assert_eq!(ask(&reachability, &url).await.unwrap().status(), 200);
+        server.abort();
+    }
+
+    /// Two lookups fail and wait to retry; a third shows the outage. The
+    /// retries of the first two are refused unsent, but those lookups were
+    /// sent, and must not be counted with the ones that never were.
+    #[tokio::test]
+    async fn a_refused_retry_leaves_the_request_a_failure() {
+        let url = refusing_url();
+        let reachability = Reachability::new(client(), url.clone());
+        let attempts = AtomicU32::new(0);
+
+        let error = crate::retry_async("GET", &url, 1, || async {
+            let result = ask(&reachability, &url).await;
+            if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                // What other requests do while this one backs off.
+                for _ in 1..UNREACHABLE_AFTER {
+                    let _refused = ask(&reachability, &url).await.unwrap_err();
+                }
+            }
+            result
+        })
+        .await
+        .unwrap_err();
+
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert!(is_remote_unreachable(&error), "{error:#}");
+        assert!(!was_skipped_as_unreachable(&error), "{error:#}");
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some()),
+            "the attempt that was sent stays in the chain: {error:#}"
+        );
+
+        // An operation whose first attempt is refused was never sent.
+        let error = crate::retry_async("GET", &url, 1, || ask(&reachability, &url))
+            .await
+            .unwrap_err();
+        assert!(was_skipped_as_unreachable(&error), "{error:#}");
     }
 
     /// Serves `GET /held` only once `release` fires, and anything else at once.
