@@ -270,7 +270,18 @@ containers. Compilations in other containers sharing the cache do not keep
 it waiting. When the host's memory is low or the host stalls, every
 compilation in the pool counts. So at least one compilation can run in a
 container that is short of its own memory, and at least one in the pool when
-the host is short. After five healthy
+the host is short.
+
+Host stalls count only while the kernel is reclaiming memory for the whole
+machine, as shown by kswapd scans and direct-reclaim stalls in `/proc/vmstat`.
+A cgroup that reclaims against its own `memory.high` or `memory.max`, such as
+an unrelated service on a shared machine, stalls in the host's PSI too, but
+another compilation would not add to that. Such stalls still count when they
+are in one of the cgroups mbx runs in, and so does low headroom. Under
+cgroup v1, or in the root cgroup, mbx has no stall figures of its own, so host
+stalls always count there.
+
+After five healthy
 seconds, mbx admits at most one compilation every half second for five seconds,
 then lifts that limit. Pressure control does not suspend running processes. To
 freeze them, see
