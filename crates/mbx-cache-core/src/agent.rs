@@ -28,6 +28,7 @@ mod prefetch;
 mod stats;
 mod wire;
 
+use prefetch::prediction_prefetch_group;
 #[cfg(test)]
 pub(crate) use prefetch::select_prefetch_actions;
 
@@ -548,25 +549,48 @@ struct TaskActionState {
     /// Even an otherwise hit-only run must publish an inherited or missing
     /// remote manifest once.
     remote_publication_needed: bool,
-    prefetched_adapters: BTreeSet<String>,
+    /// Each adapter and prefetch group whose wave has started. `None` is the
+    /// predictions an adapter recorded without a group.
+    prefetched_groups: BTreeSet<(String, Option<String>)>,
     remote_etag: Option<String>,
 }
 
-/// Match an invocation and, on an adapter's first match, select its prefetch wave.
+/// Match an invocation and, on the first match in its prefetch group, select
+/// that group's prefetch wave.
+///
+/// One manifest holds the predictions of every build of a workspace, a dev and
+/// a release build alike. A match prefetches only the predictions recorded
+/// with the same build settings, so a dev build does not download the release
+/// build's outputs. Predictions recorded without a group, by an adapter or a
+/// release that does not name one, are prefetched together on the adapter's
+/// first match, as they were before groups existed.
 fn activate_prediction_adapter(
     state: &mut TaskActionState,
     invocation: &CacheDigest,
 ) -> (Option<ActionPrediction>, Option<Vec<ActionPrediction>>) {
     let prediction = state.predictions.get(invocation).cloned();
     let prefetch = prediction.as_ref().and_then(|prediction| {
-        if !state.prefetched_adapters.insert(prediction.adapter.clone()) {
+        let adapter = &prediction.adapter;
+        let mut waves = vec![None];
+        if let Some(group) = prediction_prefetch_group(prediction) {
+            waves.push(Some(group));
+        }
+        waves.retain(|group| {
+            state
+                .prefetched_groups
+                .insert((adapter.clone(), group.clone()))
+        });
+        if waves.is_empty() {
             return None;
         }
         Some(
             state
                 .predictions
                 .values()
-                .filter(|candidate| candidate.adapter == prediction.adapter)
+                .filter(|candidate| {
+                    candidate.adapter == *adapter
+                        && waves.contains(&prediction_prefetch_group(candidate))
+                })
                 .cloned()
                 .collect(),
         )
@@ -741,13 +765,23 @@ fn unpublished_task_actions(
 }
 
 /// Find final values the task's remote baseline does not prove were published.
+///
+/// A prediction is proven by the remote naming the same action for its
+/// invocation, whatever else its payload says: the remote manifest only
+/// advertises actions whose results were published, so a payload that merely
+/// gained metadata, such as a prefetch group, needs no new upload to be safe
+/// to advertise.
 fn unproven_task_predictions<'a>(
     predictions: impl IntoIterator<Item = &'a ActionPrediction>,
     remote: &BTreeMap<CacheDigest, ActionPrediction>,
 ) -> BTreeMap<CacheDigest, CacheDigest> {
     predictions
         .into_iter()
-        .filter(|prediction| remote.get(&prediction.invocation) != Some(*prediction))
+        .filter(|prediction| {
+            remote
+                .get(&prediction.invocation)
+                .is_none_or(|published| published.action != prediction.action)
+        })
         .map(|prediction| (prediction.invocation.clone(), prediction.action.clone()))
         .collect()
 }
@@ -1306,7 +1340,7 @@ impl CacheAgent {
                 remote_publication_needed: self.remote.is_some()
                     && self.remote_mode.writes()
                     && (remote_missing || inherited || write_only_baseline),
-                prefetched_adapters: BTreeSet::new(),
+                prefetched_groups: BTreeSet::new(),
                 remote_etag,
             }
         } else {
@@ -1332,12 +1366,14 @@ impl CacheAgent {
             Ordering::Relaxed,
         );
         if eager_prefetch {
-            state.prefetched_adapters.extend(
-                state
-                    .predictions
-                    .values()
-                    .map(|prediction| prediction.adapter.clone()),
-            );
+            state
+                .prefetched_groups
+                .extend(state.predictions.values().map(|prediction| {
+                    (
+                        prediction.adapter.clone(),
+                        prediction_prefetch_group(prediction),
+                    )
+                }));
         }
         // The early local wave already owns these actions. Only launch a
         // second wave for predictions learned from the remote or from a local

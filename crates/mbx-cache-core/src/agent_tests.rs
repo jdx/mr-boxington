@@ -1545,7 +1545,7 @@ fn a_matching_prediction_activates_only_its_adapter_once() {
         activate_prediction_adapter(&mut state, &CacheDigest::blake3(b"stale invocation"));
     assert_eq!(prediction, None);
     assert_eq!(prefetch, None);
-    assert!(state.prefetched_adapters.is_empty());
+    assert!(state.prefetched_groups.is_empty());
 
     let (prediction, prefetch) = activate_prediction_adapter(&mut state, &rustc_first.invocation);
     assert_eq!(prediction, Some(rustc_first.clone()));
@@ -1564,6 +1564,91 @@ fn a_matching_prediction_activates_only_its_adapter_once() {
     let (prediction, prefetch) = activate_prediction_adapter(&mut state, &cc.invocation);
     assert_eq!(prediction, Some(cc.clone()));
     assert_eq!(prefetch, Some(vec![cc]));
+}
+
+#[test]
+fn a_matching_prediction_prefetches_only_its_build_settings_group() {
+    let grouped = |name: &str, group: Option<&str>| ActionPrediction {
+        invocation: CacheDigest::blake3(format!("{name} invocation").as_bytes()),
+        action: CacheDigest::blake3(format!("{name} action").as_bytes()),
+        adapter: "rustc".into(),
+        payload: match group {
+            Some(group) => format!(r#"{{"inputs":[],"prefetch_group":"{group}","version":5}}"#),
+            None => r#"{"inputs":[],"version":4}"#.into(),
+        },
+    };
+    let dev = grouped("dev", Some("1111111111111111"));
+    let dev_other = grouped("other dev", Some("1111111111111111"));
+    let release = grouped("release", Some("2222222222222222"));
+    let release_other = grouped("other release", Some("2222222222222222"));
+    let legacy = grouped("legacy", None);
+    let mut state = TaskActionState::default();
+    for prediction in [&dev, &dev_other, &release, &release_other, &legacy] {
+        state
+            .predictions
+            .insert(prediction.invocation.clone(), prediction.clone());
+    }
+    let invocations = |prefetch: Option<Vec<ActionPrediction>>| {
+        prefetch.map(|predictions| {
+            predictions
+                .into_iter()
+                .map(|prediction| prediction.invocation)
+                .collect::<BTreeSet<_>>()
+        })
+    };
+
+    // A dev build's first hit fetches the dev group and the predictions
+    // recorded before groups existed, and none of the release group.
+    let (prediction, prefetch) = activate_prediction_adapter(&mut state, &dev.invocation);
+    assert_eq!(prediction, Some(dev.clone()));
+    assert_eq!(
+        invocations(prefetch),
+        Some(BTreeSet::from([
+            dev.invocation.clone(),
+            dev_other.invocation.clone(),
+            legacy.invocation.clone(),
+        ]))
+    );
+    let (_, prefetch) = activate_prediction_adapter(&mut state, &dev_other.invocation);
+    assert_eq!(prefetch, None, "one group starts only one prefetch wave");
+    let (_, prefetch) = activate_prediction_adapter(&mut state, &legacy.invocation);
+    assert_eq!(prefetch, None, "the ungrouped wave already started");
+
+    // A unit of the other profile in the same build starts its own group.
+    let (_, prefetch) = activate_prediction_adapter(&mut state, &release.invocation);
+    assert_eq!(
+        invocations(prefetch),
+        Some(BTreeSet::from([
+            release.invocation.clone(),
+            release_other.invocation.clone(),
+        ]))
+    );
+}
+
+#[test]
+fn an_ungrouped_match_leaves_grouped_predictions_for_their_own_hits() {
+    let legacy = ActionPrediction {
+        invocation: CacheDigest::blake3(b"legacy invocation"),
+        action: CacheDigest::blake3(b"legacy action"),
+        adapter: "rustc".into(),
+        payload: r#"{"inputs":[],"version":4}"#.into(),
+    };
+    let grouped = ActionPrediction {
+        invocation: CacheDigest::blake3(b"grouped invocation"),
+        action: CacheDigest::blake3(b"grouped action"),
+        adapter: "rustc".into(),
+        payload: r#"{"inputs":[],"prefetch_group":"1111111111111111","version":5}"#.into(),
+    };
+    let mut state = TaskActionState::default();
+    for prediction in [&legacy, &grouped] {
+        state
+            .predictions
+            .insert(prediction.invocation.clone(), prediction.clone());
+    }
+    let (_, prefetch) = activate_prediction_adapter(&mut state, &legacy.invocation);
+    assert_eq!(prefetch, Some(vec![legacy]));
+    let (_, prefetch) = activate_prediction_adapter(&mut state, &grouped.invocation);
+    assert_eq!(prefetch, Some(vec![grouped]));
 }
 
 fn seeded_predictions(names: &[&str]) -> Vec<ActionPrediction> {
@@ -4677,6 +4762,26 @@ fn a_later_unrelated_commit_withholds_a_prior_local_only_prediction() {
     assert_eq!(
         unproven_task_predictions(&manifest.predictions, &remote),
         BTreeMap::from([(local_only.invocation, local_only.action)])
+    );
+}
+
+#[test]
+fn a_payload_upgrade_for_a_published_action_is_not_unproven() {
+    let published = seeded_predictions(&["published action"]).remove(0);
+    let upgraded = ActionPrediction {
+        payload: r#"{"upgraded":true}"#.into(),
+        ..published.clone()
+    };
+    let replaced = ActionPrediction {
+        action: CacheDigest::blake3(b"a different action"),
+        ..published.clone()
+    };
+    let remote = BTreeMap::from([(published.invocation.clone(), published)]);
+
+    assert!(unproven_task_predictions([&upgraded], &remote).is_empty());
+    assert_eq!(
+        unproven_task_predictions([&replaced], &remote),
+        BTreeMap::from([(replaced.invocation.clone(), replaced.action.clone())])
     );
 }
 
