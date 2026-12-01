@@ -186,9 +186,10 @@ on a cache that has quietly stopped serving.
 A remote that stops accepting connections is not asked again for every
 compilation. After three failed connections in a row mbx reports the remote
 unreachable once, skips lookups and uploads until it answers again, and counts
-what it skipped instead of counting each as a failure. The short summary
-includes that count inline as `skipped while the remote was unreachable`; the
-full summary explains it:
+what it skipped instead of counting each as a failure. The requests that were
+sent and failed, including the ones that found the outage, still count as
+failures. The short summary includes the skipped count inline as
+`skipped while the remote was unreachable`; the full summary explains it:
 
 ```text
 mbx[cache]: the remote cache was unreachable; 3578 lookups and uploads were skipped while it was, and this build ran without them

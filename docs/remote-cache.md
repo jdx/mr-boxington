@@ -453,8 +453,10 @@ locally:
 While the remote is unreachable, mbx asks it for a response in the background:
 first after one second, then at doubling intervals up to 30 seconds. Any
 response resumes lookups and uploads for the rest of the build, so a server
-that restarts mid-build is used again. No compilation waits for these checks,
-and what was skipped in the meantime is not gone back for.
+that restarts mid-build is used again. A request that was already under way
+when the outage was found and then gets a response has mbx ask at once instead
+of waiting out the interval. No compilation waits for these checks, and what
+was skipped in the meantime is not gone back for.
 
 Only failed connections count. A miss, an error response such as a 500, or one
 slow request comes from a server that is there and never marks the remote

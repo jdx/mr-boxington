@@ -1472,7 +1472,10 @@ fn ci_summary_preserves_verification_and_failure_diagnostics() {
     assert!(summary.contains("6 hits, 2 misses"), "{summary}");
     assert!(summary.contains("2 verified, 1 diverged"), "{summary}");
     assert!(summary.contains("3 remote failures"), "{summary}");
-    assert!(summary.contains("4 background uploads failed"), "{summary}");
+    assert!(
+        summary.contains("4 background uploads were not published"),
+        "{summary}"
+    );
     assert!(
         summary.contains("estimated compiler time avoided (summed across compilations)"),
         "{summary}"

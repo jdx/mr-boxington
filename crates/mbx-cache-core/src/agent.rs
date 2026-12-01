@@ -3,7 +3,7 @@ use crate::{
     ActionPrediction, ActionPromiseCompletion, ActionPromiseState, CacheDigest, CacheDirectory,
     LocalActionCache, LocalCas, MAX_STAGED_BLOB_PACK_BYTES, ManifestPutOutcome, RemoteActionResult,
     RemoteCacheClient, RemoteCacheMode, RustcMetadata, TaskActionManifest, blob_pack_chunk,
-    canonical_json, is_remote_unreachable,
+    canonical_json, is_remote_unreachable, was_skipped_as_unreachable,
 };
 use eyre::{Context, Result, bail};
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream};
@@ -2383,7 +2383,7 @@ impl CacheAgent {
         match self.fetch_remote_blob(remote, digest).await {
             Ok(path) => Ok(AgentResponse::Blob { path: Some(path) }),
             Err(error) => {
-                if !self.skipped_as_unreachable(&error) {
+                if !self.reported_as_unreachable(&error) {
                     warn!(
                         "remote cache blob lookup failed for {}: {error}",
                         digest.hash
@@ -2727,27 +2727,32 @@ impl CacheAgent {
 
     /// Record that a remote operation failed and the build carried on without it.
     ///
+    /// One that was never attempted, because the remote was already known to
+    /// be unreachable, is counted as skipped. The one whose failed connection
+    /// showed the outage was attempted, and is a failure like any other.
+    ///
     /// Returns whether the failure is still to be reported, which one caused
     /// by the remote being unreachable is not.
     fn note_remote_failure(&self, error: &eyre::Report) -> bool {
-        if self.skipped_as_unreachable(error) {
+        if was_skipped_as_unreachable(error) {
+            self.stats.remote_skipped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         self.stats.remote_failures.fetch_add(1, Ordering::Relaxed);
-        true
+        !is_remote_unreachable(error)
     }
 
-    /// Whether a remote operation failed only because the remote cache is
-    /// unreachable, in which case it is counted as skipped.
+    /// Whether a remote operation failed because the remote cache is
+    /// unreachable, for a caller that reports failures without counting them.
     ///
     /// The outage was reported once when it was found. A warning for each
-    /// operation it costs would bury that line, so callers print none.
-    fn skipped_as_unreachable(&self, error: &eyre::Report) -> bool {
-        let unreachable = is_remote_unreachable(error);
-        if unreachable {
+    /// operation it costs would bury that line, so callers print none. An
+    /// operation that was never attempted is counted as skipped.
+    fn reported_as_unreachable(&self, error: &eyre::Report) -> bool {
+        if was_skipped_as_unreachable(error) {
             self.stats.remote_skipped.fetch_add(1, Ordering::Relaxed);
         }
-        unreachable
+        is_remote_unreachable(error)
     }
 
     async fn get_remote_action_result(

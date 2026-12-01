@@ -8101,10 +8101,10 @@ async fn a_build_carries_on_without_an_unreachable_remote(agent: CacheAgent, dir
         );
     }
     let stats = agent.stats();
-    // Each lookup here is one connection. Two fail as requests before the
-    // third shows the outage; everything after that is not sent.
-    assert_eq!(stats.remote_failures, 2);
-    assert_eq!(stats.remote_skipped, LOOKUPS - 2);
+    // Each lookup here is one connection. Three are sent and fail, the third
+    // showing the outage; everything after that is not sent.
+    assert_eq!(stats.remote_failures, 3);
+    assert_eq!(stats.remote_skipped, LOOKUPS - 3);
 
     let bytes = b"compiled without the remote".to_vec();
     let digest = CacheDigest::blake3(&bytes);
@@ -8135,8 +8135,109 @@ async fn a_build_carries_on_without_an_unreachable_remote(agent: CacheAgent, dir
     assert_eq!(stats.background_uploads, 0);
     assert_eq!(stats.background_upload_failures, 2);
     // Neither upload was tried, so neither is a failed request.
-    assert_eq!(stats.remote_failures, 2);
-    assert_eq!(stats.remote_skipped, LOOKUPS);
+    assert_eq!(stats.remote_failures, 3);
+    assert_eq!(stats.remote_skipped, LOOKUPS - 1);
+}
+
+/// The action a prefetch would restore from `descriptor` alone.
+fn prefetched_action(descriptor: &CacheDigest) -> PrefetchedAction {
+    PrefetchedAction {
+        adapter: "rustc".into(),
+        result: RemoteActionResult {
+            action: descriptor.clone(),
+            metadata: None,
+            output_root: None,
+            version: 1,
+        },
+    }
+}
+
+/// An outage that starts after a build resolved its predictions leaves every
+/// prefetched action incomplete. The prefetch has to know which objects the
+/// outage kept from it, or it reports each of those actions on top of the
+/// one warning the outage already got.
+#[tokio::test]
+async fn a_prefetch_knows_what_an_unreachable_remote_kept_from_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent = refusing_remote_agent(directory.path().join("cache"), RemoteCacheMode::ReadOnly);
+    let remote = agent.remote.as_deref().unwrap();
+    for index in 0..3 {
+        let action =
+            CacheDigest::blake3(format!("a lookup that finds the outage {index}").as_bytes());
+        agent
+            .respond(AgentRequest::FindActionResult { action })
+            .await;
+    }
+    assert!(remote.is_unreachable());
+
+    let digests: BTreeSet<_> = (0..5)
+        .map(|index| CacheDigest::blake3(format!("an object nobody can serve {index}").as_bytes()))
+        .collect();
+    let mut lost = BTreeSet::new();
+    let verified = agent
+        .fetch_remote_blobs_noting_outage(
+            remote,
+            digests.iter().cloned().collect(),
+            None,
+            &mut lost,
+        )
+        .await;
+    assert!(verified.is_empty());
+    assert_eq!(lost, digests);
+
+    let descriptor = digests.first().unwrap();
+    let error = CacheAgent::validate_prefetched_action(
+        &prefetched_action(descriptor),
+        &verified,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+    .unwrap_err();
+    let missing = error
+        .downcast_ref::<prefetch::PrefetchObjectMissing>()
+        .expect("an incomplete action names the object it lacks");
+    assert_eq!(&missing.digest, descriptor);
+    assert!(lost.contains(&missing.digest));
+}
+
+/// An object a reachable remote does not have was not lost to an outage, so
+/// the action that needs it is still reported.
+#[tokio::test]
+async fn a_prefetch_does_not_blame_an_outage_for_a_missing_object() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let _anything = server
+        .mock("GET", mockito::Matcher::Any)
+        .with_status(404)
+        .create_async()
+        .await;
+    let agent = remote_agent_url(
+        server.url().parse().unwrap(),
+        directory.path().join("cache"),
+        RemoteCacheMode::ReadOnly,
+    );
+    let remote = agent.remote.as_deref().unwrap();
+
+    let digest = CacheDigest::blake3(b"an object the remote does not have");
+    let mut lost = BTreeSet::new();
+    let verified = agent
+        .fetch_remote_blobs_noting_outage(remote, vec![digest.clone()], None, &mut lost)
+        .await;
+    assert!(verified.is_empty());
+    assert!(lost.is_empty());
+    assert!(!remote.is_unreachable());
+
+    let error = CacheAgent::validate_prefetched_action(
+        &prefetched_action(&digest),
+        &verified,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+    .unwrap_err();
+    let missing = error
+        .downcast_ref::<prefetch::PrefetchObjectMissing>()
+        .unwrap();
+    assert!(!lost.contains(&missing.digest));
 }
 
 #[tokio::test]

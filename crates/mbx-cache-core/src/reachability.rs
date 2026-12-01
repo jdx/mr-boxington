@@ -10,7 +10,9 @@
 //! A remote that restarts is back within seconds, and a long build should not
 //! lose its cache to that. So while the remote is unreachable a background
 //! task asks it for a response, less often as time passes, and requests resume
-//! when it gets one. No build request waits on that task.
+//! when it gets one. No build request waits on that task. It alone ends an
+//! outage: a response to a request sent before the outage only has it ask at
+//! once, because that response may be older than the failures.
 
 use eyre::Result;
 use log::warn;
@@ -62,9 +64,22 @@ impl std::error::Error for RemoteUnreachable {
 /// The outage is reported once when it is detected, so callers use this to
 /// leave the requests it costs out of their own warnings.
 pub fn is_remote_unreachable(error: &eyre::Report) -> bool {
+    unreachable_in(error).is_some()
+}
+
+/// Whether a remote operation was not attempted at all, because the remote
+/// cache was already known to be unreachable.
+///
+/// False for the operation whose own failed connection showed the outage: that
+/// one was sent, and failed.
+pub fn was_skipped_as_unreachable(error: &eyre::Report) -> bool {
+    unreachable_in(error).is_some_and(|unreachable| unreachable.cause.is_none())
+}
+
+fn unreachable_in(error: &eyre::Report) -> Option<&RemoteUnreachable> {
     error
         .chain()
-        .any(|source| source.downcast_ref::<RemoteUnreachable>().is_some())
+        .find_map(|source| source.downcast_ref::<RemoteUnreachable>())
 }
 
 /// Whether one remote cache has been answering connections.
@@ -80,6 +95,9 @@ struct State {
     /// Connections that failed since the last response.
     failed_connections: AtomicU32,
     unreachable: AtomicBool,
+    /// Wakes the probe before its next delay is up. Shared with the probe
+    /// task, which must not keep the rest of this state alive.
+    recheck: Arc<tokio::sync::Notify>,
     first_probe_delay: Duration,
 }
 
@@ -91,6 +109,7 @@ impl Reachability {
                 url,
                 failed_connections: AtomicU32::new(0),
                 unreachable: AtomicBool::new(false),
+                recheck: Arc::new(tokio::sync::Notify::new()),
                 first_probe_delay: FIRST_PROBE_DELAY,
             }),
         }
@@ -135,6 +154,14 @@ impl Reachability {
         match request.send().await {
             Ok(response) => {
                 self.state.failed_connections.store(0, Ordering::Relaxed);
+                if self.is_unreachable() {
+                    // This request was under way when the remote was found
+                    // unreachable. Its response suggests the remote is back,
+                    // but it may have been on its way before the connections
+                    // failed, so it does not end the outage itself. It has the
+                    // probe ask now instead of when its delay is up.
+                    self.state.recheck.notify_one();
+                }
                 Ok(response)
             }
             Err(error) if error.is_connect() => {
@@ -181,11 +208,14 @@ impl Reachability {
         };
         // Weak, so the task ends with the client instead of keeping it alive.
         let state = Arc::downgrade(&self.state);
+        let recheck = Arc::clone(&self.state.recheck);
         let mut delay = self.state.first_probe_delay;
         let since = Instant::now();
         runtime.spawn(async move {
             loop {
-                tokio::time::sleep(delay).await;
+                let on_schedule = tokio::time::timeout(delay, recheck.notified())
+                    .await
+                    .is_err();
                 let Some(state) = state.upgrade() else {
                     return;
                 };
@@ -198,7 +228,11 @@ impl Reachability {
                     return;
                 }
                 drop(state);
-                delay = delay.saturating_mul(2).min(MAX_PROBE_DELAY);
+                // A probe asked for early says nothing about how long the
+                // remote has been gone, so it leaves the schedule alone.
+                if on_schedule {
+                    delay = delay.saturating_mul(2).min(MAX_PROBE_DELAY);
+                }
             }
         });
     }
@@ -289,6 +323,11 @@ pub(crate) mod tests {
             "{error:#}"
         );
         assert_eq!(error.to_string(), "the remote cache is unreachable");
+        // It was sent, unlike the requests that follow it.
+        assert!(!was_skipped_as_unreachable(&error), "{error:#}");
+        let error = ask(&reachability, &url).await.unwrap_err();
+        assert!(is_remote_unreachable(&error), "{error:#}");
+        assert!(was_skipped_as_unreachable(&error), "{error:#}");
     }
 
     #[tokio::test]
@@ -394,5 +433,85 @@ pub(crate) mod tests {
             .await;
         ask(&reachability, &url).await.unwrap();
         served.assert_async().await;
+    }
+
+    /// Serves `GET /held` only once `release` fires, and anything else at once.
+    async fn serve_holding_one_request(
+        listener: tokio::net::TcpListener,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut release = Some(release);
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&buffer[..read]),
+                }
+            }
+            let held = request.starts_with(b"GET /held ");
+            let release = if held { release.take() } else { None };
+            tokio::spawn(async move {
+                if let Some(release) = release {
+                    let _ = release.await;
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_during_an_outage_has_the_remote_asked_at_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: Url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve_holding_one_request(listener, held));
+        // An hour: only being asked early can end this outage within the test.
+        let reachability = Arc::new(
+            Reachability::new(
+                reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(1))
+                    .timeout(Duration::from_secs(30))
+                    .build()
+                    .unwrap(),
+                url.clone(),
+            )
+            .with_first_probe_delay(Duration::from_secs(3600)),
+        );
+
+        // One request is under way when new connections start to fail.
+        let under_way = tokio::spawn({
+            let reachability = Arc::clone(&reachability);
+            let url = url.join("held").unwrap();
+            async move {
+                ask(&reachability, &url)
+                    .await
+                    .map(|response| response.status())
+            }
+        });
+        tokio::task::yield_now().await;
+        let refusing = refusing_url();
+        for _ in 0..UNREACHABLE_AFTER {
+            let _refused = ask(&reachability, &refusing).await.unwrap_err();
+        }
+        assert!(reachability.is_unreachable());
+
+        release.send(()).unwrap();
+        assert_eq!(under_way.await.unwrap().unwrap(), 200);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while reachability.is_unreachable() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a response arrived and the remote was not asked again");
+        server.abort();
     }
 }

@@ -21,7 +21,7 @@
 
 use crate::{
     ActionDiagnostic, BlobPackLimits, BlobSource, BlobUpload, CacheDigest, RemoteActionResult,
-    RemoteCacheClient, is_remote_unreachable,
+    RemoteCacheClient, is_remote_unreachable, was_skipped_as_unreachable,
 };
 use futures_util::future::{BoxFuture, Shared};
 use futures_util::{FutureExt, StreamExt, stream};
@@ -601,8 +601,13 @@ impl Inner {
     /// Whether `error` is an upload failing because publishing stopped while
     /// it was under way, in which case it is counted as not published.
     fn stopped_by(&self, error: &eyre::Report) -> bool {
-        if is_remote_unreachable(error) {
+        if was_skipped_as_unreachable(error) {
             self.sink.record_upload_skipped();
+            true
+        } else if is_remote_unreachable(error) {
+            // The upload whose failed connection showed the outage. It was
+            // attempted, and the outage's own warning reports it.
+            self.sink.record_upload_failure();
             true
         } else if self.remote.writes_abandoned() {
             self.sink.record_upload_failure();

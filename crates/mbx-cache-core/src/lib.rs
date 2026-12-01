@@ -82,7 +82,7 @@ pub use path_mapping::{
     PathAliases, PathMapping, PathNormalizationError, normalize_mapped_path,
     normalize_resolved_mapped_path, normalize_resolved_mapped_path_with, resolve_path_mappings,
 };
-pub use reachability::is_remote_unreachable;
+pub use reachability::{is_remote_unreachable, was_skipped_as_unreachable};
 use remote_http::HttpRemoteCache;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]

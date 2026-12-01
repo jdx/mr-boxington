@@ -422,7 +422,7 @@ pub(super) fn ci_summary(stats: &AgentStats) -> String {
     }
     if stats.background_upload_failures > 0 {
         lines.push(format!(
-            "mbx[cache]: {} background uploads failed; see warnings above",
+            "mbx[cache]: {} background uploads were not published; see warnings above",
             stats.background_upload_failures,
         ));
     }
