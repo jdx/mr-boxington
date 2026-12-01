@@ -166,15 +166,7 @@ pub(crate) fn probe() -> Reading {
             .and_then(|s| full_total(&s))
         {
             let source = path.to_string_lossy().into_owned();
-            // The root cgroup has no `cgroup.type` and reports the whole
-            // host, like `/proc/pressure/memory`. A container's namespace
-            // root has one and reports the container.
-            if let Some(cgroup) = path
-                .parent()
-                .filter(|_| !path.starts_with("/proc"))
-                .filter(|directory| directory.join("cgroup.type").exists())
-                .and_then(crate::cgroup::identity)
-            {
+            if let Some(cgroup) = stall_cgroup(&path) {
                 reading.stall_cgroups.insert(source.clone(), cgroup);
             }
             reading.stalls.insert(source, total);
@@ -187,6 +179,19 @@ pub(crate) fn probe() -> Reading {
             .and_then(|s| global_reclaim(&s));
     }
     reading
+}
+
+/// The cgroup a `memory.pressure` file describes, or `None` for the host.
+///
+/// The root cgroup has no `cgroup.type` and reports the whole host, like
+/// `/proc/pressure/memory`. A container's namespace root has one and reports
+/// the container.
+#[cfg(target_os = "linux")]
+fn stall_cgroup(path: &Path) -> Option<String> {
+    path.parent()
+        .filter(|_| !path.starts_with("/proc"))
+        .filter(|directory| directory.join("cgroup.type").exists())
+        .and_then(crate::cgroup::identity)
 }
 
 /// The global-reclaim activity counters in `/proc/vmstat`, summed.
@@ -836,5 +841,26 @@ mod tests {
         assert_eq!(global_reclaim(vmstat), Some(110));
         assert_eq!(global_reclaim("nr_free_pages 1\n"), None);
         assert_eq!(global_reclaim("pgscan_kswapd x\n"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_host_root_cgroup_reports_host_stalls() {
+        let dir = tempfile::tempdir().unwrap();
+        let host_root = dir.path().join("host");
+        let container_root = dir.path().join("container");
+        for root in [&host_root, &container_root] {
+            std::fs::create_dir(root).unwrap();
+            std::fs::write(root.join("memory.pressure"), "full total=0\n").unwrap();
+        }
+        std::fs::write(container_root.join("cgroup.type"), "domain\n").unwrap();
+
+        assert_eq!(stall_cgroup(&host_root.join("memory.pressure")), None);
+        assert_eq!(
+            stall_cgroup(&container_root.join("memory.pressure")),
+            crate::cgroup::identity(&container_root)
+        );
+        assert!(stall_cgroup(&container_root.join("memory.pressure")).is_some());
+        assert_eq!(stall_cgroup(Path::new("/proc/pressure/memory")), None);
     }
 }
