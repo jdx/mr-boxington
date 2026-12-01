@@ -53,6 +53,12 @@ struct Action<'a> {
     /// tell them apart. Absent from every other key, which stays as it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     checkout: Option<&'a str>,
+    /// The spellings, at this location, of each root other than `OUT_DIR`
+    /// that the output embeds. A result that names only roots every checkout
+    /// shares, such as `CARGO_HOME` or a registry package's directory, is then
+    /// reused across checkouts. Absent from every key without such a root.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    embedded_roots: &'a BTreeMap<&'static str, BTreeSet<String>>,
     environment: &'a BTreeMap<String, Option<String>>,
     inputs: &'a BTreeMap<String, InputState>,
     kind: &'static str,
@@ -88,6 +94,11 @@ enum InputState {
 struct Prediction {
     #[serde(default)]
     default_package: bool,
+    /// The roots, named by their environment variables, whose paths the
+    /// output embeds. Version 4 records them; earlier versions only recorded
+    /// whether there was any, and key a non-portable result on `OUT_DIR`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    embedded_roots: Vec<String>,
     environment: Vec<String>,
     inputs: Vec<String>,
     portable_out_dir: bool,
@@ -588,7 +599,17 @@ fn decode_prediction(payload: &str) -> Result<Prediction> {
         // Version 1 predates Cargo-default package inputs. Every prediction it
         // stored came from explicit rerun directives, so false is exact.
         1 => !has_default_package && !prediction.default_package,
-        2 | 3 => has_default_package,
+        2 | 3 => has_default_package && prediction.embedded_roots.is_empty(),
+        // Version 4 names the embedded roots, and is portable exactly when
+        // it names none.
+        4 => {
+            has_default_package
+                && prediction.portable_out_dir == prediction.embedded_roots.is_empty()
+                && prediction
+                    .embedded_roots
+                    .iter()
+                    .all(|name| EMBEDDABLE_ROOTS.contains(&name.as_str()))
+        }
         _ => false,
     };
     if !supported_version
@@ -808,12 +829,14 @@ fn parse_prediction_with_mappings(
         // the prediction so equivalent package trees can share the execution.
         inputs.insert("${build_script_manifest_dir}".into());
     }
+    let embedded_roots = embedded_roots()?;
     Ok(Some(Prediction {
         default_package,
         inputs: inputs.into_iter().collect(),
         environment: environment.into_iter().collect(),
-        portable_out_dir: out_dir_is_portable()?,
-        version: 3,
+        portable_out_dir: embedded_roots.is_empty(),
+        embedded_roots,
+        version: 4,
     }))
 }
 
@@ -869,7 +892,23 @@ fn build_action(
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     let cargo_environment = cargo_environment(&mappings);
-    let out_dir = (!prediction.portable_out_dir || checkout_local)
+    // Before version 4 a prediction only says whether the output embeds a
+    // root, so any such result is keyed on the output directory.
+    let out_dir_embedded = if prediction.version < 4 {
+        !prediction.portable_out_dir
+    } else {
+        prediction
+            .embedded_roots
+            .iter()
+            .any(|name| name == "OUT_DIR")
+    };
+    let embedded_roots = embedded_root_needles(|name| std::env::var_os(name))
+        .into_iter()
+        .filter(|(name, _)| {
+            *name != "OUT_DIR" && prediction.embedded_roots.iter().any(|root| root == name)
+        })
+        .collect::<BTreeMap<_, _>>();
+    let out_dir = (out_dir_embedded || checkout_local)
         .then(|| std::env::var("OUT_DIR"))
         .transpose()?;
     let checkout = checkout_local
@@ -886,6 +925,7 @@ fn build_action(
         binary_action,
         cargo_environment: &cargo_environment,
         checkout: checkout.as_deref(),
+        embedded_roots: &embedded_roots,
         environment: &environment,
         inputs: &inputs,
         kind: ADAPTER,
@@ -1561,42 +1601,65 @@ fn modified_since(
     Ok(false)
 }
 
-/// Every spelling of the roots a build script's output must not embed.
+/// The roots whose paths an output may embed, named by the variables that
+/// hold them. Each has its own placeholder in the cached directives.
+const EMBEDDABLE_ROOTS: [&str; 5] = [
+    "OUT_DIR",
+    "CARGO_MANIFEST_DIR",
+    session::WORKSPACE_ROOT_ENV,
+    session::TARGET_DIR_ENV,
+    "CARGO_HOME",
+];
+
+/// Each set root with its spellings: the value as given and, where it
+/// differs, the symlink-resolved path a script gets from `canonicalize`.
 ///
 /// The managed target directory is a symlink, so a script that canonicalizes a
 /// path under `OUT_DIR` writes the resolved spelling, which names the managed
 /// target rather than the checkout. Searching only for the spelling in the
 /// environment would call that output portable and restore it, still naming
 /// the checkout that produced it, into another.
-fn embedded_root_needles(environment: impl Fn(&str) -> Option<OsString>) -> BTreeSet<String> {
-    let mut needles = BTreeSet::new();
-    for name in [
-        "OUT_DIR",
-        "CARGO_MANIFEST_DIR",
-        session::WORKSPACE_ROOT_ENV,
-        session::TARGET_DIR_ENV,
-        "CARGO_HOME",
-    ] {
+fn embedded_root_needles(
+    environment: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(&'static str, BTreeSet<String>)> {
+    let mut roots = Vec::new();
+    for name in EMBEDDABLE_ROOTS {
         let Some(value) = environment(name).filter(|value| !value.is_empty()) else {
             continue;
         };
+        let mut needles = BTreeSet::new();
         if let Ok(resolved) = std::fs::canonicalize(&value) {
             needles.insert(resolved.to_string_lossy().into_owned());
         }
         needles.insert(value.to_string_lossy().into_owned());
+        roots.push((name, needles));
     }
-    needles
+    roots
 }
 
-fn out_dir_is_portable() -> Result<bool> {
+/// The roots whose paths appear in the output tree, in a file or a symlink
+/// target. Empty when the tree is portable to any location.
+fn embedded_roots() -> Result<Vec<String>> {
     let Some(out_dir) = std::env::var_os("OUT_DIR") else {
-        return Ok(false);
+        return Ok(vec!["OUT_DIR".into()]);
     };
-    let needles = embedded_root_needles(|name| std::env::var_os(name));
+    let roots = embedded_root_needles(|name| std::env::var_os(name));
     let root = PathBuf::from(&out_dir);
     if !root.is_dir() {
-        return Ok(true);
+        return Ok(Vec::new());
     }
+    let mut found = BTreeSet::new();
+    let mut search = |haystack: &[u8]| {
+        for (name, needles) in &roots {
+            if !found.contains(name)
+                && needles
+                    .iter()
+                    .any(|needle| memchr::memmem::find(haystack, needle.as_bytes()).is_some())
+            {
+                found.insert(*name);
+            }
+        }
+    };
     let mut pending = vec![root.clone()];
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(directory)? {
@@ -1606,25 +1669,14 @@ fn out_dir_is_portable() -> Result<bool> {
                 pending.push(entry.path());
             } else if kind.is_symlink() {
                 let target = std::fs::read_link(entry.path())?;
-                if needles
-                    .iter()
-                    .any(|needle| target.to_string_lossy().contains(needle))
-                {
-                    return Ok(false);
-                }
+                search(target.to_string_lossy().as_bytes());
             }
         }
     }
     for path in walk_files(&root)? {
-        let contents = std::fs::read(path)?;
-        if needles
-            .iter()
-            .any(|needle| memchr::memmem::find(&contents, needle.as_bytes()).is_some())
-        {
-            return Ok(false);
-        }
+        search(&std::fs::read(path)?);
     }
-    Ok(true)
+    Ok(found.into_iter().map(String::from).collect())
 }
 
 fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
@@ -2377,6 +2429,7 @@ mod tests {
                 &CacheDigest::blake3(b"script"),
                 &Prediction {
                     default_package: false,
+                    embedded_roots: Vec::new(),
                     environment: Vec::new(),
                     inputs: vec![directory.path().join(name).to_string_lossy().into_owned()],
                     portable_out_dir: true,
@@ -2775,9 +2828,12 @@ mod tests {
         std::os::unix::fs::symlink(&managed, &link).unwrap();
         let out_dir = link.join("out");
 
-        let needles = embedded_root_needles(|name| {
+        let roots = embedded_root_needles(|name| {
             (name == "OUT_DIR").then(|| out_dir.clone().into_os_string())
         });
+        let [("OUT_DIR", needles)] = roots.as_slice() else {
+            panic!("expected only OUT_DIR, got {roots:?}");
+        };
 
         assert!(needles.contains(&out_dir.to_string_lossy().into_owned()));
         assert!(needles.contains(&managed.join("out").to_string_lossy().into_owned()));
@@ -2818,6 +2874,31 @@ mod tests {
         assert!(!prediction_predates_resolved_paths(&conservative));
         let current = decode_prediction(&payload(true, 3)).unwrap();
         assert!(!prediction_predates_resolved_paths(&current));
+    }
+
+    #[test]
+    fn version_four_predictions_name_their_embedded_roots() {
+        let payload = |portable: bool, roots: &str| {
+            format!(
+                r#"{{"default_package":false,{roots}"environment":[],"inputs":["input.h"],"portable_out_dir":{portable},"version":4}}"#
+            )
+        };
+        let embedded = payload(false, r#""embedded_roots":["CARGO_HOME"],"#);
+        let parsed = decode_prediction(&embedded).unwrap();
+        assert_eq!(parsed.embedded_roots, ["CARGO_HOME"]);
+        assert_eq!(prediction_payload(&parsed).unwrap(), embedded);
+        assert!(decode_prediction(&payload(true, "")).is_ok());
+        // The verdict and the roots must agree, and only known roots count.
+        assert!(decode_prediction(&payload(false, "")).is_err());
+        assert!(decode_prediction(&payload(true, r#""embedded_roots":["CARGO_HOME"],"#)).is_err());
+        assert!(decode_prediction(&payload(false, r#""embedded_roots":["HOME"],"#)).is_err());
+        // Earlier versions never named roots.
+        assert!(
+            decode_prediction(
+                r#"{"default_package":false,"embedded_roots":["CARGO_HOME"],"environment":[],"inputs":["input.h"],"portable_out_dir":false,"version":3}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]
