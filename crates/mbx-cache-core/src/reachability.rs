@@ -7,12 +7,21 @@
 //! here instead of being sent, so a build asks a dead server a handful of
 //! times rather than once per compilation, each with its own retries.
 //!
+//! A connection can fail to open in three ways, and all three count: it is
+//! refused, it times out, or the host name does not resolve. The last does not
+//! show that nobody is listening, only that this build cannot find out, and
+//! it costs a build the same: every request waits on the resolver and is then
+//! retried. A mistyped host name is therefore reported once as well, with the
+//! resolver's error in the warning.
+//!
 //! A remote that restarts is back within seconds, and a long build should not
 //! lose its cache to that. So while the remote is unreachable a background
 //! task asks it for a response, less often as time passes, and requests resume
 //! when it gets one. No build request waits on that task. It alone ends an
 //! outage: a response to a request sent before the outage only has it ask at
-//! once, because that response may be older than the failures.
+//! once, because that response may be older than the failures. Each ask
+//! resolves the host name again, so a resolver that recovers ends the outage
+//! like a server that restarts.
 
 use eyre::Result;
 use log::warn;
@@ -179,6 +188,8 @@ impl Reachability {
                 }
                 Ok(response)
             }
+            // Refused, timed out while connecting, or a name that did not
+            // resolve: reqwest reports all three as a failure to connect.
             Err(error) if error.is_connect() => {
                 if self.connection_failed(&error) {
                     // Marked so the caller stops retrying now, rather than
@@ -473,6 +484,22 @@ pub(crate) mod tests {
         }
 
         assert!(!reachability.is_unreachable());
+    }
+
+    /// A host name that does not resolve is a connection that could not be
+    /// opened, and costs a build what a refused one does. `.invalid` is
+    /// reserved for names that never resolve.
+    #[tokio::test]
+    async fn a_host_name_that_does_not_resolve_counts_as_a_failed_connection() {
+        let url: Url = "http://mbx-no-such-host.invalid".parse().unwrap();
+        let reachability = Reachability::new(client(), url.clone());
+        for _ in 1..UNREACHABLE_AFTER {
+            let error = ask(&reachability, &url).await.unwrap_err();
+            assert!(!is_remote_unreachable(&error), "{error:#}");
+        }
+        let error = ask(&reachability, &url).await.unwrap_err();
+        assert!(is_remote_unreachable(&error), "{error:#}");
+        assert!(reachability.is_unreachable());
     }
 
     #[tokio::test]
