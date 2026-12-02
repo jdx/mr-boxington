@@ -146,10 +146,15 @@ first of these methods that works:
    [`restore_hardlink`](/configuration#restore-hardlink) is enabled, which it
    is by default, mbx hard links the store object into place. The output is
    then the store object itself; see
-   [Hard-linked outputs](#hard-linked-outputs).
+   [Hard-linked outputs](#hard-linked-outputs). Only outputs nobody addresses
+   by path are linked: `.rlib` and `.rmeta` files, proc macros, build scripts,
+   and test and bench harnesses.
 3. **Copy.** mbx copies the bytes when `restore_hardlink` is off, when it can
-   neither clone nor link, and when the output needs a mode the store object
-   cannot carry (see [Hard-linked outputs](#hard-linked-outputs)).
+   neither clone nor link, when the output is a binary, an example, a
+   `harness = false` test or bench, or a `cdylib`, `dylib`, or `staticlib`
+   library, which a job may strip, patch, or sign in place, and when the
+   output needs a mode the store object cannot carry (see
+   [Hard-linked outputs](#hard-linked-outputs)).
 
 None of these methods produces a placeholder or relies on a userspace
 on-demand filesystem: every restored output is a complete, regular file in the

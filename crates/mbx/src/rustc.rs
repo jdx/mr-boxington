@@ -389,6 +389,7 @@ pub(crate) fn compile(
             &discovered,
             !verify,
             &portable.mappings,
+            unit_kind.as_deref(),
         ) {
             Ok(Some((action, mut cached))) => {
                 match refresh_prediction(&compilation, &action, &discovered) {
@@ -3016,6 +3017,7 @@ fn restore_prediction_payload(
         &discovered,
         restore_outputs,
         &portable.mappings,
+        compiler_unit_kind(compilation.arguments, invocation.crate_name()).as_deref(),
     )?;
     match restored {
         Some((action, mut cached)) => {
@@ -3241,11 +3243,17 @@ fn restore_candidates(
     discovered: &DiscoveredInputs,
     restore_outputs: bool,
     mappings: &[PathMapping],
+    unit_kind: Option<&str>,
 ) -> Result<Option<(CacheDigest, CachedCompilation)>> {
     for action in candidates.ordered() {
-        if let Some(cached) =
-            restore_result(action, outputs, discovered, restore_outputs, mappings)?
-        {
+        if let Some(cached) = restore_result(
+            action,
+            outputs,
+            discovered,
+            restore_outputs,
+            mappings,
+            unit_kind,
+        )? {
             return Ok(Some((action.digest.clone(), cached)));
         }
     }
@@ -3772,6 +3780,7 @@ fn restore_result(
     discovered: &DiscoveredInputs,
     restore_outputs: bool,
     mappings: &[PathMapping],
+    unit_kind: Option<&str>,
 ) -> Result<Option<CachedCompilation>> {
     let _phase = crate::phase_timing::phase("restore");
     let responses = session::request_agent(&[AgentRequest::FindActionResult {
@@ -3896,8 +3905,11 @@ fn restore_result(
                 restore.reused_output_bytes.saturating_add(node.digest.size);
             continue;
         }
+        // A binary or shared library a user addresses gets a file of its own;
+        // see `output_may_be_linked`.
+        let may_link = output_may_be_linked(unit_kind, outputs, &destination);
         let (temporary, materialization) =
-            stage_verified_cached_output(staging.path(), index, source, &node)?;
+            stage_verified_cached_output(staging.path(), index, source, &node, may_link)?;
         match materialization {
             Materialization::Reflink => {
                 restore.reflinked_output_files = restore.reflinked_output_files.saturating_add(1);
@@ -4760,6 +4772,21 @@ fn replay_unforwarded(output: &Output) -> Result<()> {
         .copied()
         .collect();
     replay_bytes(&output.stdout, &stderr)
+}
+
+/// Whether a restore may share `path` with the store by hard link, which
+/// leaves it read-only.
+///
+/// Only for outputs nobody addresses by path: rlibs and rmetas, and the
+/// programs and libraries Cargo runs or loads itself -- build scripts, test
+/// and bench harnesses, proc macros. A binary, an example, or a `cdylib` is
+/// what Cargo uplifts to `target/<profile>/`, where a job may strip, patch, or
+/// sign it in place, so it is always restored as a file of its own, writable
+/// as the compiler would have left it. `unit_kind` is [`compiler_unit_kind`]:
+/// anything it does not recognise, a response file for instance, is copied.
+fn output_may_be_linked(unit_kind: Option<&str>, outputs: &RustcOutputs, path: &Path) -> bool {
+    !outputs.is_executable(path)
+        || matches!(unit_kind, Some("build-script" | "test" | "proc-macro"))
 }
 
 fn publish_result<'a>(

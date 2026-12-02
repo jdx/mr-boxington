@@ -370,9 +370,10 @@ that from the file's access time, so it needs a filesystem that records access
 times (`mbx doctor` warns when it does not). Under Linux's default `relatime`, a
 file's access time moves at most once a day, so a program run several times a
 day counts as used once a day. Executables under `deps/` and `build/` do not
-count, and neither does a program hard linked to the shared cache, as
-[`restore_hardlink`](/configuration#restore-hardlink) does where the
-filesystem cannot clone files: every target linking it shares one access time.
+count, and neither does a program hard linked to the shared cache: every
+target linking it shares one access time. mbx restores a program as a file of
+its own, so only a target that an older mbx release filled, on a filesystem
+that cannot clone files, holds such a link.
 Such a target counts as used when it is built, as before. A target that no build has used for `target.max_age` but whose programs
 still run keeps all of its [build units](#unused-build-units), so a library a
 program loads from `deps/` or `build/` stays too.

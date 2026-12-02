@@ -493,6 +493,8 @@ Restore cached outputs by hard link when the filesystem cannot clone them.
 
 Filesystems with clone support (APFS, Btrfs, XFS with reflink, ZFS) are unaffected: they clone either way. On other Unix filesystems, ext4 above all, this is the difference between a restore that writes nothing and one that copies every cached byte. On Windows, mbx copies whatever it cannot clone. A hard-linked output is the store's object, so it is read-only. mbx unlinks it before a compiler rewrites it, but Cargo run without mbx in the same target directory can fail with `output file ... is not writeable`. Disable to give every restored output a file of its own.
 
+Of rustc's outputs, only libraries and metadata (`.rlib`, `.rmeta`), proc macros, build scripts, and test and bench harnesses are restored by link. Binaries, examples, and `cdylib` libraries, which Cargo places at `target/<profile>/` for a job to run, ship, strip, or patch, are always restored as writable files of their own.
+
 ### `savings`
 
 - **Type:** `string`

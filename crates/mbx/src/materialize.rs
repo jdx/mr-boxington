@@ -129,20 +129,31 @@ pub(crate) fn read_verified_blob(
 
 /// Clone a verified cache object into a staging directory beside its
 /// destination.
+///
+/// `may_link` false keeps the output from sharing the store's object by hard
+/// link even where `restore_hardlink` would, for a file someone may rewrite
+/// in place: it is cloned or copied, and writable.
 pub(crate) fn stage_verified_cached_output(
     directory: &Path,
     index: usize,
     source: &Path,
     node: &CacheFileNode,
+    may_link: bool,
 ) -> Result<(tempfile::TempPath, Materialization)> {
-    stage_verified_cached_output_with(directory, index, source, node, |source, destination| {
-        reflink_copy::reflink(source, destination)
-    })
+    stage_verified_cached_output_linking(
+        directory,
+        index,
+        source,
+        node,
+        may_link,
+        |source, destination| reflink_copy::reflink(source, destination),
+    )
 }
 
 /// [`stage_verified_cached_output`] with the clone spelled out, so a test can
 /// exercise what happens on a filesystem that has no clone support without
 /// needing one.
+#[cfg(test)]
 pub(crate) fn stage_verified_cached_output_with(
     directory: &Path,
     index: usize,
@@ -150,8 +161,19 @@ pub(crate) fn stage_verified_cached_output_with(
     node: &CacheFileNode,
     clone: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(tempfile::TempPath, Materialization)> {
+    stage_verified_cached_output_linking(directory, index, source, node, true, clone)
+}
+
+fn stage_verified_cached_output_linking(
+    directory: &Path,
+    index: usize,
+    source: &Path,
+    node: &CacheFileNode,
+    may_link: bool,
+    clone: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(tempfile::TempPath, Materialization)> {
     let temporary = directory.join(format!("output-{index}"));
-    let materialization = materialize_cached_output(source, &temporary, node, clone)
+    let materialization = materialize_cached_output(source, &temporary, node, may_link, clone)
         .wrap_err_with(|| format!("failed to materialize cached output {}", node.name))?;
     let temporary = tempfile::TempPath::try_from_path(temporary)?;
     // A hard link *is* the store's object, so its mode is the object's mode
@@ -220,6 +242,7 @@ fn materialize_cached_output(
     source: &Path,
     destination: &Path,
     node: &CacheFileNode,
+    may_link: bool,
     clone: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<Materialization> {
     if clone(source, destination).is_ok() {
@@ -229,7 +252,10 @@ fn materialize_cached_output(
     // will not replace an existing name. The staging path is this process's
     // own, so removing it takes nothing from anybody.
     let _ = std::fs::remove_file(destination);
-    if session::restore_hardlink_requested() && hard_link_cached_output(source, destination, node) {
+    if may_link
+        && session::restore_hardlink_requested()
+        && hard_link_cached_output(source, destination, node)
+    {
         return Ok(Materialization::Hardlink);
     }
     let written = std::fs::copy(source, destination)?;
@@ -1218,6 +1244,33 @@ mod materialization_tests {
         assert_eq!(
             std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
             0o555
+        );
+    }
+
+    #[test]
+    fn an_output_that_may_not_be_linked_is_a_writable_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let source = blob(root.path(), "blob", b"binary", 0o755);
+        let before = std::fs::metadata(&source).unwrap();
+
+        let (staged, materialization) = stage_verified_cached_output_linking(
+            root.path(),
+            0,
+            &source,
+            &node(b"binary", true),
+            false,
+            no_clone,
+        )
+        .unwrap();
+
+        assert_eq!(materialization, Materialization::Copy);
+        let after = std::fs::metadata(&staged).unwrap();
+        assert_ne!(after.ino(), before.ino(), "a file of its own");
+        assert_eq!(after.permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            std::fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "the object keeps its mode"
         );
     }
 
