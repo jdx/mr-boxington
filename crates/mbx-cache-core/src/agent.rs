@@ -358,6 +358,9 @@ pub struct CacheAgent {
     version: Arc<str>,
     write_locks: Arc<Mutex<BTreeMap<CacheDigest, Weak<tokio::sync::Mutex<()>>>>>,
     action_locks: Arc<Mutex<BTreeMap<CacheDigest, Weak<tokio::sync::Mutex<()>>>>>,
+    /// Held while a result is published and marked, and while a hit reads
+    /// both. Unlike `action_locks`, never held across a remote request.
+    publication_locks: Arc<Mutex<BTreeMap<CacheDigest, Weak<tokio::sync::Mutex<()>>>>>,
     stats: Arc<AtomicAgentStats>,
     observer: Option<Arc<dyn AgentEventObserver>>,
     observer_emission: Arc<Mutex<()>>,
@@ -993,6 +996,7 @@ impl CacheAgent {
             version,
             write_locks: Arc::new(Mutex::new(BTreeMap::new())),
             action_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            publication_locks: Arc::default(),
             stats,
             observer: None,
             observer_emission: Arc::new(Mutex::new(())),
@@ -2123,6 +2127,10 @@ impl CacheAgent {
         Self::digest_lock(&self.action_locks, digest)
     }
 
+    fn publication_lock(&self, digest: &CacheDigest) -> Arc<tokio::sync::Mutex<()>> {
+        Self::digest_lock(&self.publication_locks, digest)
+    }
+
     fn digest_lock(
         locks: &Mutex<BTreeMap<CacheDigest, Weak<tokio::sync::Mutex<()>>>>,
         digest: &CacheDigest,
@@ -2195,6 +2203,8 @@ impl CacheAgent {
                         crate_name: crate_name.clone(),
                         diagnostic,
                     });
+                let publication = self.publication_lock(&action);
+                let _guard = publication.lock().await;
                 self.record_action_hit(&action, restore, crate_name, metadata, diagnostic)
             }
             AgentRequest::RecordBypass { kind } => {
@@ -2615,9 +2625,14 @@ impl CacheAgent {
         result: &RemoteActionResult,
         connection: &ConnectionUploads,
     ) -> Result<AgentResponse> {
-        let path = self.actions.store(result)?;
-        // A result this session produced replaces whatever it prefetched.
-        self.first_uses.produced(&result.action);
+        let path = {
+            let publication = self.publication_lock(&result.action);
+            let _guard = publication.lock().await;
+            let path = self.actions.store(result)?;
+            // A result this session produced replaces whatever it prefetched.
+            self.first_uses.produced(&result.action);
+            path
+        };
         self.stored_results
             .lock()
             .unwrap()

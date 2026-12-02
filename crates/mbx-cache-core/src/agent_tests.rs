@@ -8508,16 +8508,43 @@ fn a_prefetch_that_finishes_after_a_hit_does_not_make_the_next_one_remote() {
 
     let uses = super::stats::FirstUses::default();
     assert!(uses.hit(&action, true));
-    uses.downloaded(&action);
-    assert!(!uses.hit(&action, false));
-
-    let uses = super::stats::FirstUses::default();
-    uses.downloaded(&action);
-    uses.withdraw(&action);
+    uses.published(&action);
     assert!(!uses.hit(&action, false));
 
     let uses = super::stats::FirstUses::default();
     uses.produced(&action);
-    uses.downloaded(&action);
+    uses.published(&action);
     assert!(!uses.hit(&action, false));
+}
+
+#[tokio::test]
+async fn a_hit_waits_for_the_publication_of_its_result_to_be_marked() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent = CacheAgent::new(directory.path().join("cache"), "test-version");
+    let action = CacheDigest::blake3(b"action");
+    agent.cas.store_bytes(&action, b"action").unwrap();
+
+    let publication = agent.publication_lock(&action);
+    let guard = publication.lock().await;
+    agent
+        .actions
+        .store(&RemoteActionResult {
+            action: action.clone(),
+            metadata: None,
+            output_root: None,
+            version: 1,
+        })
+        .unwrap();
+    let mut hit = std::pin::pin!(agent.respond(AgentRequest::RecordActionHit {
+        action: action.clone(),
+        restore: RestoreStats::default(),
+        crate_name: None,
+        metadata: None,
+    }));
+    assert!(futures_util::poll!(hit.as_mut()).is_pending());
+    agent.first_uses.published(&action);
+    drop(guard);
+
+    assert!(matches!(hit.await, AgentResponse::ActionHitRecorded));
+    assert_eq!(agent.stats().remote_hits.hits, 1);
 }

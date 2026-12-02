@@ -629,17 +629,18 @@ impl CacheAgent {
                 &parsed_directories,
             ) {
                 Ok(()) => {
-                    // Marked before it can be found, so no hit sees the result
-                    // without knowing where it came from.
-                    self.first_uses.downloaded(&action.result.action);
+                    // No hit sees the result before knowing where it came
+                    // from.
+                    let publication = self.publication_lock(&action.result.action);
+                    let _guard = publication.lock().await;
                     if let Err(error) = self.actions.store(&action.result) {
-                        self.first_uses.withdraw(&action.result.action);
                         warn!(
                             "remote action prefetch could not publish {}: {error}",
                             action.result.action.hash
                         );
                         continue;
                     }
+                    self.first_uses.published(&action.result.action);
                     self.pending_remote_actions
                         .lock()
                         .unwrap()

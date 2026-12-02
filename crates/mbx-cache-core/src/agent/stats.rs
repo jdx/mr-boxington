@@ -209,23 +209,16 @@ impl HitSourceStats {
 
 /// Tracks, per action, whether the next hit is the first use of a download.
 ///
-/// A prefetch publishes concurrently with the hits it serves, so an action a
-/// hit has already used must never be marked as unused again.
+/// A prefetch can finish after a hit has already used the action, which must
+/// then never be marked as unused again. Callers hold the action's
+/// publication lock, so a result and its mark change together.
 #[derive(Debug, Default)]
 pub(crate) struct FirstUses(Mutex<BTreeMap<CacheDigest, bool>>);
 
 impl FirstUses {
-    /// A prefetch is about to publish this result.
-    pub(crate) fn downloaded(&self, action: &CacheDigest) {
+    /// A prefetch published this result.
+    pub(crate) fn published(&self, action: &CacheDigest) {
         self.0.lock().unwrap().entry(action.clone()).or_insert(true);
-    }
-
-    /// The prefetch could not publish it after all.
-    pub(crate) fn withdraw(&self, action: &CacheDigest) {
-        let mut uses = self.0.lock().unwrap();
-        if uses.get(action) == Some(&true) {
-            uses.remove(action);
-        }
     }
 
     /// This session compiled the result itself.
