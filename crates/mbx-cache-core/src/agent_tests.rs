@@ -8331,6 +8331,90 @@ async fn asking_what_the_server_accepts_can_find_the_outage() {
     assert_eq!(stats.remote_skipped, 3);
 }
 
+/// One queued blob is sent on its own, and before it is, the queue asks what
+/// the server accepts so as to know whether to compress it. When that request
+/// is the one that shows the outage it was sent and failed, and the blob it
+/// was for is then not sent.
+#[tokio::test]
+async fn asking_before_one_upload_can_find_the_outage() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent = refusing_remote_agent(directory.path().join("cache"), RemoteCacheMode::ReadWrite);
+    let remote = agent.remote.as_deref().unwrap();
+    look_up_unserved_actions(&agent, 2).await;
+    assert_eq!(agent.stats().remote_failures, 2);
+    assert!(!remote.is_unreachable());
+
+    let bytes = b"compiled without the remote";
+    let source = directory.path().join("source");
+    fs::write(&source, bytes).unwrap();
+    agent
+        .handle_requests(vec![AgentRequest::StoreBlob {
+            digest: CacheDigest::blake3(bytes),
+            source,
+        }])
+        .await;
+    tokio::time::timeout(DRAIN_WITHOUT_THE_REMOTE, agent.wait_for_uploads())
+        .await
+        .expect("draining uploads waited on a remote that is down");
+
+    assert!(remote.is_unreachable());
+    let stats = agent.stats();
+    assert_eq!(stats.background_uploads, 0);
+    assert_eq!(stats.background_upload_failures, 1);
+    // Two lookups and the question were sent; the blob was not.
+    assert_eq!(stats.remote_failures, 3);
+    assert_eq!(stats.remote_skipped, 1);
+}
+
+/// An action result whose descriptor declares a schema is preceded by asking
+/// whether the server accepts that schema. That request can be the one that
+/// shows the outage as well, with the result then not sent.
+#[tokio::test]
+async fn asking_before_an_action_upload_can_find_the_outage() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let descriptor = br#"{"kind":"rustc","version":1}"#;
+    let action = CacheDigest::blake3(descriptor);
+    // The descriptor is already in the store, so that no blob upload goes
+    // ahead of the result and asks first.
+    let source = directory.path().join("descriptor");
+    fs::write(&source, descriptor).unwrap();
+    CacheAgent::new(cache.clone(), "test-version")
+        .handle_requests(vec![AgentRequest::StoreBlob {
+            digest: action.clone(),
+            source,
+        }])
+        .await;
+
+    let agent = refusing_remote_agent(cache, RemoteCacheMode::ReadWrite);
+    let remote = agent.remote.as_deref().unwrap();
+    look_up_unserved_actions(&agent, 2).await;
+    assert_eq!(agent.stats().remote_failures, 2);
+    assert!(!remote.is_unreachable());
+
+    agent
+        .handle_requests(vec![AgentRequest::StoreActionResult {
+            result: RemoteActionResult {
+                action,
+                metadata: None,
+                output_root: None,
+                version: 1,
+            },
+        }])
+        .await;
+    tokio::time::timeout(DRAIN_WITHOUT_THE_REMOTE, agent.wait_for_uploads())
+        .await
+        .expect("draining uploads waited on a remote that is down");
+
+    assert!(remote.is_unreachable());
+    let stats = agent.stats();
+    assert_eq!(stats.background_uploads, 0);
+    assert_eq!(stats.background_upload_failures, 1);
+    // Two lookups and the question were sent; the result was not.
+    assert_eq!(stats.remote_failures, 3);
+    assert_eq!(stats.remote_skipped, 1);
+}
+
 /// An object a reachable remote does not have was not lost to an outage, so
 /// the action that needs it is still reported.
 #[tokio::test]

@@ -411,11 +411,14 @@ impl RemoteCacheClient {
     ///
     /// `false` when the service advertises an older schema for `kind`, which it
     /// would reject. The first refusal for a kind in a session is logged.
-    pub(crate) async fn accepts_action_schema(&self, kind: &str, schema: u8) -> bool {
+    ///
+    /// An error is the upload not being sent, because asking the service is
+    /// what showed it to be unreachable.
+    pub(crate) async fn accepts_action_schema(&self, kind: &str, schema: u8) -> Result<bool> {
         match &self.backend {
             Backend::Http(client) => client.accepts_action_schema(kind, schema).await,
             // An object store stores whatever it is given.
-            Backend::S3(_) => true,
+            Backend::S3(_) => Ok(true),
         }
     }
 

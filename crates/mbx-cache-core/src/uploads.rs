@@ -21,7 +21,9 @@
 
 use crate::{
     ActionDiagnostic, BlobPackLimits, BlobSource, BlobUpload, CacheDigest, RemoteActionResult,
-    RemoteCacheClient, is_remote_unreachable, was_skipped_as_unreachable,
+    RemoteCacheClient, is_remote_unreachable,
+    reachability::{failed_as_unreachable, was_unsent_after_a_failed_request},
+    was_skipped_as_unreachable,
 };
 use futures_util::future::{BoxFuture, Shared};
 use futures_util::{FutureExt, StreamExt, stream};
@@ -615,7 +617,7 @@ impl Inner {
     /// the request that found the outage would be counted nowhere. One that
     /// was refused unsent is not a request, and is left to those uploads.
     fn note_outage_found_by(&self, error: &eyre::Report) {
-        if is_remote_unreachable(error) && !was_skipped_as_unreachable(error) {
+        if failed_as_unreachable(error) {
             self.sink.record_request_failure();
         }
     }
@@ -623,7 +625,14 @@ impl Inner {
     /// Whether `error` is an upload failing because publishing stopped while
     /// it was under way, in which case it is counted as not published.
     fn stopped_by(&self, error: &eyre::Report) -> bool {
-        if was_skipped_as_unreachable(error) {
+        if was_unsent_after_a_failed_request(error) {
+            // Asking what the server accepts ahead of this upload is what
+            // showed the outage. That request was sent, and the upload was
+            // not.
+            self.sink.record_request_failure();
+            self.sink.record_upload_skipped();
+            true
+        } else if was_skipped_as_unreachable(error) {
             self.sink.record_upload_skipped();
             true
         } else if is_remote_unreachable(error) {
@@ -729,10 +738,17 @@ impl Inner {
                 .flatten(),
             None => None,
         };
-        if let Some(ActionSchema { kind, version }) = schema
-            && !self.remote.accepts_action_schema(&kind, version).await
-        {
-            return UploadOutcome::Skipped;
+        if let Some(ActionSchema { kind, version }) = schema {
+            match self.remote.accepts_action_schema(&kind, version).await {
+                Ok(true) => {}
+                Ok(false) => return UploadOutcome::Skipped,
+                // Asking found the remote unreachable, which is the only
+                // failure that stops the upload, and has been reported.
+                Err(error) => {
+                    self.stopped_by(&error);
+                    return UploadOutcome::Failed;
+                }
+            }
         }
         let _permit = match self.transfers.acquire().await {
             Ok(permit) => permit,

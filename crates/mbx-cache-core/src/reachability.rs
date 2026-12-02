@@ -121,6 +121,51 @@ fn unreachable_in(error: &eyre::Report) -> Option<&RemoteUnreachable> {
         .find_map(|source| source.downcast_ref::<RemoteUnreachable>())
 }
 
+/// An operation that was not sent because a request made ahead of it, to
+/// learn how to send it, was the one that showed the remote cache to be
+/// unreachable.
+///
+/// Two things happened and whoever counts the operation counts both: the
+/// request was sent and failed, and the operation was skipped. Returning the
+/// request's failure alone would count the operation as sent, and dropping it
+/// would leave the request that found the outage counted nowhere.
+#[derive(Debug)]
+struct UnsentAfterRequest {
+    request: eyre::Report,
+}
+
+impl std::fmt::Display for UnsentAfterRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("not sent, because the request made ahead of it failed")
+    }
+}
+
+impl std::error::Error for UnsentAfterRequest {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.request as &(dyn std::error::Error + 'static))
+    }
+}
+
+/// The error of an operation that is not sent because `request`, made ahead
+/// of it, was sent and showed the remote to be unreachable.
+pub(crate) fn unsent_after(request: eyre::Report) -> eyre::Report {
+    UnsentAfterRequest { request }.into()
+}
+
+/// Whether `error` is one [`unsent_after`] made: an operation that was not
+/// sent, behind a request that was sent and failed.
+pub(crate) fn was_unsent_after_a_failed_request(error: &eyre::Report) -> bool {
+    error
+        .chain()
+        .any(|source| source.is::<UnsentAfterRequest>())
+}
+
+/// Whether the request behind `error` was sent and failed with the remote
+/// unreachable, as opposed to being refused because it already was.
+pub(crate) fn failed_as_unreachable(error: &eyre::Report) -> bool {
+    is_remote_unreachable(error) && !was_skipped_as_unreachable(error)
+}
+
 /// Whether one remote cache has been answering connections.
 pub(crate) struct Reachability {
     state: Arc<State>,
@@ -305,17 +350,21 @@ fn origin(url: &Url) -> String {
 /// The innermost cause of `error`, which for a failed connection is the
 /// operating system's or resolver's own description.
 ///
-/// A connection the connect timeout gave up on has no such description: its
-/// innermost cause is the timer's, which does not say what was waited for.
+/// A connection the connect timeout gave up on has no such description. Two
+/// timers bound a connection, and either can be the one to end it: one leaves
+/// "deadline has elapsed" as the innermost cause and the other "operation
+/// timed out", and neither says what was waited for.
 fn root_cause(error: &reqwest::Error) -> String {
     let mut cause: &(dyn std::error::Error + 'static) = error;
     while let Some(source) = cause.source() {
         cause = source;
     }
-    let gave_up = cause
+    // The operating system can time a connection out as well, and says so
+    // itself.
+    let from_the_system = cause
         .downcast_ref::<std::io::Error>()
-        .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut && io.raw_os_error().is_none());
-    if gave_up {
+        .is_some_and(|io| io.raw_os_error().is_some());
+    if error.is_timeout() && !from_the_system {
         return "timed out while connecting".to_string();
     }
     cause.to_string()

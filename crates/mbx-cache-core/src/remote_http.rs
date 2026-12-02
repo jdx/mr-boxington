@@ -347,6 +347,24 @@ impl HttpRemoteCache {
             .cloned()
     }
 
+    /// Negotiated capabilities for an upload that can be sent without them.
+    ///
+    /// `None` when they could not be read, which leaves the upload to go ahead
+    /// on what every server takes. The exception is a lookup whose own failed
+    /// connection showed the remote to be unreachable. The upload would be
+    /// refused unsent, and returning the failure in its place is what lets
+    /// the lookup be counted as a request that was sent, apart from the upload
+    /// that was not.
+    async fn capabilities_for_upload(&self) -> Result<Option<NegotiatedCapabilities>> {
+        match self.upload_capabilities().await {
+            Ok(capabilities) => Ok(Some(capabilities)),
+            Err(error) if crate::reachability::failed_as_unreachable(&error) => {
+                Err(crate::reachability::unsent_after(error))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Run one upload attempt against the write budget.
     ///
     /// Only transient failures (timeouts, refused connections, 5xx) are
@@ -398,15 +416,18 @@ impl HttpRemoteCache {
     /// rather than silently missing the cache. A server that advertises
     /// nothing for `kind`, or whose capabilities cannot be read, is given the
     /// upload and left to answer for itself.
-    pub(crate) async fn accepts_action_schema(&self, kind: &str, schema: u8) -> bool {
-        let Ok(capabilities) = self.upload_capabilities().await else {
-            return true;
+    ///
+    /// An error is the upload not being sent, because asking is what showed
+    /// the remote to be unreachable.
+    pub(crate) async fn accepts_action_schema(&self, kind: &str, schema: u8) -> Result<bool> {
+        let Some(capabilities) = self.capabilities_for_upload().await? else {
+            return Ok(true);
         };
         let Some(&accepted) = capabilities.action_schemas.get(kind) else {
-            return true;
+            return Ok(true);
         };
         if schema <= accepted {
-            return true;
+            return Ok(true);
         }
         if self
             .outdated_action_kinds
@@ -418,7 +439,7 @@ impl HttpRemoteCache {
                 "remote cache {kind} uploads skipped: this mbx writes {kind} action schema {schema}, but the server accepts at most schema {accepted}; upgrade the cache server to share {kind} results"
             );
         }
-        false
+        Ok(false)
     }
 
     fn action_result_endpoint(&self, action: &CacheDigest) -> Result<Url> {
@@ -1138,10 +1159,9 @@ impl HttpRemoteCache {
             + payload_bytes
             + BLOB_PACK_HEADER_BYTES * uploads.len() as u64;
         let compress = self
-            .upload_capabilities()
-            .await
-            .map(|capabilities| capabilities.zstd_uploads)
-            .unwrap_or(false);
+            .capabilities_for_upload()
+            .await?
+            .is_some_and(|capabilities| capabilities.zstd_uploads);
         let url = self.blob_pack_upload_endpoint()?;
         retry_async("POST", &url, self.retries, || {
             self.write_attempt(async {
@@ -1199,10 +1219,9 @@ impl HttpRemoteCache {
         // A failed negotiation downgrades to identity rather than failing the
         // upload: compression is an economy, not a requirement.
         let compress = self
-            .upload_capabilities()
-            .await
-            .map(|capabilities| capabilities.zstd_uploads)
-            .unwrap_or(false);
+            .capabilities_for_upload()
+            .await?
+            .is_some_and(|capabilities| capabilities.zstd_uploads);
         retry_async("PUT", &url, self.retries, || {
             self.write_attempt(async {
                 let request = self

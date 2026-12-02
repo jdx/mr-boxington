@@ -1905,6 +1905,102 @@ async fn a_cache_server_that_refuses_connections_stops_being_asked() {
     assert!(!client.writes_abandoned());
 }
 
+/// Two lookups that each failed to connect, which leaves the next failed
+/// connection to be the one that shows the outage.
+async fn refusing_client_one_failure_short() -> HttpRemoteCache {
+    let client = refusing_client(0);
+    let action = CacheDigest::blake3(b"an action nobody can serve");
+    for _ in 0..2 {
+        let error = client.get_action_result(&action).await.unwrap_err();
+        assert!(!is_remote_unreachable(&error), "{error:#}");
+    }
+    assert!(!client.is_unreachable());
+    client
+}
+
+fn an_upload() -> BlobUpload {
+    let bytes = b"compiled without the remote".to_vec();
+    BlobUpload {
+        digest: CacheDigest::blake3(&bytes),
+        source: BlobSource::Bytes(bytes),
+    }
+}
+
+/// An upload is preceded by asking what the server accepts. When that
+/// question is the request that shows the outage, the upload is not sent, and
+/// its error says both: a request was sent and failed, and this upload was
+/// skipped. Dropping the question's failure would leave the request that
+/// found the outage counted nowhere.
+#[tokio::test]
+async fn an_upload_says_when_asking_ahead_of_it_found_the_outage() {
+    use crate::reachability::{failed_as_unreachable, was_unsent_after_a_failed_request};
+
+    let client = refusing_client_one_failure_short().await;
+    let error = client.put_blob(&an_upload()).await.unwrap_err();
+    assert!(client.is_unreachable());
+    assert!(was_unsent_after_a_failed_request(&error), "{error:#}");
+    assert!(failed_as_unreachable(&error), "{error:#}");
+
+    // With the outage known nothing is asked ahead of the next upload, which
+    // is only skipped.
+    let error = client.put_blob(&an_upload()).await.unwrap_err();
+    assert!(was_skipped_as_unreachable(&error), "{error:#}");
+    assert!(!was_unsent_after_a_failed_request(&error), "{error:#}");
+    // An action is still offered to a server that cannot be asked, and its
+    // upload is what gets skipped.
+    assert!(client.accepts_action_schema("rustc", 1).await.unwrap());
+
+    // A pack is one request for several uploads, so whichever of its
+    // requests fails is the one counted, and its members are counted apart.
+    let client = refusing_client_one_failure_short().await;
+    let error = client
+        .put_blob_pack(&[an_upload(), an_upload()])
+        .await
+        .unwrap_err();
+    assert!(failed_as_unreachable(&error), "{error:#}");
+
+    let client = refusing_client_one_failure_short().await;
+    let error = client.accepts_action_schema("rustc", 1).await.unwrap_err();
+    assert!(client.is_unreachable());
+    assert!(was_unsent_after_a_failed_request(&error), "{error:#}");
+}
+
+/// A server that answers, but not with what it accepts, is not unreachable,
+/// and the upload goes ahead on what every server takes.
+#[tokio::test]
+async fn an_upload_goes_ahead_when_the_server_does_not_say_what_it_accepts() {
+    let mut server = mockito::Server::new_async().await;
+    let capabilities = server
+        .mock("GET", "/v1/capabilities")
+        .with_status(503)
+        .expect_at_least(1)
+        .create_async()
+        .await;
+    let upload = an_upload();
+    let put = server
+        .mock(
+            "PUT",
+            format!(
+                "/v1/blobs/blake3/{}/{}",
+                upload.digest.hash, upload.digest.size
+            )
+            .as_str(),
+        )
+        .match_request(|request| request.header("content-encoding").is_empty())
+        .with_status(201)
+        .expect(1)
+        .create_async()
+        .await;
+    let client = test_client(&server);
+
+    client.put_blob(&upload).await.unwrap();
+    assert!(client.accepts_action_schema("rustc", 1).await.unwrap());
+
+    assert!(!client.is_unreachable());
+    capabilities.assert_async().await;
+    put.assert_async().await;
+}
+
 #[tokio::test]
 async fn one_lookup_s_retries_are_enough_to_find_the_outage() {
     // The first request of a build meets a dead server with its retries still
