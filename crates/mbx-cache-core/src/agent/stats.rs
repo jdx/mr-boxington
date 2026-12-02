@@ -1,4 +1,6 @@
+use crate::CacheDigest;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 /// Aggregate cache activity for one task session.
 ///
@@ -25,6 +27,13 @@ pub struct AgentStats {
     pub unconsulted: u64,
     /// Number of lookups that found a valid local action result.
     pub hits: u64,
+    /// The hits whose result this session did not have to ask the remote
+    /// cache for.
+    pub local_hits: HitSourceStats,
+    /// The hits that were the first use of a result this session fetched from
+    /// the remote cache, on demand or ahead of time. With
+    /// [`Self::local_hits`] these add up to [`Self::hits`].
+    pub remote_hits: HitSourceStats,
     /// Compilations that kept private incremental state, so their results were
     /// not stored.
     ///
@@ -164,5 +173,63 @@ impl CompilerStats {
             invocations,
             duration_ns,
         }
+    }
+}
+
+/// The hits served from one source, and the compiler time they avoided.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HitSourceStats {
+    /// Number of hits.
+    pub hits: u64,
+    /// Compiler wall time recorded when these actions were produced.
+    pub avoided_compiler_duration_ns: u64,
+    /// Compiler CPU time recorded when these actions were produced.
+    pub avoided_compiler_cpu_ns: u64,
+    /// Hits whose action carried a CPU time. The rest add nothing to
+    /// [`Self::avoided_compiler_cpu_ns`].
+    pub cpu_timed_hits: u64,
+}
+
+impl HitSourceStats {
+    /// Count one hit and the compiler time its restore says it avoided.
+    pub(crate) fn add_hit(&mut self, restore: &crate::RestoreStats) {
+        self.hits = self.hits.saturating_add(1);
+        self.avoided_compiler_duration_ns = self
+            .avoided_compiler_duration_ns
+            .saturating_add(restore.avoided_compiler_duration_ns);
+        self.avoided_compiler_cpu_ns = self
+            .avoided_compiler_cpu_ns
+            .saturating_add(restore.avoided_compiler_cpu_ns);
+        if restore.avoided_compiler_cpu_ns > 0 {
+            self.cpu_timed_hits = self.cpu_timed_hits.saturating_add(1);
+        }
+    }
+}
+
+/// Tracks, per action, whether the next hit is the first use of a download.
+///
+/// A prefetch can finish after a hit has already used the action, which must
+/// then never be marked as unused again. Callers hold the action's
+/// publication lock, so a result and its mark change together.
+#[derive(Debug, Default)]
+pub(crate) struct FirstUses(Mutex<BTreeMap<CacheDigest, bool>>);
+
+impl FirstUses {
+    /// A prefetch published this result.
+    pub(crate) fn published(&self, action: &CacheDigest) {
+        self.0.lock().unwrap().entry(action.clone()).or_insert(true);
+    }
+
+    /// This session compiled the result itself.
+    pub(crate) fn produced(&self, action: &CacheDigest) {
+        self.0.lock().unwrap().insert(action.clone(), false);
+    }
+
+    /// Records a hit, and says whether it was a remote one: it either fetched
+    /// the result itself or is the first to use a prefetched one.
+    pub(crate) fn hit(&self, action: &CacheDigest, fetched: bool) -> bool {
+        let unused = self.0.lock().unwrap().insert(action.clone(), false) == Some(true);
+        fetched || unused
     }
 }

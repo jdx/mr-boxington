@@ -24,6 +24,8 @@ action store, managed targets, and learned incremental state currently held.
 | Compiler time avoided | Estimated compiler work skipped by cache hits, accumulated across builds. |
 | Cache hits | Compilations served from cache since counting began. |
 | Compilations | Compilations by outcome: hits, misses, compilations that ran without a cache lookup (`not looked up`), bypasses, and, when verification sampling is on, hits rebuilt to verify them, whether or not the rebuild matched, counted from their own start date. |
+| Hit sources | Rustc and other cache hits split into local and remote, counted from their own start date. |
+| Compiler CPU avoided | Recorded user and system CPU time of the compilations those hits skipped, split the same way, with how many hits had a recorded value. |
 | Pruned by mbx | Cumulative bytes collected from managed targets, learned incremental state, [generated source trees](/limits#out-dir-sharing), and the store, by both automatic sweeps and explicit `mbx gc` runs. The `targets / cache` split counts everything but the store as `targets`. |
 | Automatically pruned | Bytes collected by automatic sweeps, counted from a separate start date. |
 | Requested removals | Bytes removed by confirmed migrations or explicit workspace removals, kept separate from pruning. |
@@ -64,6 +66,27 @@ an mbx version that counts outcomes, and shows `not tracked yet` until then.
 While an older mbx shares the store, its builds are not added, so the totals
 for that period are low.
 
+## Local and remote hits
+
+A hit is **remote** when it is the first use of a result that the build fetched
+from the [remote cache](/remote-cache), whether it was prefetched or fetched
+when the compilation asked for it. Every other hit is **local**, including
+later uses of a fetched result and results that an earlier build or a separate
+`mbx prefetch` run downloaded.
+
+CPU time is the user and system time of the `rustc` process tree, measured when
+the result was compiled and carried with it, including through the remote
+cache, so a hit reports the time the machine that compiled it spent. It is
+measured on Linux and macOS, not Windows, and only for `rustc` hits. Results
+cached by an older mbx, results compiled on Windows, and C, C++, rustdoc, and
+build-script hits add nothing to the total; `cpu_timed_hits` says how many hits
+did, so an average does not have to treat the rest as free.
+
+Like compiler wall time, CPU time is an estimate. mbx keeps both with the
+prediction for a `rustc` invocation, so a hit that restores an older result of
+the same invocation, as after switching branches, can report the times of a
+more recent compile of it.
+
 ## JSON report
 
 The [versioned JSON report](/stability#json-output-is-versioned) includes
@@ -84,6 +107,34 @@ rate, because which
 outcomes belong in the denominator depends on the question. For example,
 `hits / (hits + misses)` compares hits with misses, and leaves out
 verifications, bypasses, and compilations that made no lookup.
+
+`savings.hit_sources` holds running totals kept in the savings ledger, so
+computing it needs no cache scan. The rest of the report still walks the store,
+targets, and checkout records, so allow for that when sampling often. The
+object appears once a build records a hit:
+
+```json
+{
+  "since_unix_secs": 1796169600,
+  "local": {
+    "hits": 120,
+    "compiler_ns_avoided": 300000000000,
+    "compiler_cpu_ns_avoided": 720000000000,
+    "cpu_timed_hits": 110
+  },
+  "remote": {
+    "hits": 45,
+    "compiler_ns_avoided": 90000000000,
+    "compiler_cpu_ns_avoided": 210000000000,
+    "cpu_timed_hits": 45
+  }
+}
+```
+
+The totals only grow, so a sampler can take the difference between two reads.
+Compare `since_unix_secs` too: a changed value means the ledger started over.
+Hits recorded before this object appeared are in `savings.compilations.hits`
+but in neither source.
 
 ## A little personality
 

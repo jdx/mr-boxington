@@ -66,6 +66,37 @@ pub(crate) struct Lifetime {
     requested_removal_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     compilations: Option<Compilations>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hit_sources: Option<HitSources>,
+}
+
+/// Hits by where their result came from, from when mbx started telling them
+/// apart.
+#[derive(Serialize)]
+struct HitSources {
+    since_unix_secs: u64,
+    local: HitSource,
+    remote: HitSource,
+}
+
+#[derive(Serialize)]
+struct HitSource {
+    hits: u64,
+    compiler_ns_avoided: u64,
+    compiler_cpu_ns_avoided: u64,
+    /// The hits that `compiler_cpu_ns_avoided` covers.
+    cpu_timed_hits: u64,
+}
+
+impl From<&savings::HitSource> for HitSource {
+    fn from(source: &savings::HitSource) -> Self {
+        Self {
+            hits: source.hits,
+            compiler_ns_avoided: source.avoided_compiler_ns,
+            compiler_cpu_ns_avoided: source.avoided_compiler_cpu_ns,
+            cpu_timed_hits: source.cpu_timed_hits,
+        }
+    }
 }
 
 /// Compilations by what the cache did with them, from when mbx started
@@ -169,6 +200,11 @@ impl From<&savings::Tally> for Lifetime {
                     },
                 }
             }),
+            hit_sources: (tally.hit_sources.since_secs > 0).then(|| HitSources {
+                since_unix_secs: tally.hit_sources.since_secs,
+                local: HitSource::from(&tally.hit_sources.local),
+                remote: HitSource::from(&tally.hit_sources.remote),
+            }),
         }
     }
 }
@@ -216,6 +252,36 @@ impl Lifetime {
                             counted.unconsulted,
                             counted.bypasses,
                             savings::since(counted.since_unix_secs)
+                        )
+                    },
+                ),
+            ),
+            (
+                "hit sources",
+                self.hit_sources.as_ref().map_or_else(
+                    || "not tracked yet".into(),
+                    |sources| {
+                        format!(
+                            "{} local, {} remote {}",
+                            sources.local.hits,
+                            sources.remote.hits,
+                            savings::since(sources.since_unix_secs)
+                        )
+                    },
+                ),
+            ),
+            (
+                "compiler CPU avoided",
+                self.hit_sources.as_ref().map_or_else(
+                    || "not tracked yet".into(),
+                    |sources| {
+                        let (local, remote) = (&sources.local, &sources.remote);
+                        format!(
+                            "{} local, {} remote ({} of {} hits timed)",
+                            savings::nanos(local.compiler_cpu_ns_avoided),
+                            savings::nanos(remote.compiler_cpu_ns_avoided),
+                            local.cpu_timed_hits.saturating_add(remote.cpu_timed_hits),
+                            local.hits.saturating_add(remote.hits)
                         )
                     },
                 ),
@@ -424,6 +490,36 @@ mod tests {
             row(&report),
             "7 hits, 2 misses, 3 not looked up, 1 bypassed, 4 rebuilt to verify since 2027-01-15"
         );
+    }
+
+    #[test]
+    fn hit_sources_accumulate_and_appear_once_counted() {
+        let root = tempfile::tempdir().unwrap();
+        let report = Lifetime::from(&savings::read_tally(root.path()));
+        assert!(
+            serde_json::to_value(&report)
+                .unwrap()
+                .get("hit_sources")
+                .is_none()
+        );
+
+        let mut delta = savings::Delta::default();
+        delta.hit_sources.local.hits = 3;
+        delta.hit_sources.remote.hits = 2;
+        delta.hit_sources.remote.avoided_compiler_ns = 40;
+        delta.hit_sources.remote.avoided_compiler_cpu_ns = 90;
+        delta.hit_sources.remote.cpu_timed_hits = 1;
+        savings::record(root.path(), &delta).unwrap();
+        let tally = savings::record(root.path(), &delta).unwrap();
+
+        let json = serde_json::to_value(Lifetime::from(&tally)).unwrap();
+        let sources = &json["hit_sources"];
+        assert!(sources["since_unix_secs"].as_u64().unwrap() > 0);
+        assert_eq!(sources["local"]["hits"], 6);
+        assert_eq!(sources["remote"]["hits"], 4);
+        assert_eq!(sources["remote"]["compiler_ns_avoided"], 80);
+        assert_eq!(sources["remote"]["compiler_cpu_ns_avoided"], 180);
+        assert_eq!(sources["remote"]["cpu_timed_hits"], 2);
     }
 
     #[test]

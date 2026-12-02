@@ -1044,6 +1044,8 @@ pub(super) fn account_session(
         }
         delta.cached_compilations = stats.hits;
         delta.avoided_compiler_ns = stats.avoided_compiler_duration_ns;
+        delta.hit_sources.local = stats.local_hits.into();
+        delta.hit_sources.remote = stats.remote_hits.into();
         let compiler = |outcome: &str| {
             stats.compiler.get(outcome).map_or((0, 0), |compiler| {
                 (compiler.invocations, compiler.duration_ns)

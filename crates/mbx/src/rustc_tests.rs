@@ -513,12 +513,13 @@ fn an_unreadable_record_is_no_record() {
 fn compiler_timing_survives_a_changed_action_key() {
     let invocation = CacheDigest::blake3(b"invocation");
     let timing = RustcInputPrediction {
-        version: 3,
+        version: 6,
         inputs: Vec::new(),
         environment: Vec::new(),
         compiler_duration_ns: 42,
+        compiler_cpu_ns: 99,
         crate_name: "demo".into(),
-        prefetch_group: String::new(),
+        prefetch_group: "1111111111111111".into(),
     };
     let prediction = ActionPrediction {
         invocation: invocation.clone(),
@@ -528,6 +529,7 @@ fn compiler_timing_survives_a_changed_action_key() {
     };
 
     let decoded = decode_prediction_timing(&prediction, &invocation).unwrap();
+    assert_eq!(decoded.cpu_ns, 99);
     assert_eq!(decoded.crate_name, "demo");
     assert_eq!(decoded.duration_ns, 42);
 }
@@ -552,6 +554,7 @@ fn a_restored_older_prediction_is_re_recorded_with_its_prefetch_group() {
         inputs: vec!["${workspace}/src/lib.rs".into()],
         environment: vec!["OUT_DIR".into()],
         compiler_duration_ns: 42,
+        compiler_cpu_ns: 0,
         crate_name: "demo".into(),
         prefetch_group: String::new(),
     };
@@ -602,6 +605,7 @@ fn prediction_v1_does_not_supply_timing() {
         inputs: Vec::new(),
         environment: Vec::new(),
         compiler_duration_ns: 42,
+        compiler_cpu_ns: 0,
         crate_name: "demo".into(),
         prefetch_group: String::new(),
     };

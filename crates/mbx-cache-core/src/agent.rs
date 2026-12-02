@@ -45,7 +45,8 @@ use manifest::{
     merge_task_manifests, task_manifest_dir, update_task_predictions, validate_task_identity,
     validate_task_manifest,
 };
-pub use stats::{AgentStats, CompilerStats};
+use stats::FirstUses;
+pub use stats::{AgentStats, CompilerStats, HitSourceStats};
 use wire::MAX_REQUEST_BYTES;
 pub use wire::{
     AGENT_PROTOCOL_VERSION, ActionDiagnostic, AgentEvent, AgentEventObserver, AgentRequest,
@@ -206,6 +207,8 @@ struct AtomicAgentStats {
     materialization_duration_ns: AtomicU64,
     bypasses: Mutex<BTreeMap<String, u64>>,
     avoided_compiler_duration_ns: AtomicU64,
+    local_hits: Mutex<HitSourceStats>,
+    remote_hits: Mutex<HitSourceStats>,
     compiler: Mutex<BTreeMap<String, CompilerStats>>,
     unit_outcomes: Mutex<BTreeMap<String, BTreeSet<String>>>,
     slow_compilations: Mutex<BTreeMap<String, u64>>,
@@ -355,6 +358,9 @@ pub struct CacheAgent {
     version: Arc<str>,
     write_locks: Arc<Mutex<BTreeMap<CacheDigest, Weak<tokio::sync::Mutex<()>>>>>,
     action_locks: Arc<Mutex<BTreeMap<CacheDigest, Weak<tokio::sync::Mutex<()>>>>>,
+    /// Held while a result is published and marked, and while a hit reads
+    /// both. Unlike `action_locks`, never held across a remote request.
+    publication_locks: Arc<Mutex<BTreeMap<CacheDigest, Weak<tokio::sync::Mutex<()>>>>>,
     stats: Arc<AtomicAgentStats>,
     observer: Option<Arc<dyn AgentEventObserver>>,
     observer_emission: Arc<Mutex<()>>,
@@ -384,6 +390,8 @@ pub struct CacheAgent {
     /// it shares with older results may not have been, so the first hit on
     /// one records its whole closure.
     stored_results: Arc<Mutex<BTreeSet<CacheDigest>>>,
+    /// Which results still owe their first hit to a prefetch.
+    first_uses: Arc<FirstUses>,
     remote_transfers: Arc<tokio::sync::Semaphore>,
     prefetch_transfers: Arc<tokio::sync::Semaphore>,
     prefetch_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -988,6 +996,7 @@ impl CacheAgent {
             version,
             write_locks: Arc::new(Mutex::new(BTreeMap::new())),
             action_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            publication_locks: Arc::default(),
             stats,
             observer: None,
             observer_emission: Arc::new(Mutex::new(())),
@@ -1007,6 +1016,7 @@ impl CacheAgent {
             budget_refused_blobs: Arc::new(Mutex::new(BTreeSet::new())),
             pending_remote_actions: Arc::new(Mutex::new(BTreeMap::new())),
             stored_results: Arc::new(Mutex::new(BTreeSet::new())),
+            first_uses: Arc::default(),
             remote_transfers,
             prefetch_transfers: Arc::new(tokio::sync::Semaphore::new(MAX_PREFETCH_TRANSFERS)),
             prefetch_tasks: Arc::new(Mutex::new(Vec::new())),
@@ -2031,6 +2041,8 @@ impl CacheAgent {
             prefetched_actions: self.stats.prefetched_actions.load(Ordering::Relaxed),
             predictions_loaded: self.stats.predictions_loaded.load(Ordering::Relaxed),
             bypasses: self.stats.bypasses.lock().unwrap().clone(),
+            local_hits: *self.stats.local_hits.lock().unwrap(),
+            remote_hits: *self.stats.remote_hits.lock().unwrap(),
             avoided_compiler_duration_ns: self
                 .stats
                 .avoided_compiler_duration_ns
@@ -2115,6 +2127,10 @@ impl CacheAgent {
         Self::digest_lock(&self.action_locks, digest)
     }
 
+    fn publication_lock(&self, digest: &CacheDigest) -> Arc<tokio::sync::Mutex<()>> {
+        Self::digest_lock(&self.publication_locks, digest)
+    }
+
     fn digest_lock(
         locks: &Mutex<BTreeMap<CacheDigest, Weak<tokio::sync::Mutex<()>>>>,
         digest: &CacheDigest,
@@ -2187,6 +2203,8 @@ impl CacheAgent {
                         crate_name: crate_name.clone(),
                         diagnostic,
                     });
+                let publication = self.publication_lock(&action);
+                let _guard = publication.lock().await;
                 self.record_action_hit(&action, restore, crate_name, metadata, diagnostic)
             }
             AgentRequest::RecordBypass { kind } => {
@@ -2607,7 +2625,14 @@ impl CacheAgent {
         result: &RemoteActionResult,
         connection: &ConnectionUploads,
     ) -> Result<AgentResponse> {
-        let path = self.actions.store(result)?;
+        let path = {
+            let publication = self.publication_lock(&result.action);
+            let _guard = publication.lock().await;
+            let path = self.actions.store(result)?;
+            // A result this session produced replaces whatever it prefetched.
+            self.first_uses.produced(&result.action);
+            path
+        };
         self.stored_results
             .lock()
             .unwrap()
@@ -2785,8 +2810,8 @@ impl CacheAgent {
         diagnostic: Option<AgentEvent>,
     ) -> Result<AgentResponse> {
         validate_crate_name(crate_name.as_deref())?;
-        let (result, stored) = match self.actions.find(action)? {
-            Some(result) => (result, false),
+        let (result, stored, fetched) = match self.actions.find(action)? {
+            Some(result) => (result, false, false),
             None => {
                 let result = self
                     .pending_remote_actions
@@ -2797,9 +2822,15 @@ impl CacheAgent {
                         eyre::eyre!("cannot record a hit for a missing action result")
                     })?;
                 self.actions.store(&result)?;
-                (result, true)
+                (result, true, true)
             }
         };
+        let source = if self.first_uses.hit(action, fetched) {
+            &self.stats.remote_hits
+        } else {
+            &self.stats.local_hits
+        };
+        source.lock().unwrap().add_hit(&restore);
         // Marks the result, and everything it names, as used, so eviction
         // ranks it by when builds last needed it rather than when it was
         // written. Only a hit does this: lookups also serve publication

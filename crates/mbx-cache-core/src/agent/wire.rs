@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Wire protocol version used between an in-process cache agent and its shims.
-pub const AGENT_PROTOCOL_VERSION: u8 = 13;
+pub const AGENT_PROTOCOL_VERSION: u8 = 14;
 
 /// Facts the compiler wrapper determined about one action, recorded on its
 /// session event row. Every field is optional, and absent means unknown.
@@ -416,6 +416,9 @@ pub struct RestoreStats {
     /// Compiler wall time recorded when this action was originally produced.
     /// Zero means no timing hint was available.
     pub avoided_compiler_duration_ns: u64,
+    /// Compiler CPU time, user and system, recorded when this action was
+    /// originally produced. Zero means it was not measured.
+    pub avoided_compiler_cpu_ns: u64,
     /// Number of compiler output files restored.
     pub output_files: u64,
     /// Declared size of compiler output files restored.
