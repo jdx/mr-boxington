@@ -261,6 +261,12 @@ pub(crate) struct RawConfig {
     /// without mbx in the same target directory can fail with
     /// `output file ... is not writeable`. Disable to give every restored
     /// output a file of its own.
+    ///
+    /// Of rustc's outputs, only libraries and metadata (`.rlib`, `.rmeta`),
+    /// proc macros, build scripts, and test and bench harnesses are restored
+    /// by link. Binaries, examples, and `cdylib` libraries, which Cargo places
+    /// at `target/<profile>/` for a job to run, ship, strip, or patch, are
+    /// always restored as writable files of their own.
     #[usage(env = "MBX_RESTORE_HARDLINK", default = true)]
     restore_hardlink: bool,
     /// Cache executions of build scripts using Cargo's freshness inputs.

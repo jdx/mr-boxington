@@ -1273,7 +1273,7 @@ fn rejects_cached_outputs_with_the_wrong_size() {
     let staging = tempfile::tempdir_in(root.path()).unwrap();
     let node = test_file("artifact.rlib");
 
-    assert!(stage_verified_cached_output(staging.path(), 0, &source, &node).is_err());
+    assert!(stage_verified_cached_output(staging.path(), 0, &source, &node, true).is_err());
 }
 
 #[test]
@@ -1287,7 +1287,8 @@ fn materializes_read_only_cached_outputs() {
     let staging = tempfile::tempdir_in(root.path()).unwrap();
     let node = test_file("artifact.rlib");
 
-    let (output, _) = stage_verified_cached_output(staging.path(), 0, &source, &node).unwrap();
+    let (output, _) =
+        stage_verified_cached_output(staging.path(), 0, &source, &node, true).unwrap();
 
     assert_eq!(std::fs::read(output).unwrap(), b"artifact");
     assert!(std::fs::metadata(&source).unwrap().permissions().readonly());
@@ -1349,7 +1350,7 @@ fn benchmark_cached_output_materialization() {
     let mut method = None;
     for _ in 0..iterations {
         let (_, observed) =
-            stage_verified_cached_output(staging.path(), 0, &source, &node).unwrap();
+            stage_verified_cached_output(staging.path(), 0, &source, &node, true).unwrap();
         method = Some(observed);
     }
     let materialized = started.elapsed();
@@ -2408,6 +2409,37 @@ fn compiler_kind_comes_from_rustc_flags() {
         Some("lib")
     );
     assert_eq!(compiler_unit_kind(&args(&[]), "unknown"), None);
+}
+
+#[test]
+fn only_outputs_nobody_addresses_may_be_restored_by_link() {
+    let outputs = RustcOutputs {
+        directory: PathBuf::from("/target/debug/deps"),
+        files: vec![
+            PathBuf::from("/target/debug/deps/libapp-0123.rlib"),
+            PathBuf::from("/target/debug/deps/libapp-0123.rmeta"),
+            PathBuf::from("/target/debug/deps/app-0123"),
+        ],
+        dep_info: PathBuf::from("/target/debug/deps/app-0123.d"),
+    };
+    let rlib = Path::new("/target/debug/deps/libapp-0123.rlib");
+    let rmeta = Path::new("/target/debug/deps/libapp-0123.rmeta");
+    let program = Path::new("/target/debug/deps/app-0123");
+    for kind in [None, Some("bin"), Some("lib"), Some("test")] {
+        assert!(output_may_be_linked(kind, &outputs, rlib), "{kind:?}");
+        assert!(output_may_be_linked(kind, &outputs, rmeta), "{kind:?}");
+    }
+    for kind in ["build-script", "test", "proc-macro"] {
+        assert!(
+            output_may_be_linked(Some(kind), &outputs, program),
+            "{kind}"
+        );
+    }
+    // Binaries, examples, harness = false targets, cdylibs, and anything whose
+    // kind the arguments do not say get a writable file of their own.
+    for kind in [None, Some("bin"), Some("lib")] {
+        assert!(!output_may_be_linked(kind, &outputs, program), "{kind:?}");
+    }
 }
 
 #[test]

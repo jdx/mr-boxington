@@ -65,6 +65,9 @@ impl Drop for BuildChildGuard {
     }
 }
 
+#[cfg(unix)]
+#[path = "build/restored_binaries.rs"]
+mod restored_binaries;
 #[path = "build/semantic_oracle.rs"]
 mod semantic_oracle;
 mod support;

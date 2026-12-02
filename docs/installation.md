@@ -211,7 +211,9 @@ takes:
    [`restore_hardlink`](/configuration#restore-hardlink) setting enabled (the
    default). The output shares the store object's disk space but is read-only,
    so running Cargo without mbx in that target directory can fail with
-   `output file ... is not writeable`.
+   `output file ... is not writeable`. Binaries, examples, and `cdylib`
+   libraries are never linked: they are copied, so a job can strip or patch
+   them in place.
 3. **Copy.** mbx copies the bytes when it can do neither. On Windows it never
    hard links, so it copies wherever it cannot clone. The store and the copied
    output take separate disk space.

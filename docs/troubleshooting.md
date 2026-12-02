@@ -183,8 +183,9 @@ This keeps Cargo's existing outputs. To investigate an artifact that may have
 been restored earlier, use a separate target directory as shown in
 [Debug a binary restored from another checkout](/cookbook/local-development#debug-a-binary-restored-from-another-checkout).
 
-On a Unix filesystem that cannot clone, such as ext4, mbx restores outputs as
-read-only hard links by default. mbx unlinks them before it runs a compiler,
+On a Unix filesystem that cannot clone, such as ext4, mbx restores libraries,
+proc macros, build scripts, and test harnesses as read-only hard links by
+default. mbx unlinks them before it runs a compiler,
 but Cargo run without mbx does not, so a unit Cargo decides to rebuild can
 fail with `output file ... is not writeable`. Remove the reported file, or run
 `mbx clean` to discard a managed target. Setting

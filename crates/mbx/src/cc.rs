@@ -1323,7 +1323,7 @@ fn restore_result(
         restore.reused_output_bytes = node.digest.size;
     } else {
         let (temporary, materialization) =
-            stage_verified_cached_output(staging.path(), 0, &blobs[2], &node)?;
+            stage_verified_cached_output(staging.path(), 0, &blobs[2], &node, true)?;
         match materialization {
             Materialization::Reflink => {
                 restore.reflinked_output_files = 1;
