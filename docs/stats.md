@@ -82,6 +82,11 @@ cached by an older mbx, results compiled on Windows, and C, C++, rustdoc, and
 build-script hits add nothing to the total; `cpu_timed_hits` says how many hits
 did, so an average does not have to treat the rest as free.
 
+Like compiler wall time, CPU time is an estimate. mbx keeps both with the
+prediction for a `rustc` invocation, so a hit that restores an older result of
+the same invocation, as after switching branches, can report the times of a
+more recent compile of it.
+
 ## JSON report
 
 The [versioned JSON report](/stability#json-output-is-versioned) includes
