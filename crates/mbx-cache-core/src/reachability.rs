@@ -44,6 +44,21 @@ const FIRST_PROBE_DELAY: Duration = Duration::from_secs(1);
 /// The longest gap between two probes. The gap doubles until it reaches this.
 const MAX_PROBE_DELAY: Duration = Duration::from_secs(30);
 
+/// How long a connection gets to open, given the configured connect and read
+/// timeouts.
+///
+/// reqwest starts the read timeout with the request, so it is already running
+/// while the connection opens. Set as long as the connect timeout, which is
+/// how mbx sets them, it would be the one to end a connection that hangs, and
+/// the failure would read as a slow response: not a connection that could not
+/// be opened, the only kind that counts here. A host that drops packets would
+/// never be found unreachable. So the connection gets a little less than the
+/// read timeout, and the connect timeout is the one that fires.
+pub(crate) fn connect_timeout(connect: Duration, read: Duration) -> Duration {
+    let margin = (read / 10).min(Duration::from_secs(1));
+    connect.min(read.saturating_sub(margin))
+}
+
 /// A request that was not sent, or stopped being retried, because the remote
 /// cache cannot be reached.
 #[derive(Debug)]
@@ -289,10 +304,19 @@ fn origin(url: &Url) -> String {
 
 /// The innermost cause of `error`, which for a failed connection is the
 /// operating system's or resolver's own description.
+///
+/// A connection the connect timeout gave up on has no such description: its
+/// innermost cause is the timer's, which does not say what was waited for.
 fn root_cause(error: &reqwest::Error) -> String {
-    let mut cause: &dyn std::error::Error = error;
+    let mut cause: &(dyn std::error::Error + 'static) = error;
     while let Some(source) = cause.source() {
         cause = source;
+    }
+    let gave_up = cause
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut && io.raw_os_error().is_none());
+    if gave_up {
+        return "timed out while connecting".to_string();
     }
     cause.to_string()
 }
@@ -301,12 +325,18 @@ fn root_cause(error: &reqwest::Error) -> String {
 pub(crate) mod tests {
     use super::*;
 
-    /// A loopback URL that refuses connections for the rest of the test run.
+    /// A loopback URL no connection to which opens, for the rest of the test
+    /// run.
     ///
-    /// Its port is bound and never listened on, so connections to it are
-    /// refused and no other test's server can be given it. A port that was
-    /// only free a moment ago can be: tests run side by side, and a server
-    /// that lands on it answers the requests that were meant to be refused.
+    /// Its port is bound and never listened on, so no other test's server can
+    /// be given it. A port that was only free a moment ago can be: tests run
+    /// side by side, and a server that lands on it answers the requests that
+    /// were meant to fail.
+    ///
+    /// How the connection fails depends on the system. Linux refuses it at
+    /// once, macOS leaves it unanswered until the connect timeout, and Windows
+    /// refuses it after two seconds, which the timeouts used here do not wait
+    /// for. All of them are a connection that could not be opened.
     pub(crate) fn refusing_url() -> Url {
         let (socket, url) = refused_port();
         // Kept open, and so bound, until the test process exits.
@@ -314,8 +344,8 @@ pub(crate) mod tests {
         url
     }
 
-    /// A bound socket that is not listening, and the URL of its port. The
-    /// port refuses connections until the socket is listened on.
+    /// A bound socket that is not listening, and the URL of its port. No
+    /// connection to the port opens until the socket is listened on.
     fn refused_port() -> (tokio::net::TcpSocket, Url) {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -367,12 +397,68 @@ pub(crate) mod tests {
         (format!("http://{address}").parse().unwrap(), server)
     }
 
+    /// A loopback URL whose connections are neither accepted nor refused, for
+    /// the rest of the test run: what a host that drops packets looks like.
+    ///
+    /// Its listener never accepts, and Linux drops what arrives once the queue
+    /// of connections waiting to be accepted is full. [`refusing_url`] is
+    /// refused at once here, so this is how a test on Linux gets a connection
+    /// that ends by timing out.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn hanging_url() -> Url {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut waiting = Vec::new();
+        loop {
+            assert!(waiting.len() < 64, "the listener's queue never filled");
+            let connecting = tokio::net::TcpStream::connect(address);
+            match tokio::time::timeout(Duration::from_millis(250), connecting).await {
+                Ok(stream) => waiting.push(stream.unwrap()),
+                Err(_) => break,
+            }
+        }
+        // Kept open, and so full, until the test process exits.
+        std::mem::forget((listener, waiting));
+        format!("http://{address}").parse().unwrap()
+    }
+
+    /// A client whose connect timeout ends an attempt before its request
+    /// timeout can, as [`connect_timeout`] arranges for the real clients.
     fn client() -> reqwest::Client {
         reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(1))
+            .connect_timeout(Duration::from_millis(250))
             .timeout(Duration::from_secs(1))
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn a_connection_gets_less_time_than_a_response() {
+        let seconds = Duration::from_secs;
+        // Equal, as mbx sets them: a tenth less, and never more than a second.
+        assert_eq!(connect_timeout(seconds(30), seconds(30)), seconds(29));
+        assert_eq!(
+            connect_timeout(seconds(1), seconds(1)),
+            Duration::from_millis(900)
+        );
+        assert_eq!(connect_timeout(seconds(60), seconds(30)), seconds(29));
+        // A connect timeout that is already shorter is left as it is.
+        assert_eq!(connect_timeout(seconds(5), seconds(30)), seconds(5));
+    }
+
+    /// The warning names what stopped the connections. A timer's "deadline
+    /// has elapsed" would not.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connection_that_timed_out_is_described_as_one() {
+        let error = client().get(hanging_url().await).send().await.unwrap_err();
+        assert!(error.is_connect(), "{error:?}");
+        assert_eq!(root_cause(&error), "timed out while connecting");
+
+        let error = client().get(refusing_url()).send().await.unwrap_err();
+        assert!(root_cause(&error).contains("refused"), "{error:?}");
     }
 
     /// Send one request to `url` through `reachability`.

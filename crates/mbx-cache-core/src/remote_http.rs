@@ -264,7 +264,10 @@ impl HttpRemoteCache {
                 .is_some_and(|audience| !audience.trim().is_empty());
         validate_remote_url(&config.base_url, authenticated)?;
         let client = reqwest::Client::builder()
-            .connect_timeout(config.connect_timeout)
+            .connect_timeout(crate::reachability::connect_timeout(
+                config.connect_timeout,
+                config.read_timeout,
+            ))
             .read_timeout(config.read_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;

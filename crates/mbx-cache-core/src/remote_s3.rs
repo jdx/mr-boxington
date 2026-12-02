@@ -286,7 +286,10 @@ impl S3RemoteCache {
             bail!("an S3 remote cache needs a region");
         }
         let client = reqwest::Client::builder()
-            .connect_timeout(config.connect_timeout)
+            .connect_timeout(crate::reachability::connect_timeout(
+                config.connect_timeout,
+                config.read_timeout,
+            ))
             .read_timeout(config.read_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;

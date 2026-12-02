@@ -458,6 +458,12 @@ when the outage was found and then gets a response has mbx ask at once instead
 of waiting out the interval. No compilation waits for these checks, and what
 was skipped in the meantime is not gone back for.
 
+A host that drops packets instead of refusing them is found the same way, once
+three connections have each waited out the connect timeout. A connection gets a
+little less than `MBX_HTTP_TIMEOUT` to open (a tenth less, and at most one
+second less), so that giving up on it is reported as a failed connection and
+not as a slow response.
+
 Only failed connections count. A miss, an error response such as a 500, or one
 slow request comes from a server that is there and never marks the remote
 unreachable. This applies to cache servers and `s3://` remotes and has no

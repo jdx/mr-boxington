@@ -1836,6 +1836,37 @@ fn refusing_client(retries: i64) -> HttpRemoteCache {
     .unwrap()
 }
 
+/// A host that drops packets answers nothing, so the connection is given up
+/// on rather than refused. The read timeout is as long as the connect timeout,
+/// as mbx sets them, and must not be the one that ends the attempt: it would
+/// report a slow response, which does not count toward an outage.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_cache_server_whose_connections_hang_stops_being_asked() {
+    let timeout = Duration::from_millis(300);
+    let client = HttpRemoteCache::new(RemoteCacheConfig {
+        base_url: crate::reachability::tests::hanging_url().await,
+        namespace: "test".into(),
+        token: Some("test-token".into()),
+        token_file: None,
+        oidc_audience: None,
+        connect_timeout: timeout,
+        read_timeout: timeout,
+        download_timeout: Duration::from_secs(1),
+        retries: 0,
+    })
+    .unwrap();
+    let action = CacheDigest::blake3(b"an action nobody can serve");
+
+    for _ in 0..2 {
+        let error = client.get_action_result(&action).await.unwrap_err();
+        assert!(!is_remote_unreachable(&error), "{error:#}");
+    }
+    let error = client.get_action_result(&action).await.unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+    assert!(client.is_unreachable());
+}
+
 #[tokio::test]
 async fn a_cache_server_that_refuses_connections_stops_being_asked() {
     let client = refusing_client(0);

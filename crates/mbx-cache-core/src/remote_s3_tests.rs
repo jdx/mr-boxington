@@ -1502,6 +1502,37 @@ fn refusing_store(retries: i64) -> S3RemoteCache {
     .unwrap()
 }
 
+/// The S3 side of `a_cache_server_whose_connections_hang_stops_being_asked`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_endpoint_whose_connections_hang_stops_being_asked() {
+    let timeout = Duration::from_millis(300);
+    let store = S3RemoteCache::new(S3RemoteCacheConfig {
+        bucket: "cache-bucket".into(),
+        prefix: String::new(),
+        namespace: "acme".into(),
+        region: "us-east-1".into(),
+        endpoint: Some(crate::reachability::tests::hanging_url().await),
+        force_path_style: None,
+        conditional_writes: S3ConditionalWrites::Auto,
+        credentials: credentials(),
+        connect_timeout: timeout,
+        read_timeout: timeout,
+        download_timeout: Duration::from_secs(1),
+        retries: 0,
+    })
+    .unwrap();
+    let action = CacheDigest::blake3(b"an action nobody can serve");
+
+    for _ in 0..2 {
+        let error = store.get_action_result(&action).await.unwrap_err();
+        assert!(!is_remote_unreachable(&error), "{error:#}");
+    }
+    let error = store.get_action_result(&action).await.unwrap_err();
+    assert!(is_remote_unreachable(&error), "{error:#}");
+    assert!(store.is_unreachable());
+}
+
 #[tokio::test]
 async fn an_endpoint_that_refuses_connections_stops_being_asked() {
     let store = refusing_store(0);

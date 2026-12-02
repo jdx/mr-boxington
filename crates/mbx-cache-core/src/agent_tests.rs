@@ -8047,6 +8047,11 @@ async fn waiting_callers_read_a_racy_file_digest_independently() {
     assert!(flight.resolution.lock().unwrap().is_none());
 }
 
+/// How long draining uploads may take when the remote is down. Long enough for
+/// the few connections that find the outage to time out, on a system that does
+/// not refuse them at once; far short of every upload waiting its turn to fail.
+const DRAIN_WITHOUT_THE_REMOTE: Duration = Duration::from_secs(20);
+
 /// An agent whose cache server is not running.
 fn refusing_remote_agent(cache_dir: PathBuf, mode: RemoteCacheMode) -> CacheAgent {
     remote_agent_url(crate::reachability::tests::refusing_url(), cache_dir, mode)
@@ -8125,7 +8130,7 @@ async fn a_build_carries_on_without_an_unreachable_remote(agent: CacheAgent, dir
             AgentRequest::StoreActionResult { result },
         ])
         .await;
-    tokio::time::timeout(Duration::from_secs(5), agent.wait_for_uploads())
+    tokio::time::timeout(DRAIN_WITHOUT_THE_REMOTE, agent.wait_for_uploads())
         .await
         .expect("draining uploads waited on a remote that is down");
 
@@ -8259,7 +8264,7 @@ async fn store_three_blobs(agent: &CacheAgent, directory: &Path) {
         });
     }
     agent.handle_requests(requests).await;
-    tokio::time::timeout(Duration::from_secs(5), agent.wait_for_uploads())
+    tokio::time::timeout(DRAIN_WITHOUT_THE_REMOTE, agent.wait_for_uploads())
         .await
         .expect("draining uploads waited on a remote that is down");
 }
