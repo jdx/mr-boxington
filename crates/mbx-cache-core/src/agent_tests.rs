@@ -1314,6 +1314,7 @@ async fn publishes_a_complete_action_result() {
                 restore: RestoreStats {
                     duration_ns: 7,
                     avoided_compiler_duration_ns: 13,
+                    avoided_compiler_cpu_ns: 9,
                     output_files: 4,
                     output_bytes: 18,
                     reflinked_output_files: 1,
@@ -1348,6 +1349,12 @@ async fn publishes_a_complete_action_result() {
             copied_output_files: 1,
             copied_output_bytes: 4,
             avoided_compiler_duration_ns: 13,
+            local_hits: HitSourceStats {
+                hits: 1,
+                avoided_compiler_duration_ns: 13,
+                avoided_compiler_cpu_ns: 9,
+                cpu_timed_hits: 1
+            },
             ..AgentStats::default()
         }
     );
@@ -1478,6 +1485,25 @@ async fn coalesces_repeated_remote_action_lookups() {
         ));
     }
     remote.assert_async().await;
+
+    agent.cas.store_bytes(&action, b"remote action").unwrap();
+    // The hit that used the download is remote, and the one after it is local.
+    for _ in 0..2 {
+        let response = agent
+            .respond(AgentRequest::RecordActionHit {
+                action: action.clone(),
+                restore: RestoreStats::default(),
+                crate_name: None,
+                metadata: None,
+            })
+            .await;
+        assert!(
+            matches!(response, AgentResponse::ActionHitRecorded),
+            "{response:?}"
+        );
+    }
+    assert_eq!(agent.stats().remote_hits.hits, 1);
+    assert_eq!(agent.stats().local_hits.hits, 1);
 }
 
 #[tokio::test]
@@ -3268,17 +3294,23 @@ async fn round_trips_task_actions_between_fresh_local_caches() {
             AgentResponse::Blob { path: Some(_) }
         ));
     }
-    assert!(matches!(
-        reader
-            .respond(AgentRequest::RecordActionHit {
-                action,
-                restore: RestoreStats::default(),
-                crate_name: None,
-                metadata: None,
-            })
-            .await,
-        AgentResponse::ActionHitRecorded
-    ));
+    // The first hit on a prefetched result is a remote one; the next finds it
+    // on this machine.
+    for _ in 0..2 {
+        assert!(matches!(
+            reader
+                .respond(AgentRequest::RecordActionHit {
+                    action: action.clone(),
+                    restore: RestoreStats::default(),
+                    crate_name: None,
+                    metadata: None,
+                })
+                .await,
+            AgentResponse::ActionHitRecorded
+        ));
+    }
+    assert_eq!(reader.stats().remote_hits.hits, 1);
+    assert_eq!(reader.stats().local_hits.hits, 1);
     for mock in mocks {
         mock.assert_async().await;
     }

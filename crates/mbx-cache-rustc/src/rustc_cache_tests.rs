@@ -1605,6 +1605,7 @@ fn compact_prediction_keeps_large_source_lists_recordable() {
         inputs,
         environment: vec!["OUT_DIR".into()],
         compiler_duration_ns: 42,
+        compiler_cpu_ns: 0,
         crate_name: "mise".into(),
         prefetch_group: String::new(),
     };
@@ -2302,6 +2303,7 @@ fn nix_store_prediction_rediscovers_files_and_checks_symlink_targets() {
                 .collect(),
             environment: Vec::new(),
             compiler_duration_ns: 0,
+            compiler_cpu_ns: 0,
             crate_name: "core".into(),
             prefetch_group: String::new(),
         };
@@ -3975,4 +3977,20 @@ fn an_rpath_is_inert_where_nothing_links() {
         "src/lib.rs",
     ]);
     assert!(RustcInvocation::parse(&library).is_ok());
+}
+
+#[test]
+fn compiler_cpu_time_belongs_to_version_six() {
+    let payload = |version: u8| {
+        format!(
+            r#"{{"compiler_cpu_ns":7,"environment":[],"inputs":[],"prefetch_group":"1111111111111111","version":{version}}}"#
+        )
+    };
+    let current: RustcInputPrediction = serde_json::from_str(&payload(6)).unwrap();
+    assert_eq!(current.compiler_cpu_ns, 7);
+    assert_eq!(
+        String::from_utf8(canonical_json(&current).unwrap()).unwrap(),
+        payload(6)
+    );
+    assert!(serde_json::from_str::<RustcInputPrediction>(&payload(5)).is_err());
 }

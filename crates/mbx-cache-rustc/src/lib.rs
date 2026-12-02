@@ -125,7 +125,7 @@ const PREFETCH_GROUP_CODEGEN_OPTIONS: &[&str] = &[
 const PREFETCH_GROUP_LEN: usize = 16;
 
 /// The rustc prediction schema this release records.
-pub const PREDICTION_VERSION: u8 = 5;
+pub const PREDICTION_VERSION: u8 = 6;
 
 const SUPPORTED_CODEGEN_OPTIONS: &[&str] = &[
     "codegen-units",
@@ -940,6 +940,7 @@ impl RustcInvocation {
             inputs: inputs.into_iter().collect(),
             environment: discovered.environment.keys().cloned().collect(),
             compiler_duration_ns: 0,
+            compiler_cpu_ns: 0,
             crate_name: String::new(),
             prefetch_group: self.prefetch_group(),
         })
@@ -1141,6 +1142,9 @@ pub struct RustcInputPrediction {
     /// Compiler wall time from the successful invocation that produced this
     /// prediction. Zero means no timing hint was recorded.
     pub compiler_duration_ns: u64,
+    /// User and system CPU time of that invocation's compiler process tree.
+    /// Zero means it was not measured. Recorded from version 6.
+    pub compiler_cpu_ns: u64,
     /// Crate name associated with the timing hint.
     pub crate_name: String,
     /// Build settings group from [`RustcInvocation::prefetch_group`], which
@@ -1157,6 +1161,8 @@ struct RustcInputPredictionWire {
     environment: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     compiler_duration_ns: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    compiler_cpu_ns: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     crate_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1177,6 +1183,7 @@ impl Serialize for RustcInputPrediction {
             },
             environment: self.environment.clone(),
             compiler_duration_ns: self.compiler_duration_ns,
+            compiler_cpu_ns: self.compiler_cpu_ns,
             crate_name: self.crate_name.clone(),
             prefetch_group: self.prefetch_group.clone(),
         }
@@ -1204,6 +1211,11 @@ impl<'de> Deserialize<'de> for RustcInputPrediction {
                 "rustc prediction prefetch group is invalid for its version",
             ));
         }
+        if wire.version < 6 && wire.compiler_cpu_ns != 0 {
+            return Err(serde::de::Error::custom(
+                "rustc prediction CPU time is invalid for its version",
+            ));
+        }
         let inputs = if wire.version >= 4 {
             expand_prediction_inputs(&wire.inputs).map_err(serde::de::Error::custom)?
         } else {
@@ -1214,6 +1226,7 @@ impl<'de> Deserialize<'de> for RustcInputPrediction {
             inputs,
             environment: wire.environment,
             compiler_duration_ns: wire.compiler_duration_ns,
+            compiler_cpu_ns: wire.compiler_cpu_ns,
             crate_name: wire.crate_name,
             prefetch_group: wire.prefetch_group,
         })

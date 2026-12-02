@@ -32,6 +32,8 @@ use std::time::{Instant, SystemTime};
 struct CompileTiming {
     crate_name: String,
     duration_ns: u64,
+    /// Zero where the platform does not report it.
+    cpu_ns: u64,
 }
 
 /// Consecutive misses with changed content before an external unit compiles
@@ -392,6 +394,7 @@ pub(crate) fn compile(
                 match refresh_prediction(&compilation, &action, &discovered) {
                     Ok(timing) => {
                         cached.restore.avoided_compiler_duration_ns = timing.duration_ns;
+                        cached.restore.avoided_compiler_cpu_ns = timing.cpu_ns;
                     }
                     Err(error) => {
                         session::report_shim_warning(&format!(
@@ -720,6 +723,7 @@ pub(crate) fn compile(
     );
     let eligible =
         wrapper_argument.is_none() && !invocation.crate_name().starts_with("build_script_");
+    let cpu_before = crate::scheduler::child_cpu_time();
     let output = crate::phase_timing::measure("compiler", || {
         run_compiler_with(
             &mut command,
@@ -730,6 +734,14 @@ pub(crate) fn compile(
         )
     })
     .wrap_err("failed to execute rustc")?;
+    // This process reaped rustc, and rustc reaped its linker, so the growth of
+    // the children's total is the compiler process tree's.
+    let compiler_cpu_ns =
+        cpu_before
+            .zip(crate::scheduler::child_cpu_time())
+            .map_or(0, |(before, after)| {
+                u64::try_from(after.saturating_sub(before).as_nanos()).unwrap_or(u64::MAX)
+            });
     let retry_out_dir = retry_out_dir.filter(|_| shared_out_dir_write_failed(&output));
     if deferred && retry_out_dir.is_none() {
         // No retry: release the diagnostics held back, so that from here on
@@ -817,6 +829,7 @@ pub(crate) fn compile(
     drop(permit);
     crate::scheduler::record_compiler_memory(&demand, &output.status);
     let timing = CompileTiming {
+        cpu_ns: compiler_cpu_ns,
         crate_name: invocation.crate_name().to_string(),
         duration_ns: compiler_timer
             .elapsed()
@@ -3007,6 +3020,7 @@ fn restore_prediction_payload(
     match restored {
         Some((action, mut cached)) => {
             cached.restore.avoided_compiler_duration_ns = input_prediction.compiler_duration_ns;
+            cached.restore.avoided_compiler_cpu_ns = input_prediction.compiler_cpu_ns;
             if learned_enabled && source_is_in_workspace(compilation) {
                 record_learned_baseline(compilation, &discovered);
                 if restore_outputs {
@@ -3494,6 +3508,7 @@ fn record_prediction(
         let invocation_digest = invocation.invocation_digest(&context)?;
         let mut prediction = invocation.prediction(&context, discovered)?;
         prediction.compiler_duration_ns = timing.duration_ns;
+        prediction.compiler_cpu_ns = timing.cpu_ns;
         prediction.crate_name.clone_from(&timing.crate_name);
         let payload = String::from_utf8(canonical_json(&prediction)?)?;
         // Anyone waiting on this flight -- and any later build of the same
@@ -3636,6 +3651,7 @@ fn refresh_prediction(
     let recorded = (|| {
         let mut prediction = compilation.invocation.prediction(&context, discovered)?;
         prediction.compiler_duration_ns = timing.duration_ns;
+        prediction.compiler_cpu_ns = timing.cpu_ns;
         prediction.crate_name.clone_from(&timing.crate_name);
         let payload = String::from_utf8(canonical_json(&prediction)?)?;
         record_prediction_value(
@@ -3681,6 +3697,7 @@ fn decode_prediction_timing(
     Ok(CompileTiming {
         crate_name: timing.crate_name,
         duration_ns: timing.compiler_duration_ns,
+        cpu_ns: timing.compiler_cpu_ns,
     })
 }
 

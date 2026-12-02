@@ -55,6 +55,8 @@ pub(crate) struct Tally {
     pub auto_pruned_since_secs: u64,
     /// Compilations by what the cache did with them.
     pub outcomes: Outcomes,
+    /// Hits by where their result came from.
+    pub hit_sources: HitSources,
     /// Logical bytes the user asked to have removed: a confirmed `target/` migration,
     /// or `mbx cache remove`. Kept apart from the collection counters because
     /// every line about those brags that nobody had to do anything -- which is
@@ -87,6 +89,8 @@ pub(crate) struct Delta {
     pub freed_requested_bytes: u64,
     /// This run's compilations by outcome; `since_secs` is unused here.
     pub outcomes: Outcomes,
+    /// This run's hits by source; `since_secs` is unused here.
+    pub hit_sources: HitSources,
 }
 
 /// Compilations by what the cache did with them, counted from `since_secs`.
@@ -153,6 +157,63 @@ impl Outcomes {
     }
 }
 
+/// Hits by whether they came from this machine or the remote cache, counted
+/// from `since_secs`.
+///
+/// Dated separately from [`Outcomes`], whose earlier hits cannot be split.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct HitSources {
+    pub since_secs: u64,
+    pub local: HitSource,
+    pub remote: HitSource,
+    /// Counters a newer mbx added here, carried through as the tally's are.
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde_json::Value>,
+}
+
+/// What the hits from one source avoided, summed from what each action
+/// recorded when it was compiled.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct HitSource {
+    pub hits: u64,
+    pub avoided_compiler_ns: u64,
+    pub avoided_compiler_cpu_ns: u64,
+    /// Hits whose action carried a CPU time.
+    pub cpu_timed_hits: u64,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde_json::Value>,
+}
+
+impl HitSource {
+    fn add(&mut self, other: &Self) {
+        for (total, value) in [
+            (&mut self.hits, other.hits),
+            (&mut self.avoided_compiler_ns, other.avoided_compiler_ns),
+            (
+                &mut self.avoided_compiler_cpu_ns,
+                other.avoided_compiler_cpu_ns,
+            ),
+            (&mut self.cpu_timed_hits, other.cpu_timed_hits),
+        ] {
+            *total = total.saturating_add(value);
+        }
+    }
+}
+
+impl From<mbx_cache_core::HitSourceStats> for HitSource {
+    fn from(stats: mbx_cache_core::HitSourceStats) -> Self {
+        Self {
+            hits: stats.hits,
+            avoided_compiler_ns: stats.avoided_compiler_duration_ns,
+            avoided_compiler_cpu_ns: stats.avoided_compiler_cpu_ns,
+            cpu_timed_hits: stats.cpu_timed_hits,
+            unknown: BTreeMap::new(),
+        }
+    }
+}
+
 impl Delta {
     fn is_empty(&self) -> bool {
         *self == Self::default()
@@ -200,6 +261,12 @@ pub(crate) fn record(store: &Path, delta: &Delta) -> Result<Tally> {
         tally.outcomes.since_secs = now_secs();
     }
     tally.outcomes.add(&delta.outcomes);
+    let sources = &delta.hit_sources;
+    if (sources.local.hits | sources.remote.hits) != 0 && tally.hit_sources.since_secs == 0 {
+        tally.hit_sources.since_secs = now_secs();
+    }
+    tally.hit_sources.local.add(&sources.local);
+    tally.hit_sources.remote.add(&sources.remote);
     tally.auto_pruned_bytes = tally
         .auto_pruned_bytes
         .saturating_add(delta.auto_pruned_bytes);

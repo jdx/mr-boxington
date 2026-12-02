@@ -640,6 +640,10 @@ impl CacheAgent {
                         .lock()
                         .unwrap()
                         .remove(&action.result.action);
+                    self.unused_remote_results
+                        .lock()
+                        .unwrap()
+                        .insert(action.result.action.clone());
                     // A prefetch is not a use; the first hit records it.
                     self.stored_results
                         .lock()

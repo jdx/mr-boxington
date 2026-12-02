@@ -25,6 +25,13 @@ pub struct AgentStats {
     pub unconsulted: u64,
     /// Number of lookups that found a valid local action result.
     pub hits: u64,
+    /// The hits whose result this session did not have to ask the remote
+    /// cache for.
+    pub local_hits: HitSourceStats,
+    /// The hits that were the first use of a result this session fetched from
+    /// the remote cache, on demand or ahead of time. With
+    /// [`Self::local_hits`] these add up to [`Self::hits`].
+    pub remote_hits: HitSourceStats,
     /// Compilations that kept private incremental state, so their results were
     /// not stored.
     ///
@@ -163,6 +170,37 @@ impl CompilerStats {
         Self {
             invocations,
             duration_ns,
+        }
+    }
+}
+
+/// The hits served from one source, and the compiler time they avoided.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HitSourceStats {
+    /// Number of hits.
+    pub hits: u64,
+    /// Compiler wall time recorded when these actions were produced.
+    pub avoided_compiler_duration_ns: u64,
+    /// Compiler CPU time recorded when these actions were produced.
+    pub avoided_compiler_cpu_ns: u64,
+    /// Hits whose action carried a CPU time. The rest add nothing to
+    /// [`Self::avoided_compiler_cpu_ns`].
+    pub cpu_timed_hits: u64,
+}
+
+impl HitSourceStats {
+    /// Count one hit and the compiler time its restore says it avoided.
+    pub(crate) fn add_hit(&mut self, restore: &crate::RestoreStats) {
+        self.hits = self.hits.saturating_add(1);
+        self.avoided_compiler_duration_ns = self
+            .avoided_compiler_duration_ns
+            .saturating_add(restore.avoided_compiler_duration_ns);
+        self.avoided_compiler_cpu_ns = self
+            .avoided_compiler_cpu_ns
+            .saturating_add(restore.avoided_compiler_cpu_ns);
+        if restore.avoided_compiler_cpu_ns > 0 {
+            self.cpu_timed_hits = self.cpu_timed_hits.saturating_add(1);
         }
     }
 }
