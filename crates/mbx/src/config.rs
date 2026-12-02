@@ -735,6 +735,9 @@ struct RawHttp {
     /// restarts whenever response bytes arrive: a long download keeps going
     /// while data flows and fails only after this long with none.
     /// `http.download_timeout` caps a whole blob download, retries included.
+    /// A connection to a remote cache gets a tenth less than this to open, and
+    /// at most one second less, so that one which never opens is reported as a
+    /// failed connection and not as a slow response.
     /// Managed linker downloads use this setting only as their connect timeout.
     #[usage(env = "MBX_HTTP_TIMEOUT", default = "30s", ty = "duration")]
     timeout: String,

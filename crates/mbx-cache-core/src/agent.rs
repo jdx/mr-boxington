@@ -3,7 +3,7 @@ use crate::{
     ActionPrediction, ActionPromiseCompletion, ActionPromiseState, CacheDigest, CacheDirectory,
     LocalActionCache, LocalCas, MAX_STAGED_BLOB_PACK_BYTES, ManifestPutOutcome, RemoteActionResult,
     RemoteCacheClient, RemoteCacheMode, RustcMetadata, TaskActionManifest, blob_pack_chunk,
-    canonical_json,
+    canonical_json, is_remote_unreachable, was_skipped_as_unreachable,
 };
 use eyre::{Context, Result, bail};
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream};
@@ -191,6 +191,7 @@ struct AtomicAgentStats {
     prefetched_actions: AtomicU64,
     predictions_loaded: AtomicU64,
     remote_failures: AtomicU64,
+    remote_skipped: AtomicU64,
     remote_manifest_lookups: AtomicU64,
     remote_manifest_lookup_duration_ns: AtomicU64,
     remote_action_lookups: AtomicU64,
@@ -451,6 +452,17 @@ impl UploadSink for AgentUploadSink {
         self.stats
             .background_upload_failures
             .fetch_add(1, Ordering::Relaxed);
+        self.stats.remote_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_upload_skipped(&self) {
+        self.stats
+            .background_upload_failures
+            .fetch_add(1, Ordering::Relaxed);
+        self.stats.remote_skipped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_request_failure(&self) {
         self.stats.remote_failures.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -1257,8 +1269,9 @@ impl CacheAgent {
                                 format!("remote task action manifest lookup failed for {task}")
                             });
                         }
-                        self.note_remote_failure();
-                        warn!("remote task action manifest lookup failed for {task}: {error}");
+                        if self.note_remote_failure(&error) {
+                            warn!("remote task action manifest lookup failed for {task}: {error}");
+                        }
                         (None, None, None, false)
                     }
                 }
@@ -1451,8 +1464,11 @@ impl CacheAgent {
                                 format!("remote task action manifest lookup failed for {identity}")
                             });
                         }
-                        self.note_remote_failure();
-                        warn!("remote task action manifest lookup failed for {identity}: {error}");
+                        if self.note_remote_failure(&error) {
+                            warn!(
+                                "remote task action manifest lookup failed for {identity}: {error}"
+                            );
+                        }
                     }
                 }
             }
@@ -1635,8 +1651,9 @@ impl CacheAgent {
                 Err(error) => {
                     state.remote_predictions = None;
                     state.remote_publication_needed = false;
-                    self.note_remote_failure();
-                    warn!("remote task action manifest lookup failed for {task}: {error}");
+                    if self.note_remote_failure(&error) {
+                        warn!("remote task action manifest lookup failed for {task}: {error}");
+                    }
                     None
                 }
             }
@@ -1743,7 +1760,13 @@ impl CacheAgent {
                 &replaced,
                 &unpublished,
             );
-            if !withheld.is_empty() {
+            // An unreachable remote gets no manifest at all, and has already
+            // been warned about once.
+            let unreachable = self
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.is_unreachable());
+            if !withheld.is_empty() && !unreachable {
                 // The local manifest keeps them: this checkout can still use
                 // what it built, and a later session can publish it.
                 warn!(
@@ -1811,8 +1834,9 @@ impl CacheAgent {
                     }
                 }
                 Err(error) => {
-                    self.note_remote_failure();
-                    warn!("remote task action manifest upload failed for {task}: {error}");
+                    if self.note_remote_failure(&error) {
+                        warn!("remote task action manifest upload failed for {task}: {error}");
+                    }
                 }
             }
         }
@@ -2016,6 +2040,7 @@ impl CacheAgent {
             slow_compilations: self.stats.slow_compilations.lock().unwrap().clone(),
             unit_outcomes: self.stats.unit_outcomes.lock().unwrap().clone(),
             remote_failures: self.stats.remote_failures.load(Ordering::Relaxed),
+            remote_skipped: self.stats.remote_skipped.load(Ordering::Relaxed),
             remote_manifest_lookups: self.stats.remote_manifest_lookups.load(Ordering::Relaxed),
             remote_manifest_lookup_duration_ns: self
                 .stats
@@ -2362,10 +2387,12 @@ impl CacheAgent {
         match self.fetch_remote_blob(remote, digest).await {
             Ok(path) => Ok(AgentResponse::Blob { path: Some(path) }),
             Err(error) => {
-                warn!(
-                    "remote cache blob lookup failed for {}: {error}",
-                    digest.hash
-                );
+                if !self.reported_as_unreachable(&error) {
+                    warn!(
+                        "remote cache blob lookup failed for {}: {error}",
+                        digest.hash
+                    );
+                }
                 Ok(self
                     .budget_refusal(std::slice::from_ref(digest))
                     .unwrap_or(AgentResponse::Blob { path: None }))
@@ -2564,11 +2591,12 @@ impl CacheAgent {
             }
             Ok(None) => Ok(AgentResponse::ActionResult { result: None }),
             Err(error) => {
-                self.note_remote_failure();
-                warn!(
-                    "remote cache action lookup failed for {}: {error}",
-                    action.hash
-                );
+                if self.note_remote_failure(&error) {
+                    warn!(
+                        "remote cache action lookup failed for {}: {error}",
+                        action.hash
+                    );
+                }
                 Ok(AgentResponse::ActionResult { result: None })
             }
         }
@@ -2647,11 +2675,12 @@ impl CacheAgent {
                     });
                 }
                 Err(error) => {
-                    self.note_remote_failure();
-                    warn!(
-                        "remote cache action promise failed for {}: {error}",
-                        invocation.hash
-                    );
+                    if self.note_remote_failure(&error) {
+                        warn!(
+                            "remote cache action promise failed for {}: {error}",
+                            invocation.hash
+                        );
+                    }
                     return Ok(AgentResponse::ActionPromise {
                         claim: None,
                         prediction: None,
@@ -2690,8 +2719,8 @@ impl CacheAgent {
         if let Err(error) = remote
             .complete_action_promise(&prediction.invocation, &completion)
             .await
+            && self.note_remote_failure(&error)
         {
-            self.note_remote_failure();
             warn!(
                 "remote cache action promise completion failed for {}: {error}",
                 prediction.invocation.hash
@@ -2701,8 +2730,38 @@ impl CacheAgent {
     }
 
     /// Record that a remote operation failed and the build carried on without it.
-    fn note_remote_failure(&self) {
+    ///
+    /// Returns whether the failure is still to be reported, which one caused
+    /// by the remote being unreachable is not.
+    fn note_remote_failure(&self, error: &eyre::Report) -> bool {
+        if self.reported_as_unreachable(error) {
+            return false;
+        }
         self.stats.remote_failures.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Whether a remote operation failed because the remote cache is
+    /// unreachable, in which case it is counted here and its caller prints
+    /// nothing.
+    ///
+    /// The outage was reported once when it was found, and a warning for each
+    /// operation it costs would bury that line. So that nothing goes both
+    /// unreported and uncounted, each such operation is counted: as skipped if
+    /// it was never attempted because the outage was already known, and as a
+    /// failure if it was sent and failed, as the one that showed the outage
+    /// was.
+    fn reported_as_unreachable(&self, error: &eyre::Report) -> bool {
+        if !is_remote_unreachable(error) {
+            return false;
+        }
+        let count = if was_skipped_as_unreachable(error) {
+            &self.stats.remote_skipped
+        } else {
+            &self.stats.remote_failures
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     async fn get_remote_action_result(

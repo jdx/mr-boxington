@@ -436,3 +436,36 @@ remote, so a server that is down costs about one timeout instead of one per
 uploaded object. Rejections such as a 4xx response do not count. Set it to `0`
 to keep uploading however long failures take. It applies to cache servers, not
 `s3://` remotes.
+
+### An unreachable remote
+
+A remote that refuses connections is not asked again for every compilation.
+After three connections in a row fail with no response in between (refused,
+timed out while connecting, or a host name that does not resolve), mbx treats
+the remote as unreachable. It says so once, after any retry warnings from the
+request that found out, then skips remote lookups and uploads and builds
+locally:
+
+```text
+[WARN ] remote cache at https://cache.example.com is unreachable: 3 connections in a row failed (Connection refused (os error 111)). Lookups and uploads are skipped until it answers again
+```
+
+While the remote is unreachable, mbx asks it for a response in the background:
+first after one second, then at doubling intervals up to 30 seconds. Any
+response resumes lookups and uploads for the rest of the build, so a server
+that restarts mid-build is used again. A request that was already under way
+when the outage was found and then gets a response has mbx ask at once instead
+of waiting out the interval. No compilation waits for these checks, and what
+was skipped in the meantime is not gone back for.
+
+A host that drops packets instead of refusing them is found the same way, once
+three connections have each waited out the connect timeout. A connection gets a
+little less than `MBX_HTTP_TIMEOUT` to open (a tenth less, and at most one
+second less), so that giving up on it is reported as a failed connection and
+not as a slow response.
+
+Only failed connections count. A miss, an error response such as a 500, or one
+slow request comes from a server that is there and never marks the remote
+unreachable. This applies to cache servers and `s3://` remotes and has no
+setting. The build summary reports how much was skipped; see
+[Remote failure](/cache-results#remote-failure).

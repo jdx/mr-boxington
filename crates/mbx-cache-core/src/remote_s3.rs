@@ -14,6 +14,7 @@
 //! not implement them.
 
 use crate::imds::InstanceRoleCredentials;
+use crate::reachability::Reachability;
 use crate::sigv4::{PayloadHash, S3Credentials, SigningContext, sign};
 use crate::{
     BlobPackReceipt, BlobSource, BlobUpload, CacheDigest, MAX_REMOTE_BLOB_BYTES,
@@ -272,6 +273,8 @@ pub(crate) struct S3RemoteCache {
     absence_is_ambiguous: AtomicBool,
     download_timeout: Duration,
     retries: i64,
+    /// Whether the store has been accepting connections.
+    reachability: Reachability,
 }
 
 impl S3RemoteCache {
@@ -283,13 +286,18 @@ impl S3RemoteCache {
             bail!("an S3 remote cache needs a region");
         }
         let client = reqwest::Client::builder()
-            .connect_timeout(config.connect_timeout)
+            .connect_timeout(crate::reachability::connect_timeout(
+                config.connect_timeout,
+                config.read_timeout,
+            ))
             .read_timeout(config.read_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        let base_url = base_url(&config)?;
         Ok(Self {
+            reachability: Reachability::new(client.clone(), base_url.clone()),
             client,
-            base_url: base_url(&config)?,
+            base_url,
             root: format!("{prefix}{}/v{LAYOUT_VERSION}/", config.namespace.trim()),
             region: config.region.trim().to_string(),
             credentials: CredentialSource::Fixed(config.credentials),
@@ -327,6 +335,16 @@ impl S3RemoteCache {
         self
     }
 
+    /// Whether requests are being skipped because the store is unreachable.
+    pub(crate) fn is_unreachable(&self) -> bool {
+        self.reachability.is_unreachable()
+    }
+
+    /// Send a request to the store, unless it is unreachable.
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        self.reachability.send(request).await
+    }
+
     fn object_url(&self, kind: ObjectKind, digest: &CacheDigest) -> Result<Url> {
         digest.validate()?;
         if matches!(kind, ObjectKind::ActionResult | ObjectKind::ActionManifest)
@@ -358,6 +376,9 @@ impl S3RemoteCache {
         url: &Url,
         payload: &PayloadHash,
     ) -> Result<reqwest::RequestBuilder> {
+        // Before the credentials: a request that will not be sent has no use
+        // for a signature, and must not wait for a renewal.
+        self.reachability.check()?;
         let credentials = self.credentials.current().await;
         let context = SigningContext {
             credentials: &credentials,
@@ -410,11 +431,10 @@ impl S3RemoteCache {
         // response body and a HEAD has none. The key is never written, so the
         // expected answer is a 404 carrying an error document.
         retry_async("GET", &url, self.retries, || async {
-            let response = self
+            let request = self
                 .signed(reqwest::Method::GET, &url, &PayloadHash::empty())
-                .await?
-                .send()
                 .await?;
+            let response = self.send(request).await?;
             match response.status() {
                 // The bucket answered and authorized the request. Whether this
                 // one key exists is beside the point.
@@ -545,11 +565,10 @@ impl S3RemoteCache {
 
     /// Fetch an object that must exist, turning any other status into an error.
     async fn get(&self, url: &Url) -> Result<reqwest::Response> {
-        let response = self
+        let request = self
             .signed(reqwest::Method::GET, url, &PayloadHash::empty())
-            .await?
-            .send()
             .await?;
+        let response = self.send(request).await?;
         if response.status().is_success() {
             Ok(response)
         } else {
@@ -591,11 +610,10 @@ impl S3RemoteCache {
     ) -> Result<Option<RemoteActionResult>> {
         let url = self.object_url(ObjectKind::ActionResult, action)?;
         let result = retry_async("GET", &url, self.retries, || async {
-            let response = self
+            let request = self
                 .signed(reqwest::Method::GET, &url, &PayloadHash::empty())
-                .await?
-                .send()
                 .await?;
+            let response = self.send(request).await?;
             if !response.status().is_success() {
                 let failure = FailedRequest::read(response).await;
                 return if self.reads_as_absent(&failure) {
@@ -633,11 +651,10 @@ impl S3RemoteCache {
     ) -> Result<Option<RemoteActionManifest>> {
         let url = self.object_url(ObjectKind::ActionManifest, key)?;
         retry_async("GET", &url, self.retries, || async {
-            let response = self
+            let request = self
                 .signed(reqwest::Method::GET, &url, &PayloadHash::empty())
-                .await?
-                .send()
                 .await?;
+            let response = self.send(request).await?;
             if !response.status().is_success() {
                 let failure = FailedRequest::read(response).await;
                 return if self.reads_as_absent(&failure) {
@@ -678,7 +695,7 @@ impl S3RemoteCache {
                 Some(etag) => request.header(IF_MATCH, etag),
                 None => request.header(IF_NONE_MATCH, "*"),
             };
-            let response = request.send().await?;
+            let response = self.send(request).await?;
             let status = response.status();
             if status.is_success() {
                 return Ok(ManifestPutOutcome::Stored);
@@ -743,13 +760,12 @@ impl S3RemoteCache {
                 Ok(body) => body,
                 Err(error) => return Ok(Err(error)),
             };
-            let response = self
+            let request = self
                 .signed(reqwest::Method::PUT, &url, &PayloadHash::of(&body))
                 .await?
                 .header(CONTENT_LENGTH, body.len())
-                .body(body)
-                .send()
-                .await?;
+                .body(body);
+            let response = self.send(request).await?;
             if response.status().is_success() {
                 return Ok(Ok(()));
             }
@@ -792,7 +808,7 @@ impl S3RemoteCache {
                 request = request.header(IF_NONE_MATCH, "*");
             }
             match self
-                .finish_create(url, request.send().await?, conditional)
+                .finish_create(url, self.send(request).await?, conditional)
                 .await?
             {
                 Some(created) => {
@@ -829,7 +845,7 @@ impl S3RemoteCache {
                 request = request.header(IF_NONE_MATCH, "*");
             }
             match self
-                .finish_create(url, request.send().await?, conditional)
+                .finish_create(url, self.send(request).await?, conditional)
                 .await?
             {
                 Some(_) => {

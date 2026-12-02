@@ -21,7 +21,9 @@
 
 use crate::{
     ActionDiagnostic, BlobPackLimits, BlobSource, BlobUpload, CacheDigest, RemoteActionResult,
-    RemoteCacheClient,
+    RemoteCacheClient, is_remote_unreachable,
+    reachability::{failed_as_unreachable, was_unsent_after_a_failed_request},
+    was_skipped_as_unreachable,
 };
 use futures_util::future::{BoxFuture, Shared};
 use futures_util::{FutureExt, StreamExt, stream};
@@ -140,6 +142,13 @@ pub(crate) trait UploadSink: Send + Sync {
     fn record_blob_pack_uploaded(&self, blobs: u64);
     /// Record an upload that did not publish, having already been reported.
     fn record_upload_failure(&self);
+    /// Record an upload that was not attempted because the remote cache is
+    /// unreachable, which was reported once when that was found.
+    fn record_upload_skipped(&self);
+    /// Record a request that was sent and failed without being the outcome of
+    /// one upload: a pack, or asking what the server accepts. The uploads it
+    /// was for are each recorded on their own.
+    fn record_request_failure(&self);
 }
 
 enum QueuedUpload {
@@ -449,12 +458,15 @@ impl Inner {
             return self.run_phase(blobs).await;
         }
         // A negotiation this cannot complete is not worth failing the uploads
-        // over; individual requests still publish everything.
-        let limits = self
-            .remote
-            .blob_pack_upload_limits()
-            .await
-            .unwrap_or_default();
+        // over; individual requests still publish everything, and each reports
+        // what stops it.
+        let limits = match self.remote.blob_pack_upload_limits().await {
+            Ok(limits) => limits,
+            Err(error) => {
+                self.note_outage_found_by(&error);
+                None
+            }
+        };
         let Some(limits) = limits else {
             return self.run_phase(blobs).await;
         };
@@ -495,7 +507,7 @@ impl Inner {
                 let _ = member.done.send(UploadOutcome::Skipped);
             }
         }
-        if present.len() < 2 || self.remote.writes_abandoned() {
+        if present.len() < 2 || self.remote.writes_abandoned() || self.remote.is_unreachable() {
             self.upload_members(present).await;
             return;
         }
@@ -515,9 +527,13 @@ impl Inner {
             };
             self.remote.put_blob_pack(&uploads).await
         };
-        // An attempt that tripped the budget is already reported; its members
-        // fail fast below without a second warning.
-        if self.remote.writes_abandoned() && receipt.is_err() {
+        // An attempt that tripped the budget, or found the remote unreachable,
+        // is already reported; its members fail fast below without a second
+        // warning.
+        if let Err(error) = &receipt
+            && (self.remote.writes_abandoned() || is_remote_unreachable(error))
+        {
+            self.note_outage_found_by(error);
             return self.upload_members(present).await;
         }
         match receipt {
@@ -574,6 +590,64 @@ impl Inner {
         }
     }
 
+    /// Whether this session is not publishing right now, in which case the
+    /// upload being considered is counted as not published.
+    ///
+    /// Either reason was reported once when it arose: the remote became
+    /// unreachable, or failed uploads spent their budget. Repeating it per
+    /// object would bury that line.
+    fn stopped(&self) -> bool {
+        if self.remote.is_unreachable() {
+            self.sink.record_upload_skipped();
+            true
+        } else if self.remote.writes_abandoned() {
+            self.sink.record_upload_failure();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Count the request behind `error` as failed if it was sent and showed
+    /// the remote to be unreachable.
+    ///
+    /// This is for a request that is not one upload: a pack, or asking what
+    /// the server accepts. Its failure gets no warning beyond the outage's and
+    /// the uploads it was for are then recorded as not sent, so without this
+    /// the request that found the outage would be counted nowhere. One that
+    /// was refused unsent is not a request, and is left to those uploads.
+    fn note_outage_found_by(&self, error: &eyre::Report) {
+        if failed_as_unreachable(error) {
+            self.sink.record_request_failure();
+        }
+    }
+
+    /// Whether `error` is an upload failing because publishing stopped while
+    /// it was under way, in which case it is counted as not published.
+    fn stopped_by(&self, error: &eyre::Report) -> bool {
+        if was_unsent_after_a_failed_request(error) {
+            // Asking what the server accepts ahead of this upload is what
+            // showed the outage. That request was sent, and the upload was
+            // not.
+            self.sink.record_request_failure();
+            self.sink.record_upload_skipped();
+            true
+        } else if was_skipped_as_unreachable(error) {
+            self.sink.record_upload_skipped();
+            true
+        } else if is_remote_unreachable(error) {
+            // The upload whose failed connection showed the outage. It was
+            // attempted, and the outage's own warning reports it.
+            self.sink.record_upload_failure();
+            true
+        } else if self.remote.writes_abandoned() {
+            self.sink.record_upload_failure();
+            true
+        } else {
+            false
+        }
+    }
+
     async fn upload_blob(&self, digest: &CacheDigest, path: &PathBuf) -> UploadOutcome {
         // Reading the object confirms it survived long enough to publish. A
         // collection between the store and this upload is a lost upload, not a
@@ -586,10 +660,7 @@ impl Inner {
             self.sink.record_upload_failure();
             return UploadOutcome::Skipped;
         }
-        // Reported once when the budget ran out; repeating it per object would
-        // bury that line.
-        if self.remote.writes_abandoned() {
-            self.sink.record_upload_failure();
+        if self.stopped() {
             return UploadOutcome::Failed;
         }
         let _permit = match self.transfers.acquire().await {
@@ -600,8 +671,7 @@ impl Inner {
             Ok(permit) => permit,
             Err(_) => return UploadOutcome::Failed,
         };
-        if self.remote.writes_abandoned() {
-            self.sink.record_upload_failure();
+        if self.stopped() {
             return UploadOutcome::Failed;
         }
         let upload = BlobUpload {
@@ -614,8 +684,7 @@ impl Inner {
                 UploadOutcome::Uploaded
             }
             Err(error) => {
-                if self.remote.writes_abandoned() {
-                    self.sink.record_upload_failure();
+                if self.stopped_by(&error) {
                     return UploadOutcome::Failed;
                 }
                 if missing_source(&error) {
@@ -644,10 +713,9 @@ impl Inner {
     ) -> UploadOutcome {
         for prerequisite in prerequisites {
             if !prerequisite.await.published() {
-                // The budget running out is what failed the blob, and that was
-                // reported once already.
-                if self.remote.writes_abandoned() {
-                    self.sink.record_upload_failure();
+                // Publishing having stopped is what failed the blob, and that
+                // was reported once already.
+                if self.stopped() {
                     return UploadOutcome::Failed;
                 }
                 // The server validates an action result against the blobs it
@@ -670,10 +738,17 @@ impl Inner {
                 .flatten(),
             None => None,
         };
-        if let Some(ActionSchema { kind, version }) = schema
-            && !self.remote.accepts_action_schema(&kind, version).await
-        {
-            return UploadOutcome::Skipped;
+        if let Some(ActionSchema { kind, version }) = schema {
+            match self.remote.accepts_action_schema(&kind, version).await {
+                Ok(true) => {}
+                Ok(false) => return UploadOutcome::Skipped,
+                // Asking found the remote unreachable, which is the only
+                // failure that stops the upload, and has been reported.
+                Err(error) => {
+                    self.stopped_by(&error);
+                    return UploadOutcome::Failed;
+                }
+            }
         }
         let _permit = match self.transfers.acquire().await {
             Ok(permit) => permit,
@@ -683,8 +758,7 @@ impl Inner {
             Ok(permit) => permit,
             Err(_) => return UploadOutcome::Failed,
         };
-        if self.remote.writes_abandoned() {
-            self.sink.record_upload_failure();
+        if self.stopped() {
             return UploadOutcome::Failed;
         }
         match self.remote.put_action_result(result).await {
@@ -693,8 +767,7 @@ impl Inner {
                 UploadOutcome::Uploaded
             }
             Err(error) => {
-                if self.remote.writes_abandoned() {
-                    self.sink.record_upload_failure();
+                if self.stopped_by(&error) {
                     return UploadOutcome::Failed;
                 }
                 warn!(

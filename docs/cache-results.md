@@ -183,6 +183,24 @@ appears as `remote_failures` in the
 [JSON build report](#json-build-report) (`MBX_STATS_REPORT`), so CI can alert
 on a cache that has quietly stopped serving.
 
+A remote that stops accepting connections is not asked again for every
+compilation. After three failed connections in a row mbx reports the remote
+unreachable once, skips lookups and uploads until it answers again, and counts
+what it skipped instead of counting each as a failure. The requests that were
+sent and failed, including the ones that found the outage, still count as
+failures. The short summary includes the skipped count inline as
+`skipped while the remote was unreachable`; the full summary explains it:
+
+```text
+mbx[cache]: the remote cache was unreachable; 3578 lookups and uploads were skipped while it was, and this build ran without them
+```
+
+The count appears as `remote_skipped` in the JSON build report. A CI alert for
+a cache that has stopped serving should read both `remote_failures` and
+`remote_skipped`. See
+[An unreachable remote](/remote-cache#an-unreachable-remote) for how mbx
+decides and when it resumes.
+
 ## Interpret the hit rate {#reading-the-hit-rate}
 
 A build can report a high hit rate among attempted lookups while spending most
@@ -226,7 +244,8 @@ MBX_STATS_REPORT=mbx-report.json mbx build
 
 mbx writes the report even with `MBX_SUMMARY=off`. It includes the counts this
 page describes, such as `hits`, `misses`, `unconsulted`,
-`incremental_compilations`, `bypasses`, and `remote_failures`.
+`incremental_compilations`, `bypasses`, `remote_failures`, and
+`remote_skipped`.
 Check its `version` field before parsing it; see
 [JSON output is versioned](/stability#json-output-is-versioned).
 

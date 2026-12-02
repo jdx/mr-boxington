@@ -43,6 +43,7 @@ mod client;
 mod imds;
 mod local;
 mod path_mapping;
+mod reachability;
 mod remote_http;
 mod remote_s3;
 mod shared_file;
@@ -81,6 +82,7 @@ pub use path_mapping::{
     PathAliases, PathMapping, PathNormalizationError, normalize_mapped_path,
     normalize_resolved_mapped_path, normalize_resolved_mapped_path_with, resolve_path_mappings,
 };
+pub use reachability::{is_remote_unreachable, was_skipped_as_unreachable};
 use remote_http::HttpRemoteCache;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -337,6 +339,21 @@ impl RemoteCacheClient {
         }
     }
 
+    /// Whether requests are being skipped because the remote cannot be reached.
+    ///
+    /// A few connections in a row that could not be opened, with no response
+    /// between them, make the remote unreachable. Until it answers a background
+    /// probe, every operation on this client fails at once with an error
+    /// [`is_remote_unreachable`] recognises, instead of each being sent and
+    /// retried against a server that is not there. This is reported once, when
+    /// it happens and when it ends.
+    pub fn is_unreachable(&self) -> bool {
+        match &self.backend {
+            Backend::Http(client) => client.is_unreachable(),
+            Backend::S3(store) => store.is_unreachable(),
+        }
+    }
+
     /// Construct a client backed directly by an S3-compatible object store.
     ///
     /// The store answers the same lookups a cache server does, without the
@@ -394,11 +411,14 @@ impl RemoteCacheClient {
     ///
     /// `false` when the service advertises an older schema for `kind`, which it
     /// would reject. The first refusal for a kind in a session is logged.
-    pub(crate) async fn accepts_action_schema(&self, kind: &str, schema: u8) -> bool {
+    ///
+    /// An error is the upload not being sent, because asking the service is
+    /// what showed it to be unreachable.
+    pub(crate) async fn accepts_action_schema(&self, kind: &str, schema: u8) -> Result<bool> {
         match &self.backend {
             Backend::Http(client) => client.accepts_action_schema(kind, schema).await,
             // An object store stores whatever it is given.
-            Backend::S3(_) => true,
+            Backend::S3(_) => Ok(true),
         }
     }
 
@@ -776,6 +796,11 @@ impl std::fmt::Display for TransientRequest {
 impl std::error::Error for TransientRequest {}
 
 pub(crate) fn is_transient(error: &eyre::Report) -> bool {
+    // The connection failure underneath is transient, but the remote has been
+    // found unreachable, and another attempt would only be refused.
+    if is_remote_unreachable(error) {
+        return false;
+    }
     // An unavailable hostname is a deterministic configuration error. reqwest
     // categorizes it as a connect error, but retrying only delays the diagnosis.
     if is_dns_error(error.as_ref()) {
@@ -805,6 +830,7 @@ where
 {
     let mut delays = retry_delays(retries);
     let mut attempt = 1;
+    let mut failed_attempt = None;
     loop {
         let started_at = Instant::now();
         match operation().await {
@@ -826,6 +852,17 @@ where
                 );
                 tokio::time::sleep(delay).await;
                 attempt += 1;
+                failed_attempt = Some(error);
+            }
+            // The remote became unreachable while this operation waited to
+            // retry, so the retry was refused unsent. The operation itself was
+            // sent and failed, and has to reach its caller as that rather than
+            // as one that was skipped.
+            Err(error) if was_skipped_as_unreachable(&error) => {
+                return Err(match failed_attempt {
+                    Some(earlier) => reachability::RemoteUnreachable::after_failed_attempt(earlier),
+                    None => error,
+                });
             }
             Err(error) => return Err(error),
         }

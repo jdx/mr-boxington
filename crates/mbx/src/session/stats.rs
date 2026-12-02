@@ -48,6 +48,7 @@ pub(super) struct StatsReport {
     reused_output_files: u64,
     reused_output_bytes: u64,
     remote_failures: u64,
+    remote_skipped: u64,
     remote_manifest_lookups: u64,
     remote_action_lookups: u64,
     remote_blob_requests: u64,
@@ -131,6 +132,7 @@ impl From<&AgentStats> for StatsReport {
             reused_output_files: stats.reused_output_files,
             reused_output_bytes: stats.reused_output_bytes,
             remote_failures: stats.remote_failures,
+            remote_skipped: stats.remote_skipped,
             remote_manifest_lookups: stats.remote_manifest_lookups,
             remote_action_lookups: stats.remote_action_lookups,
             remote_blob_requests: stats.remote_blob_requests,
@@ -194,6 +196,15 @@ pub(crate) fn display_stats(stats: &AgentStats, config: &Config, style: SummaryS
         note(&format!(
             "mbx[cache]: the remote cache failed {} of its requests; this build ran without what it could not reach, and the warnings above say why",
             stats.remote_failures,
+        ));
+    }
+    if stats.remote_skipped > 0 {
+        // The outage was reported once, when it was found, and nothing was
+        // printed for what it cost after that. This is where a build that ran
+        // without its remote cache says how much it went without.
+        note(&format!(
+            "mbx[cache]: the remote cache was unreachable; {} lookups and uploads were skipped while it was, and this build ran without them",
+            stats.remote_skipped,
         ));
     }
     if stats.unconsulted > 0 {
@@ -359,6 +370,12 @@ pub(super) fn short_summary(stats: &AgentStats) -> String {
     if stats.remote_failures > 0 {
         outcomes.push(format!("{} remote failures", stats.remote_failures));
     }
+    if stats.remote_skipped > 0 {
+        outcomes.push(format!(
+            "{} skipped while the remote was unreachable",
+            stats.remote_skipped
+        ));
+    }
     format!(
         "mbx[cache]: {}; {} downloaded, {} uploaded, {} stored locally",
         outcomes.join(", "),
@@ -405,7 +422,7 @@ pub(super) fn ci_summary(stats: &AgentStats) -> String {
     }
     if stats.background_upload_failures > 0 {
         lines.push(format!(
-            "mbx[cache]: {} background uploads failed; see warnings above",
+            "mbx[cache]: {} background uploads were not published; see warnings above",
             stats.background_upload_failures,
         ));
     }
@@ -450,6 +467,7 @@ pub(super) fn should_display_short_stats(stats: &AgentStats) -> bool {
         || unexpected_bypasses(stats) > 0
         || stats.avoided_compiler_duration_ns > 0
         || stats.remote_failures > 0
+        || stats.remote_skipped > 0
 }
 
 /// Explain a session that loaded a full manifest and matched none of it.
@@ -504,6 +522,7 @@ pub(super) fn should_display_stats(stats: &AgentStats) -> bool {
         // A session that reached a remote cache and got nothing but failures has
         // nothing else to report, and is the session most worth reporting.
         || stats.remote_failures > 0
+        || stats.remote_skipped > 0
 }
 
 pub(super) fn write_stats_report(path: &Path, stats: &AgentStats) -> Result<()> {
