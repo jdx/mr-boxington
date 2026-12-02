@@ -143,6 +143,10 @@ pub(crate) trait UploadSink: Send + Sync {
     /// Record an upload that was not attempted because the remote cache is
     /// unreachable, which was reported once when that was found.
     fn record_upload_skipped(&self);
+    /// Record a request that was sent and failed without being the outcome of
+    /// one upload: a pack, or asking what the server accepts. The uploads it
+    /// was for are each recorded on their own.
+    fn record_request_failure(&self);
 }
 
 enum QueuedUpload {
@@ -452,12 +456,15 @@ impl Inner {
             return self.run_phase(blobs).await;
         }
         // A negotiation this cannot complete is not worth failing the uploads
-        // over; individual requests still publish everything.
-        let limits = self
-            .remote
-            .blob_pack_upload_limits()
-            .await
-            .unwrap_or_default();
+        // over; individual requests still publish everything, and each reports
+        // what stops it.
+        let limits = match self.remote.blob_pack_upload_limits().await {
+            Ok(limits) => limits,
+            Err(error) => {
+                self.note_outage_found_by(&error);
+                None
+            }
+        };
         let Some(limits) = limits else {
             return self.run_phase(blobs).await;
         };
@@ -524,6 +531,7 @@ impl Inner {
         if let Err(error) = &receipt
             && (self.remote.writes_abandoned() || is_remote_unreachable(error))
         {
+            self.note_outage_found_by(error);
             return self.upload_members(present).await;
         }
         match receipt {
@@ -595,6 +603,20 @@ impl Inner {
             true
         } else {
             false
+        }
+    }
+
+    /// Count the request behind `error` as failed if it was sent and showed
+    /// the remote to be unreachable.
+    ///
+    /// This is for a request that is not one upload: a pack, or asking what
+    /// the server accepts. Its failure gets no warning beyond the outage's and
+    /// the uploads it was for are then recorded as not sent, so without this
+    /// the request that found the outage would be counted nowhere. One that
+    /// was refused unsent is not a request, and is left to those uploads.
+    fn note_outage_found_by(&self, error: &eyre::Report) {
+        if is_remote_unreachable(error) && !was_skipped_as_unreachable(error) {
+            self.sink.record_request_failure();
         }
     }
 

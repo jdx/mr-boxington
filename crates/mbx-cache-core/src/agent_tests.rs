@@ -8200,6 +8200,132 @@ async fn a_prefetch_knows_what_an_unreachable_remote_kept_from_it() {
     assert!(lost.contains(&missing.digest));
 }
 
+/// An outage can be found by the downloads of a prefetch rather than by a
+/// lookup. Those print nothing for what the outage cost them, so each has to
+/// be counted: the ones that were sent as failures, the rest as skipped.
+#[tokio::test]
+async fn an_outage_found_by_a_prefetch_is_counted() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent = refusing_remote_agent(directory.path().join("cache"), RemoteCacheMode::ReadOnly);
+    let remote = agent.remote.as_deref().unwrap();
+
+    let digests: Vec<_> = (0..8)
+        .map(|index| CacheDigest::blake3(format!("an object nobody can serve {index}").as_bytes()))
+        .collect();
+    let mut lost = BTreeSet::new();
+    let verified = agent
+        .fetch_remote_blobs_noting_outage(remote, digests, None, &mut lost)
+        .await;
+    assert!(verified.is_empty());
+    assert!(remote.is_unreachable());
+
+    let stats = agent.stats();
+    assert!(
+        stats.remote_failures >= 1,
+        "the download that showed the outage was sent, and failed"
+    );
+    assert_eq!(
+        stats.remote_failures + stats.remote_skipped,
+        lost.len() as u64,
+        "every download the outage silenced is counted once"
+    );
+}
+
+/// Look up `count` actions nobody can serve, one connection each.
+async fn look_up_unserved_actions(agent: &CacheAgent, count: u64) {
+    for index in 0..count {
+        let action = CacheDigest::blake3(format!("an action nobody can serve {index}").as_bytes());
+        let response = agent
+            .respond(AgentRequest::FindActionResult { action })
+            .await;
+        assert!(matches!(
+            response,
+            AgentResponse::ActionResult { result: None }
+        ));
+    }
+}
+
+/// Store three blobs at once, which queues them for one pack, and wait for
+/// the queue to drain.
+async fn store_three_blobs(agent: &CacheAgent, directory: &Path) {
+    let mut requests = Vec::new();
+    for index in 0..3 {
+        let bytes = format!("compiled without the remote {index}").into_bytes();
+        let source = directory.join(format!("source-{index}"));
+        fs::write(&source, &bytes).unwrap();
+        requests.push(AgentRequest::StoreBlob {
+            digest: CacheDigest::blake3(&bytes),
+            source,
+        });
+    }
+    agent.handle_requests(requests).await;
+    tokio::time::timeout(Duration::from_secs(5), agent.wait_for_uploads())
+        .await
+        .expect("draining uploads waited on a remote that is down");
+}
+
+/// Several queued blobs go out as one request. When that request is the one
+/// that shows the outage, it was sent and failed, and its members are then
+/// not sent on their own. Counting only the members would report an outage
+/// that no request found.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_pack_upload_that_finds_the_outage_is_a_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let (url, server) = crate::reachability::tests::answering_once(
+        serde_json::json!({
+            "protocol":{"major":1},
+            "features":{"blob_pack_uploads":true},
+            "limits":{"max_batch_items":100,"max_pack_bytes":1048576}
+        })
+        .to_string(),
+    );
+    let agent = remote_agent_url(
+        url,
+        directory.path().join("cache"),
+        RemoteCacheMode::ReadWrite,
+    );
+    let remote = agent.remote.as_deref().unwrap();
+    // The server says that it takes packs, and that is the last it says.
+    assert!(remote.blob_pack_upload_limits().await.unwrap().is_some());
+    server.await.unwrap();
+    look_up_unserved_actions(&agent, 2).await;
+    assert_eq!(agent.stats().remote_failures, 2);
+    assert!(!remote.is_unreachable());
+
+    store_three_blobs(&agent, directory.path()).await;
+
+    assert!(remote.is_unreachable());
+    let stats = agent.stats();
+    assert_eq!(stats.background_uploads, 0);
+    // Each blob is not published once, however it came to be left out.
+    assert_eq!(stats.background_upload_failures, 3);
+    // Two lookups and the pack were sent; the three blobs were not.
+    assert_eq!(stats.remote_failures, 3);
+    assert_eq!(stats.remote_skipped, 3);
+}
+
+/// Before packing, the queue asks what the server accepts. That request can
+/// be the one that shows the outage too, and nothing else would count it.
+#[tokio::test]
+async fn asking_what_the_server_accepts_can_find_the_outage() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent = refusing_remote_agent(directory.path().join("cache"), RemoteCacheMode::ReadWrite);
+    let remote = agent.remote.as_deref().unwrap();
+    look_up_unserved_actions(&agent, 2).await;
+    assert_eq!(agent.stats().remote_failures, 2);
+    assert!(!remote.is_unreachable());
+
+    store_three_blobs(&agent, directory.path()).await;
+
+    assert!(remote.is_unreachable());
+    let stats = agent.stats();
+    assert_eq!(stats.background_uploads, 0);
+    assert_eq!(stats.background_upload_failures, 3);
+    assert_eq!(stats.remote_failures, 3);
+    assert_eq!(stats.remote_skipped, 3);
+}
+
 /// An object a reachable remote does not have was not lost to an outage, so
 /// the action that needs it is still reported.
 #[tokio::test]

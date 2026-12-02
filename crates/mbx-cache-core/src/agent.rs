@@ -461,6 +461,10 @@ impl UploadSink for AgentUploadSink {
             .fetch_add(1, Ordering::Relaxed);
         self.stats.remote_skipped.fetch_add(1, Ordering::Relaxed);
     }
+
+    fn record_request_failure(&self) {
+        self.stats.remote_failures.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// A CAS blob whose contents this session hashed, and the file identity that
@@ -2727,32 +2731,37 @@ impl CacheAgent {
 
     /// Record that a remote operation failed and the build carried on without it.
     ///
-    /// One that was never attempted, because the remote was already known to
-    /// be unreachable, is counted as skipped. The one whose failed connection
-    /// showed the outage was attempted, and is a failure like any other.
-    ///
     /// Returns whether the failure is still to be reported, which one caused
     /// by the remote being unreachable is not.
     fn note_remote_failure(&self, error: &eyre::Report) -> bool {
-        if was_skipped_as_unreachable(error) {
-            self.stats.remote_skipped.fetch_add(1, Ordering::Relaxed);
+        if self.reported_as_unreachable(error) {
             return false;
         }
         self.stats.remote_failures.fetch_add(1, Ordering::Relaxed);
-        !is_remote_unreachable(error)
+        true
     }
 
     /// Whether a remote operation failed because the remote cache is
-    /// unreachable, for a caller that reports failures without counting them.
+    /// unreachable, in which case it is counted here and its caller prints
+    /// nothing.
     ///
-    /// The outage was reported once when it was found. A warning for each
-    /// operation it costs would bury that line, so callers print none. An
-    /// operation that was never attempted is counted as skipped.
+    /// The outage was reported once when it was found, and a warning for each
+    /// operation it costs would bury that line. So that nothing goes both
+    /// unreported and uncounted, each such operation is counted: as skipped if
+    /// it was never attempted because the outage was already known, and as a
+    /// failure if it was sent and failed, as the one that showed the outage
+    /// was.
     fn reported_as_unreachable(&self, error: &eyre::Report) -> bool {
-        if was_skipped_as_unreachable(error) {
-            self.stats.remote_skipped.fetch_add(1, Ordering::Relaxed);
+        if !is_remote_unreachable(error) {
+            return false;
         }
-        is_remote_unreachable(error)
+        let count = if was_skipped_as_unreachable(error) {
+            &self.stats.remote_skipped
+        } else {
+            &self.stats.remote_failures
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     async fn get_remote_action_result(

@@ -312,6 +312,50 @@ pub(crate) mod tests {
         (socket, format!("http://127.0.0.1:{port}").parse().unwrap())
     }
 
+    /// A loopback server that answers one request with the JSON `body` and is
+    /// then gone: its URL, and a task that ends once the port refuses
+    /// connections, which it does for the rest of the test run.
+    ///
+    /// A second socket shares the port without listening on it, so the port
+    /// stays taken after the listener closes and, as with [`refusing_url`],
+    /// no other test's server can be given it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn answering_once(body: String) -> (Url, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let shared = || {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_reuseport(true).unwrap();
+            socket
+        };
+        let listening = shared();
+        listening.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listening.local_addr().unwrap();
+        let holding = shared();
+        holding.bind(address).unwrap();
+        // Kept open, and so bound, until the test process exits.
+        std::mem::forget(holding);
+        let listener = listening.listen(16).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&buffer[..read]),
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+        (format!("http://{address}").parse().unwrap(), server)
+    }
+
     fn client() -> reqwest::Client {
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(1))
