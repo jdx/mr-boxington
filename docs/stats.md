@@ -103,8 +103,10 @@ outcomes belong in the denominator depends on the question. For example,
 `hits / (hits + misses)` compares hits with misses, and leaves out
 verifications, bypasses, and compilations that made no lookup.
 
-`savings.hit_sources` holds running totals, so reading it does not scan the
-cache. It appears once a build records a hit:
+`savings.hit_sources` holds running totals kept in the savings ledger, so
+computing it needs no cache scan. The rest of the report still walks the store,
+targets, and checkout records, so allow for that when sampling often. The
+object appears once a build records a hit:
 
 ```json
 {

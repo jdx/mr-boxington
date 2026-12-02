@@ -629,7 +629,11 @@ impl CacheAgent {
                 &parsed_directories,
             ) {
                 Ok(()) => {
+                    // Marked before it can be found, so no hit sees the result
+                    // without knowing where it came from.
+                    self.first_uses.downloaded(&action.result.action);
                     if let Err(error) = self.actions.store(&action.result) {
+                        self.first_uses.withdraw(&action.result.action);
                         warn!(
                             "remote action prefetch could not publish {}: {error}",
                             action.result.action.hash
@@ -640,10 +644,6 @@ impl CacheAgent {
                         .lock()
                         .unwrap()
                         .remove(&action.result.action);
-                    self.unused_remote_results
-                        .lock()
-                        .unwrap()
-                        .insert(action.result.action.clone());
                     // A prefetch is not a use; the first hit records it.
                     self.stored_results
                         .lock()

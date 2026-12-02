@@ -45,6 +45,7 @@ use manifest::{
     merge_task_manifests, task_manifest_dir, update_task_predictions, validate_task_identity,
     validate_task_manifest,
 };
+use stats::FirstUses;
 pub use stats::{AgentStats, CompilerStats, HitSourceStats};
 use wire::MAX_REQUEST_BYTES;
 pub use wire::{
@@ -386,8 +387,8 @@ pub struct CacheAgent {
     /// it shares with older results may not have been, so the first hit on
     /// one records its whole closure.
     stored_results: Arc<Mutex<BTreeSet<CacheDigest>>>,
-    /// Results prefetched from the remote cache that no hit has used yet.
-    unused_remote_results: Arc<Mutex<BTreeSet<CacheDigest>>>,
+    /// Which results still owe their first hit to a prefetch.
+    first_uses: Arc<FirstUses>,
     remote_transfers: Arc<tokio::sync::Semaphore>,
     prefetch_transfers: Arc<tokio::sync::Semaphore>,
     prefetch_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -1011,7 +1012,7 @@ impl CacheAgent {
             budget_refused_blobs: Arc::new(Mutex::new(BTreeSet::new())),
             pending_remote_actions: Arc::new(Mutex::new(BTreeMap::new())),
             stored_results: Arc::new(Mutex::new(BTreeSet::new())),
-            unused_remote_results: Arc::new(Mutex::new(BTreeSet::new())),
+            first_uses: Arc::default(),
             remote_transfers,
             prefetch_transfers: Arc::new(tokio::sync::Semaphore::new(MAX_PREFETCH_TRANSFERS)),
             prefetch_tasks: Arc::new(Mutex::new(Vec::new())),
@@ -2616,10 +2617,7 @@ impl CacheAgent {
     ) -> Result<AgentResponse> {
         let path = self.actions.store(result)?;
         // A result this session produced replaces whatever it prefetched.
-        self.unused_remote_results
-            .lock()
-            .unwrap()
-            .remove(&result.action);
+        self.first_uses.produced(&result.action);
         self.stored_results
             .lock()
             .unwrap()
@@ -2812,10 +2810,7 @@ impl CacheAgent {
                 (result, true, true)
             }
         };
-        // Only the first hit on a prefetched result is a remote one; later
-        // ones would have found it here anyway.
-        let prefetched = self.unused_remote_results.lock().unwrap().remove(action);
-        let source = if fetched || prefetched {
+        let source = if self.first_uses.hit(action, fetched) {
             &self.stats.remote_hits
         } else {
             &self.stats.local_hits

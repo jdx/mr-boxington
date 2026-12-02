@@ -1,4 +1,6 @@
+use crate::CacheDigest;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 /// Aggregate cache activity for one task session.
 ///
@@ -202,5 +204,39 @@ impl HitSourceStats {
         if restore.avoided_compiler_cpu_ns > 0 {
             self.cpu_timed_hits = self.cpu_timed_hits.saturating_add(1);
         }
+    }
+}
+
+/// Tracks, per action, whether the next hit is the first use of a download.
+///
+/// A prefetch publishes concurrently with the hits it serves, so an action a
+/// hit has already used must never be marked as unused again.
+#[derive(Debug, Default)]
+pub(crate) struct FirstUses(Mutex<BTreeMap<CacheDigest, bool>>);
+
+impl FirstUses {
+    /// A prefetch is about to publish this result.
+    pub(crate) fn downloaded(&self, action: &CacheDigest) {
+        self.0.lock().unwrap().entry(action.clone()).or_insert(true);
+    }
+
+    /// The prefetch could not publish it after all.
+    pub(crate) fn withdraw(&self, action: &CacheDigest) {
+        let mut uses = self.0.lock().unwrap();
+        if uses.get(action) == Some(&true) {
+            uses.remove(action);
+        }
+    }
+
+    /// This session compiled the result itself.
+    pub(crate) fn produced(&self, action: &CacheDigest) {
+        self.0.lock().unwrap().insert(action.clone(), false);
+    }
+
+    /// Records a hit, and says whether it was a remote one: it either fetched
+    /// the result itself or is the first to use a prefetched one.
+    pub(crate) fn hit(&self, action: &CacheDigest, fetched: bool) -> bool {
+        let unused = self.0.lock().unwrap().insert(action.clone(), false) == Some(true);
+        fetched || unused
     }
 }

@@ -8501,3 +8501,23 @@ async fn a_build_carries_on_without_an_unreachable_s3_endpoint() {
         refusing_s3_remote_agent(directory.path().join("cache"), RemoteCacheMode::ReadWrite);
     a_build_carries_on_without_an_unreachable_remote(agent, directory.path()).await;
 }
+
+#[test]
+fn a_prefetch_that_finishes_after_a_hit_does_not_make_the_next_one_remote() {
+    let action = CacheDigest::blake3(b"action");
+
+    let uses = super::stats::FirstUses::default();
+    assert!(uses.hit(&action, true));
+    uses.downloaded(&action);
+    assert!(!uses.hit(&action, false));
+
+    let uses = super::stats::FirstUses::default();
+    uses.downloaded(&action);
+    uses.withdraw(&action);
+    assert!(!uses.hit(&action, false));
+
+    let uses = super::stats::FirstUses::default();
+    uses.produced(&action);
+    uses.downloaded(&action);
+    assert!(!uses.hit(&action, false));
+}
