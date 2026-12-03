@@ -107,6 +107,17 @@ which history is available. For GitHub Actions' default pull-request merge
 checkout, `fetch-depth: 2` includes the base parent; a depth-one checkout relies
 on local store records.
 
+A lockfile's predictions are kept in one manifest, which holds at most 16,384
+predictions and 15 MiB, so a remote cache can always serve it. The predictions
+recorded or used most recently are kept, so a manifest that has to give
+something up drops what the latest commands did not need. Among one command's
+own predictions, the ones that save the least compiler time for the space they
+take go first, and build-script predictions go last. A compilation whose
+prediction was dropped compiles in its next build without a cache lookup and
+records its prediction again. A C or C++ prediction lists every header the
+compilation read; mbx writes those lists with their shared directory prefixes
+removed, so a large C dependency takes a small fraction of the manifest.
+
 ### Shared file hashing
 
 The cache agent also shares the work of hashing the files each compilation

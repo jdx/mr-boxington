@@ -911,7 +911,7 @@ fn predictions_round_trip_through_normalized_names() {
         },
     ];
     let prediction = invocation.prediction(&context, 42).expect("prediction");
-    assert_eq!(prediction.version, 1);
+    assert_eq!(prediction.version, PREDICTION_VERSION);
     assert_eq!(prediction.compiler_duration_ns, 42);
     assert_eq!(prediction.source_name, "a.c");
     assert!(
@@ -947,11 +947,126 @@ fn predicted_system_paths_only_denormalize_under_admitted_roots() {
     }
 }
 
+fn header_heavy_prediction() -> CcInputPrediction {
+    let mut inputs: Vec<String> = (0..120)
+        .map(|index| {
+            format!(
+                "${{cargo_home}}/registry/src/index.crates.io-1949cf8c6b5b557f/\
+                 aws-lc-sys-0.47.0/aws-lc/include/openssl/header_{index:03}.h"
+            )
+        })
+        .collect();
+    inputs.push(format!(
+        "{INCLUDE_MANIFEST_PREFIX}${{cargo_home}}/registry/src/aws-lc-sys-0.47.0/include"
+    ));
+    inputs.push("${workspace}/src/aes.c".into());
+    inputs.sort();
+    CcInputPrediction {
+        path_specific: false,
+        version: PREDICTION_VERSION,
+        inputs,
+        environment: vec!["CFLAGS".into()],
+        compiler_duration_ns: 42,
+        source_name: "aes.c".into(),
+        search_order_dependent: Some(false),
+        search_order_scanned: Some("abc".into()),
+        search_order_operands: Some(
+            [
+                "asm-generic/errno.h",
+                "asm-generic/ioctl.h",
+                "openssl/base.h",
+            ]
+            .map(String::from)
+            .into(),
+        ),
+    }
+}
+
+/// Header lists made C-compile predictions the bulk of a task manifest; the
+/// compact form has to round-trip and be several times smaller.
+#[test]
+fn a_prediction_front_codes_its_inputs_on_the_wire() {
+    let prediction = header_heavy_prediction();
+    let compact = serde_json::to_string(&prediction).unwrap();
+    let plain = serde_json::to_string(&CcInputPrediction {
+        version: 1,
+        ..prediction.clone()
+    })
+    .unwrap();
+    assert!(
+        compact.len() * 4 < plain.len(),
+        "compact {} bytes, plain {} bytes",
+        compact.len(),
+        plain.len()
+    );
+    assert!(compact.contains("\"12:ioctl.h\""), "{compact}");
+    assert_eq!(
+        serde_json::from_str::<CcInputPrediction>(&compact).unwrap(),
+        prediction
+    );
+}
+
+/// A cache written by an earlier release holds version 1 payloads. They still
+/// predict, and a hit re-records them in the compact form.
+#[test]
+fn a_version_one_prediction_reads_as_the_current_version() {
+    let prediction = header_heavy_prediction();
+    let plain = serde_json::to_string(&CcInputPrediction {
+        version: 1,
+        ..prediction.clone()
+    })
+    .unwrap();
+    assert!(plain.contains("\"version\":1"));
+    let read: CcInputPrediction = serde_json::from_str(&plain).unwrap();
+    assert_eq!(read, prediction);
+    assert_eq!(
+        serde_json::to_string(&read).unwrap(),
+        serde_json::to_string(&prediction).unwrap()
+    );
+}
+
+/// An earlier release reads a version 2 payload with the same field names and
+/// `deny_unknown_fields`, then refuses the version as unsupported, which means
+/// "no prediction": it compiles and records its own. A parse failure instead
+/// would abort its cache path.
+#[test]
+fn an_earlier_release_parses_a_compact_prediction_and_sees_its_version() {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct ReleasedCcInputPrediction {
+        #[serde(default)]
+        path_specific: bool,
+        version: u8,
+        inputs: Vec<String>,
+        environment: Vec<String>,
+        #[serde(default)]
+        compiler_duration_ns: u64,
+        #[serde(default)]
+        source_name: String,
+        #[serde(default)]
+        search_order_dependent: Option<bool>,
+        #[serde(default)]
+        search_order_scanned: Option<String>,
+        #[serde(default)]
+        search_order_operands: Option<Vec<String>>,
+    }
+    let compact = serde_json::to_string(&header_heavy_prediction()).unwrap();
+    let released: ReleasedCcInputPrediction = serde_json::from_str(&compact).unwrap();
+    assert_ne!(released.version, 1);
+}
+
+#[test]
+fn a_malformed_compact_prediction_is_refused() {
+    let payload = r#"{"version":2,"inputs":["0:/a","9:b"],"environment":[]}"#;
+    assert!(serde_json::from_str::<CcInputPrediction>(payload).is_err());
+}
+
 #[test]
 fn a_prediction_from_a_future_schema_bypasses() {
     let prediction = CcInputPrediction {
         path_specific: false,
-        version: 2,
+        version: PREDICTION_VERSION + 1,
         inputs: Vec::new(),
         environment: Vec::new(),
         compiler_duration_ns: 0,

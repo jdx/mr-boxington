@@ -42,8 +42,8 @@ pub use manifest::{
     update_task_predictions_in_order as merge_task_action_predictions,
 };
 use manifest::{
-    merge_task_manifests, task_manifest_dir, update_task_predictions, validate_task_identity,
-    validate_task_manifest,
+    merge_task_manifests, near_task_manifest_byte_budget, task_manifest_dir,
+    update_task_predictions, validate_task_identity, validate_task_manifest,
 };
 use stats::FirstUses;
 pub use stats::{AgentStats, CompilerStats, HitSourceStats};
@@ -683,8 +683,16 @@ fn effective_task_updates(
         .collect()
 }
 
-fn should_refresh_task_prediction_order(prediction_count: usize, has_recorded: bool) -> bool {
-    has_recorded && prediction_count >= MAX_TASK_ACTION_PREDICTIONS - TASK_ACTION_LRU_REFRESH_MARGIN
+/// Whether a hit-only run should still rewrite the manifest, moving its hits
+/// to the back of the durable LRU. Only near either bound, where the next run
+/// to record something will retire entries and should not take this run's.
+fn should_refresh_task_prediction_order(
+    predictions: &BTreeMap<CacheDigest, ActionPrediction>,
+    has_recorded: bool,
+) -> bool {
+    has_recorded
+        && (predictions.len() >= MAX_TASK_ACTION_PREDICTIONS - TASK_ACTION_LRU_REFRESH_MARGIN
+            || near_task_manifest_byte_budget(predictions.values()))
 }
 
 /// Choose the last remotely observed value for every prediction this run
@@ -1592,7 +1600,7 @@ impl CacheAgent {
                 bail!("task action manifest baseline was not loaded");
             }
             // A hit-only run leaves a comfortably bounded manifest as it found
-            // it. Refresh durable LRU order only near the cap, where it can
+            // it. Refresh durable LRU order only near a cap, where it can
             // affect the next pruning decision, or when this task identity
             // still needs its first remote publication.
             debug!(
@@ -1602,7 +1610,7 @@ impl CacheAgent {
                 state.manifest
             );
             let refresh_hit_order = should_refresh_task_prediction_order(
-                state.predictions.len(),
+                &state.predictions,
                 !state.pending_predictions.is_empty(),
             );
             if state.changed_predictions.is_empty()
@@ -1678,7 +1686,7 @@ impl CacheAgent {
         if write_only
             && state.changed_predictions.is_empty()
             && !should_refresh_task_prediction_order(
-                state.predictions.len(),
+                &state.predictions,
                 !state.pending_predictions.is_empty(),
             )
             && !state.remote_publication_needed

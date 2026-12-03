@@ -1,3 +1,4 @@
+use super::prefetch::recorded_compiler_duration;
 use super::{MAX_TASK_ACTION_PREDICTIONS, MAX_TASK_MANIFEST_BYTES, TASK_ACTION_MANIFEST_VERSION};
 use crate::{ActionPrediction, CacheDigest, TaskActionManifest, canonical_json};
 use eyre::{Context, Result, bail};
@@ -72,12 +73,90 @@ pub(super) fn validate_task_manifest(manifest: &TaskActionManifest, task: &str) 
 
 /// Refresh preferred values at the back of the durable LRU, then retire the
 /// oldest unprotected history needed to keep the manifest bounded.
+///
+/// One run's values enter the LRU together, so a later run that has to retire
+/// part of them takes them from the front of this run's block. They are placed
+/// least valuable first rather than in invocation order, so an overflow costs
+/// the compilations that are cheapest to lose, not an arbitrary subset.
 pub(super) fn update_task_predictions(
     predictions: Vec<ActionPrediction>,
     updates: &BTreeMap<CacheDigest, ActionPrediction>,
     protected: &BTreeSet<CacheDigest>,
 ) -> Result<Vec<ActionPrediction>> {
-    update_task_predictions_in_order(predictions, updates.values().cloned().collect(), protected)
+    let updates = retirement_order(updates.values().cloned().collect())?;
+    update_task_predictions_in_order(predictions, updates, protected)
+}
+
+/// Order one run's predictions so that the first to be retired are those
+/// that save the least compiler time for the manifest bytes they occupy.
+///
+/// A prediction's value is the compiler time its recorded run took, which is
+/// what a hit through it saves, and its cost is its share of the byte budget. A
+/// C-compile prediction, which lists every header it read, takes about as much
+/// room as a large crate's and saves a fraction of the time; a small crate
+/// takes almost none. Predictions that record no compiler time, such as build
+/// scripts, are kept longest: they are few, and a hit on one can spare a
+/// whole tree of compilations behind it. Equal value retires the larger
+/// prediction first, then follows invocation order so the result is stable.
+pub(super) fn retirement_order(
+    predictions: Vec<ActionPrediction>,
+) -> Result<Vec<ActionPrediction>> {
+    let mut ranked = predictions
+        .into_iter()
+        .map(|prediction| {
+            let bytes = serialized_prediction_bytes(&prediction)? as u128;
+            let duration = recorded_compiler_duration(&prediction).map(u128::from);
+            Ok((duration, bytes, prediction))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ranked.sort_by(
+        |(left_ns, left_bytes, left), (right_ns, right_bytes, right)| {
+            let value = match (left_ns, right_ns) {
+                (Some(left_ns), Some(right_ns)) => {
+                    (left_ns * right_bytes).cmp(&(right_ns * left_bytes))
+                }
+                (left_ns, right_ns) => left_ns.is_none().cmp(&right_ns.is_none()),
+            };
+            value
+                .then_with(|| right_bytes.cmp(left_bytes))
+                .then_with(|| left.invocation.cmp(&right.invocation))
+        },
+    );
+    Ok(ranked
+        .into_iter()
+        .map(|(_, _, prediction)| prediction)
+        .collect())
+}
+
+/// What one prediction adds to a serialized manifest, separator included.
+fn serialized_prediction_bytes(prediction: &ActionPrediction) -> Result<usize> {
+    Ok(canonical_json(prediction)?.len() + 1)
+}
+
+/// Whether a manifest holding `predictions` is close enough to
+/// [`MAX_TASK_MANIFEST_BYTES`] that the next run to record something will
+/// retire part of it.
+pub(super) fn near_task_manifest_byte_budget<'a>(
+    predictions: impl Iterator<Item = &'a ActionPrediction> + Clone,
+) -> bool {
+    let threshold = MAX_TASK_MANIFEST_BYTES - MAX_TASK_MANIFEST_BYTES / 16;
+    // Escaping at most doubles a payload, which is JSON text and so holds no
+    // raw control character other than whitespace, and the digests and field
+    // names around it take a few hundred bytes. That bound settles most
+    // manifests without serializing anything.
+    let upper_bound: usize = TASK_MANIFEST_OVERHEAD_BYTES
+        + predictions
+            .clone()
+            .map(|prediction| 2 * prediction.payload.len() + prediction.adapter.len() + 512)
+            .sum::<usize>();
+    if upper_bound < threshold {
+        return false;
+    }
+    TASK_MANIFEST_OVERHEAD_BYTES
+        + predictions
+            .map(|prediction| serialized_prediction_bytes(prediction).unwrap_or(0))
+            .sum::<usize>()
+        >= threshold
 }
 
 /// Append ordered task prediction updates and keep the manifest bounded.
@@ -125,7 +204,7 @@ pub fn update_task_predictions_in_order(
     // published fits.
     let sizes = kept
         .iter()
-        .map(|prediction| Ok(canonical_json(prediction)?.len() + 1))
+        .map(serialized_prediction_bytes)
         .collect::<Result<Vec<_>>>()?;
     let mut total: usize = TASK_MANIFEST_OVERHEAD_BYTES + sizes.iter().sum::<usize>();
     if total > MAX_TASK_MANIFEST_BYTES {

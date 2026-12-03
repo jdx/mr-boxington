@@ -4754,16 +4754,171 @@ fn a_withheld_concurrent_replacement_restores_only_its_remote_value() {
     assert!(manifest.predictions.is_empty());
 }
 
+fn predictions_by_invocation(
+    predictions: impl IntoIterator<Item = ActionPrediction>,
+) -> BTreeMap<CacheDigest, ActionPrediction> {
+    predictions
+        .into_iter()
+        .map(|prediction| (prediction.invocation.clone(), prediction))
+        .collect()
+}
+
+/// A prediction whose payload carries a compiler time and pads to about
+/// `payload_bytes`, the way an adapter's input list does.
+fn timed_prediction(label: &str, duration_ns: u64, payload_bytes: usize) -> ActionPrediction {
+    let invocation = CacheDigest::blake3(label.as_bytes());
+    ActionPrediction {
+        action: CacheDigest::blake3(invocation.hash.as_bytes()),
+        invocation,
+        adapter: "rustc".into(),
+        payload: format!(
+            r#"{{"compiler_duration_ns":{duration_ns},"inputs":"{}"}}"#,
+            "x".repeat(payload_bytes)
+        ),
+    }
+}
+
 #[test]
 fn hit_only_commits_refresh_order_only_near_the_prediction_limit() {
     let threshold = MAX_TASK_ACTION_PREDICTIONS - TASK_ACTION_LRU_REFRESH_MARGIN;
+    let small = |count: usize| {
+        predictions_by_invocation(
+            (0..count).map(|index| timed_prediction(&format!("small {index}"), 1, 0)),
+        )
+    };
 
-    assert!(!should_refresh_task_prediction_order(threshold - 1, true));
-    assert!(should_refresh_task_prediction_order(threshold, true));
     assert!(!should_refresh_task_prediction_order(
-        MAX_TASK_ACTION_PREDICTIONS,
+        &small(threshold - 1),
+        true
+    ));
+    assert!(should_refresh_task_prediction_order(
+        &small(threshold),
+        true
+    ));
+    assert!(!should_refresh_task_prediction_order(
+        &small(MAX_TASK_ACTION_PREDICTIONS),
         false
     ));
+}
+
+/// Far below the entry limit, a manifest of large predictions reaches the
+/// byte budget first, and the next run to record anything retires entries.
+/// A run that only hit must then still move its hits out of the way.
+#[test]
+fn hit_only_commits_refresh_order_near_the_byte_budget() {
+    let large = |count: usize| {
+        predictions_by_invocation(
+            (0..count).map(|index| timed_prediction(&format!("large {index}"), 1, 200 * 1024)),
+        )
+    };
+    // About 10 MiB and about 15 MiB serialized.
+    assert!(!should_refresh_task_prediction_order(&large(50), true));
+    assert!(should_refresh_task_prediction_order(&large(76), true));
+    assert!(!should_refresh_task_prediction_order(&large(76), false));
+
+    // Payloads under half the budget can still fill it once every quote in
+    // them is escaped and each entry's digests are added.
+    let escaped = predictions_by_invocation((0..1000).map(|index| {
+        let mut prediction = timed_prediction(&format!("escaped {index}"), 1, 0);
+        prediction.payload = format!(r#"["{}"]"#, r#"\""#.repeat(3650));
+        prediction
+    }));
+    let payload_bytes: usize = escaped.values().map(|p| p.payload.len()).sum();
+    assert!(payload_bytes < MAX_TASK_MANIFEST_BYTES / 2);
+    assert!(should_refresh_task_prediction_order(&escaped, true));
+}
+
+#[test]
+fn a_run_orders_its_predictions_least_valuable_first() {
+    let untimed = {
+        let mut prediction = timed_prediction("build script", 0, 64);
+        prediction.payload = r#"{"inputs":[]}"#.into();
+        prediction
+    };
+    let quick_and_large = timed_prediction("quick and large", 1_000_000, 16 * 1024);
+    let slow_and_large = timed_prediction("slow and large", 1_000_000_000, 16 * 1024);
+    let quick_and_small = timed_prediction("quick and small", 1_000_000, 64);
+
+    // About 60, 3,000 and 60,000 nanoseconds of compiler time per byte.
+    let ordered = manifest::retirement_order(vec![
+        untimed.clone(),
+        slow_and_large.clone(),
+        quick_and_small.clone(),
+        quick_and_large.clone(),
+    ])
+    .unwrap();
+
+    let labels: Vec<_> = ordered
+        .iter()
+        .map(|prediction| {
+            [
+                (&untimed, "untimed"),
+                (&quick_and_large, "quick and large"),
+                (&slow_and_large, "slow and large"),
+                (&quick_and_small, "quick and small"),
+            ]
+            .into_iter()
+            .find(|(candidate, _)| *candidate == prediction)
+            .unwrap()
+            .1
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "quick and large",
+            "quick and small",
+            "slow and large",
+            "untimed"
+        ]
+    );
+}
+
+/// One job runs several Cargo commands, and their predictions together can
+/// exceed the manifest's byte budget. The later command's commit retires part
+/// of the earlier command's predictions. It used to take them in invocation
+/// order, an arbitrary subset that included crates whose predictions were a
+/// few hundred bytes; those then compiled without a lookup in every job.
+#[test]
+fn an_overflowing_commit_retires_the_earlier_runs_cheapest_predictions() {
+    let run = |command: &str| {
+        let large = (0..40).map(|index| {
+            timed_prediction(&format!("{command} large {index}"), 50_000_000, 240 * 1024)
+        });
+        let small = (0..12)
+            .map(|index| timed_prediction(&format!("{command} small {index}"), 30_000_000, 600));
+        predictions_by_invocation(large.chain(small))
+    };
+    let build = run("build");
+    let check = run("check");
+    let protected = |run: &BTreeMap<CacheDigest, ActionPrediction>| run.keys().cloned().collect();
+
+    let manifest = update_task_predictions(Vec::new(), &build, &protected(&build)).unwrap();
+    assert_eq!(manifest.len(), build.len());
+    let manifest = update_task_predictions(manifest, &check, &protected(&check)).unwrap();
+
+    let kept: BTreeSet<_> = manifest
+        .iter()
+        .map(|prediction| prediction.invocation.clone())
+        .collect();
+    assert!(check.keys().all(|invocation| kept.contains(invocation)));
+    let lost: Vec<_> = build
+        .values()
+        .filter(|prediction| !kept.contains(&prediction.invocation))
+        .collect();
+    assert!(!lost.is_empty(), "the two runs must overflow the budget");
+    assert!(
+        lost.iter()
+            .all(|prediction| prediction.payload.len() > 1024),
+        "a small prediction was retired before a large one"
+    );
+    let serialized = canonical_json(&TaskActionManifest {
+        version: TASK_ACTION_MANIFEST_VERSION,
+        task: "a".repeat(64),
+        predictions: manifest,
+    })
+    .unwrap();
+    assert!(serialized.len() <= MAX_TASK_MANIFEST_BYTES);
 }
 
 #[test]
