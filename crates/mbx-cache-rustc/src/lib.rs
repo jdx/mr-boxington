@@ -1792,22 +1792,36 @@ impl<'a> Parser<'a> {
             if option == "mir-opt-level" {
                 return Err(BypassReason::MissingValue("-Zmir-opt-level".into()));
             }
-            if option == "inline-mir" {
-                return Err(BypassReason::MissingValue("-Zinline-mir".into()));
+            // `ub-checks` sets `cfg(ub_checks)`, so it changes the code as
+            // well as the MIR.
+            let (name, value) = option
+                .split_once('=')
+                .map_or((option.as_str(), None), |(name, value)| (name, Some(value)));
+            if matches!(name, "inline-mir" | "ub-checks") {
+                return match value {
+                    Some("y" | "yes" | "on" | "true" | "n" | "no" | "off" | "false") => {
+                        self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                        Ok(())
+                    }
+                    None | Some("") => Err(BypassReason::MissingValue(format!("-Z{name}"))),
+                    Some(_) => Err(BypassReason::UnknownFlag(format!("-Z{option}"))),
+                };
             }
-            if let Some(value) = option.strip_prefix("inline-mir=") {
-                if matches!(
-                    value,
-                    "y" | "yes" | "on" | "true" | "n" | "no" | "off" | "false"
-                ) {
-                    self.parsed.push(Argument::Plain(format!("-Z{option}")));
-                    return Ok(());
-                }
-                return Err(if value.is_empty() {
-                    BypassReason::MissingValue("-Zinline-mir".into())
-                } else {
-                    BypassReason::UnknownFlag(format!("-Z{option}"))
-                });
+            // A later entry for the same pass wins, and so does a later flag,
+            // so the list is kept verbatim and in order.
+            if name == "mir-enable-passes" {
+                return match value {
+                    Some(list)
+                        if list
+                            .split(',')
+                            .all(|entry| entry.len() > 1 && entry.starts_with(['+', '-'])) =>
+                    {
+                        self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                        Ok(())
+                    }
+                    None | Some("") => Err(BypassReason::MissingValue(format!("-Z{name}"))),
+                    Some(_) => Err(BypassReason::UnknownFlag(format!("-Z{option}"))),
+                };
             }
             if option.starts_with("threads=") {
                 self.parsed.push(Argument::Plain(format!("-Z{option}")));

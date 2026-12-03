@@ -821,7 +821,41 @@ fn mir_encoding_flags_are_keyed() {
     assert_ne!(inline_no, inline_yes, "values must have different keys");
     assert_eq!(inline_no, digest(&["-Z", "inline-mir=no"]));
 
+    let checks_no = digest(&["-Zub-checks=no"]);
+    let checks_yes = digest(&["-Zub-checks=yes"]);
+    assert_ne!(base, checks_no);
+    assert_ne!(checks_no, checks_yes, "values must have different keys");
+    assert_eq!(checks_no, digest(&["-Z", "ub-checks=no"]));
+
+    let passes = digest(&["-Zmir-enable-passes=-RemoveStorageMarkers"]);
+    assert_ne!(base, passes);
+    assert_ne!(
+        passes,
+        digest(&["-Zmir-enable-passes=+RemoveStorageMarkers"])
+    );
+    assert_eq!(
+        passes,
+        digest(&["-Z", "mir-enable-passes=-RemoveStorageMarkers"])
+    );
+    // A later entry wins, so order is part of the key.
+    assert_ne!(
+        digest(&["-Zmir-enable-passes=+Inline,-Inline"]),
+        digest(&["-Zmir-enable-passes=-Inline,+Inline"])
+    );
+    assert_ne!(
+        digest(&["-Zmir-enable-passes=+Inline", "-Zmir-enable-passes=-Inline"]),
+        digest(&["-Zmir-enable-passes=-Inline", "-Zmir-enable-passes=+Inline"])
+    );
+
     for flag in [
+        "-Zub-checks",
+        "-Zub-checks=",
+        "-Zub-checks=maybe",
+        "-Zmir-enable-passes",
+        "-Zmir-enable-passes=",
+        "-Zmir-enable-passes=Inline",
+        "-Zmir-enable-passes=+",
+        "-Zmir-enable-passes=-Inline,",
         "-Zalways-encode-mir=maybe",
         "-Zmir-opt-level",
         "-Zmir-opt-level=",
