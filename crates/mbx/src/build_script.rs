@@ -1783,17 +1783,21 @@ enum CheckoutHead {
 /// Git's own files answer for an ordinary checkout or linked worktree, at
 /// the cost of a few small reads. Anything they cannot settle, such as a
 /// reference format mbx does not read, is asked of `git`, which is what a
-/// script would run.
+/// script would run. So is a repository the environment relocates: the
+/// script inherits those variables, and its `git` follows them.
 fn checkout_head() -> CheckoutHead {
     let Ok(working_dir) = std::env::current_dir() else {
         return CheckoutHead::Unreadable;
     };
-    let git_dir = match std::env::var_os("GIT_DIR").filter(|value| !value.is_empty()) {
-        Some(git_dir) => Some(working_dir.join(git_dir)),
-        None => match find_git_dir(&working_dir) {
-            Ok(git_dir) => git_dir,
-            Err(()) => return git_rev_parse_head(&working_dir),
-        },
+    if GIT_LOCATION_ENV
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        return git_rev_parse_head(&working_dir);
+    }
+    let git_dir = match find_git_dir(&working_dir) {
+        Ok(git_dir) => git_dir,
+        Err(()) => return git_rev_parse_head(&working_dir),
     };
     let Some(git_dir) = git_dir else {
         return CheckoutHead::Read(None);
@@ -1803,6 +1807,16 @@ fn checkout_head() -> CheckoutHead {
         None => git_rev_parse_head(&working_dir),
     }
 }
+
+/// The variables that move where `git` finds a repository or its references,
+/// past what [`find_git_dir`] and [`read_head_commit`] model.
+const GIT_LOCATION_ENV: [&str; 5] = [
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_WORK_TREE",
+];
 
 /// The git directory of the nearest checkout enclosing `start`: a `.git`
 /// directory, or the one a linked worktree's `.git` file points at. `Err`
@@ -3148,16 +3162,16 @@ mod tests {
 
     #[test]
     fn a_commit_is_found_in_full_or_abbreviated_in_either_case() {
-        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let commit = "abc1234def5678abc1234def5678abc1234def56";
         for text in [
             format!("cargo:rustc-env=GIT_HASH={commit}"),
-            "const SHORT: &str = \"0123456\";".to_owned(),
-            "v1.2.3-4-g0123456789a-dirty".to_owned(),
-            "0123456789ABCDEF".to_owned(),
+            "const SHORT: &str = \"abc1234\";".to_owned(),
+            "v1.2.3-4-gabc1234def-dirty".to_owned(),
+            "ABC1234DEF5678".to_owned(),
         ] {
             assert!(embeds_commit(text.as_bytes(), commit), "{text}");
         }
-        for text in ["012345", "123456789abcdef", ""] {
+        for text in ["abc123", "bc1234def5678", "abc1235", ""] {
             assert!(!embeds_commit(text.as_bytes(), commit), "{text}");
         }
     }
