@@ -56,7 +56,7 @@ Many scripts read the commit with `git rev-parse HEAD` without declaring git
 metadata as an input. Plain Cargo still reruns them in a fresh checkout, so
 mbx checks every run's output for the commit checked out around the package:
 the directives and stderr the script printed and the files it wrote to
-`OUT_DIR`, matching the full commit id or any abbreviation of at least seven
+`OUT_DIR`, both their contents and their names, matching the full commit id or any abbreviation of at least seven
 characters. When the output contains it, the result is keyed on the commit,
 and a checkout of another commit runs the script again. A result produced
 with no commit checked out is keyed on that, too. Output that does not contain

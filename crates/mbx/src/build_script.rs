@@ -1710,6 +1710,17 @@ fn embedded_roots(commit: Option<&str>) -> Result<(Vec<String>, bool)> {
     if !root.is_dir() {
         return Ok((Vec::new(), false));
     }
+    search_output_tree(&root, &roots, commit)
+}
+
+/// Search the tree at `root` for each root's spellings and for `commit`. A
+/// commit also counts in an entry's name, since a restore recreates the names
+/// a run chose; a root's path cannot fit in one name.
+fn search_output_tree(
+    root: &Path,
+    roots: &[(&'static str, BTreeSet<String>)],
+    commit: Option<&str>,
+) -> Result<(Vec<String>, bool)> {
     let mut found = BTreeSet::new();
     let mut found_commit = false;
     let mut search = |haystack: &[u8]| {
@@ -1718,7 +1729,7 @@ fn embedded_roots(commit: Option<&str>) -> Result<(Vec<String>, bool)> {
         {
             found_commit = embeds_commit(haystack, commit);
         }
-        for (name, needles) in &roots {
+        for (name, needles) in roots {
             if !found.contains(name)
                 && needles
                     .iter()
@@ -1728,10 +1739,16 @@ fn embedded_roots(commit: Option<&str>) -> Result<(Vec<String>, bool)> {
             }
         }
     };
-    let mut pending = vec![root.clone()];
+    let mut named_commit = false;
+    let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(directory)? {
             let entry = entry?;
+            if let Some(commit) = commit
+                && !named_commit
+            {
+                named_commit = embeds_commit(entry.file_name().as_encoded_bytes(), commit);
+            }
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 pending.push(entry.path());
@@ -1741,10 +1758,13 @@ fn embedded_roots(commit: Option<&str>) -> Result<(Vec<String>, bool)> {
             }
         }
     }
-    for path in walk_files(&root)? {
+    for path in walk_files(root)? {
         search(&std::fs::read(path)?);
     }
-    Ok((found.into_iter().map(String::from).collect(), found_commit))
+    Ok((
+        found.into_iter().map(String::from).collect(),
+        found_commit || named_commit,
+    ))
 }
 
 /// The fewest leading characters of a commit id that count as naming it, the
@@ -3174,6 +3194,29 @@ mod tests {
         for text in ["abc123", "bc1234def5678", "abc1235", ""] {
             assert!(!embeds_commit(text.as_bytes(), commit), "{text}");
         }
+    }
+
+    #[test]
+    fn a_commit_in_an_output_entry_s_name_counts_as_embedded() {
+        let commit = "abc1234def5678abc1234def5678abc1234def56";
+        let constant = |root: &Path, relative: &str| {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "constant\n").unwrap();
+        };
+        let searched = |root: &Path| search_output_tree(root, &[], Some(commit)).unwrap().1;
+
+        let plain = tempfile::tempdir().unwrap();
+        constant(plain.path(), "nested/stamp.json");
+        assert!(!searched(plain.path()));
+
+        let file = tempfile::tempdir().unwrap();
+        constant(file.path(), "abc1234def.json");
+        assert!(searched(file.path()));
+
+        let directory = tempfile::tempdir().unwrap();
+        constant(directory.path(), "abc1234/stamp.json");
+        assert!(searched(directory.path()));
     }
 
     #[test]

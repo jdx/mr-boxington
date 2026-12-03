@@ -4594,6 +4594,9 @@ enum CommitEmbedding {
     Directive,
     /// The abbreviated commit id in a source file written to `OUT_DIR`.
     OutDirFile,
+    /// The abbreviated commit id only in the name of a file written to
+    /// `OUT_DIR`, whose contents never change.
+    OutDirName,
     /// No commit: the script reads git but prints something that does not
     /// depend on it.
     Nothing,
@@ -4612,6 +4615,12 @@ fn a_build_script_embedding_the_commit_follows_a_fresh_checkout_of_a_new_commit(
 #[test]
 fn a_build_script_writing_the_short_commit_to_out_dir_follows_a_new_commit() {
     build_fresh_checkouts_of_two_commits(CommitEmbedding::OutDirFile);
+}
+
+/// The same, for an abbreviated commit that names a file in `OUT_DIR`.
+#[test]
+fn a_build_script_naming_an_out_dir_file_after_the_commit_follows_a_new_commit() {
+    build_fresh_checkouts_of_two_commits(CommitEmbedding::OutDirName);
 }
 
 /// A script whose result does not carry the commit is still replayed across
@@ -4646,6 +4655,26 @@ fn build_fresh_checkouts_of_two_commits(embedding: CommitEmbedding) {
     std::fs::write(out.join("commit.rs"), format!("const COMMIT: &str = {short:?};\n")).unwrap();"#,
             r#"include!(concat!(env!("OUT_DIR"), "/commit.rs"));
 fn main() { println!("{COMMIT}"); }"#,
+        ),
+        CommitEmbedding::OutDirName => (
+            r#"let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    // Cargo keeps `OUT_DIR` between runs, so drop an earlier commit's stamp.
+    for entry in std::fs::read_dir(&out).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "stamp") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let short = git(&["rev-parse", "--short=9", "HEAD"]);
+    std::fs::write(out.join(format!("{short}.stamp")), "constant\n").unwrap();"#,
+            r#"fn main() {
+    for entry in std::fs::read_dir(env!("OUT_DIR")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "stamp") {
+            println!("{}", path.file_stem().unwrap().to_str().unwrap());
+        }
+    }
+}"#,
         ),
         CommitEmbedding::Nothing => (
             r#"let found = !git(&["rev-parse", "HEAD"]).is_empty();
@@ -4719,7 +4748,7 @@ fn main() {{
         assert!(run.status.success(), "{name}: {stderr}");
         let expected = match embedding {
             CommitEmbedding::Directive => commit.clone(),
-            CommitEmbedding::OutDirFile => commit[..9].to_owned(),
+            CommitEmbedding::OutDirFile | CommitEmbedding::OutDirName => commit[..9].to_owned(),
             CommitEmbedding::Nothing => "true".to_owned(),
         };
         assert_eq!(
