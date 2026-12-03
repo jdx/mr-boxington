@@ -429,6 +429,40 @@ compiles it again. Unused units go before the size budget is weighed, so they
 are removed ahead of whole target directories. `target.max_age = "none"` keeps
 them, apart from the replaced executables below.
 
+### Replaced dependency versions {#replaced-dependency-versions}
+
+Updating a dependency leaves the old version's units in the target directory,
+along with the units of everything built against it, workspace packages
+included. `Cargo.lock` shows that the checkout as it is now cannot use them, so
+collection removes them without waiting for `target.max_age`, once:
+
+- a build through mbx (`build`, `check`, `test`, `run`, `bench`, `clippy`,
+  `doc`, `rustc`, or `nextest`) has succeeded with the lockfile as it is;
+- that lockfile has been the one built for a day; and
+- the unit itself has gone untouched for a day, plus the day of slack described
+  above.
+
+Unlike the other unit cleanup, this works where the filesystem does not record
+access times, as is usual for APFS on macOS. There, only writes to a unit count
+as touching it. It needs Cargo 1.100 or later.
+
+A unit is replaced when it was built from a registry version of a package that
+the lockfile now lists only at other versions, or when it was built against such
+a unit. mbx leaves alone git and path packages, packages the lockfile no longer
+names at all, and anything last built with a different lockfile than the current
+one, such as a branch you switched to and have not built.
+
+Going back to the old lockfile after the removal restores those units from the
+cache, or compiles whatever the cache no longer holds. If another workspace with
+a lockfile of its own builds into the same target directory, its versions of
+shared packages can be removed this way too. To keep every unit until it ages
+out:
+
+```toml
+[target]
+prune_outdated_dependencies = false
+```
+
 ### Replaced test binaries
 
 Test binaries, examples, benchmarks, and programs are the largest units in a

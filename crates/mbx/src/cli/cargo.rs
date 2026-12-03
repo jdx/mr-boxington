@@ -707,6 +707,12 @@ fn cargo_with_settings_bypass_log_and_roots(
         }
         other => other,
     };
+    if view_lease.is_some()
+        && compiles(arguments)
+        && matches!(&session_outcome, Ok((Ok(status), _)) if *status == ExitCode::SUCCESS)
+    {
+        target::record_successful_build(config, &roots.workspace_root, &placement.touch_path);
+    }
     // Finishing a command counts as using its target, even if Cargo failed.
     // Refresh while collection is still excluded, then release before the sweep.
     if view_lease.is_some() {
@@ -714,6 +720,30 @@ fn cargo_with_settings_bypass_log_and_roots(
     }
     drop(view_lease);
     account_session(config, settings, session_outcome, removed_target_bytes)
+}
+
+/// Whether a Cargo command that succeeds has built against the lockfile it
+/// leaves. `cargo update`, say, rewrites the lockfile and builds nothing.
+fn compiles(arguments: &[String]) -> bool {
+    matches!(
+        super::launch::cargo_subcommand(arguments),
+        Some(
+            "build"
+                | "b"
+                | "check"
+                | "c"
+                | "test"
+                | "t"
+                | "run"
+                | "r"
+                | "bench"
+                | "clippy"
+                | "doc"
+                | "d"
+                | "rustc"
+                | "nextest"
+        )
+    )
 }
 
 /// Make `cargo fix` compile its primary units through the shim.

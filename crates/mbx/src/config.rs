@@ -626,6 +626,15 @@ struct RawTarget {
     /// times.
     #[usage(env = "MBX_TARGET_MAX_EXECUTABLE_BUILDS", default = "1")]
     max_executable_builds: String,
+    /// Remove units of dependency versions a managed target's `Cargo.lock` no
+    /// longer lists, and the units built against them, without waiting for
+    /// `target.max_age`.
+    ///
+    /// Applies once builds through mbx have succeeded with the lockfile as it
+    /// is for a day, to units untouched for a day, plus a day of slack for
+    /// access times. Needs Cargo 1.100 or later.
+    #[usage(env = "MBX_TARGET_PRUNE_OUTDATED_DEPENDENCIES", default = true)]
+    prune_outdated_dependencies: bool,
     /// Checkouts whose managed targets are never collected for age or size.
     ///
     /// An absolute path covers the checkouts under it; a relative one matches
@@ -1071,6 +1080,9 @@ pub(crate) struct RetentionSettings {
     /// Builds of each executable collection keeps in a managed target;
     /// `None` keeps all of them until `target_max_age`.
     pub target_max_executable_builds: Option<usize>,
+    /// Whether collection removes units of dependency versions a managed
+    /// target's lockfile no longer lists ahead of `target_max_age`.
+    pub target_prune_outdated_dependencies: bool,
     pub incremental_max_bytes: Option<u64>,
     pub incremental_max_age: Option<Duration>,
     pub events_max_age: Option<Duration>,
@@ -1084,6 +1096,16 @@ pub(crate) struct RetentionSettings {
     /// Free space below which a sweep collects past the budgets above;
     /// `None` never does.
     pub min_free: Option<MinFree>,
+}
+
+impl RetentionSettings {
+    /// The units collection removes from a managed target ahead of their age.
+    pub(crate) fn target_early_removal(&self) -> crate::target::EarlyRemoval {
+        crate::target::EarlyRemoval {
+            max_executable_builds: self.target_max_executable_builds,
+            outdated_dependencies: self.target_prune_outdated_dependencies,
+        }
+    }
 }
 
 /// The free space `gc.min_free_size` asks a sweep to keep.
@@ -1253,6 +1275,7 @@ impl Default for RetentionSettings {
             target_max_bytes: Some(TARGET_BUDGET.fallback),
             target_max_age: Some(DEFAULT_TARGET_MAX_AGE),
             target_max_executable_builds: Some(DEFAULT_MAX_EXECUTABLE_BUILDS),
+            target_prune_outdated_dependencies: true,
             incremental_max_bytes: Some(INCREMENTAL_BUDGET.fallback),
             incremental_max_age: Some(DEFAULT_TARGET_MAX_AGE),
             events_max_age: crate::store::SessionRetention::default().max_age,
@@ -1479,6 +1502,7 @@ impl Config {
                 &raw.target.max_executable_builds,
             )
             .wrap_err(Invalid("target.max_executable_builds"))?,
+            target_prune_outdated_dependencies: raw.target.prune_outdated_dependencies,
             incremental_max_bytes: incremental_budget.unwrap_or_else(|| {
                 Some(total_budget.map_or_else(
                     || INCREMENTAL_BUDGET.resolve(store_disk),

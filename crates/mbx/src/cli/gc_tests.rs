@@ -10,6 +10,7 @@ fn combined_budget_respects_component_caps_and_occupied_reserves() {
         target_max_bytes: Some(80),
         target_max_age: None,
         target_max_executable_builds: None,
+        target_prune_outdated_dependencies: true,
         incremental_max_bytes: Some(20),
         incremental_max_age: None,
         events_max_age: Some(Duration::from_secs(7 * 86_400)),
@@ -210,6 +211,7 @@ fn always_short() -> RetentionSettings {
     RetentionSettings {
         target_max_bytes: None,
         target_max_executable_builds: None,
+        target_prune_outdated_dependencies: true,
         target_max_age: None,
         incremental_max_bytes: None,
         incremental_max_age: None,

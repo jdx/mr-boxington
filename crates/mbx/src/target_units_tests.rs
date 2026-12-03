@@ -45,7 +45,7 @@ fn prune(view: &Path, max_age: Duration, now: SystemTime, dry_run: bool) -> Unit
 fn prune_with(view: &Path, limits: UnitLimits, now: SystemTime, dry_run: bool) -> UnitOutcome {
     let mut ledger = Ledger::default();
     ledger.measure(view, &HashSet::new());
-    super::prune(&profiles(view), limits, now, dry_run, &mut ledger)
+    super::prune(&profiles(view), limits, None, now, dry_run, &mut ledger)
 }
 
 fn age_limit(max_age: Duration) -> UnitLimits {
@@ -317,6 +317,7 @@ fn a_unit_linked_from_outside_the_view_frees_nothing_on_disk() {
     let outcome = super::prune(
         &profiles(view.path()),
         age_limit(30 * DAY),
+        None,
         now(),
         false,
         &mut ledger,
@@ -353,6 +354,7 @@ fn a_unit_removal_that_fails_partway_credits_only_what_went() {
     let outcome = super::prune(
         &profiles(view.path()),
         age_limit(30 * DAY),
+        None,
         now(),
         false,
         &mut ledger,
@@ -841,6 +843,7 @@ fn real_cargo_builds_replaced_by_another_feature_set_are_found() {
         &target.join("debug"),
         None,
         Some((1, SystemTime::now() - DAY)),
+        None,
     );
     assert_eq!(removed, 3);
     assert!(doomed.iter().all(|unit| first.contains(unit)), "{doomed:?}");

@@ -734,6 +734,16 @@ Size budget for managed targets, or `"none"`.
 
 Over budget, mbx collects inactive managed targets least recently used first. Use `target.keep` to protect specific checkouts.
 
+### `target.prune_outdated_dependencies`
+
+- **Type:** `bool`
+- **Default:** `true`
+- **Set with:** `MBX_TARGET_PRUNE_OUTDATED_DEPENDENCIES`
+
+Remove units of dependency versions a managed target's `Cargo.lock` no longer lists, and the units built against them, without waiting for `target.max_age`.
+
+Applies once builds through mbx have succeeded with the lockfile as it is for a day, to units untouched for a day, plus a day of slack for access times. Needs Cargo 1.100 or later.
+
 ### `target.root`
 
 - **Type:** `option<path>`
