@@ -4737,12 +4737,19 @@ fn main() {{
     let checkout = root.path().join("checkout");
     let log = root.path().join("runs");
     let mut settings = vec![("RUN_LOG", log.to_str().unwrap())];
+    let configuration = root.path().join("gitconfig");
     if embedding == CommitEmbedding::DirectiveWhereGitRefuses {
         // Naming where the search for a repository stops leaves the commit
         // to `git`, and the second variable makes git 2.35.3 and later treat
         // the checkout as another user's.
         settings.push(("GIT_CEILING_DIRECTORIES", root.path().to_str().unwrap()));
         settings.push(("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"));
+        // A `safe.directory` entry lifts the refusal, and CI runners carry
+        // one for every path, so the machine's configuration is left out.
+        std::fs::write(&configuration, "").unwrap();
+        settings.push(("GIT_CONFIG_GLOBAL", configuration.to_str().unwrap()));
+        settings.push(("GIT_CONFIG_NOSYSTEM", "1"));
+        settings.push(("GIT_CONFIG_COUNT", "0"));
     }
     for (name, commit) in [("first", &first), ("second", &second)] {
         if checkout.exists() {
