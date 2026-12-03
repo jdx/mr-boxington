@@ -60,6 +60,11 @@ struct Action<'a> {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     embedded_roots: &'a BTreeMap<&'static str, BTreeSet<String>>,
     environment: &'a BTreeMap<String, Option<String>>,
+    /// The commit checked out around the package, `null` when there is none,
+    /// for a result keyed on it: its output embedded that commit, or no
+    /// commit could be read when it ran. Absent from every other key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    head: Option<Option<&'a str>>,
     inputs: &'a BTreeMap<String, InputState>,
     kind: &'static str,
     out_dir: Option<&'a str>,
@@ -100,6 +105,12 @@ struct Prediction {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     embedded_roots: Vec<String>,
     environment: Vec<String>,
+    /// Whether the key names the commit checked out around the package.
+    /// Version 5 sets it when the output embedded that commit, or when no
+    /// commit could be read, so a checkout that has one does not reuse the
+    /// result. Earlier versions never looked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    head: bool,
     inputs: Vec<String>,
     portable_out_dir: bool,
     version: u8,
@@ -453,12 +464,14 @@ pub(crate) fn run() -> Result<ExitCode> {
         version: 1,
     })?;
     let invocation = CacheDigest::blake3(&invocation_bytes);
+    let head = checkout_head();
 
     // Whether the run below follows a lookup. The agent counted that lookup,
     // so the run is its miss; without one the run was never consulted.
     let mut looked_up = false;
     if let Some(prediction) = find_prediction(&invocation)?
-        && let Some((action_bytes, action)) = build_action(&binary_action, &prediction)?
+        && !prediction_predates_commit_check(&prediction, &head)
+        && let Some((action_bytes, action)) = build_action(&binary_action, &prediction, &head)?
     {
         looked_up = true;
         // A result that fails to restore is a miss like any other: running the
@@ -509,11 +522,22 @@ pub(crate) fn run() -> Result<ExitCode> {
     }
 
     let caching = (|| -> Result<()> {
-        let Some(prediction) = parse_prediction(&output.stdout)? else {
+        let CheckoutHead::Read(commit) = &head else {
+            record_bypass("build-script-unreadable-head");
+            return Ok(());
+        };
+        if checkout_head() != head {
+            // The script may have read either commit, so the output cannot be
+            // searched for the one it embeds.
+            record_bypass("build-script-head-moved");
+            return Ok(());
+        }
+        let Some(prediction) = parse_prediction(&output.stdout, &output.stderr, commit.as_deref())?
+        else {
             record_bypass("build-script-always-rerun");
             return Ok(());
         };
-        let Some((action_bytes, action)) = build_action(&binary_action, &prediction)? else {
+        let Some((action_bytes, action)) = build_action(&binary_action, &prediction, &head)? else {
             record_bypass("build-script-always-rerun");
             return Ok(());
         };
@@ -601,8 +625,9 @@ fn decode_prediction(payload: &str) -> Result<Prediction> {
         1 => !has_default_package && !prediction.default_package,
         2 | 3 => has_default_package && prediction.embedded_roots.is_empty(),
         // Version 4 names the embedded roots, and is portable exactly when
-        // it names none.
-        4 => {
+        // it names none. Version 5 also says whether the key names the
+        // checked-out commit.
+        4 | 5 => {
             has_default_package
                 && prediction.portable_out_dir == prediction.embedded_roots.is_empty()
                 && prediction
@@ -613,6 +638,7 @@ fn decode_prediction(payload: &str) -> Result<Prediction> {
         _ => false,
     };
     if !supported_version
+        || (prediction.head && prediction.version < 5)
         || (prediction.default_package
             && (prediction.inputs != ["${build_script_manifest_dir}"]
                 || !prediction.environment.is_empty()))
@@ -627,6 +653,15 @@ fn decode_prediction(payload: &str) -> Result<Prediction> {
 /// symlink-resolved ones.
 fn prediction_predates_resolved_paths(prediction: &Prediction) -> bool {
     prediction.portable_out_dir && prediction.version < 3
+}
+
+/// Whether a prediction was recorded without checking the output for the
+/// commit while a commit is checked out now. Before version 5 a result that
+/// embeds the commit was keyed without it, so a checkout of another commit
+/// would replay it. With no commit checked out there is none to go stale,
+/// which keeps registry packages' results.
+fn prediction_predates_commit_check(prediction: &Prediction, head: &CheckoutHead) -> bool {
+    prediction.version < 5 && *head != CheckoutHead::Read(None)
 }
 
 fn record_prediction(
@@ -778,15 +813,28 @@ fn output_links_outside_out_dir_with(text: &str, mappings: &[PathMapping]) -> bo
     })
 }
 
-fn parse_prediction(stdout: &[u8]) -> Result<Option<Prediction>> {
+/// The prediction for a run that printed `stdout` and `stderr`, with `commit`
+/// checked out around the package (`None` when there is none).
+fn parse_prediction(
+    stdout: &[u8],
+    stderr: &[u8],
+    commit: Option<&str>,
+) -> Result<Option<Prediction>> {
     let text = std::str::from_utf8(stdout).wrap_err("build-script stdout is not UTF-8")?;
     let mappings = build_script_mappings();
-    parse_prediction_with_mappings(text, &mappings)
+    let mut prediction = parse_prediction_with_mappings(text, &mappings, commit)?;
+    if let Some(prediction) = &mut prediction
+        && let Some(commit) = commit
+    {
+        prediction.head = prediction.head || embeds_commit(stderr, commit);
+    }
+    Ok(prediction)
 }
 
 fn parse_prediction_with_mappings(
     text: &str,
     mappings: &[PathMapping],
+    commit: Option<&str>,
 ) -> Result<Option<Prediction>> {
     let mut inputs = BTreeSet::new();
     let mut environment = BTreeSet::new();
@@ -829,21 +877,33 @@ fn parse_prediction_with_mappings(
         // the prediction so equivalent package trees can share the execution.
         inputs.insert("${build_script_manifest_dir}".into());
     }
-    let embedded_roots = embedded_roots()?;
+    let (embedded_roots, out_dir_embeds_commit) = embedded_roots(commit)?;
+    // With no commit checked out the script saw none, and a checkout that has
+    // one must not reuse what it printed instead.
+    let head =
+        commit.is_none_or(|commit| out_dir_embeds_commit || embeds_commit(text.as_bytes(), commit));
     Ok(Some(Prediction {
         default_package,
         inputs: inputs.into_iter().collect(),
         environment: environment.into_iter().collect(),
+        head,
         portable_out_dir: embedded_roots.is_empty(),
         embedded_roots,
-        version: 4,
+        version: 5,
     }))
 }
 
 fn build_action(
     binary_action: &CacheDigest,
     prediction: &Prediction,
+    head: &CheckoutHead,
 ) -> Result<Option<(Vec<u8>, CacheDigest)>> {
+    let head = match (prediction.head, head) {
+        (false, _) => None,
+        (true, CheckoutHead::Read(commit)) => Some(commit.as_deref()),
+        // The key needs the commit and it cannot be read.
+        (true, CheckoutHead::Unreadable) => return Ok(None),
+    };
     let working_dir = std::env::current_dir()?;
     let mappings = build_script_mappings();
     let mut inputs = BTreeMap::new();
@@ -927,6 +987,7 @@ fn build_action(
         checkout: checkout.as_deref(),
         embedded_roots: &embedded_roots,
         environment: &environment,
+        head,
         inputs: &inputs,
         kind: ADAPTER,
         out_dir: out_dir.as_deref(),
@@ -1638,19 +1699,37 @@ fn embedded_root_needles(
 }
 
 /// The roots whose paths appear in the output tree, in a file or a symlink
-/// target. Empty when the tree is portable to any location.
-fn embedded_roots() -> Result<Vec<String>> {
+/// target, and whether `commit` appears there too. The roots are empty when
+/// the tree is portable to any location.
+fn embedded_roots(commit: Option<&str>) -> Result<(Vec<String>, bool)> {
     let Some(out_dir) = std::env::var_os("OUT_DIR") else {
-        return Ok(vec!["OUT_DIR".into()]);
+        return Ok((vec!["OUT_DIR".into()], false));
     };
     let roots = embedded_root_needles(|name| std::env::var_os(name));
     let root = PathBuf::from(&out_dir);
     if !root.is_dir() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
+    search_output_tree(&root, &roots, commit)
+}
+
+/// Search the tree at `root` for each root's spellings and for `commit`. A
+/// commit also counts in an entry's name, since a restore recreates the names
+/// a run chose; a root's path cannot fit in one name.
+fn search_output_tree(
+    root: &Path,
+    roots: &[(&'static str, BTreeSet<String>)],
+    commit: Option<&str>,
+) -> Result<(Vec<String>, bool)> {
     let mut found = BTreeSet::new();
+    let mut found_commit = false;
     let mut search = |haystack: &[u8]| {
-        for (name, needles) in &roots {
+        if let Some(commit) = commit
+            && !found_commit
+        {
+            found_commit = embeds_commit(haystack, commit);
+        }
+        for (name, needles) in roots {
             if !found.contains(name)
                 && needles
                     .iter()
@@ -1660,10 +1739,16 @@ fn embedded_roots() -> Result<Vec<String>> {
             }
         }
     };
-    let mut pending = vec![root.clone()];
+    let mut named_commit = false;
+    let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(directory)? {
             let entry = entry?;
+            if let Some(commit) = commit
+                && !named_commit
+            {
+                named_commit = embeds_commit(entry.file_name().as_encoded_bytes(), commit);
+            }
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 pending.push(entry.path());
@@ -1673,10 +1758,173 @@ fn embedded_roots() -> Result<Vec<String>> {
             }
         }
     }
-    for path in walk_files(&root)? {
+    for path in walk_files(root)? {
         search(&std::fs::read(path)?);
     }
-    Ok(found.into_iter().map(String::from).collect())
+    Ok((
+        found.into_iter().map(String::from).collect(),
+        found_commit || named_commit,
+    ))
+}
+
+/// The fewest leading characters of a commit id that count as naming it, the
+/// length `git rev-parse --short` starts from.
+const COMMIT_ABBREVIATION: usize = 7;
+
+/// Whether `haystack` names `commit`, in full or by an abbreviation of at
+/// least [`COMMIT_ABBREVIATION`] characters, in either case.
+///
+/// Any occurrence counts, whatever surrounds it: `git describe` puts a `g`
+/// before the abbreviation, and a format may run it into other text. Missing
+/// an embedded commit would replay a stale one, while a chance match only
+/// keys the result on the commit, so the search errs towards matching.
+fn embeds_commit(haystack: &[u8], commit: &str) -> bool {
+    let Some(prefix) = commit.get(..COMMIT_ABBREVIATION) else {
+        return false;
+    };
+    [prefix.to_ascii_lowercase(), prefix.to_ascii_uppercase()]
+        .iter()
+        .any(|needle| memchr::memmem::find(haystack, needle.as_bytes()).is_some())
+}
+
+/// The commit checked out where a build script runs, as `git rev-parse HEAD`
+/// in its working directory would report it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CheckoutHead {
+    /// The commit id, or `None` outside a repository or on a branch with no
+    /// commit yet.
+    Read(Option<String>),
+    /// A repository whose `HEAD` neither mbx nor `git` could resolve.
+    Unreadable,
+}
+
+/// Read the commit checked out around the build script's working directory.
+///
+/// Git's own files answer for an ordinary checkout or linked worktree, at
+/// the cost of a few small reads. Anything they cannot settle, such as a
+/// reference format mbx does not read, is asked of `git`, which is what a
+/// script would run. So is a repository the environment relocates: the
+/// script inherits those variables, and its `git` follows them.
+fn checkout_head() -> CheckoutHead {
+    let Ok(working_dir) = std::env::current_dir() else {
+        return CheckoutHead::Unreadable;
+    };
+    if GIT_LOCATION_ENV
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        return git_rev_parse_head(&working_dir);
+    }
+    let git_dir = match find_git_dir(&working_dir) {
+        Ok(git_dir) => git_dir,
+        Err(()) => return git_rev_parse_head(&working_dir),
+    };
+    let Some(git_dir) = git_dir else {
+        return CheckoutHead::Read(None);
+    };
+    match read_head_commit(&git_dir) {
+        Some(commit) => CheckoutHead::Read(Some(commit)),
+        None => git_rev_parse_head(&working_dir),
+    }
+}
+
+/// The variables that move where `git` finds a repository or its references,
+/// past what [`find_git_dir`] and [`read_head_commit`] model.
+const GIT_LOCATION_ENV: [&str; 5] = [
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_WORK_TREE",
+];
+
+/// The git directory of the nearest checkout enclosing `start`: a `.git`
+/// directory, or the one a linked worktree's `.git` file points at. `Err`
+/// for a `.git` file that names none.
+fn find_git_dir(start: &Path) -> std::result::Result<Option<PathBuf>, ()> {
+    for directory in start.ancestors() {
+        let dot_git = directory.join(".git");
+        let Ok(metadata) = std::fs::metadata(&dot_git) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            return Ok(Some(dot_git));
+        }
+        let contents = std::fs::read_to_string(&dot_git).map_err(|_| ())?;
+        let target = contents
+            .strip_prefix("gitdir:")
+            .map(str::trim)
+            .filter(|target| !target.is_empty())
+            .ok_or(())?;
+        return Ok(Some(directory.join(target)));
+    }
+    Ok(None)
+}
+
+/// The commit `git_dir`'s `HEAD` resolves to through loose or packed
+/// references, or `None` when these files do not settle it.
+fn read_head_commit(git_dir: &Path) -> Option<String> {
+    let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(common) => git_dir.join(common.trim()),
+        Err(_) => git_dir.to_path_buf(),
+    };
+    let mut value = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    // Follow a short chain of symbolic references, as git does.
+    for _ in 0..5 {
+        let trimmed = value.trim();
+        let Some(name) = trimmed.strip_prefix("ref:").map(str::trim) else {
+            return is_commit_id(trimmed).then(|| trimmed.to_ascii_lowercase());
+        };
+        if !name.starts_with("refs/") || name.split('/').any(|part| part == "..") {
+            return None;
+        }
+        value = match std::fs::read_to_string(common_dir.join(name)) {
+            Ok(value) => value,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return packed_reference(&common_dir, name);
+            }
+            Err(_) => return None,
+        };
+    }
+    None
+}
+
+/// The commit `packed-refs` records for `name`.
+fn packed_reference(common_dir: &Path, name: &str) -> Option<String> {
+    let packed = std::fs::read_to_string(common_dir.join("packed-refs")).ok()?;
+    packed.lines().find_map(|line| {
+        let (commit, reference) = line.split_once(' ')?;
+        (reference == name && is_commit_id(commit)).then(|| commit.to_ascii_lowercase())
+    })
+}
+
+/// A full SHA-1 or SHA-256 object id.
+fn is_commit_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Ask `git` for the commit, in the environment the script itself runs in.
+/// Its failing means there is no commit for a script to read either; only
+/// failing to start it leaves the commit unknown.
+fn git_rev_parse_head(working_dir: &Path) -> CheckoutHead {
+    let output = Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .current_dir(working_dir)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            let commit = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if is_commit_id(&commit) {
+                CheckoutHead::Read(Some(commit.to_ascii_lowercase()))
+            } else {
+                CheckoutHead::Unreadable
+            }
+        }
+        Ok(_) => CheckoutHead::Read(None),
+        Err(_) => CheckoutHead::Unreadable,
+    }
 }
 
 fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
@@ -2312,7 +2560,7 @@ mod tests {
 
     #[test]
     fn directives_are_deduplicated_and_both_cargo_spellings_are_accepted() {
-        let parsed = parse_prediction(b"cargo:rerun-if-changed=src/a.h\ncargo::rerun-if-changed=src/a.h\ncargo:rerun-if-env-changed=MODE\n").unwrap().unwrap();
+        let parsed = parse_prediction(b"cargo:rerun-if-changed=src/a.h\ncargo::rerun-if-changed=src/a.h\ncargo:rerun-if-env-changed=MODE\n", b"", None).unwrap().unwrap();
         assert!(!parsed.default_package);
         assert_eq!(parsed.inputs, ["src/a.h"]);
         assert_eq!(parsed.environment, ["MODE"]);
@@ -2431,10 +2679,12 @@ mod tests {
                     default_package: false,
                     embedded_roots: Vec::new(),
                     environment: Vec::new(),
+                    head: false,
                     inputs: vec![directory.path().join(name).to_string_lossy().into_owned()],
                     portable_out_dir: true,
                     version: 3,
                 },
+                &CheckoutHead::Read(None),
             )
             .unwrap()
             .is_some()
@@ -2728,7 +2978,7 @@ mod tests {
 
     #[test]
     fn no_declared_inputs_use_cargos_package_default() {
-        let parsed = parse_prediction(b"cargo:rustc-cfg=hello\n")
+        let parsed = parse_prediction(b"cargo:rustc-cfg=hello\n", b"", None)
             .unwrap()
             .unwrap();
         assert!(parsed.default_package);
@@ -2810,7 +3060,7 @@ mod tests {
         let stdout = format!("cargo:rustc-link-search=native={}\n", resolved.display());
 
         assert!(
-            parse_prediction_with_mappings(&stdout, &mappings)
+            parse_prediction_with_mappings(&stdout, &mappings, None)
                 .unwrap()
                 .is_none()
         );
@@ -2902,6 +3152,134 @@ mod tests {
     }
 
     #[test]
+    fn version_five_predictions_say_whether_the_key_names_the_commit() {
+        let payload = |head: &str, version: u8| {
+            format!(
+                r#"{{"default_package":false,"environment":[],{head}"inputs":["input.h"],"portable_out_dir":true,"version":{version}}}"#
+            )
+        };
+        let keyed = payload(r#""head":true,"#, 5);
+        let parsed = decode_prediction(&keyed).unwrap();
+        assert!(parsed.head);
+        assert_eq!(prediction_payload(&parsed).unwrap(), keyed);
+        assert!(!decode_prediction(&payload("", 5)).unwrap().head);
+        // Earlier versions never looked for the commit.
+        assert!(decode_prediction(&payload(r#""head":true,"#, 4)).is_err());
+
+        // Nor can their verdicts be trusted where a commit is checked out.
+        let commit = CheckoutHead::Read(Some("a".repeat(40)));
+        let none = CheckoutHead::Read(None);
+        let old = decode_prediction(&payload("", 4)).unwrap();
+        assert!(prediction_predates_commit_check(&old, &commit));
+        assert!(prediction_predates_commit_check(
+            &old,
+            &CheckoutHead::Unreadable
+        ));
+        assert!(!prediction_predates_commit_check(&old, &none));
+        let current = decode_prediction(&payload("", 5)).unwrap();
+        assert!(!prediction_predates_commit_check(&current, &commit));
+    }
+
+    #[test]
+    fn a_commit_is_found_in_full_or_abbreviated_in_either_case() {
+        let commit = "abc1234def5678abc1234def5678abc1234def56";
+        for text in [
+            format!("cargo:rustc-env=GIT_HASH={commit}"),
+            "const SHORT: &str = \"abc1234\";".to_owned(),
+            "v1.2.3-4-gabc1234def-dirty".to_owned(),
+            "ABC1234DEF5678".to_owned(),
+        ] {
+            assert!(embeds_commit(text.as_bytes(), commit), "{text}");
+        }
+        for text in ["abc123", "bc1234def5678", "abc1235", ""] {
+            assert!(!embeds_commit(text.as_bytes(), commit), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_commit_in_an_output_entry_s_name_counts_as_embedded() {
+        let commit = "abc1234def5678abc1234def5678abc1234def56";
+        let constant = |root: &Path, relative: &str| {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "constant\n").unwrap();
+        };
+        let searched = |root: &Path| search_output_tree(root, &[], Some(commit)).unwrap().1;
+
+        let plain = tempfile::tempdir().unwrap();
+        constant(plain.path(), "nested/stamp.json");
+        assert!(!searched(plain.path()));
+
+        let file = tempfile::tempdir().unwrap();
+        constant(file.path(), "abc1234def.json");
+        assert!(searched(file.path()));
+
+        let directory = tempfile::tempdir().unwrap();
+        constant(directory.path(), "abc1234/stamp.json");
+        assert!(searched(directory.path()));
+    }
+
+    #[test]
+    fn the_checked_out_commit_is_read_from_git_s_files() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let other = "89abcdef0123456789abcdef0123456789abcdef";
+        let root = tempfile::tempdir().unwrap();
+        let git_dir = root.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+
+        // A detached checkout, as CI makes.
+        std::fs::write(git_dir.join("HEAD"), format!("{commit}\n")).unwrap();
+        assert_eq!(read_head_commit(&git_dir).as_deref(), Some(commit));
+
+        // A branch, loose and then packed.
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(read_head_commit(&git_dir), None, "an unborn branch");
+        std::fs::write(
+            git_dir.join("packed-refs"),
+            format!("# pack-refs with: peeled fully-peeled sorted\n{other} refs/heads/main\n"),
+        )
+        .unwrap();
+        assert_eq!(read_head_commit(&git_dir).as_deref(), Some(other));
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit}\n")).unwrap();
+        assert_eq!(read_head_commit(&git_dir).as_deref(), Some(commit));
+
+        // A linked worktree: `.git` is a file naming its own git directory,
+        // whose branches live in the common directory.
+        let worktree_git = git_dir.join("worktrees/linked");
+        std::fs::create_dir_all(&worktree_git).unwrap();
+        std::fs::write(worktree_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(worktree_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let linked = root.path().join("linked/package");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(
+            root.path().join("linked/.git"),
+            format!("gitdir: {}\n", worktree_git.display()),
+        )
+        .unwrap();
+        let found = find_git_dir(&linked).unwrap().unwrap();
+        assert_eq!(found, worktree_git);
+        assert_eq!(read_head_commit(&found).as_deref(), Some(commit));
+
+        // A nested package finds the checkout above it, and a `.git` file
+        // naming nothing is not read as a checkout.
+        let nested = root.path().join("crates/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(find_git_dir(&nested).unwrap(), Some(git_dir.clone()));
+        std::fs::write(root.path().join("linked/.git"), "nonsense\n").unwrap();
+        assert!(find_git_dir(&linked).is_err());
+        let outside = tempfile::tempdir().unwrap();
+        // A temporary directory is not normally inside a checkout; only
+        // check the answer when it is not.
+        if !outside
+            .path()
+            .ancestors()
+            .any(|path| path.join(".git").exists())
+        {
+            assert_eq!(find_git_dir(outside.path()).unwrap(), None);
+        }
+    }
+
+    #[test]
     fn cargos_package_default_excludes_generated_and_vcs_trees() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("input"), "same").unwrap();
@@ -2923,7 +3301,7 @@ mod tests {
     fn an_empty_changed_path_bypasses_even_beside_other_inputs() {
         assert!(
             parse_prediction(
-                b"cargo:rerun-if-changed=input.h\ncargo:rerun-if-changed=\ncargo:rerun-if-env-changed=MODE\n"
+                b"cargo:rerun-if-changed=input.h\ncargo:rerun-if-changed=\ncargo:rerun-if-env-changed=MODE\n", b"", None
             )
             .unwrap()
             .is_none()
@@ -2938,7 +3316,7 @@ mod tests {
         let mappings = [PathMapping::new(&out_dir, "build_script_out_dir")];
 
         assert!(
-            parse_prediction_with_mappings(&directive, &mappings)
+            parse_prediction_with_mappings(&directive, &mappings, None)
                 .unwrap()
                 .is_none()
         );
@@ -2959,7 +3337,7 @@ mod tests {
             target.display()
         );
         assert!(
-            parse_prediction_with_mappings(&outside, &mappings)
+            parse_prediction_with_mappings(&outside, &mappings, None)
                 .unwrap()
                 .is_none()
         );
@@ -2968,7 +3346,7 @@ mod tests {
             target.display()
         );
         assert!(
-            parse_prediction_with_mappings(&outside_kind, &mappings)
+            parse_prediction_with_mappings(&outside_kind, &mappings, None)
                 .unwrap()
                 .is_none()
         );
@@ -2983,7 +3361,7 @@ mod tests {
         ] {
             let line = format!("cargo:{directive}\n");
             assert!(
-                parse_prediction_with_mappings(&line, &mappings)
+                parse_prediction_with_mappings(&line, &mappings, None)
                     .unwrap()
                     .is_none(),
                 "{directive} must bypass caching"
@@ -2994,7 +3372,7 @@ mod tests {
             out_dir.display()
         );
         assert!(
-            parse_prediction_with_mappings(&escaping, &mappings)
+            parse_prediction_with_mappings(&escaping, &mappings, None)
                 .unwrap()
                 .is_none()
         );
@@ -3009,7 +3387,7 @@ mod tests {
         ];
         let relative = "cargo:rustc-link-search=native=target/debug/gn_out/obj\n";
         assert!(
-            parse_prediction_with_mappings(relative, &relative_mappings)
+            parse_prediction_with_mappings(relative, &relative_mappings, None)
                 .unwrap()
                 .is_none()
         );
@@ -3019,25 +3397,25 @@ mod tests {
         ));
         let attached = "cargo:rustc-flags=-Ltarget/debug/gn_out/obj\n";
         assert!(
-            parse_prediction_with_mappings(attached, &relative_mappings)
+            parse_prediction_with_mappings(attached, &relative_mappings, None)
                 .unwrap()
                 .is_none()
         );
         let library = "cargo:rustc-flags=-l target\n";
         assert!(
-            parse_prediction_with_mappings(library, &relative_mappings)
+            parse_prediction_with_mappings(library, &relative_mappings, None)
                 .unwrap()
                 .is_some()
         );
         let nested = format!("cargo:rustc-link-search={}/sub/../lib\n", out_dir.display());
         assert!(
-            parse_prediction_with_mappings(&nested, &mappings)
+            parse_prediction_with_mappings(&nested, &mappings, None)
                 .unwrap()
                 .is_some()
         );
         let inside = format!("cargo:rustc-link-search={}/lib\n", out_dir.display());
         assert!(
-            parse_prediction_with_mappings(&inside, &mappings)
+            parse_prediction_with_mappings(&inside, &mappings, None)
                 .unwrap()
                 .is_some()
         );
