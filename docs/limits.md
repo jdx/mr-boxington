@@ -52,6 +52,26 @@ A script that declares an empty `rerun-if-changed` path, or one inside its own
 time. mbx keeps that contract: the script runs on every build and is recorded
 as a `build-script-always-rerun` bypass.
 
+Many scripts read the commit with `git rev-parse HEAD` without declaring git
+metadata as an input. Plain Cargo still reruns them in a fresh checkout, so
+mbx checks every run's output for the commit checked out around the package:
+the directives and stderr the script printed and the files it wrote to
+`OUT_DIR`, matching the full commit id or any abbreviation of at least seven
+characters. When the output contains it, the result is keyed on the commit,
+and a checkout of another commit runs the script again. A result produced
+with no commit checked out is keyed on that, too. Output that does not contain
+the commit is replayed across commits as before. If `HEAD` moves while a script
+runs, or cannot be read, the result is not stored (`build-script-head-moved`,
+`build-script-unreadable-head`). Results stored by earlier mbx versions are not
+replayed inside a git checkout until a run has checked them for the commit, so
+each such script runs once after upgrading.
+
+This does not cover output that depends on the checkout without naming the
+commit: a commit date or message alone, a `git describe` result made only of a
+tag name, a dirty-tree flag, an abbreviation shorter than seven characters, or
+the time of the build. Declare the git files such a script reads with
+`cargo:rerun-if-changed`, or turn off build-script caching for the workspace.
+
 Cached directives remap `OUT_DIR`, `CARGO_HOME`, and the package, workspace,
 and target roots to the restoring environment. Output trees that contain none
 of those paths can therefore cross target directories. An output file that

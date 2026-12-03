@@ -4586,6 +4586,157 @@ fn main() {
     );
 }
 
+/// How [`build_fresh_checkouts_of_two_commits`]'s script hands the commit to
+/// the program, if at all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CommitEmbedding {
+    /// The full commit id in a `cargo:rustc-env` directive.
+    Directive,
+    /// The abbreviated commit id in a source file written to `OUT_DIR`.
+    OutDirFile,
+    /// No commit: the script reads git but prints something that does not
+    /// depend on it.
+    Nothing,
+}
+
+/// Many build scripts run `git rev-parse HEAD` without declaring any git
+/// metadata as an input. In a fresh checkout Cargo runs such a script anyway,
+/// so a new commit reaches the binary. mbx must not replay the result from
+/// the previous commit's checkout at the same path.
+#[test]
+fn a_build_script_embedding_the_commit_follows_a_fresh_checkout_of_a_new_commit() {
+    build_fresh_checkouts_of_two_commits(CommitEmbedding::Directive);
+}
+
+/// The same, for an abbreviated commit the script writes into `OUT_DIR`.
+#[test]
+fn a_build_script_writing_the_short_commit_to_out_dir_follows_a_new_commit() {
+    build_fresh_checkouts_of_two_commits(CommitEmbedding::OutDirFile);
+}
+
+/// A script whose result does not carry the commit is still replayed across
+/// commits: reading git is not reason enough to run it again.
+#[test]
+fn a_build_script_that_does_not_embed_the_commit_is_replayed_across_commits() {
+    build_fresh_checkouts_of_two_commits(CommitEmbedding::Nothing);
+}
+
+/// Build commit A, then a fresh clone of its child B at the same path against
+/// the same store, as a CI job does, and check what the binary reports and
+/// how often the script ran.
+fn build_fresh_checkouts_of_two_commits(embedding: CommitEmbedding) {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let origin = root.path().join("origin");
+    std::fs::create_dir_all(origin.join("src")).unwrap();
+    std::fs::write(
+        origin.join("Cargo.toml"),
+        "[package]\nname = \"commit-hash-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let (emit, program) = match embedding {
+        CommitEmbedding::Directive => (
+            r#"println!("cargo:rustc-env=GIT_HASH={}", git(&["rev-parse", "HEAD"]));"#,
+            r#"fn main() { println!("{}", env!("GIT_HASH")); }"#,
+        ),
+        CommitEmbedding::OutDirFile => (
+            r#"let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let short = git(&["rev-parse", "--short=9", "HEAD"]);
+    std::fs::write(out.join("commit.rs"), format!("const COMMIT: &str = {short:?};\n")).unwrap();"#,
+            r#"include!(concat!(env!("OUT_DIR"), "/commit.rs"));
+fn main() { println!("{COMMIT}"); }"#,
+        ),
+        CommitEmbedding::Nothing => (
+            r#"let found = !git(&["rev-parse", "HEAD"]).is_empty();
+    println!("cargo:rustc-env=GIT_FOUND={found}");"#,
+            r#"fn main() { println!("{}", env!("GIT_FOUND")); }"#,
+        ),
+    };
+    std::fs::write(
+        origin.join("build.rs"),
+        format!(
+            r#"fn git(arguments: &[&str]) -> String {{
+    let output = std::process::Command::new("git").args(arguments).output().unwrap();
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}}
+
+fn main() {{
+    // Undeclared, so it is in no key: it only counts runs.
+    let log = std::env::var_os("RUN_LOG").unwrap();
+    let runs = std::fs::read_to_string(&log).unwrap_or_default();
+    std::fs::write(&log, format!("{{runs}}ran\n")).unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+    {emit}
+}}
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(origin.join("src/main.rs"), format!("{program}\n")).unwrap();
+    std::fs::write(origin.join(".gitignore"), "target\n").unwrap();
+    std::fs::write(origin.join("README"), "first\n").unwrap();
+    generate_lockfile(&origin);
+    fixture_git(&origin, &["init", "-q", "-b", "main"]);
+    fixture_git(&origin, &["add", "-A"]);
+    fixture_git(&origin, &["commit", "-q", "-m", "first"]);
+    let first = fixture_git(&origin, &["rev-parse", "HEAD"]);
+    // A change the script does not declare, so only the commit differs.
+    std::fs::write(origin.join("README"), "second\n").unwrap();
+    fixture_git(&origin, &["commit", "-q", "-am", "second"]);
+    let second = fixture_git(&origin, &["rev-parse", "HEAD"]);
+
+    let checkout = root.path().join("checkout");
+    let log = root.path().join("runs");
+    let settings = [("RUN_LOG", log.to_str().unwrap())];
+    for (name, commit) in [("first", &first), ("second", &second)] {
+        if checkout.exists() {
+            std::fs::remove_dir_all(&checkout).unwrap();
+        }
+        fixture_git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                "--no-checkout",
+                origin.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+            ],
+        );
+        fixture_git(&checkout, &["checkout", "-q", "--detach", commit]);
+        let (_, stderr) = build_with(
+            &checkout,
+            store.path(),
+            &reports.path().join(format!("{name}.json")),
+            &settings,
+        );
+        let run = Command::new(checkout.join(format!(
+            "target/debug/commit-hash-fixture{}",
+            std::env::consts::EXE_SUFFIX
+        )))
+        .output()
+        .unwrap();
+        assert!(run.status.success(), "{name}: {stderr}");
+        let expected = match embedding {
+            CommitEmbedding::Directive => commit.clone(),
+            CommitEmbedding::OutDirFile => commit[..9].to_owned(),
+            CommitEmbedding::Nothing => "true".to_owned(),
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            expected,
+            "{embedding:?} at the {name} commit: {stderr}"
+        );
+    }
+    let runs = std::fs::read_to_string(&log).unwrap().lines().count();
+    let expected_runs = if embedding == CommitEmbedding::Nothing {
+        1
+    } else {
+        2
+    };
+    assert_eq!(runs, expected_runs, "{embedding:?}: build-script runs");
+}
+
 /// An output that embeds only roots both checkouts share, here `CARGO_HOME`,
 /// is keyed on those roots rather than on the output directory, so a second
 /// checkout reuses it, unless that checkout's Cargo home differs. One that
