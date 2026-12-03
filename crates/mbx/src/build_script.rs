@@ -3328,7 +3328,8 @@ mod tests {
         git.env("GIT_CEILING_DIRECTORIES", root)
             .env("GIT_CONFIG_GLOBAL", configuration)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_COUNT", "0");
+            .env("GIT_CONFIG_COUNT", "0")
+            .env_remove("GIT_CONFIG_PARAMETERS");
         git
     }
 

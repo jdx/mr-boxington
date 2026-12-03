@@ -4745,11 +4745,13 @@ fn main() {{
         settings.push(("GIT_CEILING_DIRECTORIES", root.path().to_str().unwrap()));
         settings.push(("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"));
         // A `safe.directory` entry lifts the refusal, and CI runners carry
-        // one for every path, so the machine's configuration is left out.
+        // one for every path, so the machine's configuration is left out,
+        // along with any the test process inherited from a `git -c`.
         std::fs::write(&configuration, "").unwrap();
         settings.push(("GIT_CONFIG_GLOBAL", configuration.to_str().unwrap()));
         settings.push(("GIT_CONFIG_NOSYSTEM", "1"));
         settings.push(("GIT_CONFIG_COUNT", "0"));
+        settings.push(("GIT_CONFIG_PARAMETERS", ""));
     }
     for (name, commit) in [("first", &first), ("second", &second)] {
         if checkout.exists() {
