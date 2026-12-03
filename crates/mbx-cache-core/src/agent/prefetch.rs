@@ -34,9 +34,7 @@ fn prediction_priority(prediction: &ActionPrediction) -> u64 {
     if !matches!(prediction.adapter.as_str(), "rustc" | "cc") {
         return u64::MAX;
     }
-    let recorded_duration = serde_json::from_str::<CompilerTiming>(&prediction.payload)
-        .ok()
-        .and_then(|timing| timing.0);
+    let recorded_duration = recorded_compiler_duration(prediction);
     match (prediction.adapter.as_str(), recorded_duration) {
         ("rustc" | "cc", Some(duration)) => duration,
         ("rustc" | "cc", None) => 0,
@@ -45,6 +43,15 @@ fn prediction_priority(prediction: &ActionPrediction) -> u64 {
         // them ahead of the capped compiler tail.
         _ => u64::MAX,
     }
+}
+
+/// The compiler time an adapter recorded in a prediction's payload: a
+/// `compiler_duration_ns` number at the top level of a JSON object. An adapter
+/// that records none, or a payload that is not JSON, has none.
+pub(super) fn recorded_compiler_duration(prediction: &ActionPrediction) -> Option<u64> {
+    serde_json::from_str::<CompilerTiming>(&prediction.payload)
+        .ok()
+        .and_then(|timing| timing.0)
 }
 
 // Ranking only needs the timing field. The already-validated adapter payload

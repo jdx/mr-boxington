@@ -801,11 +801,17 @@ struct CcPathBinding {
 
 /// Normalized input names from the last successful execution of one modeled
 /// compile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Version 1 wrote `inputs` and `search_order_operands` as plain paths.
+/// Version 2 front-codes both on the wire (see
+/// [`mbx_cache_core::prefix_coding`]), because a C file's header list repeats
+/// the same few directories a hundred times and made these the largest records
+/// in a task manifest. The two versions mean the same thing, so either
+/// reads as [`PREDICTION_VERSION`], and a prediction re-recorded after a hit is
+/// written in the compact form.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CcInputPrediction {
     /// The output retained literal paths and requires a path-specific action key.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub path_specific: bool,
     /// Prediction schema version.
     pub version: u8,
@@ -815,25 +821,109 @@ pub struct CcInputPrediction {
     pub environment: Vec<String>,
     /// Compiler wall time from the successful invocation that produced this
     /// prediction. Zero means no timing hint was recorded.
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub compiler_duration_ns: u64,
     /// Source file name associated with the timing hint.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_name: String,
     /// Whether any input reads the include search order (`#include_next`,
     /// `..` operands). Recorded when two or more `-I` directories exist, so
     /// later key builds need not reread the headers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_order_dependent: Option<bool>,
     /// Digest of the file contents that answer was read from. The answer is
     /// used only while the files still hash to this.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_order_scanned: Option<String>,
     /// The sorted include operands looked up through the search path, recorded
     /// when `search_order_dependent` is `false`. A name that exists in two
     /// directories matters only if one of these asks for it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_order_operands: Option<Vec<String>>,
+}
+
+/// Current [`CcInputPrediction`] schema version.
+pub const PREDICTION_VERSION: u8 = 2;
+/// Version 1 predictions wrote their paths uncompressed.
+const PLAIN_INPUTS_VERSION: u8 = 1;
+/// Bound on a decoded input list, so a hostile chain of shared prefixes cannot
+/// turn a small payload into an unreasonable allocation.
+const MAX_DECODED_PREDICTION_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CcInputPredictionWire {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    path_specific: bool,
+    version: u8,
+    inputs: Vec<String>,
+    environment: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    compiler_duration_ns: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    source_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    search_order_dependent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    search_order_scanned: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    search_order_operands: Option<Vec<String>>,
+}
+
+impl Serialize for CcInputPrediction {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        CcInputPredictionWire {
+            path_specific: self.path_specific,
+            version: self.version,
+            inputs: if self.version == PREDICTION_VERSION {
+                mbx_cache_core::prefix_coding::compact_paths(&self.inputs)
+            } else {
+                self.inputs.clone()
+            },
+            environment: self.environment.clone(),
+            compiler_duration_ns: self.compiler_duration_ns,
+            source_name: self.source_name.clone(),
+            search_order_dependent: self.search_order_dependent,
+            search_order_scanned: self.search_order_scanned.clone(),
+            search_order_operands: match &self.search_order_operands {
+                Some(operands) if self.version == PREDICTION_VERSION => {
+                    Some(mbx_cache_core::prefix_coding::compact_paths(operands))
+                }
+                operands => operands.clone(),
+            },
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CcInputPrediction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = CcInputPredictionWire::deserialize(deserializer)?;
+        let expand = |paths: &[String]| {
+            mbx_cache_core::prefix_coding::expand_paths(paths, MAX_DECODED_PREDICTION_BYTES)
+                .map_err(serde::de::Error::custom)
+        };
+        let (version, inputs, search_order_operands) = match wire.version {
+            PLAIN_INPUTS_VERSION => (PREDICTION_VERSION, wire.inputs, wire.search_order_operands),
+            PREDICTION_VERSION => (
+                PREDICTION_VERSION,
+                expand(&wire.inputs)?,
+                wire.search_order_operands
+                    .as_deref()
+                    .map(expand)
+                    .transpose()?,
+            ),
+            // A future schema is kept as it was written, for `discover` to
+            // refuse.
+            other => (other, wire.inputs, wire.search_order_operands),
+        };
+        Ok(Self {
+            path_specific: wire.path_specific,
+            version,
+            inputs,
+            environment: wire.environment,
+            compiler_duration_ns: wire.compiler_duration_ns,
+            source_name: wire.source_name,
+            search_order_dependent: wire.search_order_dependent,
+            search_order_scanned: wire.search_order_scanned,
+            search_order_operands,
+        })
+    }
 }
 
 /// One digest over the contents of every file input, in a stable order.
@@ -1122,7 +1212,7 @@ impl CcInvocation {
         let scan = builder.search_order_scan();
         Ok(CcInputPrediction {
             path_specific: false,
-            version: 1,
+            version: PREDICTION_VERSION,
             inputs,
             environment: context.environment.keys().cloned().collect(),
             compiler_duration_ns,
@@ -1145,7 +1235,7 @@ impl CcInputPrediction {
         path_mappings: &[PathMapping],
         digests: &dyn FileDigestCache,
     ) -> Result<CcDiscoveredInputs, CcBypassReason> {
-        if self.version != 1 {
+        if self.version != PREDICTION_VERSION {
             return Err(CcBypassReason::UnsupportedPrediction);
         }
         if self.inputs.len() > MAX_PREDICTED_INPUTS || self.environment.len() > 4 * 1024 {

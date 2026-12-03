@@ -43,6 +43,7 @@ mod client;
 mod imds;
 mod local;
 mod path_mapping;
+pub mod prefix_coding;
 mod reachability;
 mod remote_http;
 mod remote_s3;
