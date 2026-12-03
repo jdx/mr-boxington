@@ -4603,6 +4603,8 @@ enum CommitEmbedding {
     /// The full commit id in a `cargo:rustc-env` directive, read from git's
     /// files as a library would, where `git` refuses the repository.
     DirectiveWhereGitRefuses,
+    /// The same, where `GIT_DIR` names a directory that is not a repository.
+    DirectiveWhereGitDirIsMissing,
 }
 
 /// Many build scripts run `git rev-parse HEAD` without declaring any git
@@ -4640,6 +4642,14 @@ fn a_build_script_that_does_not_embed_the_commit_is_replayed_across_commits() {
 #[test]
 fn a_build_script_reading_the_commit_where_git_refuses_follows_a_new_commit() {
     build_fresh_checkouts_of_two_commits(CommitEmbedding::DirectiveWhereGitRefuses);
+}
+
+/// `GIT_DIR` naming a directory that is not a repository stops `git`, but not
+/// a script that reads the checkout it runs in. mbx must not take what `git`
+/// says of that directory for the checkout having no commit.
+#[test]
+fn a_build_script_reading_the_commit_past_a_missing_git_dir_follows_a_new_commit() {
+    build_fresh_checkouts_of_two_commits(CommitEmbedding::DirectiveWhereGitDirIsMissing);
 }
 
 /// Build commit A, then a fresh clone of its child B at the same path against
@@ -4693,7 +4703,8 @@ fn main() { println!("{COMMIT}"); }"#,
     println!("cargo:rustc-env=GIT_FOUND={found}");"#,
             r#"fn main() { println!("{}", env!("GIT_FOUND")); }"#,
         ),
-        CommitEmbedding::DirectiveWhereGitRefuses => (
+        CommitEmbedding::DirectiveWhereGitRefuses
+        | CommitEmbedding::DirectiveWhereGitDirIsMissing => (
             // The checkout is detached, so `HEAD` holds the commit itself.
             r#"assert!(git(&["rev-parse", "HEAD"]).is_empty(), "git read the repository");
     let head = std::fs::read_to_string(".git/HEAD").unwrap();
@@ -4753,6 +4764,10 @@ fn main() {{
         settings.push(("GIT_CONFIG_COUNT", "0"));
         settings.push(("GIT_CONFIG_PARAMETERS", ""));
     }
+    let missing = root.path().join("missing");
+    if embedding == CommitEmbedding::DirectiveWhereGitDirIsMissing {
+        settings.push(("GIT_DIR", missing.to_str().unwrap()));
+    }
     for (name, commit) in [("first", &first), ("second", &second)] {
         if checkout.exists() {
             std::fs::remove_dir_all(&checkout).unwrap();
@@ -4782,9 +4797,9 @@ fn main() {{
         .unwrap();
         assert!(run.status.success(), "{name}: {stderr}");
         let expected = match embedding {
-            CommitEmbedding::Directive | CommitEmbedding::DirectiveWhereGitRefuses => {
-                commit.clone()
-            }
+            CommitEmbedding::Directive
+            | CommitEmbedding::DirectiveWhereGitRefuses
+            | CommitEmbedding::DirectiveWhereGitDirIsMissing => commit.clone(),
             CommitEmbedding::OutDirFile | CommitEmbedding::OutDirName => commit[..9].to_owned(),
             CommitEmbedding::Nothing => "true".to_owned(),
         };

@@ -1808,7 +1808,8 @@ enum CheckoutHead {
 /// reference format mbx does not read, is asked of `git`, which is what a
 /// script would run. So is a repository the environment relocates: the
 /// script inherits those variables, and its `git` follows them. When `git`
-/// cannot answer either, the commit is [`CheckoutHead::Unreadable`].
+/// cannot answer either, or `GIT_DIR` sends it past a checkout on disk to a
+/// place with no commit, the commit is [`CheckoutHead::Unreadable`].
 fn checkout_head() -> CheckoutHead {
     let Ok(working_dir) = std::env::current_dir() else {
         return CheckoutHead::Unreadable;
@@ -1817,7 +1818,13 @@ fn checkout_head() -> CheckoutHead {
         .iter()
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
     {
-        return git_rev_parse_head(&working_dir);
+        let told = git_rev_parse_head(&working_dir);
+        let named = std::env::var_os("GIT_DIR").is_some_and(|value| !value.is_empty());
+        return if named {
+            head_where_git_dir_is_named(told, &working_dir)
+        } else {
+            told
+        };
     }
     let git_dir = match find_git_dir(&working_dir) {
         Ok(git_dir) => git_dir,
@@ -1829,6 +1836,21 @@ fn checkout_head() -> CheckoutHead {
     match read_head_commit(&git_dir) {
         Some(commit) => CheckoutHead::Read(Some(commit)),
         None => git_rev_parse_head(&working_dir),
+    }
+}
+
+/// What `git` answered where `GIT_DIR` names the repository, set against the
+/// checkout on disk.
+///
+/// `GIT_DIR` keeps `git` from searching, so its finding no commit there says
+/// nothing of a checkout around `working_dir`. A script that reads git's
+/// files itself, or through a library that does not follow the variable,
+/// still reads that checkout's commit, so the commit is unknown.
+fn head_where_git_dir_is_named(told: CheckoutHead, working_dir: &Path) -> CheckoutHead {
+    if told == CheckoutHead::Read(None) && find_git_dir(working_dir) != Ok(None) {
+        CheckoutHead::Unreadable
+    } else {
+        told
     }
 }
 
@@ -3398,6 +3420,45 @@ mod tests {
             rev_parse_head(fixture_git(root, &repository)),
             CheckoutHead::Read(Some(commit))
         );
+    }
+
+    /// `GIT_DIR` naming a place with no commit does not hide a checkout on
+    /// disk from a script that reads git's files itself.
+    #[test]
+    fn a_git_dir_without_a_commit_does_not_speak_for_a_checkout_on_disk() {
+        let commit = CheckoutHead::Read(Some("a".repeat(40)));
+        let none = CheckoutHead::Read(None);
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("checkout/crates/package");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir(root.path().join("checkout/.git")).unwrap();
+        assert_eq!(
+            head_where_git_dir_is_named(none.clone(), &package),
+            CheckoutHead::Unreadable
+        );
+        assert_eq!(
+            head_where_git_dir_is_named(commit.clone(), &package),
+            commit
+        );
+        assert_eq!(
+            head_where_git_dir_is_named(CheckoutHead::Unreadable, &package),
+            CheckoutHead::Unreadable
+        );
+
+        // With no checkout on disk there is no commit for anything to read.
+        // A temporary directory is not normally inside one; only check the
+        // answer when it is not.
+        let outside = tempfile::tempdir().unwrap();
+        if !outside
+            .path()
+            .ancestors()
+            .any(|path| path.join(".git").exists())
+        {
+            assert_eq!(
+                head_where_git_dir_is_named(none.clone(), outside.path()),
+                none
+            );
+        }
     }
 
     /// A script reading the repository through a library is not bound by
