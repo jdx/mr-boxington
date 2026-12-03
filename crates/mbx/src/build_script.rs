@@ -1794,7 +1794,10 @@ enum CheckoutHead {
     /// The commit id, or `None` outside a repository or on a branch with no
     /// commit yet.
     Read(Option<String>),
-    /// A repository whose `HEAD` neither mbx nor `git` could resolve.
+    /// A commit that may be there but could not be read: mbx's own read of
+    /// git's files did not settle it, and `git` could not be run or failed
+    /// for a reason other than finding no repository or no commit. A script
+    /// may still read the commit another way, so its result is not stored.
     Unreadable,
 }
 
@@ -1804,7 +1807,8 @@ enum CheckoutHead {
 /// the cost of a few small reads. Anything they cannot settle, such as a
 /// reference format mbx does not read, is asked of `git`, which is what a
 /// script would run. So is a repository the environment relocates: the
-/// script inherits those variables, and its `git` follows them.
+/// script inherits those variables, and its `git` follows them. When `git`
+/// cannot answer either, the commit is [`CheckoutHead::Unreadable`].
 fn checkout_head() -> CheckoutHead {
     let Ok(working_dir) = std::env::current_dir() else {
         return CheckoutHead::Unreadable;
@@ -1904,14 +1908,27 @@ fn is_commit_id(value: &str) -> bool {
 }
 
 /// Ask `git` for the commit, in the environment the script itself runs in.
-/// Its failing means there is no commit for a script to read either; only
-/// failing to start it leaves the commit unknown.
+///
+/// There is no commit for a script to read when `git` finds no repository,
+/// or finds one whose `HEAD` names no commit. Every other failure leaves the
+/// commit unknown: `git` refusing a repository another user owns, or one
+/// whose format or configuration it rejects, does not stop a script that
+/// reads the repository through a library from finding the commit. So does
+/// failing to start `git` at all.
 fn git_rev_parse_head(working_dir: &Path) -> CheckoutHead {
-    let output = Command::new("git")
+    let mut git = Command::new("git");
+    git.current_dir(working_dir);
+    rev_parse_head(git)
+}
+
+/// Run `git`, already given its working directory and environment, for the
+/// commit `HEAD` names.
+fn rev_parse_head(mut git: Command) -> CheckoutHead {
+    let output = git
         .args(["rev-parse", "--verify", "--quiet", "HEAD"])
-        .current_dir(working_dir)
+        // A failure is told apart by its message, which git translates.
+        .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
         .output();
     match output {
         Ok(output) if output.status.success() => {
@@ -1922,9 +1939,27 @@ fn git_rev_parse_head(working_dir: &Path) -> CheckoutHead {
                 CheckoutHead::Unreadable
             }
         }
-        Ok(_) => CheckoutHead::Read(None),
-        Err(_) => CheckoutHead::Unreadable,
+        // `--verify --quiet` exits 1 in silence when the repository is there
+        // and `HEAD` resolves to nothing, as on a branch with no commit yet.
+        Ok(output) if output.status.code() == Some(1) => CheckoutHead::Read(None),
+        Ok(output) if git_found_no_repository(&output.stderr) => CheckoutHead::Read(None),
+        Ok(_) | Err(_) => CheckoutHead::Unreadable,
     }
+}
+
+/// Whether `stderr` holds git's fatal error for finding no repository.
+///
+/// Git exits 128 for every fatal error, so only the message separates this
+/// one from the others. All of its forms start alike, whether git searched
+/// the parent directories, stopped at a filesystem boundary, or was given a
+/// `GIT_DIR` or a `.git` file naming a directory that is not a repository.
+/// Git before 2.17 capitalised the first word.
+fn git_found_no_repository(stderr: &[u8]) -> bool {
+    const NO_REPOSITORY: &[u8] = b"fatal: not a git repository";
+    stderr.split(|byte| *byte == b'\n').any(|line| {
+        line.get(..NO_REPOSITORY.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(NO_REPOSITORY))
+    })
 }
 
 fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
@@ -3276,6 +3311,172 @@ mod tests {
             .any(|path| path.join(".git").exists())
         {
             assert_eq!(find_git_dir(outside.path()).unwrap(), None);
+        }
+    }
+
+    /// `git` run in `directory` under `root`, seeing no repository above
+    /// `root`, none the test process was pointed at, and no configuration
+    /// but the repository's own.
+    fn fixture_git(root: &Path, directory: &Path) -> Command {
+        let configuration = root.join("gitconfig");
+        std::fs::write(&configuration, "").unwrap();
+        let mut git = Command::new("git");
+        git.current_dir(directory);
+        for name in GIT_LOCATION_ENV {
+            git.env_remove(name);
+        }
+        git.env("GIT_CEILING_DIRECTORIES", root)
+            .env("GIT_CONFIG_GLOBAL", configuration)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        git
+    }
+
+    /// Run `git` in a fixture and return what it printed.
+    fn run_fixture_git(root: &Path, directory: &Path, arguments: &[&str]) -> String {
+        let output = fixture_git(root, directory)
+            .args([
+                "-c",
+                "user.name=mbx",
+                "-c",
+                "user.email=mbx@example.invalid",
+            ])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {arguments:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    /// A repository under `root` with one commit, and that commit's id.
+    fn committed_repository(root: &Path, name: &str) -> (PathBuf, String) {
+        let repository = root.join(name);
+        std::fs::create_dir(&repository).unwrap();
+        run_fixture_git(root, &repository, &["init", "--quiet"]);
+        run_fixture_git(
+            root,
+            &repository,
+            &["commit", "--quiet", "--allow-empty", "--message", "first"],
+        );
+        let commit = run_fixture_git(root, &repository, &["rev-parse", "HEAD"]);
+        (repository, commit)
+    }
+
+    #[test]
+    fn git_finding_no_repository_or_no_commit_reads_as_no_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+
+        let plain = root.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(
+            rev_parse_head(fixture_git(root, &plain)),
+            CheckoutHead::Read(None),
+            "no repository"
+        );
+
+        let mut relocated = fixture_git(root, &plain);
+        relocated.env("GIT_DIR", root.join("missing"));
+        assert_eq!(
+            rev_parse_head(relocated),
+            CheckoutHead::Read(None),
+            "a GIT_DIR that is not a repository"
+        );
+
+        let unborn = root.join("unborn");
+        std::fs::create_dir(&unborn).unwrap();
+        run_fixture_git(root, &unborn, &["init", "--quiet"]);
+        assert_eq!(
+            rev_parse_head(fixture_git(root, &unborn)),
+            CheckoutHead::Read(None),
+            "a branch with no commit yet"
+        );
+
+        let (repository, commit) = committed_repository(root, "committed");
+        assert_eq!(
+            rev_parse_head(fixture_git(root, &repository)),
+            CheckoutHead::Read(Some(commit))
+        );
+    }
+
+    /// A script reading the repository through a library is not bound by
+    /// what stops `git`, so these failures must not read as "no commit".
+    #[test]
+    fn git_failing_on_a_repository_leaves_the_commit_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+
+        // The refusal `safe.directory` lifts, as in a container that mounts
+        // a checkout made by another user. Git 2.35.3 and later have the
+        // switch that stands in for the other user.
+        let (owned_by_another, _) = committed_repository(root, "owned-by-another");
+        let mut git = fixture_git(root, &owned_by_another);
+        git.env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+        assert_eq!(
+            rev_parse_head(git),
+            CheckoutHead::Unreadable,
+            "a repository git treats as another user's"
+        );
+
+        let (unsupported, _) = committed_repository(root, "unsupported");
+        run_fixture_git(
+            root,
+            &unsupported,
+            &["config", "core.repositoryformatversion", "99"],
+        );
+        assert_eq!(
+            rev_parse_head(fixture_git(root, &unsupported)),
+            CheckoutHead::Unreadable,
+            "a repository format git does not support"
+        );
+
+        let (misconfigured, _) = committed_repository(root, "misconfigured");
+        std::fs::write(misconfigured.join(".git/config"), "[core\n").unwrap();
+        assert_eq!(
+            rev_parse_head(fixture_git(root, &misconfigured)),
+            CheckoutHead::Unreadable,
+            "a repository whose configuration git cannot parse"
+        );
+
+        let mut missing = Command::new(root.join("no-such-git"));
+        missing.current_dir(root);
+        assert_eq!(
+            rev_parse_head(missing),
+            CheckoutHead::Unreadable,
+            "git cannot be started"
+        );
+    }
+
+    #[test]
+    fn only_git_s_no_repository_error_is_recognised() {
+        for no_repository in [
+            "fatal: not a git repository (or any of the parent directories): .git\n",
+            "fatal: not a git repository: '/work/missing'\n",
+            "fatal: not a git repository: /work/missing\n",
+            "fatal: not a git repository (or any parent up to mount point /)\n\
+             Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n",
+            // Git before 2.17.
+            "fatal: Not a git repository (or any of the parent directories): .git\n",
+            "warning: unable to access '/root/.gitconfig': Permission denied\n\
+             fatal: not a git repository (or any of the parent directories): .git\r\n",
+        ] {
+            assert!(
+                git_found_no_repository(no_repository.as_bytes()),
+                "{no_repository}"
+            );
+        }
+        for other in [
+            "",
+            "fatal: detected dubious ownership in repository at '/work'\n\
+             To add an exception for this directory, call:\n\n\
+             \tgit config --global --add safe.directory /work\n",
+            // Git 2.35.2 to 2.37.
+            "fatal: unsafe repository ('/work' is owned by someone else)\n",
+            "fatal: cannot use bare repository '/work' (safe.bareRepository is 'explicit')\n",
+            "fatal: Expected git repo version <= 1, found 99\n",
+            "fatal: bad config line 1 in file .git/config\n",
+            "fatal: detected dubious ownership in repository at '/not a git repository'\n",
+        ] {
+            assert!(!git_found_no_repository(other.as_bytes()), "{other}");
         }
     }
 
