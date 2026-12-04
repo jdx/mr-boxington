@@ -34,6 +34,9 @@ cc  c++  gcc  g++  clang  clang++
 
 On Windows it wraps `cl.exe` instead.
 
+A `clang-cl` link that points at the `clang` shim, as cargo-xwin creates, runs
+`clang` in its `cl.exe` mode. Those compilations are not cached.
+
 When the build tool calls one of those names, mbx checks the cache first. On a
 hit, it restores the object file. On a miss, it runs the compiler that would
 normally have been found on `PATH` and saves the result.
