@@ -148,9 +148,51 @@ pub struct DiscoveredInputs {
     /// not because dep-info or the invocation named them. They belong in a
     /// shared action key, but they are not the crate's own sources.
     native_only: BTreeSet<PathBuf>,
-    /// Directory aliases traversed while collecting native inputs. Their own
-    /// timestamps guard retargets during compilation, even with old leaves.
-    native_aliases: BTreeSet<PathBuf>,
+    /// What collecting native inputs traversed. Its timestamps guard changes
+    /// made during compilation that leave only old files behind.
+    native_walk: NativeWalk,
+}
+
+/// The directories and directory aliases a native search walk went through.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct NativeWalk {
+    aliases: BTreeSet<PathBuf>,
+    /// Every directory listed, under the name it was searched by. An entry
+    /// renamed into or removed from one changes its modification time, which
+    /// nothing about the entries found afterwards need show.
+    directories: BTreeSet<PathBuf>,
+}
+
+impl NativeWalk {
+    pub(super) fn extend(&mut self, other: Self) {
+        self.aliases.extend(other.aliases);
+        self.directories.extend(other.directories);
+    }
+
+    fn verify_not_modified_since(&self, started_at: SystemTime) -> Result<(), BypassReason> {
+        // Aliases first, so a retarget is reported by the name that moved
+        // rather than by the directory holding it.
+        let aliases = self
+            .aliases
+            .iter()
+            .map(|path| (path, std::fs::symlink_metadata(path)));
+        let directories = self
+            .directories
+            .iter()
+            .map(|path| (path, std::fs::metadata(path)));
+        for (path, metadata) in aliases.chain(directories) {
+            let modified = metadata
+                .and_then(|metadata| metadata.modified())
+                .map_err(|error| BypassReason::InputRead {
+                    path: path.clone(),
+                    message: error.to_string(),
+                })?;
+            if modified >= started_at {
+                return Err(BypassReason::InputModifiedDuringCompilation(path.clone()));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl DiscoveredInputs {
@@ -274,7 +316,7 @@ impl DiscoveredInputs {
             environment,
             identities,
             native_only: BTreeSet::new(),
-            native_aliases: BTreeSet::new(),
+            native_walk: NativeWalk::default(),
         })
     }
 
@@ -284,8 +326,8 @@ impl DiscoveredInputs {
         self
     }
 
-    pub(crate) fn with_native_aliases(mut self, aliases: BTreeSet<PathBuf>) -> Self {
-        self.native_aliases = aliases;
+    pub(super) fn with_native_walk(mut self, walk: NativeWalk) -> Self {
+        self.native_walk = walk;
         self
     }
 
@@ -337,17 +379,7 @@ impl DiscoveredInputs {
         // content change to a later input.
         let mut metadata_changed = None;
         if let Some(started_at) = started_at {
-            for alias in &self.native_aliases {
-                let modified = std::fs::symlink_metadata(alias)
-                    .and_then(|metadata| metadata.modified())
-                    .map_err(|error| BypassReason::InputRead {
-                        path: alias.clone(),
-                        message: error.to_string(),
-                    })?;
-                if modified >= started_at {
-                    return Err(BypassReason::InputModifiedDuringCompilation(alias.clone()));
-                }
-            }
+            self.native_walk.verify_not_modified_since(started_at)?;
         }
         for input in &self.inputs {
             if let Some(previous) = before.get(&input.path)
@@ -581,7 +613,7 @@ impl RustcInvocation {
         let admitted_roots = native_input_roots(&working_dir, path_mappings.unwrap_or_default());
         let mut native_bytes = 0_u64;
         let mut counted = BTreeSet::new();
-        let mut native_aliases = BTreeSet::new();
+        let mut native_walk = NativeWalk::default();
         for argument in &self.arguments {
             if path_mappings.is_some()
                 && let Argument::SearchPath { kind, path } = argument
@@ -592,7 +624,7 @@ impl RustcInvocation {
                 } else {
                     working_dir.join(path)
                 };
-                native_aliases.extend(collect_native_directory(
+                native_walk.extend(collect_native_directory(
                     &directory,
                     &admitted_roots,
                     &mut paths,
@@ -623,7 +655,7 @@ impl RustcInvocation {
             digests,
         )?
         .with_native_only(native_only)
-        .with_native_aliases(native_aliases))
+        .with_native_walk(native_walk))
     }
 }
 
@@ -648,7 +680,7 @@ pub(super) fn collect_native_directory(
     paths: &mut BTreeSet<PathBuf>,
     native_bytes: &mut u64,
     counted: &mut BTreeSet<PathBuf>,
-) -> Result<BTreeSet<PathBuf>, BypassReason> {
+) -> Result<NativeWalk, BypassReason> {
     let directory = normalize_components(directory);
     if !admitted_roots
         .iter()
@@ -659,7 +691,9 @@ pub(super) fn collect_native_directory(
 
     let canonical_root = match directory.canonicalize() {
         Ok(root) => root,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(NativeWalk::default());
+        }
         Err(error) => {
             return Err(BypassReason::InputRead {
                 path: directory,
@@ -669,7 +703,7 @@ pub(super) fn collect_native_directory(
     };
     let mut pending = vec![(directory, vec![canonical_root.clone()])];
     let mut directories = 0;
-    let mut native_aliases = BTreeSet::new();
+    let mut walk = NativeWalk::default();
     while let Some((directory, aliases)) = pending.pop() {
         directories += 1;
         if directories > MAX_PREDICTED_INPUTS {
@@ -685,6 +719,7 @@ pub(super) fn collect_native_directory(
                 });
             }
         };
+        walk.directories.insert(directory.clone());
         for entry in entries {
             let entry = entry.map_err(|error| BypassReason::InputRead {
                 path: directory.clone(),
@@ -725,7 +760,7 @@ pub(super) fn collect_native_directory(
                         if !is_linker_irrelevant_directory(&path) {
                             let mut aliases = aliases.clone();
                             aliases.push(resolved);
-                            native_aliases.insert(path.clone());
+                            walk.aliases.insert(path.clone());
                             pending.push((path, aliases));
                         }
                         continue;
@@ -757,7 +792,7 @@ pub(super) fn collect_native_directory(
             }
         }
     }
-    Ok(native_aliases)
+    Ok(walk)
 }
 
 /// Directories that build scripts leave beside libraries but that a linker
@@ -1979,6 +2014,52 @@ mod tests {
         discovered
             .verify_not_modified_since(SystemTime::now() + std::time::Duration::from_secs(1))
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_directory_alias_replaced_or_removed_during_compilation_is_not_published() {
+        use std::os::unix::fs::symlink;
+        for change in ["replace", "remove"] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let source = root.join("lib.rs");
+            let native = root.join("native");
+            std::fs::write(&source, "pub fn value() {}\n").unwrap();
+            for version in ["first", "second"] {
+                std::fs::create_dir_all(native.join(version)).unwrap();
+                std::fs::write(native.join(version).join("libwidget.a"), version).unwrap();
+            }
+            let alias = native.join("current");
+            symlink("first", &alias).unwrap();
+            // Made before the compilation starts, so renaming it over the
+            // alias leaves no timestamp on the link that postdates the start.
+            let older = root.join("older");
+            symlink("second", &older).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let started_at = SystemTime::now();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            match change {
+                "replace" => std::fs::rename(&older, &alias).unwrap(),
+                _ => std::fs::remove_file(&alias).unwrap(),
+            }
+            let discovered = library_with_native_search(&source, &native)
+                .discover_inputs_with_mappings(
+                    &RustcDepInfo {
+                        files: vec![source],
+                        environment: BTreeMap::new(),
+                    },
+                    root,
+                    &[PathMapping::new(root, "workspace")],
+                    &mbx_cache_core::NoFileDigestCache,
+                )
+                .unwrap();
+            assert_eq!(
+                discovered.verify_not_modified_since(started_at),
+                Err(BypassReason::InputModifiedDuringCompilation(native)),
+                "{change}"
+            );
+        }
     }
 
     #[cfg(unix)]

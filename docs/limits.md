@@ -264,8 +264,9 @@ aliases within that tree are walked under their searched names, so retargeting
 an alias changes the key even when both destinations already existed. Cycles,
 chains exceeding 63 directory aliases, dangling links, and links escaping the
 searched tree still bypass. The search root itself may be a symlink, such as a
-Homebrew `opt` path. Directory expansion is bounded as well as file count and
-bytes. Installation paths
+Homebrew `opt` path. A result is not published if an entry was added to,
+removed from, or renamed within a searched directory during compilation.
+Directory expansion is bounded as well as file count and bytes. Installation paths
 remain part of the key, so different installations do not share artifacts just
 because their files match.
 
