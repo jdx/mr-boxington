@@ -351,6 +351,7 @@ fn the_first_run_notice_states_the_resolved_caps() {
         target_max_bytes: Some(25 * 1024 * 1024 * 1024),
         target_max_age: Some(std::time::Duration::from_secs(30 * 86_400)),
         target_max_executable_builds: None,
+        target_prune_outdated_dependencies: true,
         incremental_max_bytes: Some(20 * 1024 * 1024 * 1024),
         incremental_max_age: Some(std::time::Duration::from_secs(30 * 86_400)),
         events_max_age: Some(std::time::Duration::from_secs(7 * 86_400)),
@@ -380,6 +381,7 @@ fn the_first_run_notice_omits_limits_that_are_off() {
     let retention = RetentionSettings {
         target_max_bytes: None,
         target_max_executable_builds: None,
+        target_prune_outdated_dependencies: true,
         target_max_age: None,
         incremental_max_bytes: None,
         incremental_max_age: None,
@@ -1311,4 +1313,66 @@ fn configured_build_targets_follow_cargo_install_configuration() {
     );
     // A registry install reads only `CARGO_HOME`, not the caller's checkout.
     assert!(targets(&["install", "ripgrep"]).is_empty());
+}
+
+#[test]
+fn an_alias_that_names_another_workspace_or_target_moves_the_build() {
+    let arguments = |line: &str| {
+        line.split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    for expanded in [
+        "check --target-dir elsewhere",
+        "check --target-dir=elsewhere",
+        "build --manifest-path ../other/Cargo.toml",
+        "-C ../other build",
+        "build --config build.target-dir='elsewhere'",
+    ] {
+        assert!(
+            moves_the_build(&arguments("alias"), &arguments(expanded)),
+            "{expanded}"
+        );
+    }
+    assert!(!moves_the_build(
+        &arguments("nt"),
+        &arguments("nextest run")
+    ));
+    // Typed options were already part of resolving where the build goes, and
+    // a program's own arguments are not Cargo's.
+    let typed = arguments("build --manifest-path app/Cargo.toml");
+    assert!(!moves_the_build(&typed, &typed));
+    assert!(!moves_the_build(
+        &arguments("r"),
+        &arguments("run -- --config app.toml")
+    ));
+}
+
+#[test]
+fn nextest_compiles_only_when_it_builds_the_tests_it_uses() {
+    let compiles = |arguments: &str| {
+        super::cargo::compiles(&arguments.split(' ').map(str::to_string).collect::<Vec<_>>())
+    };
+    for builds in [
+        "nextest run",
+        "nextest --color always r",
+        "nextest list",
+        "nextest archive --archive-file tests.tar.zst",
+        "nextest run -- --archive-file",
+    ] {
+        assert!(compiles(builds), "{builds}");
+    }
+    for reuses_or_builds_nothing in [
+        "nextest run --archive-file tests.tar.zst",
+        "nextest run --archive-file=tests.tar.zst",
+        "nextest list --binaries-metadata binaries.json",
+        "nextest show-config test-groups",
+        "nextest store list",
+        "nextest self update",
+    ] {
+        assert!(
+            !compiles(reuses_or_builds_nothing),
+            "{reuses_or_builds_nothing}"
+        );
+    }
 }

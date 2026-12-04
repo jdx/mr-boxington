@@ -26,8 +26,12 @@
 //! each copy can run to hundreds of megabytes. Of the units that build the same
 //! executable, `target.max_executable_builds` keeps the newest, and the older ones
 //! go once no build has used them for a day.
+//!
+//! So do units of dependency versions the lockfile no longer lists, and the
+//! units built against them; [`crate::target_outdated`] says which those are.
 
 use crate::disk_usage::{Ledger, Removal, remove_tree_counting_with_keys};
+use crate::target_outdated::LockedPackages;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -37,10 +41,10 @@ use std::time::{Duration, SystemTime};
 const REMOVAL_PREFIX: &str = ".mbx-removing-";
 /// `relatime` refreshes an access time once it is a day old.
 const ACCESS_TIME_SLACK: Duration = Duration::from_secs(24 * 60 * 60);
-/// How long an executable a newer build replaced stays, so a checkout that
-/// switches between two feature sets or branches during a day rebuilds
-/// neither.
-const SUPERSEDED_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long an executable a newer build replaced, or a unit of a replaced
+/// dependency version, stays, so a checkout that switches between two feature
+/// sets, lockfiles, or branches during a day rebuilds neither.
+pub(crate) const SUPERSEDED_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct UnitOutcome {
@@ -91,8 +95,9 @@ impl UnitLimits {
     }
 }
 
-/// Remove the units in the supplied Cargo profiles that `limits` select. The
-/// caller supplies exactly the profiles it locked.
+/// Remove the units in the supplied Cargo profiles that `limits` select, and,
+/// given the packages of the lockfile the view was last built with, those it
+/// left behind. The caller supplies exactly the profiles it locked.
 ///
 /// The caller holds Cargo's locks for these profiles, so no build reads a unit while
 /// it goes. A dry run reports what would be removed and touches nothing on
@@ -101,6 +106,7 @@ impl UnitLimits {
 pub(crate) fn prune(
     profiles: &[PathBuf],
     limits: UnitLimits,
+    locked: Option<&LockedPackages>,
     now: SystemTime,
     dry_run: bool,
     ledger: &mut Ledger,
@@ -111,7 +117,8 @@ pub(crate) fn prune(
     let superseded = limits
         .max_executable_builds
         .and_then(|keep| Some((keep, cutoff(SUPERSEDED_GRACE)?)));
-    if unused_since.is_none() && superseded.is_none() {
+    let replaced = locked.and_then(|locked| Some((locked, cutoff(SUPERSEDED_GRACE)?)));
+    if unused_since.is_none() && superseded.is_none() && replaced.is_none() {
         return outcome;
     }
     for profile in profiles {
@@ -123,7 +130,7 @@ pub(crate) fn prune(
         outcome
             .removal
             .add(remove_abandoned_removals(profile, dry_run, ledger));
-        let (units, doomed) = unused(profile, unused_since, superseded);
+        let (units, doomed) = unused(profile, unused_since, superseded, replaced);
         if doomed.is_empty() {
             continue;
         }
@@ -377,14 +384,22 @@ pub(crate) fn profiles(view: &Path) -> Vec<PathBuf> {
 ///
 /// `cutoff` selects units no build has used since then. `superseded` keeps
 /// the given number of the most recently used units of each executable and
-/// selects the others no build has used since its time.
+/// selects the others no build has used since its time. `replaced` selects the
+/// units a lockfile left behind that no build has used since its time.
 fn unused(
     profile: &Path,
     cutoff: Option<SystemTime>,
     superseded: Option<(usize, SystemTime)>,
+    replaced: Option<(&LockedPackages, SystemTime)>,
 ) -> (u64, Vec<PathBuf>) {
-    let mut units = 0;
-    let mut doomed = Vec::new();
+    let mut doomed = replaced
+        .map(|(locked, cutoff)| crate::target_outdated::units(profile, locked, cutoff))
+        .unwrap_or_default();
+    let mut units = doomed.len() as u64;
+    let outdated = doomed
+        .iter()
+        .cloned()
+        .collect::<std::collections::HashSet<_>>();
     if let Some(cutoff) = cutoff {
         unused_old_layout(profile, cutoff, &mut units, &mut doomed);
     }
@@ -393,7 +408,7 @@ fn unused(
         let mut executables = std::collections::HashMap::<String, Vec<_>>::new();
         for unit in subdirectories(&package) {
             let fingerprint = unit.join("fingerprint");
-            if !fingerprint.is_dir() {
+            if !fingerprint.is_dir() || outdated.contains(&unit) {
                 continue;
             }
             let used = last_use(&fingerprint);

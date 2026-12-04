@@ -2059,6 +2059,62 @@ fn reading_a_file_that_is_not_a_program_is_not_use() {
 }
 
 #[test]
+fn collection_removes_a_replaced_dependency_version_after_a_successful_build() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let view = place(&config, &workspace, &workspace.join("target"), false).unwrap();
+    std::fs::write(
+        workspace.join("Cargo.lock"),
+        "[[package]]\nname = \"dep\"\nversion = \"2.0.0\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(view.join("debug")).unwrap();
+    std::fs::write(view.join("debug/.cargo-lock"), b"").unwrap();
+    let unit = view.join("debug/build/dep/old");
+    std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+    std::fs::create_dir_all(unit.join("out")).unwrap();
+    std::fs::write(unit.join("fingerprint/lib-dep"), "0100000000000000").unwrap();
+    std::fs::write(
+        unit.join("out/dep.d"),
+        "out: /cargo/registry/src/index/dep-1.0.0/src/lib.rs\n",
+    )
+    .unwrap();
+    let three_days_ago = filetime::FileTime::from_system_time(
+        SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60),
+    );
+    for path in [unit.join("fingerprint/lib-dep"), unit.join("fingerprint")] {
+        crate::filetime_compat::set_file_times(path, three_days_ago, three_days_ago).unwrap();
+    }
+    let sweep = || {
+        collect_by(
+            &config.target.root,
+            None,
+            None,
+            EarlyRemoval {
+                max_executable_builds: None,
+                outdated_dependencies: true,
+            },
+            &Precedence::default(),
+            RunningPrograms::Spare,
+            false,
+        )
+        .unwrap()
+    };
+
+    assert_eq!(sweep().removed_units, 0, "no build has succeeded yet");
+
+    let lockfile = crate::target_outdated::lockfile_digest(&workspace).unwrap();
+    record_successful_build(&config, &workspace, &workspace.join("target"), &lockfile);
+    assert_eq!(sweep().removed_units, 0, "the lockfile was only just built");
+
+    crate::filetime_compat::set_file_mtime(view.join(".mbx-built-lockfile"), three_days_ago)
+        .unwrap();
+    assert_eq!(sweep().removed_units, 1);
+    assert!(!unit.exists());
+}
+
+#[test]
 fn a_target_only_its_program_runs_keep_keeps_its_units() {
     let directory = tempfile::tempdir().unwrap();
     let config = test_config(directory.path(), true);

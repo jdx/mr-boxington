@@ -7368,6 +7368,84 @@ mod target_views {
     }
 
     #[test]
+    fn only_the_lockfile_a_build_compiled_with_is_recorded() {
+        let store = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        std::fs::create_dir_all(project.path().join(".cargo")).unwrap();
+        std::fs::write(
+            project.path().join(".cargo/config.toml"),
+            "[alias]\ncompile = \"build\"\n",
+        )
+        .unwrap();
+        // Switches the lockfile while it runs, as changing branches would.
+        std::fs::write(
+            project.path().join("src/main.rs"),
+            "fn main() { let mut lock = std::fs::read_to_string(\"Cargo.lock\").unwrap(); \
+             lock.push_str(\"\\n# switched\\n\"); std::fs::write(\"Cargo.lock\", lock).unwrap(); }\n",
+        )
+        .unwrap();
+        let run = |arguments: &[&str]| {
+            cargo_with(
+                project.path(),
+                store.path(),
+                &reports.path().join("report.json"),
+                arguments,
+                &[("MBX_TARGET_VIEWS", "1")],
+            );
+        };
+
+        // The first build writes the lockfile; the second builds with it.
+        run(&["compile", "--offline"]);
+        run(&["compile", "--offline"]);
+        let stamp = managed(project.path()).join(".mbx-built-lockfile");
+        let built = std::fs::read_to_string(&stamp).expect("an alias for build should be recorded");
+
+        run(&["run", "--offline"]);
+        assert!(
+            std::fs::read_to_string(project.path().join("Cargo.lock"))
+                .unwrap()
+                .ends_with("# switched\n"),
+            "the program should have changed the lockfile"
+        );
+        assert_eq!(std::fs::read_to_string(&stamp).unwrap(), built);
+    }
+
+    #[test]
+    fn an_alias_that_builds_elsewhere_records_nothing_for_the_managed_target() {
+        let store = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        std::fs::create_dir_all(project.path().join(".cargo")).unwrap();
+        std::fs::write(
+            project.path().join(".cargo/config.toml"),
+            "[alias]\nchk-elsewhere = \"check --target-dir elsewhere\"\n",
+        )
+        .unwrap();
+        let run = |arguments: &[&str]| {
+            cargo_with(
+                project.path(),
+                store.path(),
+                &reports.path().join("report.json"),
+                arguments,
+                &[("MBX_TARGET_VIEWS", "1")],
+            );
+        };
+
+        // Writes the lockfile, so the next command leaves it unchanged.
+        run(&["build", "--offline"]);
+        let stamp = project.path().join("target/.mbx-built-lockfile");
+        let _ = std::fs::remove_file(&stamp);
+
+        run(&["chk-elsewhere", "--offline"]);
+
+        assert!(project.path().join("elsewhere/debug").is_dir());
+        assert!(!stamp.exists());
+    }
+
+    #[test]
     fn an_alias_that_names_a_target_directory_keeps_it() {
         let store = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();

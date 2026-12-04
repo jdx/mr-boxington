@@ -507,6 +507,9 @@ fn cargo_with_settings_bypass_log_and_roots(
         .enable_all()
         .build()?;
 
+    // Compared once Cargo is done, so a lockfile that changed underneath the
+    // build is not taken for the one it compiled.
+    let lockfile = crate::target_outdated::lockfile_digest(&roots.workspace_root).ok();
     let session_outcome = runtime.block_on(async {
         let session = match CacheSession::start_with_jobs(
             session_dir.path(),
@@ -686,6 +689,12 @@ fn cargo_with_settings_bypass_log_and_roots(
     });
     // Tests are over; give back whatever a nextest run held for them.
     drop(test_runner);
+    // Read before a launched application runs: it, or whatever else happens
+    // while it does, may leave a lockfile nothing here was built with.
+    let built_lockfile = lockfile.filter(|before| {
+        crate::target_outdated::lockfile_digest(&roots.workspace_root)
+            .is_ok_and(|after| after == *before)
+    });
     // Finish the build session before the application takes over stderr, but
     // keep the automatic target sweep after it exits: collection must not
     // remove the executable Cargo just selected before we have started it.
@@ -707,6 +716,19 @@ fn cargo_with_settings_bypass_log_and_roots(
         }
         other => other,
     };
+    if view_lease.is_some()
+        && compiles(&expanded)
+        && !moves_the_build(arguments, &expanded)
+        && let Some(lockfile) = &built_lockfile
+        && matches!(&session_outcome, Ok((Ok(status), _)) if *status == ExitCode::SUCCESS)
+    {
+        target::record_successful_build(
+            config,
+            &roots.workspace_root,
+            &placement.touch_path,
+            lockfile,
+        );
+    }
     // Finishing a command counts as using its target, even if Cargo failed.
     // Refresh while collection is still excluded, then release before the sweep.
     if view_lease.is_some() {
@@ -714,6 +736,85 @@ fn cargo_with_settings_bypass_log_and_roots(
     }
     drop(view_lease);
     account_session(config, settings, session_outcome, removed_target_bytes)
+}
+
+/// Whether a Cargo command that succeeds has built against the lockfile it
+/// leaves. `cargo update`, say, rewrites the lockfile and builds nothing.
+pub(super) fn compiles(arguments: &[String]) -> bool {
+    match super::launch::cargo_subcommand(arguments) {
+        Some(
+            "build" | "b" | "check" | "c" | "test" | "t" | "run" | "r" | "bench" | "clippy" | "doc"
+            | "d" | "rustc",
+        ) => true,
+        Some("nextest") => nextest_compiles(arguments),
+        _ => false,
+    }
+}
+
+/// Whether a nextest command builds. Some build nothing, and `run` and `list`
+/// build nothing when they reuse an archive or binaries built earlier.
+fn nextest_compiles(arguments: &[String]) -> bool {
+    let own = arguments
+        .iter()
+        .skip_while(|argument| *argument != "nextest")
+        .skip(1)
+        .take_while(|argument| *argument != "--");
+    let command = own.clone().find(|argument| {
+        [
+            "run",
+            "r",
+            "list",
+            "archive",
+            "bench",
+            "show-config",
+            "self",
+            "store",
+            "replay",
+            "debug",
+            "help",
+        ]
+        .contains(&argument.as_str())
+    });
+    let reuses = || {
+        own.clone().any(|argument| {
+            ["--archive-file", "--binaries-metadata"]
+                .iter()
+                .any(|option| {
+                    argument
+                        .strip_prefix(option)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+                })
+        })
+    };
+    match command.map(String::as_str) {
+        // `archive` names the file it writes with the same option.
+        Some("archive") => true,
+        Some("run" | "r" | "list" | "bench") => !reuses(),
+        _ => false,
+    }
+}
+
+/// Whether an alias expanded into options that can send the build to another
+/// workspace or target directory. The roots and the placement were resolved
+/// from the arguments as typed, so neither describes such a build.
+pub(super) fn moves_the_build(typed: &[String], expanded: &[String]) -> bool {
+    fn count(arguments: &[String]) -> usize {
+        arguments
+            .iter()
+            .take_while(|argument| *argument != "--")
+            .filter(|argument| {
+                ["--target-dir", "--manifest-path", "--directory", "--config"]
+                    .iter()
+                    .any(|option| {
+                        argument
+                            .strip_prefix(option)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+                    })
+                    || argument.starts_with("-C")
+            })
+            .count()
+    }
+    count(expanded) > count(typed)
 }
 
 /// Make `cargo fix` compile its primary units through the shim.

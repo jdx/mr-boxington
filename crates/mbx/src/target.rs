@@ -1537,15 +1537,61 @@ fn refused_while_open(error: &std::io::Error) -> bool {
     cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
+/// Which units collection removes ahead of `target.max_age` from a target that
+/// stays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EarlyRemoval {
+    /// Builds of each executable to keep; `None` keeps all of them.
+    pub max_executable_builds: Option<usize>,
+    /// Remove units of dependency versions the lockfile no longer lists.
+    pub outdated_dependencies: bool,
+}
+
+impl From<Option<usize>> for EarlyRemoval {
+    fn from(max_executable_builds: Option<usize>) -> Self {
+        Self {
+            max_executable_builds,
+            outdated_dependencies: false,
+        }
+    }
+}
+
+/// Record that a build of `workspace_root` into `target_dir` succeeded with the
+/// lockfile `lockfile` identifies, which lets collection judge the target's
+/// units against it. A target mbx does not manage is left alone.
+pub(crate) fn record_successful_build(
+    config: &Config,
+    workspace_root: &Path,
+    target_dir: &Path,
+    lockfile: &str,
+) {
+    if !view_record_path(&config.target.root, workspace_root).exists() {
+        return;
+    }
+    let managed = view_dir(&config.target.root, workspace_root);
+    let (Ok(written), Ok(expected)) = (
+        std::fs::canonicalize(target_dir),
+        std::fs::canonicalize(&managed),
+    ) else {
+        return;
+    };
+    if !written.starts_with(&expected) {
+        return;
+    }
+    if let Err(error) = crate::target_outdated::record_build(&expected, lockfile) {
+        log::debug!("the built lockfile was not recorded: {error}");
+    }
+}
+
 /// [`collect`], keeping the checkouts `precedence` keeps and taking the ones
-/// it evicts first ahead of the rest, and keeping `max_executable_builds` builds of
-/// each executable in a target that stays.
+/// it evicts first ahead of the rest, and removing from a target that stays
+/// the units `early` selects.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_by(
     root: &Path,
     max_bytes: Option<u64>,
     max_age: Option<Duration>,
-    max_executable_builds: Option<usize>,
+    early: impl Into<EarlyRemoval>,
     precedence: &Precedence,
     programs: RunningPrograms,
     dry_run: bool,
@@ -1554,7 +1600,7 @@ pub(crate) fn collect_by(
         root,
         max_bytes,
         max_age,
-        max_executable_builds,
+        early,
         precedence,
         programs,
         dry_run,
@@ -1579,7 +1625,7 @@ fn collect_with(
     root: &Path,
     max_bytes: Option<u64>,
     max_age: Option<Duration>,
-    max_executable_builds: Option<usize>,
+    early: impl Into<EarlyRemoval>,
     precedence: &Precedence,
     programs: RunningPrograms,
     dry_run: bool,
@@ -1618,11 +1664,15 @@ fn collect_with(
     // A record is refreshed by builds only, so a program run from `target/`
     // between them, by a hook or a link on `PATH`, would otherwise leave its
     // target ranked as unused as one nobody has touched since.
+    let early = early.into();
     let unit_limits = crate::target_units::UnitLimits {
         max_age,
-        max_executable_builds,
+        max_executable_builds: early.max_executable_builds,
     };
-    let runs_tracked = (max_bytes.is_some() || unit_limits.any())
+    let prunes_units = unit_limits.any() || early.outdated_dependencies;
+    // Ages come from access times, so without them only the lockfile can say
+    // that a unit is unused.
+    let runs_tracked = (max_bytes.is_some() || prunes_units)
         && crate::target_units::access_times_tracked(&views_root(root));
     for (record_path, directory) in views(root)? {
         total_views += 1;
@@ -1719,13 +1769,13 @@ fn collect_with(
     };
     // Before the budget is weighed, so a checkout's unused units go ahead of
     // a whole directory somebody may still be using.
-    if unit_limits.any()
+    if prunes_units
         && entries.iter().any(|entry| {
             entry.4 && !entry.7 && entry.5 != Standing::Keep && !expired(entry.2, entry.5)
         })
-        && runs_tracked
+        && (runs_tracked || early.outdated_dependencies)
     {
-        for (_, directory, updated, files, live, standing, built, untracked, written) in
+        for (record_path, directory, updated, files, live, standing, built, untracked, written) in
             &mut entries
         {
             // A kept target keeps what it holds: one built for a bisect or a
@@ -1745,6 +1795,11 @@ fn collect_with(
                 .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |since| since.as_secs().min(now));
             if expired((*built).max(wrote), *standing) {
+                continue;
+            }
+            // Without access times there is nothing to judge a target by
+            // until a build records its lockfile, so no lock is taken for it.
+            if !runs_tracked && !crate::target_outdated::recorded(directory) {
                 continue;
             }
             // A program run from `target/` by hand takes no lease, but its
@@ -1811,9 +1866,29 @@ fn collect_with(
                 })
                 .collect::<Vec<_>>();
             before_unit_pruning(directory);
+            // Read under the locks, so no build is partway through changing
+            // which lockfile this target was built with.
+            let settled = (UNIX_EPOCH + Duration::from_secs(now))
+                .checked_sub(crate::target_units::SUPERSEDED_GRACE);
+            let locked = early
+                .outdated_dependencies
+                .then(|| read_view_record(record_path).zip(settled))
+                .flatten()
+                .and_then(|(record, settled)| {
+                    crate::target_outdated::LockedPackages::built(
+                        directory,
+                        &record.workspace_root,
+                        settled,
+                    )
+                });
             let units = crate::target_units::prune(
                 &profiles,
-                unit_limits,
+                if runs_tracked {
+                    unit_limits
+                } else {
+                    crate::target_units::UnitLimits::default()
+                },
+                locked.as_ref(),
                 UNIX_EPOCH + Duration::from_secs(now),
                 dry_run,
                 &mut ledger,
