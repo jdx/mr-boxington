@@ -13,8 +13,10 @@
 mod events;
 #[cfg(test)]
 mod filetime_compat;
+mod locked;
 
 use eyre::{Context, Result};
+use locked::LockedPackages;
 use mbx_cache_core::{
     ActionPrediction, ActionSlot, CacheDigest, CacheDirectory, CapturedOutput, LocalCas,
     RemoteActionResult, RustcMetadata, TaskActionManifest, is_task_identity,
@@ -1719,8 +1721,10 @@ fn resolve_identities(reachability: &Reachability, identities: &BTreeSet<String>
 /// stat-ed at most once, and a workspace's total is a union of indices already
 /// in memory.
 ///
-/// What is reachable matches [`rooted_objects`] plus the action-result records
-/// themselves, and every read is as tolerant as it is there.
+/// What is reachable is everything the manifests predict, with the
+/// action-result records themselves, including the replaced dependency versions
+/// that [`rooted_objects`] no longer protects. Every read is as tolerant as it
+/// is there.
 struct Reachability {
     store: PathBuf,
     cas: LocalCas,
@@ -2030,7 +2034,9 @@ fn checkout_record_path(store: &Path, identity: &str, workspace_root: &Path) -> 
 /// Evict objects until the store fits within `max_bytes`.
 ///
 /// Objects no live checkout can reach are evicted first, so deleting a worktree
-/// releases what only that worktree needed. Within each class eviction is
+/// releases what only that worktree needed. Compilations of a registry package
+/// version that no live checkout's `Cargo.lock` names count as unreachable too,
+/// though a manifest still predicts them. Within each class eviction is
 /// least-recently-used by access time, falling back to modification time. A
 /// build that restores a result sets the access time of the result and every
 /// object it names itself, at most once a day, rather than trusting reads to:
@@ -2132,7 +2138,8 @@ fn gc_with_mode(
         // Reachability costs a read per action result and per output tree, so
         // it is computed only when something is actually about to be evicted.
         // Under budget a sweep stays a directory walk and nothing more.
-        let mut rooted = rooted_objects(store, &checkouts.live_identities)?;
+        let locked = LockedPackages::read(&checkouts.live_claims);
+        let mut rooted = rooted_objects(store, &checkouts.live_identities, &locked)?;
         // A grouped CI export deliberately retains the exact actions from
         // every command in the job. Later commands can replace the current
         // task-manifest prediction for the same invocation, but the earlier
@@ -2815,6 +2822,8 @@ fn sweep_stamp_is_fresh(stamp: &Path, interval: Duration) -> bool {
 /// What the checkout registry says about the identities in this store.
 struct CheckoutScan {
     live_identities: BTreeSet<String>,
+    /// Each live claim's identity and workspace root.
+    live_claims: Vec<(String, PathBuf)>,
     live_records: u64,
     stale_records: Vec<PathBuf>,
 }
@@ -2823,6 +2832,7 @@ fn scan_checkouts(store: &Path) -> Result<CheckoutScan> {
     let root = store.join(CHECKOUTS_DIR);
     let mut scan = CheckoutScan {
         live_identities: BTreeSet::new(),
+        live_claims: Vec::new(),
         live_records: 0,
         stale_records: Vec::new(),
     };
@@ -2849,6 +2859,8 @@ fn scan_checkouts(store: &Path) -> Result<CheckoutScan> {
                 Some(checkout) if claim_is_live(store, &checkout) => {
                     scan.live_identities.insert(name.clone());
                     scan.live_records += 1;
+                    scan.live_claims
+                        .push((name.clone(), checkout.workspace_root));
                 }
                 Some(_) => scan.stale_records.push(record.path),
                 // A record this build cannot read claims nothing, but it is not
@@ -3020,21 +3032,54 @@ fn same_filesystem(
 /// top level would protect nothing worth protecting. Every read here is
 /// tolerant -- a blob that has already been evicted, or that no longer parses,
 /// simply roots less, and rooting less can only mean collecting sooner.
-fn rooted_objects(store: &Path, identities: &BTreeSet<String>) -> Result<HashSet<PathBuf>> {
+///
+/// A prediction for a registry version no live lockfile names roots nothing,
+/// though a live manifest still holds it.
+fn rooted_objects(
+    store: &Path,
+    identities: &BTreeSet<String>,
+    locked: &LockedPackages,
+) -> Result<HashSet<PathBuf>> {
     let mut actions = BTreeSet::new();
     for identity in identities {
         // One manifest this build cannot read is not worth abandoning a sweep
         // over. It roots nothing, which can only mean collecting sooner.
-        let manifest_actions = match task_manifest_actions(store, identity) {
-            Ok(actions) => actions,
+        let predictions = match task_manifest_predictions(store, identity) {
+            Ok(predictions) => predictions,
             Err(error) => {
                 log::debug!("could not read the manifest for {identity}: {error}");
                 continue;
             }
         };
-        actions.extend(manifest_actions);
+        for prediction in predictions {
+            // Identities share most of their actions; one already rooted
+            // need not have its payload read again.
+            if !actions.contains(&prediction.action) && !locked.supersedes(identity, &prediction) {
+                actions.insert(prediction.action);
+            }
+        }
     }
     Ok(rooted_action_objects(store, actions))
+}
+
+/// The predictions in an identity's manifest. A missing or invalid manifest
+/// holds none, as for [`task_manifest_actions`].
+fn task_manifest_predictions(store: &Path, identity: &str) -> Result<Vec<ActionPrediction>> {
+    let path = store
+        .join(TASK_MANIFESTS_DIR)
+        .join(format!("{identity}.json"));
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).wrap_err_with(|| format!("failed to read {}", path.display()));
+        }
+    };
+    Ok(serde_json::from_slice::<TaskActionManifest>(&bytes)
+        .ok()
+        .filter(|manifest| manifest.task == identity && manifest.validate())
+        .map(|manifest| manifest.predictions)
+        .unwrap_or_default())
 }
 
 /// Return every local CAS path needed to restore the supplied actions.

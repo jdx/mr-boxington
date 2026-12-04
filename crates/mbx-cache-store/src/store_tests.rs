@@ -2036,6 +2036,244 @@ fn evicts_objects_no_live_checkout_needs_before_older_rooted_ones() {
     );
 }
 
+/// Record a checkout whose manifest predicts one compilation per package, each
+/// with one output, and return the outputs in the same order.
+fn record_packages<const N: usize>(
+    store: &Path,
+    identity: &str,
+    workspace_root: &Path,
+    adapter: &str,
+    packages: [(&str, &[String]); N],
+) -> [CacheDigest; N] {
+    record_payloads(
+        store,
+        identity,
+        workspace_root,
+        packages.map(|(label, inputs)| {
+            let payload = serde_json::json!({ "version": 1, "inputs": inputs });
+            (label, adapter, payload)
+        }),
+    )
+}
+
+/// [`record_packages`] with each prediction's adapter and payload spelled out.
+fn record_payloads<const N: usize>(
+    store: &Path,
+    identity: &str,
+    workspace_root: &Path,
+    predictions: [(&str, &str, serde_json::Value); N],
+) -> [CacheDigest; N] {
+    let built = predictions.map(|(label, adapter, payload)| {
+        let output = store_object(store, format!("{label} output").as_bytes());
+        let action = store_result(store, label, std::slice::from_ref(&output));
+        let prediction = ActionPrediction {
+            invocation: CacheDigest::blake3(label.as_bytes()),
+            action,
+            adapter: adapter.into(),
+            payload: payload.to_string(),
+        };
+        (output, prediction)
+    });
+    record_checkout(store, identity, workspace_root, workspace_root).unwrap();
+    let manifest = serde_json::json!({
+        "version": 1,
+        "task": identity,
+        "predictions": built.iter().map(|(_, prediction)| prediction).collect::<Vec<_>>(),
+    });
+    let path = store
+        .join(TASK_MANIFESTS_DIR)
+        .join(format!("{identity}.json"));
+    write_atomic(&path, &serde_json::to_vec(&manifest).unwrap()).unwrap();
+    built.map(|(output, _)| output)
+}
+
+/// A C compilation's payload: its inputs and the name of its source file.
+fn c_payload(source_name: &str, inputs: &[String]) -> serde_json::Value {
+    serde_json::json!({ "version": 1, "inputs": inputs, "source_name": source_name })
+}
+
+fn registry_inputs(package: &str) -> Vec<String> {
+    ["src/lib.rs", "src/other.rs"]
+        .map(|file| format!("${{cargo_registry}}/src/index.crates.io-0000/{package}/{file}"))
+        .to_vec()
+}
+
+fn write_lockfile(workspace_root: &Path, versions: &[(&str, &str)]) {
+    let mut lockfile =
+        String::from("version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n");
+    for (name, version) in versions {
+        lockfile.push_str(&format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+        ));
+    }
+    std::fs::create_dir_all(workspace_root).unwrap();
+    std::fs::write(workspace_root.join("Cargo.lock"), lockfile).unwrap();
+}
+
+/// Mark every output as older than the unrooted spare each test adds, so only
+/// rooting can keep one.
+fn assert_survivors(store: &Path, outputs: &[(&CacheDigest, bool)]) {
+    let cas = LocalCas::new(store);
+    for (output, _) in outputs {
+        age(store, output, Duration::from_secs(2 * 60 * 60));
+    }
+    let spare = store_object(store, b"unrooted spare");
+    age(store, &spare, Duration::from_secs(60 * 60));
+    // Evict everything nothing roots, and nothing more.
+    let unrooted: u64 = outputs
+        .iter()
+        .filter(|(_, survives)| !survives)
+        .map(|(output, _)| output.size)
+        .sum();
+    gc(
+        store,
+        stats(store).unwrap().total_bytes() - unrooted - spare.size,
+    )
+    .unwrap();
+    for (index, (output, survives)) in outputs.iter().enumerate() {
+        assert_eq!(
+            cas.find(output).unwrap().is_some(),
+            *survives,
+            "output {index}"
+        );
+    }
+}
+
+#[test]
+fn replaced_registry_versions_stop_being_rooted() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let checkout = directory.path().join("checkout");
+    write_lockfile(&checkout, &[("dep", "2.0.0"), ("other", "1.0.0+meta")]);
+    let compacted = mbx_cache_core::prefix_coding::compact_paths(&registry_inputs("dep-1.0.0"));
+    let c_inputs = [
+        registry_inputs("native-sys-0.1.0")[0].clone(),
+        format!(
+            "@include-manifest:{}",
+            registry_inputs("native-sys-0.1.0")[1]
+        ),
+        "${target}/debug/build/native-sys/out/config.h".to_string(),
+        "/usr/include/stdio.h".to_string(),
+    ];
+    let record = |label, inputs: &[String]| {
+        let payload = serde_json::json!({ "version": 1, "inputs": inputs });
+        (label, "rustc", payload)
+    };
+    let [old, current, metadata, c_old, local] = record_payloads(
+        &store,
+        &"a".repeat(64),
+        &checkout,
+        [
+            record("old", &compacted),
+            record("current", &registry_inputs("dep-2.0.0")),
+            record("metadata", &registry_inputs("other-1.0.0+meta")),
+            ("c", "cc-path-binding-v3", c_payload("lib.rs", &c_inputs)),
+            record("local", &["${workspace}/src/lib.rs".to_string()]),
+        ],
+    );
+
+    assert_survivors(
+        &store,
+        &[
+            (&old, false),
+            (&current, true),
+            (&metadata, true),
+            (&c_old, false),
+            (&local, true),
+        ],
+    );
+}
+
+#[test]
+fn compilations_that_only_touch_a_replaced_version_stay_rooted() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let checkout = directory.path().join("checkout");
+    write_lockfile(&checkout, &[("dep", "2.0.0")]);
+    let replaced = registry_inputs("dep-1.0.0")[0].clone();
+    let with = |own: &str| [own.to_string(), replaced.clone()];
+    let rust = |inputs: &[String]| serde_json::json!({ "version": 1, "inputs": inputs });
+    let outputs = record_payloads(
+        &store,
+        &"a".repeat(64),
+        &checkout,
+        [
+            // A build script that reruns on a file in its own package.
+            ("run", "build-script", rust(std::slice::from_ref(&replaced))),
+            // A crate that links against a library a replaced package ships.
+            (
+                "native",
+                "rustc",
+                rust(&[
+                    "${cargo_home}/git/checkouts/app/src/lib.rs".to_string(),
+                    format!("@native-directory:{replaced}"),
+                ]),
+            ),
+            ("include", "rustc", rust(&with("${workspace}/src/lib.rs"))),
+            (
+                "workspace c",
+                "cc-path-binding-v3",
+                c_payload("shim.c", &with("${workspace}/shim.c")),
+            ),
+            (
+                "generated c",
+                "cc-path-binding-v3",
+                c_payload("wrap.c", &with("${target}/debug/build/app/out/wrap.c")),
+            ),
+            (
+                "unnamed c",
+                "cc-path-binding-v3",
+                c_payload("", std::slice::from_ref(&replaced)),
+            ),
+        ],
+    );
+
+    assert_survivors(&store, &outputs.each_ref().map(|output| (output, true)));
+}
+
+#[test]
+fn a_version_any_live_checkout_locks_stays_rooted() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let updated = directory.path().join("updated");
+    let behind = directory.path().join("behind");
+    write_lockfile(&updated, &[("dep", "2.0.0")]);
+    write_lockfile(&behind, &[("dep", "1.0.0")]);
+    let [old] = record_packages(
+        &store,
+        &"a".repeat(64),
+        &updated,
+        "rustc",
+        [("old", &registry_inputs("dep-1.0.0"))],
+    );
+    record_checkout(&store, &"b".repeat(64), &behind, &behind).unwrap();
+
+    assert_survivors(&store, &[(&old, true)]);
+}
+
+#[test]
+fn a_checkout_without_a_readable_lockfile_keeps_its_whole_manifest() {
+    for lockfile in [None, Some("not a lockfile [")] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("store");
+        let checkout = directory.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        if let Some(text) = lockfile {
+            std::fs::write(checkout.join("Cargo.lock"), text).unwrap();
+        }
+        let [output] = record_packages(
+            &store,
+            &"a".repeat(64),
+            &checkout,
+            "rustc",
+            [("dep", &registry_inputs("dep-1.0.0"))],
+        );
+
+        assert_survivors(&store, &[(&output, true)]);
+    }
+}
+
 #[test]
 fn keeps_rooting_when_a_sibling_worktree_survives() {
     let directory = tempfile::tempdir().unwrap();
