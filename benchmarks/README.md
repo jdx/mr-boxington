@@ -159,3 +159,9 @@ merged, give its pull request the label `bench-ci-caches:<subject>`.
 Rows run one after another, and each row's cache entries are deleted when it
 is measured, so a run holds at most one row's entries in the repository's
 Actions cache storage: about 0.5 GB for hk, 1.4 GB for aube and 3 GB for mise.
+
+The entries are deleted whether or not the row's jobs succeeded, because that
+storage is shared with CI. So after a failed job, use "Re-run all jobs".
+"Re-run failed jobs" keeps the job that saved the cache and reruns only the
+measured job, which then has nothing to restore, and the collector fails the
+run for it instead of publishing a cold build as a cached row.

@@ -149,3 +149,6 @@ jobs:
           path: ${{ runner.temp }}/results
           if-no-files-found: error
           retention-days: 90
+          # A failed collection uploads its results too, so a rerun has to
+          # be able to replace them.
+          overwrite: true
