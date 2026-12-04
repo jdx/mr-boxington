@@ -1290,18 +1290,19 @@ impl RustcInputPrediction {
         let admitted_roots = dep_info::native_input_roots(working_dir, path_mappings);
         let mut native_bytes = 0_u64;
         let mut counted = BTreeSet::new();
+        let mut native_walk = dep_info::NativeWalk::default();
         for path in &self.inputs {
             if self.version >= 3
                 && let Some(path) = path.strip_prefix(NATIVE_DIRECTORY_PREDICTION_PREFIX)
             {
                 let directory = denormalize_path(path, path_mappings, store_root)?;
-                dep_info::collect_native_directory(
+                native_walk.extend(dep_info::collect_native_directory(
                     &directory,
                     &admitted_roots,
                     &mut paths,
                     &mut native_bytes,
                     &mut counted,
-                )?;
+                )?);
             } else {
                 let path = denormalize_path(path, path_mappings, store_root)?;
                 named.insert(path.clone());
@@ -1328,7 +1329,8 @@ impl RustcInputPrediction {
             .collect::<Result<BTreeMap<_, _>, _>>()?;
         Ok(
             DiscoveredInputs::from_paths(working_dir, paths, environment, digests)?
-                .with_native_only(native_only),
+                .with_native_only(native_only)
+                .with_native_walk(native_walk),
         )
     }
 }

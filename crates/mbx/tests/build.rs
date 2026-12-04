@@ -2902,6 +2902,70 @@ fn assert_incremental_on_first_edit_despite_native_dir(prepare: impl FnOnce(&Pat
 
 #[cfg(unix)]
 #[test]
+fn native_directory_aliases_restore_and_invalidate_check_results() {
+    use std::os::unix::fs::symlink;
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let native = tempfile::tempdir().unwrap();
+    let target = project.path().join("target");
+    write_project(project.path());
+    for name in ["first", "second"] {
+        std::fs::create_dir(native.path().join(name)).unwrap();
+        for file in ["library.a", "header.h"] {
+            std::fs::write(native.path().join(name).join(file), name).unwrap();
+        }
+    }
+    let alias = native.path().join("current");
+    symlink("first", &alias).unwrap();
+    std::fs::write(
+        project.path().join("build.rs"),
+        format!(
+            "fn main() {{ println!(\"cargo:rerun-if-changed=build.rs\"); println!(\"cargo:rustc-link-search=native={}\"); }}\n",
+            native.path().display()
+        ),
+    )
+    .unwrap();
+    let check = |label: &str| {
+        cargo_with(
+            project.path(),
+            store.path(),
+            &reports.path().join(format!("{label}.json")),
+            &["check", "--offline", "--locked"],
+            &[
+                ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+                ("CI", "true"),
+            ],
+        )
+        .0
+    };
+    check("cold");
+    for change in ["warm", "library", "header", "retarget", "remove", "return"] {
+        std::fs::remove_dir_all(&target).unwrap();
+        match change {
+            "library" => std::fs::write(native.path().join("first/library.a"), "other").unwrap(),
+            "header" => std::fs::write(native.path().join("first/header.h"), "other").unwrap(),
+            "retarget" => {
+                std::fs::remove_file(&alias).unwrap();
+                symlink("second", &alias).unwrap();
+            }
+            "remove" => std::fs::remove_file(&alias).unwrap(),
+            "return" => symlink("second", &alias).unwrap(),
+            _ => {}
+        }
+        let stats = check(change);
+        assert_eq!(stats["unconsulted"].as_u64(), Some(0), "{change}: {stats}");
+        if matches!(change, "warm" | "return") {
+            assert!(stats["hits"].as_u64().unwrap() > 0, "{change}: {stats}");
+            assert_eq!(stats["misses"].as_u64(), Some(0), "{change}: {stats}");
+        } else {
+            assert!(stats["misses"].as_u64().unwrap() > 0, "{change}: {stats}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_crate_with_an_unshareable_native_search_path_is_incremental_on_its_first_edit() {
     assert_incremental_on_first_edit_despite_native_dir(|native, elsewhere| {
         std::fs::write(elsewhere.join("libextra.so.1"), b"not a library").unwrap();
