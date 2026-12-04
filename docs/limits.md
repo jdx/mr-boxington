@@ -39,6 +39,15 @@ replay even when an earlier mbx version cached a result for it. A hit restores
 the complete `OUT_DIR` tree and replays the script's stdout directives and stderr
 without starting the script.
 
+The action key also records which of the absolute `rustc-link-search`
+directories that the script printed outside `OUT_DIR` exist. A script can
+download a library into a user cache such as `~/.cache`, which a fresh CI
+container sharing only the mbx store does not have, so mbx runs the script
+again there instead of replaying a run that filled it. A directory that stays
+missing after the script runs does not prevent later hits. mbx checks only that
+each directory exists, not what it holds. A script whose link paths point into
+the target directory outside `OUT_DIR` is not cached at all.
+
 Set `build_script_execution = false` or `MBX_BUILD_SCRIPT_EXECUTION=0` to turn
 off build-script caching while keeping Rust and C/C++ compilation caching.
 
