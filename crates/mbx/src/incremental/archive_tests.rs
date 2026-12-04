@@ -595,6 +595,9 @@ fn unpacking_removes_what_a_killed_unpack_left() {
     let dead = target.units.join(format!("{IMPORT_STAGING_PREFIX}1-dead"));
     write(&dead.join(UNIT_A).join(CRATE).join(SESSION).join("x"), b"x");
     write(&dead.join(IMPORT_STAGING_LOCK), b"");
+    // Older than the grace an import that is just starting gets.
+    crate::filetime_compat::set_file_mtime(&dead, filetime::FileTime::from_unix_time(1_000, 0))
+        .unwrap();
     let outcome = unpack_unit(
         &target.unit(UNIT_A),
         "demo",
@@ -605,6 +608,34 @@ fn unpacking_removes_what_a_killed_unpack_left() {
     assert_eq!(outcome, Unpacked::Restored { bytes: 11 });
     assert!(!dead.exists());
     assert_eq!(read_tree(&target.unit(UNIT_A)), expected_unit(b"graph"));
+}
+
+#[test]
+fn unpacking_leaves_a_staging_directory_another_import_just_made() {
+    let source = fixture();
+    finished_unit(&source.units, UNIT_A, SESSION, b"graph");
+    source.pack(UNIT_A).unwrap();
+    let target = fixture();
+    // Another crate's import between creating its directory and locking it:
+    // first with no lock file yet, then with one nobody holds yet.
+    let starting = target
+        .units
+        .join(format!("{IMPORT_STAGING_PREFIX}1-starting"));
+    std::fs::create_dir_all(&starting).unwrap();
+    let unlocked = target
+        .units
+        .join(format!("{IMPORT_STAGING_PREFIX}2-unlocked"));
+    write(&unlocked.join(IMPORT_STAGING_LOCK), b"");
+    let outcome = unpack_unit(
+        &target.unit(UNIT_A),
+        "demo",
+        &source.workspace,
+        &source.packed,
+    )
+    .unwrap();
+    assert_eq!(outcome, Unpacked::Restored { bytes: 11 });
+    assert!(starting.is_dir());
+    assert!(unlocked.join(IMPORT_STAGING_LOCK).is_file());
 }
 
 #[test]

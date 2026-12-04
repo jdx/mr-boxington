@@ -1311,6 +1311,62 @@ fn a_lease_on_a_lock_file_that_was_removed_is_not_one() {
 }
 
 #[test]
+fn a_checkout_recorded_while_a_collection_reads_the_records_is_honoured() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("targets");
+    let (workspace, target) = checkout(directory.path());
+    let other = second_checkout(directory.path());
+    let unit = unit(&target, "0000000000000001", (12, BETA), DAY);
+    note(&root, &target, &workspace);
+    let precedence = Precedence {
+        keep: vec![other.clone()],
+        evict_first: Vec::new(),
+    };
+
+    // A command in a checkout `target.keep` names builds into the directory,
+    // records it and exits after the records were read and before the lease
+    // was taken.
+    let outcome = super::collect(
+        &root,
+        limits(),
+        &Compilers::gone([BETA]),
+        Guards {
+            precedence: &precedence,
+            running: &mut |_| {
+                super::note(&root, &target, &other, &precedence);
+                false
+            },
+        },
+        SystemTime::now(),
+        false,
+    );
+
+    assert_eq!(outcome, UnitOutcome::default());
+    assert!(unit.exists());
+}
+
+#[test]
+fn a_lease_that_cannot_be_taken_does_not_pass_for_one_not_needed() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("targets");
+    let (_, target) = checkout(directory.path());
+    // No lock file can be made where the records belong.
+    let records = records_dir(&root);
+    std::fs::create_dir_all(records.parent().unwrap()).unwrap();
+    std::fs::write(&records, b"").unwrap();
+
+    // A command goes on without one.
+    assert!(lease(&root, &target).is_none());
+    // A move does not.
+    assert!(lease_alone(&root, &target).is_err());
+    // A directory under the root needs none, and may move.
+    assert!(matches!(
+        lease_alone(&root, &root.join("v1/0123456789abcdef")),
+        Ok(None)
+    ));
+}
+
+#[test]
 fn a_directory_that_holds_its_checkout_or_the_home_directory_is_not_a_plain_target() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("targets");

@@ -972,6 +972,41 @@ async fn store(
     None
 }
 
+/// Connect and store `upload`, giving up once `limit` has passed in all: the
+/// build is over and waits on this, and each call's own bound would let a
+/// slow remote cache add up to several of them. A merged map that was stored
+/// in time replaces the local one.
+async fn publish_within<S: ManifestStore>(
+    limit: Duration,
+    upload: Upload,
+    client: impl std::future::Future<Output = Option<S>>,
+) {
+    let stored = tokio::time::timeout(limit, async {
+        let client = client.await?;
+        store(
+            &client,
+            &upload.remote,
+            upload.map.clone(),
+            upload.etag.clone(),
+        )
+        .await
+    })
+    .await;
+    let map = match stored {
+        Ok(Some(map)) => map,
+        Ok(None) => return,
+        Err(_) => {
+            log::debug!("compiler warm: the remote cache did not take the page map in time");
+            return;
+        }
+    };
+    if map != upload.map
+        && let Err(error) = write_map(&upload.map_dir, &upload.map_name, &map)
+    {
+        log::debug!("compiler warm: the merged map was not written: {error}");
+    }
+}
+
 /// Read the sysroot a shim wrote; `None` until it is completely written.
 fn read_request(request: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(request).ok()?;
@@ -1076,24 +1111,14 @@ pub(crate) struct Report {
 }
 
 impl Report {
-    /// Store a map this build recorded in the remote cache. Errors and
-    /// timeouts are logged at debug level only.
+    /// Store a map this build recorded in the remote cache, taking at most
+    /// [`REMOTE_TIMEOUT`] in all. Errors and timeouts are logged at debug
+    /// level only.
     pub(crate) async fn publish(&mut self, config: &crate::config::Config) {
         let Some(upload) = self.upload.take() else {
             return;
         };
-        let Some(client) = connect(config).await else {
-            return;
-        };
-        let Some(map) = store(&client, &upload.remote, upload.map.clone(), upload.etag).await
-        else {
-            return;
-        };
-        if map != upload.map
-            && let Err(error) = write_map(&upload.map_dir, &upload.map_name, &map)
-        {
-            log::debug!("compiler warm: the merged map was not written: {error}");
-        }
+        publish_within(REMOTE_TIMEOUT, upload, connect(config)).await;
     }
 
     /// One summary line, for a warm that read enough to mention.

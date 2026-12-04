@@ -229,7 +229,8 @@ pub(crate) struct RawConfig {
     /// so the compiler does not wait on the disk for them. The first build
     /// with a toolchain records which parts it used, under `cache_dir`. It
     /// reads nothing when those parts are already in memory or memory is
-    /// short, and it never fails or delays the build.
+    /// short, and it never fails the build. With a remote cache, storing a
+    /// new record there is given at most three seconds after the build.
     #[usage(env = "MBX_COMPILER_WARM")]
     compiler_warm: Option<bool>,
     /// Use private incremental state for crates whose sources keep changing.
@@ -809,7 +810,9 @@ struct RawGc {
     /// shares its bytes with the target directory, takes no space of its own,
     /// and is still stored. Unlike `gc.min_free_size`, this collects nothing:
     /// it only stops the cache from taking the last of a disk a build still
-    /// needs.
+    /// needs. It covers what a build stores and not all it downloads: objects
+    /// a remote cache sends together in one pack are kept whatever space is
+    /// left.
     #[usage(env = "MBX_GC_STORE_RESERVE_SIZE", default = "2GiB")]
     store_reserve_size: String,
     /// Minimum interval between automatic sweeps while the disks have room.

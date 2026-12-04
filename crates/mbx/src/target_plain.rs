@@ -182,13 +182,26 @@ fn read_record(path: &Path) -> Option<Record> {
 /// Taken before the directory is recorded, and whether or not it will be: a
 /// first build runs before anything is recorded, and a second command can
 /// record the directory while the first still runs.
+///
+/// A lease that could not be taken is warned about, and the command goes on
+/// without one.
 pub(crate) fn lease(root: &Path, target_dir: &Path) -> Option<ViewLease> {
+    shared_lease(root, target_dir).ok().flatten()
+}
+
+/// A lease that could not be taken: its lock file could not be opened or
+/// locked, or kept being replaced.
+struct Unprotected;
+
+/// [`lease`], telling a directory that needs no lease, `Ok(None)`, from one
+/// whose lease could not be taken.
+fn shared_lease(root: &Path, target_dir: &Path) -> Result<Option<ViewLease>, Unprotected> {
     let target_dir = resolved(target_dir);
     // Still a link once resolved: one that leads nowhere.
     if std::fs::symlink_metadata(&target_dir).is_ok_and(|metadata| metadata.is_symlink())
         || under_root(root, &target_dir)
     {
-        return None;
+        return Ok(None);
     }
     let path = lock_path(root, &target_dir);
     // Collection removes the lock file of a directory that is gone. A lock
@@ -196,14 +209,14 @@ pub(crate) fn lease(root: &Path, target_dir: &Path) -> Option<ViewLease> {
     // by nobody, so it is taken again on the file that is there now.
     for _ in 0..8 {
         match ViewLease::share(&path) {
-            Ok(lease) if still_at(&lease, &path) => return Some(lease),
+            Ok(lease) if still_at(&lease, &path) => return Ok(Some(lease)),
             Ok(_) => {}
             Err(error) => {
                 log::warn!(
                     "the target directory {} is not protected from collection: {error:#}",
                     target_dir.display()
                 );
-                return None;
+                return Err(Unprotected);
             }
         }
     }
@@ -211,7 +224,7 @@ pub(crate) fn lease(root: &Path, target_dir: &Path) -> Option<ViewLease> {
         "the target directory {} is not protected from collection: its lock file keeps being replaced",
         target_dir.display()
     );
-    None
+    Err(Unprotected)
 }
 
 /// A command holds the lease that was asked for alone.
@@ -226,15 +239,18 @@ pub(crate) struct InUse;
 /// Held alone, the lease keeps a collection out and makes a command that
 /// starts meanwhile wait until the directory has moved.
 ///
-/// `Ok(None)` is a directory that has no lease, or whose lease could not be
-/// taken, as [`lease`] gives it.
+/// `Ok(None)` is a directory that needs no lease, as [`lease`] gives it. A
+/// lease that could not be taken is `Err(InUse)` too: nothing would keep a
+/// collection or a command out while the directory moves.
 pub(crate) fn lease_alone(root: &Path, target_dir: &Path) -> Result<Option<ViewLease>, InUse> {
     let path = lock_path(root, target_dir);
     for _ in 0..8 {
         // Waits for a collection, which holds the lease alone, and not for a
         // command, which shares it.
-        let Some(shared) = lease(root, target_dir) else {
-            return Ok(None);
+        let shared = match shared_lease(root, target_dir) {
+            Ok(Some(shared)) => shared,
+            Ok(None) => return Ok(None),
+            Err(Unprotected) => return Err(InUse),
         };
         // No lock can be made exclusive in place on every platform, so it is
         // let go and asked for again without waiting. What holds it then is
@@ -588,23 +604,23 @@ pub(crate) fn collect(
         if resolved(target_dir) != *target_dir {
             continue;
         }
-        // A checkout that is gone no longer builds into it.
-        let checkouts = record
-            .checkouts()
-            .filter(|checkout| checkout.exists())
-            .cloned()
-            .collect::<Vec<_>>();
-        if !cleanable(root, target_dir, &checkouts) {
-            continue;
-        }
-        // Every recorded checkout is matched against `target.keep`, missing
-        // or not: one on a volume that is not mounted is missing too, and
-        // the entry still asks for what it built to stay.
-        if record
-            .checkouts()
-            .chain(std::iter::once(target_dir))
-            .any(|path| kept(&precedence, path))
-        {
+        let left_alone = |record: &Record| {
+            // A checkout that is gone no longer builds into it.
+            let checkouts = record
+                .checkouts()
+                .filter(|checkout| checkout.exists())
+                .cloned()
+                .collect::<Vec<_>>();
+            // Every recorded checkout is matched against `target.keep`,
+            // missing or not: one on a volume that is not mounted is missing
+            // too, and the entry still asks for what it built to stay.
+            !cleanable(root, target_dir, &checkouts)
+                || record
+                    .checkouts()
+                    .chain(std::iter::once(target_dir))
+                    .any(|path| kept(&precedence, path))
+        };
+        if left_alone(&record) {
             continue;
         }
         // Cargo takes no lock on NFS, so nothing there says a build is
@@ -651,6 +667,13 @@ pub(crate) fn collect(
                 }
             }
         };
+        // A command that recorded another checkout and exited after the
+        // records were read let go of the lease before it was taken here.
+        // Held now, the lease keeps any further command from recording, so
+        // the record read again is the one to judge by.
+        if !dry_run && read_record(&record_path).is_none_or(|current| left_alone(&current)) {
+            continue;
+        }
         // Asked of the directory itself, in a preview too: it can be on
         // another filesystem than mbx's root, and the two must agree on
         // which rules apply. The probe is one file, written and removed.

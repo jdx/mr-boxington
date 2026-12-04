@@ -45,9 +45,9 @@
 //! that is damaged, truncated or malformed changes nothing in the checkout.
 
 use super::{
-    COPY_STATE_EPOCH, IMPORT_STAGING_LOCK, IMPORT_STAGING_PREFIX, STATE_GENERATION, UNITS_DIR,
-    finished_sessions, holds_finished_session, is_unfinished_session, nested_entries,
-    session_lock_name, use_stamp_path, write_stamp,
+    COPY_STATE_EPOCH, IMPORT_STAGING_LOCK, IMPORT_STAGING_PREFIX, SESSION_START_GRACE_SECS,
+    STATE_GENERATION, UNITS_DIR, finished_sessions, holds_finished_session, is_unfinished_session,
+    nested_entries, session_lock_name, use_stamp_path, write_stamp,
 };
 use crate::retired;
 use eyre::{Context, Result, bail, eyre};
@@ -1238,10 +1238,25 @@ pub(super) fn is_import_staging(name: &std::ffi::OsStr) -> bool {
 /// Remove every staging directory a killed import left in `units_dir`: one
 /// whose lock no process holds.
 fn remove_dead_staging(units_dir: &Path) {
+    let now = SystemTime::now();
     for entry in nested_entries(units_dir) {
         if !is_import_staging(&entry.file_name())
             || !entry.file_type().is_ok_and(|kind| kind.is_dir())
         {
+            continue;
+        }
+        // An import creates its directory before it holds the lock inside.
+        // Do not win that race against another crate's import that is just
+        // starting: a directory this young may be about to be locked, and a
+        // killed import's is removed by a later import or by collection.
+        let settled = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| {
+                now.duration_since(modified)
+                    .is_ok_and(|age| age.as_secs() > SESSION_START_GRACE_SECS)
+            });
+        if !settled {
             continue;
         }
         let path = entry.path();

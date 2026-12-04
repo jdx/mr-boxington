@@ -735,6 +735,8 @@ struct FakeStore {
     fail: bool,
     /// Refuse reads only.
     unreadable: bool,
+    /// How long each conditional write takes to answer.
+    delay: Duration,
     puts: std::sync::Mutex<Vec<Option<String>>>,
     tags: std::sync::atomic::AtomicU32,
 }
@@ -755,6 +757,26 @@ impl FakeStore {
     fn stored_map(&self) -> Option<PageMap> {
         let current = self.current.lock().unwrap().clone()?;
         decode_manifest(&remote(), &current.0)
+    }
+}
+
+/// Lets a test hand a store over and still look at it afterwards.
+impl<S: ManifestStore> ManifestStore for &S {
+    async fn get(&self, key: &CacheDigest) -> eyre::Result<Option<RemoteActionManifest>> {
+        (**self).get(key).await
+    }
+
+    async fn put(
+        &self,
+        key: &CacheDigest,
+        bytes: &[u8],
+        etag: Option<&str>,
+    ) -> eyre::Result<ManifestPutOutcome> {
+        (**self).put(key, bytes, etag).await
+    }
+
+    async fn put_unconditionally(&self, key: &CacheDigest, bytes: &[u8]) -> eyre::Result<()> {
+        (**self).put_unconditionally(key, bytes).await
     }
 }
 
@@ -781,6 +803,7 @@ impl ManifestStore for FakeStore {
             eyre::bail!("refused");
         }
         self.puts.lock().unwrap().push(etag.map(str::to_string));
+        tokio::time::sleep(self.delay).await;
         if self.unconditional {
             return Ok(ManifestPutOutcome::ConditionsUnsupported);
         }
@@ -916,6 +939,51 @@ async fn store_errors_are_swallowed() {
         ..FakeStore::default()
     };
     assert_eq!(store(&failing, &remote(), ours(), None).await, None);
+}
+
+fn upload(map_dir: &Path, etag: Option<&str>) -> Upload {
+    Upload {
+        remote: remote(),
+        map: ours(),
+        etag: etag.map(str::to_string),
+        map_dir: map_dir.to_path_buf(),
+        map_name: "map.json".into(),
+    }
+}
+
+#[tokio::test]
+async fn publishing_keeps_a_merged_map_stored_in_time() {
+    let directory = tempfile::tempdir().unwrap();
+    let raced = FakeStore::holding(encode_manifest(&remote(), &theirs()).unwrap());
+    publish_within(
+        Duration::from_secs(60),
+        upload(directory.path(), None),
+        async { Some(&raced) },
+    )
+    .await;
+    assert_eq!(raced.stored_map(), Some(both()));
+    assert_eq!(read_map(&directory.path().join("map.json")), Some(both()));
+}
+
+#[tokio::test]
+async fn publishing_gives_up_after_one_limit_in_all() {
+    let directory = tempfile::tempdir().unwrap();
+    // Each write alone fits in the limit, but a lost race needs two.
+    let slow = FakeStore {
+        delay: Duration::from_millis(200),
+        ..FakeStore::holding(encode_manifest(&remote(), &theirs()).unwrap())
+    };
+    let started = Instant::now();
+    publish_within(
+        Duration::from_millis(300),
+        upload(directory.path(), None),
+        async { Some(&slow) },
+    )
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(slow.puts.lock().unwrap().len(), 2, "the retry was started");
+    assert_eq!(slow.stored_map(), Some(theirs()));
+    assert!(!directory.path().join("map.json").exists());
 }
 
 #[cfg(target_os = "linux")]

@@ -105,7 +105,7 @@ Disable for disposable worktrees to avoid storing objects that cannot be reused 
 
 Read the parts of the compiler a build uses into memory in the background.
 
-On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or `yes`) and off elsewhere; `true` turns it on anywhere and `false` off anywhere. Linux only. At the start of a build, mbx reads the parts of the Rust toolchain that earlier builds with the same toolchain used, so the compiler does not wait on the disk for them. The first build with a toolchain records which parts it used, under `cache_dir`. It reads nothing when those parts are already in memory or memory is short, and it never fails or delays the build.
+On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or `yes`) and off elsewhere; `true` turns it on anywhere and `false` off anywhere. Linux only. At the start of a build, mbx reads the parts of the Rust toolchain that earlier builds with the same toolchain used, so the compiler does not wait on the disk for them. The first build with a toolchain records which parts it used, under `cache_dir`. It reads nothing when those parts are already in memory or memory is short, and it never fails the build. With a remote cache, storing a new record there is given at most three seconds after the build.
 
 ### `display`
 
@@ -269,7 +269,7 @@ A new compiler cannot reuse what an older one cached. A version counts as in use
 
 Free space a build leaves on the cache disk when it stores results, or `"none"`.
 
-A result whose copy into the store would leave less free space than this is not stored; the build goes on and warns once. On a filesystem that clones (APFS, Btrfs), a clone counts as a copy. The exception is a compiler output that `store_hardlink` lets the store link or clone: it shares its bytes with the target directory, takes no space of its own, and is still stored. Unlike `gc.min_free_size`, this collects nothing: it only stops the cache from taking the last of a disk a build still needs.
+A result whose copy into the store would leave less free space than this is not stored; the build goes on and warns once. On a filesystem that clones (APFS, Btrfs), a clone counts as a copy. The exception is a compiler output that `store_hardlink` lets the store link or clone: it shares its bytes with the target directory, takes no space of its own, and is still stored. Unlike `gc.min_free_size`, this collects nothing: it only stops the cache from taking the last of a disk a build still needs. It covers what a build stores and not all it downloads: objects a remote cache sends together in one pack are kept whatever space is left.
 
 ### `http.download_timeout`
 
