@@ -361,7 +361,8 @@ async fn session_environment_directs_cargo_at_the_shim() {
             .unwrap(),
         RUSTDOC_SHIM_STEM
     );
-    assert_eq!(values.get("CARGO_INCREMENTAL").unwrap(), "0");
+    // Left to Cargo, because nothing built through the other wrapper is cached.
+    assert!(!values.contains_key("CARGO_INCREMENTAL"));
     assert_eq!(values.get(VERIFY_ENV).unwrap(), "0");
     assert_eq!(values.get(BUILD_SCRIPT_EXECUTION_ENV).unwrap(), "0");
 
@@ -616,6 +617,30 @@ async fn incremental_builds_leave_cargo_incremental_alone() {
     // Absent, not "1": cargo's own per-profile default is what we want, and
     // forcing the value on would turn incremental on for release too.
     assert!(!values.contains_key("CARGO_INCREMENTAL"));
+
+    session.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn cached_builds_turn_cargo_incremental_off() {
+    let cache = tempfile::tempdir().unwrap();
+    let session_dir = tempfile::tempdir().unwrap();
+    let session = CacheSession::start(session_dir.path(), &test_config(cache.path()))
+        .await
+        .unwrap();
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut values = BTreeMap::new();
+    session
+        .begin(
+            workspace.path(),
+            &workspace.path().join("target"),
+            &["build".to_string()],
+            &mut values,
+        )
+        .await;
+
+    assert_eq!(values["CARGO_INCREMENTAL"], "0");
 
     session.finish().await.unwrap();
 }

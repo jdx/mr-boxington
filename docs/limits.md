@@ -93,7 +93,8 @@ later runs under plain Cargo, outside a build session.
 Cargo builds dependencies non-incrementally, so they remain cacheable, and they
 are the bulk of a cold build.
 
-By default mbx forces `CARGO_INCREMENTAL=0`. Instead, it gives a workspace crate
+By default mbx forces `CARGO_INCREMENTAL=0`, except when it
+[defers to another `RUSTC_WRAPPER`](/incremental#cargo-incremental-mode). Instead, it gives a workspace crate
 its own learned incremental state from its first source edit, and any other
 crate after three consecutive misses with changed sources; see
 [learned incremental reuse](/incremental#learned-incremental-reuse). Those

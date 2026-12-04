@@ -595,9 +595,11 @@ impl CacheSession {
         for (name, value) in &self.gc_env {
             environment.insert(name.clone(), value.clone());
         }
+        let mut deferring_to_wrapper = false;
         if let Some(previous) = environment.insert("RUSTC_WRAPPER".into(), shim.clone())
             && previous != shim
         {
+            deferring_to_wrapper = true;
             // The shim defers to a wrapper that was already configured rather
             // than compiling around it, since that wrapper may do more than
             // cache. Say so, because the alternative is a silent no-op.
@@ -648,7 +650,11 @@ impl CacheSession {
                 Err(error) => warn!("native compiler caching is unavailable: {error:#}"),
             }
         }
-        if self.incremental {
+        if deferring_to_wrapper {
+            // Nothing compiled through someone else's wrapper is cached, so
+            // there is nothing to protect by overriding Cargo: leave
+            // `CARGO_INCREMENTAL` as the build would see it without mbx.
+        } else if self.incremental {
             // Hand the decision back to cargo, which compiles local packages
             // incrementally in dev profiles and never in release. Not
             // overriding is the whole of the feature: the actions themselves
