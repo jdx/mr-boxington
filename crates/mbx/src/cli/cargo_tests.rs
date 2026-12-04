@@ -1314,3 +1314,36 @@ fn configured_build_targets_follow_cargo_install_configuration() {
     // A registry install reads only `CARGO_HOME`, not the caller's checkout.
     assert!(targets(&["install", "ripgrep"]).is_empty());
 }
+
+#[test]
+fn an_alias_that_names_another_workspace_or_target_moves_the_build() {
+    let arguments = |line: &str| {
+        line.split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    for expanded in [
+        "check --target-dir elsewhere",
+        "check --target-dir=elsewhere",
+        "build --manifest-path ../other/Cargo.toml",
+        "-C ../other build",
+        "build --config build.target-dir='elsewhere'",
+    ] {
+        assert!(
+            moves_the_build(&arguments("alias"), &arguments(expanded)),
+            "{expanded}"
+        );
+    }
+    assert!(!moves_the_build(
+        &arguments("nt"),
+        &arguments("nextest run")
+    ));
+    // Typed options were already part of resolving where the build goes, and
+    // a program's own arguments are not Cargo's.
+    let typed = arguments("build --manifest-path app/Cargo.toml");
+    assert!(!moves_the_build(&typed, &typed));
+    assert!(!moves_the_build(
+        &arguments("r"),
+        &arguments("run -- --config app.toml")
+    ));
+}

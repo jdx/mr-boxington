@@ -718,6 +718,7 @@ fn cargo_with_settings_bypass_log_and_roots(
     };
     if view_lease.is_some()
         && compiles(&expanded)
+        && !moves_the_build(arguments, &expanded)
         && let Some(lockfile) = &built_lockfile
         && matches!(&session_outcome, Ok((Ok(status), _)) if *status == ExitCode::SUCCESS)
     {
@@ -759,6 +760,29 @@ fn compiles(arguments: &[String]) -> bool {
                 | "nextest"
         )
     )
+}
+
+/// Whether an alias expanded into options that can send the build to another
+/// workspace or target directory. The roots and the placement were resolved
+/// from the arguments as typed, so neither describes such a build.
+pub(super) fn moves_the_build(typed: &[String], expanded: &[String]) -> bool {
+    fn count(arguments: &[String]) -> usize {
+        arguments
+            .iter()
+            .take_while(|argument| *argument != "--")
+            .filter(|argument| {
+                ["--target-dir", "--manifest-path", "--directory", "--config"]
+                    .iter()
+                    .any(|option| {
+                        argument
+                            .strip_prefix(option)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+                    })
+                    || argument.starts_with("-C")
+            })
+            .count()
+    }
+    count(expanded) > count(typed)
 }
 
 /// Make `cargo fix` compile its primary units through the shim.

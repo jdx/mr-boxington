@@ -7349,6 +7349,39 @@ mod target_views {
     }
 
     #[test]
+    fn an_alias_that_builds_elsewhere_records_nothing_for_the_managed_target() {
+        let store = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        std::fs::create_dir_all(project.path().join(".cargo")).unwrap();
+        std::fs::write(
+            project.path().join(".cargo/config.toml"),
+            "[alias]\nchk-elsewhere = \"check --target-dir elsewhere\"\n",
+        )
+        .unwrap();
+        let run = |arguments: &[&str]| {
+            cargo_with(
+                project.path(),
+                store.path(),
+                &reports.path().join("report.json"),
+                arguments,
+                &[("MBX_TARGET_VIEWS", "1")],
+            );
+        };
+
+        // Writes the lockfile, so the next command leaves it unchanged.
+        run(&["build", "--offline"]);
+        let stamp = project.path().join("target/.mbx-built-lockfile");
+        let _ = std::fs::remove_file(&stamp);
+
+        run(&["chk-elsewhere", "--offline"]);
+
+        assert!(project.path().join("elsewhere/debug").is_dir());
+        assert!(!stamp.exists());
+    }
+
+    #[test]
     fn an_alias_that_names_a_target_directory_keeps_it() {
         let store = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
