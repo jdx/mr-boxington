@@ -302,7 +302,7 @@ pub(crate) fn compile(
         forget_private_artifacts(&root, &outputs);
     }
     let _verification = session::verification::select(|| {
-        let context = base_action_context(rustc, &working_dir, &portable)?;
+        let context = base_action_context(rustc, &working_dir, &portable, &invocation)?;
         Ok(invocation.invocation_digest(&context)?)
     })?;
     let verify = session::verify_requested();
@@ -599,6 +599,7 @@ pub(crate) fn compile(
                         compilation.rustc,
                         compilation.working_dir,
                         compilation.portable,
+                        compilation.invocation,
                     );
                     let restored = context.and_then(|context| {
                         restore_prediction_payload(
@@ -1948,6 +1949,7 @@ fn incremental_unit_identity(compilation: &Compilation<'_>) -> Result<CacheDiges
         compilation.rustc,
         compilation.working_dir,
         compilation.portable,
+        compilation.invocation,
     )?;
     Ok(current_incremental_generation(
         &compilation.invocation.invocation_digest(&context)?,
@@ -2695,6 +2697,7 @@ fn current_manifest_inputs(
             compilation.rustc,
             compilation.working_dir,
             compilation.portable,
+            compilation.invocation,
         )?;
         let invocation_digest = compilation.invocation.invocation_digest(&context)?;
         let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
@@ -3047,7 +3050,7 @@ fn restore_predicted_result(
         portable,
         ..
     } = compilation;
-    let context = base_action_context(compilation.rustc, working_dir, portable)?;
+    let context = base_action_context(compilation.rustc, working_dir, portable, invocation)?;
     let invocation_digest = invocation.invocation_digest(&context)?;
     let task = prediction_task(&invocation_digest);
     let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
@@ -3430,7 +3433,7 @@ fn action_from_parsed_dep_info(
         &portable.mappings,
         session::file_digest_cache(),
     )?;
-    let mut context = base_action_context(compilation.rustc, working_dir, portable)?;
+    let mut context = base_action_context(compilation.rustc, working_dir, portable, invocation)?;
     discovered.clone().apply_to(&mut context)?;
     let candidates = ActionCandidates::build(compilation, context)?;
     Ok((candidates, discovered))
@@ -3442,14 +3445,19 @@ fn base_action_context(
     rustc: &OsStr,
     working_dir: &Path,
     portable: &Portable,
+    invocation: &RustcInvocation,
 ) -> Result<ActionContext> {
     let _phase = crate::phase_timing::phase("key");
     let compiler = compiler_identity(rustc)?;
+    let environment = compiler_environment(
+        invocation.deployment_target_variables(&compiler.host),
+        |name| std::env::var(name).ok(),
+    );
     let mut context = ActionContext {
         compiler,
         working_dir: working_dir.to_path_buf(),
         path_mappings: portable.mappings.clone(),
-        environment: compiler_environment(|name| std::env::var(name).ok()),
+        environment,
         portable_environment: BTreeSet::new(),
         inputs: Vec::new(),
     };
@@ -3468,7 +3476,7 @@ fn base_action_context(
 }
 
 /// Variables rustc reads itself rather than through `env!`, so dep-info never
-/// records them, yet they change what a compilation produces.
+/// records them, yet they change what every compilation produces.
 ///
 /// `RUSTC_BOOTSTRAP` decides whether unstable features and `-Z` flags are
 /// accepted, and how diagnostics describe them. Cargo sets it for every
@@ -3476,18 +3484,31 @@ fn base_action_context(
 /// `-Zforce-unstable-if-unmarked`.
 const COMPILER_ENVIRONMENT: [&str; 1] = ["RUSTC_BOOTSTRAP"];
 
-/// The [`COMPILER_ENVIRONMENT`] values this compilation runs with.
+/// The values this compilation runs with for [`COMPILER_ENVIRONMENT`] and for
+/// `deployment_targets`, the Apple deployment-target variables its target
+/// reads ([`RustcInvocation::deployment_target_variables`]).
 ///
-/// Only a set variable enters the key, so a compilation that sets none keeps
-/// the key it always had. A value that is not UTF-8 is left out, matching
-/// rustc, which reads these with `std::env::var` and treats that as unset.
+/// A [`COMPILER_ENVIRONMENT`] variable enters the key only when set, so a
+/// compilation that sets none keeps the key it always had. A value that is
+/// not UTF-8 is left out, matching rustc, which reads these with
+/// `std::env::var` and treats that as unset.
+///
+/// A deployment-target variable is recorded even when unset. Results stored
+/// before these variables were keyed carry no trace of the value they were
+/// built with, so a compilation that reads one must not share a key with
+/// them, whatever its own value: left unset, it would otherwise restore an
+/// object built for some explicit target in place of the compiler's default.
 fn compiler_environment(
+    deployment_targets: &[&str],
     lookup: impl Fn(&str) -> Option<String>,
 ) -> BTreeMap<String, Option<String>> {
-    COMPILER_ENVIRONMENT
+    let compiler = COMPILER_ENVIRONMENT
         .into_iter()
-        .filter_map(|name| lookup(name).map(|value| (name.into(), Some(value))))
-        .collect()
+        .filter_map(|name| lookup(name).map(|value| (name.into(), Some(value))));
+    let deployment = deployment_targets
+        .iter()
+        .map(|name| ((*name).into(), lookup(name)));
+    compiler.chain(deployment).collect()
 }
 
 /// Find the config Clippy would load before consulting stale dep-info.
@@ -3644,6 +3665,7 @@ fn record_prediction(
             compilation.rustc,
             compilation.working_dir,
             compilation.portable,
+            compilation.invocation,
         )?;
         let invocation_digest = invocation.invocation_digest(&context)?;
         let mut prediction = invocation.prediction(&context, discovered)?;
@@ -3703,6 +3725,7 @@ fn join_flight(compilation: &Compilation<'_>) -> Option<InvocationFlight> {
             compilation.rustc,
             compilation.working_dir,
             compilation.portable,
+            compilation.invocation,
         )?;
         Ok(compilation.invocation.invocation_digest(&context)?)
     })()
@@ -3735,6 +3758,7 @@ fn restore_flight_prediction(
         compilation.rustc,
         compilation.working_dir,
         compilation.portable,
+        compilation.invocation,
     )?;
     restore_prediction_payload(
         compilation,
@@ -3765,6 +3789,7 @@ fn refresh_prediction(
         compilation.rustc,
         compilation.working_dir,
         compilation.portable,
+        compilation.invocation,
     )?;
     let invocation_digest = compilation.invocation.invocation_digest(&context)?;
     let task = prediction_task(&invocation_digest);
@@ -5412,6 +5437,7 @@ fn fetch_shared_state(compilation: &Compilation<'_>, unit: &Path) -> Result<Prev
         compilation.rustc,
         compilation.working_dir,
         compilation.portable,
+        compilation.invocation,
     )?;
     let invocation = compilation.invocation.invocation_digest(&context)?;
     let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
