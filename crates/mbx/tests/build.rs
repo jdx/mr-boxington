@@ -8296,6 +8296,106 @@ mod target_views {
         );
     }
 
+    /// A profile can keep its pinned mbx binaries and lose its `build/`
+    /// directory, which is all a checkout needs to be given another's units
+    /// again. The copied build scripts are launchers for a binary pinned in
+    /// the other checkout, so that binary has to arrive with them.
+    #[cfg(unix)]
+    #[test]
+    fn copied_build_scripts_run_in_a_profile_that_already_pins_another_mbx() {
+        let store = tempfile::tempdir().unwrap();
+        let cargo_home = tempfile::tempdir().unwrap();
+        let repository = tempfile::tempdir().unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        write_seeded_dependency(repository.path());
+        for checkout in [first.path(), second.path()] {
+            write_git_dependent_project(checkout, repository.path());
+        }
+        let home = cargo_home.path().to_str().unwrap();
+        let status = Command::new(cargo())
+            .current_dir(first.path())
+            .args(["generate-lockfile"])
+            .env("CARGO_HOME", home)
+            .status()
+            .expect("cargo should run");
+        assert!(status.success(), "the fixture should resolve");
+        std::fs::copy(
+            first.path().join("Cargo.lock"),
+            second.path().join("Cargo.lock"),
+        )
+        .unwrap();
+        let settings = [("MBX_TARGET_VIEWS", "1"), ("CARGO_HOME", home)];
+
+        build_with(
+            first.path(),
+            store.path(),
+            &reports.path().join("first.json"),
+            &settings,
+        );
+        let cargo_1_100 = managed(first.path())
+            .join("debug/build/seeded-dep")
+            .read_dir()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|unit| unit.path().join("fingerprint").is_dir());
+        if !cargo_1_100 {
+            eprintln!("skipped: Cargo before 1.100 keeps no unit directories to copy");
+            return;
+        }
+        build_with(
+            second.path(),
+            store.path(),
+            &reports.path().join("alone.json"),
+            &[
+                ("MBX_TARGET_VIEWS", "1"),
+                ("CARGO_HOME", home),
+                ("MBX_TARGET_SEED", "0"),
+            ],
+        );
+        let profile = managed(second.path()).join("debug");
+        std::fs::remove_dir_all(profile.join("build")).unwrap();
+        // Both checkouts were built by this one mbx, so they pin it under one
+        // name. Renaming it here stands for a profile built by another mbx.
+        let shims = profile.join(".mbx-build-script-shims");
+        let pinned = std::fs::read_dir(&shims)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        assert_eq!(pinned.len(), 1, "one mbx built the profile: {pinned:?}");
+        std::fs::rename(&pinned[0], shims.join("0000000000000000")).unwrap();
+
+        // The changed variable makes Cargo run the copied build script again
+        // without compiling it, through the launcher that came with it.
+        let (_, stderr) = build_with(
+            second.path(),
+            store.path(),
+            &reports.path().join("seeded.json"),
+            &[
+                ("MBX_TARGET_VIEWS", "1"),
+                ("CARGO_HOME", home),
+                ("SEEDED_FLAVOR", "spicy"),
+            ],
+        );
+        assert!(
+            stderr.contains("registry build units from"),
+            "the profile should be given the other checkout's units: {stderr}"
+        );
+        let flavors = find_files(&profile.join("build/seeded-dep"), |path| {
+            file_name_is(path, |name| name == "flavor.rs")
+        })
+        .into_iter()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect::<Vec<_>>();
+        assert!(
+            flavors.iter().any(|flavor| flavor.contains("spicy")),
+            "the copied build script should have run here: {flavors:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_new_checkouts_first_check_starts_with_another_checkouts_check_units() {
