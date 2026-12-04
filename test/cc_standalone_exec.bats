@@ -272,6 +272,27 @@ EOF
   cached/probe
 }
 
+@test "a clang-cl alias of the clang shim runs clang in cl mode" {
+  if ! command -v clang >/dev/null 2>&1; then
+    skip "clang is not available"
+  fi
+  local project="$BATS_TEST_TMPDIR/alias"
+  mkdir -p "$project/bin"
+  cd "$project"
+
+  # cargo-xwin links `clang-cl` to whichever `clang` is first on `PATH`, which
+  # under `mbx exec` is the shim. `/?` is help only in cl mode.
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  run "$MBX_BIN" exec sh -c 'ln -s "$(command -v clang)" bin/clang-cl && bin/clang-cl "/?"'
+  assert_success
+  assert_output --partial 'CL.EXE COMPATIBILITY OPTIONS'
+
+  # The alias still works once the session that made it is gone.
+  run bin/clang-cl "/?"
+  assert_success
+  assert_output --partial 'CL.EXE COMPATIBILITY OPTIONS'
+}
+
 @test "a failing command's exit code passes through" {
   local project="$BATS_TEST_TMPDIR/failing"
   write_project "$project"

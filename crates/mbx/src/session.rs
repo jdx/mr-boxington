@@ -1568,6 +1568,10 @@ const PATH_SHIM_NAMES: &[(&str, CcLanguage)] = &[
     ("cl.exe", CcLanguage::Cxx),
 ];
 
+/// A name a build links to a `clang` shim to ask for clang's `cl.exe` mode, as
+/// cargo-xwin does. mbx installs no shim under it.
+const CLANG_CL_ALIAS: &str = "clang-cl";
+
 /// The language a standalone shim name selects, if the name is one.
 fn path_shim_language(name: &str) -> Option<CcLanguage> {
     PATH_SHIM_NAMES
@@ -1594,6 +1598,7 @@ fn cc_shim_language(stem: &str) -> Option<CcLanguage> {
         CC_SHIM_STEM | LEGACY_CC_SHIM_STEM => Some(CcLanguage::C),
         CXX_SHIM_STEM => Some(CcLanguage::Cxx),
         "cl" if cfg!(windows) => Some(CcLanguage::Cxx),
+        CLANG_CL_ALIAS => Some(CcLanguage::C),
         // `mbx-cxx-...` is tested first: neither `mbx-c-` nor `mbx-cc-` is a
         // prefix of it, but reading it the other way round invites the mistake.
         other if other.starts_with(&format!("{CXX_SHIM_STEM}-")) => Some(CcLanguage::Cxx),
@@ -1646,6 +1651,9 @@ pub fn run_cc_shim(language: CcLanguage) -> ExitCode {
     // stream, and a diagnostic mixed into it changes what they decide.
     reserve_stderr_for_compiler();
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if invoked_as_clang_cl() {
+        return run_clang_cl_alias(arguments);
+    }
     let compiler = match real_compiler(language) {
         Ok(compiler) => compiler,
         Err(error) => {
@@ -1671,6 +1679,47 @@ pub fn run_cc_shim(language: CcLanguage) -> ExitCode {
         }
     }
     run_transparent_cc(compiler, arguments)
+}
+
+fn invoked_as_clang_cl() -> bool {
+    std::env::args_os()
+        .next()
+        .as_deref()
+        .map(Path::new)
+        .and_then(Path::file_stem)
+        .is_some_and(|stem| stem == CLANG_CL_ALIAS)
+}
+
+/// Run an alias of the `clang` shim the way the same alias of `clang` runs.
+///
+/// clang picks its driver mode from the name it was invoked under, which the
+/// shim replaces with the real compiler's, so the mode is passed as a flag. The
+/// session's pinned `MBX_REAL_CC` is the platform's `cc`, which is not what the
+/// alias names. These compilations are not cached.
+fn run_clang_cl_alias(arguments: Vec<OsString>) -> ExitCode {
+    // Pins are keyed by the shim's name; a file on `PATH` needs its extension.
+    const CLANG: &str = "clang";
+    let file = format!("{CLANG}{}", std::env::consts::EXE_SUFFIX);
+    let compiler = match pinned_path_shim(CLANG)
+        .map(|compiler| Ok(compiler.into_os_string()))
+        .unwrap_or_else(|| compiler_on_path(&file))
+    {
+        Ok(compiler) => compiler,
+        Err(error) => {
+            eprintln!("mbx[error]: the clang-cl alias found no compiler to run: {error:#}");
+            return ExitCode::from(1);
+        }
+    };
+    hide_shim_directories_from_compiler();
+    run_transparent_cc(compiler, clang_cl_arguments(arguments))
+}
+
+/// First, so a `--driver-mode` the caller passed still wins: clang takes the
+/// last one.
+fn clang_cl_arguments(arguments: Vec<OsString>) -> Vec<OsString> {
+    std::iter::once(OsString::from("--driver-mode=cl"))
+        .chain(arguments)
+        .collect()
 }
 
 /// Drop mbx's shim directories from the `PATH` the real compiler inherits.
@@ -1734,6 +1783,11 @@ fn real_compiler(language: CcLanguage) -> Result<OsString> {
         .filter(|name| path_shim_language(name).is_some())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| language.default_driver().to_string());
+    compiler_on_path(&name)
+}
+
+/// The first `name` on `PATH` that is neither this binary nor another shim.
+fn compiler_on_path(name: &str) -> Result<OsString> {
     let current = std::env::current_exe().ok();
     let path = std::env::var_os("PATH").unwrap_or_default();
     for directory in std::env::split_paths(&path) {
@@ -1744,7 +1798,7 @@ fn real_compiler(language: CcLanguage) -> Result<OsString> {
         if is_shim_directory(&directory) {
             continue;
         }
-        let candidate = directory.join(&name);
+        let candidate = directory.join(name);
         if !candidate.is_file() || is_same_binary(&candidate, current.as_deref()) {
             continue;
         }

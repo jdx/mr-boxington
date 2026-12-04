@@ -697,6 +697,20 @@ fn path_shim_names_select_their_language() {
 }
 
 #[test]
+fn a_clang_cl_alias_is_a_shim_that_keeps_a_chosen_driver_mode_last() {
+    assert_eq!(cc_shim_language("clang-cl"), Some(CcLanguage::C));
+    // It is only ever an alias somebody else made, so nothing installs it.
+    assert_eq!(path_shim_language("clang-cl"), None);
+    assert_eq!(
+        clang_cl_arguments(vec!["--driver-mode=gcc".into()]),
+        [
+            OsString::from("--driver-mode=cl"),
+            OsString::from("--driver-mode=gcc")
+        ]
+    );
+}
+
+#[test]
 fn exec_identity_is_shared_across_checkouts_with_one_lockfile() {
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
