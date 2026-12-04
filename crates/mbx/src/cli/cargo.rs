@@ -740,26 +740,58 @@ fn cargo_with_settings_bypass_log_and_roots(
 
 /// Whether a Cargo command that succeeds has built against the lockfile it
 /// leaves. `cargo update`, say, rewrites the lockfile and builds nothing.
-fn compiles(arguments: &[String]) -> bool {
-    matches!(
-        super::launch::cargo_subcommand(arguments),
+pub(super) fn compiles(arguments: &[String]) -> bool {
+    match super::launch::cargo_subcommand(arguments) {
         Some(
-            "build"
-                | "b"
-                | "check"
-                | "c"
-                | "test"
-                | "t"
-                | "run"
-                | "r"
-                | "bench"
-                | "clippy"
-                | "doc"
-                | "d"
-                | "rustc"
-                | "nextest"
-        )
-    )
+            "build" | "b" | "check" | "c" | "test" | "t" | "run" | "r" | "bench" | "clippy" | "doc"
+            | "d" | "rustc",
+        ) => true,
+        Some("nextest") => nextest_compiles(arguments),
+        _ => false,
+    }
+}
+
+/// Whether a nextest command builds. Some build nothing, and `run` and `list`
+/// build nothing when they reuse an archive or binaries built earlier.
+fn nextest_compiles(arguments: &[String]) -> bool {
+    let own = arguments
+        .iter()
+        .skip_while(|argument| *argument != "nextest")
+        .skip(1)
+        .take_while(|argument| *argument != "--");
+    let command = own.clone().find(|argument| {
+        [
+            "run",
+            "r",
+            "list",
+            "archive",
+            "bench",
+            "show-config",
+            "self",
+            "store",
+            "replay",
+            "debug",
+            "help",
+        ]
+        .contains(&argument.as_str())
+    });
+    let reuses = || {
+        own.clone().any(|argument| {
+            ["--archive-file", "--binaries-metadata"]
+                .iter()
+                .any(|option| {
+                    argument
+                        .strip_prefix(option)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+                })
+        })
+    };
+    match command.map(String::as_str) {
+        // `archive` names the file it writes with the same option.
+        Some("archive") => true,
+        Some("run" | "r" | "list" | "bench") => !reuses(),
+        _ => false,
+    }
 }
 
 /// Whether an alias expanded into options that can send the build to another

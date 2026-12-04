@@ -440,7 +440,8 @@ collection removes them without waiting for `target.max_age`, once:
   `doc`, `rustc`, or `nextest`) has succeeded with the lockfile as it is. A
   run during which `Cargo.lock` changed, including one that updated it, does
   not count, nor does an alias that adds its own target directory, manifest,
-  or configuration;
+  or configuration, nor a `nextest` run that reuses an archive or binaries
+  built earlier;
 - that lockfile has been the one built for a day; and
 - the unit itself has gone untouched for a day, plus the day of slack described
   above.

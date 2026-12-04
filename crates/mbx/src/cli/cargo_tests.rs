@@ -1347,3 +1347,32 @@ fn an_alias_that_names_another_workspace_or_target_moves_the_build() {
         &arguments("run -- --config app.toml")
     ));
 }
+
+#[test]
+fn nextest_compiles_only_when_it_builds_the_tests_it_uses() {
+    let compiles = |arguments: &str| {
+        super::cargo::compiles(&arguments.split(' ').map(str::to_string).collect::<Vec<_>>())
+    };
+    for builds in [
+        "nextest run",
+        "nextest --color always r",
+        "nextest list",
+        "nextest archive --archive-file tests.tar.zst",
+        "nextest run -- --archive-file",
+    ] {
+        assert!(compiles(builds), "{builds}");
+    }
+    for reuses_or_builds_nothing in [
+        "nextest run --archive-file tests.tar.zst",
+        "nextest run --archive-file=tests.tar.zst",
+        "nextest list --binaries-metadata binaries.json",
+        "nextest show-config test-groups",
+        "nextest store list",
+        "nextest self update",
+    ] {
+        assert!(
+            !compiles(reuses_or_builds_nothing),
+            "{reuses_or_builds_nothing}"
+        );
+    }
+}
