@@ -60,6 +60,10 @@ pub mod util;
 mod analyze;
 mod ar;
 mod build_script;
+// A program of its own, compiled apart from this crate. Its tests run here.
+#[cfg(test)]
+#[path = "../launcher/main.rs"]
+mod build_script_launcher;
 mod cargo_layout;
 mod cc;
 mod compiler_warm;
