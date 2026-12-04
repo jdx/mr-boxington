@@ -137,6 +137,70 @@ pub fn answer(_: TokenStream) -> TokenStream {
         }
     }
 
+    # Windows scans a new executable before its first run, and the cost
+    # follows its size, so what mbx leaves at a build script's path has to be
+    # small. It starts the mbx pinned under the profile, and the build script
+    # itself when that mbx is gone.
+    It 'runs a build script through a small launcher' {
+        New-Item -ItemType Directory -Path src | Out-Null
+        @'
+[package]
+name = "launcher-fixture"
+version = "0.1.0"
+edition = "2024"
+'@ | Set-Content -Encoding utf8 Cargo.toml
+        @'
+fn main() {
+    println!("cargo:rerun-if-env-changed=LAUNCHER_FIXTURE");
+    let value = std::env::var("LAUNCHER_FIXTURE").unwrap_or_default();
+    println!("cargo:rustc-env=LAUNCHER_FIXTURE={value}");
+}
+'@ | Set-Content -Encoding utf8 build.rs
+        'fn main() { println!("{}", env!("LAUNCHER_FIXTURE")); }' | Set-Content -Encoding utf8 src\main.rs
+
+        $original = [Environment]::GetEnvironmentVariable('LAUNCHER_FIXTURE', 'Process')
+        try {
+            $env:LAUNCHER_FIXTURE = 'one'
+            $lockfile = & cargo generate-lockfile 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $lockfile
+            $cold = & mbx build 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $cold
+            (& target\debug\launcher-fixture.exe | Out-String).Trim() | Should -Be 'one'
+
+            $preserved = @(Get-ChildItem -Recurse -File target\debug\build -Filter '*.mbx-real')
+            $preserved.Count | Should -Be 1
+            $launcher = Get-Item -LiteralPath ($preserved[0].FullName -replace '\.mbx-real$', '')
+            $launcher.Length | Should -BeLessThan 1MB
+            $pinned = @(Get-ChildItem -File target\debug\.mbx-build-script-shims\*\mbx.exe)
+            $pinned.Count | Should -Be 1
+
+            # Plain Cargo reruns the script through the launcher and the
+            # pinned mbx, which runs it uncached outside a session.
+            $env:LAUNCHER_FIXTURE = 'two'
+            $plain = & cargo build 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $plain
+            (& target\debug\launcher-fixture.exe | Out-String).Trim() | Should -Be 'two'
+
+            # Without the pinned mbx the launcher runs the build script itself.
+            Remove-Item -Recurse -Force target\debug\.mbx-build-script-shims
+            $env:LAUNCHER_FIXTURE = 'three'
+            $alone = & cargo build 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $alone
+            (& target\debug\launcher-fixture.exe | Out-String).Trim() | Should -Be 'three'
+            (Get-Item -LiteralPath $launcher.FullName).Length | Should -Be $launcher.Length
+
+            # A fresh target directory gets its launcher from a cache hit.
+            Remove-Item -Recurse -Force target
+            $env:LAUNCHER_FIXTURE = 'one'
+            $warm = & mbx build 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $warm
+            $warm | Should -Match 'mbx\[cache\]: (?:object cache: )?[1-9][0-9]* hits, 0 misses' -Because $warm
+            (& target\debug\launcher-fixture.exe | Out-String).Trim() | Should -Be 'one'
+        } finally {
+            [Environment]::SetEnvironmentVariable('LAUNCHER_FIXTURE', $original, 'Process')
+        }
+    }
+
     It 'restores an MSVC object compiled through mbx exec' {
         New-Item -ItemType Directory -Path src | Out-Null
         'int answer(void) { return 42; }' | Set-Content -Encoding ascii src\hello.c

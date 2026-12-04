@@ -60,7 +60,8 @@ fn compile_launcher() -> Result<PathBuf, String> {
         // Windows scans each new launcher before its first run, so its size is
         // paid once per build script. Nothing in it is hot.
         .args(["-C", "opt-level=s", "-C", "codegen-units=1"])
-        .args(["-C", "panic=abort", "-C", "debuginfo=0", "-C", "strip=symbols"])
+        .args(["-C", "panic=abort", "-C", "debuginfo=0"])
+        .args(["-C", "strip=symbols"])
         // A lint a newer rustc adds must not cost the launcher.
         .args(["-A", "warnings"])
         // Keep the checkout's path out of the embedded bytes.

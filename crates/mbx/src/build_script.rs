@@ -209,11 +209,7 @@ fn pinned_binary_identity(mbx: &Path) -> std::io::Result<String> {
     identity.extend_from_slice(&metadata.len().to_le_bytes());
     identity.extend_from_slice(&modified.map_or(0, |time| time.as_nanos()).to_le_bytes());
     let identity = CacheDigest::blake3(&identity);
-    Ok(identity
-        .hash
-        .get(..16)
-        .unwrap_or(&identity.hash)
-        .to_owned())
+    Ok(identity.hash.get(..16).unwrap_or(&identity.hash).to_owned())
 }
 
 #[cfg(unix)]

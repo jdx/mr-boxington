@@ -43,7 +43,10 @@ fn a_trailer_names_its_pinned_directory() {
 #[test]
 fn a_launcher_without_a_trailer_names_no_pinned_directory() {
     assert_eq!(trailer_identity(b""), None);
-    assert_eq!(trailer_identity(b"launcher bytes with no trailer at all"), None);
+    assert_eq!(
+        trailer_identity(b"launcher bytes with no trailer at all"),
+        None
+    );
     let mut wrong_magic = trailer(IDENTITY).unwrap();
     *wrong_magic.last_mut().unwrap() = b'2';
     assert_eq!(trailer_identity(&wrong_magic), None);
@@ -125,10 +128,7 @@ fn the_preserved_build_script_is_found_as_mbx_finds_it() {
         executable_name("build_script_build-ffffff")
     )));
     assert_eq!(real_build_script(&unhashed), None);
-    assert_eq!(
-        crate::session::find_build_script_real_path(&unhashed),
-        None
-    );
+    assert_eq!(crate::session::find_build_script_real_path(&unhashed), None);
 }
 
 fn rustc(source: &Path, output: &Path) {
