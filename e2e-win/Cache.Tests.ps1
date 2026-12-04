@@ -167,7 +167,7 @@ fn main() {
             $LASTEXITCODE | Should -Be 0 -Because $cold
             (& target\debug\launcher-fixture.exe | Out-String).Trim() | Should -Be 'one'
 
-            $preserved = @(Get-ChildItem -Recurse -File target\debug\build -Filter '*.mbx-real')
+            $preserved = @(Get-ChildItem -Recurse -File target\debug\build | Where-Object { $_.Name.EndsWith('.mbx-real') })
             $preserved.Count | Should -Be 1
             $launcher = Get-Item -LiteralPath ($preserved[0].FullName -replace '\.mbx-real$', '')
             $launcher.Length | Should -BeLessThan 1MB

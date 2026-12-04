@@ -192,6 +192,9 @@ jobs:
           # workflow_call preserves the caller's branch context, so tell mbx
           # explicitly that this artifact build must bypass its cache.
           MBX_RELEASE: 1
+          # A Windows mbx built without its build-script launcher works but is
+          # slow, and only a warning says so. Fail the release build instead.
+          MBX_REQUIRE_BUILD_SCRIPT_LAUNCHER: 1
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: ./target/mbx-bootstrap/mbx${{ runner.os == 'Windows' && '.exe' || '' }} build --release --locked --package mbx --target ${{ matrix.target }}

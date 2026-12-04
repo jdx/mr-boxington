@@ -6,17 +6,23 @@
 //! the rustc that is compiling mbx and names the result for `include_bytes!`.
 //!
 //! If the launcher does not compile, mbx is built without it and copies itself
-//! to each build-script path as it did before, which works but is slow. Other
-//! targets have no launcher executable and this script does nothing for them.
+//! to each build-script path as it did before, which works but is slow. A
+//! build that sets `MBX_REQUIRE_BUILD_SCRIPT_LAUNCHER`, as the release build
+//! does, fails instead. Other targets have no launcher executable and this
+//! script does nothing for them.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Set by a build that must not fall back to an mbx without the launcher.
+const REQUIRE: &str = "MBX_REQUIRE_BUILD_SCRIPT_LAUNCHER";
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(mbx_build_script_launcher)");
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=launcher/main.rs");
     println!("cargo::rerun-if-env-changed=RUSTC_LINKER");
+    println!("cargo::rerun-if-env-changed={REQUIRE}");
     if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }
@@ -27,6 +33,10 @@ fn main() {
                 "cargo::rustc-env=MBX_BUILD_SCRIPT_LAUNCHER={}",
                 launcher.display()
             );
+        }
+        Err(reason) if std::env::var_os(REQUIRE).is_some() => {
+            println!("cargo::error=the build-script launcher did not compile: {reason}");
+            std::process::exit(1);
         }
         Err(reason) => println!(
             "cargo::warning=this mbx will copy itself to every build script's path, \
