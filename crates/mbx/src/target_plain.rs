@@ -516,10 +516,15 @@ fn with_resolved_entries(precedence: &Precedence) -> Precedence {
 /// Whether `target_dir` lies under mbx's root, by name or once resolved.
 fn under_root(root: &Path, target_dir: &Path) -> bool {
     // A root that does not exist yet holds nothing, and is still compared by
+    // name. Windows resolves a path to its verbatim form, which no path
+    // named the usual way starts with, so both sides are compared without it:
+    // a directory under the root that does not exist yet can only be told by
     // name.
-    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    target_dir.starts_with(&root)
-        || std::fs::canonicalize(target_dir).is_ok_and(|resolved| resolved.starts_with(&root))
+    let root =
+        std::fs::canonicalize(root).map_or_else(|_| root.to_path_buf(), without_verbatim_prefix);
+    without_verbatim_prefix(target_dir.to_path_buf()).starts_with(&root)
+        || std::fs::canonicalize(target_dir)
+            .is_ok_and(|resolved| without_verbatim_prefix(resolved).starts_with(&root))
 }
 
 #[cfg(unix)]
