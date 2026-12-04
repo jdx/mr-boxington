@@ -361,6 +361,7 @@ async fn handshake_and_blob_round_trip() {
     let request = AgentRequest::StoreBlob {
         digest: digest.clone(),
         source,
+        link: false,
     };
     let mut encoded = serde_json::to_vec(&request).unwrap();
     encoded.push(b'\n');
@@ -393,6 +394,47 @@ async fn handshake_and_blob_round_trip() {
     );
 }
 
+/// Only a store the shim marked as a compiler output may share the output's
+/// file. Where the filesystem clones, neither does.
+#[cfg(unix)]
+#[test]
+fn the_agent_links_only_outputs_the_shim_marks() {
+    use std::os::unix::fs::MetadataExt as _;
+    let directory = tempfile::tempdir().unwrap();
+    let agent = CacheAgent::new(directory.path().join("cache"), "test-version");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut connection = ConnectionUploads::default();
+    let mut store = |name: &str, bytes: &[u8], link: bool| {
+        let source = directory.path().join(name);
+        std::fs::write(&source, bytes).unwrap();
+        let digest = CacheDigest::blake3(bytes);
+        let AgentResponse::Stored { path } = runtime
+            .block_on(agent.store_blob(&digest, &source, link, &mut connection))
+            .unwrap()
+        else {
+            panic!("not stored");
+        };
+        let source = std::fs::metadata(&source).unwrap();
+        let stored = std::fs::metadata(&path).unwrap();
+        (
+            source.ino() == stored.ino(),
+            source.permissions().readonly(),
+        )
+    };
+
+    assert_eq!(store("staged", b"staging file", false), (false, false));
+    let (shared, read_only) = store("output", b"compiler output", true);
+    assert_eq!(
+        shared, read_only,
+        "a linked output is read-only, and only it"
+    );
+    let probe = directory.path().join("probe");
+    std::fs::write(&probe, b"probe").unwrap();
+    if !crate::shared_file::try_clone(&probe, &directory.path().join("probe-clone")).unwrap() {
+        assert!(shared, "a filesystem that cannot clone links");
+    }
+}
+
 /// A blob torn by a crash between its rename and the bytes reaching disk sits
 /// under a valid name with the wrong content. Nothing restores from it, and
 /// nothing fails on it either: it is a miss, and the compilation that follows
@@ -417,7 +459,7 @@ fn a_torn_blob_is_a_miss_that_republishing_repairs() {
     let mut connection = ConnectionUploads::default();
     let response = tokio::runtime::Runtime::new()
         .unwrap()
-        .block_on(agent.store_blob(&digest, &source, &mut connection))
+        .block_on(agent.store_blob(&digest, &source, false, &mut connection))
         .unwrap();
     assert!(matches!(response, AgentResponse::Stored { .. }));
     assert_eq!(
@@ -1920,6 +1962,173 @@ async fn a_proven_locally_inherited_fallback_is_published_under_its_new_identity
     published.assert_async().await;
 }
 
+#[test]
+fn the_first_manifest_generation_is_the_task_identity_itself() {
+    let task = "a".repeat(64);
+    assert_eq!(generation_task_identity(&task, 1).unwrap(), task);
+    let second = generation_task_identity(&task, 2).unwrap();
+    assert_eq!(
+        second,
+        blake3::hash(
+            format!(
+                r#"{{"generation":2,"kind":"task_action_manifest_generation","task":"{task}"}}"#
+            )
+            .as_bytes()
+        )
+        .to_hex()
+        .to_string()
+    );
+    assert!(is_task_identity(&second));
+    assert_ne!(second, generation_task_identity(&task, 3).unwrap());
+    assert_ne!(
+        second,
+        generation_task_identity(&"b".repeat(64), 2).unwrap()
+    );
+    assert!(generation_task_identity("not-an-identity", 2).is_err());
+}
+
+/// What an older client recorded for a task, served under the identity
+/// that client addresses it by.
+async fn serve_task_manifest(
+    server: &mut mockito::ServerGuard,
+    addressed: &str,
+    predictions: Vec<ActionPrediction>,
+) -> mockito::Mock {
+    let bytes = canonical_json(&TaskActionManifest {
+        version: TASK_ACTION_MANIFEST_VERSION,
+        task: addressed.to_owned(),
+        predictions,
+    })
+    .unwrap();
+    let etag = blake3::hash(&bytes).to_hex().to_string();
+    let (_, selector) = CacheAgent::task_manifest_selector(addressed).unwrap();
+    server
+        .mock("GET", action_manifest_path(&selector).as_str())
+        .with_status(200)
+        .with_header("etag", &format!("\"{etag}\""))
+        .with_body(bytes)
+        .expect(1)
+        .create_async()
+        .await
+}
+
+#[tokio::test]
+async fn a_rewritten_prediction_goes_to_its_generation_and_not_to_an_older_clients_manifest() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let mut server = mockito::Server::new_async().await;
+    let task = "d".repeat(64);
+    let current = generation_task_identity(&task, TASK_MANIFEST_GENERATION).unwrap();
+    let released = seeded_predictions(&["hit by both", "only built by the older client"]);
+    let older = serve_task_manifest(&mut server, &task, released.clone()).await;
+    let (_, older_selector) = CacheAgent::task_manifest_selector(&task).unwrap();
+    let older_untouched = server
+        .mock("PUT", action_manifest_path(&older_selector).as_str())
+        .expect(0)
+        .create_async()
+        .await;
+    let (_, selector) = CacheAgent::task_manifest_selector(&current).unwrap();
+    let missing = server
+        .mock("GET", action_manifest_path(&selector).as_str())
+        .with_status(404)
+        .expect(1)
+        .create_async()
+        .await;
+    // A hit re-records its prediction in the current payload format, which
+    // the older client could not parse.
+    let rewritten = ActionPrediction {
+        payload: r#"{"newer":true}"#.into(),
+        ..released[0].clone()
+    };
+    let expected = canonical_json(&TaskActionManifest {
+        version: TASK_ACTION_MANIFEST_VERSION,
+        task: current.clone(),
+        predictions: vec![released[1].clone(), rewritten.clone()],
+    })
+    .unwrap();
+    let published = server
+        .mock("PUT", action_manifest_path(&selector).as_str())
+        .match_header("if-none-match", "*")
+        .match_body(expected)
+        .with_status(201)
+        .expect(1)
+        .create_async()
+        .await;
+    let agent = remote_agent(&server, cache, RemoteCacheMode::ReadWrite)
+        .with_remote_manifest_generation(TASK_MANIFEST_GENERATION);
+
+    let run = agent.begin_task_on_prediction(&task).await.unwrap();
+    {
+        let runs = agent.task_actions.lock().unwrap();
+        let state = runs.get(&run).unwrap();
+        assert_eq!(
+            state.predictions,
+            released
+                .iter()
+                .map(|prediction| (prediction.invocation.clone(), prediction.clone()))
+                .collect::<BTreeMap<_, _>>(),
+            "the older client's predictions are the baseline"
+        );
+        assert_eq!(
+            state.remote_predictions.as_ref().unwrap().len(),
+            2,
+            "and count as published"
+        );
+    }
+    assert!(matches!(
+        agent
+            .respond(AgentRequest::RecordActionPrediction {
+                task: run.clone(),
+                prediction: rewritten,
+            })
+            .await,
+        AgentResponse::ActionPredictionRecorded
+    ));
+    agent.commit_task(&run).await.unwrap();
+
+    older.assert_async().await;
+    missing.assert_async().await;
+    published.assert_async().await;
+    older_untouched.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_generations_own_prediction_wins_over_an_older_clients() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let mut server = mockito::Server::new_async().await;
+    let task = "e".repeat(64);
+    let current = generation_task_identity(&task, TASK_MANIFEST_GENERATION).unwrap();
+    let released = seeded_predictions(&["predicted by both", "only predicted by the older client"]);
+    let newer = ActionPrediction {
+        payload: r#"{"newer":true}"#.into(),
+        ..released[0].clone()
+    };
+    let older = serve_task_manifest(&mut server, &task, released.clone()).await;
+    let own = serve_task_manifest(&mut server, &current, vec![newer.clone()]).await;
+    let agent = remote_agent(&server, cache, RemoteCacheMode::ReadOnly)
+        .with_remote_manifest_generation(TASK_MANIFEST_GENERATION);
+
+    let run = agent.begin_task_on_prediction(&task).await.unwrap();
+
+    older.assert_async().await;
+    own.assert_async().await;
+    let runs = agent.task_actions.lock().unwrap();
+    let state = runs.get(&run).unwrap();
+    assert_eq!(
+        state.predictions,
+        [newer, released[1].clone()]
+            .into_iter()
+            .map(|prediction| (prediction.invocation.clone(), prediction))
+            .collect::<BTreeMap<_, _>>()
+    );
+    assert_eq!(
+        state.remote_manifest.as_ref().unwrap().task,
+        task,
+        "the remote copy is held under the task it predicts"
+    );
+}
+
 #[tokio::test]
 async fn strict_prefetch_inherits_a_local_fallback_when_its_provenance_lookup_fails() {
     let directory = tempfile::tempdir().unwrap();
@@ -2361,6 +2570,240 @@ async fn a_write_only_hit_adds_a_fallback_missing_from_the_remote_manifest() {
     published.assert_async().await;
 }
 
+#[tokio::test]
+async fn a_write_only_hit_does_not_hide_an_older_generations_value_behind_a_stale_local_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let task = "a".repeat(64);
+    let current = generation_task_identity(&task, TASK_MANIFEST_GENERATION).unwrap();
+    let recorded = seeded_predictions(&["recorded by an older client"]).remove(0);
+    let stale = ActionPrediction {
+        payload: r#"{"stale":true}"#.into(),
+        ..recorded.clone()
+    };
+    CacheAgent::new(directory.path().join("writer"), "test-version")
+        .persist_task_manifest(&TaskActionManifest {
+            version: TASK_ACTION_MANIFEST_VERSION,
+            task: task.clone(),
+            predictions: vec![stale.clone()],
+        })
+        .unwrap();
+    let bytes = canonical_json(&TaskActionManifest {
+        version: TASK_ACTION_MANIFEST_VERSION,
+        task: task.clone(),
+        predictions: vec![recorded.clone()],
+    })
+    .unwrap();
+    let etag = blake3::hash(&bytes).to_hex().to_string();
+    let (_, older_selector) = CacheAgent::task_manifest_selector(&task).unwrap();
+    // Read once by the writer at commit and once by the reader below.
+    let older = server
+        .mock("GET", action_manifest_path(&older_selector).as_str())
+        .with_status(200)
+        .with_header("etag", &format!("\"{etag}\""))
+        .with_body(bytes)
+        .expect(2)
+        .create_async()
+        .await;
+    let older_untouched = server
+        .mock("PUT", action_manifest_path(&older_selector).as_str())
+        .expect(0)
+        .create_async()
+        .await;
+    let (_, selector) = CacheAgent::task_manifest_selector(&current).unwrap();
+    let missing = server
+        .mock("GET", action_manifest_path(&selector).as_str())
+        .with_status(404)
+        .expect(2)
+        .create_async()
+        .await;
+    let not_published = server
+        .mock("PUT", action_manifest_path(&selector).as_str())
+        .with_status(201)
+        .expect(0)
+        .create_async()
+        .await;
+    let writer = remote_agent(
+        &server,
+        directory.path().join("writer"),
+        RemoteCacheMode::WriteOnly,
+    )
+    .with_remote_manifest_generation(TASK_MANIFEST_GENERATION);
+
+    let run = writer.begin_task_on_prediction(&task).await.unwrap();
+    assert!(matches!(
+        writer
+            .respond(AgentRequest::RecordActionPrediction {
+                task: run.clone(),
+                prediction: stale,
+            })
+            .await,
+        AgentResponse::ActionPredictionRecorded
+    ));
+    writer.commit_task(&run).await.unwrap();
+    not_published.assert_async().await;
+
+    let reader = remote_agent(
+        &server,
+        directory.path().join("reader"),
+        RemoteCacheMode::ReadOnly,
+    )
+    .with_remote_manifest_generation(TASK_MANIFEST_GENERATION);
+    let run = reader.begin_task_on_prediction(&task).await.unwrap();
+    {
+        let runs = reader.task_actions.lock().unwrap();
+        assert_eq!(
+            runs.get(&run).unwrap().predictions,
+            BTreeMap::from([(recorded.invocation.clone(), recorded)]),
+            "the older client's value still reaches a current reader"
+        );
+    }
+
+    older.assert_async().await;
+    missing.assert_async().await;
+    older_untouched.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_write_only_fallback_leaves_out_what_only_an_older_generation_knows() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let mut server = mockito::Server::new_async().await;
+    let task = "c".repeat(64);
+    let current = generation_task_identity(&task, TASK_MANIFEST_GENERATION).unwrap();
+    let predictions = seeded_predictions(&["recorded by an older client", "unknown remotely"]);
+    let stale = ActionPrediction {
+        payload: r#"{"stale":true}"#.into(),
+        ..predictions[0].clone()
+    };
+    CacheAgent::new(&cache, "test-version")
+        .persist_task_manifest(&TaskActionManifest {
+            version: TASK_ACTION_MANIFEST_VERSION,
+            task: task.clone(),
+            predictions: vec![stale.clone(), predictions[1].clone()],
+        })
+        .unwrap();
+    let older = serve_task_manifest(&mut server, &task, vec![predictions[0].clone()]).await;
+    let (_, older_selector) = CacheAgent::task_manifest_selector(&task).unwrap();
+    let older_untouched = server
+        .mock("PUT", action_manifest_path(&older_selector).as_str())
+        .expect(0)
+        .create_async()
+        .await;
+    let (_, selector) = CacheAgent::task_manifest_selector(&current).unwrap();
+    let missing = server
+        .mock("GET", action_manifest_path(&selector).as_str())
+        .with_status(404)
+        .expect(1)
+        .create_async()
+        .await;
+    // Only the invocation no generation knows; the stale value stays local.
+    let published = server
+        .mock("PUT", action_manifest_path(&selector).as_str())
+        .match_header("if-none-match", "*")
+        .match_body(
+            canonical_json(&TaskActionManifest {
+                version: TASK_ACTION_MANIFEST_VERSION,
+                task: current.clone(),
+                predictions: vec![predictions[1].clone()],
+            })
+            .unwrap(),
+        )
+        .with_status(201)
+        .expect(1)
+        .create_async()
+        .await;
+    let agent = remote_agent(&server, cache, RemoteCacheMode::WriteOnly)
+        .with_remote_manifest_generation(TASK_MANIFEST_GENERATION);
+
+    let run = agent.begin_task_on_prediction(&task).await.unwrap();
+    assert!(matches!(
+        agent
+            .respond(AgentRequest::RecordActionPrediction {
+                task: run.clone(),
+                prediction: stale,
+            })
+            .await,
+        AgentResponse::ActionPredictionRecorded
+    ));
+    agent.commit_task(&run).await.unwrap();
+
+    older.assert_async().await;
+    missing.assert_async().await;
+    published.assert_async().await;
+    older_untouched.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_write_only_hit_publishes_a_fallback_no_generation_knows() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let mut server = mockito::Server::new_async().await;
+    let task = "b".repeat(64);
+    let current = generation_task_identity(&task, TASK_MANIFEST_GENERATION).unwrap();
+    let prediction = seeded_predictions(&["warm local baseline"]).remove(0);
+    CacheAgent::new(&cache, "test-version")
+        .persist_task_manifest(&TaskActionManifest {
+            version: TASK_ACTION_MANIFEST_VERSION,
+            task: task.clone(),
+            predictions: vec![prediction.clone()],
+        })
+        .unwrap();
+    let (_, older_selector) = CacheAgent::task_manifest_selector(&task).unwrap();
+    let older_missing = server
+        .mock("GET", action_manifest_path(&older_selector).as_str())
+        .with_status(404)
+        .expect(1)
+        .create_async()
+        .await;
+    let older_untouched = server
+        .mock("PUT", action_manifest_path(&older_selector).as_str())
+        .expect(0)
+        .create_async()
+        .await;
+    let (_, selector) = CacheAgent::task_manifest_selector(&current).unwrap();
+    let missing = server
+        .mock("GET", action_manifest_path(&selector).as_str())
+        .with_status(404)
+        .expect(1)
+        .create_async()
+        .await;
+    let published = server
+        .mock("PUT", action_manifest_path(&selector).as_str())
+        .match_header("if-none-match", "*")
+        .match_body(
+            canonical_json(&TaskActionManifest {
+                version: TASK_ACTION_MANIFEST_VERSION,
+                task: current.clone(),
+                predictions: vec![prediction.clone()],
+            })
+            .unwrap(),
+        )
+        .with_status(201)
+        .expect(1)
+        .create_async()
+        .await;
+    let agent = remote_agent(&server, cache, RemoteCacheMode::WriteOnly)
+        .with_remote_manifest_generation(TASK_MANIFEST_GENERATION);
+
+    let run = agent.begin_task_on_prediction(&task).await.unwrap();
+    assert!(matches!(
+        agent
+            .respond(AgentRequest::RecordActionPrediction {
+                task: run.clone(),
+                prediction,
+            })
+            .await,
+        AgentResponse::ActionPredictionRecorded
+    ));
+    agent.commit_task(&run).await.unwrap();
+
+    older_missing.assert_async().await;
+    missing.assert_async().await;
+    published.assert_async().await;
+    older_untouched.assert_async().await;
+}
+
 /// An agent whose remote is an S3 store at this mock server.
 fn s3_remote_agent(
     server: &mockito::ServerGuard,
@@ -2396,6 +2839,7 @@ fn s3_remote_agent(
         },
         DEFAULT_MAX_REMOTE_DOWNLOAD_BYTES,
     )
+    .with_remote_manifest_generation(1)
 }
 
 #[tokio::test]
@@ -3219,6 +3663,7 @@ async fn round_trips_task_actions_between_fresh_local_caches() {
                 .respond(AgentRequest::StoreBlob {
                     digest: digest.clone(),
                     source,
+                    link: false,
                 })
                 .await,
             AgentResponse::Stored { .. }
@@ -4245,6 +4690,7 @@ async fn storing_a_blob_returns_before_its_remote_upload() {
         agent.respond(AgentRequest::StoreBlob {
             digest: digest.clone(),
             source,
+            link: false,
         }),
     )
     .await
@@ -4323,6 +4769,7 @@ async fn an_action_result_is_published_after_the_blobs_it_references() {
             AgentRequest::StoreBlob {
                 digest: action.clone(),
                 source,
+                link: false,
             },
             AgentRequest::StoreActionResult {
                 result: result.clone(),
@@ -4434,6 +4881,7 @@ async fn results_of_a_kind_whose_schema_the_server_predates_are_skipped_with_one
         requests.push(AgentRequest::StoreBlob {
             digest: action.clone(),
             source,
+            link: false,
         });
         requests.push(AgentRequest::StoreActionResult {
             result: RemoteActionResult {
@@ -4526,6 +4974,7 @@ async fn a_task_hit_does_not_republish_inherited_predictions_whose_upload_fails(
             AgentRequest::StoreBlob {
                 digest: action.clone(),
                 source,
+                link: false,
             },
             AgentRequest::StoreActionResult {
                 result: RemoteActionResult {
@@ -5064,6 +5513,7 @@ async fn a_task_manifest_omits_predictions_that_were_not_published() {
                 AgentRequest::StoreBlob {
                     digest: action.clone(),
                     source,
+                    link: false,
                 },
                 AgentRequest::StoreActionResult {
                     result: RemoteActionResult {
@@ -5128,6 +5578,7 @@ async fn a_blob_that_fails_to_upload_withholds_its_action_result() {
             AgentRequest::StoreBlob {
                 digest: action.clone(),
                 source,
+                link: false,
             },
             AgentRequest::StoreActionResult { result },
         ])
@@ -5173,6 +5624,7 @@ async fn a_blob_that_failed_is_uploaded_again_for_a_later_result() {
         AgentRequest::StoreBlob {
             digest: shared.clone(),
             source,
+            link: false,
         }
     };
 
@@ -5221,6 +5673,7 @@ async fn a_blob_that_failed_is_uploaded_again_for_a_later_result() {
             AgentRequest::StoreBlob {
                 digest: second_action.clone(),
                 source,
+                link: false,
             },
             AgentRequest::StoreActionResult {
                 result: RemoteActionResult {
@@ -5597,6 +6050,7 @@ async fn queued_blobs_are_published_in_one_pack() {
         requests.push(AgentRequest::StoreBlob {
             digest: digest.clone(),
             source,
+            link: false,
         });
     }
     agent.handle_requests(requests).await;
@@ -5660,6 +6114,7 @@ async fn a_rejected_pack_falls_back_to_individual_uploads() {
         requests.push(AgentRequest::StoreBlob {
             digest: digest.clone(),
             source,
+            link: false,
         });
     }
     agent.handle_requests(requests).await;
@@ -5698,6 +6153,7 @@ async fn a_repeated_blob_is_uploaded_once() {
             .respond(AgentRequest::StoreBlob {
                 digest: digest.clone(),
                 source,
+                link: false,
             })
             .await;
     }
@@ -5726,6 +6182,7 @@ async fn a_session_that_cannot_write_queues_nothing() {
         .respond(AgentRequest::StoreBlob {
             digest: digest.clone(),
             source,
+            link: false,
         })
         .await;
     // No mock is registered, so an upload attempt would fail the request.
@@ -5759,6 +6216,7 @@ async fn a_collected_blob_is_skipped_rather_than_retried() {
         .respond(AgentRequest::StoreBlob {
             digest: digest.clone(),
             source,
+            link: false,
         })
         .await;
     // Stand in for a collection between the store and the upload.
@@ -6223,6 +6681,10 @@ fn remote_agent_url_with_limit(
         },
         max_remote_download_bytes,
     )
+    // These tests mock one remote manifest per task, addressed as every
+    // release before manifest generations addresses it. Generations have
+    // their own tests.
+    .with_remote_manifest_generation(1)
 }
 
 #[tokio::test]
@@ -6382,6 +6844,7 @@ async fn completing_a_fleet_promise_waits_for_its_action_upload() {
             .respond(AgentRequest::StoreBlob {
                 digest: action.clone(),
                 source: action_source,
+                link: false,
             })
             .await,
         AgentResponse::Stored { .. }
@@ -6391,6 +6854,7 @@ async fn completing_a_fleet_promise_waits_for_its_action_upload() {
             .respond(AgentRequest::StoreBlob {
                 digest: output_root,
                 source: output_source,
+                link: false,
             })
             .await,
         AgentResponse::Stored { .. }
@@ -8275,6 +8739,7 @@ fn refusing_s3_remote_agent(cache_dir: PathBuf, mode: RemoteCacheMode) -> CacheA
         },
         DEFAULT_MAX_REMOTE_DOWNLOAD_BYTES,
     )
+    .with_remote_manifest_generation(1)
 }
 
 /// What a build asks of its remote: many lookups, then uploads of what it
@@ -8313,6 +8778,7 @@ async fn a_build_carries_on_without_an_unreachable_remote(agent: CacheAgent, dir
             AgentRequest::StoreBlob {
                 digest: digest.clone(),
                 source,
+                link: false,
             },
             AgentRequest::StoreActionResult { result },
         ])
@@ -8448,6 +8914,7 @@ async fn store_three_blobs(agent: &CacheAgent, directory: &Path) {
         requests.push(AgentRequest::StoreBlob {
             digest: CacheDigest::blake3(&bytes),
             source,
+            link: false,
         });
     }
     agent.handle_requests(requests).await;
@@ -8538,6 +9005,7 @@ async fn asking_before_one_upload_can_find_the_outage() {
         .handle_requests(vec![AgentRequest::StoreBlob {
             digest: CacheDigest::blake3(bytes),
             source,
+            link: false,
         }])
         .await;
     tokio::time::timeout(DRAIN_WITHOUT_THE_REMOTE, agent.wait_for_uploads())
@@ -8570,6 +9038,7 @@ async fn asking_before_an_action_upload_can_find_the_outage() {
         .handle_requests(vec![AgentRequest::StoreBlob {
             digest: action.clone(),
             source,
+            link: false,
         }])
         .await;
 
@@ -8702,4 +9171,45 @@ async fn a_hit_waits_for_the_publication_of_its_result_to_be_marked() {
 
     assert!(matches!(hit.await, AgentResponse::ActionHitRecorded));
     assert_eq!(agent.stats().remote_hits.hits, 1);
+}
+
+/// A store short of its reserve refuses each object with the recognisable
+/// message and warns once, naming the store and what is free; objects it can
+/// still share are stored.
+#[tokio::test]
+async fn a_store_short_of_its_reserve_refuses_objects_and_warns_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let agent = CacheAgent::new(cache.clone(), "test-version").with_space_reserve(
+        crate::SpaceReserve::new(2 * 1024 * 1024 * 1024, |_| Some(512 * 1024 * 1024)),
+    );
+    for index in 0..3 {
+        let bytes = format!("object {index}");
+        let source = directory.path().join(format!("source-{index}"));
+        fs::write(&source, &bytes).unwrap();
+        let digest = CacheDigest::blake3(bytes.as_bytes());
+        let response = agent
+            .respond(AgentRequest::StoreBlob {
+                digest: digest.clone(),
+                source,
+                link: false,
+            })
+            .await;
+        match response {
+            AgentResponse::Error { message } => {
+                assert_eq!(message, crate::STORE_SPACE_REFUSED_MESSAGE);
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(agent.cas.find(&digest).unwrap().is_none());
+    }
+    assert_eq!(agent.stats().stores, 0);
+    let diagnostics = agent.diagnostics.lock().unwrap().clone();
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let (level, message) = diagnostics.into_iter().next().unwrap();
+    assert_eq!(level, DiagnosticLevel::Warning);
+    assert!(message.contains("0.5 GiB free"), "{message}");
+    assert!(message.contains(&cache.display().to_string()), "{message}");
+    assert!(message.contains("2.0 GiB reserve"), "{message}");
+    assert!(message.contains("gc.store_reserve_size"), "{message}");
 }

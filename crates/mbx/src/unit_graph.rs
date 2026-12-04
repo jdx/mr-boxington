@@ -61,6 +61,16 @@ pub(crate) fn rustc_unit(
     (unit.or(out_directory), dependencies)
 }
 
+/// A `-C` option's name as rustc matches it: rustc accepts `-` and `_`
+/// alike in option names, so `-Copt_level=2` is `-Copt-level=2`.
+pub(crate) fn codegen_option_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.contains('_') {
+        name.replace('_', "-").into()
+    } else {
+        name.into()
+    }
+}
+
 /// The codegen options in a rustc command line, `name=value` or `name`,
 /// however each is spelled: `-C option`, `-Coption`, `--codegen option`, or
 /// `--codegen=option`.

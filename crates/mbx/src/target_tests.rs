@@ -14,8 +14,11 @@ fn test_config(root: &Path, views: bool) -> Config {
         verify_sample_rate: 0,
         incremental: false,
         eager_incremental: false,
+        shared_incremental: None,
+        compiler_warm: None,
         share_out_dir: false,
         restore_hardlink: true,
+        store_hardlink: None,
         share_workspace_root: false,
         build_script_execution: false,
         events: false,
@@ -549,6 +552,99 @@ fn adoption_refuses_a_directory_cargo_is_using() {
     assert_eq!(
         std::fs::read(target.join("debug/artifact")).unwrap(),
         b"old output"
+    );
+}
+
+#[test]
+fn adoption_waits_for_a_collection_cleaning_the_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let target = workspace.join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("debug/artifact"), b"old output").unwrap();
+    std::fs::write(target.join("debug/.cargo-lock"), b"").unwrap();
+    // What a collection holds while it cleans a directory mbx does not
+    // manage: the directory's lease, exclusively, and then Cargo's locks.
+    let lock = crate::target_plain::lock_path(&config.target.root, &target);
+    let reservation = try_reserve_lock(&lock, &target).unwrap();
+    let locks = cargo_locks(&target).unwrap().unwrap();
+    let cleaning = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(locks);
+        drop(reservation);
+    });
+
+    let outcome = adopt_existing(&config, &workspace, &target, false).unwrap();
+
+    cleaning.join().unwrap();
+    assert_eq!(
+        std::fs::read_link(&target).unwrap(),
+        outcome.managed.unwrap()
+    );
+    assert_eq!(
+        std::fs::read(target.join("debug/artifact")).unwrap(),
+        b"old output"
+    );
+}
+
+#[test]
+fn adoption_leaves_a_directory_a_command_is_still_running_in() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let target = workspace.join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("debug/artifact"), b"old output").unwrap();
+    std::fs::write(target.join("debug/.cargo-lock"), b"").unwrap();
+    // What `mbx test` holds with views off once Cargo has compiled and the
+    // tests run: the directory's lease, and none of Cargo's locks.
+    let running = crate::target_plain::lease(&config.target.root, &target).unwrap();
+
+    let error = adopt_existing(&config, &workspace, &target, false).unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("another command is using"),
+        "{error:#}"
+    );
+    assert!(!target.is_symlink());
+    assert_eq!(
+        std::fs::read(target.join("debug/artifact")).unwrap(),
+        b"old output"
+    );
+    assert!(!is_recorded(&config.target.root, &workspace));
+
+    drop(running);
+    let outcome = adopt_existing(&config, &workspace, &target, false).unwrap();
+    assert_eq!(
+        std::fs::read_link(&target).unwrap(),
+        outcome.managed.unwrap()
+    );
+}
+
+#[test]
+fn adoption_keeps_a_collection_out_until_the_directory_has_moved() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let target = workspace.join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("debug/artifact"), b"old output").unwrap();
+    let lock = crate::target_plain::lock_path(&config.target.root, &target);
+    let mut held_after_the_move = false;
+
+    // Placement runs once the directory has moved, and declines here.
+    let outcome = adopt_existing_with(&config, &workspace, &target, false, || {
+        held_after_the_move = try_reserve_lock(&lock, &target).is_none();
+        None
+    })
+    .unwrap();
+
+    assert!(held_after_the_move);
+    assert_eq!(outcome, AdoptionOutcome::default());
+    assert!(
+        try_reserve_lock(&lock, &target).is_some(),
+        "the lease ends with the adoption"
     );
 }
 

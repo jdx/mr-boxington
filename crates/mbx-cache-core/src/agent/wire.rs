@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Wire protocol version used between an in-process cache agent and its shims.
-pub const AGENT_PROTOCOL_VERSION: u8 = 14;
+pub const AGENT_PROTOCOL_VERSION: u8 = 16;
 
 /// Facts the compiler wrapper determined about one action, recorded on its
 /// session event row. Every field is optional, and absent means unknown.
@@ -29,6 +29,39 @@ pub struct CompileMetadata {
     /// Where a compilation's private incremental state came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incremental_state: Option<IncrementalState>,
+    /// What carrying incremental state in cached results cost this
+    /// compilation, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_state: Option<SharedStateMetrics>,
+}
+
+/// Incremental state a compilation fetched from, or stored with, its cached
+/// result. Sizes are bytes and durations nanoseconds; zero means that step did
+/// not happen.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedStateMetrics {
+    /// Whether the compilation started from state fetched with an earlier
+    /// result.
+    #[serde(default)]
+    pub restored: bool,
+    /// Packed state read from the local store or downloaded.
+    #[serde(default)]
+    pub fetched_bytes: u64,
+    /// Time spent fetching it.
+    #[serde(default)]
+    pub fetch_ns: u64,
+    /// Files unpacked into the unit, before compression.
+    #[serde(default)]
+    pub unpacked_bytes: u64,
+    /// Time spent unpacking it.
+    #[serde(default)]
+    pub unpack_ns: u64,
+    /// Packed state stored with the result, after compression.
+    #[serde(default)]
+    pub packed_bytes: u64,
+    /// Time spent packing it.
+    #[serde(default)]
+    pub pack_ns: u64,
 }
 
 /// Where a compilation's private incremental state came from.
@@ -196,6 +229,12 @@ pub enum AgentRequest {
         digest: CacheDigest,
         /// File to verify and import.
         source: PathBuf,
+        /// Whether the store may hard-link `source` where it cannot clone it,
+        /// making it read-only; see [`crate::LocalCas::store_compiler_output`].
+        /// Only a compiler's final output qualifies, never a file that is
+        /// written again in place.
+        #[serde(default)]
+        link: bool,
     },
     /// Look up an action-result record.
     FindActionResult {

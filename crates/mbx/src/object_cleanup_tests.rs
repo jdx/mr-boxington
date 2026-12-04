@@ -171,7 +171,13 @@ mod superseded_objects {
     #[test]
     fn save_temps_keeps_every_object() {
         let deps = tempfile::tempdir().unwrap();
-        for flag in [&["-C", "save-temps"][..], &["-Csave-temps=yes"]] {
+        // rustc reads `save_temps` as `save-temps`.
+        for flag in [
+            &["-C", "save-temps"][..],
+            &["-Csave-temps=yes"],
+            &["-Csave_temps"],
+            &["--codegen=save_temps=yes"],
+        ] {
             assert!(
                 ObjectSnapshot::before_compiling(
                     &unit_arguments(deps.path(), flag),

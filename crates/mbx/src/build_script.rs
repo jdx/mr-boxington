@@ -26,6 +26,11 @@ use std::time::{Instant, SystemTime};
 
 pub(crate) const ADAPTER: &str = "build-script";
 
+/// The build-script prediction version this client writes. A change that a
+/// released reader would refuse also needs a new
+/// [`mbx_cache_core::TASK_MANIFEST_GENERATION`].
+pub(crate) const PREDICTION_VERSION: u8 = 5;
+
 /// The build-script action descriptor schema this client writes.
 ///
 /// Results stored before resolved stream roots were normalized may still
@@ -555,7 +560,7 @@ pub(crate) fn run() -> Result<ExitCode> {
         // The script has already run and its streams have already reached
         // Cargo. Cache bookkeeping may fail, but retrying the program would
         // duplicate arbitrary side effects and every emitted directive.
-        session::report_shim_warning(&format!("build-script result was not stored: {error:#}"));
+        session::report_unstored("build-script result", &error);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -889,7 +894,7 @@ fn parse_prediction_with_mappings(
         head,
         portable_out_dir: embedded_roots.is_empty(),
         embedded_roots,
-        version: 5,
+        version: PREDICTION_VERSION,
     }))
 }
 
@@ -2032,7 +2037,13 @@ fn publish(action: &CacheDigest, action_bytes: &[u8], stdout: &[u8], stderr: &[u
     let mut seen = BTreeSet::new();
     for (digest, source) in blobs {
         if seen.insert(digest.clone()) {
-            requests.push(AgentRequest::StoreBlob { digest, source });
+            // Copied, never linked: `OUT_DIR` files a later run of the
+            // script may write again in place, and staging files.
+            requests.push(AgentRequest::StoreBlob {
+                digest,
+                source,
+                link: false,
+            });
         }
     }
     requests.push(AgentRequest::StoreActionResult {
@@ -2422,6 +2433,28 @@ fn restore_symlink(_: &str, _: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
+
+    /// The prediction payloads that clients of the current manifest
+    /// generation write. Released clients read only the first generation and
+    /// refuse a payload they do not know, warning for each compilation it
+    /// would have spared. When this fails because an adapter changed what it
+    /// writes, and a reader of the current generation would refuse the new
+    /// payload, bump `mbx_cache_core::TASK_MANIFEST_GENERATION` and update
+    /// this list; clients then publish to the new generation and still read
+    /// every older one.
+    #[test]
+    fn prediction_payload_versions_belong_to_the_current_manifest_generation() {
+        assert_eq!(
+            (
+                mbx_cache_core::TASK_MANIFEST_GENERATION,
+                mbx_cache_rustc::PREDICTION_VERSION,
+                mbx_cache_cc::PREDICTION_VERSION,
+                PREDICTION_VERSION,
+            ),
+            (2, 6, 2, 5),
+            "(manifest generation, rustc, cc, build-script)"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

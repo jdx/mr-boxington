@@ -1,11 +1,15 @@
-//! Which managed target directories running programs are using.
+//! Which target directories running programs are using.
 //!
-//! A view's lease covers the commands mbx starts. A program run from
-//! `target/` directly takes none: a benchmark harness that executes
-//! `target/debug/app` for an hour, or an end-to-end suite that runs
-//! `target/debug/mise`, holds nothing collection can see once the build that
-//! produced the binary has exited. Removing the view then leaves every later
-//! run failing with "No such file or directory".
+//! A lease, a view's or a plain target directory's, covers the commands mbx
+//! starts. A program run from `target/` directly takes none: a benchmark
+//! harness that executes `target/debug/app` for an hour, or an end-to-end
+//! suite that runs `target/debug/mise`, holds nothing collection can see once
+//! the build that produced the binary has exited. Removing the view then
+//! leaves every later run failing with "No such file or directory".
+//!
+//! A target directory mbx does not manage keeps its place and loses only
+//! units, but a program running from it can still load a library or a
+//! proc-macro from a unit beside its own.
 //!
 //! So a budget collection also asks the operating system. On Linux one walk of
 //! `/proc` reads, for each of this user's processes, the executable it runs
@@ -16,24 +20,38 @@
 //! to rename a directory that holds a running executable or an open file, and
 //! collection treats that refusal as the directory being in use.
 //!
-//! The walk is a hint, never a requirement. Anything it cannot read is
-//! skipped, and a walk that runs past [`SCAN_LIMIT`] is given up as a whole:
-//! a collection that could not finish deciding would free nothing at all,
-//! which on a filling disk is the worse failure.
+//! For the views the walk is a hint, never a requirement. Anything it cannot
+//! read is skipped, and a walk that runs past [`SCAN_LIMIT`] is given up as a
+//! whole: a collection that could not finish deciding would free nothing at
+//! all, which on a filling disk is the worse failure.
+//!
+//! A target directory mbx does not manage is treated the other way round.
+//! It is not mbx's to take from on a guess, and waiting frees a disk of
+//! nothing less than the next collection will, so a walk given up for time
+//! leaves every one of them alone until then. Where the process
+//! table cannot be read at all, a container without `/proc`, that would turn
+//! their cleanup off for good without a word; there, and on Windows, the
+//! lease and Cargo's lock are what guard them.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// The longest a walk may take before it is abandoned and nothing counts as in
-/// use. A walk on a busy machine takes tens of milliseconds.
+/// The longest a walk may take before it is abandoned. No view then counts
+/// as in use, and every directory outside the views root does. A walk on a
+/// busy machine takes tens of milliseconds.
 pub(crate) const SCAN_LIMIT: Duration = Duration::from_secs(2);
 
-/// The view directories, by name, that some running process is using.
+/// The target directories some running process is using.
 #[derive(Debug, Default)]
 pub(crate) struct InUse {
+    /// Managed views, by name.
     views: HashSet<OsString>,
+    /// Target directories outside the views root, by resolved path.
+    directories: HashSet<PathBuf>,
+    /// The walk ran out of time before it had seen every process.
+    gave_up: bool,
 }
 
 impl InUse {
@@ -44,15 +62,37 @@ impl InUse {
             .file_name()
             .is_some_and(|name| self.views.contains(name))
     }
+
+    /// Whether a process was found using `directory`, one of the directories
+    /// outside the views root the scan was given, or the walk was given up
+    /// before it could say. Nothing is taken on a guess from a directory
+    /// that is not mbx's.
+    pub(crate) fn holds_directory(&self, directory: &Path) -> bool {
+        self.gave_up
+            || std::fs::canonicalize(directory)
+                .is_ok_and(|resolved| self.directories.contains(&resolved))
+    }
 }
 
 /// Find the views under `views_root` this user's processes are using.
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn scan(views_root: &Path) -> InUse {
+    scan_with(views_root, &[])
+}
+
+/// Find the views under `views_root`, and those of `directories`, this
+/// user's processes are using, in one walk of the process table.
+pub(crate) fn scan_with(views_root: &Path, directories: &[PathBuf]) -> InUse {
     let started = Instant::now();
-    let found = scan_by(Path::new(PROC_ROOT), views_root, started + SCAN_LIMIT);
+    let found = scan_all(
+        Path::new(PROC_ROOT),
+        views_root,
+        directories,
+        started + SCAN_LIMIT,
+    );
     log::debug!(
         "found {} target directories in use by running processes in {:?}",
-        found.views.len(),
+        found.views.len() + found.directories.len(),
         started.elapsed()
     );
     found
@@ -60,32 +100,62 @@ pub(crate) fn scan(views_root: &Path) -> InUse {
 
 /// [`scan`] reading the process table under `proc_root` (Linux only; other
 /// platforms ignore it), giving up at `deadline`.
+#[cfg(test)]
 pub(crate) fn scan_by(proc_root: &Path, views_root: &Path, deadline: Instant) -> InUse {
+    scan_all(proc_root, views_root, &[], deadline)
+}
+
+/// [`scan_with`] reading the process table under `proc_root` (Linux only;
+/// other platforms ignore it), giving up at `deadline`.
+pub(crate) fn scan_all(
+    proc_root: &Path,
+    views_root: &Path,
+    directories: &[PathBuf],
+    deadline: Instant,
+) -> InUse {
     // Processes report resolved paths: the checkout's `target` link, and any
     // link in the cache path itself, are already followed.
-    let Ok(views_root) = std::fs::canonicalize(views_root) else {
+    let views_root = std::fs::canonicalize(views_root).ok();
+    let directories = directories
+        .iter()
+        .filter_map(|directory| std::fs::canonicalize(directory).ok())
+        .collect::<Vec<_>>();
+    if views_root.is_none() && directories.is_empty() {
         return InUse::default();
-    };
-    let mut views = HashSet::new();
+    }
+    let mut found = InUse::default();
     let walked = for_each_process_path(proc_root, deadline, &mut |path| {
-        if let Some(view) = view_name(&views_root, path) {
-            views.insert(view);
+        if let Some(view) = views_root
+            .as_deref()
+            .and_then(|views_root| view_name(views_root, path))
+        {
+            found.views.insert(view);
+        }
+        // A handful at most, so each path is tried against every one.
+        if let Some(directory) = directories
+            .iter()
+            .find(|directory| path.starts_with(directory))
+        {
+            found.directories.insert(directory.clone());
         }
     });
     match walked {
-        Ok(()) => InUse { views },
+        Ok(()) => found,
         Err(Incomplete::TimedOut) => {
             log::warn!(
-                "gave up looking for programs running from managed target directories after {}s; this collection does not protect them",
+                "gave up looking for programs running from target directories after {}s; this collection does not protect managed target directories from them, and leaves the others alone",
                 SCAN_LIMIT.as_secs()
             );
-            InUse::default()
+            InUse {
+                gave_up: true,
+                ..InUse::default()
+            }
         }
         // Where the process table is never readable, a sandbox or a container
         // without `/proc`, every collection would say so: not a warning.
         Err(Incomplete::Unreadable(error)) => {
             log::debug!(
-                "could not list processes to find programs running from managed target directories ({error}); this collection does not protect them"
+                "could not list processes to find programs running from target directories ({error}); this collection does not protect them"
             );
             InUse::default()
         }

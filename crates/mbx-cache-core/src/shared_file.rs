@@ -66,8 +66,33 @@ fn clone_or_copy_with(
     to: &Path,
     clone: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    if try_clone_with(from, to, clone)? {
+        return Ok(());
+    }
+    // `fs::copy` truncates whatever a failed clone left at `to`.
+    std::fs::copy(from, to).map(drop)
+}
+
+/// Clone `from` to `to`, and say whether the filesystem could.
+///
+/// `false` means the clone failed in a way a copy might not, so the caller can
+/// pick its own fallback; [`clone_or_copy`] explains which failures those are.
+/// A failed clone may leave a partial file at `to`.
+pub(crate) fn try_clone(from: &Path, to: &Path) -> std::io::Result<bool> {
+    // See `clone_or_copy` for why the source is opened first.
+    let source = std::fs::File::open(from)?;
+    try_clone_with(from, to, |_, to| {
+        reflink_copy::reflink_file_to_path(&source, to)
+    })
+}
+
+fn try_clone_with(
+    from: &Path,
+    to: &Path,
+    clone: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
     match clone(from, to) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(error)
             if matches!(
                 error.kind(),
@@ -76,8 +101,7 @@ fn clone_or_copy_with(
         {
             Err(error)
         }
-        // `fs::copy` truncates whatever a failed clone left at `to`.
-        Err(_) => std::fs::copy(from, to).map(drop),
+        Err(_) => Ok(false),
     }
 }
 

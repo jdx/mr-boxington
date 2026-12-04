@@ -28,7 +28,7 @@ the handshake and do not exchange cache requests. Adding, removing, or changing
 a request or response therefore requires incrementing `AGENT_PROTOCOL_VERSION`.
 
 `crates/mbx-cache-core/tests/agent_protocol.rs` exercises every request and
-response variant against `tests/fixtures/agent-protocol-v14.jsonl`. Its exhaustive
+response variant against `tests/fixtures/agent-protocol-v16.jsonl`. Its exhaustive
 matches make a newly added variant fail to compile until the fixture and the
 protocol-version decision are reviewed together.
 
@@ -50,6 +50,8 @@ including when different applications embed the client and agent.
 | v10 | Hard-linked output accounting on `record_action_hit` restore statistics |
 | v11 | `unit_id` and `dependencies` on `record_wrapper_timing` identify each build unit and what it consumed |
 | v14 | Compiler CPU time avoided on `record_action_hit` restore statistics |
+| v15 | `shared_state` on compile metadata records incremental state carried with cached results |
+| v16 | `link` on `store_blob` lets the store hard-link a compiler output it cannot clone |
 
 Debug logs forwarded with `record_debug` keep their module target for
 filtering and do not count against the agent's allowance of warning and
@@ -149,6 +151,36 @@ comparing it against its canonical JSON and checking the task identity it
 claims, never by the tag. A server may therefore choose any strong tag. mbx
 refuses a manifest response whose `ETag` is weak or missing and treats it as a
 failed lookup, so such a server can neither serve nor update manifests.
+
+A prediction's payload is defined by its adapter (`rustc`, `cc`,
+`build-script`), and a client refuses a payload whose shape it does not know:
+it compiles that unit normally and, for `rustc`, warns
+`prediction was not restored`. Clients of different releases can share a
+namespace, so a payload change that older readers would refuse moves the
+manifest to a new **generation**, and a client publishes only to its own
+generation's manifest. Generation 1 is the manifest addressed by the task
+identity itself, which every release up to 1.32.0 reads and writes. A later
+generation `g` is addressed by the task identity that is the BLAKE3 hash of
+the canonical JSON of
+`{"generation":<g>,"kind":"task_action_manifest_generation","task":<task>}`,
+and its body names that identity, so a server stores it like any other
+manifest. Clients now write generation 2: version 5 and later `rustc`
+payloads carry a prefetch group, which older readers refuse. A client also
+reads every older generation for the same task and starts from their
+predictions for invocations its own generation lacks, so upgrading does not
+lose what older clients recorded. It never writes to an older generation, so
+an older client keeps the predictions it recorded and does not see newer
+clients' predictions. Each older generation costs one extra manifest `GET`
+when a task begins.
+
+A manifest whose prediction has the adapter `compiler-pages` carries a
+toolchain page map rather than a compilation. Its task identity is synthetic:
+the BLAKE3 hash of the canonical JSON of
+`{"kind":"compiler_page_map","driver":<driver file name>,"size":<driver size>,"version":1}`,
+and the prediction's payload is the page map's JSON. It uses the same
+endpoints and conditional writes as any other manifest, so a server needs
+nothing new to store it, and a runner whose only cache is remote can still
+read the toolchain into memory as a build starts.
 
 ## Rust API compatibility
 

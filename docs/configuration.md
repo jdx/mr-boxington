@@ -69,6 +69,7 @@ accept values such as `30s`, `15m`, `1h`, and `30d`.
 | Keep the action store under a fixed size | `mbx settings set gc.max_size 20GiB` |
 | Drop cached results of Rust versions you stopped using | `mbx settings set gc.rustc_max_age 90d`; [old compiler versions](#old-compiler-versions) |
 | Keep live targets longer | `mbx settings set target.max_age 60d`; [managed target directories](/managed-targets#collection) |
+| Stop cleaning a target directory that `CARGO_TARGET_DIR` names | `mbx settings set target.keep /path/to/target`; [ordinary target directories](/managed-targets#ordinary-target-opt-out) |
 | Collect agent worktrees' targets first | `mbx settings set target.evict_first .claude/worktrees`; [managed targets](/managed-targets#keep-or-evict-specific-checkouts) |
 | Use factual savings messages | `mbx settings set savings plain` |
 | Print more cache detail | `mbx settings set summary full`; [cache results](/cache-results) |
@@ -76,6 +77,7 @@ accept values such as `30s`, `15m`, `1h`, and `30d`.
 | Pin a linker per profile or target | [Managed linkers](/linkers) |
 | Tune the shared compiler pool | [Parallel builds](/scheduling) |
 | Keep private incremental state from the first compilation | `mbx settings set eager_incremental true`; [incremental builds](/incremental#eager-incremental-reuse) |
+| Carry incremental state between CI runners | On by default in CI; `MBX_SHARED_INCREMENTAL=0` turns it off; [incremental builds](/incremental#carry-state-in-the-cache) |
 | Bound private incremental state across checkouts | `mbx settings set gc.incremental_max_size 30GiB`; [incremental builds](/incremental#storage-and-collection) |
 | Compare restored outputs with fresh compilations | `MBX_VERIFY=1`; [troubleshooting](/troubleshooting#verify-mode) |
 
@@ -277,6 +279,7 @@ checked-in `.mbx.toml`, which rejects them; see
 cache_dir = "/var/cache/mbx"
 incremental = false
 eager_incremental = false  # opt-in state from the first compilation
+# shared_incremental = true  # unset by default: on in CI, off elsewhere
 seed_incremental = true  # accepted for compatibility; has no effect
 share_out_dir = true
 share_workspace_root = false
@@ -306,6 +309,7 @@ events_max_sessions = 256      # default; "none" keeps any number of sessions
 rustc_max_age = "90d"    # optional, off by default
 max_total_size = "50GiB" # optional combined budget
 min_free_size = "20GiB"  # default: 10% of each disk
+store_reserve_size = "2GiB" # default; copies that would leave less free are not stored
 interval = "1h"
 
 [target]
@@ -341,8 +345,8 @@ priority = "normal"      # or "low"
 
 A repository may check in a `.mbx.toml` containing only these settings:
 
-- `incremental`, `eager_incremental`, `share_out_dir`, `share_workspace_root`,
-  `build_script_execution`, and `cc`
+- `incremental`, `eager_incremental`, `shared_incremental`, `share_out_dir`,
+  `share_workspace_root`, `build_script_execution`, and `cc`
 - `linker.default` and `linker.profiles`, with any
   [selector](/linkers#selectors) except `path:`
 - `scheduler.enabled`, `scheduler.cpus`, `scheduler.reserve_cpus`,

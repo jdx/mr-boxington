@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-const AGENT_FIXTURE: &str = include_str!("fixtures/agent-protocol-v14.jsonl");
+const AGENT_FIXTURE: &str = include_str!("fixtures/agent-protocol-v16.jsonl");
 
 fn digest() -> CacheDigest {
     CacheDigest {
@@ -158,6 +158,7 @@ fn requests() -> Vec<(&'static str, AgentRequest)> {
             AgentRequest::StoreBlob {
                 digest: digest(),
                 source: PathBuf::from("cache/blob"),
+                link: true,
             },
         ),
         (
@@ -478,7 +479,7 @@ fn assert_fixture<T: Serialize>(expected: &mut BTreeMap<&str, &str>, name: &str,
 }
 
 #[test]
-fn agent_protocol_v14_shapes_match_the_conformance_fixture() {
+fn agent_protocol_v16_shapes_match_the_conformance_fixture() {
     let mut expected = fixture();
     for line in AGENT_FIXTURE.lines() {
         let (name, json) = line
@@ -556,7 +557,7 @@ fn agent_protocol_v14_shapes_match_the_conformance_fixture() {
 
 #[test]
 fn protocol_constants_match_the_contract() {
-    assert_eq!(AGENT_PROTOCOL_VERSION, 14);
+    assert_eq!(AGENT_PROTOCOL_VERSION, 16);
     assert_eq!(PROTOCOL_VERSION, 1);
     assert_eq!(
         ACTION_RESULT_MEDIA_TYPE,

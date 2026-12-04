@@ -2125,6 +2125,72 @@ fn mbx_incremental_safety_tracks_optimization_lto_and_codegen_units() {
     assert!(!safe(&["-Copt-level=1", "-O"]));
 }
 
+#[test]
+fn mbx_incremental_safety_reads_underscored_option_names() {
+    // rustc accepts `_` for `-` in a codegen option's name.
+    let reason = |arguments: &[&str]| {
+        mbx_incremental_unsafe_reason(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+    };
+    let pairs = [
+        (vec!["-Copt-level=2"], vec!["-Copt_level=2"]),
+        (vec!["-C", "opt-level=0"], vec!["-C", "opt_level=0"]),
+        (
+            vec!["-Copt-level=2", "-Ccodegen-units=1"],
+            vec!["-Copt_level=2", "-Ccodegen_units=1"],
+        ),
+        (
+            vec!["-Copt-level=2", "-Ccodegen-units=1", "-Ccodegen-units=4"],
+            vec![
+                "-Copt-level=2",
+                "-Ccodegen_units=1",
+                "--codegen=codegen_units=4",
+            ],
+        ),
+        (vec!["-Clto=thin"], vec!["-Clto=thin"]),
+        (
+            vec!["-Copt-level=3", "-Clto=off"],
+            vec!["--codegen", "opt_level=3", "-Clto=off"],
+        ),
+    ];
+    for (hyphens, underscores) in pairs {
+        assert_eq!(reason(&hyphens), reason(&underscores), "{underscores:?}");
+    }
+    assert_eq!(
+        reason(&["-Copt_level=2"]),
+        Some("optimized compile with local ThinLTO")
+    );
+    assert_eq!(reason(&["-Copt_level=2", "-Ccodegen_units=1"]), None);
+}
+
+#[test]
+fn mbx_incremental_safety_refuses_linker_plugin_lto() {
+    let reason = |arguments: &[&str]| {
+        mbx_incremental_unsafe_reason(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+    };
+    for arguments in [
+        vec!["-Clinker-plugin-lto"],
+        vec!["-C", "linker-plugin-lto"],
+        vec!["-Clinker-plugin-lto=yes"],
+        vec!["--codegen=linker_plugin_lto=on"],
+        vec!["-Clinker-plugin-lto=/usr/lib/LLVMgold.so"],
+        vec!["-Clinker-plugin-lto=off", "-Clinker-plugin-lto"],
+    ] {
+        assert_eq!(
+            reason(&arguments),
+            Some("linker-plugin LTO"),
+            "{arguments:?}"
+        );
+    }
+    for off in ["n", "no", "off", "false"] {
+        let arguments = [
+            "-Clinker-plugin-lto".to_string(),
+            format!("-Clinker-plugin-lto={off}"),
+        ];
+        let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(reason(&arguments), None, "{off}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn mbx_incremental_safety_ignores_non_utf8_arguments() {
@@ -2485,6 +2551,57 @@ fn unconsulted_reasons_follow_wrapper_precedence() {
 }
 
 #[test]
+fn eager_units_look_up_first_only_when_sharing_state() {
+    // verify, private inputs, eager, shared state, engaged, learned record,
+    // dep-info
+    let decide = lookup_before_private_state;
+    // Eager mode as released: never looked up, whatever else holds.
+    assert_eq!(
+        decide(false, false, true, false, true, false, false),
+        LookupFirst::No
+    );
+    assert_eq!(
+        decide(false, false, true, false, true, true, true),
+        LookupFirst::No
+    );
+    // Shared state looks an eager unit up even with no dep-info, as on a
+    // fresh runner whose target directory is empty.
+    assert_eq!(
+        decide(false, false, true, true, true, false, false),
+        LookupFirst::EagerPublish
+    );
+    // A unit that consumes a private artifact stays private, and verification
+    // and units without state are never set aside.
+    assert_eq!(
+        decide(false, true, true, true, true, false, true),
+        LookupFirst::No
+    );
+    assert_eq!(
+        decide(true, false, true, true, true, false, true),
+        LookupFirst::No
+    );
+    assert_eq!(
+        decide(false, false, true, true, false, false, true),
+        LookupFirst::No
+    );
+    // Learned mode is unchanged by shared state.
+    for shared in [false, true] {
+        assert_eq!(
+            decide(false, false, false, shared, true, true, true),
+            LookupFirst::Learned
+        );
+        assert_eq!(
+            decide(false, false, false, shared, true, true, false),
+            LookupFirst::No
+        );
+        assert_eq!(
+            decide(false, false, false, shared, true, false, true),
+            LookupFirst::No
+        );
+    }
+}
+
+#[test]
 fn private_incremental_state_is_named_under_a_new_generation() {
     // State from versions that seeded between checkouts is never reused,
     // even for an invocation whose digest did not change.
@@ -2506,6 +2623,13 @@ fn coverage_instrumentation_follows_the_last_codegen_option() {
     };
     assert!(coverage(&["-Cinstrument-coverage"]));
     assert!(coverage(&["-C", "instrument-coverage=all"]));
+    assert!(coverage(&["-Cinstrument_coverage"]));
+    assert!(coverage(&["--codegen=instrument_coverage=all"]));
+    assert!(!coverage(&[
+        "-Cinstrument-coverage",
+        "-Cinstrument_coverage=off"
+    ]));
+    assert!(!coverage(&["-Cinstrument-coveragex"]));
     assert!(!coverage(&["--crate-name", "demo"]));
     for off in ["off", "no", "n", "false", "0"] {
         let disabled = format!("-Cinstrument-coverage={off}");
@@ -2548,5 +2672,109 @@ fn deferred_forwarding_releases_only_artifact_notifications() {
     assert_eq!(
         sink.bytes(),
         b"{\"artifact\":\"/t/libx.rmeta\",\"emit\":\"metadata\"}\n"
+    );
+}
+
+fn convergence_file(name: &str, bytes: &[u8]) -> CacheFileNode {
+    CacheFileNode {
+        digest: CacheDigest::blake3(bytes),
+        ..test_file(name)
+    }
+}
+
+#[test]
+fn convergence_replaces_only_differing_outputs() {
+    let fresh = [
+        convergence_file("demo.d", b"fresh rules"),
+        convergence_file("libdemo.rlib", b"fresh archive"),
+        convergence_file("libdemo.rmeta", b"metadata"),
+    ];
+    let stored = [
+        convergence_file("demo.d", b"fresh rules"),
+        convergence_file("libdemo.rlib", b"stored archive"),
+        convergence_file("libdemo.rmeta", b"metadata"),
+    ];
+    assert_eq!(
+        convergence_plan(&fresh, &stored, "demo.d"),
+        ConvergencePlan::Replace(vec!["libdemo.rlib".into()])
+    );
+}
+
+#[test]
+fn convergence_keeps_outputs_when_metadata_differs() {
+    let fresh = [
+        convergence_file("demo.d", b"rules"),
+        convergence_file("libdemo.rlib", b"fresh archive"),
+        convergence_file("libdemo.rmeta", b"fresh metadata"),
+    ];
+    let stored = [
+        convergence_file("demo.d", b"rules"),
+        convergence_file("libdemo.rlib", b"stored archive"),
+        convergence_file("libdemo.rmeta", b"stored metadata"),
+    ];
+    assert_eq!(
+        convergence_plan(&fresh, &stored, "demo.d"),
+        ConvergencePlan::Keep("the metadata differs")
+    );
+}
+
+#[test]
+fn convergence_keeps_outputs_when_names_differ() {
+    let fresh = [
+        convergence_file("demo.d", b"rules"),
+        convergence_file("libdemo.rlib", b"fresh archive"),
+    ];
+    let stored = [
+        convergence_file("demo.d", b"rules"),
+        convergence_file("libdemo-other.rlib", b"stored archive"),
+    ];
+    assert_eq!(
+        convergence_plan(&fresh, &stored, "demo.d"),
+        ConvergencePlan::Keep("the output names differ")
+    );
+    // A missing output is a different set as well.
+    assert_eq!(
+        convergence_plan(&fresh, &stored[..1], "demo.d"),
+        ConvergencePlan::Keep("the output names differ")
+    );
+}
+
+#[test]
+fn convergence_keeps_identical_outputs() {
+    let files = [
+        convergence_file("demo.d", b"rules"),
+        convergence_file("libdemo.rlib", b"archive"),
+        convergence_file("libdemo.rmeta", b"metadata"),
+    ];
+    assert_eq!(
+        convergence_plan(&files, &files, "demo.d"),
+        ConvergencePlan::Keep("no output differs")
+    );
+}
+
+#[test]
+fn convergence_never_replaces_the_dep_info() {
+    let fresh = [
+        convergence_file("demo.d", b"this checkout's rules"),
+        convergence_file("libdemo.rlib", b"archive"),
+        convergence_file("libdemo.rmeta", b"metadata"),
+    ];
+    let stored = [
+        convergence_file("demo.d", b"another checkout's rules"),
+        convergence_file("libdemo.rlib", b"archive"),
+        convergence_file("libdemo.rmeta", b"metadata"),
+    ];
+    assert_eq!(
+        convergence_plan(&fresh, &stored, "demo.d"),
+        ConvergencePlan::Keep("no output differs")
+    );
+    let stored = [
+        convergence_file("demo.d", b"another checkout's rules"),
+        convergence_file("libdemo.rlib", b"stored archive"),
+        convergence_file("libdemo.rmeta", b"metadata"),
+    ];
+    assert_eq!(
+        convergence_plan(&fresh, &stored, "demo.d"),
+        ConvergencePlan::Replace(vec!["libdemo.rlib".into()])
     );
 }

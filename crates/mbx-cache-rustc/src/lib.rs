@@ -882,7 +882,27 @@ impl RustcInvocation {
         context: ActionContext,
         linker: Option<LinkerIdentity>,
     ) -> Result<RustcAction, BypassReason> {
-        ActionBuilder::new(self, context).linked_by(linker).build()
+        self.action_with_incremental_state(context, linker, None)
+    }
+
+    /// Build canonical action bytes for a compilation whose result carries
+    /// the incremental state it finished with.
+    ///
+    /// Such a result holds more than the compiler's outputs, so it must not
+    /// share a key with a result that does not: `incremental_state` names the
+    /// state generation the attached session belongs to, and becomes part of
+    /// the key. `None` builds exactly the key [`Self::action_linked_by`]
+    /// builds, byte for byte.
+    pub fn action_with_incremental_state(
+        &self,
+        context: ActionContext,
+        linker: Option<LinkerIdentity>,
+        incremental_state: Option<String>,
+    ) -> Result<RustcAction, BypassReason> {
+        ActionBuilder::new(self, context)
+            .linked_by(linker)
+            .carrying_incremental_state(incremental_state)
+            .build()
     }
 
     /// Fingerprint the modeled invocation before dependency contents are known.
@@ -1348,6 +1368,11 @@ struct ActionDescriptor {
     /// written before this field existed still serializes to the same bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     linker: Option<LinkerIdentity>,
+    /// The state generation of the incremental session a result under this
+    /// key carries. Omitted when the result carries none, which keeps every
+    /// other key's bytes as they were before this field existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    incremental_state: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -2632,6 +2657,7 @@ struct ActionBuilder<'a> {
     /// with hundreds of them from paying a `realpath` walk per input.
     aliases: PathAliases,
     linker: Option<LinkerIdentity>,
+    incremental_state: Option<String>,
 }
 
 impl<'a> ActionBuilder<'a> {
@@ -2640,6 +2666,7 @@ impl<'a> ActionBuilder<'a> {
         let mappings = resolve_path_mappings(&shared_path_mappings(&context.path_mappings));
         Self {
             linker: None,
+            incremental_state: None,
             invocation,
             store_root: NIX_STORE_ROOT,
             mappings,
@@ -2650,6 +2677,11 @@ impl<'a> ActionBuilder<'a> {
 
     fn linked_by(mut self, linker: Option<LinkerIdentity>) -> Self {
         self.linker = linker;
+        self
+    }
+
+    fn carrying_incremental_state(mut self, generation: Option<String>) -> Self {
+        self.incremental_state = generation;
         self
     }
 
@@ -2701,6 +2733,7 @@ impl<'a> ActionBuilder<'a> {
             environment,
             inputs,
             linker: self.linker.clone(),
+            incremental_state: self.incremental_state.clone(),
         };
         let bytes = canonical_json(&descriptor)
             .map_err(|error| BypassReason::Serialization(error.to_string()))?;

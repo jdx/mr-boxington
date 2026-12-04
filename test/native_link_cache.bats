@@ -49,6 +49,14 @@ test_binary() {
   find "$1/debug/deps" "$1/debug/build" -type f -name 'native_fixture-*' ! -name '*.d' 2>/dev/null | head -1
 }
 
+# MBX_VERIFY turns carried incremental state off, and a result stored with it
+# has a key of its own. A test that verifies what an earlier build stored
+# turns it off for all its builds, or on a CI runner, where it is on by
+# default, the verifying build would find nothing to check.
+without_carried_state() {
+  export MBX_SHARED_INCREMENTAL=0
+}
+
 @test "a linked test binary restores into a distinct target directory" {
   local first_target="$BATS_TEST_TMPDIR/first-target"
   local second_target="$BATS_TEST_TMPDIR/second-target"
@@ -196,6 +204,7 @@ test_binary() {
 
 @test "macOS proc macros and their consumers verify across checkouts" {
   [[ "$(uname -s)" == Darwin ]] || skip "Mach-O install names are macOS-specific"
+  without_carried_state
   local first="$BATS_TEST_TMPDIR/macro-a" second="$BATS_TEST_TMPDIR/macro-b"
   mkdir -p "$first/macros/src" "$first/src"
   cat >"$first/Cargo.toml" <<'TOML'
@@ -258,6 +267,7 @@ RUST
 
 @test "macOS examples verify debug maps for sibling dependency directories" {
   [[ "$(uname -s)" == Darwin ]] || skip "Mach-O debug maps are macOS-specific"
+  without_carried_state
   local views
   for views in true false; do
     export MBX_TARGET_VIEWS="$views"
@@ -305,6 +315,7 @@ TOML
 @test "Linux cdylibs restore across checkouts and still load" {
   [[ "$(uname -s)" == Linux ]] || skip "only ELF shared objects are cached"
   command -v python3 >/dev/null || skip "python3 loads the library"
+  without_carried_state
   local first="$BATS_TEST_TMPDIR/ffi-a" second="$BATS_TEST_TMPDIR/ffi-b"
   mkdir -p "$first/src"
   cat >"$first/Cargo.toml" <<'TOML'

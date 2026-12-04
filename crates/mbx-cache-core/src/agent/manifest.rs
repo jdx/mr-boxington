@@ -25,6 +25,50 @@ pub(super) fn validate_task_identity(task: &str) -> Result<()> {
     Ok(())
 }
 
+/// The generation of prediction payloads this client publishes to a remote.
+///
+/// A remote namespace can be shared by clients of different releases, and a
+/// released reader refuses each prediction payload whose shape it does not
+/// know, warning once per compilation. A client therefore never writes a
+/// payload an older release cannot read into the manifest that release reads.
+/// Each generation has its own remote manifest per task: the first is
+/// addressed by the task identity itself, as every release before this one
+/// does, and each later one by [`generation_task_identity`]. A client
+/// publishes only to its own generation and reads the older ones too, so it
+/// still starts from what older clients recorded.
+///
+/// Bump this whenever an adapter starts writing a payload that the readers of
+/// the current generation would refuse, such as a new field in a record they
+/// parse strictly.
+pub const TASK_MANIFEST_GENERATION: u32 = 2;
+
+/// The identity under which a generation's remote manifest for `task` lives.
+///
+/// Generation 1 is the task identity unchanged, so it stays where releases
+/// that predate generations read and write it. A later generation is the
+/// BLAKE3 hash of the canonical JSON of
+/// `{"generation":<generation>,"kind":"task_action_manifest_generation","task":<task>}`,
+/// which is again a task identity, so a server stores it like any other
+/// manifest.
+pub fn generation_task_identity(task: &str, generation: u32) -> Result<String> {
+    #[derive(serde::Serialize)]
+    struct Generation<'a> {
+        generation: u32,
+        kind: &'static str,
+        task: &'a str,
+    }
+    validate_task_identity(task)?;
+    if generation <= 1 {
+        return Ok(task.to_owned());
+    }
+    let identity = canonical_json(&Generation {
+        generation,
+        kind: "task_action_manifest_generation",
+        task,
+    })?;
+    Ok(CacheDigest::blake3(&identity).hash)
+}
+
 /// Where a store keeps its task prediction manifests.
 pub(super) fn task_manifest_dir(store: &Path) -> PathBuf {
     store.join("task-manifests").join("v1")

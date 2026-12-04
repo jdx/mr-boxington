@@ -53,6 +53,7 @@ url = "2"
 usage-rs = { version = "7.0", features = ["config", "completions"] }
 usage-config = { version = "7", features = ["toml"] }
 which = "8"
+zstd = { version = "0.14", features = ["zstdmt"] }
 
 [dev-dependencies]
 filetime = "0.2"

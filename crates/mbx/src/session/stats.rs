@@ -60,6 +60,14 @@ pub(super) struct StatsReport {
     local_cas_write_duration_ns: u64,
     prefetch_duration_ns: u64,
     materialization_duration_ns: u64,
+    shared_state_restored_compilations: u64,
+    shared_state_fetched_bytes: u64,
+    shared_state_fetch_duration_ns: u64,
+    shared_state_unpacked_bytes: u64,
+    shared_state_unpack_duration_ns: u64,
+    shared_state_packed_units: u64,
+    shared_state_packed_bytes: u64,
+    shared_state_pack_duration_ns: u64,
 }
 
 #[derive(Serialize)]
@@ -77,7 +85,7 @@ struct SlowCompilationReport {
 impl From<&AgentStats> for StatsReport {
     fn from(stats: &AgentStats) -> Self {
         Self {
-            version: 5,
+            version: 6,
             wrapper_phases_ns: stats.wrapper_phases_ns.clone(),
             session_duration_ns: stats.session_duration_ns,
             lookups: stats.lookups,
@@ -144,6 +152,14 @@ impl From<&AgentStats> for StatsReport {
             local_cas_write_duration_ns: stats.local_cas_write_duration_ns,
             prefetch_duration_ns: stats.prefetch_duration_ns,
             materialization_duration_ns: stats.materialization_duration_ns,
+            shared_state_restored_compilations: stats.shared_state_restored_compilations,
+            shared_state_fetched_bytes: stats.shared_state_fetched_bytes,
+            shared_state_fetch_duration_ns: stats.shared_state_fetch_duration_ns,
+            shared_state_unpacked_bytes: stats.shared_state_unpacked_bytes,
+            shared_state_unpack_duration_ns: stats.shared_state_unpack_duration_ns,
+            shared_state_packed_units: stats.shared_state_packed_units,
+            shared_state_packed_bytes: stats.shared_state_packed_bytes,
+            shared_state_pack_duration_ns: stats.shared_state_pack_duration_ns,
         }
     }
 }
@@ -333,6 +349,33 @@ pub(crate) fn display_stats(stats: &AgentStats, config: &Config, style: SummaryS
             stats.verifications, stats.divergences,
         ));
     }
+    if let Some(line) = shared_state_summary(stats) {
+        note(&line);
+    }
+}
+
+/// What incremental state carried in the cache did for this build: the
+/// compilations that started from state an earlier result carried, and the
+/// units whose state was packed with their results.
+pub(super) fn shared_state_summary(stats: &AgentStats) -> Option<String> {
+    if stats.shared_state_restored_compilations == 0 && stats.shared_state_packed_units == 0 {
+        return None;
+    }
+    Some(format!(
+        "mbx[cache]: incremental state: {} compilations started from fetched state ({} fetched in {}, {} unpacked in {}); {} units packed ({} in {})",
+        stats.shared_state_restored_compilations,
+        ByteSize::b(stats.shared_state_fetched_bytes)
+            .display()
+            .iec(),
+        format_nanos(stats.shared_state_fetch_duration_ns),
+        ByteSize::b(stats.shared_state_unpacked_bytes)
+            .display()
+            .iec(),
+        format_nanos(stats.shared_state_unpack_duration_ns),
+        stats.shared_state_packed_units,
+        ByteSize::b(stats.shared_state_packed_bytes).display().iec(),
+        format_nanos(stats.shared_state_pack_duration_ns),
+    ))
 }
 
 /// The one-line result leaves routine compiler probes out of both its bypass
@@ -425,6 +468,9 @@ pub(super) fn ci_summary(stats: &AgentStats) -> String {
             "mbx[cache]: {} background uploads were not published; see warnings above",
             stats.background_upload_failures,
         ));
+    }
+    if let Some(line) = shared_state_summary(stats) {
+        lines.push(line);
     }
     lines.push(
         "mbx[cache]: Cargo artifact reuse and CI cache archive transfers are not included above"

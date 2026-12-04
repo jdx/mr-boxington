@@ -1478,7 +1478,14 @@ fn publish_result(
     let mut published = BTreeSet::new();
     for (digest, source) in blobs {
         if published.insert(digest.clone()) {
-            requests.push(AgentRequest::StoreBlob { digest, source });
+            // Copied, never linked: these land in a build script's
+            // `OUT_DIR`, which the script and the archiver it runs next may
+            // write again in place.
+            requests.push(AgentRequest::StoreBlob {
+                digest,
+                source,
+                link: false,
+            });
         }
     }
     requests.push(AgentRequest::StoreActionResult {

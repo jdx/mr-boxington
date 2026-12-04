@@ -30,7 +30,10 @@ pub(super) fn request_standalone_agent(requests: &[AgentRequest]) -> Result<Vec<
                 .enable_all()
                 .build()?;
             *slot = Some(StandaloneAgent {
-                agent: CacheAgent::new(config.store_dir(), VERSION),
+                agent: super::with_store_reserve(
+                    CacheAgent::new(config.store_dir(), VERSION),
+                    &config,
+                ),
                 runtime,
                 runs: BTreeMap::new(),
             });

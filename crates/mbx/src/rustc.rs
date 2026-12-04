@@ -11,7 +11,7 @@ use mbx_cache_core::{
     ActionDiagnostic, ActionPrediction, AgentRequest, AgentResponse, CacheDigest, CacheDirectory,
     CacheFileNode, CompileMetadata, FileDigestResolution, FileDigestScope, FileIdentity,
     FileSnapshot, IncrementalState, PinnedFile, RecordedFileDigest, RemoteActionResult,
-    RestoreStats, RustcMetadata, canonical_json,
+    RestoreStats, RustcMetadata, SharedStateMetrics, canonical_json,
 };
 use mbx_cache_rustc::{
     ActionContext, ActionInput, BypassReason, CompilerIdentity, DiscoveredInputs, LinkerIdentity,
@@ -185,6 +185,10 @@ struct Compilation<'a> {
     portable: &'a Portable,
     /// Identity of the linker, for an invocation whose key must describe it.
     linker: Option<LinkerIdentity>,
+    /// The state generation a result carrying incremental state is keyed
+    /// under, for a unit that shares its state through the cache; see
+    /// [`LookupFirst::EagerPublish`].
+    incremental_state: Option<String>,
 }
 
 /// Restore a compilation or run rustc and publish a validated result. Cargo's
@@ -325,13 +329,14 @@ pub(crate) fn compile(
     // linker cannot be described bypasses here, where the reason is recorded,
     // rather than deep inside key construction where it becomes a warning
     // nobody counts.
-    let compilation = Compilation {
+    let mut compilation = Compilation {
         rustc,
         arguments: &arguments,
         invocation: &invocation,
         working_dir: &working_dir,
         portable: &portable,
         linker: linker_for(&invocation)?,
+        incremental_state: None,
     };
     // Verification may select a consumer of an unsampled private artifact,
     // and Cargo may also retain such an artifact from an earlier build. The
@@ -359,16 +364,26 @@ pub(crate) fn compile(
     // as after a branch switch or a revert, would then recompile the crate and
     // all its dependents. Set the plan aside, look up first, and take it back
     // on a miss.
-    let hot_after_lookup = if !verify
-        && !private_inputs
-        && !eager_requested
-        && learned.engaged()
-        && learned.record.is_some()
-        && outputs.dep_info.is_file()
-    {
-        Some(std::mem::take(&mut learned))
-    } else {
+    let lookup_first = lookup_before_private_state(
+        verify,
+        private_inputs,
+        eager_requested,
+        session::shared_incremental_requested(),
+        learned.engaged(),
+        learned.record.is_some(),
+        outputs.dep_info.is_file(),
+    );
+    // Shared incremental state: an eager unit compiled this way is stored like
+    // any miss, under a key of its own and with its state attached, so its
+    // outputs are not private and its dependents may hit too.
+    let publish_eager = lookup_first == LookupFirst::EagerPublish;
+    if publish_eager {
+        compilation.incremental_state = Some(incremental::STATE_GENERATION.into());
+    }
+    let hot_after_lookup = if lookup_first == LookupFirst::No {
         None
+    } else {
+        Some(std::mem::take(&mut learned))
     };
     let mut unshareable = false;
     if !private_inputs
@@ -644,6 +659,43 @@ pub(crate) fn compile(
     if prediction_missing && !action_lookup_attempted {
         session::record_unconsulted();
     }
+    // Shared incremental state: a unit with no state of its own starts from
+    // the state its previous result carried, when that fits this checkout.
+    let mut fetched_state = None;
+    let mut state_record_only = false;
+    if publish_eager
+        && learned.engaged()
+        && let Some(unit) = learned.directory.clone()
+        && !incremental::holds_finished_session(&unit)
+    {
+        match fetch_shared_state(&compilation, &unit) {
+            Ok(PreviousState::Absent) => {}
+            Ok(PreviousState::Restored(metrics)) => {
+                // The event row says where this compilation's state came
+                // from; it was read before the fetch put state in place.
+                learned.incremental_state = Some(IncrementalState {
+                    source: "fetched".into(),
+                    reason: None,
+                });
+                fetched_state = Some(metrics);
+            }
+            // State from another checkout path is no use here, and state
+            // compiled here would be none to it: compile without any and
+            // say so in the record, so the two paths do not take turns
+            // replacing each other's state.
+            Ok(PreviousState::OtherRoot) => {
+                session::report_shim_warning(STATE_FROM_OTHER_ROOT_WARNING);
+                learned = LearnedPlan::default();
+                state_record_only = true;
+            }
+            Err(error) => {
+                session::report_shim_warning(STATE_NOT_FETCHED_WARNING);
+                session::report_shim_debug(&format!(
+                    "incremental state was not fetched: {error:#}"
+                ));
+            }
+        }
+    }
     // The machine-wide permit is taken after every chance to hit the cache,
     // and before anything expensive starts. The timer starts afterwards: time
     // spent waiting for the machine is not time this compilation cost.
@@ -675,7 +727,7 @@ pub(crate) fn compile(
     if let Some(permit) = &permit {
         permit.mark_held(&mut command);
     }
-    let private_outputs = private_inputs || learned.engaged();
+    let private_outputs = private_inputs || (learned.engaged() && !publish_eager);
     if private_outputs {
         // Before the compiler starts, so that a dependent Cargo pipelines
         // behind this unit's metadata already finds the marker in place.
@@ -844,9 +896,11 @@ pub(crate) fn compile(
     // incremental state arrived from a prediction did, and missed. Reporting
     // both as "incremental" left the summary unable to say which, so a build
     // was either overcounted or the whole class went missing.
+    // A unit sharing its state is stored, so it is not counted as one that
+    // kept its state from the store.
     let recorded_outcome = match (
         verification.is_some(),
-        learned.engaged(),
+        learned.engaged() && !publish_eager,
         action_lookup_attempted,
     ) {
         (true, _, _) => "verification",
@@ -865,8 +919,8 @@ pub(crate) fn compile(
         prediction_error,
     )
     .map(str::to_owned);
-    let metadata = Some(CompileMetadata {
-        unit_kind,
+    let mut metadata = Some(CompileMetadata {
+        unit_kind: unit_kind.clone(),
         skip_reason,
         private_dependencies,
         private_dependencies_more,
@@ -875,6 +929,7 @@ pub(crate) fn compile(
         } else {
             None
         },
+        shared_state: fetched_state,
     });
     if output.status.success()
         && let Some(inputs) = &portable.build_script_inputs
@@ -993,6 +1048,7 @@ pub(crate) fn compile(
             } else {
                 None
             };
+        let mut packed_state = None;
         let publication: Result<Option<ActionDiagnostic>> =
             if let Some(discovered) = current_manifest_inputs {
                 (|| {
@@ -1056,7 +1112,20 @@ pub(crate) fn compile(
                     let action = if private_outputs {
                         &candidates.literal
                     } else {
-                        publish_result(&candidates, &outputs, &output, &portable.mappings)?
+                        let state = if state_record_only {
+                            Some(StateToAttach::RecordOnly)
+                        } else {
+                            learned
+                                .directory
+                                .as_deref()
+                                .filter(|_| publish_eager)
+                                .map(StateToAttach::Unit)
+                        };
+                        let (mappings, kind) = (&portable.mappings, unit_kind.as_deref());
+                        let (action, packed) =
+                            publish_result(&candidates, &outputs, &output, mappings, state, kind)?;
+                        packed_state = packed;
+                        action
                     };
                     install_build_script_shim(&invocation, &outputs, &action.digest);
                     // The flight prediction is only left behind a *published* result:
@@ -1076,14 +1145,19 @@ pub(crate) fn compile(
                     Ok(compilation_action_diagnostic(&compilation, action).ok())
                 })()
             };
+        if let Some(packed) = packed_state
+            && let Some(metadata) = &mut metadata
+        {
+            let shared = metadata.shared_state.get_or_insert_default();
+            shared.packed_bytes = packed.packed_bytes;
+            shared.pack_ns = packed.duration_ns;
+        }
         match publication {
             Ok(diagnostic) => current_diagnostic = diagnostic,
             Err(error) if discard_modified_compiler_result(&outputs, &input_snapshots, &error) => {
                 compiler_input_invalid = true;
             }
-            Err(error) => {
-                session::report_shim_warning(&format!("result was not stored: {error:#}"));
-            }
+            Err(error) => session::report_unstored("result", &error),
         }
     }
     if !compiler_input_invalid && let Some(objects) = objects.take() {
@@ -1658,6 +1732,7 @@ fn compile_execution_only_build_script(
                     working_dir,
                     portable,
                     linker: linker_for(invocation)?,
+                    incremental_state: None,
                 };
                 Ok(
                     action_from_current_dep_info(&compilation, &outputs.dep_info)?
@@ -1753,7 +1828,7 @@ fn custom_target_may_resolve(rustc: &OsStr, arguments: &[OsString]) -> bool {
 /// is a rustup proxy at `~/.cargo/bin/rustc`, or any compiler installed
 /// apart from its libraries; rustup's own `cargo` puts the toolchain's real
 /// `rustc` first on `PATH`, so the usual build never gets here.
-fn compiler_sysroot(rustc: &OsStr) -> Option<PathBuf> {
+pub(crate) fn compiler_sysroot(rustc: &OsStr) -> Option<PathBuf> {
     if let Ok(executable) = resolve_executable(rustc)
         && let Some(root) = executable.parent().and_then(Path::parent)
         && root.join("lib/rustlib").is_dir()
@@ -1887,7 +1962,54 @@ fn incremental_unit_identity(compilation: &Compilation<'_>) -> Result<CacheDiges
 /// same invocation digest, so naming state under a new generation is what
 /// keeps every checkout from reusing it. Collection removes the old units.
 fn current_incremental_generation(invocation: &CacheDigest) -> CacheDigest {
-    CacheDigest::blake3(format!("{}\0mbx-incremental-state-v2", invocation.key()).as_bytes())
+    CacheDigest::blake3(
+        format!("{}\0{}", invocation.key(), incremental::STATE_GENERATION).as_bytes(),
+    )
+}
+
+/// Whether a unit planned for private incremental state is looked up first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LookupFirst {
+    /// Keep the plan: compile with private state without a lookup.
+    No,
+    /// A learned unit whose sources may have returned to content the cache
+    /// holds. A miss keeps its outputs private, as before.
+    Learned,
+    /// Shared incremental state, the `shared_incremental` setting. The unit
+    /// is looked up under a key naming the state generation; a miss compiles
+    /// with private state, starting from the state the previous result
+    /// carried if the unit has none, and is then stored under that key with
+    /// its state attached.
+    EagerPublish,
+}
+
+/// Decide [`LookupFirst`] for a unit whose plan is already made.
+///
+/// A unit consuming a private artifact can never be described by a shared
+/// key, and verification never carries incremental state, so neither looks up
+/// here. Eager mode skips the lookup unless it shares its state.
+fn lookup_before_private_state(
+    verify: bool,
+    private_inputs: bool,
+    eager_requested: bool,
+    shared_incremental: bool,
+    engaged: bool,
+    learned_record: bool,
+    dep_info_exists: bool,
+) -> LookupFirst {
+    if verify || private_inputs || !engaged {
+        LookupFirst::No
+    } else if eager_requested {
+        if shared_incremental {
+            LookupFirst::EagerPublish
+        } else {
+            LookupFirst::No
+        }
+    } else if learned_record && dep_info_exists {
+        LookupFirst::Learned
+    } else {
+        LookupFirst::No
+    }
 }
 
 /// Why a compilation that ran without a lookup had none, for its event row.
@@ -1988,8 +2110,16 @@ fn private_incremental_flag(directory: &Path) -> OsString {
 /// incremental session in place, so a build interrupted partway can leave
 /// state whose rlibs do not link. This includes opt-level 1.
 /// `-C lto=n|no|off|false` and `codegen-units=1` avoid this mode.
+///
+/// Linker-plugin LTO is refused too: rustc then writes LLVM bitcode for the
+/// linker to optimize, a mode never tested with private state.
 fn mbx_incremental_is_safe(arguments: &[OsString]) -> bool {
     mbx_incremental_unsafe_reason(arguments).is_none()
+}
+
+/// Whether a `-C` switch's value leaves it off, as rustc reads a boolean.
+fn is_off_switch(value: &str) -> bool {
+    matches!(value, "n" | "no" | "off" | "false")
 }
 
 fn mbx_incremental_unsafe_reason(arguments: &[OsString]) -> Option<&'static str> {
@@ -1999,6 +2129,7 @@ fn mbx_incremental_unsafe_reason(arguments: &[OsString]) -> Option<&'static str>
     let mut opt_level: Option<String> = None;
     let mut lto: Option<String> = None;
     let mut codegen_units: Option<String> = None;
+    let mut linker_plugin_lto = false;
     let mut index = 0;
     while index < arguments.len() {
         let Some(argument) = arguments[index].to_str() else {
@@ -2023,21 +2154,24 @@ fn mbx_incremental_unsafe_reason(arguments: &[OsString]) -> Option<&'static str>
                     .split_once('=')
                     .map_or((value, ""), |(name, value)| (name, value))
             }) {
-                match name {
+                match crate::unit_graph::codegen_option_name(name).as_ref() {
                     "opt-level" => opt_level = Some(value.to_owned()),
                     "lto" => lto = Some(value.to_owned()),
                     "codegen-units" => codegen_units = Some(value.to_owned()),
+                    // Bare, a switch value, or the path of a linker plugin.
+                    "linker-plugin-lto" => linker_plugin_lto = !is_off_switch(value),
                     _ => {}
                 }
             }
         }
         index += 1;
     }
-    let lto_is_off = lto
-        .as_deref()
-        .is_some_and(|value| matches!(value, "n" | "no" | "off" | "false"));
+    let lto_is_off = lto.as_deref().is_some_and(is_off_switch);
     if lto.is_some() && !lto_is_off {
         return Some("an explicit LTO request");
+    }
+    if linker_plugin_lto {
+        return Some("linker-plugin LTO");
     }
     let optimized = opt_level.as_deref().is_some_and(|level| level != "0");
     let multiple_codegen_units = codegen_units.as_deref() != Some("1");
@@ -2066,15 +2200,13 @@ fn instruments_coverage(arguments: &[OsString]) -> bool {
                 .filter(|value| !value.is_empty())
                 .or_else(|| argument.strip_prefix("--codegen=")),
         };
-        if let Some(option) = option
-            && let Some(value) = option.strip_prefix("instrument-coverage")
-        {
-            enabled = match value.strip_prefix('=') {
-                None if value.is_empty() => true,
-                Some("off" | "no" | "n" | "false" | "0") => false,
-                Some(_) => true,
-                None => enabled,
-            };
+        if let Some(option) = option {
+            let (name, value) = option
+                .split_once('=')
+                .map_or((option, None), |(name, value)| (name, Some(value)));
+            if crate::unit_graph::codegen_option_name(name) == "instrument-coverage" {
+                enabled = !matches!(value, Some("off" | "no" | "n" | "false" | "0"));
+            }
         }
         index += 1;
     }
@@ -2998,7 +3130,7 @@ fn restore_prediction_payload(
         session::file_digest_cache(),
     )?;
     discovered.clone().apply_to(&mut context)?;
-    let candidates = ActionCandidates::build(invocation, context, compilation.linker.clone())?;
+    let candidates = ActionCandidates::build(compilation, context)?;
     if let Some(diagnostic) = diagnostic {
         *diagnostic = candidates
             .ordered()
@@ -3084,13 +3216,13 @@ struct ActionCandidates {
 }
 
 impl ActionCandidates {
-    fn build(
-        invocation: &RustcInvocation,
-        context: ActionContext,
-        linker: Option<LinkerIdentity>,
-    ) -> Result<Self> {
+    fn build(compilation: &Compilation<'_>, context: ActionContext) -> Result<Self> {
         Ok(Self {
-            literal: invocation.action_linked_by(context, linker)?,
+            literal: compilation.invocation.action_with_incremental_state(
+                context,
+                compilation.linker.clone(),
+                compilation.incremental_state.clone(),
+            )?,
         })
     }
 
@@ -3300,7 +3432,7 @@ fn action_from_parsed_dep_info(
     )?;
     let mut context = base_action_context(compilation.rustc, working_dir, portable)?;
     discovered.clone().apply_to(&mut context)?;
-    let candidates = ActionCandidates::build(invocation, context, compilation.linker.clone())?;
+    let candidates = ActionCandidates::build(compilation, context)?;
     Ok((candidates, discovered))
 }
 
@@ -3822,6 +3954,10 @@ fn restore_result(
     }
     let directory: CacheDirectory =
         read_canonical_blob(&roots[2], &output_root_digest, "output directory")?;
+    let state_directory = directory
+        .directories
+        .first()
+        .map(|child| child.digest.clone());
     let files = validated_outputs(directory, outputs)?;
     let restored_output_files = files.len().try_into().unwrap_or(u64::MAX);
     let restored_output_bytes = files.iter().fold(0_u64, |total, (node, _)| {
@@ -3830,7 +3966,13 @@ fn restore_result(
 
     let mut digests = vec![metadata.stdout.clone(), metadata.stderr.clone()];
     digests.extend(files.iter().map(|(node, _)| node.digest.clone()));
+    digests.extend(state_directory.clone());
     let blobs = find_blobs(&digests)?;
+    // Fetched into the store, as the rest of the tree is, so the result held
+    // there is complete; never written into the target directory.
+    if let (Some(digest), Some(path)) = (&state_directory, blobs.last()) {
+        require_state_record(path, digest)?;
+    }
     let paths = OutputPaths::new(mappings);
     let stdout = paths.denormalize(&read_verified_blob(&blobs[0], &metadata.stdout, "stdout")?);
     let stderr = paths.denormalize(&read_verified_blob(&blobs[1], &metadata.stderr, "stderr")?);
@@ -3905,11 +4047,15 @@ fn restore_result(
                 restore.reused_output_bytes.saturating_add(node.digest.size);
             continue;
         }
-        // A binary or shared library a user addresses gets a file of its own;
-        // see `output_may_be_linked`.
-        let may_link = output_may_be_linked(unit_kind, outputs, &destination);
-        let (temporary, materialization) =
-            stage_verified_cached_output(staging.path(), index, source, &node, may_link)?;
+        let (temporary, materialization) = stage_stored_output(
+            staging.path(),
+            index,
+            source,
+            &node,
+            &destination,
+            outputs,
+            unit_kind,
+        )?;
         match materialization {
             Materialization::Reflink => {
                 restore.reflinked_output_files = restore.reflinked_output_files.saturating_add(1);
@@ -4001,6 +4147,23 @@ pub(crate) fn output_already_in_place(
         }
     }
     CacheDigest::blake3_file(destination).is_ok_and(|digest| digest == node.digest)
+}
+
+/// Stage a stored output for `destination` inside `staging`, choosing a
+/// clone, hard link or copy the way every restore does.
+fn stage_stored_output(
+    staging: &Path,
+    index: usize,
+    source: &Path,
+    node: &CacheFileNode,
+    destination: &Path,
+    outputs: &RustcOutputs,
+    unit_kind: Option<&str>,
+) -> Result<(tempfile::TempPath, Materialization)> {
+    // A binary or shared library a user addresses gets a file of its own;
+    // see `output_may_be_linked`.
+    let may_link = output_may_be_linked(unit_kind, outputs, destination);
+    stage_verified_cached_output(staging, index, source, node, may_link)
 }
 
 /// Enter restored outputs into the session file-digest ledger.
@@ -4115,11 +4278,54 @@ fn verification_divergence(cached: &CachedCompilation, output: &Output) -> Optio
     None
 }
 
+/// Bring the state record of a result's incremental state directory, at
+/// `path` and named `digest`, into the store, checking the directory holds
+/// that record and nothing else.
+/// `None` when the store and the remote both lack the record.
+fn fetch_state_record(path: &Path, digest: &CacheDigest) -> Result<Option<PathBuf>> {
+    let directory: CacheDirectory =
+        read_canonical_blob(path, digest, "incremental state directory")?;
+    let [record] = directory.files.as_slice() else {
+        bail!("cached incremental state directory has unsupported entries");
+    };
+    if directory.version != 1
+        || !directory.directories.is_empty()
+        || !directory.symlinks.is_empty()
+        || record.name != mbx_cache_core::INCREMENTAL_STATE_RECORD
+    {
+        bail!("cached incremental state directory has unsupported entries");
+    }
+    let Some(path) = optional_blob(&record.digest)? else {
+        return Ok(None);
+    };
+    read_verified_blob(&path, &record.digest, "incremental state record")?;
+    Ok(Some(path))
+}
+
+/// [`fetch_state_record`] for a result that must be complete: a record
+/// neither store holds is an error.
+fn require_state_record(path: &Path, digest: &CacheDigest) -> Result<PathBuf> {
+    fetch_state_record(path, digest)?
+        .ok_or_else(|| eyre::eyre!("cached action is missing its incremental state record"))
+}
+
+/// The files a cached output tree restores, each with its destination.
+///
+/// The tree lists exactly the invocation's outputs as files. The one other
+/// entry it may hold is the incremental state directory, which is not an
+/// output and is never restored; see
+/// [`mbx_cache_core::INCREMENTAL_STATE_DIRECTORY`].
 fn validated_outputs(
     directory: CacheDirectory,
     outputs: &RustcOutputs,
 ) -> Result<Vec<(CacheFileNode, PathBuf)>> {
-    if directory.version != 1 || !directory.directories.is_empty() || !directory.symlinks.is_empty()
+    if directory.version != 1
+        || !directory.symlinks.is_empty()
+        || directory.directories.len() > 1
+        || !directory
+            .directories
+            .iter()
+            .all(|child| mbx_cache_core::is_incremental_state_entry(true, child))
     {
         bail!("cached rustc output directory has unsupported entries");
     }
@@ -4358,7 +4564,7 @@ fn resolved_entries(directory: &Path) -> Result<Vec<(PathBuf, std::fs::Metadata)
 
 /// The `rustc_driver` library a toolchain installs beside its compiler:
 /// under `lib/` next to `bin/` on Unix, in `bin/` itself on Windows.
-fn compiler_driver_library(executable: &Path) -> Option<PathBuf> {
+pub(crate) fn compiler_driver_library(executable: &Path) -> Option<PathBuf> {
     let bin = executable.parent()?;
     let mut directories = vec![bin.to_path_buf()];
     if let Some(root) = bin.parent() {
@@ -4774,27 +4980,31 @@ fn replay_unforwarded(output: &Output) -> Result<()> {
     replay_bytes(&output.stdout, &stderr)
 }
 
-/// Whether a restore may share `path` with the store by hard link, which
-/// leaves it read-only.
+/// Whether the store and a restore may share `path` with the target directory
+/// by hard link, which leaves it read-only.
 ///
 /// Only for outputs nobody addresses by path: rlibs and rmetas, and the
 /// programs and libraries Cargo runs or loads itself -- build scripts, test
 /// and bench harnesses, proc macros. A binary, an example, or a `cdylib` is
 /// what Cargo uplifts to `target/<profile>/`, where a job may strip, patch, or
-/// sign it in place, so it is always restored as a file of its own, writable
-/// as the compiler would have left it. `unit_kind` is [`compiler_unit_kind`]:
-/// anything it does not recognise, a response file for instance, is copied.
+/// sign it in place, so it is always a file of its own, writable as the
+/// compiler left it. `unit_kind` is [`compiler_unit_kind`]: anything it does
+/// not recognise, a response file for instance, is copied.
 fn output_may_be_linked(unit_kind: Option<&str>, outputs: &RustcOutputs, path: &Path) -> bool {
     !outputs.is_executable(path)
         || matches!(unit_kind, Some("build-script" | "test" | "proc-macro"))
 }
 
+/// Store a compilation's result, with the incremental state of the unit at
+/// `state` attached when one is given.
 fn publish_result<'a>(
     candidates: &'a ActionCandidates,
     outputs: &RustcOutputs,
     output: &Output,
     mappings: &[PathMapping],
-) -> Result<&'a RustcAction> {
+    state: Option<StateToAttach<'_>>,
+    unit_kind: Option<&str>,
+) -> Result<(&'a RustcAction, Option<PackedState>)> {
     let _phase = crate::phase_timing::phase("store");
     if outputs.files.is_empty() {
         bail!("rustc produced no cacheable outputs");
@@ -4819,6 +5029,12 @@ fn publish_result<'a>(
         .chain(std::iter::once(&outputs.dep_info));
     let mut files = Vec::with_capacity(outputs.files.len() + 1);
     let mut hashed_outputs = Vec::with_capacity(outputs.files.len());
+    // rustc's own outputs that nothing writes again in place: mbx unlinks a
+    // read-only output before a compiler replaces it, and none of these is a
+    // file a user addresses; see `output_may_be_linked`. Everything else this
+    // stores is a staging file or a packed archive, which are copied.
+    let link_outputs = session::store_hardlink_requested();
+    let mut linkable = BTreeSet::new();
 
     for path in output_paths {
         let metadata = std::fs::metadata(path)
@@ -4841,6 +5057,9 @@ fn publish_result<'a>(
             // action key could safely name it.
             let digest = CacheDigest::blake3_file(path)?;
             blobs.push((digest.clone(), path.clone()));
+            if link_outputs && output_may_be_linked(unit_kind, outputs, path) {
+                linkable.insert(path.clone());
+            }
             // Freshly compiled artifacts enter the ledger too: on a cold
             // build these are exactly the rlibs every dependent is about to
             // key, and this hash is the read that ledger entries stand in
@@ -4868,7 +5087,6 @@ fn publish_result<'a>(
         });
     }
     files.sort_by(|left, right| left.name.cmp(&right.name));
-    session::record_file_digests(FileDigestScope::Content, hashed_outputs);
 
     let action = candidates.publishable();
     blobs.push(staged_bytes(staging.path(), "action.json", &action.bytes)?);
@@ -4881,8 +5099,27 @@ fn publish_result<'a>(
     })?;
     let metadata = staged_bytes(staging.path(), "metadata.json", &metadata)?;
     blobs.push(metadata.clone());
+    // Packed only once the outputs are known to be storable. Failing to pack
+    // costs the next build its head start, never this result.
+    let mut directories = Vec::new();
+    let mut attached = None;
+    if let Some(state) = state {
+        match attach_state(staging.path(), state, &mut blobs) {
+            Ok(Some(state)) => {
+                directories.push(state.node.clone());
+                attached = Some(state);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                session::report_shim_warning(STATE_NOT_STORED_WARNING);
+                session::report_shim_debug(&format!("incremental state was not packed: {error:#}"));
+            }
+        }
+    }
+    // Kept to compare with a stored result for the same key below.
+    let fresh_files = files.clone();
     let directory = canonical_json(&CacheDirectory {
-        directories: Vec::new(),
+        directories,
         files,
         symlinks: Vec::new(),
         version: 1,
@@ -4904,49 +5141,423 @@ fn publish_result<'a>(
     // recorded. Only a record that can be restored is kept: otherwise the
     // normal publication below is what repairs it, and an identical result
     // still goes through it so it is uploaded when remote writes are on.
-    if existing_result_supersedes(&result, outputs) {
-        return Ok(action);
+    // The outputs on disk then converge on the kept record, so dependents
+    // key the bytes the store serves rather than this compile's. Nothing was
+    // stored, so the fresh outputs' digests are recorded as hashed; a file
+    // that is then replaced gets its own entry.
+    if let Some(existing) = existing_result_superseding(&result, outputs) {
+        session::record_file_digests(FileDigestScope::Content, hashed_outputs);
+        converge_on_existing_result(&fresh_files, &existing, outputs, unit_kind);
+        return Ok((action, None));
     }
 
     let mut requests = Vec::new();
     let mut published = BTreeSet::new();
     for (digest, source) in blobs {
         if published.insert(digest.clone()) {
-            requests.push(AgentRequest::StoreBlob { digest, source });
+            let link = linkable.contains(&source);
+            requests.push(AgentRequest::StoreBlob {
+                digest,
+                source,
+                link,
+            });
         }
     }
     requests.push(AgentRequest::StoreActionResult {
         result: result.clone(),
     });
-    for response in session::request_agent(&requests)? {
+    let responses = session::request_agent(&requests);
+    // Recorded after the store, because storing an output by hard link makes
+    // it read-only, which moves its change time: an identity read before
+    // would never match again, and every dependent would hash the output
+    // anew.
+    session::record_file_digests(
+        FileDigestScope::Content,
+        hashed_outputs
+            .into_iter()
+            .filter_map(|recorded| {
+                if linkable.contains(&recorded.file.path) {
+                    refresh_after_store(recorded)
+                } else {
+                    Some(recorded)
+                }
+            })
+            .collect(),
+    );
+    for response in responses? {
         match response {
             AgentResponse::Stored { .. } | AgentResponse::ActionStored { .. } => {}
             // Another checkout published this key between the check above and
             // the store. That is the same expected difference, so keep its
             // record when it is intact.
             AgentResponse::Error { message }
-                if message == mbx_cache_core::ACTION_CONFLICT_MESSAGE
-                    && existing_result_supersedes(&result, outputs) =>
+                if message == mbx_cache_core::ACTION_CONFLICT_MESSAGE =>
             {
+                let Some(existing) = existing_result_superseding(&result, outputs) else {
+                    bail!(message);
+                };
                 session::report_shim_debug(&format!(
                     "result was not stored: {message}; another checkout's result for this key was kept"
                 ));
-                return Ok(action);
+                converge_on_existing_result(&fresh_files, &existing, outputs, unit_kind);
+                return Ok((action, None));
             }
             AgentResponse::Error { message } => bail!(message),
             _ => bail!("cache agent returned an unexpected publish response"),
         }
     }
-    Ok(action)
+    // Stored on its own connection, after the result, so neither the result
+    // nor its upload waits on it or fails with it. The record already names
+    // it; a store or remote without it serves the result all the same.
+    let Some(AttachedState {
+        packed: Some((digest, source)),
+        report,
+        ..
+    }) = attached
+    else {
+        return Ok((action, None));
+    };
+    let stored = session::request_agent(&[AgentRequest::StoreBlob {
+        digest,
+        source,
+        link: false,
+    }]);
+    match stored.as_deref() {
+        Ok([AgentResponse::Stored { .. }]) => Ok((action, report)),
+        _ => {
+            // A store keeping its free-space reserve has already said so once.
+            let refused = matches!(
+                stored.as_deref(),
+                Ok([AgentResponse::Error { message }])
+                    if message == mbx_cache_core::STORE_SPACE_REFUSED_MESSAGE
+            );
+            if !refused {
+                session::report_shim_warning(STATE_NOT_STORED_WARNING);
+            }
+            session::report_shim_debug(&format!(
+                "packed incremental state was not stored: {stored:?}"
+            ));
+            Ok((action, None))
+        }
+    }
 }
 
-/// Whether the store already holds a restorable result for this key that
+/// The ledger entry for an output the store may have linked, re-read once
+/// the store is done with it.
+///
+/// Unchanged, it stands as it was. Otherwise only the change time may differ,
+/// and only on a file that is now read-only: that is what linking does, and
+/// the store checked the file's change time across its own hash, so a write
+/// before it would have been refused there. An output whose length,
+/// modification time, or file changed, or that is writable again because the
+/// store copied it after all, is left out, to be hashed again by whoever
+/// reads it next.
+fn refresh_after_store(recorded: RecordedFileDigest) -> Option<RecordedFileDigest> {
+    let metadata = std::fs::metadata(&recorded.file.path).ok()?;
+    let file = FileIdentity::for_digest_cache(&recorded.file.path, &metadata).ok()??;
+    if file == recorded.file {
+        return Some(recorded);
+    }
+    (metadata.permissions().readonly()
+        && file.len == recorded.file.len
+        && file.modified == recorded.file.modified
+        && file.object == recorded.file.object)
+        .then_some(RecordedFileDigest {
+            file,
+            digest: recorded.digest,
+        })
+}
+
+/// Said once per build however many units fail to store their state: each
+/// costs only that unit's head start in a later build.
+const STATE_NOT_STORED_WARNING: &str = "incremental state was not stored with some results; later builds compile those units from scratch";
+
+/// The staged file holding a packed session.
+const STATE_ARCHIVE_FILE: &str = "state.tar.zst";
+
+/// What packing a unit's incremental state cost.
+#[derive(Debug, Clone, Copy)]
+struct PackedState {
+    /// The compressed blob stored.
+    packed_bytes: u64,
+    duration_ns: u64,
+}
+
+/// What a result carries in its incremental state directory.
+#[derive(Clone, Copy)]
+enum StateToAttach<'a> {
+    /// The state of the unit at this path, packed.
+    Unit(&'a Path),
+    /// Only the record of this checkout, naming no packed state.
+    RecordOnly,
+}
+
+/// A unit's state record, and the packed state it names, ready to publish
+/// with its result.
+struct AttachedState {
+    /// The reserved directory, holding the state record, for the output
+    /// tree's root.
+    node: mbx_cache_core::CacheDirectoryNode,
+    /// The packed session the record names, staged, when it names one.
+    packed: Option<(CacheDigest, PathBuf)>,
+    report: Option<PackedState>,
+}
+
+/// The checkout incremental state is recorded against: the session's
+/// workspace root, resolved, as both packing and unpacking see it.
+fn state_workspace_root() -> Result<PathBuf> {
+    let root = std::env::var_os(session::WORKSPACE_ROOT_ENV)
+        .map(PathBuf::from)
+        .ok_or_else(|| eyre::eyre!("no workspace root is known"))?;
+    Ok(std::fs::canonicalize(&root).unwrap_or(root))
+}
+
+/// Pack the newest finished session of the unit at `unit`, and build the
+/// reserved incremental state directory whose record names it, adding the
+/// directory's blobs to `blobs`.
+///
+/// The packed session is returned apart: no tree names it, so it is stored
+/// on its own. `None` when the unit holds no finished session to pack.
+fn attach_state(
+    staging: &Path,
+    state: StateToAttach<'_>,
+    blobs: &mut Vec<(CacheDigest, PathBuf)>,
+) -> Result<Option<AttachedState>> {
+    let started = Instant::now();
+    let workspace_root = state_workspace_root()?;
+    let unit = match state {
+        StateToAttach::Unit(unit) => unit,
+        StateToAttach::RecordOnly => {
+            let (directory, record) = state_directory(
+                staging,
+                &incremental::archive::describe(&workspace_root, None)?,
+            )?;
+            blobs.push(record);
+            blobs.push(directory.clone());
+            return Ok(Some(AttachedState {
+                node: state_directory_node(directory.0),
+                packed: None,
+                report: None,
+            }));
+        }
+    };
+    let archive = staging.join(STATE_ARCHIVE_FILE);
+    let mut file = std::fs::File::create(&archive)
+        .wrap_err_with(|| format!("could not create {}", archive.display()))?;
+    if incremental::archive::pack_unit(unit, &workspace_root, &mut file)?.is_none() {
+        return Ok(None);
+    }
+    drop(file);
+    let archive_digest = CacheDigest::blake3_file(&archive)?;
+    let (directory, record) = state_directory(
+        staging,
+        &incremental::archive::describe(&workspace_root, Some(&archive_digest))?,
+    )?;
+    let report = PackedState {
+        packed_bytes: archive_digest.size,
+        duration_ns: elapsed_ns(started),
+    };
+    blobs.push(record);
+    blobs.push(directory.clone());
+    Ok(Some(AttachedState {
+        node: state_directory_node(directory.0),
+        packed: Some((archive_digest, archive)),
+        report: Some(report),
+    }))
+}
+
+fn state_directory_node(digest: CacheDigest) -> mbx_cache_core::CacheDirectoryNode {
+    mbx_cache_core::CacheDirectoryNode {
+        digest,
+        mode: 0o755,
+        name: mbx_cache_core::INCREMENTAL_STATE_DIRECTORY.into(),
+    }
+}
+
+fn elapsed_ns(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Said once per build however many units cannot use the state their
+/// previous result carried: each only compiles without the head start.
+const STATE_NOT_FETCHED_WARNING: &str = "incremental state from earlier results could not be used for some units; they compile from scratch";
+
+/// Said once per build, on the first build after the checkout moved: the
+/// results it stores record this path, so the next build here finds none from
+/// elsewhere.
+const STATE_FROM_OTHER_ROOT_WARNING: &str = "incremental state from earlier results was packed in another checkout path, so some units compile without it; the results they store record this path";
+
+/// What the previous result of a unit offered it.
+enum PreviousState {
+    /// No previous result, no state with it, or state of another format: the
+    /// unit compiles from scratch and attaches its own.
+    Absent,
+    /// The unit now holds the previous result's state.
+    Restored(SharedStateMetrics),
+    /// The previous result was compiled at another checkout path.
+    OtherRoot,
+}
+
+/// Bring the state the unit's previous result carried into `unit`, which
+/// holds no finished session.
+///
+/// The previous result is the one the invocation's prediction names. It, its
+/// output tree, its state directory and record, and the packed state the
+/// record names are each looked up in the local store and then the remote.
+/// Anything simply not there, evicted or expired included, is
+/// [`PreviousState::Absent`]; an error means something was there and could
+/// not be read or unpacked, or the agent could not be asked.
+fn fetch_shared_state(compilation: &Compilation<'_>, unit: &Path) -> Result<PreviousState> {
+    let context = base_action_context(
+        compilation.rustc,
+        compilation.working_dir,
+        compilation.portable,
+    )?;
+    let invocation = compilation.invocation.invocation_digest(&context)?;
+    let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
+        task: prediction_task(&invocation),
+        invocation: invocation.clone(),
+    }])?;
+    let prediction = match responses.into_iter().next() {
+        Some(AgentResponse::ActionPrediction {
+            prediction: Some(prediction),
+        }) if prediction.adapter == "rustc" && prediction.invocation == invocation => prediction,
+        Some(AgentResponse::ActionPrediction { .. }) => return Ok(PreviousState::Absent),
+        Some(AgentResponse::Error { message }) => bail!(message),
+        _ => bail!("cache agent returned an unexpected action prediction response"),
+    };
+    let responses = session::request_agent(&[AgentRequest::FindActionResult {
+        action: prediction.action.clone(),
+    }])?;
+    let result = match responses.into_iter().next() {
+        Some(AgentResponse::ActionResult {
+            result: Some(result),
+        }) => result,
+        Some(AgentResponse::ActionResult { result: None }) => return Ok(PreviousState::Absent),
+        Some(AgentResponse::Error { message }) => bail!(message),
+        _ => bail!("cache agent returned an unexpected action lookup response"),
+    };
+    let Some(root) = result.output_root else {
+        return Ok(PreviousState::Absent);
+    };
+    let Some(root_path) = optional_blob(&root)? else {
+        return Ok(PreviousState::Absent);
+    };
+    let directory: CacheDirectory = read_canonical_blob(&root_path, &root, "output directory")?;
+    // A result compiled without the mode has no state directory.
+    let Some(state) = directory
+        .directories
+        .iter()
+        .find(|child| child.name == mbx_cache_core::INCREMENTAL_STATE_DIRECTORY)
+    else {
+        return Ok(PreviousState::Absent);
+    };
+    let Some(state_path) = optional_blob(&state.digest)? else {
+        return Ok(PreviousState::Absent);
+    };
+    let Some(record) = fetch_state_record(&state_path, &state.digest)? else {
+        return Ok(PreviousState::Absent);
+    };
+    let workspace_root = state_workspace_root()?;
+    let record =
+        std::fs::read(&record).wrap_err_with(|| format!("could not read {}", record.display()))?;
+    let description = incremental::archive::check_description(&record, &workspace_root)?;
+    match description.fit {
+        incremental::archive::Fit::Usable => {}
+        incremental::archive::Fit::OtherWorkspace { .. } => return Ok(PreviousState::OtherRoot),
+        incremental::archive::Fit::OtherStateFormat { .. } => return Ok(PreviousState::Absent),
+    }
+    let Some(packed) = description.packed_state else {
+        return Ok(PreviousState::Absent);
+    };
+    let fetch_started = Instant::now();
+    // Packed state is stored apart from its result and may be gone from both
+    // stores while the result is not.
+    let Some(path) = optional_blob(&packed)? else {
+        return Ok(PreviousState::Absent);
+    };
+    let fetch_ns = elapsed_ns(fetch_started);
+    let unpack_started = Instant::now();
+    match incremental::archive::unpack_unit(
+        unit,
+        compilation.invocation.crate_name(),
+        &workspace_root,
+        &path,
+    )? {
+        incremental::archive::Unpacked::Restored { bytes } => {
+            Ok(PreviousState::Restored(SharedStateMetrics {
+                restored: true,
+                fetched_bytes: packed.size,
+                fetch_ns,
+                unpacked_bytes: bytes,
+                unpack_ns: elapsed_ns(unpack_started),
+                ..SharedStateMetrics::default()
+            }))
+        }
+        incremental::archive::Unpacked::Kept | incremental::archive::Unpacked::Unfit(_) => {
+            Ok(PreviousState::Absent)
+        }
+    }
+}
+
+/// The path of one blob in the local store, fetched from the remote when the
+/// store lacks it; `None` when neither holds it.
+fn optional_blob(digest: &CacheDigest) -> Result<Option<PathBuf>> {
+    let responses = session::request_agent(&[AgentRequest::FindBlobs {
+        digests: vec![digest.clone()],
+    }])?;
+    match responses.into_iter().next() {
+        Some(AgentResponse::Blobs { paths }) if paths.len() == 1 => {
+            Ok(paths.into_iter().next().flatten())
+        }
+        Some(AgentResponse::Error { message }) => bail!(message),
+        _ => bail!("cache agent returned an unexpected blob lookup response"),
+    }
+}
+
+/// Stage the reserved incremental state directory holding `record`,
+/// returning the directory's blob and the record's.
+fn state_directory(
+    staging: &Path,
+    record: &[u8],
+) -> Result<((CacheDigest, PathBuf), (CacheDigest, PathBuf))> {
+    let record = staged_bytes(staging, "state.json", record)?;
+    let directory = canonical_json(&CacheDirectory {
+        directories: Vec::new(),
+        files: vec![CacheFileNode {
+            digest: record.0.clone(),
+            executable: false,
+            mode: 0o644,
+            name: mbx_cache_core::INCREMENTAL_STATE_RECORD.into(),
+        }],
+        symlinks: Vec::new(),
+        version: 1,
+    })?;
+    let directory = staged_bytes(staging, "state-directory.json", &directory)?;
+    Ok((directory, record))
+}
+
+/// A restorable result the store already holds for a key, with the local
+/// blob behind each of its outputs.
+struct ExistingResult {
+    /// Each stored output, where it belongs in this invocation, and the blob
+    /// holding its bytes.
+    files: Vec<(CacheFileNode, PathBuf, PathBuf)>,
+}
+
+/// The restorable result the store already holds for this key when it
 /// differs from `result`, which the store would refuse to replace.
-fn existing_result_supersedes(result: &RemoteActionResult, outputs: &RustcOutputs) -> bool {
-    existing_restorable_result(result, outputs).unwrap_or(false)
+fn existing_result_superseding(
+    result: &RemoteActionResult,
+    outputs: &RustcOutputs,
+) -> Option<ExistingResult> {
+    existing_restorable_result(result, outputs).ok().flatten()
 }
 
-fn existing_restorable_result(result: &RemoteActionResult, outputs: &RustcOutputs) -> Result<bool> {
+fn existing_restorable_result(
+    result: &RemoteActionResult,
+    outputs: &RustcOutputs,
+) -> Result<Option<ExistingResult>> {
     let responses = session::request_agent(&[AgentRequest::FindActionResult {
         action: result.action.clone(),
     }])?;
@@ -4954,15 +5565,15 @@ fn existing_restorable_result(result: &RemoteActionResult, outputs: &RustcOutput
         result: Some(existing),
     }) = responses.into_iter().next()
     else {
-        return Ok(false);
+        return Ok(None);
     };
     if existing == *result || existing.version != 1 || existing.action != result.action {
-        return Ok(false);
+        return Ok(None);
     }
     let (Some(metadata_digest), Some(output_root_digest)) =
         (existing.metadata, existing.output_root)
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let roots = find_blobs(&[
         result.action.clone(),
@@ -4974,15 +5585,193 @@ fn existing_restorable_result(result: &RemoteActionResult, outputs: &RustcOutput
     let directory: CacheDirectory =
         read_canonical_blob(&roots[2], &output_root_digest, "output directory")?;
     if metadata.version != 1 || metadata.kind != "rustc" {
-        return Ok(false);
+        return Ok(None);
     }
     let mut digests = vec![metadata.stdout, metadata.stderr];
     // The entries restore would accept, so a record it would reject is
     // replaced rather than kept.
+    let state_directory = directory
+        .directories
+        .first()
+        .map(|child| child.digest.clone());
     let files = validated_outputs(directory, outputs)?;
-    digests.extend(files.into_iter().map(|(node, _)| node.digest));
-    find_blobs(&digests)?;
-    Ok(true)
+    digests.extend(files.iter().map(|(node, _)| node.digest.clone()));
+    digests.extend(state_directory.clone());
+    let blobs = find_blobs(&digests)?;
+    if let (Some(digest), Some(path)) = (&state_directory, blobs.last()) {
+        require_state_record(path, digest)?;
+    }
+    let sources = blobs
+        .get(2..2 + files.len())
+        .ok_or_else(|| eyre::eyre!("cache agent returned too few blobs for the existing result"))?;
+    let files = files
+        .into_iter()
+        .zip(sources)
+        .map(|((node, destination), source)| (node, destination, source.clone()))
+        .collect();
+    Ok(Some(ExistingResult { files }))
+}
+
+/// What converging on a stored result would do to the fresh outputs.
+#[derive(Debug, PartialEq, Eq)]
+enum ConvergencePlan {
+    /// Replace these outputs, by name, with the stored ones.
+    Replace(Vec<String>),
+    /// Leave every output as compiled, for this reason.
+    Keep(&'static str),
+}
+
+/// Decide whether the fresh outputs of a compile should give way to the
+/// result the store kept for the same key.
+///
+/// A compile that could not look up its result and ran incrementally writes
+/// an rlib whose archive member names carry a per-session suffix, so its bytes
+/// differ from the stored rlib even though the metadata and every member's
+/// contents agree. Every dependent keys that rlib, so leaving the fresh one in
+/// place makes them all miss. Converging is only safe when the two results
+/// are the same compilation: the same set of outputs and identical metadata,
+/// which is what downstream crates compile against. The dep-info is this
+/// checkout's own spelling of the stored placeholder form and is left alone.
+fn convergence_plan(
+    fresh: &[CacheFileNode],
+    stored: &[CacheFileNode],
+    dep_info: &str,
+) -> ConvergencePlan {
+    let fresh = fresh
+        .iter()
+        .map(|node| (node.name.as_str(), node))
+        .collect::<BTreeMap<_, _>>();
+    let stored = stored
+        .iter()
+        .map(|node| (node.name.as_str(), node))
+        .collect::<BTreeMap<_, _>>();
+    if !fresh.keys().eq(stored.keys()) {
+        return ConvergencePlan::Keep("the output names differ");
+    }
+    let rmeta_differs = fresh.iter().any(|(name, node)| {
+        Path::new(name).extension() == Some(OsStr::new("rmeta"))
+            && stored[name].digest != node.digest
+    });
+    if rmeta_differs {
+        return ConvergencePlan::Keep("the metadata differs");
+    }
+    let replace = fresh
+        .iter()
+        .filter(|(name, node)| **name != dep_info && stored[*name].digest != node.digest)
+        .map(|(name, _)| (*name).to_string())
+        .collect::<Vec<_>>();
+    if replace.is_empty() {
+        return ConvergencePlan::Keep("no output differs");
+    }
+    ConvergencePlan::Replace(replace)
+}
+
+/// Replace fresh outputs that differ from the result the store kept for this
+/// key with the stored ones, so dependents key the bytes the store serves.
+///
+/// Best-effort: anything that goes wrong is reported as a debug message and
+/// leaves the build as it was. Each file is staged in the output directory and
+/// renamed into place on its own, so a failure midway leaves every output
+/// either as compiled or as stored. Identical outputs are not touched at all,
+/// not even their modification time, because Cargo may already have started
+/// dependents on them.
+fn converge_on_existing_result(
+    fresh: &[CacheFileNode],
+    existing: &ExistingResult,
+    outputs: &RustcOutputs,
+    unit_kind: Option<&str>,
+) {
+    let stored = existing
+        .files
+        .iter()
+        .map(|(node, _, _)| node.clone())
+        .collect::<Vec<_>>();
+    let dep_info = outputs
+        .dep_info
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let names = match convergence_plan(fresh, &stored, dep_info) {
+        ConvergencePlan::Replace(names) => names,
+        ConvergencePlan::Keep(reason) => {
+            session::report_shim_debug(&format!(
+                "outputs were kept as compiled beside the stored result: {reason}"
+            ));
+            return;
+        }
+    };
+    match replace_with_stored_outputs(&names, existing, outputs, unit_kind) {
+        Ok(replaced) => session::report_shim_debug(&format!(
+            "converged on the stored result for this key: replaced {}",
+            replaced.join(", ")
+        )),
+        Err(error) => session::report_shim_debug(&format!(
+            "outputs were not converged on the stored result: {error:#}"
+        )),
+    }
+}
+
+fn replace_with_stored_outputs(
+    names: &[String],
+    existing: &ExistingResult,
+    outputs: &RustcOutputs,
+    unit_kind: Option<&str>,
+) -> Result<Vec<String>> {
+    let staging = tempfile::tempdir_in(&outputs.directory)?;
+    let mut staged = Vec::with_capacity(names.len());
+    for (index, (node, destination, source)) in existing
+        .files
+        .iter()
+        .filter(|(node, _, _)| names.contains(&node.name))
+        .enumerate()
+    {
+        let (temporary, _) = stage_stored_output(
+            staging.path(),
+            index,
+            source,
+            node,
+            destination,
+            outputs,
+            unit_kind,
+        )?;
+        staged.push((temporary, node, destination));
+    }
+    // Renamed one at a time with no rollback: each rename replaces a whole
+    // file, so stopping at a failure leaves the rest as compiled, which is
+    // what they were before.
+    let mut replaced = Vec::with_capacity(staged.len());
+    let mut failure = None;
+    for (temporary, node, destination) in staged {
+        if let Err(error) = temporary.persist(destination) {
+            failure = Some(eyre::eyre!(
+                "failed to place {}: {}",
+                destination.display(),
+                error.error
+            ));
+            break;
+        }
+        replaced.push(CachedOutput {
+            path: destination.clone(),
+            digest: node.digest.clone(),
+            executable: node.executable,
+            mode: node.mode,
+        });
+    }
+    // The fresh digests recorded earlier describe files that are gone; these
+    // describe the ones now in their place.
+    record_output_digests(&replaced);
+    if let Some(error) = failure {
+        let done = replaced
+            .iter()
+            .filter_map(|output| output.path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        if done.is_empty() {
+            return Err(error);
+        }
+        return Err(error.wrap_err(format!("after replacing {}", done.join(", "))));
+    }
+    Ok(names.to_vec())
 }
 
 fn staged_bytes(directory: &Path, name: &str, bytes: &[u8]) -> Result<(CacheDigest, PathBuf)> {
