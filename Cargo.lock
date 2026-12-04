@@ -1558,6 +1558,7 @@ dependencies = [
  "serde_json",
  "tar",
  "tempfile",
+ "toml",
  "windows-sys 0.61.2",
 ]
 

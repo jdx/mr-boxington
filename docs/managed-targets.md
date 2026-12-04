@@ -400,9 +400,16 @@ that log afresh.
 
 Removing a target directory never removes cached compilations from the store.
 When the store itself must shrink, compilations no live checkout uses go
-first. A live checkout's compilations go only when that is not enough to bring
-the store within its budget or relieve a short cache disk, and losing one
-costs a recompile.
+first. That includes compilations of a registry dependency version that no live
+checkout's `Cargo.lock` names any more: after `cargo update`, the replaced
+versions stop being protected at the next sweep. A checkout whose `Cargo.lock`
+mbx cannot read keeps everything its builds recorded. A live checkout's other
+compilations go only when that is not enough to bring the store within its
+budget or relieve a short cache disk, and losing one costs a recompile.
+
+This changes only the order. Nothing is removed while the store fits its
+budget, and switching back to an earlier lockfile still restores whatever has
+not been evicted.
 
 ### Unused build units
 
