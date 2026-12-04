@@ -12,6 +12,7 @@ normal edit/build loop.
 | Shared cache | Complete matching compiler outputs | Across equivalent builds and checkouts |
 | Learned incremental reuse | Intermediate work from earlier source edits | Private to one checkout |
 | Eager incremental reuse | Private intermediate work saved on the first compilation | One checkout, locally or in CI |
+| Shared incremental state | Eager reuse whose state cached results carry to the next build; on by default in CI | One checkout path, across runners |
 | Cargo incremental mode | Cargo-managed incremental state | Private to Cargo's target directory |
 
 ## Learned incremental reuse
@@ -149,7 +150,8 @@ the default policy.
 mbx manages the private state itself, so eager incremental reuse works with
 `CARGO_INCREMENTAL=0`, and a later build can reuse the state even after Cargo's
 target directory is removed. Dependencies outside the workspace continue to use
-the shared cache. Artifacts linking private workspace outputs also stay private.
+the shared cache. Artifacts linking private workspace outputs also stay
+private, except under the `shared_incremental` setting described below.
 
 Measure the initial cost and later edits on your workload before you enable it:
 
@@ -157,8 +159,12 @@ Measure the initial cost and later edits on your workload before you enable it:
 - Workspace crates use private state whenever mbx can prepare it, even when an
   unchanged compilation could otherwise restore complete shared outputs. Extra
   disk space makes retention practical but does not guarantee a faster build.
+  With the [`shared_incremental` setting](#carry-state-in-the-cache), they
+  look up the cache first instead.
 - Fresh CI runners with no retained state pay the initial cost without the
-  next-build benefit.
+  next-build benefit, unless they
+  [carry state in the cache](#carry-state-in-the-cache), which CI does by
+  default.
 
 The state uses the same [storage limits and cleanup](#storage-and-collection) as
 learned incremental reuse. For useful reuse, keep the same checkout and target
@@ -166,13 +172,120 @@ paths, toolchain, and build flags. Eager incremental reuse follows the same
 optimization and LTO limits as learned incremental reuse. It also interacts
 with other features:
 
-- mbx keeps private state out of remote caches and cache exports.
+- mbx keeps private state out of remote caches and cache exports, except
+  under the [`shared_incremental` setting](#carry-state-in-the-cache), which
+  stores it with the results it produced.
+- Without the `shared_incremental` setting, the outputs of these compiles are
+  never stored, and artifacts linking them stay private too. With it, they are
+  stored and published like other results, under keys of their own.
 - Verification disables incremental compilation for the units it selects, but
   units that consume private artifacts still stay out of the shared cache.
 - If mbx cannot prepare private state, a unit with no private inputs can fall
   back to ordinary shared caching.
 - Unsupported compiler invocations and existing unknown compiler wrappers keep
   their usual bypass behavior.
+
+### Carry state in the cache
+
+A fresh CI runner has no private state, so eager incremental reuse would pay
+its initial cost on every run. With the `shared_incremental` setting, a
+workspace crate's cached result carries the incremental state it was compiled
+with, and the next build that misses starts from that state wherever it runs.
+The setting is on by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`,
+`true`, or `yes`) and off elsewhere. `true` turns it on anywhere, and `false`
+turns it off anywhere:
+
+```sh
+MBX_SHARED_INCREMENTAL=0 mbx build --locked   # opt a CI job out
+MBX_SHARED_INCREMENTAL=1 mbx build --locked   # opt a local build in
+```
+
+A `.mbx.toml` can set it, and `MBX_SHARED_INCREMENTAL` overrides the file.
+`MBX_VERIFY=1` turns it off for the build being verified, whatever the
+setting says. Verification compiles a unit without incremental state and
+compares that with what the cache holds for the same compile, so it does not
+check a result that was stored with state: rustc's incremental output is not
+byte-for-byte what a compile without state produces. No other step is needed: the state travels through the local
+cache, a [remote cache](/remote-cache), and
+[`mbx cache export`](/github-action#closure-bundles-for-action-transports)
+bundles the way results do.
+
+When the setting is on, a build:
+
+- turns on eager incremental reuse for workspace crates, in CI too.
+- looks up each workspace crate in the cache first. A crate the cache holds
+  restores its outputs; its state is not downloaded, because nothing compiles.
+- starts a crate that misses from its own private state when this runner has
+  some. Otherwise it fetches the state that crate's previous result carried,
+  from the local cache or the remote, unpacks it into the crate's private
+  state directory, and compiles from it.
+- packs the finished state of each crate it compiles and stores it with the
+  result. The result's outputs are not private, so the crates that depend on
+  it are looked up and stored too.
+
+A result stored this way has a key of its own: a build with the setting off
+never restores it, and a build with the setting on never restores a result
+stored without it. The result's output tree holds a small record,
+`.mbx-incremental-state/state.json`, which names the packed state by digest;
+restoring the result never writes that record into the target directory. The
+packed state is a separate object in the store and on the remote, so a store
+or remote that lacks it still serves the result's outputs. It is uploaded on
+its own, after the result. `mbx cache export` and `mbx cache import` carry it
+with the result when the store holds it, and
+[collection](/managed-targets#collection) keeps it as long as its result.
+
+Carrying state never fails a build. A crate whose previous result carried no
+state, or whose packed state neither store holds, compiles from scratch
+without a message. A packed object that is damaged, an unpack that fails, or a
+fetch error makes the build warn and compile that crate from scratch. A packed
+state that cannot be stored makes the build warn once, and the result is
+stored without it. A packed state that fails to upload is reported like any
+other failed upload, and the result is still published.
+
+Restored state helps only where rustc would have reused it locally:
+
+- The checkout must be at the same path. State packed in another checkout path
+  is not used: a crate with no state of its own compiles without any, the
+  build warns once, and the result it stores records the new path and no
+  state. The next build that compiles the crate at the new path stores state
+  with its result, and the build after that starts from it. So after a
+  checkout moves, two builds of a crate on fresh runners go without carried
+  state. Jobs that share one cache from two checkout paths and take turns
+  never carry state for the crates they both compile, and each warns. rustc
+  ties incremental state to the
+  working directory it was compiled in and discards state from another one,
+  and `--remap-path-prefix` does not change that. GitHub-hosted runners check
+  out a repository at the same path on every run.
+- A `Cargo.lock` change that moves a dependency to another version gives every
+  crate that depends on it, directly or through other dependencies, a new
+  `-C metadata`, which is part of the crate's identity to rustc. State saved
+  for those crates before the change is not used, so they compile from scratch
+  once.
+- The toolchain, target, profile, features, and build flags must match. A crate
+  built differently is a different unit, with its own previous result.
+- Only compiles that keep state carry any: those the
+  [optimization and LTO limits](#learned-incremental-reuse) leave eligible.
+  mbx keeps no state for a compile that asks for LTO in any form other than
+  `lto = "off"`, including linker-plugin LTO (`-C linker-plugin-lto`), or for
+  an optimized compile that would run local ThinLTO, which is any opt-level
+  above 0 unless `lto = "off"` or `codegen-units = 1` is set.
+- rustc tracks the files a crate reads through `include_bytes!`,
+  `include_str!`, and its modules, but not files an assembler directive such as
+  `.incbin` or `.include` inside `global_asm!` or `asm!` reads. When such a
+  file changes, rustc can reuse a result built from the old contents. Plain
+  Cargo on one machine has the same limit, and carried state takes it to the
+  next runner. Read such files with `include_bytes!` or `include_str!`, or
+  turn the setting off for that workspace.
+- State from an mbx that names its state differently is not used, and the
+  crate compiles from scratch once.
+- rustc loads incremental state without verifying it. Allow
+  [remote writes](/remote-cache) only from builds you trust, as for any other
+  result.
+
+An older mbx sharing the same store does not know the packed state belongs to
+a result. Its collection removes such objects first, and its
+`mbx cache import` leaves them out. Later builds then compile those crates
+from scratch once.
 
 ## Cargo incremental mode
 
@@ -206,13 +319,17 @@ environment applies, and otherwise Cargo's profile settings decide.
   incremental reuse is enabled.
 - `MBX_EAGER_INCREMENTAL=1` takes precedence over both policies and saves
   private workspace state from the first compilation, locally or in CI.
+- `MBX_SHARED_INCREMENTAL` turns on eager incremental reuse and
+  [carries its state in the cache](#carry-state-in-the-cache). Unset, it is on
+  in CI and off elsewhere; `0` turns it off in CI.
 - `MBX_VERIFY=1` disables learned and eager incremental reuse for the build
-  being verified.
+  being verified, and turns `shared_incremental` off.
 - When `CI` is `1`, `true`, or `yes` (case-insensitive), mbx always turns off
   Cargo incremental mode and learned incremental reuse. `MBX_INCREMENTAL=1`,
   `MBX_LEARNED_INCREMENTAL=1`, and the `incremental` and `learned_incremental`
   settings do not re-enable them. Eager incremental reuse is the only
-  incremental mode available in CI, and only when explicitly enabled. The
+  incremental mode available in CI, and only when `eager_incremental` or
+  `shared_incremental`, which is on in CI by default, enables it. The
   exception is a build that
   [defers to another `RUSTC_WRAPPER`](#cargo-incremental-mode): Cargo's own
   settings decide there, so set `CARGO_INCREMENTAL=0` to keep it off.
@@ -227,6 +344,24 @@ This count overlaps `misses` and `not looked up`, and it is separate from the
 [Incremental](/cache-results#incremental) in Cache results explains how to read
 these counts, and the [JSON build report](/cache-results#json-build-report)
 records the count as `incremental_compilations`.
+
+Under the `shared_incremental` setting, mbx stores the results of these
+compilations, and the summary counts them as misses rather than as
+`incremental`. The CI and full summaries add a line about the state they
+carried when a build fetched or packed any. This one is from an edit to a
+small package on a runner whose own state was removed:
+
+```text
+mbx[cache]: incremental state: 2 compilations started from fetched state (68.2 KiB fetched in 185µs, 163.3 KiB unpacked in 2.5ms); 2 units packed (80.1 KiB in 6.1ms)
+```
+
+The [JSON build report](/cache-results#json-build-report) records the same
+figures: `shared_state_restored_compilations`, `shared_state_fetched_bytes`,
+`shared_state_fetch_duration_ns`, `shared_state_unpacked_bytes`,
+`shared_state_unpack_duration_ns`, `shared_state_packed_units`,
+`shared_state_packed_bytes`, and `shared_state_pack_duration_ns`. Each
+compilation's event row says where its state came from: `fetched` when it
+started from state an earlier result carried.
 
 The [local-edit benchmark](/benchmarks#local-edit) reports both the initial
 state-building cost and a later edit.

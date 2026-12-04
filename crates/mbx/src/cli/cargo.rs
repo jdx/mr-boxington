@@ -64,6 +64,38 @@ pub(crate) fn cargo_with_settings_and_bypass_log(
     cargo_with_settings_bypass_log_and_roots(config, settings, arguments, bypass_log, None)
 }
 
+/// The leases a command mbx leaves to Cargo holds for its whole run: the
+/// view's when the checkout has one, and the target directory's own when
+/// mbx does not manage it.
+///
+/// A link an earlier placement left still sends Cargo into the view, so
+/// collection must wait for this command as it does for a managed one. A
+/// checkout with a view can still build somewhere else, into a directory
+/// `CARGO_TARGET_DIR` or `--target-dir` names; a wrapped build may have
+/// recorded that directory, collection cleans it, and the view's lease says
+/// nothing about it. So both are taken. The target directory has no lease of
+/// its own when it is the link or lies under the managed root.
+pub(super) fn passthrough_leases(
+    config: &Config,
+    roots: &Roots,
+) -> (Option<target::ViewLease>, Option<target::ViewLease>) {
+    let view_lease = target::is_recorded(&config.target.root, &roots.workspace_root)
+        .then(
+            || match target::ViewLease::acquire(&config.target.root, &roots.workspace_root) {
+                Ok(lease) => Some(lease),
+                Err(error) => {
+                    log::warn!(
+                        "the managed target directory is not protected from collection: {error:#}"
+                    );
+                    None
+                }
+            },
+        )
+        .flatten();
+    let plain_lease = crate::target_plain::lease(&config.target.root, &roots.target_dir);
+    (view_lease, plain_lease)
+}
+
 /// Run Cargo with managed target placement and a cache session, reusing
 /// previously resolved roots when supplied. Scope placement to this invocation
 /// so tests and build scripts do not inherit an mbx-selected target directory.
@@ -88,6 +120,21 @@ fn cargo_with_settings_bypass_log_and_roots(
     // that one toolchain, so nothing can mix.
     let rustc = selected_compiler(&cargo, arguments);
     if super::launch::needs_plain_launch(arguments) {
+        // Cargo resolves the runner here, but the command is still a `cargo
+        // run`: it builds, and then runs what it built after Cargo's lock is
+        // gone. Collection has to wait for it like for any other, so ask
+        // where it builds, as a wrapped command does. A probe that fails
+        // leaves the launch as it was, without a lease.
+        let roots = roots.or_else(|| {
+            cargo_roots(
+                &cargo,
+                arguments,
+                std::env::var_os(CARGO_TARGET_DIR_ENV).as_deref(),
+            )
+        });
+        let _leases = roots
+            .as_ref()
+            .map(|roots| passthrough_leases(config, roots));
         return super::launch::plain_launch(&cargo, arguments, rustc.as_deref());
     }
     let os_arguments = arguments
@@ -144,6 +191,9 @@ fn cargo_with_settings_bypass_log_and_roots(
                 )? {
                     super::shim::FailedProbe::Roots(roots) => *roots,
                     super::shim::FailedProbe::Passthrough => {
+                        // No lease: Cargo found no manifest, or does not
+                        // know the command, so it has no local package to
+                        // build and mbx no target directory to name.
                         return run_cargo(&cargo, arguments, BTreeMap::new());
                     }
                     super::shim::FailedProbe::Reject(retry_reason) => {
@@ -175,7 +225,10 @@ fn cargo_with_settings_bypass_log_and_roots(
     };
     let mut config = config.clone();
     config.apply_workspace_policy(&roots.workspace_root)?;
-    let eager_incremental = config.eager_incremental && !config.verify;
+    // State carried in cached results is the state eager units keep, so the
+    // mode turns eager reuse on, with the same limits.
+    let shared_incremental = config.shared_incremental_enabled();
+    let eager_incremental = (config.eager_incremental || shared_incremental) && !config.verify;
     let incremental = policy::incremental_allowed(config.incremental) && !eager_incremental;
     if config.incremental && !incremental && !eager_incremental {
         log::warn!(
@@ -241,21 +294,7 @@ fn cargo_with_settings_bypass_log_and_roots(
         if let Some(build_dir) = nested_build_dir {
             require_local_build_dir(build_dir)?;
         }
-        // A link an earlier placement left still sends Cargo into the view, so
-        // collection must wait for this command as it does for a managed one.
-        let view_lease = target::is_recorded(&config.target.root, &roots.workspace_root)
-            .then(
-                || match target::ViewLease::acquire(&config.target.root, &roots.workspace_root) {
-                    Ok(lease) => Some(lease),
-                    Err(error) => {
-                        log::warn!(
-                            "the managed target directory is not protected from collection: {error:#}"
-                        );
-                        None
-                    }
-                },
-            )
-            .flatten();
+        let (view_lease, _plain_lease) = passthrough_leases(config, &roots);
         // `arguments` carries any install scratch directory checked above.
         let outcome = super::launch::plain_launch(&cargo, arguments, rustc.as_deref());
         if view_lease.is_some() {
@@ -402,6 +441,15 @@ fn cargo_with_settings_bypass_log_and_roots(
     if let Some(build_dir) = nested_build_dir {
         require_local_build_dir(build_dir)?;
     }
+    // A target directory mbx does not manage has a lease of its own, held
+    // like the view's for the whole command, execution included. Collection
+    // removes unused units from such a directory and needs the lease
+    // exclusively to do it.
+    let plain_lease = placement
+        .directory
+        .is_none()
+        .then(|| crate::target_plain::lease(&config.target.root, &roots.target_dir))
+        .flatten();
     // An alias can supply `--target`, which overrides `CARGO_BUILD_TARGET`.
     let build_targets = if crate::managed_linker::cargo_targets(&expanded).is_empty() {
         configured_build_targets(&invocation_dir(&working_dir, &expanded), &expanded)
@@ -503,6 +551,11 @@ fn cargo_with_settings_bypass_log_and_roots(
         session_dir.path(),
     )?;
     let cargo_jobs = cargo_job_limit(&expanded);
+    // Started before the session so the compiler is coming into memory while
+    // the session sets up. Dropping it stops the thread without learning
+    // anything, which is all an early return or an interrupt should do.
+    let mut compiler_warm =
+        crate::compiler_warm::start(config, rustc.as_deref(), session_dir.path());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -539,6 +592,8 @@ fn cargo_with_settings_bypass_log_and_roots(
                 if settings.plain_output {
                     environment.insert("CARGO_TERM_PROGRESS_WHEN".into(), "never".into());
                 }
+                // No shim of this session will answer a request.
+                drop(compiler_warm.take());
                 // The lane still applies: without the session Cargo would
                 // otherwise go back to the target a build may be holding.
                 let fallback = lane_arguments.as_deref().unwrap_or(arguments);
@@ -605,6 +660,20 @@ fn cargo_with_settings_bypass_log_and_roots(
             if eager_incremental { "1" } else { "0" }.into(),
         );
         environment.insert(
+            session::SHARED_INCREMENTAL_ENV.into(),
+            if shared_incremental { "1" } else { "0" }.into(),
+        );
+        // Always stated, so a nested session's shims never answer an outer
+        // session's request, nor this one's an inner session's.
+        environment.insert(
+            session::COMPILER_WARM_REQUEST_ENV.into(),
+            compiler_warm
+                .as_ref()
+                .and_then(crate::compiler_warm::CompilerWarm::request_file)
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+        );
+        environment.insert(
             session::LEARNED_INCREMENTAL_ENV.into(),
             if learned_incremental { "1" } else { "0" }.into(),
         );
@@ -665,6 +734,17 @@ fn cargo_with_settings_bypass_log_and_roots(
         } else {
             run_cargo(&cargo, cargo_arguments, environment)
         };
+        // Cargo has exited, successfully or not: stop reading the compiler and
+        // learn which parts of it the build used. An interrupted build only
+        // stops the thread; what it paged in says little about a whole build.
+        let mut warm_report = if interrupted() {
+            drop(compiler_warm.take());
+            None
+        } else {
+            compiler_warm
+                .take()
+                .and_then(crate::compiler_warm::CompilerWarm::finish)
+        };
         // The shim records a prediction only after a compilation has either
         // been restored or published successfully. Preserve that completed
         // portion even when a later compilation makes cargo fail: it is still
@@ -673,6 +753,11 @@ fn cargo_with_settings_bypass_log_and_roots(
             && let Err(error) = run.commit().await
         {
             log::warn!("the completed build was not fully recorded: {error}");
+        }
+        // After the commit: the page map is a hint, and a slow remote cache
+        // must not hold up the record of what the build did.
+        if let Some(report) = &mut warm_report {
+            report.publish(config).await;
         }
 
         let stats = match session.finish().await {
@@ -685,8 +770,15 @@ fn cargo_with_settings_bypass_log_and_roots(
                 None
             }
         };
+        if let Some(note) = warm_report.and_then(|report| report.note())
+            && !matches!(summary.resolve(policy::is_ci()), SummaryStyle::Off)
+        {
+            crate::session::note(&note);
+        }
         Ok((status, stats))
     });
+    // Stops a warm the session never reached the end of.
+    drop(compiler_warm);
     // Tests are over; give back whatever a nextest run held for them.
     drop(test_runner);
     // Read before a launched application runs: it, or whatever else happens
@@ -735,6 +827,18 @@ fn cargo_with_settings_bypass_log_and_roots(
         target::touch_managed(config, &roots.workspace_root, &placement.touch_path);
     }
     drop(view_lease);
+    if placement.directory.is_none() {
+        // A target directory mbx does not manage is cleaned only once
+        // collection knows where it is.
+        crate::target_plain::note(
+            &config.target.root,
+            &roots.target_dir,
+            &roots.workspace_root,
+            &settings.retention.target_precedence,
+        );
+    }
+    // Released before the sweep this command may start.
+    drop(plain_lease);
     account_session(config, settings, session_outcome, removed_target_bytes)
 }
 

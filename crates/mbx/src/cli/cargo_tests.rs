@@ -485,8 +485,11 @@ pub(super) fn managed_target_config(root: &Path) -> Config {
         verify_sample_rate: 0,
         incremental: false,
         eager_incremental: false,
+        shared_incremental: None,
+        compiler_warm: None,
         share_out_dir: false,
         restore_hardlink: true,
+        store_hardlink: None,
         share_workspace_root: false,
         build_script_execution: false,
         events: false,
@@ -1057,6 +1060,88 @@ fn target_placement_without_a_lease_leaves_cargos_directory_alone() {
     assert_eq!(placement.touch_path, roots.target_dir);
     assert!(std::fs::symlink_metadata(&roots.target_dir).is_err());
     assert!(!config.target.root.exists());
+}
+
+#[test]
+fn a_command_left_to_cargo_leases_a_named_target_directory_beside_its_view() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = managed_target_config(directory.path());
+    let workspace = directory.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut roots = Roots {
+        workspace_members: None,
+        workspace_root: workspace.clone(),
+        target_dir: workspace.join("target"),
+        build_dir: None,
+        target_dir_requested: false,
+    };
+    // An earlier build placed the default target directory as a view.
+    let placed = place_target_view(
+        &config,
+        &roots,
+        Some(&crate::target::ViewLease::acquire(&config.target.root, &workspace).unwrap()),
+    );
+    assert!(placed.directory.is_some());
+    assert!(crate::target::is_recorded(&config.target.root, &workspace));
+
+    // This command names a directory of its own, which collection cleans
+    // once a wrapped build has recorded it.
+    roots.target_dir = directory.path().join("shared-target");
+    roots.target_dir_requested = true;
+    let (view, plain) = passthrough_leases(&config, &roots);
+
+    assert!(view.is_some(), "the view the checkout still has");
+    assert!(
+        plain.is_some(),
+        "and the directory Cargo writes to in this command"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_left_to_cargo_that_builds_into_its_view_holds_the_view_lease_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = managed_target_config(directory.path());
+    let workspace = directory.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let roots = Roots {
+        workspace_members: None,
+        workspace_root: workspace.clone(),
+        target_dir: workspace.join("target"),
+        build_dir: None,
+        target_dir_requested: false,
+    };
+    let placed = place_target_view(
+        &config,
+        &roots,
+        Some(&crate::target::ViewLease::acquire(&config.target.root, &workspace).unwrap()),
+    );
+    assert!(placed.directory.is_some());
+
+    let (view, plain) = passthrough_leases(&config, &roots);
+
+    assert!(view.is_some());
+    assert!(plain.is_none(), "the link has no lease of its own");
+}
+
+#[test]
+fn a_command_left_to_cargo_without_a_view_leases_its_target_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = managed_target_config(directory.path());
+    let workspace = directory.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let roots = Roots {
+        workspace_members: None,
+        workspace_root: workspace,
+        target_dir: directory.path().join("shared-target"),
+        build_dir: None,
+        target_dir_requested: true,
+    };
+
+    let (view, plain) = passthrough_leases(&config, &roots);
+
+    assert!(view.is_none(), "a checkout that never had a view gets none");
+    assert!(plain.is_some());
 }
 
 #[test]

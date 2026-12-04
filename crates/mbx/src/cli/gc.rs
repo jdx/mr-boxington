@@ -1477,7 +1477,10 @@ pub(super) fn collect_low_disk_targets(
     let limit = usage.saturating_sub(shortfall);
     // A short disk outranks a program running from a target, the same as it
     // outranks a target built a moment ago (jdx/mr-boxington#872): only a
-    // lease or Cargo's lock keeps a view here.
+    // lease or Cargo's lock keeps a view here. That is decided for views,
+    // which mbx owns and this collection removes whole. A target directory
+    // mbx does not manage loses the same units as in any other collection,
+    // and a program running from it still keeps it.
     let outcome = match target::collect_by(
         &config.target.root,
         Some(limit),

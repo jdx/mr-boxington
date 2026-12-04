@@ -447,6 +447,7 @@ impl Analysis {
         for ((source, reason), (count, duration_ns)) in ranked {
             let label = match (source.as_str(), reason.as_deref()) {
                 ("existing", _) => "started from this checkout's earlier state".to_string(),
+                ("fetched", _) => "started from state an earlier result carried".into(),
                 ("cold", Some("empty-directory")) => {
                     "started empty: this checkout's state directory held no finished session".into()
                 }

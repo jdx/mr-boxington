@@ -8,7 +8,25 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod archive;
+
 const SESSION_START_GRACE_SECS: u64 = 60;
+
+/// The generation private incremental state is named under: part of every
+/// unit's directory name, so state written under another generation is never
+/// found. An incremental archive records it so that state from another
+/// generation is not imported only to be collected.
+pub(crate) const STATE_GENERATION: &str = "mbx-incremental-state-v2";
+
+/// Where a checkout's units live, `<checkout>/blake3/<unit>`: the algorithm
+/// prefix of the unit's digest key.
+const UNITS_DIR: &str = "blake3";
+/// An incremental archive import stages its units in
+/// `blake3/archive.import-<pid>-<random>`, holding [`IMPORT_STAGING_LOCK`]
+/// inside it while it runs. Collection treats one as a leftover staging
+/// directory.
+const IMPORT_STAGING_PREFIX: &str = "archive.import-";
+const IMPORT_STAGING_LOCK: &str = "import.lock";
 
 /// A unit's last-use stamp, `<unit>.use` beside its directory and churn
 /// record. Its mtime is the unit's last use; its content is empty, or
@@ -996,12 +1014,13 @@ fn use_stamp_path(unit: &Path) -> PathBuf {
 }
 
 /// A `<unit>.seeding-<pid>` directory that an mbx version which seeded state
-/// from other checkouts left behind. `with_extension` maps its name to the
-/// destination unit's records and stamp.
+/// from other checkouts left behind, whose name `with_extension` maps to the
+/// destination unit's records and stamp; or an archive import's staging
+/// directory, which has no records of its own.
 fn is_leftover_staging(directory: &Path) -> bool {
-    directory
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().contains(".seeding-"))
+    directory.file_name().is_some_and(|name| {
+        name.to_string_lossy().contains(".seeding-") || archive::is_import_staging(name)
+    })
 }
 
 fn rejection(budget: u64) -> Vec<u8> {
@@ -1111,7 +1130,11 @@ fn unit_locks(directory: &Path, dry_run: bool) -> Result<Option<Vec<fslock::Lock
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let session = kind.is_dir() && name.starts_with("s-");
-            let lock = kind.is_file() && name.starts_with("s-") && name.ends_with(".lock");
+            // An archive import holds its staging directory's lock while it
+            // runs, as a compiler holds a session's.
+            let lock = kind.is_file()
+                && ((name.starts_with("s-") && name.ends_with(".lock"))
+                    || name == IMPORT_STAGING_LOCK);
             if session || lock {
                 let modified = match entry.metadata().and_then(|metadata| metadata.modified()) {
                     Ok(modified) => modified,

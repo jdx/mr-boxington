@@ -160,13 +160,21 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
     write_archive(&archive, &[(&doc, "doc"), (&parts, "parts")])?;
     install_archive(&archive, &invocation)?;
     finalize(rustdoc, &invocation)?;
-    publish(
+    // Documentation that was written but not stored is still written: only a
+    // store keeping its free-space reserve gets here without running rustdoc
+    // a second time, because the agent has already warned about it.
+    if let Err(error) = publish(
         &action,
         &action_bytes,
         &archive,
         &output.stdout,
         &output.stderr,
-    )?;
+    ) {
+        if !session::is_space_refusal(&error) {
+            return Err(error);
+        }
+        session::report_unstored("documentation", &error);
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -556,26 +564,32 @@ fn publish(
         AgentRequest::StoreBlob {
             digest: action_blob.0,
             source: action_blob.1,
+            link: false,
         },
         AgentRequest::StoreBlob {
             digest: stdout.0,
             source: stdout.1,
+            link: false,
         },
         AgentRequest::StoreBlob {
             digest: stderr.0,
             source: stderr.1,
+            link: false,
         },
         AgentRequest::StoreBlob {
             digest: archive_digest,
             source: archive.to_path_buf(),
+            link: false,
         },
         AgentRequest::StoreBlob {
             digest: metadata.0.clone(),
             source: metadata.1,
+            link: false,
         },
         AgentRequest::StoreBlob {
             digest: directory.0.clone(),
             source: directory.1,
+            link: false,
         },
         AgentRequest::StoreActionResult {
             result: RemoteActionResult {

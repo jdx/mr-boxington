@@ -1754,6 +1754,65 @@ fn predictions_record_their_prefetch_group() {
     );
 }
 
+/// The prediction payload as released clients parse it, copied from
+/// `crates/mbx-cache-rustc/src/lib.rs` at tag v1.32.0. Releases from 1.25.0
+/// on read it with this same struct, and each refuses a payload it does not
+/// describe, warning once for every compilation that prediction would have
+/// spared.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct ReleasedRustcInputPredictionWire {
+    version: u8,
+    inputs: Vec<String>,
+    environment: Vec<String>,
+    #[serde(default)]
+    compiler_duration_ns: u64,
+    #[serde(default)]
+    crate_name: String,
+}
+
+#[test]
+fn a_released_reader_refuses_the_current_payload_so_it_is_published_to_a_newer_generation() {
+    let invocation = common_invocation();
+    let context = context(&[("src/lib.rs", "pub fn widget() {}")]);
+    let discovered = DiscoveredInputs::from_paths(
+        &workspace(),
+        BTreeSet::new(),
+        BTreeMap::new(),
+        &mbx_cache_core::NoFileDigestCache,
+    )
+    .unwrap();
+    let payload = canonical_json(&invocation.prediction(&context, &discovered).unwrap()).unwrap();
+    let error = serde_json::from_slice::<ReleasedRustcInputPredictionWire>(&payload)
+        .err()
+        .expect("mbx 1.32.0 reads the current rustc prediction payload; if that is intended, the manifest generation need not have moved");
+    assert!(error.to_string().contains("unknown field"), "{error}");
+    // So the current payload must never reach the manifest those releases
+    // read, the first generation, which is the task identity itself.
+    let task = "a".repeat(64);
+    assert_ne!(
+        mbx_cache_core::generation_task_identity(&task, mbx_cache_core::TASK_MANIFEST_GENERATION)
+            .unwrap(),
+        task
+    );
+
+    // A payload a released client wrote is still read now, and a hit on it
+    // re-records it in the current format, in the current generation.
+    let released = r#"{"compiler_duration_ns":42,"crate_name":"widget","environment":["OUT_DIR"],"inputs":["0:${workspace}/src/lib.rs","17:main.rs"],"version":4}"#;
+    serde_json::from_str::<ReleasedRustcInputPredictionWire>(released).unwrap();
+    let read: RustcInputPrediction = serde_json::from_str(released).unwrap();
+    assert_eq!(
+        read.inputs,
+        ["${workspace}/src/lib.rs", "${workspace}/src/main.rs"]
+    );
+    assert_eq!(read.crate_name, "widget");
+    let regrouped = read
+        .with_prefetch_group(invocation.prefetch_group())
+        .unwrap();
+    assert_eq!(regrouped.version, PREDICTION_VERSION);
+}
+
 #[test]
 fn a_prefetch_group_must_match_its_prediction_version() {
     for payload in [
@@ -2927,6 +2986,41 @@ fn modeling_the_linker_leaves_existing_keys_untouched() {
         action.digest.key(),
         "blake3/943ce7a1474e7e3aeb11e54fd513bfe7ef44fd5367f3a5486197b730c6f1e0d3/865"
     );
+}
+
+/// A result that carries incremental state is keyed apart from one that does
+/// not, and naming no state leaves the key exactly as it was.
+#[test]
+fn incremental_state_is_keyed_only_when_named() {
+    let invocation = common_invocation();
+    let inputs = &[
+        ("src/lib.rs", "source"),
+        ("target/debug/deps/libserde.rlib", "serde"),
+    ];
+
+    let plain = invocation.action(context(inputs)).unwrap();
+    let unnamed = invocation
+        .action_with_incremental_state(context(inputs), None, None)
+        .unwrap();
+    assert_eq!(unnamed.bytes, plain.bytes);
+    assert_eq!(unnamed.digest, plain.digest);
+    let json = String::from_utf8(unnamed.bytes).unwrap();
+    assert!(!json.contains("incremental_state"), "{json}");
+
+    let carrying = invocation
+        .action_with_incremental_state(context(inputs), None, Some("generation-a".into()))
+        .unwrap();
+    let json = String::from_utf8(carrying.bytes.clone()).unwrap();
+    assert!(
+        json.contains(r#""incremental_state":"generation-a""#),
+        "{json}"
+    );
+    assert_ne!(carrying.digest, plain.digest);
+
+    let other = invocation
+        .action_with_incremental_state(context(inputs), None, Some("generation-b".into()))
+        .unwrap();
+    assert_ne!(other.digest, carrying.digest);
 }
 
 /// A native link keyed without one would claim the host does not matter.

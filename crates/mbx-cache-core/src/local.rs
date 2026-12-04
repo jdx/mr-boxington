@@ -8,6 +8,96 @@ use std::time::{Duration, SystemTime};
 /// Why [`LocalActionCache::store`] refuses to replace an intact result.
 pub const ACTION_CONFLICT_MESSAGE: &str = "local action key already has a different result";
 
+/// What a store refused for want of space reports, so a caller can tell a
+/// deliberate skip from a failure. [`StoreSpaceRefused`] carries the details.
+pub const STORE_SPACE_REFUSED_MESSAGE: &str =
+    "not stored: the cache disk is below its free-space reserve";
+
+/// The free space a [`LocalCas`] leaves alone on its disk.
+///
+/// A write that would need its own bytes -- a copy or a streamed object -- is
+/// refused when it would leave less than `bytes` free. So is a clone of
+/// anything but a compiler output stored on Unix by
+/// [`LocalCas::store_compiler_output`]: the staging file or download a clone
+/// shares blocks with is deleted once it is stored, which leaves the clone
+/// holding all of them. A hard link, or a clone of such an output, which stays
+/// where the compiler wrote it, costs no space of its own and is never
+/// refused. `probe` answers how many bytes an unprivileged process may still
+/// write on the filesystem holding a path; `None`, when it cannot say, lets the
+/// write through.
+#[derive(Clone)]
+pub struct SpaceReserve {
+    bytes: u64,
+    probe: std::sync::Arc<FreeSpaceProbe>,
+}
+
+/// Bytes an unprivileged process may still write where a path lives.
+type FreeSpaceProbe = dyn Fn(&Path) -> Option<u64> + Send + Sync;
+
+impl SpaceReserve {
+    /// Keep `bytes` free, as measured by `probe`.
+    pub fn new(bytes: u64, probe: impl Fn(&Path) -> Option<u64> + Send + Sync + 'static) -> Self {
+        Self {
+            bytes,
+            probe: std::sync::Arc::new(probe),
+        }
+    }
+
+    /// The bytes kept free.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Refuse `size` more bytes in `directory` of the store at `store`.
+    fn check(&self, store: &Path, directory: &Path, size: u64) -> Result<()> {
+        let Some(available) = (self.probe)(directory) else {
+            return Ok(());
+        };
+        if available.saturating_sub(size) >= self.bytes {
+            return Ok(());
+        }
+        Err(eyre::Report::new(StoreSpaceRefused {
+            directory: store.to_path_buf(),
+            available,
+            size,
+            reserve: self.bytes,
+        }))
+    }
+}
+
+impl std::fmt::Debug for SpaceReserve {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SpaceReserve")
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A store write refused because it would have eaten into the reserve.
+///
+/// Displays as [`STORE_SPACE_REFUSED_MESSAGE`] so the refusal is recognisable
+/// once it has crossed the agent's wire as text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreSpaceRefused {
+    /// The store the write was bound for.
+    pub directory: PathBuf,
+    /// The bytes free there when it was refused.
+    pub available: u64,
+    /// The size of the refused object.
+    pub size: u64,
+    /// The reserve it would have eaten into.
+    pub reserve: u64,
+}
+
+impl std::fmt::Display for StoreSpaceRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(STORE_SPACE_REFUSED_MESSAGE)
+    }
+}
+
+impl std::error::Error for StoreSpaceRefused {}
+
 /// How long a recorded use of a store file stands before another use writes
 /// it again: the granularity `relatime` gives, and far finer than any
 /// eviction decision needs.
@@ -117,6 +207,7 @@ pub struct CapturedOutput {
 #[derive(Debug, Clone)]
 pub struct LocalCas {
     root: PathBuf,
+    reserve: Option<SpaceReserve>,
 }
 
 /// A local index from action digests to their referenced cache objects.
@@ -140,7 +231,25 @@ pub enum ActionStoreOutcome {
 impl LocalCas {
     /// Create a local content-addressed store beneath `root`.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            reserve: None,
+        }
+    }
+
+    /// Refuse writes that need space of their own once the disk is down to
+    /// `reserve`; see [`SpaceReserve`].
+    #[must_use]
+    pub fn with_space_reserve(mut self, reserve: SpaceReserve) -> Self {
+        self.reserve = Some(reserve);
+        self
+    }
+
+    fn check_reserve(&self, directory: &Path, size: u64) -> Result<()> {
+        match &self.reserve {
+            Some(reserve) => reserve.check(&self.root, directory, size),
+            None => Ok(()),
+        }
     }
 
     /// Return the root shared by this store and its action-result index.
@@ -242,6 +351,36 @@ impl LocalCas {
         source: &Path,
         verify: bool,
     ) -> Result<PathBuf> {
+        self.store_file_placed(digest, source, verify, false, &Placement::REAL)
+    }
+
+    /// Store a compiler output, linking the store object to it where the
+    /// filesystem cannot clone.
+    ///
+    /// The fallbacks run clone, hard link, copy. Linking makes `source`
+    /// read-only, because the store object and the output become one file and
+    /// a store object must not change; a restore that later meets that file
+    /// unlinks it before the compiler writes again, as it does for an output
+    /// it linked itself. A source that cannot be linked safely -- it already
+    /// has other names, is not owned by this user, carries set-id bits, or
+    /// sits on another filesystem -- is copied as [`store_file`] would, and so
+    /// is one on Windows. Only call this for a file nothing else writes in
+    /// place: a compiler's final output, not a staging file or a file mbx
+    /// rewrites later.
+    ///
+    /// [`store_file`]: Self::store_file
+    pub fn store_compiler_output(&self, digest: &CacheDigest, source: &Path) -> Result<PathBuf> {
+        self.store_file_placed(digest, source, true, true, &Placement::REAL)
+    }
+
+    fn store_file_placed(
+        &self,
+        digest: &CacheDigest,
+        source: &Path,
+        verify: bool,
+        link: bool,
+        placement: &Placement<'_>,
+    ) -> Result<PathBuf> {
         let destination = self.path_for(digest)?;
         // A blob that fails verification cannot be restored from, and nothing
         // else repairs it: readers treat it as a miss, so without republishing
@@ -252,32 +391,76 @@ impl LocalCas {
             Ok(None) => false,
             Err(_) => true,
         };
-        // On Unix the source is hashed before it is copied, and the copy is
-        // only trusted if the source still looks the same afterwards. A
+        // On Unix the source is hashed, not the copy, and the copy is only
+        // trusted if the source looks the same after both as before either. A
         // compiler output was written moments ago, so its pages are hot; the
         // reflinked copy is a fresh inode whose pages are not, and hashing it
         // instead read every published byte back from disk. A source
-        // rewritten between the hash and the copy shows in its change time,
-        // which nothing in user space can set back, and is refused, so what
-        // lands under the digest is what was hashed. Windows reports no
-        // change time and lets a writer restore the modification time, so
-        // there the copy itself is hashed, as it always was.
+        // rewritten in that interval shows in its change time, which nothing
+        // in user space can set back, and is refused, so what lands under the
+        // digest is what was hashed. Windows reports no change time and lets a
+        // writer restore the modification time, so there the copy itself is
+        // hashed, as it always was.
         let hash_source = verify && cfg!(unix);
-        let before = hash_source.then(|| fs::metadata(source)).transpose()?;
-        if hash_source && !digest.matches_file(source)? {
-            bail!("staged blob does not match the declared CAS digest");
-        }
+        // Linking leans on the same change-time argument, so it is only
+        // attempted where that argument holds.
+        let link = link && hash_source;
         let parent = destination.parent().expect("CAS path has a parent");
         fs::create_dir_all(parent)?;
+        // A clone shares the source's blocks only for as long as the source
+        // keeps them. A compiler output that may be linked stays in the target
+        // directory and is never rewritten in place, so its clone, like its
+        // link, takes no space of its own. Anything else -- a staging file, a
+        // packed archive, a download -- is deleted once it is stored, and its
+        // clone is then left holding every byte, so it is held to the reserve
+        // before it is cloned, as a copy is.
+        let reserved = !link;
+        if reserved {
+            self.check_reserve(parent, digest.size)?;
+        }
         let staging = tempfile::tempdir_in(parent)?;
         let temporary = staging.path().join("blob");
-        crate::clone_or_copy(source, &temporary)?;
+        let mut before = hash_source.then(|| fs::metadata(source)).transpose()?;
+        let mut sealed = None;
+        if (placement.clone)(source, &temporary)? {
+            if hash_source && !digest.matches_file(source)? {
+                bail!("staged blob does not match the declared CAS digest");
+            }
+        } else {
+            if link
+                && let Some((linked, source)) = link_source(source, &temporary, digest, placement)?
+            {
+                before = Some(linked);
+                sealed = Some(source);
+            }
+            if sealed.is_none() {
+                // A copy needs space of its own, whatever it copies.
+                if !reserved {
+                    self.check_reserve(parent, digest.size)?;
+                }
+                if hash_source {
+                    // Read again: a refused link may have changed the mode
+                    // and put it back, which moved the change time.
+                    before = Some(fs::metadata(source)?);
+                    if !digest.matches_file(source)? {
+                        bail!("staged blob does not match the declared CAS digest");
+                    }
+                }
+                // `fs::copy` truncates whatever a failed clone left behind.
+                fs::copy(source, &temporary)?;
+            }
+        }
         let temporary = tempfile::TempPath::try_from_path(temporary)?;
-        make_owner_writable(&temporary)?;
-        if let Some(before) = before
-            && !same_identity(&before, &fs::metadata(source)?)
+        if let Some(before) = &before
+            && (!same_identity(before, &fs::metadata(source)?)
+                || sealed.is_some() && !same_identity(before, &fs::metadata(&temporary)?))
         {
             bail!("source changed while it was being stored in the CAS");
+        }
+        if sealed.is_none() {
+            // A linked object stays read-only: it is the output too, and the
+            // mode is the mode of every name the file has.
+            make_owner_writable(&temporary)?;
         }
         if verify && !hash_source && !digest.matches_file(&temporary)? {
             bail!("staged blob does not match the declared CAS digest");
@@ -291,10 +474,20 @@ impl LocalCas {
             temporary
                 .persist(&destination)
                 .map_err(|error| error.error)?;
+            if let Some(sealed) = sealed {
+                sealed.keep();
+            }
             return Ok(destination);
         }
         match temporary.persist_noclobber(&destination) {
-            Ok(()) => Ok(destination),
+            Ok(()) => {
+                if let Some(sealed) = sealed {
+                    sealed.keep();
+                }
+                Ok(destination)
+            }
+            // A concurrent store won, so this output stays a file of its own
+            // and gets its mode back when `sealed` drops.
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => self
                 .find(digest)?
                 .ok_or_else(|| eyre::eyre!("concurrent CAS write did not publish a valid blob")),
@@ -316,6 +509,7 @@ impl LocalCas {
         };
         let parent = destination.parent().expect("CAS path has a parent");
         fs::create_dir_all(parent)?;
+        self.check_reserve(parent, digest.size)?;
         let mut temporary = crate::shared_tempfile_builder().tempfile_in(parent)?;
         write(&mut temporary)?;
         temporary.flush()?;
@@ -336,6 +530,208 @@ impl LocalCas {
             Err(error) => Err(error.error.into()),
         }
     }
+}
+
+/// How a store puts a source's bytes at its temporary path. Tests replace the
+/// filesystem calls to reach the fallbacks on any filesystem. Storing by link
+/// is Unix-only, so only Unix has the linking calls.
+struct Placement<'a> {
+    /// Clone, answering `false` when a different fallback should be tried.
+    clone: &'a dyn Fn(&Path, &Path) -> std::io::Result<bool>,
+    /// Give the source a second name.
+    #[cfg(unix)]
+    hard_link: &'a dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    /// Called with the linked file once it has been hashed.
+    #[cfg(unix)]
+    hashed: &'a dyn Fn(&Path),
+}
+
+impl Placement<'static> {
+    const REAL: Self = Self {
+        clone: &crate::shared_file::try_clone,
+        #[cfg(unix)]
+        hard_link: &|from, to| fs::hard_link(from, to),
+        #[cfg(unix)]
+        hashed: &|_| {},
+    };
+}
+
+/// A source linked into the store, made read-only to do it. Unless the link
+/// is published, dropping this gives the source its mode back.
+#[cfg_attr(not(unix), allow(dead_code))]
+struct SealedSource {
+    #[cfg(unix)]
+    file: fs::File,
+    #[cfg(unix)]
+    mode: u32,
+    kept: bool,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl SealedSource {
+    /// The link is published: the source keeps the store object's mode.
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for SealedSource {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if !self.kept {
+            use std::os::unix::fs::PermissionsExt as _;
+            if let Err(error) = self
+                .file
+                .set_permissions(fs::Permissions::from_mode(self.mode))
+            {
+                log::debug!("could not give an unstored output its mode back: {error}");
+            }
+        }
+    }
+}
+
+/// Link `source` at `temporary`, so the store object and the output share one
+/// file, and hash it. `None` means it could not be linked safely and nothing
+/// is left changed; the caller copies instead. On success the metadata is the
+/// file's after it was sealed and linked, which the caller checks again once
+/// the hash is done.
+///
+/// The sequence is what makes the bytes under the digest the bytes hashed:
+///
+/// 1. Open the source and refuse anything but a plain regular file with one
+///    name, owned by this user and without set-id bits; a file that already
+///    has another name may be written through it.
+/// 2. Clear its write bits through the open handle, under the lock restores
+///    take before they relabel a store object. Writes need a writable
+///    descriptor, and opening one is now refused to everyone but root, and to
+///    the owner only until they chmod it back.
+/// 3. Link it at a temporary path in a private directory, and check the link
+///    reached the inode that was opened, not a file renamed over the source
+///    path in between.
+/// 4. Read its metadata. Making it read-only and linking it both moved the
+///    change time, so that is the reading the caller compares against.
+/// 5. Hash it through the private link.
+/// 6. (Caller) Read the metadata again through both names. A write since
+///    step 4 moved the change time, which user space cannot set back, so an
+///    unchanged reading means nothing was written while it was hashed.
+///
+/// What this cannot close: a writer that opened the file for writing before
+/// step 2 keeps that descriptor and can still write through it once the hash
+/// is done, and the owner can make the file writable again and write it. A
+/// compiler has closed its outputs by the time it exits, and mbx's own code
+/// never writes a read-only output in place: a restore or a real compile
+/// unlinks a read-only output first. Such a later write lands in the store
+/// object too, where a full read (`find`) rejects it and replaces it, but a
+/// lookup that trusts the object's remembered length and modification time
+/// would serve it until it is next read in full, as it would for any process
+/// that rewrites a store object directly.
+#[cfg(unix)]
+fn link_source(
+    source: &Path,
+    temporary: &Path,
+    digest: &CacheDigest,
+    placement: &Placement<'_>,
+) -> Result<Option<(fs::Metadata, SealedSource)>> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let refused = |error: std::io::Error| {
+        log::debug!(
+            "{} is copied into the store, not linked: {error}",
+            source.display()
+        );
+        Ok(None)
+    };
+    let file = match fs::File::open(source) {
+        Ok(file) => file,
+        Err(error) => return refused(error),
+    };
+    let opened = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => return refused(error),
+    };
+    // SAFETY: `geteuid` reads the process's credentials and cannot fail.
+    if !sealable(&opened, unsafe { libc::geteuid() }) {
+        return Ok(None);
+    }
+    // The lock restores take before they relabel a store object, so the mode
+    // this sets is never decided against a stale reading. Nothing can be
+    // restoring this file yet; the lock keeps the rule uniform rather than
+    // closing a race.
+    if file.try_lock().is_err() {
+        return Ok(None);
+    }
+    let mode = opened.mode() & 0o7777;
+    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(mode & !0o222)) {
+        // A filesystem without modes.
+        return refused(error);
+    }
+    let sealed = SealedSource {
+        file,
+        mode,
+        kept: false,
+    };
+    // A failed clone can leave a partial file where the link goes.
+    match fs::remove_file(temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return refused(error),
+    }
+    if let Err(error) = (placement.hard_link)(source, temporary) {
+        // Another filesystem, too many links, or no links at all.
+        return refused(error);
+    }
+    let (linked, current) = match (fs::symlink_metadata(temporary), sealed.file.metadata()) {
+        (Ok(linked), Ok(current)) => (linked, current),
+        (Err(error), _) | (_, Err(error)) => {
+            let _ = fs::remove_file(temporary);
+            return refused(error);
+        }
+    };
+    if linked.dev() != current.dev() || linked.ino() != current.ino() {
+        let _ = fs::remove_file(temporary);
+        return Ok(None);
+    }
+    match digest.matches_file(temporary) {
+        Ok(true) => {
+            (placement.hashed)(temporary);
+            Ok(Some((current, sealed)))
+        }
+        Ok(false) => {
+            let _ = fs::remove_file(temporary);
+            bail!("staged blob does not match the declared CAS digest")
+        }
+        Err(error) => {
+            let _ = fs::remove_file(temporary);
+            log::debug!(
+                "{} is copied into the store, not linked: {error:#}",
+                source.display()
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Whether a file may become a store object by link: a plain regular file
+/// with one name, without set-id bits, owned by `user`. Ownership is asked
+/// outright, not left to `chmod` failing: as root that succeeds on anyone's
+/// file, and the file's owner could then make the store object writable
+/// again.
+#[cfg(unix)]
+fn sealable(metadata: &fs::Metadata, user: u32) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    metadata.is_file()
+        && metadata.nlink() == 1
+        && metadata.mode() & 0o7000 == 0
+        && metadata.uid() == user
+}
+
+#[cfg(not(unix))]
+fn link_source(
+    _source: &Path,
+    _temporary: &Path,
+    _digest: &CacheDigest,
+    _placement: &Placement<'_>,
+) -> Result<Option<(fs::Metadata, SealedSource)>> {
+    Ok(None)
 }
 
 /// Whether two views of a file could describe the same unmodified bytes.
@@ -886,6 +1282,219 @@ pub(crate) mod tests {
         make_owner_writable(&source).unwrap();
     }
 
+    /// Placement on a filesystem that cannot clone, linking for real.
+    #[cfg(unix)]
+    const NO_CLONE: Placement<'static> = Placement {
+        clone: &|_, _| Ok(false),
+        ..Placement::REAL
+    };
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    fn inode_of(path: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = fs::metadata(path).unwrap();
+        (metadata.dev(), metadata.ino())
+    }
+
+    #[cfg(unix)]
+    fn compiler_output(directory: &Path, bytes: &[u8], mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let source = directory.join("libexample.rlib");
+        fs::write(&source, bytes).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(mode)).unwrap();
+        source
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_output_is_the_store_object_and_read_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let cas = LocalCas::new(directory.path().join("cache"));
+        let source = compiler_output(directory.path(), b"compiled", 0o755);
+        let digest = CacheDigest::blake3(b"compiled");
+
+        let stored = cas
+            .store_file_placed(&digest, &source, true, true, &NO_CLONE)
+            .unwrap();
+
+        assert_eq!(inode_of(&stored), inode_of(&source));
+        // Write bits gone, readership and the executable bit kept: the mode a
+        // restore by link would ask of this object.
+        assert_eq!(mode_of(&source), 0o555);
+        assert_eq!(cas.find(&digest).unwrap(), Some(stored.clone()));
+        assert_eq!(fs::read(&stored).unwrap(), b"compiled");
+        // The private staging directory is gone; only the object remains.
+        let entries: Vec<_> = fs::read_dir(stored.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_this_users_plain_single_name_file_is_linked() {
+        use std::os::unix::fs::MetadataExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let source = compiler_output(directory.path(), b"compiled", 0o755);
+        let metadata = fs::metadata(&source).unwrap();
+        let owner = metadata.uid();
+
+        assert!(sealable(&metadata, owner));
+        // Root can chmod anyone's file, so the owner is compared, not inferred
+        // from the chmod working.
+        assert!(!sealable(&metadata, owner.wrapping_add(1)));
+        assert!(!sealable(&fs::metadata(directory.path()).unwrap(), owner));
+
+        fs::hard_link(&source, directory.path().join("second-name")).unwrap();
+        assert!(!sealable(&fs::metadata(&source).unwrap(), owner));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_link_falls_back_to_a_copy_and_leaves_the_output_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let cas = LocalCas::new(directory.path().join("cache"));
+        let source = compiler_output(directory.path(), b"compiled", 0o644);
+        let digest = CacheDigest::blake3(b"compiled");
+        let cross_device = Placement {
+            hard_link: &|_, _| Err(std::io::Error::from_raw_os_error(18)), // EXDEV
+            ..NO_CLONE
+        };
+
+        let stored = cas
+            .store_file_placed(&digest, &source, true, true, &cross_device)
+            .unwrap();
+
+        assert_ne!(inode_of(&stored), inode_of(&source));
+        assert_eq!(mode_of(&source), 0o644);
+        assert_eq!(fs::read(&stored).unwrap(), b"compiled");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_output_with_another_name_is_copied() {
+        let directory = tempfile::tempdir().unwrap();
+        let cas = LocalCas::new(directory.path().join("cache"));
+        let source = compiler_output(directory.path(), b"compiled", 0o644);
+        fs::hard_link(&source, directory.path().join("uplifted")).unwrap();
+        let digest = CacheDigest::blake3(b"compiled");
+
+        let stored = cas
+            .store_file_placed(&digest, &source, true, true, &NO_CLONE)
+            .unwrap();
+
+        assert_ne!(inode_of(&stored), inode_of(&source));
+        assert_eq!(mode_of(&source), 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linking_off_copies_as_before() {
+        let directory = tempfile::tempdir().unwrap();
+        let cas = LocalCas::new(directory.path().join("cache"));
+        let source = compiler_output(directory.path(), b"compiled", 0o644);
+        let digest = CacheDigest::blake3(b"compiled");
+
+        let stored = cas
+            .store_file_placed(&digest, &source, true, false, &NO_CLONE)
+            .unwrap();
+
+        assert_ne!(inode_of(&stored), inode_of(&source));
+        assert_eq!(mode_of(&source), 0o644);
+        // A copied object stays owner-writable, as it always was.
+        assert_ne!(mode_of(&stored) & 0o200, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clone_is_preferred_to_a_link() {
+        let directory = tempfile::tempdir().unwrap();
+        let cas = LocalCas::new(directory.path().join("cache"));
+        let source = compiler_output(directory.path(), b"compiled", 0o644);
+        let digest = CacheDigest::blake3(b"compiled");
+        let clones = Placement {
+            clone: &|from, to| fs::copy(from, to).map(|_| true),
+            hard_link: &|_, _| panic!("a cloneable output must not be linked"),
+            ..Placement::REAL
+        };
+
+        let stored = cas
+            .store_file_placed(&digest, &source, true, true, &clones)
+            .unwrap();
+
+        assert_ne!(inode_of(&stored), inode_of(&source));
+        assert_eq!(mode_of(&source), 0o644);
+    }
+
+    /// The owner can make a sealed output writable again; a rewrite that
+    /// lands between the seal and the hash is caught by the hash, and the
+    /// output gets its mode back.
+    #[cfg(unix)]
+    #[test]
+    fn an_output_rewritten_while_it_is_linked_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let cas = LocalCas::new(directory.path().join("cache"));
+        let source = compiler_output(directory.path(), b"compiled", 0o644);
+        let digest = CacheDigest::blake3(b"compiled");
+        let rewriting = Placement {
+            hard_link: &|from, to| {
+                fs::hard_link(from, to)?;
+                fs::set_permissions(from, fs::Permissions::from_mode(0o644))?;
+                fs::write(from, b"tampered")?;
+                fs::set_permissions(from, fs::Permissions::from_mode(0o444))
+            },
+            ..NO_CLONE
+        };
+
+        let error = cas
+            .store_file_placed(&digest, &source, true, true, &rewriting)
+            .unwrap_err();
+
+        assert!(error.to_string().contains("does not match"), "{error:#}");
+        assert_eq!(cas.find(&digest).unwrap(), None);
+        assert_eq!(mode_of(&source), 0o644);
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::nlink(&fs::metadata(&source).unwrap()),
+            1
+        );
+    }
+
+    /// Anything that moves the change time once the link is hashed -- here
+    /// the owner relabelling it, which leaves length and modification time
+    /// alone -- is refused rather than trusted.
+    #[cfg(unix)]
+    #[test]
+    fn an_output_touched_after_it_was_hashed_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let cas = LocalCas::new(directory.path().join("cache"));
+        let source = compiler_output(directory.path(), b"compiled", 0o644);
+        let digest = CacheDigest::blake3(b"compiled");
+        let touching = Placement {
+            hashed: &|linked| {
+                std::thread::sleep(Duration::from_millis(20));
+                fs::set_permissions(linked, fs::Permissions::from_mode(0o444)).unwrap();
+            },
+            ..NO_CLONE
+        };
+
+        let error = cas
+            .store_file_placed(&digest, &source, true, true, &touching)
+            .unwrap_err();
+
+        assert!(error.to_string().contains("source changed"), "{error:#}");
+        assert_eq!(cas.find(&digest).unwrap(), None);
+        assert_eq!(mode_of(&source), 0o644);
+    }
+
     #[test]
     fn rejects_corrupt_existing_blobs() {
         let directory = tempfile::tempdir().unwrap();
@@ -1309,5 +1918,157 @@ pub(crate) mod tests {
         assert_eq!(read_untouched(&record).unwrap(), b"{}");
 
         assert_eq!(fs::metadata(&record).unwrap().accessed().unwrap(), accessed);
+    }
+
+    /// A reserve over a disk said to have `available` bytes free.
+    fn reserve_with(bytes: u64, available: Option<u64>) -> SpaceReserve {
+        SpaceReserve::new(bytes, move |_| available)
+    }
+
+    #[test]
+    fn a_copy_that_would_eat_into_the_reserve_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let cas = LocalCas::new(directory.path().join("cache"))
+            .with_space_reserve(reserve_with(1_000, Some(1_005)));
+        let source = directory.path().join("source");
+        fs::write(&source, b"0123456789").unwrap();
+        let digest = CacheDigest::blake3(b"0123456789");
+
+        let error = cas.store_file(&digest, &source).unwrap_err();
+
+        let refused = error.downcast_ref::<StoreSpaceRefused>().unwrap();
+        assert_eq!(
+            (refused.available, refused.size, refused.reserve),
+            (1_005, 10, 1_000)
+        );
+        assert_eq!(refused.directory, directory.path().join("cache"));
+        assert_eq!(error.to_string(), STORE_SPACE_REFUSED_MESSAGE);
+        assert_eq!(cas.find(&digest).unwrap(), None);
+        // Nothing was left behind in the object's directory.
+        let parent = cas.path_for(&digest).unwrap();
+        let parent = parent.parent().unwrap();
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+        // Streamed objects are held to the same reserve.
+        let error = cas.store_bytes(&digest, b"0123456789").unwrap_err();
+        assert!(error.downcast_ref::<StoreSpaceRefused>().is_some());
+    }
+
+    #[test]
+    fn a_copy_that_leaves_the_reserve_is_stored() {
+        let directory = tempfile::tempdir().unwrap();
+        let cas = LocalCas::new(directory.path().join("cache"))
+            .with_space_reserve(reserve_with(1_000, Some(1_010)));
+        let digest = CacheDigest::blake3(b"0123456789");
+
+        let stored = cas.store_bytes(&digest, b"0123456789").unwrap();
+
+        assert_eq!(fs::read(stored).unwrap(), b"0123456789");
+    }
+
+    #[test]
+    fn a_disk_that_cannot_be_measured_is_not_held_to_the_reserve() {
+        let directory = tempfile::tempdir().unwrap();
+        let cas = LocalCas::new(directory.path().join("cache"))
+            .with_space_reserve(reserve_with(u64::MAX, None));
+        let digest = CacheDigest::blake3(b"0123456789");
+
+        assert!(cas.store_bytes(&digest, b"0123456789").is_ok());
+    }
+
+    #[test]
+    fn an_object_already_stored_is_found_on_a_full_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let digest = CacheDigest::blake3(b"0123456789");
+        let stored = LocalCas::new(directory.path().join("cache"))
+            .store_bytes(&digest, b"0123456789")
+            .unwrap();
+        let full = LocalCas::new(directory.path().join("cache"))
+            .with_space_reserve(reserve_with(u64::MAX, Some(0)));
+
+        assert_eq!(full.store_bytes(&digest, b"0123456789").unwrap(), stored);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_clone_is_stored_on_a_full_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let cas = LocalCas::new(directory.path().join("cache"))
+            .with_space_reserve(reserve_with(u64::MAX, Some(0)));
+        let digest = CacheDigest::blake3(b"compiled");
+
+        let linked = compiler_output(directory.path(), b"compiled", 0o644);
+        let stored = cas
+            .store_file_placed(&digest, &linked, true, true, &NO_CLONE)
+            .unwrap();
+        assert_eq!(inode_of(&stored), inode_of(&linked));
+
+        let other = tempfile::tempdir().unwrap();
+        let cas = LocalCas::new(other.path().join("cache"))
+            .with_space_reserve(reserve_with(u64::MAX, Some(0)));
+        let cloned = compiler_output(other.path(), b"compiled", 0o644);
+        let clones = Placement {
+            clone: &|from, to| fs::copy(from, to).map(|_| true),
+            ..Placement::REAL
+        };
+        let stored = cas
+            .store_file_placed(&digest, &cloned, true, true, &clones)
+            .unwrap();
+        assert_eq!(fs::read(stored).unwrap(), b"compiled");
+    }
+
+    /// On a filesystem that clones (APFS, Btrfs), a clone of a staging file is
+    /// left holding every byte once the staging file is deleted, so it is
+    /// held to the reserve as a copy is, and nothing is left behind.
+    #[test]
+    fn a_clone_of_anything_but_a_compiler_output_is_held_to_the_reserve() {
+        let directory = tempfile::tempdir().unwrap();
+        let cas = LocalCas::new(directory.path().join("cache"))
+            .with_space_reserve(reserve_with(1_000, Some(1_005)));
+        let source = directory.path().join("staged");
+        fs::write(&source, b"0123456789").unwrap();
+        let digest = CacheDigest::blake3(b"0123456789");
+        // Windows has no linking hooks for the update to fill in.
+        #[cfg_attr(not(unix), allow(clippy::needless_update))]
+        let clones = Placement {
+            clone: &|from, to| fs::copy(from, to).map(|_| true),
+            ..Placement::REAL
+        };
+
+        let error = cas
+            .store_file_placed(&digest, &source, true, false, &clones)
+            .unwrap_err();
+
+        assert!(error.downcast_ref::<StoreSpaceRefused>().is_some());
+        assert_eq!(cas.find(&digest).unwrap(), None);
+        let parent = cas.path_for(&digest).unwrap();
+        assert_eq!(fs::read_dir(parent.parent().unwrap()).unwrap().count(), 0);
+        // With room, the same clone is stored.
+        let roomy = LocalCas::new(directory.path().join("cache"))
+            .with_space_reserve(reserve_with(1_000, Some(1_010)));
+        let stored = roomy
+            .store_file_placed(&digest, &source, true, false, &clones)
+            .unwrap();
+        assert_eq!(fs::read(stored).unwrap(), b"0123456789");
+    }
+
+    /// A link that falls back to a copy is a copy, and is held to the reserve;
+    /// the output keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_link_is_held_to_the_reserve() {
+        let directory = tempfile::tempdir().unwrap();
+        let cas = LocalCas::new(directory.path().join("cache"))
+            .with_space_reserve(reserve_with(u64::MAX, Some(0)));
+        let source = compiler_output(directory.path(), b"compiled", 0o644);
+        fs::hard_link(&source, directory.path().join("uplifted")).unwrap();
+        let digest = CacheDigest::blake3(b"compiled");
+
+        let error = cas
+            .store_file_placed(&digest, &source, true, true, &NO_CLONE)
+            .unwrap_err();
+
+        assert!(error.downcast_ref::<StoreSpaceRefused>().is_some());
+        assert_eq!(mode_of(&source), 0o644);
+        assert_eq!(cas.find(&digest).unwrap(), None);
     }
 }

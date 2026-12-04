@@ -243,8 +243,11 @@ fn test_config(cache_dir: &Path) -> Config {
         verify_sample_rate: 0,
         incremental: false,
         eager_incremental: false,
+        shared_incremental: None,
+        compiler_warm: None,
         share_out_dir: false,
         restore_hardlink: true,
+        store_hardlink: None,
         share_workspace_root: false,
         build_script_execution: false,
         events: false,
@@ -1558,6 +1561,14 @@ fn an_off_summary_still_writes_the_versioned_stats_report() {
         stats.remote_blob_pack_blobs = 100;
         stats.materialization_duration_ns = 9;
         stats.predictions_loaded = 11;
+        stats.shared_state_restored_compilations = 2;
+        stats.shared_state_fetched_bytes = 300;
+        stats.shared_state_fetch_duration_ns = 12;
+        stats.shared_state_unpacked_bytes = 900;
+        stats.shared_state_unpack_duration_ns = 13;
+        stats.shared_state_packed_units = 4;
+        stats.shared_state_packed_bytes = 600;
+        stats.shared_state_pack_duration_ns = 14;
     });
 
     let mut config = Config::for_test(directory.path());
@@ -1568,8 +1579,9 @@ fn an_off_summary_still_writes_the_versioned_stats_report() {
     // Bumped whenever the report grows a field, so a reader can tell from the
     // version alone which ones it may expect.
     // Bumped to 5 when `compiler` stopped carrying an "incremental" entry and
-    // the count moved to a field of its own.
-    assert_eq!(report["version"], 5);
+    // the count moved to a field of its own, and to 6 for the
+    // `shared_state_*` fields.
+    assert_eq!(report["version"], 6);
     assert_eq!(report["predictions_loaded"], 11);
     assert_eq!(report["session_duration_ns"], 42);
     assert_eq!(report["hits"], 2);
@@ -1592,6 +1604,32 @@ fn an_off_summary_still_writes_the_versioned_stats_report() {
     assert_eq!(report["remote_blob_pack_requests"], 2);
     assert_eq!(report["remote_blob_pack_blobs"], 100);
     assert_eq!(report["materialization_duration_ns"], 9);
+    assert_eq!(report["shared_state_restored_compilations"], 2);
+    assert_eq!(report["shared_state_fetched_bytes"], 300);
+    assert_eq!(report["shared_state_fetch_duration_ns"], 12);
+    assert_eq!(report["shared_state_unpacked_bytes"], 900);
+    assert_eq!(report["shared_state_unpack_duration_ns"], 13);
+    assert_eq!(report["shared_state_packed_units"], 4);
+    assert_eq!(report["shared_state_packed_bytes"], 600);
+    assert_eq!(report["shared_state_pack_duration_ns"], 14);
+}
+
+#[test]
+fn the_incremental_state_line_appears_only_when_state_moved() {
+    let quiet = agent_stats(|stats| stats.hits = 3);
+    assert_eq!(shared_state_summary(&quiet), None);
+    let stats = agent_stats(|stats| {
+        stats.shared_state_restored_compilations = 2;
+        stats.shared_state_fetched_bytes = 2048;
+        stats.shared_state_packed_units = 1;
+    });
+    let line = shared_state_summary(&stats).unwrap();
+    assert!(
+        line.starts_with("mbx[cache]: incremental state: 2 compilations started from fetched state (2.0 KiB fetched"),
+        "{line}"
+    );
+    assert!(line.contains("; 1 units packed"), "{line}");
+    assert!(ci_summary(&stats).contains(&line));
 }
 
 #[test]

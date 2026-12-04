@@ -177,7 +177,7 @@ async fn check(config: &Config, toolchain: Option<&str>) -> Vec<Check> {
     if config.target.views {
         checks.push(atime_check(
             &crate::target::views_root(&config.target.root),
-            "unused-unit collection is skipped",
+            "cleanup rules that go by when a unit was last used are skipped",
         ));
     }
     #[cfg(unix)]
@@ -1270,8 +1270,11 @@ mod tests {
             verify_sample_rate: 0,
             incremental: false,
             eager_incremental: false,
+            shared_incremental: None,
+            compiler_warm: None,
             share_out_dir: false,
             restore_hardlink: true,
+            store_hardlink: None,
             share_workspace_root: false,
             build_script_execution: false,
             events: false,
@@ -1319,8 +1322,11 @@ mod tests {
             verify_sample_rate: 0,
             incremental: false,
             eager_incremental: false,
+            shared_incremental: None,
+            compiler_warm: None,
             share_out_dir: false,
             restore_hardlink: true,
+            store_hardlink: None,
             share_workspace_root: false,
             build_script_execution: false,
             events: false,

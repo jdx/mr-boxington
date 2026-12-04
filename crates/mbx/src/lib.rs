@@ -48,6 +48,7 @@ pub mod store;
 #[doc(hidden)]
 pub mod target;
 mod target_outdated;
+mod target_plain;
 mod target_processes;
 mod target_seed;
 mod target_units;
@@ -61,6 +62,8 @@ mod ar;
 mod build_script;
 mod cargo_layout;
 mod cc;
+mod compiler_warm;
+mod compilers;
 mod digest_ledger;
 mod disk_usage;
 mod elastic;

@@ -62,8 +62,8 @@ pub(crate) use stats::display_stats;
 pub(crate) use stats::session_was_active;
 #[cfg(test)]
 use stats::{
-    ci_summary, short_summary, should_display_short_stats, should_display_stats,
-    stale_manifest_note,
+    ci_summary, shared_state_summary, short_summary, should_display_short_stats,
+    should_display_stats, stale_manifest_note,
 };
 
 pub const RUSTC_SHIM_STEM: &str = "mbx-rustc";
@@ -100,12 +100,23 @@ pub(crate) const BUILD_ENV: &str = "MBX_BUILD";
 pub(crate) const VERIFY_ENV: &str = "MBX_VERIFY";
 pub(crate) const SHARE_OUT_DIR_ENV: &str = "MBX_SHARE_OUT_DIR";
 pub(crate) const RESTORE_HARDLINK_ENV: &str = "MBX_RESTORE_HARDLINK";
+/// `1` when fresh rustc outputs may be stored by hard link; see
+/// [`store_hardlink_requested`].
+pub(crate) const STORE_HARDLINK_ENV: &str = "MBX_SESSION_STORE_HARDLINK";
 pub(crate) const SHARE_WORKSPACE_ROOT_ENV: &str = "MBX_SHARE_WORKSPACE_ROOT";
 pub(crate) const BUILD_SCRIPT_EXECUTION_ENV: &str = "MBX_BUILD_SCRIPT_EXECUTION";
 pub(crate) const FORWARD_COMPILER_NOTIFICATIONS_ENV: &str = "MBX_FORWARD_COMPILER_NOTIFICATIONS";
 pub(crate) const BUILD_SCRIPT_SHIM_PATH_ENV: &str = "MBX_BUILD_SCRIPT_SHIM_PATH";
 pub(crate) const AR_DETERMINISM_ENV: &str = "MBX_AR_DETERMINISM";
 pub(crate) const EAGER_INCREMENTAL_ENV: &str = "MBX_SESSION_EAGER_INCREMENTAL";
+/// `1` when the build carries incremental state inside cached results; see
+/// [`shared_incremental_requested`].
+pub(crate) const SHARED_INCREMENTAL_ENV: &str = "MBX_SESSION_SHARED_INCREMENTAL";
+/// A file the first rustc-wrapper call of a build writes its compiler's sysroot
+/// to, when the session warming the compiler could not tell which toolchain
+/// Cargo would use; empty when the session wants no answer. See
+/// [`crate::compiler_warm`].
+pub(crate) const COMPILER_WARM_REQUEST_ENV: &str = "MBX_COMPILER_WARM_REQUEST";
 pub(crate) const GC_AUTO_ENV: &str = "MBX_SESSION_GC_AUTO";
 pub(crate) const GC_MIN_FREE_ENV: &str = "MBX_SESSION_GC_MIN_FREE";
 pub(crate) const GC_CACHE_DIR_ENV: &str = "MBX_SESSION_GC_CACHE_DIR";
@@ -240,6 +251,7 @@ pub struct CacheSession {
     incremental: bool,
     share_out_dir: bool,
     restore_hardlink: bool,
+    store_hardlink: bool,
     share_workspace_root: bool,
     cc_store_path_specific: bool,
     build_script_execution: bool,
@@ -362,6 +374,7 @@ impl CacheSession {
         } else {
             CacheAgent::new(store.clone(), VERSION)
         };
+        let agent = with_store_reserve(agent, config);
         let events = config
             .events
             .then(|| Arc::new(EventWriter::with_limit(&store, events_max_size)))
@@ -401,6 +414,7 @@ impl CacheSession {
             incremental: config.incremental,
             share_out_dir: config.share_out_dir,
             restore_hardlink: config.restore_hardlink,
+            store_hardlink: config.store_hardlink_enabled(),
             share_workspace_root: config.share_workspace_root,
             cc_store_path_specific: config.cc_store_path_specific,
             build_script_execution: config.build_script_execution,
@@ -566,6 +580,10 @@ impl CacheSession {
         environment.insert(
             RESTORE_HARDLINK_ENV.into(),
             if self.restore_hardlink { "1" } else { "0" }.into(),
+        );
+        environment.insert(
+            STORE_HARDLINK_ENV.into(),
+            if self.store_hardlink { "1" } else { "0" }.into(),
         );
         environment.insert(
             SHARE_WORKSPACE_ROOT_ENV.into(),
@@ -1911,6 +1929,9 @@ pub fn run_rustc_shim() -> ExitCode {
     } else {
         rustc
     };
+    // Before anything decides how this call runs: Cargo's first wrapped call,
+    // its target probe, is the earliest a session can learn the toolchain.
+    crate::compiler_warm::answer_request(&rustc, &arguments);
     apply_managed_linkers(
         &mut arguments,
         std::env::var(MANAGED_TARGET_LINKERS_ENV).ok().as_deref(),
@@ -2626,6 +2647,14 @@ pub(crate) fn restore_hardlink_requested() -> bool {
     std::env::var_os(RESTORE_HARDLINK_ENV).is_none_or(|value| !value.is_empty() && value != "0")
 }
 
+/// Whether a fresh rustc output may be stored by hard link when the
+/// filesystem cannot clone it. Off when unset: a shim started outside a
+/// session, under a persistent wrapper, has no resolved setting, and a copy
+/// leaves the output as plain Cargo would.
+pub(crate) fn store_hardlink_requested() -> bool {
+    std::env::var_os(STORE_HARDLINK_ENV).is_some_and(|value| value == "1")
+}
+
 /// Whether the shim may make a compilation independent of its `OUT_DIR` so two
 /// checkouts can share it. Read the same way as verify mode.
 pub(crate) fn share_out_dir_requested() -> bool {
@@ -2657,6 +2686,15 @@ pub(crate) fn learned_incremental_requested() -> bool {
 /// Whether the session opted into private workspace state from the first compilation.
 pub(crate) fn eager_incremental_requested() -> bool {
     std::env::var_os(EAGER_INCREMENTAL_ENV).is_some_and(|value| value == "1")
+}
+
+/// Whether the build carries incremental state inside cached results: an
+/// eligible eager unit is looked up under a key of its own before it compiles
+/// with private state, starts from the state the previous result carried when
+/// it has none, and stores what it compiled with that state attached. Only
+/// meaningful in eager mode.
+pub(crate) fn shared_incremental_requested() -> bool {
+    std::env::var_os(SHARED_INCREMENTAL_ENV).is_some_and(|value| value == "1")
 }
 
 /// The resolved aggregate incremental budget, forwarded by the session.
@@ -2740,6 +2778,35 @@ fn record_cc_bypass(error: &eyre::Report) {
     let _ = request_agent(&[AgentRequest::RecordBypass { kind }, diagnostic]);
 }
 
+/// `agent`, keeping `gc.store_reserve_size` free on the store's disk.
+pub(crate) fn with_store_reserve(agent: CacheAgent, config: &Config) -> CacheAgent {
+    match config.gc.store_reserve {
+        Some(bytes) => agent.with_space_reserve(mbx_cache_core::SpaceReserve::new(
+            bytes,
+            |path: &std::path::Path| crate::util::disk_space(path).map(|space| space.available),
+        )),
+        None => agent,
+    }
+}
+
+/// Whether `error` is the store declining an object to keep its free-space
+/// reserve. The agent already warned about that once for the whole build, so
+/// a shim says no more than a debug line about the result it cost.
+pub(crate) fn is_space_refusal(error: &eyre::Report) -> bool {
+    format!("{error:#}").contains(mbx_cache_core::STORE_SPACE_REFUSED_MESSAGE)
+}
+
+/// Report a result that was not stored: a warning, unless the store skipped
+/// it to keep its free-space reserve.
+pub(crate) fn report_unstored(what: &str, error: &eyre::Report) {
+    let message = format!("{what} was not stored: {error:#}");
+    if is_space_refusal(error) {
+        report_shim_debug(&message);
+    } else {
+        report_shim_warning(&message);
+    }
+}
+
 /// A compiler succeeded but its result could not be cached. Do not count a
 /// second outcome: this invocation already recorded its compilation outcome.
 pub(crate) fn report_cc_publication_failure(unit: &str, error: &eyre::Report) {
@@ -2755,7 +2822,7 @@ pub(crate) fn report_cc_publication_failure(unit: &str, error: &eyre::Report) {
         reason.and_then(mbx_cache_cc::CcBypassReason::remediation),
     );
     let diagnostic = bypass_diagnostic(
-        expected_cc_bypass(reason),
+        expected_cc_bypass(reason) || is_space_refusal(error),
         &format!(
             "cc result was not published for {}: {error:#}",
             unit.escape_default()

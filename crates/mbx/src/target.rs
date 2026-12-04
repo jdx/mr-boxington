@@ -103,18 +103,29 @@ pub(crate) enum Standing {
 
 impl Precedence {
     pub(crate) fn standing(&self, workspace_root: &Path) -> Standing {
+        self.standing_among(&[workspace_root])
+    }
+
+    /// Where a checkout known by several spellings stands: the deepest keep
+    /// and the deepest evict entry across all of them, compared once, so the
+    /// answer does not depend on which spelling still resolves.
+    pub(crate) fn standing_among(&self, spellings: &[&Path]) -> Standing {
         if self.keep.is_empty() && self.evict_first.is_empty() {
             return Standing::Normal;
         }
         // Recorded as the build found it, which may be through a symlink the
         // configured entry was written without, or the other way round.
-        let resolved = std::fs::canonicalize(workspace_root).ok();
+        let resolved: Vec<PathBuf> = spellings
+            .iter()
+            .filter_map(|spelling| std::fs::canonicalize(spelling).ok())
+            .collect();
         let deepest = |entries: &[PathBuf]| {
-            deepest_match(entries, workspace_root).max(
-                resolved
-                    .as_deref()
-                    .and_then(|resolved| deepest_match(entries, resolved)),
-            )
+            spellings
+                .iter()
+                .copied()
+                .chain(resolved.iter().map(PathBuf::as_path))
+                .filter_map(|spelling| deepest_match(entries, spelling))
+                .max()
         };
         let keep = deepest(&self.keep);
         let evict = deepest(&self.evict_first);
@@ -187,8 +198,8 @@ pub(crate) struct CollectionOutcome {
     /// Selected for removal, then found in use by a running command, or
     /// claimed by a build that started after the selection was made.
     pub kept_active_views: u64,
-    /// Units no build had used for the age limit, removed from target
-    /// directories that were kept.
+    /// Units no build will use again, and crates' incremental state left
+    /// behind, removed from target directories that were kept.
     pub removed_units: u64,
     /// Logical bytes of those units, not counted in `removed_bytes`, plus any
     /// an interrupted collection had already moved aside. The latter adds
@@ -309,12 +320,27 @@ impl ViewLease {
     /// These reservations keep commands from using outputs while they are
     /// being moved, restored, or removed.
     pub(crate) fn acquire(root: &Path, workspace_root: &Path) -> Result<Self> {
-        let path = view_lock_path(&view_dir(root, workspace_root));
+        Self::share(&view_lock_path(&view_dir(root, workspace_root)))
+    }
+
+    /// Take a shared lock on the lock file at `path`, waiting for it.
+    pub(crate) fn share(path: &Path) -> Result<Self> {
         let file =
-            open_view_lock(&path).wrap_err_with(|| format!("could not open {}", path.display()))?;
+            open_view_lock(path).wrap_err_with(|| format!("could not open {}", path.display()))?;
         file.lock_shared()
             .wrap_err_with(|| format!("could not lock {}", path.display()))?;
         Ok(Self { _file: file })
+    }
+
+    /// Whether the lock file this lease holds is still the one at `path`,
+    /// and not one removed from there since it was opened.
+    #[cfg(unix)]
+    pub(crate) fn is_at(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        match (self._file.metadata(), std::fs::metadata(path)) {
+            (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
+            _ => false,
+        }
     }
 }
 
@@ -373,8 +399,13 @@ fn open_view_lock(path: &Path) -> std::io::Result<std::fs::File> {
 /// command is using the view, or that the lock could not be taken for another
 /// reason; either way the view must be left alone.
 fn try_reserve_view(directory: &Path) -> Option<ViewLease> {
-    let path = view_lock_path(directory);
-    let file = match open_view_lock(&path) {
+    try_reserve_lock(&view_lock_path(directory), directory)
+}
+
+/// [`try_reserve_view`] for the lease of `directory` kept in the lock file at
+/// `path`.
+pub(crate) fn try_reserve_lock(path: &Path, directory: &Path) -> Option<ViewLease> {
+    let file = match open_view_lock(path) {
         Ok(file) => file,
         Err(error) => {
             log::warn!(
@@ -404,10 +435,15 @@ fn try_reserve_view(directory: &Path) -> Option<ViewLease> {
 /// at once. A lock that cannot be checked counts as held, as it does for
 /// [`try_reserve_view`], so the preview says what a real run would do.
 fn view_in_use(directory: &Path) -> bool {
+    lock_in_use(&view_lock_path(directory))
+}
+
+/// [`view_in_use`] for the lease kept in the lock file at `path`.
+pub(crate) fn lock_in_use(path: &Path) -> bool {
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(view_lock_path(directory))
+        .open(path)
     {
         Ok(file) => file,
         Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
@@ -714,6 +750,21 @@ fn adopt_existing_with(
             config.target.root.display()
         );
     }
+    // A build with views off recorded this directory as one mbx does not
+    // manage. A collection cleaning it holds Cargo's locks as a build does,
+    // and the directory's lease with them, so asking for the lease waits for
+    // it to finish. A command with views off that is still running a test or
+    // a program from here holds the lease long after Cargo's lock, and the
+    // directory stays where that command expects it. Held alone until the
+    // directory has moved, the lease keeps the next collection out: Cargo's
+    // locks are let go before the rename, and a collection that started then
+    // would remove by a path that has come to lead into the view.
+    let Ok(_plain_lease) = crate::target_plain::lease_alone(&config.target.root, target_dir) else {
+        eyre::bail!(
+            "another command is using {}, so it was not adopted",
+            target_dir.display()
+        );
+    };
     // A build writing here would keep writing at this path after the rename,
     // with nothing at it any more.
     let Some(build_locks) = cargo_locks(target_dir)? else {
@@ -1165,7 +1216,7 @@ fn lock_replaced_view(
 }
 
 /// Acquired locks paired with the profiles they actually protect.
-type CargoLocks = Vec<(PathBuf, fslock::LockFile)>;
+pub(crate) type CargoLocks = Vec<(PathBuf, fslock::LockFile)>;
 
 /// Take every Cargo lock in a target directory, or report that one is held.
 ///
@@ -1180,7 +1231,7 @@ type CargoLocks = Vec<(PathBuf, fslock::LockFile)>;
 /// the output directories Cargo fills a profile with hold thousands of entries
 /// and never a lock, so those are not entered. The same names above a lock
 /// are entered: a custom profile may be called `deps`.
-fn cargo_locks(directory: &Path) -> Result<Option<CargoLocks>> {
+pub(crate) fn cargo_locks(directory: &Path) -> Result<Option<CargoLocks>> {
     let mut pending = vec![(directory.to_path_buf(), 0)];
     let mut locks = Vec::new();
     while let Some((directory, depth)) = pending.pop() {
@@ -1507,7 +1558,9 @@ pub(crate) enum RunningPrograms {
     Spare,
     /// Treat it like any other. A disk short of `gc.min_free_size` outranks
     /// a binary someone started from `target/` by hand: builds failing with
-    /// "No space left on device" is the worse outcome.
+    /// "No space left on device" is the worse outcome. Only views are
+    /// treated so; a target directory mbx does not manage is spared either
+    /// way.
     Ignore,
 }
 
@@ -1522,11 +1575,26 @@ struct Running<'a> {
 
 impl Running<'_> {
     fn holds(&mut self, directory: &Path) -> bool {
-        self.programs == RunningPrograms::Spare
-            && self
-                .scanned
-                .get_or_insert_with(|| crate::target_processes::scan(&views_root(self.root)))
-                .holds(directory)
+        self.programs == RunningPrograms::Spare && self.scanned().holds(directory)
+    }
+
+    /// [`Running::holds`] for a target directory mbx does not manage, asked
+    /// whatever `programs` says. A low-disk collection gives such a
+    /// directory no budget to meet: it takes from it only what the hourly
+    /// collection would, so sparing a program there costs the disk nothing
+    /// but an hour.
+    fn holds_plain(&mut self, directory: &Path) -> bool {
+        self.scanned().holds_directory(directory)
+    }
+
+    /// One walk answers for the views and for the plain target directories.
+    fn scanned(&mut self) -> &crate::target_processes::InUse {
+        self.scanned.get_or_insert_with(|| {
+            crate::target_processes::scan_with(
+                &views_root(self.root),
+                &crate::target_plain::directories(self.root),
+            )
+        })
     }
 }
 
@@ -1596,6 +1664,7 @@ pub(crate) fn collect_by(
     programs: RunningPrograms,
     dry_run: bool,
 ) -> Result<CollectionOutcome> {
+    let now = now_secs();
     collect_with(
         root,
         max_bytes,
@@ -1604,7 +1673,7 @@ pub(crate) fn collect_by(
         precedence,
         programs,
         dry_run,
-        now_secs(),
+        now,
         |_| {},
         |_| {},
         || {},
@@ -1674,6 +1743,18 @@ fn collect_with(
     // that a unit is unused.
     let runs_tracked = (max_bytes.is_some() || prunes_units)
         && crate::target_units::access_times_tracked(&views_root(root));
+    // What a compiler that is gone built goes whether or not the filesystem
+    // says when it was last used, and so does incremental state, which is
+    // dated by its writes. Only the rules that go by a unit's last use need
+    // `runs_tracked`.
+    // Which compilers are installed is asked here and not in a build: it
+    // runs each of them once. What this collection sees for itself decides,
+    // never the record alone, and a preview records nothing.
+    let compilers = if unit_limits.any() {
+        crate::compilers::refresh(root, now, !dry_run)
+    } else {
+        crate::compilers::Compilers::none()
+    };
     for (record_path, directory) in views(root)? {
         total_views += 1;
         let Some(record) = read_view_record(&record_path) else {
@@ -1773,7 +1854,6 @@ fn collect_with(
         && entries.iter().any(|entry| {
             entry.4 && !entry.7 && entry.5 != Standing::Keep && !expired(entry.2, entry.5)
         })
-        && (runs_tracked || early.outdated_dependencies)
     {
         for (record_path, directory, updated, files, live, standing, built, untracked, written) in
             &mut entries
@@ -1797,9 +1877,10 @@ fn collect_with(
             if expired((*built).max(wrote), *standing) {
                 continue;
             }
-            // Without access times there is nothing to judge a target by
-            // until a build records its lockfile, so no lock is taken for it.
-            if !runs_tracked && !crate::target_outdated::recorded(directory) {
+            // With only the lockfile's rule on and no access times, there is
+            // nothing to judge a target by until a build records its
+            // lockfile, so no lock is taken for it.
+            if !runs_tracked && !unit_limits.any() && !crate::target_outdated::recorded(directory) {
                 continue;
             }
             // A program run from `target/` by hand takes no lease, but its
@@ -1881,14 +1962,15 @@ fn collect_with(
                         settled,
                     )
                 });
-            let units = crate::target_units::prune(
+            let units = crate::target_units::prune_by(
                 &profiles,
-                if runs_tracked {
-                    unit_limits
-                } else {
-                    crate::target_units::UnitLimits::default()
+                unit_limits,
+                &compilers,
+                crate::target_units::Scope {
+                    access_times: runs_tracked,
+                    managed: true,
+                    locked: locked.as_ref(),
                 },
-                locked.as_ref(),
                 UNIX_EPOCH + Duration::from_secs(now),
                 dry_run,
                 &mut ledger,
@@ -1906,6 +1988,23 @@ fn collect_with(
             outcome.deleted_files += units.removal.deleted_files;
         }
     }
+    // The target directories mbx does not manage lose their unused units
+    // too. They are never removed whole and count toward no budget.
+    let plain = crate::target_plain::collect(
+        root,
+        unit_limits,
+        &compilers,
+        crate::target_plain::Guards {
+            precedence,
+            running: &mut |directory| running.holds_plain(directory),
+        },
+        UNIX_EPOCH + Duration::from_secs(now),
+        dry_run,
+    );
+    outcome.removed_units += plain.removed_units;
+    outcome.removed_unit_bytes += plain.removal.release.logical;
+    outcome.released_bytes += plain.removal.release.physical;
+    outcome.deleted_files += plain.removal.deleted_files;
     // A budget weighs each view by what removing it would free given the
     // views selected before it, released from a copy of the ledger: a file
     // two views link frees nothing until both are selected, and then counts

@@ -70,6 +70,13 @@ impl Drop for BuildChildGuard {
 mod restored_binaries;
 #[path = "build/semantic_oracle.rs"]
 mod semantic_oracle;
+#[path = "build/shared_state.rs"]
+mod shared_state;
+#[cfg(unix)]
+#[path = "build/store_hardlink.rs"]
+mod store_hardlink;
+#[path = "build/store_reserve.rs"]
+mod store_reserve;
 mod support;
 
 /// Run `command`, failing with the last lines it printed if it has not finished
@@ -1928,9 +1935,12 @@ fn eager_incremental_keeps_non_workspace_dependencies_shared() {
     ));
     std::fs::write(manifest, contents).unwrap();
     generate_lockfile(project.path());
+    // Eager reuse in CI, without carrying state in the cache, which CI
+    // would otherwise turn on.
     let settings = [
         ("GITHUB_ACTIONS", "true"),
         ("MBX_EAGER_INCREMENTAL", "true"),
+        ("MBX_SHARED_INCREMENTAL", "0"),
         ("MBX_INCREMENTAL", "1"),
         ("CARGO_HOME", dependency.path().to_str().unwrap()),
     ];
@@ -2095,6 +2105,9 @@ fn private_marker_failure_stops_the_build_before_compiling_unmarked_outputs() {
         .env("MBX_CACHE_DIR", store.path())
         .env("MBX_GC_AUTO", "0")
         .env("MBX_EAGER_INCREMENTAL", "1")
+        // Private outputs, whatever CI the tests run under: carrying state
+        // in the cache stores them instead of marking them.
+        .env("MBX_SHARED_INCREMENTAL", "0")
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env_remove("CARGO_TARGET_DIR")

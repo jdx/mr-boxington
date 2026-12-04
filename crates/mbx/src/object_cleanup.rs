@@ -179,7 +179,7 @@ fn unit_objects(arguments: &[OsString], working_dir: &Path) -> Option<(PathBuf, 
     let mut split_debuginfo = None;
     for option in crate::unit_graph::codegen_options(arguments) {
         let (name, value) = option.split_once('=').unwrap_or((option, ""));
-        match name {
+        match crate::unit_graph::codegen_option_name(name).as_ref() {
             "extra-filename" => extra_filename = Some(value),
             "split-debuginfo" => split_debuginfo = Some(value),
             "save-temps" if !matches!(value, "n" | "no" | "off" | "false") => return None,

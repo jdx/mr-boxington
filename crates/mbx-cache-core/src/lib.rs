@@ -57,14 +57,17 @@ pub use agent::{
     AgentRequest, AgentResponse, AgentStats, CacheAgent, CompileMetadata, CompilerStats,
     FileDigestCache, FileDigestResolution, FileDigestScope, FileIdentity, FileObjectIdentity,
     FileSnapshot, HitSourceStats, IncrementalState, NoFileDigestCache, PinnedFile, PinnedState,
-    RecordedFileDigest, RestoreStats, ValidatedFileDigest, WrapperSpan, WrapperTiming, digest_file,
-    digest_file_validated, is_task_identity, merge_task_action_predictions, task_manifest_actions,
+    RecordedFileDigest, RestoreStats, SharedStateMetrics, TASK_MANIFEST_GENERATION,
+    ValidatedFileDigest, WrapperSpan, WrapperTiming, digest_file, digest_file_validated,
+    generation_task_identity, is_task_identity, merge_task_action_predictions,
+    task_manifest_actions,
 };
 pub use client::BlockingAgentClient;
 pub use imds::{InstanceRoleCredentials, TemporaryCredentials};
 pub use local::{
     ACTION_CONFLICT_MESSAGE, ActionStoreOutcome, CapturedOutput, LocalActionCache, LocalCas,
-    USE_REFRESH, read_untouched, record_file_use,
+    STORE_SPACE_REFUSED_MESSAGE, SpaceReserve, StoreSpaceRefused, USE_REFRESH, read_untouched,
+    record_file_use,
 };
 pub use mbx_cache_protocol::{
     ACTION_PROMISE_MEDIA_TYPE, ACTION_RESULT_BATCH_MEDIA_TYPE, ACTION_RESULT_MEDIA_TYPE,
@@ -93,6 +96,62 @@ use remote_s3::S3RemoteCache;
 pub use remote_s3::{S3ConditionalWrites, S3RemoteCacheConfig};
 pub use shared_file::{clone_or_copy, open_shared_lock, shared_tempfile_builder};
 pub use sigv4::S3Credentials;
+
+/// The directory, at the root of a result's output tree, holding the record
+/// of the incremental state the compile finished with.
+///
+/// It holds one file, [`INCREMENTAL_STATE_RECORD`]: where and by what the
+/// state was recorded, and the digest of the packed state. The packed state
+/// is an ordinary stored object that no tree names, so a result's tree is
+/// complete whether or not its packed state is present, and a store or
+/// remote that lacks it still serves the result.
+///
+/// The directory is not an output. Prefetch and a hit fetch it like any other
+/// part of the tree, but restoring a result never writes it into the target
+/// directory. The leading dot keeps it from colliding with anything a
+/// compiler names, and an output tree lists compiler outputs as files, never
+/// as directories.
+pub const INCREMENTAL_STATE_DIRECTORY: &str = ".mbx-incremental-state";
+
+/// The one file in [`INCREMENTAL_STATE_DIRECTORY`].
+pub const INCREMENTAL_STATE_RECORD: &str = "state.json";
+
+/// Whether a child of the directory at `parent` is left out of what a
+/// restore writes: [`INCREMENTAL_STATE_DIRECTORY`] at the root of an output
+/// tree.
+pub fn is_incremental_state_entry(parent_is_output_root: bool, child: &CacheDirectoryNode) -> bool {
+    parent_is_output_root && child.name == INCREMENTAL_STATE_DIRECTORY
+}
+
+/// The packed incremental state named by the state record in an output tree
+/// rooted at `root`, read through `read`.
+///
+/// This decides which object, besides a result's tree, belongs with the
+/// result: stores walking what a result reaches add it when they hold it and
+/// skip it otherwise. Anything missing or unreadable along the way, and a
+/// record naming no packed state, gives `None`.
+pub fn incremental_state_object(
+    root: &CacheDirectory,
+    mut read: impl FnMut(&CacheDigest) -> Option<Vec<u8>>,
+) -> Option<CacheDigest> {
+    #[derive(Deserialize)]
+    struct Record {
+        #[serde(default)]
+        packed_state: Option<CacheDigest>,
+    }
+    let child = root
+        .directories
+        .iter()
+        .find(|child| child.name == INCREMENTAL_STATE_DIRECTORY)?;
+    let directory: CacheDirectory = serde_json::from_slice(&read(&child.digest)?).ok()?;
+    let record = directory
+        .files
+        .iter()
+        .find(|file| file.name == INCREMENTAL_STATE_RECORD)?;
+    serde_json::from_slice::<Record>(&read(&record.digest)?)
+        .ok()?
+        .packed_state
+}
 /// Cap the JSON bodies a remote cache can hand back. Blob downloads are bounded
 /// by the size their digest promises, but action results and manifests carry no
 /// such claim, so without an explicit ceiling a hostile or broken server can

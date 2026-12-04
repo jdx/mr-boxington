@@ -1131,6 +1131,9 @@ fn extend_result_closure(
                 nodes.push(child.digest);
             }
         }
+        if let Some(state) = stored_state_object(cas, root) {
+            require_object(cas, closure, &state)?;
+        }
     }
     Ok(())
 }
@@ -1843,6 +1846,9 @@ impl Reachability {
                     };
                     paths.extend(named.iter().copied());
                     pending.extend(children.iter().cloned());
+                }
+                if let Some(state) = stored_state_object(&self.cas, output_root) {
+                    self.push_digest(&mut paths, &state);
                 }
             }
         }
@@ -3111,6 +3117,9 @@ fn rooted_action_objects(
         if let Some(output_root) = &result.output_root {
             root_digest(&cas, &mut rooted, output_root);
             root_tree(&cas, output_root, &mut rooted, &mut visited);
+            if let Some(state) = stored_state_object(&cas, output_root) {
+                root_digest(&cas, &mut rooted, &state);
+            }
         }
     }
     rooted
@@ -3151,6 +3160,22 @@ fn root_tree(
 fn read_rustc_metadata(cas: &LocalCas, digest: &CacheDigest) -> Option<RustcMetadata> {
     let bytes = std::fs::read(cas.path_for(digest).ok()?).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+/// The packed incremental state that belongs with a result whose output tree
+/// is rooted at `output_root`, when this store holds it.
+///
+/// Every walk of what a result reaches -- export and import, the per-workspace
+/// size index, and the roots that protect live checkouts from collection --
+/// adds this object and nothing else beyond the tree. No tree names it, so a
+/// store without it still holds a complete result; the walks skip it then.
+fn stored_state_object(cas: &LocalCas, output_root: &CacheDigest) -> Option<CacheDigest> {
+    let root = read_directory(cas, output_root)?;
+    let state = mbx_cache_core::incremental_state_object(&root, |digest| {
+        std::fs::read(cas.path_for(digest).ok()?).ok()
+    })?;
+    let length = std::fs::metadata(cas.path_for(&state).ok()?).ok()?.len();
+    (length == state.size).then_some(state)
 }
 
 fn read_directory(cas: &LocalCas, digest: &CacheDigest) -> Option<CacheDirectory> {

@@ -42,6 +42,23 @@ pub struct AgentStats {
     /// result, and a summary that reports only one of those is wrong about the
     /// other.
     pub incremental_compilations: u64,
+    /// Compilations that started from incremental state fetched with an
+    /// earlier cached result.
+    pub shared_state_restored_compilations: u64,
+    /// Packed incremental state read from the local store or downloaded.
+    pub shared_state_fetched_bytes: u64,
+    /// Cumulative time spent fetching packed incremental state.
+    pub shared_state_fetch_duration_ns: u64,
+    /// Incremental state files unpacked into units, before compression.
+    pub shared_state_unpacked_bytes: u64,
+    /// Cumulative time spent unpacking incremental state.
+    pub shared_state_unpack_duration_ns: u64,
+    /// Units whose incremental state was packed and stored with their result.
+    pub shared_state_packed_units: u64,
+    /// Packed incremental state stored with results, after compression.
+    pub shared_state_packed_bytes: u64,
+    /// Cumulative time spent packing incremental state.
+    pub shared_state_pack_duration_ns: u64,
     /// Number of newly stored content-addressed objects.
     pub stores: u64,
     /// Total size of newly stored objects.

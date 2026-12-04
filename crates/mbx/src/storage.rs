@@ -24,6 +24,12 @@ pub(crate) fn require_local(path: &Path, role: &str, setting: &str) -> Result<()
     require_local_with(path, role, setting, is_nfs)
 }
 
+/// Whether `path` is known to be on a filesystem Cargo locks its build
+/// directory on. One that cannot be identified is not.
+pub(crate) fn is_local(path: &Path) -> bool {
+    is_nfs(path).is_ok_and(|nfs| !nfs)
+}
+
 fn require_local_with(
     path: &Path,
     role: &str,

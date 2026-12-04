@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -38,7 +38,7 @@ pub use file_digest::{
     digest_file_validated,
 };
 pub use manifest::{
-    is_task_identity, task_manifest_actions,
+    TASK_MANIFEST_GENERATION, generation_task_identity, is_task_identity, task_manifest_actions,
     update_task_predictions_in_order as merge_task_action_predictions,
 };
 use manifest::{
@@ -51,7 +51,7 @@ use wire::MAX_REQUEST_BYTES;
 pub use wire::{
     AGENT_PROTOCOL_VERSION, ActionDiagnostic, AgentEvent, AgentEventObserver, AgentRequest,
     AgentResponse, CompileMetadata, IncrementalState, PinnedFile, PinnedState, RestoreStats,
-    WrapperSpan, WrapperTiming,
+    SharedStateMetrics, WrapperSpan, WrapperTiming,
 };
 
 const MAX_EXECUTABLE_IDENTITIES: usize = 64;
@@ -177,6 +177,14 @@ struct AtomicAgentStats {
     lookups: AtomicU64,
     unconsulted: AtomicU64,
     incremental_compilations: AtomicU64,
+    shared_state_restored_compilations: AtomicU64,
+    shared_state_fetched_bytes: AtomicU64,
+    shared_state_fetch_duration_ns: AtomicU64,
+    shared_state_unpacked_bytes: AtomicU64,
+    shared_state_unpack_duration_ns: AtomicU64,
+    shared_state_packed_units: AtomicU64,
+    shared_state_packed_bytes: AtomicU64,
+    shared_state_pack_duration_ns: AtomicU64,
     hits: AtomicU64,
     stores: AtomicU64,
     stored_bytes: AtomicU64,
@@ -378,6 +386,9 @@ pub struct CacheAgent {
     manifest_write_lock: Arc<Mutex<()>>,
     remote: Option<Arc<RemoteCacheClient>>,
     remote_mode: RemoteCacheMode,
+    /// The generation of remote task manifests this session publishes to;
+    /// every earlier one is read as well. See [`TASK_MANIFEST_GENERATION`].
+    remote_manifest_generation: u32,
     remote_staging_dir: Arc<PathBuf>,
     remote_download_limit: u64,
     remote_download_bytes: Arc<AtomicU64>,
@@ -400,6 +411,9 @@ pub struct CacheAgent {
     /// of each key: a fatal reason must still be surfaced after the same text
     /// appeared as a warning.
     diagnostics: Arc<Mutex<BTreeSet<(DiagnosticLevel, String)>>>,
+    /// Whether this session has said the store skipped a result for want of
+    /// space; it is said once however many results that skips.
+    space_refusal_reported: Arc<AtomicBool>,
     /// Digests of files shims hashed or wrote this session, keyed by scope and
     /// path, each entry standing while its recorded identity matches the disk.
     file_digests: Arc<Mutex<BTreeMap<(FileDigestScope, PathBuf), RecordedFileDigest>>>,
@@ -1018,6 +1032,7 @@ impl CacheAgent {
             manifest_write_lock: Arc::new(Mutex::new(())),
             remote,
             remote_mode,
+            remote_manifest_generation: TASK_MANIFEST_GENERATION,
             remote_staging_dir: Arc::new(remote_staging_dir),
             remote_download_limit,
             remote_download_bytes: Arc::new(AtomicU64::new(0)),
@@ -1029,6 +1044,7 @@ impl CacheAgent {
             prefetch_transfers: Arc::new(tokio::sync::Semaphore::new(MAX_PREFETCH_TRANSFERS)),
             prefetch_tasks: Arc::new(Mutex::new(Vec::new())),
             diagnostics: Arc::new(Mutex::new(BTreeSet::new())),
+            space_refusal_reported: Arc::default(),
             file_digests: Arc::new(Mutex::new(BTreeMap::new())),
             file_digest_locks: Arc::new(Mutex::new(BTreeMap::new())),
             file_digest_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FILE_DIGESTS)),
@@ -1041,10 +1057,30 @@ impl CacheAgent {
         }
     }
 
+    /// Address remote task manifests as a client of `generation` would.
+    ///
+    /// Generation 1 is how releases that predate generations read and write
+    /// them, which is what most remote tests were written against.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_remote_manifest_generation(mut self, generation: u32) -> Self {
+        self.remote_manifest_generation = generation;
+        self
+    }
+
     /// Report each accounted cache decision to `observer` as it happens.
     #[must_use]
     pub fn with_observer(mut self, observer: Arc<dyn AgentEventObserver>) -> Self {
         self.observer = Some(observer);
+        self
+    }
+
+    /// Keep `reserve` free on the store's disk: an object that would need
+    /// space of its own past it is not stored, the build goes on without it,
+    /// and the session warns once. See [`crate::SpaceReserve`].
+    #[must_use]
+    pub fn with_space_reserve(mut self, reserve: crate::SpaceReserve) -> Self {
+        self.cas = self.cas.with_space_reserve(reserve);
         self
     }
 
@@ -1271,16 +1307,22 @@ impl CacheAgent {
         }
         let (remote_manifest, mut remote_etag, mut remote_predictions, remote_missing) =
             if self.remote.is_some() && self.remote_mode.reads() {
-                match self.get_remote_task_manifest(task).await {
-                    Ok(Some((manifest, etag))) => {
-                        let predictions = manifest
-                            .predictions
+                match self.get_remote_task_manifests(task).await {
+                    // Predictions read from an older generation are as
+                    // published as this generation's: they were recorded in
+                    // the same namespace after their results were uploaded.
+                    // Only this generation's tag conditions the publication,
+                    // and without one this generation is still to be written.
+                    Ok((current, combined)) => {
+                        let etag = current.map(|(_, etag)| etag);
+                        let missing = etag.is_none();
+                        let predictions = combined
                             .iter()
+                            .flat_map(|manifest| manifest.predictions.iter())
                             .map(|prediction| (prediction.invocation.clone(), prediction.clone()))
                             .collect();
-                        (Some(manifest), Some(etag), Some(predictions), false)
+                        (combined, etag, Some(predictions), missing)
                     }
-                    Ok(None) => (None, None, Some(BTreeMap::new()), true),
                     Err(error) => {
                         if strict {
                             return Err(error).wrap_err_with(|| {
@@ -1456,8 +1498,8 @@ impl CacheAgent {
             let mut found = self.load_task_manifest(&identity)?;
             let mut provenance = None;
             if self.remote_mode.reads() && (found.is_some() || named) {
-                match self.get_remote_task_manifest(&identity).await {
-                    Ok(Some((remote, _))) => {
+                match self.get_remote_task_manifests(&identity).await {
+                    Ok((_, Some(remote))) => {
                         provenance = Some(
                             remote
                                 .predictions
@@ -1471,7 +1513,7 @@ impl CacheAgent {
                             found = Some(remote);
                         }
                     }
-                    Ok(None) => provenance = Some(BTreeMap::new()),
+                    Ok((_, None)) => provenance = Some(BTreeMap::new()),
                     Err(error) => {
                         // A local fallback is already useful without remote
                         // provenance. Keep that baseline with unknown
@@ -1631,13 +1673,29 @@ impl CacheAgent {
         // and provenance baseline. The conditional update path may read the
         // same metadata after a conflict, so doing it up front does not weaken
         // the mode's promise not to satisfy build lookups from the remote.
+        //
+        // Older generations count as remote knowledge too. A value a released
+        // client recorded only there must neither be mistaken for a missing
+        // fallback nor be hidden behind a stale local value published to this
+        // generation, which readers prefer.
+        let mut older_generation_only = BTreeSet::new();
         let write_only_remote = if write_only {
-            match self.get_remote_task_manifest(&task).await {
-                Ok(Some((manifest, etag))) => {
-                    let remote_predictions: BTreeMap<_, _> = manifest
-                        .predictions
+            match self.get_remote_task_manifests(&task).await {
+                Ok((current, combined)) => {
+                    let remote_predictions: BTreeMap<_, _> = combined
                         .iter()
+                        .flat_map(|manifest| manifest.predictions.iter())
                         .map(|prediction| (prediction.invocation.clone(), prediction.clone()))
+                        .collect();
+                    let own: BTreeSet<_> = current
+                        .iter()
+                        .flat_map(|(manifest, _)| manifest.predictions.iter())
+                        .map(|prediction| prediction.invocation.clone())
+                        .collect();
+                    older_generation_only = remote_predictions
+                        .keys()
+                        .filter(|invocation| !own.contains(*invocation))
+                        .cloned()
                         .collect();
                     let has_missing_fallback = state
                         .predictions
@@ -1648,23 +1706,22 @@ impl CacheAgent {
                     } else {
                         Some(remote_predictions)
                     };
-                    state.remote_etag = Some(etag);
-                    state.remote_manifest = Some(manifest.clone());
                     // Same-valued or conflicting remote entries already cover
                     // this unknown-provenance baseline. Missing invocations do
                     // not: publish those as fallbacks without letting a stale
                     // local value overwrite a value the remote already knows.
                     state.remote_publication_needed = has_missing_fallback;
-                    Some(manifest)
-                }
-                Ok(None) => {
-                    state.remote_predictions = if state.predictions.is_empty() {
-                        Some(BTreeMap::new())
-                    } else {
-                        None
-                    };
-                    state.remote_publication_needed = !state.predictions.is_empty();
-                    None
+                    // The publication base and its precondition are this
+                    // generation's alone: merging into the combined view would
+                    // copy older generations' entries into this one.
+                    match current {
+                        Some((manifest, etag)) => {
+                            state.remote_etag = Some(etag);
+                            state.remote_manifest = Some(manifest.clone());
+                            Some(manifest)
+                        }
+                        None => None,
+                    }
                 }
                 Err(error) => {
                     state.remote_predictions = None;
@@ -1798,7 +1855,7 @@ impl CacheAgent {
                 .iter()
                 .map(|prediction| (prediction.invocation.clone(), prediction))
                 .collect();
-            let (required, fallbacks) = remote_publication_precedence(
+            let (required, mut fallbacks) = remote_publication_precedence(
                 &state,
                 &completed,
                 &concurrent_updates,
@@ -1806,6 +1863,16 @@ impl CacheAgent {
                 &published,
                 &withheld,
             );
+            if !older_generation_only.is_empty() {
+                // Only an older generation knows these. This generation's
+                // base lacks them, so a merge would take the local value
+                // unopposed; publish one only when this run owns it.
+                manifest.predictions.retain(|prediction| {
+                    required.contains(&prediction.invocation)
+                        || !older_generation_only.contains(&prediction.invocation)
+                });
+                fallbacks.retain(|invocation| !older_generation_only.contains(invocation));
+            }
             let publication_base = write_only_remote.or(state.remote_manifest);
             if let Some(remote) = publication_base {
                 manifest = merge_task_manifests(&task, remote, manifest, &required, &fallbacks)?;
@@ -1916,19 +1983,129 @@ impl CacheAgent {
         Ok(())
     }
 
+    /// Read this session's generation of the remote manifest for `task`.
+    ///
+    /// The manifest comes back under `task` whichever identity addresses it
+    /// on the remote, so callers merge it with the local one directly.
     async fn get_remote_task_manifest(
         &self,
         task: &str,
     ) -> Result<Option<(TaskActionManifest, String)>> {
+        self.get_remote_task_manifest_generation(task, self.remote_manifest_generation)
+            .await
+    }
+
+    async fn get_remote_task_manifest_generation(
+        &self,
+        task: &str,
+        generation: u32,
+    ) -> Result<Option<(TaskActionManifest, String)>> {
         let Some(remote) = &self.remote else {
             return Ok(None);
         };
-        let (_, selector) = Self::task_manifest_selector(task)?;
+        let addressed = generation_task_identity(task, generation)?;
+        let (_, selector) = Self::task_manifest_selector(&addressed)?;
         let _permit = self.remote_transfers.acquire().await?;
         Self::fetch_remote_task_manifest(&self.stats, remote, &selector, |bytes| {
-            self.parse_task_manifest(task, bytes, true)
+            self.parse_remote_task_manifest(task, &addressed, bytes)
         })
         .await
+    }
+
+    /// Parse a remote manifest stored under `addressed` and return it under
+    /// `task`.
+    fn parse_remote_task_manifest(
+        &self,
+        task: &str,
+        addressed: &str,
+        bytes: &[u8],
+    ) -> Result<TaskActionManifest> {
+        let mut manifest = self.parse_task_manifest(addressed, bytes, true)?;
+        manifest.task = task.to_owned();
+        Ok(manifest)
+    }
+
+    /// Read the remote manifest for `task` together with what clients of
+    /// earlier generations recorded for it.
+    ///
+    /// The first value is this session's own generation, which alone sets the
+    /// precondition for publishing. The second adds the predictions older
+    /// generations hold for invocations it lacks, behind its own so they are
+    /// the first retired, and is what the session starts from. A newer
+    /// client can read every older payload, so nothing older clients recorded
+    /// is lost to it, and it never writes to their manifests. An older
+    /// generation that cannot be read only costs its predictions.
+    async fn get_remote_task_manifests(
+        &self,
+        task: &str,
+    ) -> Result<(
+        Option<(TaskActionManifest, String)>,
+        Option<TaskActionManifest>,
+    )> {
+        let older = async {
+            let mut manifests = Vec::new();
+            for generation in (1..self.remote_manifest_generation).rev() {
+                match self
+                    .get_remote_task_manifest_generation(task, generation)
+                    .await
+                {
+                    Ok(Some((manifest, _))) => manifests.push(manifest),
+                    Ok(None) => {}
+                    Err(error) => {
+                        if self.note_remote_failure(&error) {
+                            warn!(
+                                "remote task action manifest lookup failed for generation {generation} of {task}: {error}"
+                            );
+                        }
+                    }
+                }
+            }
+            manifests
+        };
+        let (current, older) =
+            futures_util::future::join(self.get_remote_task_manifest(task), older).await;
+        let current = current?;
+        let mut combined = current.as_ref().map(|(manifest, _)| manifest.clone());
+        for manifest in older {
+            combined = Some(match combined {
+                None => manifest,
+                Some(newer) => {
+                    let required = newer
+                        .predictions
+                        .iter()
+                        .map(|prediction| prediction.invocation.clone())
+                        .collect();
+                    match merge_task_manifests(
+                        task,
+                        manifest,
+                        newer.clone(),
+                        &required,
+                        &BTreeSet::new(),
+                    ) {
+                        Ok(merged) => merged,
+                        Err(error) => {
+                            debug!("older task action manifest for {task} was not merged: {error}");
+                            newer
+                        }
+                    }
+                }
+            });
+        }
+        Ok((current, combined))
+    }
+
+    /// The canonical bytes of `manifest` as stored under this session's
+    /// generation of its task.
+    fn remote_task_manifest_bytes(
+        manifest: &TaskActionManifest,
+        addressed: &str,
+    ) -> Result<Vec<u8>> {
+        if manifest.task == addressed {
+            return canonical_json(manifest);
+        }
+        let mut manifest = manifest.clone();
+        manifest.task = addressed.to_owned();
+        canonical_json(&manifest)
     }
 
     /// Read a task manifest without taking a transfer permit; the caller holds one.
@@ -1960,7 +2137,8 @@ impl CacheAgent {
         let Some(remote) = &self.remote else {
             return Ok(manifest);
         };
-        let (_, selector) = Self::task_manifest_selector(task)?;
+        let addressed = generation_task_identity(task, self.remote_manifest_generation)?;
+        let (_, selector) = Self::task_manifest_selector(&addressed)?;
         // Without a condition a write replaces whatever is there, so the merge
         // has to happen against the newest manifest, read immediately before
         // the write, not the one this build started from. That leaves a race
@@ -1978,7 +2156,7 @@ impl CacheAgent {
                             &self.stats,
                             remote,
                             &selector,
-                            |bytes| self.parse_task_manifest(task, bytes, true),
+                            |bytes| self.parse_remote_task_manifest(task, &addressed, bytes),
                         )
                         .await?;
                         let mut manifest = current.lock().unwrap();
@@ -1991,12 +2169,12 @@ impl CacheAgent {
                                 fallbacks,
                             )?;
                         }
-                        canonical_json(&*manifest)
+                        Self::remote_task_manifest_bytes(&manifest, &addressed)
                     })
                     .await?;
                 return Ok(current.into_inner().unwrap());
             }
-            let bytes = canonical_json(&manifest)?;
+            let bytes = Self::remote_task_manifest_bytes(&manifest, &addressed)?;
             let outcome = {
                 let _permit = self.remote_transfers.acquire().await?;
                 remote
@@ -2028,6 +2206,32 @@ impl CacheAgent {
             lookups: self.stats.lookups.load(Ordering::Relaxed),
             unconsulted: self.stats.unconsulted.load(Ordering::Relaxed),
             incremental_compilations: self.stats.incremental_compilations.load(Ordering::Relaxed),
+            shared_state_restored_compilations: self
+                .stats
+                .shared_state_restored_compilations
+                .load(Ordering::Relaxed),
+            shared_state_fetched_bytes: self
+                .stats
+                .shared_state_fetched_bytes
+                .load(Ordering::Relaxed),
+            shared_state_fetch_duration_ns: self
+                .stats
+                .shared_state_fetch_duration_ns
+                .load(Ordering::Relaxed),
+            shared_state_unpacked_bytes: self
+                .stats
+                .shared_state_unpacked_bytes
+                .load(Ordering::Relaxed),
+            shared_state_unpack_duration_ns: self
+                .stats
+                .shared_state_unpack_duration_ns
+                .load(Ordering::Relaxed),
+            shared_state_packed_units: self.stats.shared_state_packed_units.load(Ordering::Relaxed),
+            shared_state_packed_bytes: self.stats.shared_state_packed_bytes.load(Ordering::Relaxed),
+            shared_state_pack_duration_ns: self
+                .stats
+                .shared_state_pack_duration_ns
+                .load(Ordering::Relaxed),
             hits: self.stats.hits.load(Ordering::Relaxed),
             stores: self.stats.stores.load(Ordering::Relaxed),
             stored_bytes: self.stats.stored_bytes.load(Ordering::Relaxed),
@@ -2188,9 +2392,11 @@ impl CacheAgent {
                 .map(|()| AgentResponse::TaskCommitted),
             AgentRequest::FindBlob { digest } => self.find_blob(&digest).await,
             AgentRequest::FindBlobs { digests } => self.find_blobs(digests).await,
-            AgentRequest::StoreBlob { digest, source } => {
-                self.store_blob(&digest, &source, connection).await
-            }
+            AgentRequest::StoreBlob {
+                digest,
+                source,
+                link,
+            } => self.store_blob(&digest, &source, link, connection).await,
             // Not counted here: a lookup is counted with the outcome it ends
             // in. One compilation can read several results -- a second
             // candidate key, a flight it waited on, an existing result after
@@ -2485,6 +2691,7 @@ impl CacheAgent {
         &self,
         digest: &CacheDigest,
         source: &Path,
+        link: bool,
         connection: &mut ConnectionUploads,
     ) -> Result<AgentResponse> {
         let path = {
@@ -2494,7 +2701,12 @@ impl CacheAgent {
                 path
             } else {
                 let timer = AtomicDurationTimer::start(&self.stats.local_cas_write_duration_ns);
-                let path = self.cas.store_file(digest, source)?;
+                let stored = if link {
+                    self.cas.store_compiler_output(digest, source)
+                } else {
+                    self.cas.store_file(digest, source)
+                };
+                let path = stored.inspect_err(|error| self.report_space_refusal(error))?;
                 drop(timer);
                 self.remember_verified_blob(digest, &path);
                 self.stats.stores.fetch_add(1, Ordering::Relaxed);
@@ -2510,6 +2722,28 @@ impl CacheAgent {
             uploads.queue_blob(digest, path.clone(), connection);
         }
         Ok(AgentResponse::Stored { path })
+    }
+
+    /// Warn the first time this session's store refuses an object to keep
+    /// its free-space reserve. Later refusals say nothing: the first one
+    /// already told the user every result after it may go unstored.
+    fn report_space_refusal(&self, error: &eyre::Report) {
+        let Some(refused) = error.downcast_ref::<crate::StoreSpaceRefused>() else {
+            return;
+        };
+        if self.space_refusal_reported.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let gib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let message = format!(
+            "the cache disk is nearly full: {:.1} GiB free at {}, and storing more would leave less than the {:.1} GiB reserve; the build goes on, but results it compiles from here are not cached. Free space or run `mbx gc`, or lower `gc.store_reserve_size` (MBX_GC_STORE_RESERVE_SIZE)",
+            gib(refused.available),
+            refused.directory.display(),
+            gib(refused.reserve),
+        );
+        if let Err(error) = self.record_diagnostic(DiagnosticLevel::Warning, message) {
+            debug!("the store's space warning was not shown: {error:#}");
+        }
     }
 
     fn find_verified_blob(&self, digest: &CacheDigest) -> Result<Option<PathBuf>> {
@@ -2920,6 +3154,12 @@ impl CacheAgent {
         if matches!(outcome, "miss" | "verification") {
             self.stats.lookups.fetch_add(1, Ordering::Relaxed);
         }
+        if let Some(shared) = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.shared_state.as_ref())
+        {
+            self.record_shared_state(shared);
+        }
         let mut compiler = self.stats.compiler.lock().unwrap();
         let stats = compiler.entry(outcome.to_string()).or_default();
         stats.invocations = stats.invocations.saturating_add(1);
@@ -2950,6 +3190,30 @@ impl CacheAgent {
         };
         self.emit_action(diagnostic, action);
         Ok(AgentResponse::CompilerInvocationRecorded)
+    }
+
+    fn record_shared_state(&self, shared: &SharedStateMetrics) {
+        let stats = &self.stats;
+        if shared.restored {
+            stats
+                .shared_state_restored_compilations
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if shared.packed_bytes > 0 {
+            stats
+                .shared_state_packed_units
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        for (counter, value) in [
+            (&stats.shared_state_fetched_bytes, shared.fetched_bytes),
+            (&stats.shared_state_fetch_duration_ns, shared.fetch_ns),
+            (&stats.shared_state_unpacked_bytes, shared.unpacked_bytes),
+            (&stats.shared_state_unpack_duration_ns, shared.unpack_ns),
+            (&stats.shared_state_packed_bytes, shared.packed_bytes),
+            (&stats.shared_state_pack_duration_ns, shared.pack_ns),
+        ] {
+            atomic_saturating_add(counter, value);
+        }
     }
 
     fn record_materialization(&self, restore: RestoreStats) {

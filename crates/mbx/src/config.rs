@@ -19,6 +19,9 @@ const DEFAULT_HTTP_READ_STALL_BUDGET: Duration = Duration::from_secs(90);
 const DEFAULT_HTTP_WRITE_STALL_BUDGET: Duration = Duration::from_secs(30);
 const DEFAULT_HTTP_RETRIES: i64 = 3;
 const DEFAULT_GC_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Free space a store write leaves on the cache disk unless `gc.store_reserve_size`
+/// says otherwise.
+const DEFAULT_STORE_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 /// How long a managed target directory may sit unused before collection.
 const DEFAULT_TARGET_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// How many builds of each executable a managed target keeps.
@@ -201,6 +204,35 @@ pub(crate) struct RawConfig {
     /// environment variable wins.
     #[usage(env = "MBX_EAGER_INCREMENTAL", default = false)]
     eager_incremental: bool,
+    /// Carry workspace crates' incremental state inside cached results.
+    ///
+    /// On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or
+    /// `yes`) and off elsewhere; `true` turns it on anywhere and `false` off
+    /// anywhere. It turns on `eager_incremental`, with the same limits, and
+    /// changes what an eligible crate stores: the result of compiling it
+    /// with private state is stored under a key of its own, with the
+    /// finished incremental session attached. A later build at the same
+    /// workspace path that misses fetches the state of the previous result
+    /// and compiles from it. A hit restores the outputs only, and the state is
+    /// never downloaded unless a compile needs it. State recorded at another
+    /// workspace path is not used. A state that cannot be used never fails the
+    /// build. Off under `MBX_VERIFY`. This may also be set in workspace
+    /// `.mbx.toml`; the environment variable wins.
+    #[usage(env = "MBX_SHARED_INCREMENTAL")]
+    shared_incremental: Option<bool>,
+    /// Read the parts of the compiler a build uses into memory in the background.
+    ///
+    /// On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or
+    /// `yes`) and off elsewhere; `true` turns it on anywhere and `false` off
+    /// anywhere. Linux only. At the start of a build, mbx reads the parts of
+    /// the Rust toolchain that earlier builds with the same toolchain used,
+    /// so the compiler does not wait on the disk for them. The first build
+    /// with a toolchain records which parts it used, under `cache_dir`. It
+    /// reads nothing when those parts are already in memory or memory is
+    /// short, and it never fails the build. With a remote cache, storing a
+    /// new record there is given at most three seconds after the build.
+    #[usage(env = "MBX_COMPILER_WARM")]
+    compiler_warm: Option<bool>,
     /// Use private incremental state for crates whose sources keep changing.
     ///
     /// A workspace crate qualifies on its first source edit; any other crate
@@ -269,6 +301,37 @@ pub(crate) struct RawConfig {
     /// always restored as writable files of their own.
     #[usage(env = "MBX_RESTORE_HARDLINK", default = true)]
     restore_hardlink: bool,
+    /// Store compiler outputs by hard link when the filesystem cannot clone them.
+    ///
+    /// On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or
+    /// `yes`) and off elsewhere; `true` turns it on anywhere and `false` off
+    /// anywhere. Unix only. Filesystems with clone support (APFS, Btrfs, XFS
+    /// with reflink, ZFS) are unaffected: they clone either way. On others,
+    /// ext4 above all, mbx otherwise copies every fresh output into the
+    /// cache, so the target directory and the cache each hold the bytes once.
+    /// With this on, the cached file and the output in the target directory
+    /// are one file on disk, so a cold build takes about half the space.
+    ///
+    /// Off on a developer machine because of what that shared file costs.
+    /// Every freshly compiled output it links becomes read-only. mbx unlinks it before
+    /// a compiler rewrites it, but Cargo run without mbx in the same target
+    /// directory can fail with `output file ... is not writeable`. And when
+    /// another checkout restores the same output by hard link
+    /// (`restore_hardlink`), mbx sets the file's modification time to the
+    /// time of that restore, which changes it in the first checkout too, and
+    /// Cargo there rebuilds what depends on it. On a fresh CI runner neither
+    /// happens, and disk space is what runs out.
+    ///
+    /// Only rustc outputs that nobody addresses by path are linked: libraries
+    /// and metadata (`.rlib`, `.rmeta`), proc macros, build-script
+    /// executables, and test and bench harnesses. The binaries, examples, and
+    /// `cdylib` libraries a build ships, which Cargo places at
+    /// `target/<profile>/`, are always copied and stay writable, so a job can
+    /// strip, patch, or sign them in place; so are build-script and C/C++
+    /// outputs, documentation, files mbx writes itself, and any output whose
+    /// file has another name already or belongs to another user.
+    #[usage(env = "MBX_STORE_HARDLINK")]
+    store_hardlink: Option<bool>,
     /// Cache executions of build scripts using Cargo's freshness inputs.
     ///
     /// This may also be set in workspace `.mbx.toml`; the environment
@@ -612,12 +675,12 @@ struct RawTarget {
         default_note = "10% of the target disk, from 10 GiB to 100 GiB; shared budget when `gc.max_total_size` is set"
     )]
     max_size: Option<String>,
-    /// Collect managed targets, and build units inside them, unused this long,
-    /// or `"none"`.
+    /// Collect managed targets, and build units and incremental state in any
+    /// target directory mbx builds into, unused this long, or `"none"`.
     #[usage(env = "MBX_TARGET_MAX_AGE", default = "30d", ty = "duration")]
     max_age: String,
-    /// Builds of each test binary, example, benchmark, and program a managed
-    /// target keeps, or `"none"`.
+    /// Builds of each test binary, example, benchmark, and program a target
+    /// directory keeps, or `"none"`.
     ///
     /// A change to a package's features, profile, or dependencies links these
     /// again under a new hash and leaves the previous build behind. Collection keeps this many of the most
@@ -642,6 +705,11 @@ struct RawTarget {
     /// directory. When `target.evict_first` also matches a checkout, the entry
     /// that reaches deeper into its path wins, and a tie keeps it. A kept
     /// target is still collected once its checkout is deleted.
+    ///
+    /// A target directory mbx does not manage, such as one `CARGO_TARGET_DIR`
+    /// names, is never removed, and loses no build units or incremental state
+    /// while an entry matches a checkout that builds into it or the directory
+    /// itself.
     #[usage(env = "MBX_TARGET_KEEP", parse = "list_by_comma")]
     keep: Option<Vec<String>>,
     /// Checkouts whose managed targets are collected first when over budget.
@@ -732,6 +800,21 @@ struct RawGc {
         default_note = "10% of each disk, from 5 GiB to 50 GiB"
     )]
     min_free_size: Option<String>,
+    /// Free space a build leaves on the cache disk when it stores results, or
+    /// `"none"`.
+    ///
+    /// A result whose copy into the store would leave less free space than
+    /// this is not stored; the build goes on and warns once. On a filesystem
+    /// that clones (APFS, Btrfs), a clone counts as a copy. The exception is a
+    /// compiler output that `store_hardlink` lets the store link or clone: it
+    /// shares its bytes with the target directory, takes no space of its own,
+    /// and is still stored. Unlike `gc.min_free_size`, this collects nothing:
+    /// it only stops the cache from taking the last of a disk a build still
+    /// needs. It covers what a build stores and not all it downloads: objects
+    /// a remote cache sends together in one pack are kept whatever space is
+    /// left.
+    #[usage(env = "MBX_GC_STORE_RESERVE_SIZE", default = "2GiB")]
+    store_reserve_size: String,
     /// Minimum interval between automatic sweeps while the disks have room.
     ///
     /// While a disk is short of `gc.min_free_size`, the interval is capped at
@@ -796,6 +879,12 @@ pub struct Config {
     pub incremental: bool,
     /// Seed private workspace incremental state from the first compilation; disabled by default.
     pub eager_incremental: bool,
+    /// Carry incremental state inside cached results. `None` follows CI
+    /// detection; see [`Config::shared_incremental_enabled`].
+    pub shared_incremental: Option<bool>,
+    /// Read the compiler into memory in the background at the start of a
+    /// build. `None` follows CI detection; see [`Config::compiler_warm_enabled`].
+    pub compiler_warm: Option<bool>,
     /// Share compilations that read `OUT_DIR` between checkouts.
     ///
     /// Enabled by default. When the source scan finds `OUT_DIR`, rustc receives
@@ -820,6 +909,10 @@ pub struct Config {
     /// filesystem without clone support it is the only alternative to writing
     /// every restored byte.
     pub restore_hardlink: bool,
+    /// Store fresh compiler outputs by hard link where the filesystem cannot
+    /// clone them. `None` follows CI detection; see
+    /// [`Config::store_hardlink_enabled`].
+    pub store_hardlink: Option<bool>,
     /// Remap the workspace root so rustc does not record the checkout a
     /// compilation ran in.
     ///
@@ -913,8 +1006,11 @@ impl Config {
             verify_sample_rate: 0,
             incremental: false,
             eager_incremental: false,
+            shared_incremental: None,
+            compiler_warm: None,
             share_out_dir: false,
             restore_hardlink: true,
+            store_hardlink: None,
             share_workspace_root: false,
             build_script_execution: false,
             events: false,
@@ -1071,6 +1167,9 @@ pub struct GcSettings {
     pub auto: bool,
     pub max_bytes: u64,
     pub interval: Duration,
+    /// Free space a store write must leave on the cache disk; `None` stores
+    /// regardless.
+    pub store_reserve: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1296,6 +1395,7 @@ impl Default for GcSettings {
             auto: true,
             max_bytes: STORE_BUDGET.fallback,
             interval: DEFAULT_GC_INTERVAL,
+            store_reserve: Some(DEFAULT_STORE_RESERVE),
         }
     }
 }
@@ -1561,6 +1661,8 @@ impl Config {
                 .or(total_budget)
                 .unwrap_or_else(|| STORE_BUDGET.resolve(store_disk)),
             interval: parse_duration(&raw.gc.interval).wrap_err(Invalid("gc.interval"))?,
+            store_reserve: parse_optional_byte_size(&raw.gc.store_reserve_size)
+                .wrap_err(Invalid("gc.store_reserve_size"))?,
         };
         let target = TargetSettings {
             views: raw.target.views,
@@ -1630,8 +1732,11 @@ impl Config {
                 })?,
             incremental: raw.incremental,
             eager_incremental: raw.eager_incremental,
+            shared_incremental: raw.shared_incremental,
+            compiler_warm: raw.compiler_warm,
             share_out_dir: raw.share_out_dir,
             restore_hardlink: raw.restore_hardlink,
+            store_hardlink: raw.store_hardlink,
             share_workspace_root: raw.share_workspace_root,
             build_script_execution: raw.build_script_execution,
             events: raw.events,
@@ -1795,13 +1900,14 @@ impl Config {
                 key,
                 "incremental"
                     | "eager_incremental"
+                    | "shared_incremental"
                     | "share_out_dir"
                     | "share_workspace_root"
                     | "build_script_execution"
                     | "cc"
             ) {
                 bail!(
-                    "{} contains unsupported workspace setting {key:?}; only incremental, eager_incremental, share_out_dir, share_workspace_root, build_script_execution, cc, linker, and scheduler are allowed",
+                    "{} contains unsupported workspace setting {key:?}; only incremental, eager_incremental, shared_incremental, share_out_dir, share_workspace_root, build_script_execution, cc, linker, and scheduler are allowed",
                     path.display()
                 );
             }
@@ -1814,6 +1920,10 @@ impl Config {
                 }
                 "eager_incremental" if !environment_contains("MBX_EAGER_INCREMENTAL") => {
                     self.eager_incremental = value;
+                }
+                // Verification still turns the mode off, whatever the file says.
+                "shared_incremental" if !environment_contains("MBX_SHARED_INCREMENTAL") => {
+                    self.shared_incremental = Some(value);
                 }
                 "share_out_dir" if !environment_contains("MBX_SHARE_OUT_DIR") => {
                     self.share_out_dir = value;
@@ -1829,6 +1939,7 @@ impl Config {
                 }
                 "incremental"
                 | "eager_incremental"
+                | "shared_incremental"
                 | "share_out_dir"
                 | "share_workspace_root"
                 | "build_script_execution"
@@ -1837,6 +1948,36 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Whether builds carry incremental state inside cached results: as set,
+    /// or in CI when unset, and never while verifying.
+    pub fn shared_incremental_enabled(&self) -> bool {
+        self.shared_incremental_enabled_in(crate::policy::is_ci())
+    }
+
+    fn shared_incremental_enabled_in(&self, ci: bool) -> bool {
+        self.shared_incremental.unwrap_or(ci) && !self.verify
+    }
+
+    /// Whether builds read the compiler into memory in the background: as
+    /// set, or in CI when unset.
+    pub fn compiler_warm_enabled(&self) -> bool {
+        self.compiler_warm_enabled_in(crate::policy::is_ci())
+    }
+
+    fn compiler_warm_enabled_in(&self, ci: bool) -> bool {
+        self.compiler_warm.unwrap_or(ci)
+    }
+
+    /// Whether fresh compiler outputs are stored by hard link where they
+    /// cannot be cloned: as set, or in CI when unset.
+    pub fn store_hardlink_enabled(&self) -> bool {
+        self.store_hardlink_enabled_in(crate::policy::is_ci())
+    }
+
+    fn store_hardlink_enabled_in(&self, ci: bool) -> bool {
+        self.store_hardlink.unwrap_or(ci)
     }
 
     /// Where cached actions and blobs live.
@@ -2686,6 +2827,27 @@ mod tests {
     }
 
     #[test]
+    fn the_store_reserve_defaults_to_two_gib_and_can_be_set_or_turned_off() {
+        let (config, _) = configured_retention(None, &[]).unwrap();
+        assert_eq!(config.gc.store_reserve, Some(2 * GIB));
+        let (config, _) =
+            configured_retention(None, &[("MBX_GC_STORE_RESERVE_SIZE", "512MiB")]).unwrap();
+        assert_eq!(config.gc.store_reserve, Some(512 * 1024 * 1024));
+        let (config, _) =
+            configured_retention(Some("[gc]\nstore_reserve_size = \"none\""), &[]).unwrap();
+        assert_eq!(config.gc.store_reserve, None);
+        // The sweep's free-space minimum is a separate setting.
+        let (config, _) = configured_retention(None, &[("MBX_GC_MIN_FREE_SIZE", "8GiB")]).unwrap();
+        assert_eq!(config.gc.store_reserve, Some(2 * GIB));
+        let error =
+            configured_retention(None, &[("MBX_GC_STORE_RESERVE_SIZE", "lots")]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("gc.store_reserve_size"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn target_precedence_reads_lists_from_the_file_and_environment() {
         let (_, retention) = configured_retention(None, &[]).unwrap();
         assert_eq!(
@@ -3143,6 +3305,102 @@ incremental_max_size = "none"
             .apply_workspace_policy_with(directory.path(), |name| name == "MBX_EAGER_INCREMENTAL")
             .unwrap();
         assert!(!config.eager_incremental);
+    }
+
+    #[test]
+    fn shared_incremental_follows_ci_unless_set_and_is_off_while_verifying() {
+        let unset = configured(None, &[]).unwrap();
+        assert!(unset.shared_incremental_enabled_in(true));
+        assert!(!unset.shared_incremental_enabled_in(false));
+        for value in ["1", "true"] {
+            let config = configured(None, &[("MBX_SHARED_INCREMENTAL", value)]).unwrap();
+            assert!(config.shared_incremental_enabled_in(false), "{value}");
+        }
+        for value in ["0", "false"] {
+            let config = configured(None, &[("MBX_SHARED_INCREMENTAL", value)]).unwrap();
+            assert!(!config.shared_incremental_enabled_in(true), "{value}");
+        }
+        let file = configured(Some("shared_incremental = false"), &[]).unwrap();
+        assert!(!file.shared_incremental_enabled_in(true));
+        let verifying = configured(
+            None,
+            &[("MBX_SHARED_INCREMENTAL", "1"), ("MBX_VERIFY", "1")],
+        )
+        .unwrap();
+        assert!(!verifying.shared_incremental_enabled_in(true));
+
+        // A workspace file can set it, the environment wins, and verifying
+        // still turns it off.
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join(".mbx.toml"),
+            "shared_incremental = true",
+        )
+        .unwrap();
+        let mut config = configured(None, &[]).unwrap();
+        config
+            .apply_workspace_policy_with(directory.path(), |_| false)
+            .unwrap();
+        assert!(config.shared_incremental_enabled_in(false));
+        let mut config = configured(None, &[("MBX_SHARED_INCREMENTAL", "0")]).unwrap();
+        config
+            .apply_workspace_policy_with(directory.path(), |name| name == "MBX_SHARED_INCREMENTAL")
+            .unwrap();
+        assert!(!config.shared_incremental_enabled_in(true));
+        let mut config = configured(None, &[("MBX_VERIFY", "1")]).unwrap();
+        config
+            .apply_workspace_policy_with(directory.path(), |_| false)
+            .unwrap();
+        assert!(!config.shared_incremental_enabled_in(true));
+    }
+
+    #[test]
+    fn compiler_warm_follows_ci_unless_set() {
+        let unset = configured(None, &[]).unwrap();
+        assert!(unset.compiler_warm_enabled_in(true));
+        assert!(!unset.compiler_warm_enabled_in(false));
+        for value in ["1", "true"] {
+            let config = configured(None, &[("MBX_COMPILER_WARM", value)]).unwrap();
+            assert!(config.compiler_warm_enabled_in(false), "{value}");
+        }
+        for value in ["0", "false"] {
+            let config = configured(None, &[("MBX_COMPILER_WARM", value)]).unwrap();
+            assert!(!config.compiler_warm_enabled_in(true), "{value}");
+        }
+        let file = configured(Some("compiler_warm = false"), &[]).unwrap();
+        assert!(!file.compiler_warm_enabled_in(true));
+        let file = configured(Some("compiler_warm = true"), &[]).unwrap();
+        assert!(file.compiler_warm_enabled_in(false));
+
+        // A machine setting, not a workspace one: a checked-in `.mbx.toml`
+        // cannot set it.
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join(".mbx.toml"), "compiler_warm = true").unwrap();
+        let mut config = configured(None, &[]).unwrap();
+        assert!(
+            config
+                .apply_workspace_policy_with(directory.path(), |_| false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn store_hardlink_follows_ci_unless_set() {
+        let unset = configured(None, &[]).unwrap();
+        assert!(unset.store_hardlink_enabled_in(true));
+        assert!(!unset.store_hardlink_enabled_in(false));
+        for value in ["1", "true"] {
+            let config = configured(None, &[("MBX_STORE_HARDLINK", value)]).unwrap();
+            assert!(config.store_hardlink_enabled_in(false), "{value}");
+        }
+        for value in ["0", "false"] {
+            let config = configured(None, &[("MBX_STORE_HARDLINK", value)]).unwrap();
+            assert!(!config.store_hardlink_enabled_in(true), "{value}");
+        }
+        let file = configured(Some("store_hardlink = false"), &[]).unwrap();
+        assert!(!file.store_hardlink_enabled_in(true));
+        let file = configured(Some("store_hardlink = true"), &[]).unwrap();
+        assert!(file.store_hardlink_enabled_in(false));
     }
 
     /// Retired values still parse so existing configuration remains valid.

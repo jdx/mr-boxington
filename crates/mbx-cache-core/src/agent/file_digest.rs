@@ -580,11 +580,61 @@ pub fn digest_file(scope: FileDigestScope, path: &Path) -> io::Result<FileDigest
     digest_reader(scope, &file).map(|(resolution, _)| resolution)
 }
 
+/// How many times [`digest_file_validated`] reads a file whose metadata moved
+/// during the read before it gives up.
+///
+/// Storing a compiler output by link changes the output's change time up to
+/// three times -- making it read-only, linking it, renaming the link into the
+/// store -- and once more if it gives the mode back; rustc's own hard link into
+/// its incremental session is another. A pipelined dependent reads that output
+/// meanwhile. Each change is a single system call and spoils at most the one
+/// read it lands in, so this many reads leave at least one clean one, while a
+/// file that is really being rewritten still fails after a bounded amount of
+/// work.
+const VALIDATED_READ_ATTEMPTS: usize = 6;
+
 /// Read and hash a regular file only when the open handle remains stable and
 /// the pathname still names that same file after the read.
+///
+/// A read the file changed under is not trusted; it is retried, up to
+/// [`VALIDATED_READ_ATTEMPTS`] reads in all, and the last error is returned
+/// if none was stable.
 pub fn digest_file_validated(
     scope: FileDigestScope,
     path: &Path,
+) -> io::Result<Option<ValidatedFileDigest>> {
+    digest_file_validated_observed(scope, path, &mut || {})
+}
+
+/// [`digest_file_validated`], calling `during_read` inside each read's
+/// window, after the handle's metadata is taken and before its bytes are, so
+/// a test can change the file where only the validation can see it.
+fn digest_file_validated_observed(
+    scope: FileDigestScope,
+    path: &Path,
+    during_read: &mut dyn FnMut(),
+) -> io::Result<Option<ValidatedFileDigest>> {
+    let mut attempt = 1;
+    loop {
+        match digest_file_validated_once(scope, path, during_read) {
+            // Only the stability checks below report `WouldBlock`; a read of a
+            // regular file never does.
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    && attempt < VALIDATED_READ_ATTEMPTS =>
+            {
+                log::debug!("{} is read again: {error}", path.display());
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn digest_file_validated_once(
+    scope: FileDigestScope,
+    path: &Path,
+    during_read: &mut dyn FnMut(),
 ) -> io::Result<Option<ValidatedFileDigest>> {
     // Taken before the read: a slow read must not make a file look settled
     // that was still inside its timestamp tick when the first byte was read.
@@ -597,6 +647,7 @@ pub fn digest_file_validated(
             format!("digest path is not a regular file: {}", path.display()),
         ));
     }
+    during_read();
     let (resolution, size) = digest_reader(scope, &file)?;
     let after = file.metadata()?;
     let current_metadata = std::fs::metadata(path)?;
@@ -1071,6 +1122,49 @@ mod tests {
         assert!(snapshot.matches(Some(&current), &digest));
         assert_ne!(snapshot.content, Some(CacheDigest::blake3(b"original....")));
         assert_eq!(cache.recorded.lock().unwrap()[0].digest, digest);
+    }
+
+    /// Storing a compiler output by link changes its mode, link count and
+    /// change time while a pipelined dependent may be reading it; the
+    /// dependent reads it again rather than giving up on its result.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_the_metadata_moved_under_is_retried_and_then_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("libbase.rmeta");
+        std::fs::write(&path, b"metadata").unwrap();
+        // Flip the mode during each of the first `limit` reads, as sealing an
+        // output for the store does.
+        let change_mode = |limit: usize| {
+            let path = path.clone();
+            let mut changes = 0_usize;
+            move || {
+                if changes < limit {
+                    changes += 1;
+                    let mode = if changes % 2 == 1 { 0o444 } else { 0o644 };
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+                }
+            }
+        };
+
+        let mut sealing = change_mode(VALIDATED_READ_ATTEMPTS - 1);
+        let observed =
+            digest_file_validated_observed(FileDigestScope::Content, &path, &mut sealing)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            observed.resolution,
+            FileDigestResolution::Digest(CacheDigest::blake3(b"metadata"))
+        );
+        let current = FileIdentity::describe(&path, &std::fs::metadata(&path).unwrap()).unwrap();
+        assert_eq!(observed.identity, current);
+
+        let mut rewriting = change_mode(VALIDATED_READ_ATTEMPTS);
+        let error = digest_file_validated_observed(FileDigestScope::Content, &path, &mut rewriting)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
     }
 
     #[cfg(unix)]
