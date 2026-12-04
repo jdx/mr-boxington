@@ -213,14 +213,16 @@ fn install(build: fn(&Path) -> PathBuf, trailer_identity: Option<&str>) -> Insta
 
     let hashed = build.join(executable_name("build_script_build-0a1b2c"));
     let preserved = PathBuf::from(format!("{}{REAL_SUFFIX}", hashed.display()));
-    std::fs::copy(&programs.real, &preserved).unwrap();
+    // Linked, not copied: the launcher runs these two itself, and a copy
+    // could still be open for writing in a child another test forked.
+    std::fs::hard_link(&programs.real, &preserved).unwrap();
 
     let pinned = profile
         .join(SHIMS_DIRECTORY)
         .join(IDENTITY)
         .join(executable_name("mbx"));
     std::fs::create_dir_all(pinned.parent().unwrap()).unwrap();
-    std::fs::copy(&programs.mbx, &pinned).unwrap();
+    std::fs::hard_link(&programs.mbx, &pinned).unwrap();
 
     let mut bytes = programs.launcher.clone();
     if let Some(identity) = trailer_identity {
@@ -252,13 +254,27 @@ fn new_layout(profile: &Path) -> PathBuf {
 }
 
 fn run(installed: &Installed) -> Output {
-    Command::new(&installed.launcher)
+    let mut command = Command::new(&installed.launcher);
+    command
         .args(["one", "two words"])
         // A launcher started inside another build script inherits that
         // script's value.
-        .env(SHIM_PATH_ENV, "inherited")
-        .output()
-        .unwrap()
+        .env(SHIM_PATH_ENV, "inherited");
+    // Linux refuses to run a file that is open for writing, and a test that
+    // forks while this one writes its launcher hands the child that
+    // descriptor until the child reaches its own exec.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match command.output() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            output => break output.unwrap(),
+        }
+    }
 }
 
 fn stdout(output: &Output) -> String {
