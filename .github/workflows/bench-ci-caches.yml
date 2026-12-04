@@ -1,0 +1,151 @@
+name: bench-ci-caches
+
+# Compares CI cache actions the way a project meets them: one job on a
+# GitHub-hosted runner saves a cache, and later jobs on fresh runners restore
+# it and build. The rows are plain Cargo, Swatinem/rust-cache, kache and mbx,
+# each set up as its documentation says and left at its defaults.
+# benchmarks/ci_caches.py names the subjects and turns the jobs' records into
+# benchmarks/results-ci-<subject>.json, which the benchmarks page reads.
+#
+# A run measures one subject. Start one from the Actions tab, or, before a
+# change to this harness is merged, by giving its pull request the label
+# `bench-ci-caches:<subject>`. The pull request trigger exists because the mbx
+# action saves a cache from a same-repository pull request when asked, but
+# never from a push to an unprotected branch. Other labels on a pull request
+# that touches these files start the workflow too; the plan job skips them.
+on:
+  workflow_dispatch:
+    inputs:
+      subject:
+        description: Project to build
+        required: true
+        type: choice
+        options: [hk, aube, mise]
+      trials:
+        description: Measured jobs per tool and case
+        required: false
+        type: string
+        default: "5"
+  pull_request:
+    types: [labeled]
+    paths:
+      - benchmarks/ci_caches.py
+      - benchmarks/results-ci-*.json
+      - .github/workflows/bench-ci-caches*.yml
+
+permissions: {}
+
+# Per subject, so two subjects can run side by side. Starting a subject again
+# cancels its run under way; the rows' cleanup jobs still delete their entries.
+concurrency:
+  group: bench-ci-caches-${{ github.event.pull_request.number || github.ref }}-${{ github.event.label.name || inputs.subject }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Plan
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (startsWith(github.event.label.name, 'bench-ci-caches:') &&
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      subject: ${{ steps.plan.outputs.subject }}
+      repository: ${{ steps.plan.outputs.repository }}
+      parent: ${{ steps.plan.outputs.parent }}
+      child: ${{ steps.plan.outputs.child }}
+      toolchain: ${{ steps.plan.outputs.toolchain }}
+      rows: ${{ steps.plan.outputs.rows }}
+      trials: ${{ steps.plan.outputs.trials }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        name: Name the commits and the jobs
+        env:
+          SUBJECT: ${{ inputs.subject || github.event.label.name }}
+          TRIALS: ${{ inputs.trials || '5' }}
+        run: |
+          set -eu
+          python3 benchmarks/ci_caches.py plan \
+            --subject "${SUBJECT#bench-ci-caches:}" --trials "$TRIALS" \
+            | tee -a "$GITHUB_OUTPUT"
+
+  # One row at a time. Each row's cache entry is then the only one of the run
+  # in the repository's cache storage, which CI shares: mise's are up to 3 GB.
+  rows:
+    name: ${{ matrix.row }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        row: ${{ fromJSON(needs.plan.outputs.rows) }}
+    permissions:
+      actions: write
+      contents: read
+    uses: ./.github/workflows/bench-ci-caches-row.yml
+    with:
+      subject: ${{ needs.plan.outputs.subject }}
+      repository: ${{ needs.plan.outputs.repository }}
+      parent: ${{ needs.plan.outputs.parent }}
+      child: ${{ needs.plan.outputs.child }}
+      toolchain: ${{ needs.plan.outputs.toolchain }}
+      row: ${{ matrix.row }}
+      trials: ${{ needs.plan.outputs.trials }}
+      key: ci-bench-${{ github.run_id }}-${{ matrix.row }}
+
+  collect:
+    name: Collect
+    needs: [plan, rows]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: record-*
+          path: ${{ runner.temp }}/records
+      # Fails when a job is missing, a cell has too few usable jobs, or a job
+      # restored nothing on the image that saved its cache. The results file
+      # is uploaded either way, with the reasons in it.
+      - name: Summarize the records
+        env:
+          SUBJECT: ${{ needs.plan.outputs.subject }}
+          TRIALS: ${{ needs.plan.outputs.trials }}
+          # The pull request's head, not the merge commit GitHub checks out.
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/results"
+          python3 benchmarks/ci_caches.py collect \
+            --subject "$SUBJECT" \
+            --records "$RUNNER_TEMP/records" \
+            --trials "$(jq length <<<"$TRIALS")" \
+            --workflow-run "$GITHUB_RUN_ID" \
+            --commit "$COMMIT" \
+            --output "$RUNNER_TEMP/results/results-ci-$SUBJECT.json" \
+            --summary "$RUNNER_TEMP/results/summary.md" \
+            || status=$?
+          cat "$RUNNER_TEMP/results/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "${status:-0}"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: results-ci-${{ needs.plan.outputs.subject }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: error
+          retention-days: 90

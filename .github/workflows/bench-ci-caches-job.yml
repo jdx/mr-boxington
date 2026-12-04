@@ -1,0 +1,177 @@
+name: bench-ci-caches-job
+
+# One job of the CI cache comparison: a fresh runner sets up one tool the way
+# its documentation says, builds the subject, and uploads a record of how long
+# the cache step and the build took. bench-ci-caches-row.yml calls it once to
+# save a row's cache and once per measured job.
+on:
+  workflow_call:
+    inputs:
+      subject:
+        required: true
+        type: string
+      repository:
+        required: true
+        type: string
+      ref:
+        required: true
+        type: string
+      toolchain:
+        required: true
+        type: string
+      row:
+        description: cargo, rust-cache, kache or mbx
+        required: true
+        type: string
+      case:
+        description: seed for the job that saves the cache, else the measured case
+        required: true
+        type: string
+      trial:
+        required: true
+        type: number
+      key:
+        description: Names this run's cache entries for the row, so nothing older is restored
+        required: true
+        type: string
+      save:
+        description: Whether this job saves the cache it builds
+        required: true
+        type: boolean
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      SUBJECT: ${{ inputs.subject }}
+      ROW: ${{ inputs.row }}
+      CASE: ${{ inputs.case }}
+      TRIAL: ${{ inputs.trial }}
+      TOOLCHAIN: ${{ inputs.toolchain }}
+    steps:
+      # The subject sits at the workspace root, where a project's own workflow
+      # would have it. Nothing of this repository is checked out beside it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      # Before any cache step, as each tool's documentation asks: all three
+      # key their entries on the compiler.
+      - name: Install the Rust toolchain
+        run: |
+          set -eu
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/bench"
+          echo "BENCH_FREE_BYTES=$(df -B1 --output=avail / | tail -1 | tr -d ' ')" >> "$GITHUB_ENV"
+
+      # Restore time is everything between these two marks: the action
+      # installing its tool, downloading the cache entry and unpacking it.
+      # Plain Cargo has no step between them and is charged the same way.
+      - name: Start the restore timer
+        run: echo "BENCH_T0=$(date +%s%N)" >> "$GITHUB_ENV"
+      # Each action runs with its defaults. The inputs set here only name the
+      # entries after this run, keep the measured jobs from saving, and (for
+      # mbx) let the job that saves do so outside a push to the default
+      # branch. kache's sticky pull request comment is turned off.
+      - if: inputs.row == 'rust-cache'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ inputs.key }}
+          save-if: ${{ inputs.save }}
+      - if: inputs.row == 'kache'
+        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+        with:
+          cache-key-prefix: kache-${{ inputs.key }}
+          save-cache: ${{ inputs.save }}
+          pr-comment: "false"
+      - if: inputs.row == 'mbx'
+        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        with:
+          cache-generation: ${{ inputs.key }}
+          save-on-pull-request: ${{ inputs.save }}
+          save-on-workflow-dispatch: ${{ inputs.save }}
+      - name: Stop the restore timer
+        run: echo "BENCH_T1=$(date +%s%N)" >> "$GITHUB_ENV"
+
+      # Timed on its own and left out of the result. rust-cache and mbx bring
+      # the sources back inside their step, so for them this does nothing.
+      - name: Download the dependencies' sources
+        run: |
+          set -eu
+          start=$(date +%s%N)
+          cargo fetch --locked
+          echo "BENCH_FETCH_NS=$(( $(date +%s%N) - start ))" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          set -eu
+          driver=cargo
+          if [ "$ROW" = mbx ]; then driver=mbx; fi
+          start=$(date +%s%N)
+          "$driver" build --locked 2>&1 | tee "$RUNNER_TEMP/bench/build.log"
+          echo "BENCH_BUILD_NS=$(( $(date +%s%N) - start ))" >> "$GITHUB_ENV"
+
+      - name: Record the job
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/bench"
+          units=$(grep -cE '^[[:space:]]*Compiling ' build.log || true)
+          tool=
+          : > tool-report.txt
+          case "$ROW" in
+            kache)
+              tool=$(kache --version | head -1)
+              kache stats --last-build > tool-report.txt 2>&1 || true
+              ;;
+            mbx)
+              tool=$(mbx --version | head -1)
+              grep -E '^mbx(\[|:)' build.log > tool-report.txt || true
+              ;;
+          esac
+          cat tool-report.txt
+          jq -n \
+            --arg subject "$SUBJECT" --arg row "$ROW" --arg case "$CASE" \
+            --argjson trial "$TRIAL" \
+            --argjson restore_ns "$(( BENCH_T1 - BENCH_T0 ))" \
+            --argjson fetch_ns "$BENCH_FETCH_NS" \
+            --argjson build_ns "$BENCH_BUILD_NS" \
+            --argjson compiled_units "$units" \
+            --arg image "${ImageOS:-unknown}/${ImageVersion:-unknown}" \
+            --arg cpu "$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -1)" \
+            --argjson cpus "$(nproc)" \
+            --argjson memory_kb "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" \
+            --arg root_device "$(findmnt -n -o SOURCE /)" \
+            --argjson free_bytes "$BENCH_FREE_BYTES" \
+            --arg rustc "$(rustc -V)" --arg cargo "$(cargo -V)" --arg tool "$tool" \
+            --rawfile tool_report tool-report.txt \
+            --arg workflow_run "$GITHUB_RUN_ID" \
+            '{
+              kind: "job", schema: 1,
+              subject: $subject, row: $row, case: $case, trial: $trial,
+              restore_ns: $restore_ns, fetch_ns: $fetch_ns, build_ns: $build_ns,
+              compiled_units: $compiled_units,
+              image: $image, cpu: $cpu, cpus: $cpus, memory_kb: $memory_kb,
+              root_device: $root_device, free_bytes: $free_bytes,
+              versions: {rustc: $rustc, cargo: $cargo, tool: $tool},
+              tool_report: $tool_report, workflow_run: $workflow_run
+            }' > record.json
+          jq 'del(.tool_report)' record.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: record-${{ inputs.row }}-${{ inputs.case }}-${{ inputs.trial }}
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true

@@ -1,0 +1,120 @@
+name: bench-ci-caches-row
+
+# One row of the CI cache comparison: a job at the parent commit saves the
+# row's cache, the measured jobs restore it on fresh runners, and the entries
+# are deleted again. bench-ci-caches.yml calls it once per tool.
+on:
+  workflow_call:
+    inputs:
+      subject:
+        required: true
+        type: string
+      repository:
+        required: true
+        type: string
+      parent:
+        required: true
+        type: string
+      child:
+        required: true
+        type: string
+      toolchain:
+        required: true
+        type: string
+      row:
+        required: true
+        type: string
+      trials:
+        description: JSON array of trial numbers
+        required: true
+        type: string
+      key:
+        required: true
+        type: string
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Plain Cargo has nothing to save.
+  seed:
+    name: Save the cache
+    if: inputs.row != 'cargo'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/bench-ci-caches-job.yml
+    with:
+      subject: ${{ inputs.subject }}
+      repository: ${{ inputs.repository }}
+      ref: ${{ inputs.parent }}
+      toolchain: ${{ inputs.toolchain }}
+      row: ${{ inputs.row }}
+      case: seed
+      trial: 0
+      key: ${{ inputs.key }}
+      save: true
+
+  measure:
+    name: ${{ matrix.case }} ${{ matrix.trial }}
+    needs: seed
+    # A skipped seed is the Cargo row; a failed one leaves nothing to measure.
+    if: always() && (needs.seed.result == 'success' || needs.seed.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [no-change, commit]
+        trial: ${{ fromJSON(inputs.trials) }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/bench-ci-caches-job.yml
+    with:
+      subject: ${{ inputs.subject }}
+      repository: ${{ inputs.repository }}
+      ref: ${{ matrix.case == 'commit' && inputs.child || inputs.parent }}
+      toolchain: ${{ inputs.toolchain }}
+      row: ${{ inputs.row }}
+      case: ${{ matrix.case }}
+      trial: ${{ matrix.trial }}
+      key: ${{ inputs.key }}
+      save: false
+
+  # The entries count against the repository's cache storage, which CI also
+  # uses, so they go as soon as the row is measured, whatever happened to it.
+  # Their sizes are recorded first.
+  cleanup:
+    name: Delete the cache
+    needs: [seed, measure]
+    if: always() && inputs.row != 'cargo'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - name: Record and delete this row's cache entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ inputs.key }}
+          ROW: ${{ inputs.row }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/bench"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" \
+            --jq '.actions_caches[]' \
+            | jq -s --arg key "$KEY" '[.[] | select(.key | contains($key))]' \
+            > "$RUNNER_TEMP/entries.json"
+          jq --arg row "$ROW" \
+            '{kind: "cache", row: $row, entries: map({key, ref, size_in_bytes})}' \
+            "$RUNNER_TEMP/entries.json" | tee "$RUNNER_TEMP/bench/cache.json"
+          jq -r '.[].id' "$RUNNER_TEMP/entries.json" | while read -r id; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: record-${{ inputs.row }}-cache
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
