@@ -68,4 +68,19 @@ build_copy() {
   assert_success
   assert_equal "$(wc -l <"$RUNS" | tr -d ' ')" 2
   assert_file_exist "$HOME/.cache/toy/libtoyc.a"
+
+  run build_copy fourth
+  assert_success
+  assert_equal "$(wc -l <"$RUNS" | tr -d ' ')" 2
+}
+
+@test "a directory the script never creates does not prevent replay" {
+  sed -i.bak 's|println!("cargo:rerun-if-env-changed=TOY_FORCE");|&\n    println!("  cargo:rustc-link-search=native={}/absent", dir.display());|' checkout/build.rs
+  rm checkout/build.rs.bak
+
+  run build_copy first
+  assert_success
+  run build_copy second
+  assert_success
+  assert_equal "$(wc -l <"$RUNS" | tr -d ' ')" 1
 }

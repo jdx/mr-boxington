@@ -67,6 +67,10 @@ struct Action<'a> {
     head: Option<Option<&'a str>>,
     inputs: &'a BTreeMap<String, InputState>,
     kind: &'static str,
+    /// Whether each link search directory the output names exists. Absent
+    /// from the key of a run that names none.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    link_dirs: &'a BTreeMap<&'a str, bool>,
     out_dir: Option<&'a str>,
     /// The profile directory the script runs for, such as `${target}/debug`.
     /// `OUT_DIR`'s placeholder hides it and the binary's own key is the same
@@ -112,6 +116,11 @@ struct Prediction {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     head: bool,
     inputs: Vec<String>,
+    /// The absolute link search directories outside `OUT_DIR` that the output
+    /// names. The key says which of them exist, so a run is not replayed where
+    /// a directory it filled is gone. Version 6 is version 5 with some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    link_dirs: Vec<String>,
     portable_out_dir: bool,
     version: u8,
 }
@@ -119,12 +128,6 @@ struct Prediction {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
-    /// The link search directories outside `OUT_DIR`, as the key names them,
-    /// that the run printed without them existing. A hit requires every other
-    /// such directory to exist. Absent when there were none, which includes
-    /// every result stored before this was recorded.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    absent_link_dirs: Vec<String>,
     kind: String,
     stderr: CacheDigest,
     stdout: CacheDigest,
@@ -482,7 +485,7 @@ pub(crate) fn run() -> Result<ExitCode> {
         looked_up = true;
         // A result that fails to restore is a miss like any other: running the
         // script republishes it, where bypassing would leave it broken.
-        match restore(&action, &action_bytes) {
+        match restore(&action, &action_bytes, &prediction) {
             Ok(Some(restored)) => {
                 record_action_hit(&action, restored.stats, &stats_label());
                 replay_bytes(&restored.stdout, &restored.stderr)?;
@@ -633,7 +636,7 @@ fn decode_prediction(payload: &str) -> Result<Prediction> {
         // Version 4 names the embedded roots, and is portable exactly when
         // it names none. Version 5 also says whether the key names the
         // checked-out commit.
-        4 | 5 => {
+        4..=6 => {
             has_default_package
                 && prediction.portable_out_dir == prediction.embedded_roots.is_empty()
                 && prediction
@@ -645,6 +648,7 @@ fn decode_prediction(payload: &str) -> Result<Prediction> {
     };
     if !supported_version
         || (prediction.head && prediction.version < 5)
+        || (prediction.version == 6) == prediction.link_dirs.is_empty()
         || (prediction.default_package
             && (prediction.inputs != ["${build_script_manifest_dir}"]
                 || !prediction.environment.is_empty()))
@@ -812,11 +816,9 @@ fn output_links_outside_out_dir(stdout: &[u8]) -> bool {
 }
 
 fn output_links_outside_out_dir_with(text: &str, mappings: &[PathMapping]) -> bool {
-    text.lines().any(|line| {
-        line.strip_prefix("cargo::")
-            .or_else(|| line.strip_prefix("cargo:"))
-            .is_some_and(|directive| links_outside_out_dir(directive, mappings))
-    })
+    text.lines()
+        .filter_map(cargo_directive)
+        .any(|directive| links_outside_out_dir(directive, mappings))
 }
 
 /// The directories a directive adds to the library search path.
@@ -845,31 +847,35 @@ fn link_search_paths(directive: &str) -> Vec<&str> {
     }
 }
 
-/// The absolute link search directories outside `OUT_DIR` that `text` names
-/// and that do not exist, spelled as the key names them. `OUT_DIR` is left out
-/// because a hit restores it.
-fn absent_link_dirs(text: &str, mappings: &[PathMapping]) -> BTreeSet<String> {
+/// The directive a line of build-script output holds, if any. Cargo trims the
+/// line before looking for one.
+fn cargo_directive(line: &str) -> Option<&str> {
+    let line = line.trim();
+    line.strip_prefix("cargo::")
+        .or_else(|| line.strip_prefix("cargo:"))
+}
+
+/// The absolute link search directories outside `OUT_DIR` that `text` names,
+/// spelled as the key names them. `OUT_DIR` is left out because a hit restores
+/// it.
+fn external_link_dirs(text: &str, mappings: &[PathMapping]) -> BTreeSet<String> {
     text.lines()
-        .filter_map(|line| {
-            line.strip_prefix("cargo::")
-                .or_else(|| line.strip_prefix("cargo:"))
-        })
+        .filter_map(cargo_directive)
         .flat_map(link_search_paths)
-        .filter(|path| Path::new(path).is_absolute() && !Path::new(path).is_dir())
+        .filter(|path| Path::new(path).is_absolute())
         .map(|path| normalize_environment_value(path, mappings))
         .filter(|path| !path.starts_with("${build_script_out_dir"))
         .collect()
 }
 
-/// Whether replayed output searches a directory that is not here, other than
-/// one that was already absent when the script ran.
-fn link_dir_went_missing(stdout: &[u8], absent_then: &[String], mappings: &[PathMapping]) -> bool {
+fn output_names_missing_link_dir(stdout: &[u8], mappings: &[PathMapping]) -> bool {
     let Ok(text) = std::str::from_utf8(stdout) else {
         return false;
     };
-    absent_link_dirs(text, mappings)
-        .iter()
-        .any(|path| !absent_then.contains(path))
+    external_link_dirs(text, mappings).iter().any(|dir| {
+        let dir = denormalize_output_text(dir.as_bytes(), mappings);
+        !Path::new(&String::from_utf8_lossy(&dir).into_owned()).is_dir()
+    })
 }
 
 /// The prediction for a run that printed `stdout` and `stderr`, with `commit`
@@ -897,11 +903,7 @@ fn parse_prediction_with_mappings(
 ) -> Result<Option<Prediction>> {
     let mut inputs = BTreeSet::new();
     let mut environment = BTreeSet::new();
-    for line in text.lines() {
-        let directive = line
-            .strip_prefix("cargo::")
-            .or_else(|| line.strip_prefix("cargo:"));
-        let Some(directive) = directive else { continue };
+    for directive in text.lines().filter_map(cargo_directive) {
         if let Some(path) = directive.strip_prefix("rerun-if-changed=") {
             // Cargo treats the empty path as an always-rerun declaration. No
             // finite action key can preserve that contract.
@@ -941,6 +943,10 @@ fn parse_prediction_with_mappings(
     // one must not reuse what it printed instead.
     let head =
         commit.is_none_or(|commit| out_dir_embeds_commit || embeds_commit(text.as_bytes(), commit));
+    let link_dirs = external_link_dirs(text, mappings)
+        .into_iter()
+        .collect::<Vec<_>>();
+    let version = if link_dirs.is_empty() { 5 } else { 6 };
     Ok(Some(Prediction {
         default_package,
         inputs: inputs.into_iter().collect(),
@@ -948,7 +954,8 @@ fn parse_prediction_with_mappings(
         head,
         portable_out_dir: embedded_roots.is_empty(),
         embedded_roots,
-        version: 5,
+        link_dirs,
+        version,
     }))
 }
 
@@ -1011,6 +1018,16 @@ fn build_action(
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     let cargo_environment = cargo_environment(&mappings);
+    let link_dirs = prediction
+        .link_dirs
+        .iter()
+        .map(|declared| {
+            let resolved = denormalize_output_text(declared.as_bytes(), &mappings);
+            let resolved =
+                String::from_utf8(resolved).expect("denormalizing UTF-8 paths preserves UTF-8");
+            (declared.as_str(), Path::new(&resolved).is_dir())
+        })
+        .collect::<BTreeMap<_, _>>();
     // Before version 4 a prediction only says whether the output embeds a
     // root, so any such result is keyed on the output directory.
     let out_dir_embedded = if prediction.version < 4 {
@@ -1049,6 +1066,7 @@ fn build_action(
         head,
         inputs: &inputs,
         kind: ADAPTER,
+        link_dirs: &link_dirs,
         out_dir: out_dir.as_deref(),
         profile: &profile,
         version: ACTION_SCHEMA_VERSION,
@@ -2068,9 +2086,6 @@ fn publish(action: &CacheDigest, action_bytes: &[u8], stdout: &[u8], stderr: &[u
     let mut blobs = Vec::new();
     let root = store_directory(&out_dir, staging.path(), &mut blobs)?;
     let mappings = build_script_mappings();
-    let absent = std::str::from_utf8(stdout)
-        .map(|text| absent_link_dirs(text, &mappings))
-        .unwrap_or_default();
     let stdout = stage_bytes(
         staging.path(),
         "stdout",
@@ -2083,7 +2098,6 @@ fn publish(action: &CacheDigest, action_bytes: &[u8], stdout: &[u8], stderr: &[u
     )?;
     let action_blob = stage_bytes(staging.path(), "action", action_bytes)?;
     let metadata = canonical_json(&Metadata {
-        absent_link_dirs: absent.into_iter().collect(),
         kind: ADAPTER.into(),
         version: 1,
         stdout: stdout.0.clone(),
@@ -2194,7 +2208,11 @@ fn is_executable(_: &std::fs::Metadata) -> bool {
     false
 }
 
-fn restore(action: &CacheDigest, action_bytes: &[u8]) -> Result<Option<Restored>> {
+fn restore(
+    action: &CacheDigest,
+    action_bytes: &[u8],
+    prediction: &Prediction,
+) -> Result<Option<Restored>> {
     let responses = session::request_agent(&[AgentRequest::FindActionResult {
         action: action.clone(),
     }])?;
@@ -2238,10 +2256,10 @@ fn restore(action: &CacheDigest, action_bytes: &[u8]) -> Result<Option<Restored>
     if output_links_outside_out_dir(&stdout) {
         return Ok(None);
     }
-    // A script can fill a directory elsewhere, such as a download cache in the
-    // home directory, that this machine does not have. Replaying its search
-    // path would fail the link, so it runs again.
-    if link_dir_went_missing(&stdout, &metadata.absent_link_dirs, &mappings) {
+    // A prediction recorded without link directories left them out of the key
+    // too. Its result is replayed only where all of them exist, and otherwise
+    // the run records which ones to key on.
+    if prediction.link_dirs.is_empty() && output_names_missing_link_dir(&stdout, &mappings) {
         return Ok(None);
     }
     let stderr = denormalize_output_text(&stderr, &mappings);
@@ -2807,6 +2825,7 @@ mod tests {
                     environment: Vec::new(),
                     head: false,
                     inputs: vec![directory.path().join(name).to_string_lossy().into_owned()],
+                    link_dirs: Vec::new(),
                     portable_out_dir: true,
                     version: 3,
                 },
@@ -3656,39 +3675,32 @@ mod tests {
     }
 
     #[test]
-    fn a_replayed_link_search_directory_must_still_exist() {
+    fn external_link_search_directories_are_recorded_and_must_exist() {
         let directory = tempfile::tempdir().unwrap();
         let out_dir = directory.path().join("target/debug/build/ort-abc/out");
         let cache = directory.path().join("home/.cache/ort");
-        let speculative = directory.path().join("opt/lib");
-        std::fs::create_dir_all(&cache).unwrap();
         let mappings = [PathMapping::new(&out_dir, "build_script_out_dir")];
 
         for output in [
             format!("cargo:rustc-link-search={}\n", cache.display()),
             format!("cargo::rustc-link-search=native={}\n", cache.display()),
+            format!("  cargo:rustc-link-search=native={}  \r\n", cache.display()),
             format!("cargo:rustc-flags=-l z -L {}\n", cache.display()),
             format!("cargo:rustc-flags=-L{}\n", cache.display()),
         ] {
-            let output = format!(
-                "{output}cargo:rustc-link-search=native={}\n",
-                speculative.display()
-            );
+            let prediction = parse_prediction_with_mappings(&output, &mappings, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(prediction.link_dirs, [cache.to_string_lossy()], "{output}");
+            assert_eq!(prediction.version, 6);
+            let payload = prediction_payload(&prediction).unwrap();
+            assert_eq!(decode_prediction(&payload).unwrap(), prediction);
+
             std::fs::create_dir_all(&cache).unwrap();
-            let absent = absent_link_dirs(&output, &mappings)
-                .into_iter()
-                .collect::<Vec<_>>();
-            assert_eq!(absent, [speculative.to_string_lossy()], "{output}");
-            assert!(!link_dir_went_missing(
-                output.as_bytes(),
-                &absent,
-                &mappings
-            ));
-            // A result stored before absences were recorded names none.
-            assert!(link_dir_went_missing(output.as_bytes(), &[], &mappings));
+            assert!(!output_names_missing_link_dir(output.as_bytes(), &mappings));
             std::fs::remove_dir(&cache).unwrap();
             assert!(
-                link_dir_went_missing(output.as_bytes(), &absent, &mappings),
+                output_names_missing_link_dir(output.as_bytes(), &mappings),
                 "{output}"
             );
         }
@@ -3699,7 +3711,15 @@ mod tests {
             out_dir.display(),
             cache.display()
         );
-        assert!(!link_dir_went_missing(restored.as_bytes(), &[], &mappings));
+        assert!(!output_names_missing_link_dir(
+            restored.as_bytes(),
+            &mappings
+        ));
+        let prediction = parse_prediction_with_mappings(&restored, &mappings, None)
+            .unwrap()
+            .unwrap();
+        assert!(prediction.link_dirs.is_empty());
+        assert_eq!(prediction.version, 5);
     }
 
     #[test]
