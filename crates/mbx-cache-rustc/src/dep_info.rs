@@ -378,9 +378,6 @@ impl DiscoveredInputs {
         // A metadata-only change keeps the result, so it must not hide a
         // content change to a later input.
         let mut metadata_changed = None;
-        if let Some(started_at) = started_at {
-            self.native_walk.verify_not_modified_since(started_at)?;
-        }
         for input in &self.inputs {
             if let Some(previous) = before.get(&input.path)
                 && previous.proves_content_change()
@@ -426,6 +423,12 @@ impl DiscoveredInputs {
                     input.path.clone(),
                 ));
             }
+        }
+        // After the inputs: a directory has no snapshot, so reporting it first
+        // would hide a change to a file that does, and the compiler's result
+        // would be kept when it should be discarded.
+        if let Some(started_at) = started_at {
+            self.native_walk.verify_not_modified_since(started_at)?;
         }
         metadata_changed.map_or(Ok(()), |path| {
             Err(BypassReason::InputMetadataChangedDuringCompilation(path))
@@ -2060,6 +2063,43 @@ mod tests {
                 "{change}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_proven_input_change_outranks_a_changed_native_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let source = root.join("lib.rs");
+        let native = root.join("native");
+        std::fs::create_dir(&native).unwrap();
+        std::fs::write(&source, "pub fn value() {}\n").unwrap();
+        let before = BTreeMap::from([(
+            source.clone(),
+            FileSnapshot::capture(&source).unwrap().unwrap(),
+        )]);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let started_at = SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&source, "pub fn other() {}\n").unwrap();
+        std::fs::write(native.join("libwidget.a"), "new").unwrap();
+        let discovered = library_with_native_search(&source, &native)
+            .discover_inputs_with_mappings(
+                &RustcDepInfo {
+                    files: vec![source.clone()],
+                    environment: BTreeMap::new(),
+                },
+                root,
+                &[PathMapping::new(root, "workspace")],
+                &mbx_cache_core::NoFileDigestCache,
+            )
+            .unwrap();
+        // The archive is new, so it only has a timestamp; sorted before it,
+        // the snapshotted source is the proof that discards the result.
+        assert_eq!(
+            discovered.verify_not_modified_since_with_snapshots(started_at, &before),
+            Err(BypassReason::InputModifiedDuringCompilation(source))
+        );
     }
 
     #[cfg(unix)]
