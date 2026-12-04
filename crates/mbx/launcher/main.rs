@@ -50,8 +50,6 @@ pub(crate) enum Plan {
     Real(PathBuf),
 }
 
-// Unused where mbx includes this file as a module.
-#[allow(dead_code)]
 fn main() {
     let launcher = match std::env::current_exe() {
         Ok(launcher) => launcher,
@@ -88,7 +86,6 @@ fn main() {
     }
 }
 
-#[allow(dead_code)]
 fn fail(message: &str) -> ! {
     eprintln!("mbx[error]: {message}");
     std::process::exit(1)

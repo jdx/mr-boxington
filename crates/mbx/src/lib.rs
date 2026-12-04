@@ -60,8 +60,11 @@ pub mod util;
 mod analyze;
 mod ar;
 mod build_script;
-// A program of its own, compiled apart from this crate. Its tests run here.
-#[cfg(test)]
+// A program of its own, which the build script compiles for Windows. This
+// crate shares the format of what it appends to each installed launcher, and
+// runs its tests.
+#[cfg(any(test, mbx_build_script_launcher))]
+#[allow(dead_code)]
 #[path = "../launcher/main.rs"]
 mod build_script_launcher;
 mod cargo_layout;

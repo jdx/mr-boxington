@@ -172,11 +172,12 @@ pub(crate) fn install(executable: &Path, binary_action: &CacheDigest) -> Result<
         canonical_json(binary_action)?,
     )?;
 
-    // Unix needs only a tiny launcher at each Cargo-owned path. Pin one mbx
-    // binary beside the profile and let every launcher exec it while carrying
-    // its own path out of band. Besides saving local disk, keeping the launchers
-    // distinct preserves the mtimes Cargo uses for freshness. Windows keeps the
-    // self-contained executable because Cargo needs a PE binary there.
+    // Each Cargo-owned path needs only a tiny launcher. Pin one mbx binary
+    // beside the profile and let every launcher start it while carrying its
+    // own path out of band. Besides saving local disk, keeping the launchers
+    // distinct preserves the mtimes Cargo uses for freshness. Unix writes a
+    // script. Cargo needs an executable on Windows, so mbx writes the small
+    // one it embeds there.
     let mbx = std::env::current_exe().wrap_err("failed to locate the mbx shim")?;
     let _ = std::fs::remove_file(executable);
     let installed = install_launcher(&mbx, executable).and_then(|_| {
@@ -192,13 +193,11 @@ pub(crate) fn install(executable: &Path, binary_action: &CacheDigest) -> Result<
     Ok(())
 }
 
-#[cfg(unix)]
-fn install_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
-    let depth = profile_depth(executable);
-    let profile = executable
-        .ancestors()
-        .nth(depth)
-        .ok_or_else(|| std::io::Error::other("build-script path has no Cargo profile directory"))?;
+/// The name of the directory that pins this mbx binary under a profile.
+///
+/// Sixteen hex digits name the binary uniquely enough, and keep the path
+/// short enough for a shebang line.
+fn pinned_binary_identity(mbx: &Path) -> std::io::Result<String> {
     let metadata = std::fs::metadata(mbx)?;
     let modified = metadata
         .modified()
@@ -210,13 +209,25 @@ fn install_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
     identity.extend_from_slice(&metadata.len().to_le_bytes());
     identity.extend_from_slice(&modified.map_or(0, |time| time.as_nanos()).to_le_bytes());
     let identity = CacheDigest::blake3(&identity);
+    Ok(identity
+        .hash
+        .get(..16)
+        .unwrap_or(&identity.hash)
+        .to_owned())
+}
+
+#[cfg(unix)]
+fn install_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
+    let depth = profile_depth(executable);
+    let profile = executable
+        .ancestors()
+        .nth(depth)
+        .ok_or_else(|| std::io::Error::other("build-script path has no Cargo profile directory"))?;
     // Put the pinned binary under the profile, which every build script of
     // that profile shares, so the launcher stays portable when a target
     // directory moves between checkouts or CI runners.
     let relative = PathBuf::from(".mbx-build-script-shims")
-        // Sixteen hex digits name the binary uniquely enough, and keep the
-        // path short enough for a shebang line.
-        .join(identity.hash.get(..16).unwrap_or(&identity.hash))
+        .join(pinned_binary_identity(mbx)?)
         .join("mbx");
     let pinned = profile.join(&relative);
     install_pinned_binary(mbx, &pinned)?;
@@ -327,7 +338,7 @@ pub(crate) fn retarget_launcher(
 /// directory: `<profile>/build/<unit>/<name>` before Cargo 1.100, and
 /// `<profile>/build/<package>/<hash>/out/<name>` from it. An old-layout unit
 /// directory is `<package>-<hash>`, so it is never named `out`.
-#[cfg(unix)]
+#[cfg(any(unix, mbx_build_script_launcher))]
 fn profile_depth(executable: &Path) -> usize {
     if executable.parent().and_then(Path::file_name) == Some("out".as_ref()) {
         5
@@ -391,7 +402,77 @@ fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> 
 
 #[cfg(not(unix))]
 fn install_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
+    #[cfg(mbx_build_script_launcher)]
+    match install_embedded_launcher(mbx, executable) {
+        Ok(()) => return Ok(()),
+        Err(error) => log::debug!(
+            "copying mbx to {} because its launcher could not be installed: {error}",
+            executable.display()
+        ),
+    }
+    // A complete mbx at the build script's path works wherever the launcher
+    // does not: in an mbx built without one, and where mbx cannot be pinned
+    // under the profile. It costs far more, because Windows scans each new
+    // executable before its first run and the cost follows the file's size.
     std::fs::copy(mbx, executable).map(|_| ())
+}
+
+/// The launcher this mbx was built with: `launcher/main.rs`, compiled by the
+/// build script.
+#[cfg(mbx_build_script_launcher)]
+const LAUNCHER: &[u8] = include_bytes!(env!("MBX_BUILD_SCRIPT_LAUNCHER"));
+
+/// Write the launcher to a build script's path and pin this mbx under the
+/// profile for it to start.
+#[cfg(mbx_build_script_launcher)]
+fn install_embedded_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
+    use crate::build_script_launcher as launcher;
+
+    let profile = executable
+        .ancestors()
+        .nth(profile_depth(executable))
+        .ok_or_else(|| std::io::Error::other("build-script path has no Cargo profile directory"))?;
+    let identity = pinned_binary_identity(mbx)?;
+    // The launcher reads the pinned binary's directory from the end of its
+    // own file, and looks for it by a path relative to itself, so a target
+    // directory that moves keeps working.
+    let trailer = launcher::trailer(&identity)
+        .ok_or_else(|| std::io::Error::other("the pinned mbx has no name a launcher can carry"))?;
+    install_pinned_binary(
+        mbx,
+        &profile
+            .join(launcher::SHIMS_DIRECTORY)
+            .join(&identity)
+            .join("mbx.exe"),
+    )?;
+    let mut installed = Vec::with_capacity(LAUNCHER.len() + trailer.len());
+    installed.extend_from_slice(LAUNCHER);
+    installed.extend_from_slice(&trailer);
+    std::fs::write(executable, installed)
+}
+
+/// Pin `mbx` at `destination` by hard link, which Windows does not scan
+/// again, or by a copy when the two are on different volumes.
+#[cfg(mbx_build_script_launcher)]
+fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| std::io::Error::other("pinned shim has no parent directory"))?;
+    std::fs::create_dir_all(parent)?;
+    match std::fs::hard_link(mbx, destination) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(_) => {}
+    }
+    // Races between installers are harmless because this identity names
+    // identical mbx bytes, and the rename publishes a complete file.
+    let temporary = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+    std::fs::copy(mbx, &temporary)?;
+    match temporary.persist_noclobber(destination) {
+        Ok(()) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error),
+    }
 }
 
 /// Apply mbx's archive-timestamp policy to a build script's environment.
@@ -2584,6 +2665,58 @@ mod tests {
             assert!(
                 pinned.is_file(),
                 "{unit} launcher should reach the pinned binary"
+            );
+        }
+    }
+
+    #[cfg(mbx_build_script_launcher)]
+    #[test]
+    fn build_script_shims_are_small_launchers_that_reach_one_pinned_binary() {
+        use crate::build_script_launcher as launcher;
+
+        for unit in [
+            "build/fixture-0123456789abcdef/build-script-build.exe",
+            "build/fixture/0123456789abcdef/out/build_script_build.exe",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let profile = directory.path().join("target").join("debug");
+            let executable = profile.join(unit);
+            std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            std::fs::write(&executable, b"compiled build script").unwrap();
+            let modified = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+            crate::materialize::set_modified(&executable, modified).unwrap();
+
+            install(&executable, &CacheDigest::blake3(b"action")).unwrap();
+
+            let mbx = std::env::current_exe().unwrap();
+            let installed = std::fs::read(&executable).unwrap();
+            assert!(
+                installed.len() < std::fs::metadata(&mbx).unwrap().len() as usize / 4,
+                "{unit} should not be a copy of mbx"
+            );
+            assert_eq!(installed[..LAUNCHER.len()], *LAUNCHER);
+            let identity = launcher::trailer_identity(&installed).unwrap();
+            let pinned = profile
+                .join(".mbx-build-script-shims")
+                .join(identity)
+                .join("mbx.exe");
+            assert_eq!(
+                std::fs::metadata(&pinned).unwrap().len(),
+                std::fs::metadata(&mbx).unwrap().len()
+            );
+            assert_eq!(
+                launcher::plan(&executable),
+                Some(launcher::Plan::Mbx(pinned)),
+                "{unit} launcher should reach the pinned binary"
+            );
+            // Cargo compares this time with the build script's dependencies.
+            assert_eq!(
+                std::fs::metadata(&executable).unwrap().modified().unwrap(),
+                modified
+            );
+            assert_eq!(
+                std::fs::read(session::build_script_real_path(&executable)).unwrap(),
+                b"compiled build script"
             );
         }
     }
