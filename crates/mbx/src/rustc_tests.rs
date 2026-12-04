@@ -80,7 +80,6 @@ fn compiler_identity_hashes_sysroot_codegen_backends() {
 #[test]
 fn compiler_environment_keys_only_what_is_set() {
     assert!(compiler_environment(&[], |_| None).is_empty());
-    assert!(compiler_environment(&["MACOSX_DEPLOYMENT_TARGET"], |_| None).is_empty());
     assert_eq!(
         compiler_environment(&[], |name| (name == "RUSTC_BOOTSTRAP").then(|| "1".into())),
         BTreeMap::from([("RUSTC_BOOTSTRAP".into(), Some("1".into()))])
@@ -106,6 +105,21 @@ fn compiler_environment_keys_the_deployment_target_the_target_reads() {
         BTreeMap::from([("MACOSX_DEPLOYMENT_TARGET".into(), Some("12.0".into()))])
     );
     assert!(compiler_environment(&[], set).is_empty());
+}
+
+/// A result stored before deployment targets were keyed may have been built
+/// with any value. An unset variable is therefore recorded as unset, which
+/// gives the compilation a key no such result has.
+#[test]
+fn compiler_environment_records_an_unset_deployment_target() {
+    assert_eq!(
+        compiler_environment(&["MACOSX_DEPLOYMENT_TARGET"], |_| None),
+        BTreeMap::from([("MACOSX_DEPLOYMENT_TARGET".into(), None)])
+    );
+    assert_ne!(
+        compiler_environment(&["MACOSX_DEPLOYMENT_TARGET"], |_| None),
+        compiler_environment(&[], |_| None)
+    );
 }
 
 #[test]

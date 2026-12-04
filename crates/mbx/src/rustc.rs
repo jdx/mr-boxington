@@ -3488,18 +3488,27 @@ const COMPILER_ENVIRONMENT: [&str; 1] = ["RUSTC_BOOTSTRAP"];
 /// `deployment_targets`, the Apple deployment-target variables its target
 /// reads ([`RustcInvocation::deployment_target_variables`]).
 ///
-/// Only a set variable enters the key, so a compilation that sets none keeps
-/// the key it always had. A value that is not UTF-8 is left out, matching
-/// rustc, which reads these with `std::env::var` and treats that as unset.
+/// A [`COMPILER_ENVIRONMENT`] variable enters the key only when set, so a
+/// compilation that sets none keeps the key it always had. A value that is
+/// not UTF-8 is left out, matching rustc, which reads these with
+/// `std::env::var` and treats that as unset.
+///
+/// A deployment-target variable is recorded even when unset. Results stored
+/// before these variables were keyed carry no trace of the value they were
+/// built with, so a compilation that reads one must not share a key with
+/// them, whatever its own value: left unset, it would otherwise restore an
+/// object built for some explicit target in place of the compiler's default.
 fn compiler_environment(
     deployment_targets: &[&str],
     lookup: impl Fn(&str) -> Option<String>,
 ) -> BTreeMap<String, Option<String>> {
-    COMPILER_ENVIRONMENT
+    let compiler = COMPILER_ENVIRONMENT
+        .into_iter()
+        .filter_map(|name| lookup(name).map(|value| (name.into(), Some(value))));
+    let deployment = deployment_targets
         .iter()
-        .chain(deployment_targets)
-        .filter_map(|name| lookup(name).map(|value| ((*name).into(), Some(value))))
-        .collect()
+        .map(|name| ((*name).into(), lookup(name)));
+    compiler.chain(deployment).collect()
 }
 
 /// Find the config Clippy would load before consulting stale dep-info.
