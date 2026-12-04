@@ -399,12 +399,8 @@ pub(crate) struct RawConfig {
     /// crates itself, so mbx caches none of its builds. The shim runs
     /// `blaze test` with `BLAZE_TESTS=all` unless `BLAZE_TESTS` is set, so a
     /// routed `cargo test` runs every test, as Cargo does; a `blaze test` run
-    /// directly defaults to the tests an edit affects. Releases of blaze from
-    /// before its rename ship `ra-jit` and no `blaze`; with only `ra-jit` on
-    /// `PATH` the shim runs `ra-jit cargo` instead, which runs Cargo when it
-    /// has to, through this shim, so those builds still use the cache. That
-    /// fallback goes away in mbx 2.0. Experimental: Linux and macOS on Apple
-    /// silicon only, where blaze builds.
+    /// directly defaults to the tests an edit affects. Experimental: Linux and
+    /// macOS on Apple silicon only, where blaze builds.
     #[usage(env = "MBX_BLAZE", default = false)]
     blaze: bool,
     /// Style of the savings line printed after a build.
