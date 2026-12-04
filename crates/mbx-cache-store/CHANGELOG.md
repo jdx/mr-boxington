@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.2.5...mbx-cache-store-v0.3.0) - 2026-12-04
+
+### Added
+
+- [**breaking**] make CI builds incremental and clean up target directories automatically ([#1086](https://github.com/jdx/mr-boxington/pull/1086))
+
+### Other
+
+- *(cache)* evict replaced dependency versions from the store first ([#1081](https://github.com/jdx/mr-boxington/pull/1081))
+
 ## [0.2.5](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.2.4...mbx-cache-store-v0.2.5) - 2026-12-01
 
 ### Fixed

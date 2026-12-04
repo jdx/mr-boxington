@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0](https://github.com/jdx/mr-boxington/compare/v1.32.0...v2.0.0) - 2026-12-04
+
+### Added
+
+- [**breaking**] make CI builds incremental and clean up target directories automatically ([#1086](https://github.com/jdx/mr-boxington/pull/1086))
+- *(targets)* remove build units of replaced dependency versions sooner ([#1079](https://github.com/jdx/mr-boxington/pull/1079))
+- *(stats)* split cache hits by local and remote and record compiler CPU time ([#1068](https://github.com/jdx/mr-boxington/pull/1068))
+- *(cache)* prefetch only the predictions of the profile being built ([#1062](https://github.com/jdx/mr-boxington/pull/1062))
+
+### Fixed
+
+- *(shim)* stop falling back to ra-jit when blaze is not installed ([#1088](https://github.com/jdx/mr-boxington/pull/1088))
+- *(cache)* rerun build scripts whose external link directory is gone ([#1087](https://github.com/jdx/mr-boxington/pull/1087))
+- *(cache)* leave CARGO_INCREMENTAL alone when deferring to another RUSTC_WRAPPER ([#1085](https://github.com/jdx/mr-boxington/pull/1085))
+- *(cc)* run clang in cl mode through a clang-cl alias of the shim ([#1080](https://github.com/jdx/mr-boxington/pull/1080))
+- *(build-script)* rerun commit-embedding scripts when git cannot open the repository ([#1074](https://github.com/jdx/mr-boxington/pull/1074))
+- *(build-script)* rerun scripts that embed the commit hash when HEAD changes ([#1071](https://github.com/jdx/mr-boxington/pull/1071))
+- *(cache)* restore binaries as writable files instead of read-only links to the cache ([#1070](https://github.com/jdx/mr-boxington/pull/1070))
+- *(cache)* stop asking a remote cache that is unreachable ([#1065](https://github.com/jdx/mr-boxington/pull/1065))
+- *(build-script)* reuse results that embed only CARGO_HOME in other checkouts ([#1059](https://github.com/jdx/mr-boxington/pull/1059))
+
+### Other
+
+- *(cache)* reuse compilations with native directory aliases ([#1077](https://github.com/jdx/mr-boxington/pull/1077))
+
 ## [1.32.0](https://github.com/jdx/mr-boxington/compare/v1.31.0...v1.32.0) - 2026-12-01
 
 ### Added

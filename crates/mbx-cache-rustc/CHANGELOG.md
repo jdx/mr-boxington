@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.23.0...mbx-cache-rustc-v0.24.0) - 2026-12-04
+
+### Added
+
+- [**breaking**] make CI builds incremental and clean up target directories automatically ([#1086](https://github.com/jdx/mr-boxington/pull/1086))
+- *(cache)* cache builds that use -Zub-checks and -Zmir-enable-passes ([#1076](https://github.com/jdx/mr-boxington/pull/1076))
+- *(stats)* split cache hits by local and remote and record compiler CPU time ([#1068](https://github.com/jdx/mr-boxington/pull/1068))
+- *(cache)* prefetch only the predictions of the profile being built ([#1062](https://github.com/jdx/mr-boxington/pull/1062))
+
+### Fixed
+
+- *(cache)* stop large C dependencies from evicting workspace crate predictions ([#1072](https://github.com/jdx/mr-boxington/pull/1072))
+- *(rustc)* cache builds that pass -C unsafe-allow-abi-mismatch ([#1058](https://github.com/jdx/mr-boxington/pull/1058))
+
+### Other
+
+- *(cache)* reuse compilations with native directory aliases ([#1077](https://github.com/jdx/mr-boxington/pull/1077))
+
 ## [0.23.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.22.0...mbx-cache-rustc-v0.23.0) - 2026-12-01
 
 ### Fixed
