@@ -507,6 +507,9 @@ fn cargo_with_settings_bypass_log_and_roots(
         .enable_all()
         .build()?;
 
+    // Compared once Cargo is done, so a lockfile that changed underneath the
+    // build is not taken for the one it compiled.
+    let lockfile = crate::target_outdated::lockfile_digest(&roots.workspace_root).ok();
     let session_outcome = runtime.block_on(async {
         let session = match CacheSession::start_with_jobs(
             session_dir.path(),
@@ -686,6 +689,12 @@ fn cargo_with_settings_bypass_log_and_roots(
     });
     // Tests are over; give back whatever a nextest run held for them.
     drop(test_runner);
+    // Read before a launched application runs: it, or whatever else happens
+    // while it does, may leave a lockfile nothing here was built with.
+    let built_lockfile = lockfile.filter(|before| {
+        crate::target_outdated::lockfile_digest(&roots.workspace_root)
+            .is_ok_and(|after| after == *before)
+    });
     // Finish the build session before the application takes over stderr, but
     // keep the automatic target sweep after it exits: collection must not
     // remove the executable Cargo just selected before we have started it.
@@ -708,10 +717,16 @@ fn cargo_with_settings_bypass_log_and_roots(
         other => other,
     };
     if view_lease.is_some()
-        && compiles(arguments)
+        && compiles(&expanded)
+        && let Some(lockfile) = &built_lockfile
         && matches!(&session_outcome, Ok((Ok(status), _)) if *status == ExitCode::SUCCESS)
     {
-        target::record_successful_build(config, &roots.workspace_root, &placement.touch_path);
+        target::record_successful_build(
+            config,
+            &roots.workspace_root,
+            &placement.touch_path,
+            lockfile,
+        );
     }
     // Finishing a command counts as using its target, even if Cargo failed.
     // Refresh while collection is still excluded, then release before the sweep.

@@ -30,10 +30,14 @@ pub(crate) fn recorded(view: &Path) -> bool {
     view.join(STAMP).is_file()
 }
 
-/// Note that a build of `workspace_root` into `view` succeeded.
-pub(crate) fn record_build(view: &Path, workspace_root: &Path) -> std::io::Result<()> {
+/// Identifies the `Cargo.lock` of `workspace_root` as it is now.
+pub(crate) fn lockfile_digest(workspace_root: &Path) -> std::io::Result<String> {
     let lockfile = std::fs::read(workspace_root.join("Cargo.lock"))?;
-    let digest = CacheDigest::blake3(&lockfile).hash;
+    Ok(CacheDigest::blake3(&lockfile).hash)
+}
+
+/// Note that a build into `view` succeeded with the lockfile `digest` names.
+pub(crate) fn record_build(view: &Path, digest: &str) -> std::io::Result<()> {
     let stamp = view.join(STAMP);
     if std::fs::read_to_string(&stamp).is_ok_and(|recorded| recorded == digest) {
         return Ok(());

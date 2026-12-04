@@ -1556,10 +1556,15 @@ impl From<Option<usize>> for EarlyRemoval {
     }
 }
 
-/// Record that a build of `workspace_root` into `target_dir` succeeded, which
-/// lets collection judge the target's units against the lockfile that build
-/// used. A target mbx does not manage is left alone.
-pub(crate) fn record_successful_build(config: &Config, workspace_root: &Path, target_dir: &Path) {
+/// Record that a build of `workspace_root` into `target_dir` succeeded with the
+/// lockfile `lockfile` identifies, which lets collection judge the target's
+/// units against it. A target mbx does not manage is left alone.
+pub(crate) fn record_successful_build(
+    config: &Config,
+    workspace_root: &Path,
+    target_dir: &Path,
+    lockfile: &str,
+) {
     if !view_record_path(&config.target.root, workspace_root).exists() {
         return;
     }
@@ -1573,7 +1578,7 @@ pub(crate) fn record_successful_build(config: &Config, workspace_root: &Path, ta
     if !written.starts_with(&expected) {
         return;
     }
-    if let Err(error) = crate::target_outdated::record_build(&expected, workspace_root) {
+    if let Err(error) = crate::target_outdated::record_build(&expected, lockfile) {
         log::debug!("the built lockfile was not recorded: {error}");
     }
 }

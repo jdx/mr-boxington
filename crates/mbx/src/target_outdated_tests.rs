@@ -154,7 +154,7 @@ fn judges_only_the_lockfile_a_build_succeeded_with() {
     let later = SystemTime::now() + DAY;
     assert!(LockedPackages::built(&view, &workspace, later).is_none());
 
-    record_build(&view, &workspace).unwrap();
+    record_build(&view, &lockfile_digest(&workspace).unwrap()).unwrap();
     assert!(LockedPackages::built(&view, &workspace, later).is_some());
     assert!(
         LockedPackages::built(&view, &workspace, SystemTime::now() - DAY).is_none(),
