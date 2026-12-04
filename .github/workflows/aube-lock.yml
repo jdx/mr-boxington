@@ -25,7 +25,7 @@ jobs:
       # shared workflow gates itself on the sender being renovate[bot], so our
       # own fix-up push cannot re-enter it.
       contents: write
-    uses: jdx/renovate-config/.github/workflows/aube-lock.yml@36e48aec8b564274177ba98670f51f9c389685be # v1.2.1
+    uses: jdx/renovate-config/.github/workflows/aube-lock.yml@3412e408028816c8b0b607988ac85c1724e2cd32 # v1.2.2
     secrets:
       AUBE_LOCK_APP_CLIENT_ID: ${{ secrets.AUBE_LOCK_APP_CLIENT_ID }}
       AUBE_LOCK_APP_PRIVATE_KEY: ${{ secrets.AUBE_LOCK_APP_PRIVATE_KEY }}
