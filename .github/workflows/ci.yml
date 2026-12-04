@@ -50,7 +50,7 @@ jobs:
       # when it touches the dependency graph; the daily advisories workflow
       # reports new advisories against main otherwise.
       - name: Check bans, licenses, and sources
-        uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check bans licenses sources
       - name: Detect dependency changes
@@ -70,7 +70,7 @@ jobs:
           echo "deps-changed=$deps_changed" >> "$GITHUB_OUTPUT"
       - name: Check advisories
         if: steps.deps.outputs.deps-changed == 'true'
-        uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories
       - name: Run lint, build, tests, and documentation checks
