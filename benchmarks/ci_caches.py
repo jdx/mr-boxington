@@ -230,20 +230,31 @@ def summarize(
                 )
             if not kept:
                 continue
-            if row != "cargo" and cold_units:
-                for r in kept:
+            # Cargo compiles every package under kache whether or not kache
+            # answers, so only kache's own report says whether its cache was
+            # restored. A job without a readable report cannot be told from
+            # a cold build and is not published.
+            for r in kept:
+                if row == "kache":
                     counts = kache_counts(r.get("tool_report"))
-                    missed = (
-                        counts is not None and counts[0] == 0
-                        if row == "kache"
-                        else int(r["compiled_units"])
-                        >= MISSED_RESTORE_SHARE * cold_units
-                    )
-                    if missed:
+                    if counts is None:
                         failures.append(
-                            f"{case}/{row}: trial {r['trial']} restored nothing on "
-                            "the image that saved its cache"
+                            f"{case}/{row}: trial {r['trial']} left no kache "
+                            "report to read its cache hits from"
                         )
+                        continue
+                    missed = counts[0] == 0
+                elif row != "cargo" and cold_units:
+                    missed = (
+                        int(r["compiled_units"]) >= MISSED_RESTORE_SHARE * cold_units
+                    )
+                else:
+                    missed = False
+                if missed:
+                    failures.append(
+                        f"{case}/{row}: trial {r['trial']} restored nothing on "
+                        "the image that saved its cache"
+                    )
             cell = {
                 "tool": row,
                 "wall_duration_ns": _median([total_ns(r) for r in kept]),

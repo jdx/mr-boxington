@@ -9,6 +9,9 @@ import real_world
 
 WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 SECOND = 1_000_000_000
+KACHE_REPORT = (
+    "  Hit rate  99.8%  924 of 926 crates from cache, 2 compiled, 9 not cached\n"
+)
 
 
 def record(row, case, trial, *, restore, build, image="ubuntu26/1", units=5, **extra):
@@ -34,7 +37,7 @@ def record(row, case, trial, *, restore, build, image="ubuntu26/1", units=5, **e
             "cargo": "cargo 1.100.1 (0123abc 2026-11-20)",
             "tool": {"mbx": "mbx 2.0.0", "kache": "kache 2.5.0"}.get(row, ""),
         },
-        "tool_report": "",
+        "tool_report": KACHE_REPORT if row == "kache" else "",
         "workflow_run": "1",
         **extra,
     }
@@ -206,6 +209,7 @@ class SummarizeTest(unittest.TestCase):
         self.assertEqual(cell(results, "commit", "mbx")["cache_bytes"], 547_000_000)
         self.assertIn(
             "In the median job, Cargo compiled 5 packages under rust-cache; "
+            "kache answered 924 of 926 compiler calls from its cache; "
             "Cargo compiled 5 packages under mbx.",
             second,
         )
@@ -246,6 +250,33 @@ class KacheCountsTest(unittest.TestCase):
         self.assertIn(
             "commit/kache: trial 1 restored nothing on the image that saved its cache",
             results["failures"],
+        )
+
+
+    def test_a_kache_job_without_a_readable_report_is_not_accepted(self) -> None:
+        # `kache stats` failing leaves its error text, or nothing, in the
+        # record. Neither says the cache was restored.
+        for report in ("", "error: no build session found\n"):
+            with self.subTest(report=report):
+                broken = {("kache", "no-change", 2): {"tool_report": report}}
+
+                results = ci_caches.summarize(
+                    "hk", run(overrides=broken), {}, trials=3
+                )
+
+                self.assertFalse(results["passed"])
+                self.assertIn(
+                    "no-change/kache: trial 2 left no kache report to read its "
+                    "cache hits from",
+                    results["failures"],
+                )
+
+    def test_a_kache_job_with_hits_is_accepted(self) -> None:
+        results = ci_caches.summarize("hk", run(), {}, trials=3)
+
+        self.assertTrue(results["passed"], results["failures"])
+        self.assertEqual(
+            cell(results, "no-change", "kache")["stats"], {"hits": 924, "lookups": 926}
         )
 
 

@@ -146,7 +146,10 @@ A row's time is its cache step plus its build. Downloading the dependencies'
 sources is timed separately and left out. A job that ran on a different runner
 image from the job that saved its cache is left out too, for every row. The
 run fails when a cell keeps fewer than three jobs, or when a job restored
-nothing on the image that saved its cache.
+nothing on the image that saved its cache. A kache job is judged by
+`kache stats --last-build`, since Cargo compiles every package under kache
+either way: a report that is missing, unreadable, or shows no hits fails the
+run.
 
 To refresh a project's results, run the workflow from the Actions tab with
 that project as `subject`, download the `results-ci-<subject>` artifact, and
