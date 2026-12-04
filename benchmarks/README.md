@@ -8,6 +8,7 @@ commands from the repository root after `mise install`.
 | Did mbx startup get more expensive? | `mise run perf` | Instruction counts and wall time from `tak` |
 | How does mbx compare on a real project? | `mise run bench` | One trial of warm, second-worktree, commit, and edit scenarios |
 | How are the website's results refreshed? | `mise run bench:refresh` | Three trials of every scenario for hk and aube |
+| How does mbx compare with other CI cache actions? | [`bench-ci-caches` workflow](../.github/workflows/bench-ci-caches.yml) | Restore plus build on fresh GitHub-hosted runners |
 | Are cached builds correct in this workspace? | `measure_builds.py --verify` | Versioned reports, logs, and verification results |
 
 ## Startup cost
@@ -127,3 +128,31 @@ on `main` also opens or updates that PR. Manual `dry_run` and `source` runs
 produce reports without proposing an update; `source` measures the selected
 source ref instead of the latest release. Do not hand-edit timings to match an
 expected result.
+
+## CI cache actions
+
+The [`bench-ci-caches` workflow](../.github/workflows/bench-ci-caches.yml)
+compares plain Cargo, `Swatinem/rust-cache`, kache through
+`kunobi-ninja/kache-action`, and mbx through `jdx/mr-boxington-action`. A
+cache action works between jobs, so each row is a set of real jobs on
+GitHub-hosted runners: one job builds the parent commit and saves the row's
+cache, then five jobs build the same commit and five build the next one, each
+on a fresh runner that restores that cache. Every action runs with its
+defaults. `ci_caches.py plan` names the commits, which for hk and aube are the
+pair `real_world.py` pins, and `ci_caches.py collect` turns the jobs' records
+into `results-ci-<subject>.json`.
+
+A row's time is its cache step plus its build. Downloading the dependencies'
+sources is timed separately and left out. A job that ran on a different runner
+image from the job that saved its cache is left out too, for every row. The
+run fails when a cell keeps fewer than three jobs, or when a job restored
+nothing on the image that saved its cache.
+
+To refresh a project's results, run the workflow from the Actions tab with
+that project as `subject`, download the `results-ci-<subject>` artifact, and
+commit its JSON file here. To measure a change to the harness before it is
+merged, give its pull request the label `bench-ci-caches:<subject>`.
+
+Rows run one after another, and each row's cache entries are deleted when it
+is measured, so a run holds at most one row's entries in the repository's
+Actions cache storage: about 0.5 GB for hk, 1.4 GB for aube and 3 GB for mise.

@@ -156,17 +156,16 @@ def _first(values: list[str]) -> str | None:
 
 
 def kache_counts(report: str | None) -> tuple[int, int] | None:
-    """Hits and misses from `kache stats --last-build`, when it printed them."""
-    if not report:
+    """Cache hits and cacheable compiles from `kache stats --last-build`.
+
+    Its report has a line such as
+    `Hit rate  99.8%  924 of 926 crates from cache, 2 compiled, 9 not cached`.
+    """
+    match = re.search(r"([\d,]+) of ([\d,]+) crates from cache", report or "")
+    if match is None:
         return None
-    hits = re.search(r"(?im)^\s*(?:local |total )?hits?\D*?(\d[\d,]*)", report)
-    misses = re.search(r"(?im)^\s*misses\D*?(\d[\d,]*)", report)
-    if hits is None or misses is None:
-        return None
-    return (
-        int(hits.group(1).replace(",", "")),
-        int(misses.group(1).replace(",", "")),
-    )
+    hits, total = (int(group.replace(",", "")) for group in match.groups())
+    return hits, total
 
 
 def summarize(
@@ -262,9 +261,27 @@ def summarize(
             if row == "kache" and all(c is not None for c in counts):
                 cell["stats"] = {
                     "hits": _median([c[0] for c in counts]),
-                    "misses": _median([c[1] for c in counts]),
+                    "lookups": _median([c[1] for c in counts]),
                 }
             cells.append(cell)
+
+        # What each build still had to do, in the tool's own terms: Cargo
+        # names every package it compiles, and kache, which sits under Cargo
+        # as the compiler, reports how many calls it answered.
+        work = []
+        for cell in cells:
+            if cell["tool"] in ("rust-cache", "mbx"):
+                work.append(
+                    f"Cargo compiled {_plural(cell['compiled_units'], 'package')} "
+                    f"under {cell['tool']}"
+                )
+            elif "stats" in cell:
+                work.append(
+                    f"kache answered {cell['stats']['hits']:,} of "
+                    f"{cell['stats']['lookups']:,} compiler calls from its cache"
+                )
+        if work:
+            notes.append("In the median job, " + "; ".join(work) + ".")
 
         if case == CASES[0]:
             sized = [row for row in ROWS if row in caches]
@@ -327,17 +344,17 @@ def summarize(
     notes = []
     if measured:
         notes.append(
-            f"The {len(measured)} measured jobs ran on "
+            f"Of the {len(measured)} measured jobs, "
             + ", ".join(
-                f"{_plural(count, 'runner')} with {cpus} CPUs and {memory} GB"
+                f"{count} ran with {cpus} CPUs and {memory} GB"
                 for (cpus, memory), count in sorted(sizes.items())
             )
             + "; "
             + ", ".join(
-                f"{count} with their root disk on {device}"
+                f"{count} had their root disk on {device}"
                 for device, count in sorted(disks.items())
             )
-            + f"; across {_plural(len(models), 'CPU model')}."
+            + f". They ran on {_plural(len(models), 'CPU model')}."
         )
 
     return {

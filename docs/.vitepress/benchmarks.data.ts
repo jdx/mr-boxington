@@ -26,9 +26,21 @@ export interface BenchmarkCell {
   min_available_bytes?: number | null;
   /** Contention only: the bound the scheduled cell was given, else null. */
   permits?: number | null;
+  /**
+   * CI only: the medians of the two halves of the wall clock. The cache
+   * step, which installs the tool, downloads the entry and unpacks it, and
+   * the build that follows.
+   */
+  restore_duration_ns?: number;
+  build_duration_ns?: number;
+  /** CI only: jobs left out for running on another image than the cache's. */
+  excluded_trials?: number;
+  /** CI only: the size of the cache entries the row saved. */
+  cache_bytes?: number;
   stats?: {
     lookups?: number;
     hits?: number;
+    misses?: number;
     predictions_loaded?: number;
     restored_output_files?: number;
   };
@@ -46,10 +58,13 @@ interface BenchmarkScenarioBase {
   baseline?: string;
   /**
    * "build" times one build per tool; "contention" compares sequential and
-   * parallel commands and reports what the machine did. Absent on runs
+   * parallel commands and reports what the machine did; "ci" times a cache
+   * action's restore and the build after it on a fresh runner. Absent on runs
    * published before the contention scenario existed, which are all "build".
    */
-  kind?: "build" | "contention";
+  kind?: "build" | "contention" | "ci";
+  /** Sentences the harness wrote about this scenario's own run. */
+  notes?: string[];
   results: BenchmarkCell[];
   skipped: string[];
 }
@@ -70,6 +85,8 @@ export interface BenchmarkResults {
   runner: string;
   workflow_run: string | null;
   versions: Record<string, string | null>;
+  /** Sentences the harness wrote about the whole run, such as its runners. */
+  notes?: string[];
   passed: boolean;
   scenarios: BenchmarkScenario[];
 }
