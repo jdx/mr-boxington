@@ -402,8 +402,10 @@ Removing a target directory never removes cached compilations from the store.
 When the store itself must shrink, compilations no live checkout uses go
 first. That includes compilations of a registry dependency version that no live
 checkout's `Cargo.lock` names any more: after `cargo update`, the replaced
-versions stop being protected at the next sweep. A checkout whose `Cargo.lock`
-mbx cannot read keeps everything its builds recorded. A live checkout's other
+versions stop being protected at the next sweep. Build-script runs, compilations
+that also read your own sources, and C or C++ files compiled from outside the
+registry keep their protection. A checkout whose `Cargo.lock` mbx cannot read
+keeps everything its builds recorded. A live checkout's other
 compilations go only when that is not enough to bring the store within its
 budget or relieve a short cache disk, and losing one costs a recompile.
 

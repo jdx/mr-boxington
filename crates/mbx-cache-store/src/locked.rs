@@ -15,6 +15,22 @@ use std::path::{Path, PathBuf};
 /// How a prediction names a file inside an unpacked registry package.
 const REGISTRY_SOURCES: &str = "${cargo_registry}/src/";
 
+/// The adapters whose predictions list what a compilation read. Others, such
+/// as build-script runs, list inputs that say less about what was compiled.
+const RUSTC_ADAPTER: &str = "rustc";
+const CC_ADAPTER: &str = "cc-path-binding-v3";
+
+/// Roots holding the sources of whoever is building: the workspace, and a path
+/// dependency outside it.
+const OWN_SOURCES: [&str; 2] = ["${workspace}", "${package}"];
+
+/// Marks an input that is a directory a crate links from, not a file it was
+/// compiled from.
+const NATIVE_DIRECTORY: &str = "@native-directory:";
+
+/// Marks an input that is a C include directory's list of names.
+const INCLUDE_MANIFEST: &str = "@include-manifest:";
+
 /// The largest input list read back from a compacted prediction, matching what
 /// the adapters accept.
 const MAX_DECODED_INPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -51,25 +67,57 @@ impl LockedPackages {
         locked
     }
 
-    /// Whether `prediction`, recorded under `identity`, compiled only registry
-    /// packages that no lockfile names any more.
+    /// Whether `prediction`, recorded under `identity`, compiled a registry
+    /// package, and read no registry package that a lockfile still names.
     ///
     /// Anything uncertain answers no: an identity with an unreadable lockfile,
-    /// a payload this cannot read, or a compilation that names no registry
-    /// source, such as a workspace crate.
+    /// a payload this cannot read, a compilation that read the builder's own
+    /// sources or names no registry source, and a C compilation whose source
+    /// file is not in a registry package. Linking against a library that a
+    /// package ships does not count as reading it.
     pub(crate) fn supersedes(&self, identity: &str, prediction: &ActionPrediction) -> bool {
+        let compiles_c = match prediction.adapter.as_str() {
+            RUSTC_ADAPTER => false,
+            CC_ADAPTER => true,
+            _ => return false,
+        };
         if self.unknown.contains(identity) {
             return false;
         }
-        let Some(inputs) = inputs(&prediction.payload) else {
+        let Some(payload) = Payload::read(&prediction.payload) else {
             return false;
         };
-        let mut packages = inputs
+        let read = payload
+            .inputs
             .iter()
-            .filter_map(|input| package_directory(input))
-            .peekable();
+            .filter(|input| !input.starts_with(NATIVE_DIRECTORY));
+        if read.clone().any(|input| {
+            let path = input.strip_prefix(INCLUDE_MANIFEST).unwrap_or(input);
+            OWN_SOURCES.iter().any(|root| path.starts_with(root))
+        }) {
+            return false;
+        }
+        // A C compilation reads headers from anywhere, so only its source says
+        // whose it is. One generated into the target directory may be a
+        // workspace crate's, whatever it includes.
+        if compiles_c && !source_is_in_registry(&payload) {
+            return false;
+        }
+        let mut packages = read.filter_map(|input| package_directory(input)).peekable();
         packages.peek().is_some() && packages.all(|package| !self.directories.contains(package))
     }
+}
+
+/// Whether every input bearing the source file's name is a registry source,
+/// and there is at least one.
+fn source_is_in_registry(payload: &Payload) -> bool {
+    let mut sources = payload
+        .inputs
+        .iter()
+        .filter(|input| !input.starts_with(INCLUDE_MANIFEST))
+        .filter(|input| input.rsplit(['/', '\\']).next() == Some(payload.source_name.as_str()))
+        .peekable();
+    sources.peek().is_some() && sources.all(|source| package_directory(source).is_some())
 }
 
 /// The source directory names of the registry packages in a workspace's
@@ -102,19 +150,32 @@ fn registry_directories(workspace_root: &Path) -> Option<Vec<String>> {
     )
 }
 
-/// The input paths a rustc or C prediction recorded.
-fn inputs(payload: &str) -> Option<Vec<String>> {
-    #[derive(Deserialize)]
-    struct Payload {
-        inputs: Vec<String>,
-    }
-    let inputs = serde_json::from_str::<Payload>(payload).ok()?.inputs;
-    // A compacted list always opens with a path that shares nothing; a plain
-    // path starts with a placeholder, a root, or a file name.
-    if inputs.first().is_some_and(|input| input.starts_with("0:")) {
-        mbx_cache_core::prefix_coding::expand_paths(&inputs, MAX_DECODED_INPUT_BYTES).ok()
-    } else {
-        Some(inputs)
+/// What a rustc or C prediction recorded about the files it read.
+#[derive(Deserialize)]
+struct Payload {
+    inputs: Vec<String>,
+    /// The name of a C compilation's source file.
+    #[serde(default)]
+    source_name: String,
+}
+
+impl Payload {
+    fn read(payload: &str) -> Option<Self> {
+        let mut payload = serde_json::from_str::<Self>(payload).ok()?;
+        // A compacted list always opens with a path that shares nothing; a
+        // plain path starts with a placeholder, a root, or a file name.
+        if payload
+            .inputs
+            .first()
+            .is_some_and(|input| input.starts_with("0:"))
+        {
+            payload.inputs = mbx_cache_core::prefix_coding::expand_paths(
+                &payload.inputs,
+                MAX_DECODED_INPUT_BYTES,
+            )
+            .ok()?;
+        }
+        Some(payload)
     }
 }
 

@@ -2045,14 +2045,32 @@ fn record_packages<const N: usize>(
     adapter: &str,
     packages: [(&str, &[String]); N],
 ) -> [CacheDigest; N] {
-    let built = packages.map(|(label, inputs)| {
+    record_payloads(
+        store,
+        identity,
+        workspace_root,
+        packages.map(|(label, inputs)| {
+            let payload = serde_json::json!({ "version": 1, "inputs": inputs });
+            (label, adapter, payload)
+        }),
+    )
+}
+
+/// [`record_packages`] with each prediction's adapter and payload spelled out.
+fn record_payloads<const N: usize>(
+    store: &Path,
+    identity: &str,
+    workspace_root: &Path,
+    predictions: [(&str, &str, serde_json::Value); N],
+) -> [CacheDigest; N] {
+    let built = predictions.map(|(label, adapter, payload)| {
         let output = store_object(store, format!("{label} output").as_bytes());
         let action = store_result(store, label, std::slice::from_ref(&output));
         let prediction = ActionPrediction {
             invocation: CacheDigest::blake3(label.as_bytes()),
             action,
             adapter: adapter.into(),
-            payload: serde_json::json!({ "version": 1, "inputs": inputs }).to_string(),
+            payload: payload.to_string(),
         };
         (output, prediction)
     });
@@ -2067,6 +2085,11 @@ fn record_packages<const N: usize>(
         .join(format!("{identity}.json"));
     write_atomic(&path, &serde_json::to_vec(&manifest).unwrap()).unwrap();
     built.map(|(output, _)| output)
+}
+
+/// A C compilation's payload: its inputs and the name of its source file.
+fn c_payload(source_name: &str, inputs: &[String]) -> serde_json::Value {
+    serde_json::json!({ "version": 1, "inputs": inputs, "source_name": source_name })
 }
 
 fn registry_inputs(package: &str) -> Vec<String> {
@@ -2124,23 +2147,29 @@ fn replaced_registry_versions_stop_being_rooted() {
     let checkout = directory.path().join("checkout");
     write_lockfile(&checkout, &[("dep", "2.0.0"), ("other", "1.0.0+meta")]);
     let compacted = mbx_cache_core::prefix_coding::compact_paths(&registry_inputs("dep-1.0.0"));
-    let [old, current, metadata, c_old, local] = record_packages(
+    let c_inputs = [
+        registry_inputs("native-sys-0.1.0")[0].clone(),
+        format!(
+            "@include-manifest:{}",
+            registry_inputs("native-sys-0.1.0")[1]
+        ),
+        "${target}/debug/build/native-sys/out/config.h".to_string(),
+        "/usr/include/stdio.h".to_string(),
+    ];
+    let record = |label, inputs: &[String]| {
+        let payload = serde_json::json!({ "version": 1, "inputs": inputs });
+        (label, "rustc", payload)
+    };
+    let [old, current, metadata, c_old, local] = record_payloads(
         &store,
         &"a".repeat(64),
         &checkout,
-        "rustc",
         [
-            ("old", &compacted),
-            ("current", &registry_inputs("dep-2.0.0")),
-            ("metadata", &registry_inputs("other-1.0.0+meta")),
-            (
-                "c",
-                &[format!(
-                    "@include-manifest:{}",
-                    registry_inputs("native-sys-0.1.0")[0]
-                )],
-            ),
-            ("local", &["${workspace}/src/lib.rs".to_string()]),
+            record("old", &compacted),
+            record("current", &registry_inputs("dep-2.0.0")),
+            record("metadata", &registry_inputs("other-1.0.0+meta")),
+            ("c", "cc-path-binding-v3", c_payload("lib.rs", &c_inputs)),
+            record("local", &["${workspace}/src/lib.rs".to_string()]),
         ],
     );
 
@@ -2154,6 +2183,53 @@ fn replaced_registry_versions_stop_being_rooted() {
             (&local, true),
         ],
     );
+}
+
+#[test]
+fn compilations_that_only_touch_a_replaced_version_stay_rooted() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let checkout = directory.path().join("checkout");
+    write_lockfile(&checkout, &[("dep", "2.0.0")]);
+    let replaced = registry_inputs("dep-1.0.0")[0].clone();
+    let with = |own: &str| [own.to_string(), replaced.clone()];
+    let rust = |inputs: &[String]| serde_json::json!({ "version": 1, "inputs": inputs });
+    let outputs = record_payloads(
+        &store,
+        &"a".repeat(64),
+        &checkout,
+        [
+            // A build script that reruns on a file in its own package.
+            ("run", "build-script", rust(std::slice::from_ref(&replaced))),
+            // A crate that links against a library a replaced package ships.
+            (
+                "native",
+                "rustc",
+                rust(&[
+                    "${cargo_home}/git/checkouts/app/src/lib.rs".to_string(),
+                    format!("@native-directory:{replaced}"),
+                ]),
+            ),
+            ("include", "rustc", rust(&with("${workspace}/src/lib.rs"))),
+            (
+                "workspace c",
+                "cc-path-binding-v3",
+                c_payload("shim.c", &with("${workspace}/shim.c")),
+            ),
+            (
+                "generated c",
+                "cc-path-binding-v3",
+                c_payload("wrap.c", &with("${target}/debug/build/app/out/wrap.c")),
+            ),
+            (
+                "unnamed c",
+                "cc-path-binding-v3",
+                c_payload("", std::slice::from_ref(&replaced)),
+            ),
+        ],
+    );
+
+    assert_survivors(&store, &outputs.each_ref().map(|output| (output, true)));
 }
 
 #[test]
