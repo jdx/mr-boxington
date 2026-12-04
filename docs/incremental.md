@@ -194,6 +194,11 @@ cache, and their dependents may also miss. Use this mode only when you want
 that tradeoff. It has no effect in CI or when eager incremental reuse is
 enabled; see [Overrides and CI](#overrides-and-ci).
 
+When `RUSTC_WRAPPER` or Cargo's `build.rustc-wrapper` already names another
+tool, mbx defers to it and caches no Rust compilations. It then leaves
+`CARGO_INCREMENTAL` alone, with or without `MBX_INCREMENTAL`: a value in your
+environment applies, and otherwise Cargo's profile settings decide.
+
 ## Overrides and CI
 
 - `MBX_LEARNED_INCREMENTAL=0` disables learned incremental reuse.
@@ -207,7 +212,10 @@ enabled; see [Overrides and CI](#overrides-and-ci).
   Cargo incremental mode and learned incremental reuse. `MBX_INCREMENTAL=1`,
   `MBX_LEARNED_INCREMENTAL=1`, and the `incremental` and `learned_incremental`
   settings do not re-enable them. Eager incremental reuse is the only
-  incremental mode available in CI, and only when explicitly enabled.
+  incremental mode available in CI, and only when explicitly enabled. The
+  exception is a build that
+  [defers to another `RUSTC_WRAPPER`](#cargo-incremental-mode): Cargo's own
+  settings decide there, so set `CARGO_INCREMENTAL=0` to keep it off.
 
 ## Incremental counts in the build summary
 
