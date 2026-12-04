@@ -92,10 +92,8 @@ you run yourself defaults to the tests an edit affects and can reuse passing
 results.
 
 Releases of blaze from before its rename to `blaze` ship `ra-jit` and no
-`blaze`. With only `ra-jit` on `PATH`, the shim runs `ra-jit cargo build`
-instead, and `ra-jit`'s own Cargo builds come back through the Cargo shim that
-`mbx setup` installs, so they use the cache. This fallback goes away in
-mbx 2.0.
+`blaze`. mbx 1.x ran `ra-jit cargo build` when only `ra-jit` was on `PATH`;
+mbx 2.0 does not, and builds with Cargo until a `blaze` is installed.
 
 blaze builds with its own pinned toolchain whatever toolchain the project
 selects (`blaze toolchain --path` shows it), so the entries its builds store

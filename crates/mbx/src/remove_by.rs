@@ -1,5 +1,9 @@
 //! A compile-time reminder to delete code that was only meant to live for a
 //! while, such as a fallback for a tool's older releases.
+//!
+//! Nothing carries a marker at the moment, so the lints for unused code are
+//! off here. That keeps the macro for the next piece of temporary code.
+#![allow(dead_code, unused_imports, unused_macros)]
 
 /// Whether the dotted number `a` is older than `b`, comparing each number in
 /// order; a missing number counts as 0 and a suffix such as `-rc.1` is ignored.
@@ -38,7 +42,7 @@ pub(crate) const fn version_lt(a: &str, b: &str) -> bool {
 /// removed. Remove every `remove_by!` with the same id along with it.
 ///
 /// ```ignore
-/// remove_by!("2.0.0", "ra-jit-fallback");
+/// remove_by!("3.0.0", "old-tool-fallback");
 /// ```
 macro_rules! remove_by {
     ($remove_at:literal, $id:literal) => {
