@@ -236,6 +236,34 @@ fn a_mapped_file_marks_the_plain_target_directory_it_is_in() {
     assert!(!nothing.holds_directory(&target));
 }
 
+/// One recorded target directory can lie inside another. A program running
+/// from the inner one marks both, whichever is listed first.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_in_a_nested_plain_target_directory_marks_both_directories() {
+    let directory = tempfile::tempdir().unwrap();
+    let outer = directory.path().join("widget/target");
+    let inner = outer.join("llvm-cov-target");
+    std::fs::create_dir_all(inner.join("debug")).unwrap();
+    let process = directory.path().join("proc").join("7");
+    std::fs::create_dir_all(process.join("fd")).unwrap();
+    std::os::unix::fs::symlink(inner.join("debug/app"), process.join("fd/3")).unwrap();
+
+    for directories in [
+        [outer.clone(), inner.clone()],
+        [inner.clone(), outer.clone()],
+    ] {
+        let found = scan_all(
+            &directory.path().join("proc"),
+            &directory.path().join("no-views"),
+            &directories,
+            Instant::now() + SCAN_LIMIT,
+        );
+        assert!(found.holds_directory(&outer));
+        assert!(found.holds_directory(&inner));
+    }
+}
+
 /// A plain target directory reached through a link is found under the path
 /// processes report, and asked for by either name.
 #[cfg(target_os = "linux")]

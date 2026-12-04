@@ -131,12 +131,13 @@ pub(crate) fn scan_all(
         {
             found.views.insert(view);
         }
-        // A handful at most, so each path is tried against every one.
-        if let Some(directory) = directories
-            .iter()
-            .find(|directory| path.starts_with(directory))
-        {
-            found.directories.insert(directory.clone());
+        // A handful at most, so each path is tried against every one. One
+        // target directory can lie inside another (`target/llvm-cov-target`,
+        // say), and a program running from the inner one uses both.
+        for directory in &directories {
+            if path.starts_with(directory) && !found.directories.contains(directory) {
+                found.directories.insert(directory.clone());
+            }
         }
     });
     match walked {
