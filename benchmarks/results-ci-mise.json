@@ -226,6 +226,7 @@
         }
       ],
       "notes": [
+        "kache: 1 of 5 jobs answered far fewer compiler calls from its cache (1,270 of 1,678) than the rest. They are counted. Without them the median is 370.2s over 4 jobs.",
         "In the median job, Cargo compiled 21 packages under rust-cache; kache answered 1,665 of 1,678 compiler calls from its cache; Cargo compiled 1 package under mbx."
       ],
       "skipped": []

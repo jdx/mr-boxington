@@ -58,6 +58,11 @@ MINIMUM_TRIALS = 3
 # compiled restored nothing worth the name.
 MISSED_RESTORE_SHARE = 0.9
 
+# A kache job that answered less than this share of the calls its row's best
+# job answered is counted like any other, and the card says what the median
+# is without it, so a reader sees both.
+KACHE_LOW_HIT_SHARE = 0.9
+
 
 def _repository(url: str) -> str:
     match = re.fullmatch(r"https://github\.com/([^/]+/[^/]+?)(?:\.git)?", url)
@@ -281,6 +286,18 @@ def summarize(
                     "hits": _median([c[0] for c in counts]),
                     "lookups": _median([c[1] for c in counts]),
                 }
+                best = max(c[0] for c in counts)
+                low = [c[0] < KACHE_LOW_HIT_SHARE * best for c in counts]
+                rest = [total_ns(r) for r, is_low in zip(kept, low) if not is_low]
+                if any(low) and rest:
+                    fewest = min(c for c, is_low in zip(counts, low) if is_low)
+                    notes.append(
+                        f"kache: {sum(low)} of {_plural(len(kept), 'job')} answered far "
+                        f"fewer compiler calls from its cache ({fewest[0]:,} of "
+                        f"{fewest[1]:,}) than the rest. They are counted. Without "
+                        f"them the median is {_seconds(_median(rest))} over "
+                        f"{_plural(len(rest), 'job')}."
+                    )
             cells.append(cell)
 
         # What each build still had to do, in the tool's own terms: Cargo

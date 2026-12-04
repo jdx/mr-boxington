@@ -85,10 +85,8 @@ spend the time differently.
   of the same commits traced to `libgit2-sys` and `aws-lc-sys` compiling
   their C code again, and after the commit hk's own crate. Its report puts
   those misses at 30 to 44 s of compile work and its own overhead on the hits
-  at 22 to 29 s per job. In the other two jobs it answered 351 of 926. Both
-  ran on the one runner model whose root disk is `/dev/mapper/cow-root`,
-  where rust-cache and mbx jobs behaved as elsewhere. The cause was not
-  looked into, and both jobs are counted.
+  at 22 to 29 s per job. In the other two jobs it answered 351 of 926, which
+  [kache's low-hit jobs](#kache-low-hit-jobs) describes.
 
 ### aube {#ci-aube}
 
@@ -112,9 +110,8 @@ decides its row.
   jobs. Its report puts the calls it missed, build scripts and the `aube`
   binary crate among them, at 48 s to about a minute of compile work in six
   of those jobs and about two minutes in the seventh. The other three jobs
-  answered 567 of 964. All three were no-change jobs on the
-  `/dev/mapper/cow-root` runner model described under hk, so that row's
-  median is one of them.
+  answered 567 of 964. All three were no-change jobs, so that row's median is
+  one of [kache's low-hit jobs](#kache-low-hit-jobs).
 - One rust-cache next-commit job landed on an older runner image than the job
   that saved its cache. It restored nothing and compiled all 436 packages in
   122 s. The image rule below leaves it out, as it would for any row.
@@ -138,8 +135,8 @@ commit changes one file in that crate.
   in every job, changed or not, which its report puts at about two minutes
   and about one minute of compiling. The report records no cause for 12 of
   the 13. Its overhead on the hits, summed over the calls, ran from under a
-  minute to about five minutes per job. The tenth job answered 1,270 of 1,678
-  on the `/dev/mapper/cow-root` runner model.
+  minute to about five minutes per job. The tenth job answered 1,270 of
+  1,678, another of [kache's low-hit jobs](#kache-low-hit-jobs).
 - One kache next-commit job spent 289 s in its cache step, against 40 to 82 s
   in the other four. It is counted, and it is the top of that row's range.
 - mbx pays for its restores elsewhere. Its entry is 3.0 GB, against 1.3 GB
@@ -147,6 +144,28 @@ commit changes one file in that crate.
   restore, took 608 s against 518 s and 429 s. Those are one job each on
   different hardware, where the uncached Cargo builds alone ranged from 380
   to 492 s.
+
+### kache's low-hit jobs {#kache-low-hit-jobs}
+
+Six of kache's 30 jobs answered far fewer compiler calls from its cache than
+the rest: two on hk, three on aube, and one on mise. All six landed on a
+GitHub runner hosted on AWS. The job that saved kache's cache ran on one
+hosted on Azure, as did the other 24, and every kache job that landed on AWS
+did this.
+
+kache's report for those jobs lists C files of `aws-lc-sys`, and on hk of
+`libgit2-sys`, among its misses. In the other jobs they are hits, and the
+Rust compiles hit on both clouds. A probe of 24 runners on the same image
+found the same C compiler binary, packages, preprocessed system headers, and
+resolved compiler flags on both clouds, so which part of kache's key differs
+is unknown. rust-cache and mbx jobs that landed on AWS behaved as elsewhere.
+
+The six jobs are counted, and they were not slower than the rest. Each
+affected card says what kache's median is without them: 52.0 s either way on
+hk with no change, 75.7 s over two jobs against 82.7 s on aube with no
+change, and 370.2 s against 327.3 s on mise's next commit.
+
+### Saving the cache {#ci-saving}
 
 Saving is not part of the time shown. In the one job per tool that saved, the
 save step took about 7 s for rust-cache, 13 s for kache, and 7 s for mbx on

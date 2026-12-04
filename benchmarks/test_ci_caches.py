@@ -272,6 +272,32 @@ class KacheCountsTest(unittest.TestCase):
                     results["failures"],
                 )
 
+    def test_a_kache_job_with_far_fewer_hits_is_counted_and_shown_both_ways(
+        self,
+    ) -> None:
+        fewer = {
+            "tool_report": "  Hit rate  37.9%  351 of 926 crates from cache, 578 compiled"
+        }
+
+        results = ci_caches.summarize(
+            "hk", run(overrides={("kache", "no-change", 1): fewer}), {}, trials=3
+        )
+
+        self.assertTrue(results["passed"], results["failures"])
+        # Restore 6, fetch 2, build 30 + trial: 39, 40 and 41 seconds.
+        self.assertEqual(cell(results, "no-change", "kache")["trials"], 3)
+        self.assertEqual(
+            cell(results, "no-change", "kache")["wall_duration_ns"], 40 * SECOND
+        )
+        first, second = (s["notes"] for s in results["scenarios"])
+        self.assertIn(
+            "kache: 1 of 3 jobs answered far fewer compiler calls from its cache "
+            "(351 of 926) than the rest. They are counted. Without them the "
+            "median is 40.5s over 2 jobs.",
+            first,
+        )
+        self.assertFalse(any(n.startswith("kache: ") for n in second))
+
     def test_a_kache_job_with_hits_is_accepted(self) -> None:
         results = ci_caches.summarize("hk", run(), {}, trials=3)
 
