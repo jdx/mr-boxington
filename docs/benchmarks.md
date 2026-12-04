@@ -59,15 +59,17 @@ between on GitHub Actions:
 Every action runs with its defaults. For each row, one job builds the parent
 commit and saves the cache. Five jobs then build that same commit and five
 build the next one, each on a fresh GitHub-hosted runner that restores the
-saved cache. The time shown is the cache step plus the build.
+saved cache. The time shown is the cache step, `cargo fetch`, and the build.
 [Fresh runner with a saved cache](#fresh-runner) describes the method.
 
 ### hk {#ci-hk}
 
-<BenchmarkResults :results="ci.hk" prefix="hk-" />
+<BenchmarkResults :results="ci.hk" prefix="hk-" ci />
 
 hk is a short build, and mbx and rust-cache finish within a few seconds of
-each other: five jobs do not separate them. They spend the time differently.
+each other. With no change, five jobs do not separate them. On the next
+commit mbx leads by about 5 s, which is more than either tool varied. They
+spend the time differently.
 
 - hk's build script watches a file the repository does not contain, so Cargo
   runs the script again and compiles hk's own crate in every job, under every
@@ -90,7 +92,7 @@ each other: five jobs do not separate them. They spend the time differently.
 
 ### aube {#ci-aube}
 
-<BenchmarkResults :results="ci.aube" prefix="aube-" />
+<BenchmarkResults :results="ci.aube" prefix="aube-" ci />
 
 aube is a 15-crate workspace, and what each tool does with those crates
 decides its row.
@@ -119,7 +121,7 @@ decides its row.
 
 ### mise {#ci-mise}
 
-<BenchmarkResults :results="ci.mise" prefix="mise-" />
+<BenchmarkResults :results="ci.mise" prefix="mise-" ci />
 
 [jdx/mise](https://github.com/jdx/mise) is a large CLI with 21 workspace
 packages, and its own crate is the longest compile in the build. The next
@@ -142,9 +144,9 @@ commit changes one file in that crate.
   in the other four. It is counted, and it is the top of that row's range.
 - mbx pays for its restores elsewhere. Its entry is 3.0 GB, against 1.3 GB
   for rust-cache and 1.6 GB for kache, and its first build, with nothing to
-  restore, took 597 s against 507 s and 419 s. Those are one job each on
-  different hardware, where the uncached Cargo builds alone ranged from 375
-  to 484 s.
+  restore, took 608 s against 518 s and 429 s. Those are one job each on
+  different hardware, where the uncached Cargo builds alone ranged from 380
+  to 492 s.
 
 Saving is not part of the time shown. In the one job per tool that saved, the
 save step took about 7 s for rust-cache, 13 s for kache, and 7 s for mbx on
@@ -160,7 +162,7 @@ ranges. Otherwise, the card reports no clear winner.
 
 The [CI cache](#ci-caches) cards follow the same rules with five jobs per tool
 in place of three trials. Under each tool they also split the time into the
-cache step and the build.
+cache step, `cargo fetch`, and the build.
 
 The Cargo row means different things in different scenarios, so the card tags it.
 In the new-worktree and commit scenarios it is the uncached baseline: the cold
@@ -247,9 +249,11 @@ checked out at the workspace root as its own workflow would have it:
    commit. Each starts on a fresh runner, installs the same Rust toolchain,
    runs the tool's action, and builds.
 
-The time shown is the action's step plus the build. The action's step covers
-installing the tool, downloading the cache entry, and unpacking it. Plain
-Cargo has no such step. For hk and aube the commits are the pair the
+The time shown is the action's step, `cargo fetch --locked`, and the build.
+The action's step covers installing the tool, downloading the cache entry,
+and unpacking it. `cargo fetch` then downloads or unpacks whatever dependency
+sources that step did not bring back. Plain Cargo has no action step, so
+its row is the fetch and the build. For hk and aube the commits are the pair the
 [next commit](#next-commit) scenario uses. [jdx/mise](https://github.com/jdx/mise)
 is measured only here, on a commit and the one that follows it.
 
@@ -296,10 +300,11 @@ The [fresh-runner](#fresh-runner) jobs have controls of their own:
 - Every job installs the same Rust toolchain before its cache step, because
   all three caches are keyed on the compiler.
 - Nothing sets `CARGO_INCREMENTAL`. Each tool applies its own default.
-- Downloading the dependencies' sources is timed separately and left out of
-  every row. rust-cache and mbx restore those sources inside the time shown;
-  under Cargo and kache they are downloaded, and the card says how long that
-  took.
+- The `cargo fetch` step between the cache step and the build counts in
+  every row, because the caches leave it different amounts of work. Cargo and
+  kache download the dependencies' sources there. rust-cache restores the
+  downloaded archives, and Cargo unpacks them there: a median of 2 to 7 s,
+  depending on the project. Under mbx the step's median was 0.2 to 2.7 s.
 - A job that ran on a different runner image from the job that saved its
   cache is left out, for every row that restores anything. A cache is keyed
   on what its image ships, so such a job measures an image rollout, not the

@@ -62,14 +62,14 @@
       "results": [
         {
           "tool": "cargo",
-          "wall_duration_ns": 414724724306,
+          "wall_duration_ns": 423169989651,
           "trials": 5,
           "wall_durations_ns": [
-            428239862857,
-            378511271440,
-            375272007288,
-            414724724306,
-            484119055803
+            436271490663,
+            383735400948,
+            380383916897,
+            423169989651,
+            491452838262
           ],
           "restore_duration_ns": 15877773,
           "build_duration_ns": 414708846533,
@@ -79,14 +79,14 @@
         },
         {
           "tool": "rust-cache",
-          "wall_duration_ns": 235800449254,
+          "wall_duration_ns": 242674088399,
           "trials": 5,
           "wall_durations_ns": [
-            235800449254,
-            243461498045,
-            222606329168,
-            227764744570,
-            272729734807
+            242674088399,
+            250113494212,
+            226894988553,
+            231885749302,
+            279579238465
           ],
           "restore_duration_ns": 38288309755,
           "build_duration_ns": 195529756021,
@@ -97,14 +97,14 @@
         },
         {
           "tool": "kache",
-          "wall_duration_ns": 274188741410,
+          "wall_duration_ns": 283050432578,
           "trials": 5,
           "wall_durations_ns": [
-            272646783693,
-            274188741410,
-            318868535926,
-            298999923584,
-            240345437661
+            283050432578,
+            282983460636,
+            327816653221,
+            310032677672,
+            249015629308
           ],
           "restore_duration_ns": 48321004173,
           "build_duration_ns": 234976729124,
@@ -119,14 +119,14 @@
         },
         {
           "tool": "mbx",
-          "wall_duration_ns": 39931440935,
+          "wall_duration_ns": 41804748991,
           "trials": 5,
           "wall_durations_ns": [
-            39171138951,
-            42888316309,
-            49858342570,
-            39931440935,
-            39589197699
+            40137258736,
+            43642984248,
+            51732605732,
+            41804748991,
+            40338404248
           ],
           "restore_duration_ns": 39019265304,
           "build_duration_ns": 1020179411,
@@ -139,8 +139,7 @@
       "notes": [
         "In the median job, Cargo compiled 21 packages under rust-cache; kache answered 1,665 of 1,678 compiler calls from its cache; Cargo compiled 0 packages under mbx.",
         "Saved cache entries: rust-cache 1,268 MB, kache 1,620 MB, mbx 3,049 MB.",
-        "First build, with nothing to restore (one job each): rust-cache 507.1s, kache 418.7s, mbx 597.1s.",
-        "Not counted: downloading the dependencies' sources, which took 7.3s under Cargo and 8.9s under kache. rust-cache and mbx restore them inside the time shown."
+        "First build, with nothing to restore (one job each): rust-cache 518.1s, kache 428.5s, mbx 608.2s."
       ],
       "skipped": []
     },
@@ -152,14 +151,14 @@
       "results": [
         {
           "tool": "cargo",
-          "wall_duration_ns": 511418304587,
+          "wall_duration_ns": 520458637685,
           "trials": 5,
           "wall_durations_ns": [
-            520752892840,
-            511418304587,
-            463115753845,
-            517664389684,
-            381471893829
+            531148814154,
+            520458637685,
+            469233433726,
+            526795562638,
+            386376330945
           ],
           "restore_duration_ns": 18603698,
           "build_duration_ns": 511399482362,
@@ -169,14 +168,14 @@
         },
         {
           "tool": "rust-cache",
-          "wall_duration_ns": 268828784141,
+          "wall_duration_ns": 275597483348,
           "trials": 5,
           "wall_durations_ns": [
-            268828784141,
-            260598934410,
-            302034649685,
-            290325192233,
-            217005290735
+            275597483348,
+            267444410646,
+            307784487682,
+            297265578210,
+            223403529112
           ],
           "restore_duration_ns": 33289610301,
           "build_duration_ns": 250833364664,
@@ -187,14 +186,14 @@
         },
         {
           "tool": "kache",
-          "wall_duration_ns": 316226868061,
+          "wall_duration_ns": 327347922795,
           "trials": 5,
           "wall_durations_ns": [
-            239353590823,
-            403513734468,
-            306280559618,
-            512107517124,
-            316226868061
+            247139737819,
+            413116148396,
+            318250536629,
+            522537184084,
+            327347922795
           ],
           "restore_duration_ns": 71306013344,
           "build_duration_ns": 234203622851,
@@ -209,14 +208,14 @@
         },
         {
           "tool": "mbx",
-          "wall_duration_ns": 79085576882,
+          "wall_duration_ns": 82781145113,
           "trials": 5,
           "wall_durations_ns": [
-            86023165072,
-            79085576882,
-            83937199641,
-            65374287169,
-            68798177074
+            86703914413,
+            82781145113,
+            87182195376,
+            66932049011,
+            71524683975
           ],
           "restore_duration_ns": 43856721182,
           "build_duration_ns": 34888366285,
@@ -227,8 +226,7 @@
         }
       ],
       "notes": [
-        "In the median job, Cargo compiled 21 packages under rust-cache; kache answered 1,665 of 1,678 compiler calls from its cache; Cargo compiled 1 package under mbx.",
-        "Not counted: downloading the dependencies' sources, which took 9.0s under Cargo and 10.4s under kache. rust-cache and mbx restore them inside the time shown."
+        "In the median job, Cargo compiled 21 packages under rust-cache; kache answered 1,665 of 1,678 compiler calls from its cache; Cargo compiled 1 package under mbx."
       ],
       "skipped": []
     }

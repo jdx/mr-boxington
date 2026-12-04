@@ -142,8 +142,10 @@ defaults. `ci_caches.py plan` names the commits, which for hk and aube are the
 pair `real_world.py` pins, and `ci_caches.py collect` turns the jobs' records
 into `results-ci-<subject>.json`.
 
-A row's time is its cache step plus its build. Downloading the dependencies'
-sources is timed separately and left out. A job that ran on a different runner
+A row's time is its cache step, the `cargo fetch` step that follows, and its
+build. `cargo fetch` downloads or unpacks whatever dependency sources the
+cache step did not bring back, so it counts for every row and is reported
+beside the other two. A job that ran on a different runner
 image from the job that saved its cache is left out too, for every row. The
 run fails when a cell keeps fewer than three jobs, or when a job restored
 nothing on the image that saved its cache. A kache job is judged by

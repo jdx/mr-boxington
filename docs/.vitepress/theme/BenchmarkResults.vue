@@ -1,5 +1,17 @@
 <template>
-  <div v-if="!data" class="bench-empty">
+  <div v-if="!data && ci" class="bench-empty">
+    <p>
+      No fresh-runner results have been published for this project yet. A run
+      of the
+      <a
+        href="https://github.com/jdx/mr-boxington/actions/workflows/bench-ci-caches.yml"
+        >bench-ci-caches workflow</a
+      >
+      uploads a results file, and the cards appear here once that file is
+      committed under <code>benchmarks/</code>.
+    </p>
+  </div>
+  <div v-else-if="!data" class="bench-empty">
     <p>
       No benchmark run has been published yet. The
       <a
@@ -139,6 +151,8 @@ import type {
 const props = defineProps<{
   results?: BenchmarkResults | null;
   prefix?: string;
+  // The fresh-runner comparison, whose results another workflow produces.
+  ci?: boolean;
 }>();
 const data = computed(() =>
   props.results === undefined ? published : props.results,
@@ -177,13 +191,13 @@ const COPY: Record<string, { title: string; caption: string; name?: string }> = 
     name: "no change",
     title: "A fresh runner builds a commit CI has built",
     caption:
-      "An earlier job saved each tool's cache at this commit. The time is the cache step plus the build. Cargo has no cache, so its row is the uncached build.",
+      "An earlier job saved each tool's cache at this commit. The time is the cache step, cargo fetch, and the build. Cargo has no cache, so its row is the uncached build.",
   },
   "ci-commit": {
     name: "next commit",
     title: "A fresh runner builds the next push",
     caption:
-      "An earlier job saved each tool's cache at the parent commit. The time is the cache step plus the build of the child. Cargo has no cache, so its row is the uncached build.",
+      "An earlier job saved each tool's cache at the parent commit. The time is the cache step, cargo fetch, and the build of the child. Cargo has no cache, so its row is the uncached build.",
   },
 };
 
@@ -330,12 +344,15 @@ function buildCard(scenario: BenchmarkScenario): {
     if (scenario.kind === "ci") {
       // Where the time went says more here than the distance from an
       // uncached build, which the bars already show.
-      if (
-        cell !== baseline &&
-        cell.restore_duration_ns !== undefined &&
-        cell.build_duration_ns !== undefined
-      )
-        note = `restore ${fine(cell.restore_duration_ns)}, build ${fine(cell.build_duration_ns)}`;
+      // Cargo has no cache step, so its row starts at the fetch.
+      const parts: string[] = [];
+      if (cell !== baseline && cell.restore_duration_ns !== undefined)
+        parts.push(`restore ${fine(cell.restore_duration_ns)}`);
+      if (cell.fetch_duration_ns !== undefined)
+        parts.push(`fetch ${fine(cell.fetch_duration_ns)}`);
+      if (cell.build_duration_ns !== undefined)
+        parts.push(`build ${fine(cell.build_duration_ns)}`);
+      note = parts.join(", ");
     } else if (baseline && cell !== baseline) {
       const r = baseline.wall_duration_ns / cell.wall_duration_ns;
       // Measured once, the row makes no claim either way: the verdict below

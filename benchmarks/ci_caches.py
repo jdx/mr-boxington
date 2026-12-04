@@ -127,8 +127,15 @@ def load(directory: Path) -> tuple[list[dict], dict[str, int]]:
 
 
 def total_ns(record: dict) -> int:
-    """Restore plus build: what the row is charged for."""
-    return int(record["restore_ns"]) + int(record["build_ns"])
+    """What the row is charged for: its cache step, `cargo fetch` and build.
+
+    The three caches bring back different amounts of the dependencies'
+    sources, and `cargo fetch` does whatever is left, so it counts for every
+    row.
+    """
+    return (
+        int(record["restore_ns"]) + int(record["fetch_ns"]) + int(record["build_ns"])
+    )
 
 
 def _median(values: list[int]) -> int:
@@ -306,22 +313,12 @@ def summarize(
                 notes.append(
                     "First build, with nothing to restore (one job each): "
                     + ", ".join(
-                        f"{_name(r)} {_seconds(int(seeds[r]['build_ns']))}"
+                        f"{_name(r)} {_seconds(total_ns(seeds[r]))}"
                         for r in ROWS
                         if r in seeds
                     )
                     + "."
                 )
-        fetched = [c for c in cells if c["tool"] in ("cargo", "kache")]
-        if fetched:
-            notes.append(
-                "Not counted: downloading the dependencies' sources, which took "
-                + " and ".join(
-                    f"{_seconds(c['fetch_duration_ns'])} under {_name(c['tool'])}"
-                    for c in fetched
-                )
-                + ". rust-cache and mbx restore them inside the time shown."
-            )
         scenarios.append(
             {
                 "scenario": f"ci-{case}",
@@ -404,7 +401,7 @@ def summarize(
 
 
 def markdown(results: dict) -> str:
-    """The job summary: every cell with its range and its two halves."""
+    """The job summary: every cell with its range and its three parts."""
     lines = [
         f"## CI caches: {results['subject']}",
         "",
@@ -417,8 +414,8 @@ def markdown(results: dict) -> str:
             "",
             f"### {scenario['scenario']}",
             "",
-            "| Tool | Restore + build | Range | Restore | Build | Jobs |",
-            "| --- | ---: | ---: | ---: | ---: | ---: |",
+            "| Tool | Total | Range | Restore | Fetch | Build | Jobs |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
         for cell in scenario["results"]:
             durations = cell["wall_durations_ns"]
@@ -426,6 +423,7 @@ def markdown(results: dict) -> str:
                 f"| {_name(cell['tool'])} | {_seconds(cell['wall_duration_ns'])} "
                 f"| {_seconds(min(durations))} to {_seconds(max(durations))} "
                 f"| {_seconds(cell['restore_duration_ns'])} "
+                f"| {_seconds(cell['fetch_duration_ns'])} "
                 f"| {_seconds(cell['build_duration_ns'])} | {cell['trials']} |"
             )
         lines += ["", *(f"- {note}" for note in scenario["notes"])]

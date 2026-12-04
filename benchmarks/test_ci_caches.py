@@ -115,16 +115,20 @@ class WorkflowPinTest(unittest.TestCase):
 
 
 class SummarizeTest(unittest.TestCase):
-    def test_charges_each_row_its_restore_and_its_build(self) -> None:
+    def test_charges_each_row_its_restore_its_fetch_and_its_build(self) -> None:
         results = ci_caches.summarize("hk", run(), {}, trials=3)
 
         self.assertTrue(results["passed"], results["failures"])
         mbx = cell(results, "commit", "mbx")
-        self.assertEqual(mbx["wall_durations_ns"], [11 * SECOND, 12 * SECOND, 13 * SECOND])
-        self.assertEqual(mbx["wall_duration_ns"], 12 * SECOND)
+        self.assertEqual(mbx["wall_durations_ns"], [13 * SECOND, 14 * SECOND, 15 * SECOND])
+        self.assertEqual(mbx["wall_duration_ns"], 14 * SECOND)
         self.assertEqual(mbx["restore_duration_ns"], 6 * SECOND)
+        self.assertEqual(mbx["fetch_duration_ns"], 2 * SECOND)
         self.assertEqual(mbx["build_duration_ns"], 6 * SECOND)
-        self.assertEqual(cell(results, "commit", "cargo")["restore_duration_ns"], 0)
+        cargo = cell(results, "commit", "cargo")
+        self.assertEqual(cargo["restore_duration_ns"], 0)
+        # Cargo downloads the sources in its fetch, and waits for it too.
+        self.assertEqual(cargo["wall_duration_ns"], (2 + 82) * SECOND)
         self.assertEqual(results["versions"]["mbx"], "mbx 2.0.0")
         self.assertEqual(results["versions"]["rust-cache"], "2.9.3")
         self.assertEqual(results["toolchain"], "1.100.1")
@@ -188,7 +192,7 @@ class SummarizeTest(unittest.TestCase):
         self.assertFalse(results["passed"])
         self.assertIn("commit/mbx: 2 of 3 jobs left a record", results["failures"])
 
-    def test_notes_cache_sizes_first_builds_and_the_uncounted_download(self) -> None:
+    def test_notes_cache_sizes_and_first_builds(self) -> None:
         caches = {"rust-cache": 367_000_000, "kache": 346_000_000, "mbx": 547_000_000}
 
         results = ci_caches.summarize("hk", run(), caches, trials=3)
@@ -199,13 +203,10 @@ class SummarizeTest(unittest.TestCase):
         )
         self.assertIn(
             "First build, with nothing to restore (one job each): "
-            "rust-cache 90.0s, kache 90.0s, mbx 90.0s.",
+            "rust-cache 93.0s, kache 93.0s, mbx 93.0s.",
             first,
         )
         self.assertFalse(any(n.startswith("Saved cache entries") for n in second))
-        self.assertTrue(
-            any("2.0s under Cargo and 2.0s under kache" in n for n in second)
-        )
         self.assertEqual(cell(results, "commit", "mbx")["cache_bytes"], 547_000_000)
         self.assertIn(
             "In the median job, Cargo compiled 5 packages under rust-cache; "
@@ -313,7 +314,9 @@ class MarkdownTest(unittest.TestCase):
         summary = ci_caches.markdown(ci_caches.summarize("hk", run(), {}, trials=3))
 
         self.assertIn("PASSED", summary)
-        self.assertIn("| mbx | 12.0s | 11.0s to 13.0s | 6.0s | 6.0s | 3 |", summary)
+        self.assertIn(
+            "| mbx | 14.0s | 13.0s to 15.0s | 6.0s | 2.0s | 6.0s | 3 |", summary
+        )
 
 
 if __name__ == "__main__":

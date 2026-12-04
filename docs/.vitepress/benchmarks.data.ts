@@ -27,11 +27,13 @@ export interface BenchmarkCell {
   /** Contention only: the bound the scheduled cell was given, else null. */
   permits?: number | null;
   /**
-   * CI only: the medians of the two halves of the wall clock. The cache
-   * step, which installs the tool, downloads the entry and unpacks it, and
-   * the build that follows.
+   * CI only: the medians of the three parts of the wall clock. The cache
+   * step, which installs the tool, downloads the entry and unpacks it;
+   * `cargo fetch`, which downloads or unpacks whatever dependency sources
+   * the cache step did not bring back; and the build that follows.
    */
   restore_duration_ns?: number;
+  fetch_duration_ns?: number;
   build_duration_ns?: number;
   /** CI only: jobs left out for running on another image than the cache's. */
   excluded_trials?: number;
