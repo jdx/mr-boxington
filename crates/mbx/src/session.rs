@@ -1697,10 +1697,12 @@ fn invoked_as_clang_cl() -> bool {
 /// session's pinned `MBX_REAL_CC` is the platform's `cc`, which is not what the
 /// alias names. These compilations are not cached.
 fn run_clang_cl_alias(arguments: Vec<OsString>) -> ExitCode {
-    const CLANG: &str = if cfg!(windows) { "clang.exe" } else { "clang" };
+    // Pins are keyed by the shim's name; a file on `PATH` needs its extension.
+    const CLANG: &str = "clang";
+    let file = format!("{CLANG}{}", std::env::consts::EXE_SUFFIX);
     let compiler = match pinned_path_shim(CLANG)
         .map(|compiler| Ok(compiler.into_os_string()))
-        .unwrap_or_else(|| compiler_on_path(CLANG))
+        .unwrap_or_else(|| compiler_on_path(&file))
     {
         Ok(compiler) => compiler,
         Err(error) => {
