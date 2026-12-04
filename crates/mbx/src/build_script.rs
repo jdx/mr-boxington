@@ -119,6 +119,12 @@ struct Prediction {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
+    /// The link search directories outside `OUT_DIR`, as the key names them,
+    /// that the run printed without them existing. A hit requires every other
+    /// such directory to exist. Absent when there were none, which includes
+    /// every result stored before this was recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    absent_link_dirs: Vec<String>,
     kind: String,
     stderr: CacheDigest,
     stdout: CacheDigest,
@@ -811,6 +817,59 @@ fn output_links_outside_out_dir_with(text: &str, mappings: &[PathMapping]) -> bo
             .or_else(|| line.strip_prefix("cargo:"))
             .is_some_and(|directive| links_outside_out_dir(directive, mappings))
     })
+}
+
+/// The directories a directive adds to the library search path.
+fn link_search_paths(directive: &str) -> Vec<&str> {
+    fn without_kind(value: &str) -> &str {
+        match value.split_once('=') {
+            Some(("all" | "crate" | "dependency" | "framework" | "native", path)) => path,
+            _ => value,
+        }
+    }
+    match directive.split_once('=') {
+        Some(("rustc-link-search", value)) => vec![without_kind(value.trim_end())],
+        Some(("rustc-flags", value)) => {
+            let mut words = value.split_whitespace();
+            let mut paths = Vec::new();
+            while let Some(word) = words.next() {
+                let path = match word.strip_prefix("-L") {
+                    Some("") => words.next(),
+                    attached => attached,
+                };
+                paths.extend(path.map(without_kind));
+            }
+            paths
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The absolute link search directories outside `OUT_DIR` that `text` names
+/// and that do not exist, spelled as the key names them. `OUT_DIR` is left out
+/// because a hit restores it.
+fn absent_link_dirs(text: &str, mappings: &[PathMapping]) -> BTreeSet<String> {
+    text.lines()
+        .filter_map(|line| {
+            line.strip_prefix("cargo::")
+                .or_else(|| line.strip_prefix("cargo:"))
+        })
+        .flat_map(link_search_paths)
+        .filter(|path| Path::new(path).is_absolute() && !Path::new(path).is_dir())
+        .map(|path| normalize_environment_value(path, mappings))
+        .filter(|path| !path.starts_with("${build_script_out_dir"))
+        .collect()
+}
+
+/// Whether replayed output searches a directory that is not here, other than
+/// one that was already absent when the script ran.
+fn link_dir_went_missing(stdout: &[u8], absent_then: &[String], mappings: &[PathMapping]) -> bool {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return false;
+    };
+    absent_link_dirs(text, mappings)
+        .iter()
+        .any(|path| !absent_then.contains(path))
 }
 
 /// The prediction for a run that printed `stdout` and `stderr`, with `commit`
@@ -2009,6 +2068,9 @@ fn publish(action: &CacheDigest, action_bytes: &[u8], stdout: &[u8], stderr: &[u
     let mut blobs = Vec::new();
     let root = store_directory(&out_dir, staging.path(), &mut blobs)?;
     let mappings = build_script_mappings();
+    let absent = std::str::from_utf8(stdout)
+        .map(|text| absent_link_dirs(text, &mappings))
+        .unwrap_or_default();
     let stdout = stage_bytes(
         staging.path(),
         "stdout",
@@ -2021,6 +2083,7 @@ fn publish(action: &CacheDigest, action_bytes: &[u8], stdout: &[u8], stderr: &[u
     )?;
     let action_blob = stage_bytes(staging.path(), "action", action_bytes)?;
     let metadata = canonical_json(&Metadata {
+        absent_link_dirs: absent.into_iter().collect(),
         kind: ADAPTER.into(),
         version: 1,
         stdout: stdout.0.clone(),
@@ -2173,6 +2236,12 @@ fn restore(action: &CacheDigest, action_bytes: &[u8]) -> Result<Option<Restored>
     // that is gone. Decline before installing its tree, so the rerun starts
     // from the OUT_DIR Cargo left rather than from stale cached files.
     if output_links_outside_out_dir(&stdout) {
+        return Ok(None);
+    }
+    // A script can fill a directory elsewhere, such as a download cache in the
+    // home directory, that this machine does not have. Replaying its search
+    // path would fail the link, so it runs again.
+    if link_dir_went_missing(&stdout, &metadata.absent_link_dirs, &mappings) {
         return Ok(None);
     }
     let stderr = denormalize_output_text(&stderr, &mappings);
@@ -3584,6 +3653,53 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_replayed_link_search_directory_must_still_exist() {
+        let directory = tempfile::tempdir().unwrap();
+        let out_dir = directory.path().join("target/debug/build/ort-abc/out");
+        let cache = directory.path().join("home/.cache/ort");
+        let speculative = directory.path().join("opt/lib");
+        std::fs::create_dir_all(&cache).unwrap();
+        let mappings = [PathMapping::new(&out_dir, "build_script_out_dir")];
+
+        for output in [
+            format!("cargo:rustc-link-search={}\n", cache.display()),
+            format!("cargo::rustc-link-search=native={}\n", cache.display()),
+            format!("cargo:rustc-flags=-l z -L {}\n", cache.display()),
+            format!("cargo:rustc-flags=-L{}\n", cache.display()),
+        ] {
+            let output = format!(
+                "{output}cargo:rustc-link-search=native={}\n",
+                speculative.display()
+            );
+            std::fs::create_dir_all(&cache).unwrap();
+            let absent = absent_link_dirs(&output, &mappings)
+                .into_iter()
+                .collect::<Vec<_>>();
+            assert_eq!(absent, [speculative.to_string_lossy()], "{output}");
+            assert!(!link_dir_went_missing(
+                output.as_bytes(),
+                &absent,
+                &mappings
+            ));
+            // A result stored before absences were recorded names none.
+            assert!(link_dir_went_missing(output.as_bytes(), &[], &mappings));
+            std::fs::remove_dir(&cache).unwrap();
+            assert!(
+                link_dir_went_missing(output.as_bytes(), &absent, &mappings),
+                "{output}"
+            );
+        }
+        // OUT_DIR is restored by the hit, and a relative path or a library
+        // name is not a directory this check can judge.
+        let restored = format!(
+            "cargo:rustc-link-search=native={}/lib\ncargo:rustc-link-search=native=vendor\ncargo:rustc-flags=-l {}\n",
+            out_dir.display(),
+            cache.display()
+        );
+        assert!(!link_dir_went_missing(restored.as_bytes(), &[], &mappings));
     }
 
     #[test]
