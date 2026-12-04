@@ -436,6 +436,9 @@ pub struct RustcInvocation {
     explicit_output: Option<PathBuf>,
     emits: Vec<Emit>,
     target: Option<String>,
+    /// Whether `target` names a specification file, whose contents the name
+    /// does not describe, and not a built-in target.
+    custom_target: bool,
     link_output: LinkOutput,
 }
 
@@ -632,6 +635,27 @@ impl RustcInvocation {
     /// Return the explicitly selected compilation target, if any.
     pub fn target(&self) -> Option<&str> {
         self.target.as_deref()
+    }
+
+    /// Name the environment variables rustc reads for this compilation's
+    /// Apple deployment target, given the compiler's `host` triple.
+    ///
+    /// rustc reads one variable per Apple operating system when it resolves
+    /// the target, not through `env!`, so dep-info never records it, yet the
+    /// value is written into every object as its minimum OS version. Mac
+    /// Catalyst is an iOS target and reads the iOS variable. A target for
+    /// another platform reads none of them.
+    ///
+    /// A target specification file can describe any operating system, as can
+    /// an Apple target this list does not know, so those name every variable.
+    pub fn deployment_target_variables(&self, host: &str) -> &'static [&'static str] {
+        let Some(target) = self.target.as_deref() else {
+            return apple_deployment_target_variables(host);
+        };
+        if self.custom_target {
+            return APPLE_DEPLOYMENT_TARGETS;
+        }
+        apple_deployment_target_variables(target)
     }
 
     /// Name the build settings this compilation shares with the rest of its
@@ -1553,6 +1577,11 @@ impl<'a> Parser<'a> {
         )?;
         self.required_inputs.push(source.clone());
         self.drop_unobservable_diagnostic_width();
+        let custom_target = self.target.as_deref().is_some_and(|target| {
+            target.ends_with(".json")
+                || target.contains(['/', '\\'])
+                || self.options.custom_target_search
+        });
         Ok(RustcInvocation {
             arguments: self.parsed,
             source,
@@ -1563,6 +1592,7 @@ impl<'a> Parser<'a> {
             explicit_output: self.explicit_output,
             emits: self.emits,
             target: self.target,
+            custom_target,
             link_output,
         })
     }
@@ -2520,6 +2550,34 @@ impl Parser<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// Every variable rustc reads an Apple deployment target from.
+const APPLE_DEPLOYMENT_TARGETS: &[&str] = &[
+    "IPHONEOS_DEPLOYMENT_TARGET",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "TVOS_DEPLOYMENT_TARGET",
+    "WATCHOS_DEPLOYMENT_TARGET",
+    "XROS_DEPLOYMENT_TARGET",
+];
+
+/// The deployment-target variables rustc reads for a built-in target triple:
+/// the one for its operating system, or none when it is not an Apple target.
+fn apple_deployment_target_variables(triple: &str) -> &'static [&'static str] {
+    let mut parts = triple.split('-');
+    let (Some(_architecture), Some("apple"), Some(system)) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return &[];
+    };
+    match system {
+        "darwin" => &["MACOSX_DEPLOYMENT_TARGET"],
+        "ios" => &["IPHONEOS_DEPLOYMENT_TARGET"],
+        "tvos" => &["TVOS_DEPLOYMENT_TARGET"],
+        "watchos" => &["WATCHOS_DEPLOYMENT_TARGET"],
+        "visionos" => &["XROS_DEPLOYMENT_TARGET"],
+        _ => APPLE_DEPLOYMENT_TARGETS,
     }
 }
 

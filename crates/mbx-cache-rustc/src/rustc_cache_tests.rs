@@ -4122,3 +4122,77 @@ fn compiler_cpu_time_belongs_to_version_six() {
     );
     assert!(serde_json::from_str::<RustcInputPrediction>(&payload(5)).is_err());
 }
+
+/// Each Apple target reads the deployment-target variable of its operating
+/// system, as `rustc --print deployment-target` reports; Mac Catalyst is an
+/// iOS target. Without `--target` the compiler's host decides.
+#[test]
+fn deployment_target_variables_follow_the_target() {
+    let variables = |target: Option<&str>, host: &str| {
+        let mut arguments = vec!["--crate-name", "example", "--crate-type", "lib"];
+        if let Some(target) = target {
+            arguments.extend(["--target", target]);
+        }
+        arguments.extend(["--emit", "dep-info,metadata,link", "src/lib.rs"]);
+        RustcInvocation::parse(&args(&arguments))
+            .unwrap()
+            .deployment_target_variables(host)
+            .to_vec()
+    };
+    let linux = "x86_64-unknown-linux-gnu";
+    let mac = "aarch64-apple-darwin";
+    for (target, variable) in [
+        ("aarch64-apple-darwin", "MACOSX_DEPLOYMENT_TARGET"),
+        ("x86_64-apple-darwin", "MACOSX_DEPLOYMENT_TARGET"),
+        ("aarch64-apple-ios", "IPHONEOS_DEPLOYMENT_TARGET"),
+        ("aarch64-apple-ios-sim", "IPHONEOS_DEPLOYMENT_TARGET"),
+        ("aarch64-apple-ios-macabi", "IPHONEOS_DEPLOYMENT_TARGET"),
+        ("aarch64-apple-tvos-sim", "TVOS_DEPLOYMENT_TARGET"),
+        ("arm64_32-apple-watchos", "WATCHOS_DEPLOYMENT_TARGET"),
+        ("aarch64-apple-visionos", "XROS_DEPLOYMENT_TARGET"),
+    ] {
+        assert_eq!(variables(Some(target), linux), [variable], "{target}");
+    }
+    assert_eq!(variables(None, mac), ["MACOSX_DEPLOYMENT_TARGET"]);
+    assert!(variables(None, linux).is_empty());
+    assert!(variables(Some(linux), mac).is_empty());
+    assert!(variables(Some("wasm32-unknown-unknown"), mac).is_empty());
+}
+
+/// A target specification file can describe any operating system, and so can
+/// an Apple system this list does not know, so every variable is named.
+#[test]
+fn deployment_target_variables_cover_targets_that_cannot_be_read() {
+    let variables = |target: &str, options: ParseOptions| {
+        RustcInvocation::parse_with(
+            &args(&[
+                "--crate-name",
+                "example",
+                "--crate-type",
+                "lib",
+                "--target",
+                target,
+                "--emit",
+                "dep-info,metadata,link",
+                "src/lib.rs",
+            ]),
+            options,
+        )
+        .unwrap()
+        .deployment_target_variables("x86_64-unknown-linux-gnu")
+        .len()
+    };
+    assert_eq!(variables("specs/phone.json", ParseOptions::default()), 5);
+    assert_eq!(
+        variables("aarch64-apple-futureos", ParseOptions::default()),
+        5
+    );
+    assert_eq!(
+        variables(
+            "phone",
+            ParseOptions::default().with_custom_target_search(true)
+        ),
+        5
+    );
+    assert_eq!(variables("phone", ParseOptions::default()), 0);
+}
