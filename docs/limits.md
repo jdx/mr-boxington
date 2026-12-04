@@ -259,10 +259,13 @@ Explicit external `-L native` directories, including Homebrew installations,
 are tracked by their location and file contents. Predictions rescan those
 directories, so changing, adding, or removing an archive invalidates reuse even
 when the library is named by a source-level `#[link]` attribute. Regular-file
-symlinks within the searched tree are hashed through their referents; directory
-symlinks within the tree, dangling links, and file links escaping it still
-bypass. The search root itself may be a symlink, such as a Homebrew `opt` path.
-Existing directory size and input-count limits still apply. Installation paths
+symlinks within the searched tree are hashed through their referents. Directory
+aliases within that tree are walked under their searched names, so retargeting
+an alias changes the key even when both destinations already existed. Cycles,
+chains exceeding 63 directory aliases, dangling links, and links escaping the
+searched tree still bypass. The search root itself may be a symlink, such as a
+Homebrew `opt` path. Directory expansion is bounded as well as file count and
+bytes. Installation paths
 remain part of the key, so different installations do not share artifacts just
 because their files match.
 
