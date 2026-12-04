@@ -23,6 +23,10 @@
 //!   checkout's build change another's.
 //! - Each unit is copied beside its final name and renamed into place, so an
 //!   interrupted copy never leaves a fingerprint without its outputs.
+//! - A copied build script is a launcher for the mbx pinned beside its
+//!   profile, and Cargo reruns it without compiling it again. The binary a
+//!   unit's launchers name is pinned in the receiving profile before the unit
+//!   is renamed into place, so no unit is ever there without it.
 //!
 //! A unit copied from the other checkout that this build does not use is
 //! removed later by [`crate::target_units`] like any other unused unit.
@@ -287,33 +291,9 @@ fn seed_profile(
             let Some(hash) = unit.file_name() else {
                 continue;
             };
-            match copy_unit(&unit, destination, name, hash, donor) {
+            match copy_unit(&unit, source, destination, name, hash, donor) {
                 Ok(()) => units += 1,
                 Err(error) => log::debug!("did not copy {}: {error}", unit.display()),
-            }
-        }
-    }
-    // Build-script launchers in the copied units exec the mbx binary pinned
-    // beside the profile, so a script Cargo later reruns needs it here too.
-    let shims = source.join(".mbx-build-script-shims");
-    if units > 0 && shims.is_dir() {
-        let staging = destination.join(format!(
-            ".mbx-build-script-shims{STAGING_SUFFIX}{}",
-            std::process::id()
-        ));
-        let shims_destination = destination.join(".mbx-build-script-shims");
-        let links = Links {
-            source: &shims,
-            destination: &shims_destination,
-            donor,
-        };
-        match copy_tree(&shims, &staging, &links)
-            .and_then(|()| std::fs::rename(&staging, &shims_destination))
-        {
-            Ok(()) => {}
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&staging);
-                log::debug!("did not copy the build-script shims: {error}");
             }
         }
     }
@@ -329,8 +309,15 @@ fn try_lock(path: &Path) -> std::io::Result<Option<fslock::LockFile>> {
 /// directory beside the profile's `build/`. Nothing is created under `build/`
 /// until the unit is complete, since a `build/` directory is what tells the
 /// next donor this profile has been built.
+///
+/// A copied build script is a launcher that execs an mbx pinned beside its
+/// profile, and Cargo runs it without compiling it again. So the binary each
+/// launcher names is pinned in `profile`, from `donor_profile`, before the
+/// unit is renamed into place: a copy that is interrupted, or a binary that
+/// cannot be pinned, leaves no unit behind whose build script cannot start.
 fn copy_unit(
     unit: &Path,
+    #[cfg_attr(not(unix), allow(unused_variables))] donor_profile: &Path,
     profile: &Path,
     package: &str,
     hash: &std::ffi::OsStr,
@@ -355,7 +342,7 @@ fn copy_unit(
     let copied = copy_tree(unit, &staging, &links).and_then(|()| {
         #[cfg(unix)]
         // The unit ends up at `build/<package>/<hash>` below the profile.
-        retarget_launchers(&staging, profile, 3)?;
+        retarget_launchers(&staging, profile, 3, Some(donor_profile))?;
         std::fs::create_dir_all(profile.join("build").join(package))?;
         std::fs::rename(&staging, &final_path)
     });
@@ -443,7 +430,7 @@ pub(crate) fn repair_launchers(profile: &Path, wait: bool) {
     if std::fs::read(&marker).is_ok_and(|recorded| recorded == current) {
         return;
     }
-    match retarget_launchers(&profile.join("build"), profile, 1) {
+    match retarget_launchers(&profile.join("build"), profile, 1, None) {
         Ok(()) => {
             let _ = std::fs::write(&marker, current);
         }
@@ -454,26 +441,71 @@ pub(crate) fn repair_launchers(profile: &Path, wait: bool) {
     }
 }
 
-/// Point the build-script launchers in a copied unit at the mbx pinned in the
-/// receiving profile, since a launcher names it by absolute path.
+/// Point the build-script launchers below `directory` at the mbx pinned in
+/// `profile`, since a launcher names it by absolute path. For launchers copied
+/// from `donor_profile`, the binary each one names is pinned in `profile`
+/// first.
 #[cfg(unix)]
-fn retarget_launchers(directory: &Path, profile: &Path, depth: usize) -> std::io::Result<()> {
+fn retarget_launchers(
+    directory: &Path,
+    profile: &Path,
+    depth: usize,
+    donor_profile: Option<&Path>,
+) -> std::io::Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            retarget_launchers(&path, profile, depth + 1)?;
+            retarget_launchers(&path, profile, depth + 1, donor_profile)?;
         } else if kind.is_file()
             && entry.file_name().to_str().is_some_and(|name| {
                 (name.starts_with("build-script-") || name.starts_with("build_script_"))
                     && !name.ends_with(crate::session::BUILD_SCRIPT_REAL_SUFFIX)
             })
         {
+            if let Some(donor_profile) = donor_profile {
+                pin_launcher_binary(&path, donor_profile, profile)?;
+            }
             crate::build_script::retarget_launcher(&path, profile, depth + 1)?;
         }
     }
     Ok(())
+}
+
+/// Pin in `profile` the mbx binary `launcher` execs, taken from the profile
+/// the launcher was copied from. One binary serves every launcher that names
+/// it, so only the first of them copies anything, and a binary this profile
+/// already pins is left as it is.
+///
+/// Fails when the donor does not have the binary either. The unit is then not
+/// copied, and Cargo compiles the build script here instead.
+#[cfg(unix)]
+fn pin_launcher_binary(
+    launcher: &Path,
+    donor_profile: &Path,
+    profile: &Path,
+) -> std::io::Result<()> {
+    let Some(identity) = crate::build_script::pinned_identity(launcher) else {
+        return Ok(());
+    };
+    let pinned = Path::new(".mbx-build-script-shims")
+        .join(identity)
+        .join("mbx");
+    let destination = profile.join(&pinned);
+    if destination.is_file() {
+        return Ok(());
+    }
+    let installed =
+        crate::build_script::install_pinned_binary(&donor_profile.join(&pinned), &destination);
+    if installed.is_err() {
+        // Leave no empty directory behind for a binary that never arrived.
+        // Neither call removes a directory that holds anything.
+        for directory in destination.ancestors().skip(1).take(2) {
+            let _ = std::fs::remove_dir(directory);
+        }
+    }
+    installed
 }
 
 /// A path into the donor's target directory in a build script's recorded

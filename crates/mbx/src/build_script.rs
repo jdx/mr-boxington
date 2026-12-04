@@ -323,6 +323,33 @@ pub(crate) fn retarget_launcher(
     Ok(())
 }
 
+/// The directory under `.mbx-build-script-shims` whose `mbx` the launcher at
+/// `path` execs, whether the launcher names it in a shebang or reaches it from
+/// a shell script. `None` for a file that is not a launcher, such as a build
+/// script mbx never replaced.
+#[cfg(unix)]
+pub(crate) fn pinned_identity(path: &Path) -> Option<String> {
+    if std::fs::metadata(path).ok()?.len() > 4096 {
+        return None;
+    }
+    launcher_identity(&std::fs::read_to_string(path).ok()?).map(str::to_owned)
+}
+
+#[cfg(unix)]
+fn launcher_identity(launcher: &str) -> Option<&str> {
+    let (_, rest) = launcher
+        .strip_prefix("#!")?
+        .split_once("/.mbx-build-script-shims/")?;
+    let (identity, rest) = rest.split_once('/')?;
+    let named = rest
+        .strip_prefix("mbx")
+        .is_some_and(|after| after.is_empty() || after.starts_with(['\n', '"']));
+    // The identity becomes a directory name, so it has to be the plain digest
+    // `install_launcher` writes and nothing that could lead elsewhere.
+    let plain = !identity.is_empty() && identity.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    (named && plain).then_some(identity)
+}
+
 /// How many levels a build-script executable sits below its Cargo profile
 /// directory: `<profile>/build/<unit>/<name>` before Cargo 1.100, and
 /// `<profile>/build/<package>/<hash>/out/<name>` from it. An old-layout unit
@@ -336,8 +363,12 @@ fn profile_depth(executable: &Path) -> usize {
     }
 }
 
+/// Put `mbx` at `destination`, complete from the moment it appears there. One
+/// that is already there stays: an identity names one binary's bytes. Seeding
+/// pins another checkout's binaries with this too, and they are never written
+/// in place, so sharing an inode with the source is safe.
 #[cfg(unix)]
-fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {
     let parent = destination
         .parent()
         .ok_or_else(|| std::io::Error::other("pinned shim has no parent directory"))?;
@@ -2585,6 +2616,45 @@ mod tests {
                 pinned.is_file(),
                 "{unit} launcher should reach the pinned binary"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_says_which_pinned_binary_it_execs() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("target/debug");
+        let executable = profile.join("build/fixture/0123456789abcdef/out/build_script_build");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, b"compiled build script").unwrap();
+        assert_eq!(pinned_identity(&executable), None);
+
+        install(&executable, &CacheDigest::blake3(b"action")).unwrap();
+
+        let pinned = std::fs::read_dir(profile.join(".mbx-build-script-shims"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned_identity(&executable).as_ref(), pinned.first());
+        // Both kinds of launcher name it, whichever this directory got.
+        let relative = Path::new(".mbx-build-script-shims/0123abcd/mbx");
+        assert_eq!(
+            launcher_identity(&shell_launcher(relative, 5)),
+            Some("0123abcd")
+        );
+        assert_eq!(
+            launcher_identity("#!/target/debug/.mbx-build-script-shims/0123abcd/mbx\n"),
+            Some("0123abcd")
+        );
+        for other in [
+            "#!/bin/sh\nexec /usr/bin/true\n",
+            "#!/target/debug/.mbx-build-script-shims/../mbx\n",
+            "#!/target/debug/.mbx-build-script-shims/0123abcd/mbx-other\n",
+            "/target/debug/.mbx-build-script-shims/0123abcd/mbx\n",
+        ] {
+            assert_eq!(launcher_identity(other), None, "{other:?}");
         }
     }
 
