@@ -1,5 +1,17 @@
 <template>
-  <div v-if="!data" class="bench-empty">
+  <div v-if="!data && ci" class="bench-empty">
+    <p>
+      No fresh-runner results have been published for this project yet. A run
+      of the
+      <a
+        href="https://github.com/jdx/mr-boxington/actions/workflows/bench-ci-caches.yml"
+        >bench-ci-caches workflow</a
+      >
+      uploads a results file, and the cards appear here once that file is
+      committed under <code>benchmarks/</code>.
+    </p>
+  </div>
+  <div v-else-if="!data" class="bench-empty">
     <p>
       No benchmark run has been published yet. The
       <a
@@ -120,6 +132,9 @@
         >
         has the per-build logs.
       </template>
+      <template v-for="line in data.notes ?? []" :key="line">
+        {{ " " + line }}
+      </template>
     </p>
   </div>
 </template>
@@ -136,6 +151,8 @@ import type {
 const props = defineProps<{
   results?: BenchmarkResults | null;
   prefix?: string;
+  // The fresh-runner comparison, whose results another workflow produces.
+  ci?: boolean;
 }>();
 const data = computed(() =>
   props.results === undefined ? published : props.results,
@@ -144,7 +161,7 @@ const prefix = computed(() => props.prefix ?? "");
 
 // Page copy for the scenarios the harness knows. A scenario it does not know
 // falls back to the description the harness wrote into results.json.
-const COPY: Record<string, { title: string; caption: string }> = {
+const COPY: Record<string, { title: string; caption: string; name?: string }> = {
   warm: {
     title: "CI rebuilds a commit it has already built",
     caption:
@@ -169,6 +186,18 @@ const COPY: Record<string, { title: string; caption: string }> = {
     title: "Six CI jobs on one runner",
     caption:
       "Overlapping check, Clippy, and test-compilation jobs. Run one after another, then all at once with and without mbx's machine-wide compiler limit.",
+  },
+  "ci-no-change": {
+    name: "no change",
+    title: "A fresh runner builds a commit CI has built",
+    caption:
+      "An earlier job saved each tool's cache at this commit. The time is the cache step, cargo fetch, and the build. Cargo has no cache, so its row is the uncached build.",
+  },
+  "ci-commit": {
+    name: "next commit",
+    title: "A fresh runner builds the next push",
+    caption:
+      "An earlier job saved each tool's cache at the parent commit. The time is the cache step, cargo fetch, and the build of the child. Cargo has no cache, so its row is the uncached build.",
   },
 };
 
@@ -312,7 +341,19 @@ function buildCard(scenario: BenchmarkScenario): {
   const rows: Row[] = cells.map((cell) => {
     const g = geometry(cell, max);
     let note = "";
-    if (baseline && cell !== baseline) {
+    if (scenario.kind === "ci") {
+      // Where the time went says more here than the distance from an
+      // uncached build, which the bars already show.
+      // Cargo has no cache step, so its row starts at the fetch.
+      const parts: string[] = [];
+      if (cell !== baseline && cell.restore_duration_ns !== undefined)
+        parts.push(`restore ${fine(cell.restore_duration_ns)}`);
+      if (cell.fetch_duration_ns !== undefined)
+        parts.push(`fetch ${fine(cell.fetch_duration_ns)}`);
+      if (cell.build_duration_ns !== undefined)
+        parts.push(`build ${fine(cell.build_duration_ns)}`);
+      note = parts.join(", ");
+    } else if (baseline && cell !== baseline) {
       const r = baseline.wall_duration_ns / cell.wall_duration_ns;
       // Measured once, the row makes no claim either way: the verdict below
       // already says why.
@@ -359,7 +400,7 @@ function buildCard(scenario: BenchmarkScenario): {
       : " mbx finished within that same noise.";
   }
 
-  const notes: string[] = [];
+  const notes: string[] = [...(scenario.notes ?? [])];
   const restored = cells.filter(
     (c) => c.stats?.hits !== undefined && c.stats?.restored_output_files,
   );
@@ -382,8 +423,10 @@ function buildCard(scenario: BenchmarkScenario): {
   // The tile answers the page's question in one line: where did mbx land.
   let tile: Tile | null = null;
   if (mbx) {
-    const other =
-      baseline ?? cells.find((c) => c !== mbx && c.tool !== "cargo") ?? null;
+    // In CI the question is which cache to use, so mbx is set against the
+    // fastest other cache, never against the build that has none.
+    const rival = cells.find((c) => c !== mbx && c.tool !== "cargo") ?? null;
+    const other = scenario.kind === "ci" ? rival : (baseline ?? rival);
     let note = "";
     if (other) {
       const r = other.wall_duration_ns / mbx.wall_duration_ns;
@@ -397,7 +440,7 @@ function buildCard(scenario: BenchmarkScenario): {
     }
     tile = {
       id: scenario.scenario,
-      name: scenario.scenario,
+      name: copy?.name ?? scenario.scenario,
       value: seconds(mbx.wall_duration_ns),
       note,
       ahead: decisive && best === mbx,
@@ -407,7 +450,7 @@ function buildCard(scenario: BenchmarkScenario): {
   return {
     card: {
       id: scenario.scenario,
-      name: scenario.scenario,
+      name: copy?.name ?? scenario.scenario,
       title: copy?.title ?? scenario.scenario,
       caption: copy?.caption ?? scenario.description,
       rows,

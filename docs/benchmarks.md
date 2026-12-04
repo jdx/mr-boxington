@@ -1,10 +1,11 @@
 ---
-description: Compare Cargo, mbx, and kache on two pinned Rust projects with documented trials and workload limitations.
+description: Compare mbx with Cargo, kache, and rust-cache on pinned Rust projects, locally and on fresh CI runners, with documented trials and limitations.
 ---
 # Benchmarks
 
 <script setup>
 import { data as aube } from './.vitepress/aube-benchmarks.data'
+import { data as ci } from './.vitepress/ci-benchmarks.data'
 </script>
 
 These benchmarks compare mbx with plain Cargo and
@@ -13,6 +14,12 @@ built with `cargo build --locked`. hk shows a change to one application crate;
 aube shows changes propagating through a workspace. Published results come
 from GitHub Actions. A tool is labeled fastest only when its lead exceeds the
 observed variation between trials.
+
+Those scenarios run inside one job. [CI caches on fresh runners](#ci-caches)
+compares the cache actions a project chooses between, including
+[`Swatinem/rust-cache`](https://github.com/Swatinem/rust-cache), across
+separate jobs on GitHub-hosted runners, for those two projects and
+[jdx/mise](https://github.com/jdx/mise).
 
 ## hk: one application crate changes
 
@@ -35,6 +42,135 @@ CI run that produced its results. Historical runs can use different mbx
 releases, so compare tools within one project's run. A refresh measures both
 projects with the same mbx release.
 
+## CI caches on fresh runners {#ci-caches}
+
+The scenarios above run inside one job on one machine. A CI cache does its
+work between jobs: one job saves an archive, and a later job on another
+machine restores it. These results compare the setups a project chooses
+between on GitHub Actions:
+
+| Row | Setup |
+| --- | --- |
+| Cargo | No cache, then `cargo build --locked` |
+| rust-cache | [`Swatinem/rust-cache`](https://github.com/Swatinem/rust-cache), then `cargo build --locked` |
+| kache | [`kunobi-ninja/kache-action`](https://github.com/kunobi-ninja/kache-action), then `cargo build --locked` |
+| mbx | [`jdx/mr-boxington-action`](/github-action), then `mbx build --locked` |
+
+Every action runs with its defaults. For each row, one job builds the parent
+commit and saves the cache. Five jobs then build that same commit and five
+build the next one, each on a fresh GitHub-hosted runner that restores the
+saved cache. The time shown is the cache step, `cargo fetch`, and the build.
+[Fresh runner with a saved cache](#fresh-runner) describes the method.
+
+### hk {#ci-hk}
+
+<BenchmarkResults :results="ci.hk" prefix="hk-" ci />
+
+hk is a short build, and mbx and rust-cache finish within a few seconds of
+each other. With no change, five jobs do not separate them. On the next
+commit mbx leads by about 5 s, which is more than either tool varied. They
+spend the time differently.
+
+- hk's build script watches a file the repository does not contain, so Cargo
+  runs the script again and compiles hk's own crate in every job, under every
+  tool.
+- rust-cache leaves workspace crates out of what it saves, so that compile
+  starts from nothing and its builds take about 12 s.
+- mbx's cache carries the crate's incremental state, and its builds take 4 to
+  5 s. Its cache entry is the largest of the three, and its cache step the
+  longest.
+- kache answered 923 or 924 of 926 compiler calls from its cache in eight of
+  its ten jobs. The calls it missed are two build-script runs, which
+  [an earlier measurement](https://github.com/jdx/mr-boxington/pull/1086)
+  of the same commits traced to `libgit2-sys` and `aws-lc-sys` compiling
+  their C code again, and after the commit hk's own crate. Its report puts
+  those misses at 30 to 44 s of compile work and its own overhead on the hits
+  at 22 to 29 s per job. In the other two jobs it answered 351 of 926, which
+  [kache's low-hit jobs](#kache-low-hit-jobs) describes.
+
+### aube {#ci-aube}
+
+<BenchmarkResults :results="ci.aube" prefix="aube-" ci />
+
+aube is a 15-crate workspace, and what each tool does with those crates
+decides its row.
+
+- rust-cache restores the dependencies in 9 to 16 s and Cargo then compiles
+  all 15 workspace crates in every job, which takes 32 to 44 s whether or not
+  anything changed.
+- mbx restores the workspace crates too. With no change Cargo compiles nothing
+  and the build takes under a second, so the row is almost entirely the cache
+  step: 19 to 33 s for an entry more than twice the size of rust-cache's.
+  After the commit it compiles the four crates the change reaches, in 11 to
+  17 s.
+- mbx's widest range is that cache step. One next-commit job spent 46 s in
+  it, against 14 to 26 s in the other four, and that job is why the
+  next-commit card names no winner.
+- kache answered 951 of 964 compiler calls from its cache in seven of its ten
+  jobs. Its report puts the calls it missed, build scripts and the `aube`
+  binary crate among them, at 48 s to about a minute of compile work in six
+  of those jobs and about two minutes in the seventh. The other three jobs
+  answered 567 of 964. All three were no-change jobs, so that row's median is
+  one of [kache's low-hit jobs](#kache-low-hit-jobs).
+- One rust-cache next-commit job landed on an older runner image than the job
+  that saved its cache. It restored nothing and compiled all 436 packages in
+  122 s. The image rule below leaves it out, as it would for any row.
+
+### mise {#ci-mise}
+
+<BenchmarkResults :results="ci.mise" prefix="mise-" ci />
+
+[jdx/mise](https://github.com/jdx/mise) is a large CLI with 21 workspace
+packages, and its own crate is the longest compile in the build. The next
+commit changes one file in that crate.
+
+- rust-cache restores the dependencies in 18 to 48 s, and Cargo compiles the
+  21 workspace packages in every job, which takes 183 to 270 s.
+- mbx restores the workspace packages and mise's incremental state. With no
+  change Cargo compiles nothing, the build takes about a second, and the row
+  is the 38 to 49 s cache step. After the commit Cargo compiles mise itself,
+  in 23 to 36 s.
+- kache answered all but 13 of about 1,678 compiler calls from its cache in
+  nine of its ten jobs. The calls it missed include mise's library and binary
+  in every job, changed or not, which its report puts at about two minutes
+  and about one minute of compiling. The report records no cause for 12 of
+  the 13. Its overhead on the hits, summed over the calls, ran from under a
+  minute to about five minutes per job. The tenth job answered 1,270 of
+  1,678, another of [kache's low-hit jobs](#kache-low-hit-jobs).
+- One kache next-commit job spent 289 s in its cache step, against 40 to 82 s
+  in the other four. It is counted, and it is the top of that row's range.
+- mbx pays for its restores elsewhere. Its entry is 3.0 GB, against 1.3 GB
+  for rust-cache and 1.6 GB for kache, and its first build, with nothing to
+  restore, took 608 s against 518 s and 429 s. Those are one job each on
+  different hardware, where the uncached Cargo builds alone ranged from 380
+  to 492 s.
+
+### kache's low-hit jobs {#kache-low-hit-jobs}
+
+Six of kache's 30 jobs answered far fewer compiler calls from its cache than
+the rest: two on hk, three on aube, and one on mise. All six landed on a
+GitHub runner hosted on AWS. The job that saved kache's cache ran on one
+hosted on Azure, as did the other 24, and every kache job that landed on AWS
+did this.
+
+kache's report for those jobs lists C files of `aws-lc-sys`, and on hk of
+`libgit2-sys`, among its misses. In the other jobs they are hits, and the
+Rust compiles hit on both clouds. A probe of 24 runners on the same image
+found the same C compiler binary, packages, preprocessed system headers, and
+resolved compiler flags on both clouds, so which part of kache's key differs
+is unknown. rust-cache and mbx jobs that landed on AWS behaved as elsewhere.
+
+The six jobs are counted, and they were not slower than the rest. Each
+affected card says what kache's median is without them: 52.0 s either way on
+hk with no change, 75.7 s over two jobs against 82.7 s on aube with no
+change, and 370.2 s against 327.3 s on mise's next commit.
+
+### Saving the cache {#ci-saving}
+
+Saving is not part of the time shown. In the one job per tool that saved, the
+save step took about 7 s for rust-cache, 13 s for kache, and 7 s for mbx on
+hk; 6 s, 14 s, and 56 s on aube; and 22 s, 24 s, and 72 s on mise.
+
 ## Read the results {#reading-the-cards}
 
 Each scenario has three independent trials per tool. A trial starts with a
@@ -42,6 +178,10 @@ fresh clone and empty store, then performs the scenario's warm-up and measured
 builds. The bar shows the median; the whisker spans the fastest and slowest
 trial. A tool is marked fastest only when its lead exceeds both tools' trial
 ranges. Otherwise, the card reports no clear winner.
+
+The [CI cache](#ci-caches) cards follow the same rules with five jobs per tool
+in place of three trials. Under each tool they also split the time into the
+cache step, `cargo fetch`, and the build.
 
 The Cargo row means different things in different scenarios, so the card tags it.
 In the new-worktree and commit scenarios it is the uncached baseline: the cold
@@ -116,6 +256,26 @@ holds identical compilations until the first finishes. Peak compilers and
 lowest free memory show whether a faster batch shared the machine or
 oversubscribed it.
 
+### Fresh runner with a saved cache {#fresh-runner}
+
+This is the scenario behind [CI caches on fresh runners](#ci-caches). Every
+job is a real job on a GitHub-hosted `ubuntu-26.04` runner, with the project
+checked out at the workspace root as its own workflow would have it:
+
+1. One job per tool builds the parent commit with nothing to restore, and the
+   tool's action saves its cache when the job ends.
+2. Five jobs per tool build the parent commit again, and five build the next
+   commit. Each starts on a fresh runner, installs the same Rust toolchain,
+   runs the tool's action, and builds.
+
+The time shown is the action's step, `cargo fetch --locked`, and the build.
+The action's step covers installing the tool, downloading the cache entry,
+and unpacking it. `cargo fetch` then downloads or unpacks whatever dependency
+sources that step did not bring back. Plain Cargo has no action step, so
+its row is the fetch and the build. For hk and aube the commits are the pair the
+[next commit](#next-commit) scenario uses. [jdx/mise](https://github.com/jdx/mise)
+is measured only here, on a commit and the one that follows it.
+
 ## Fairness controls {#keeping-it-fair}
 
 - The registry is fetched once, before any timed build, so no timed build
@@ -145,6 +305,37 @@ oversubscribed it.
   - an edit rebuild compiled nothing
   - the scheduled contention batch went past its permits, or the unscheduled
     one never did
+
+### On fresh runners {#keeping-ci-fair}
+
+The [fresh-runner](#fresh-runner) jobs have controls of their own:
+
+- Each action is pinned to the commit of the release its documentation points
+  at, and runs with its defaults. The harness sets only what a benchmark
+  needs: a name for the run's cache entries so that nothing older is restored,
+  no saving from the measured jobs, permission for the mbx job that saves to
+  do so outside a push to the default branch, and no pull request comment
+  from kache's action.
+- Every job installs the same Rust toolchain before its cache step, because
+  all three caches are keyed on the compiler.
+- Nothing sets `CARGO_INCREMENTAL`. Each tool applies its own default.
+- The `cargo fetch` step between the cache step and the build counts in
+  every row, because the caches leave it different amounts of work. Cargo and
+  kache download the dependencies' sources there. rust-cache restores the
+  downloaded archives, and Cargo unpacks them there: a median of 2 to 7 s,
+  depending on the project. Under mbx the step's median was 0.2 to 2.7 s.
+- A job that ran on a different runner image from the job that saved its
+  cache is left out, for every row that restores anything. A cache is keyed
+  on what its image ships, so such a job measures an image rollout, not the
+  tool. The card says how many jobs were counted.
+- The run fails if a cell keeps fewer than three jobs, or if a job restored
+  nothing on the image that saved its cache. For rust-cache and mbx that
+  means Cargo compiled nearly everything. Cargo compiles every package under
+  kache either way, so a kache job is judged by kache's own report, and a job
+  whose report is missing or shows no hits fails the run.
+- Rows run one after another, minutes apart, on whatever hardware GitHub
+  assigns. The line under each project's cards counts the CPU models and
+  disks.
 
 ## Run the benchmarks yourself {#running-it-yourself}
 
@@ -178,15 +369,28 @@ even when the recorded version already matches. Set `dry_run` to measure
 without proposing an update, or `source` to measure the selected source ref
 instead of the latest release; `source` implies `dry_run`.
 
+The fresh-runner comparison needs real CI jobs, so it has no local command.
+The
+[bench-ci-caches workflow](https://github.com/jdx/mr-boxington/actions/workflows/bench-ci-caches.yml)
+measures one project per run and uploads its results file.
+[`benchmarks/README.md`](https://github.com/jdx/mr-boxington/tree/main/benchmarks#ci-cache-actions)
+describes how to run it and how its results are checked.
+
 ## What this does not measure
 
-These results describe the two pinned workloads. A project with a different
+These results describe the pinned workloads. A project with a different
 dependency shape, such as heavy proc macros, a large C component, or many
-small leaf crates, will see different ratios. Three trials expose some
-variation; their ranges are not confidence intervals, and a “fastest” label is
-a display heuristic, not a statistical significance test. The benchmark is
-Linux-only, and [Caching limits](/limits) covers what changes on macOS
-and Windows.
+small leaf crates, will see different ratios. Three trials, or five jobs,
+expose some variation; their ranges are not confidence intervals, and a
+“fastest” label is a display heuristic, not a statistical significance test.
+The benchmark is Linux-only, and [Caching limits](/limits) covers what changes
+on macOS and Windows.
+
+The fresh-runner comparison covers one build command per project on
+GitHub-hosted x86-64 Linux runners, with each action's GitHub Actions cache
+backend. It does not measure a job that runs tests or Clippy, a cache many
+commits old, the tools' S3 or cache-server backends, self-hosted runners, or
+what each cache costs to save at the end of a job.
 
 Instruction-counted measurements of mbx's own startup path, and cold and warm
 correctness runs against this workspace, live in
