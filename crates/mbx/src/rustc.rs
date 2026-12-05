@@ -1119,7 +1119,9 @@ pub(crate) fn compile(
                             learned
                                 .directory
                                 .as_deref()
-                                .filter(|_| publish_eager)
+                                .filter(|_| {
+                                    publish_eager && session::incremental_state_packing_requested()
+                                })
                                 .map(StateToAttach::Unit)
                         };
                         let (mappings, kind) = (&portable.mappings, unit_kind.as_deref());

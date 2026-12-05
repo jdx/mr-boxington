@@ -38,6 +38,25 @@ fn effective_remote_cache_mode_with(
     }
 }
 
+/// Whether results should be stored with their incremental state packed.
+///
+/// A CI job whose remote is read-only cannot publish that state, and its store
+/// usually goes away with the runner, so packing would be paid for nothing. The
+/// job's own later compiles use the private state directory, not the packed
+/// copy. `remote` is the configured URL and `mode` the effective mode.
+pub(crate) fn packs_incremental_state(remote: Option<&str>, mode: Option<RemoteCacheMode>) -> bool {
+    packs_incremental_state_in(remote, mode, is_ci())
+}
+
+fn packs_incremental_state_in(
+    remote: Option<&str>,
+    mode: Option<RemoteCacheMode>,
+    ci: bool,
+) -> bool {
+    let configured = remote.is_some_and(|url| !url.trim().is_empty());
+    !(ci && configured && mode == Some(RemoteCacheMode::ReadOnly))
+}
+
 /// Whether incremental compilation is worth allowing here.
 ///
 /// This Cargo-managed mode stays disabled in CI: a fresh runner
@@ -98,6 +117,23 @@ mod tests {
             .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
             .collect();
         move |name: &str| values.get(name).cloned()
+    }
+
+    #[test]
+    fn only_a_ci_job_with_a_read_only_remote_skips_packing_state() {
+        let url = Some("s3://bucket/cache");
+        let read_only = Some(RemoteCacheMode::ReadOnly);
+        assert!(!packs_incremental_state_in(url, read_only, true));
+        assert!(packs_incremental_state_in(url, read_only, false));
+        assert!(packs_incremental_state_in(None, read_only, true));
+        assert!(packs_incremental_state_in(Some(" "), read_only, true));
+        for mode in [
+            Some(RemoteCacheMode::ReadWrite),
+            Some(RemoteCacheMode::WriteOnly),
+            None,
+        ] {
+            assert!(packs_incremental_state_in(url, mode, true), "{mode:?}");
+        }
     }
 
     #[test]

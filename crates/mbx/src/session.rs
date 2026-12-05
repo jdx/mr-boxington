@@ -112,6 +112,9 @@ pub(crate) const EAGER_INCREMENTAL_ENV: &str = "MBX_SESSION_EAGER_INCREMENTAL";
 /// `1` when the build carries incremental state inside cached results; see
 /// [`shared_incremental_requested`].
 pub(crate) const SHARED_INCREMENTAL_ENV: &str = "MBX_SESSION_SHARED_INCREMENTAL";
+/// `0` when shared incremental state is fetched but never packed; see
+/// [`incremental_state_packing_requested`].
+pub(crate) const PACK_INCREMENTAL_ENV: &str = "MBX_SESSION_PACK_INCREMENTAL";
 /// A file the first rustc-wrapper call of a build writes its compiler's sysroot
 /// to, when the session warming the compiler could not tell which toolchain
 /// Cargo would use; empty when the session wants no answer. See
@@ -2695,6 +2698,12 @@ pub(crate) fn eager_incremental_requested() -> bool {
 /// meaningful in eager mode.
 pub(crate) fn shared_incremental_requested() -> bool {
     std::env::var_os(SHARED_INCREMENTAL_ENV).is_some_and(|value| value == "1")
+}
+
+/// Whether a build sharing incremental state packs the state it compiles,
+/// as [`crate::policy::packs_incremental_state`] decided for the session.
+pub(crate) fn incremental_state_packing_requested() -> bool {
+    std::env::var_os(PACK_INCREMENTAL_ENV).is_none_or(|value| value != "0")
 }
 
 /// The resolved aggregate incremental budget, forwarded by the session.
