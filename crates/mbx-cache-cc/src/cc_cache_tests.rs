@@ -835,10 +835,19 @@ fn search_path_directories_are_shared_between_checkouts() {
         key_under("two", &[("CPATH", absolute_in("two"))])
     );
     let descriptor = String::from_utf8(action.bytes).expect("JSON");
-    assert!(
-        descriptor.contains(
-            r#""search_path_environment":{"CPATH":[{"directory":"${workspace}/include"}]}"#
+    // The directory is written with `/` on every platform. Where the text
+    // after the root uses another separator, that text is the spelling.
+    let spelling = match std::path::MAIN_SEPARATOR {
+        '/' => String::new(),
+        separator => format!(
+            r#","spelling":{}"#,
+            serde_json::to_string(&format!("${{workspace}}{separator}include")).expect("JSON")
         ),
+    };
+    assert!(
+        descriptor.contains(&format!(
+            r#""search_path_environment":{{"CPATH":[{{"directory":"${{workspace}}/include"{spelling}}}]}}"#
+        )),
         "{descriptor}"
     );
     // So do two that spell it relative to the compiler's working directory.

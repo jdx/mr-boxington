@@ -708,6 +708,11 @@ MAKEFILE
   local report="$BATS_TEST_TMPDIR/report.json"
   write_cpath_project "$first"
   write_cpath_project "$second"
+  # An absolute entry is shared when it begins with the checkout as mbx names
+  # it. macOS reaches its temporary directory through /var, an alias of
+  # /private/var, and an entry spelled through an alias is keyed as written.
+  first="$(cd "$first" && pwd -P)"
+  second="$(cd "$second" && pwd -P)"
 
   # Build the checkout at $1 with CPATH naming its directories $2 then $3,
   # and expect $4 cache hits and the program to exit with $5.
@@ -771,6 +776,11 @@ SOURCE
   spelled "$second" "$second/late" 1 "$second/late/value.h"
   spelled "$first" "$first/late" 0 "$first/late/value.h"
   spelled "$first" late 1 late/value.h
+  # So does one that reaches the checkout through a symlink: the object keeps
+  # the symlink's name, which no other checkout's object has.
+  ln -s "$first" "$BATS_TEST_TMPDIR/link"
+  spelled "$first" "$BATS_TEST_TMPDIR/link/late" 0 "$BATS_TEST_TMPDIR/link/late/value.h"
+  spelled "$first" "$BATS_TEST_TMPDIR/link/late" 1 "$BATS_TEST_TMPDIR/link/late/value.h"
 }
 
 @test "a CPATH directory reached through .. is compiled every time" {
