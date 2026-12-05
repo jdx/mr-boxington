@@ -682,3 +682,133 @@ SCRIPT
   run grep -E '"hits"[[:space:]]*:[[:space:]]*1' "$report"
   assert_success
 }
+
+# Lay a project down at $1 whose only header is found through `CPATH`.
+write_cpath_project() {
+  mkdir -p "$1/src" "$1/early" "$1/late"
+  echo '#define VALUE 7' >"$1/late/value.h"
+  cat >"$1/src/value.c" <<'SOURCE'
+#include <value.h>
+int main(void) { return VALUE; }
+SOURCE
+  cat >"$1/Makefile" <<'MAKEFILE'
+.PHONY: value
+value:
+	$(CC) -O2 -c -o value.o src/value.c
+	$(CC) -o $@ value.o
+MAKEFILE
+  echo 'version = 4' >"$1/Cargo.lock"
+}
+
+@test "a compile that finds its headers through CPATH is cached and follows them" {
+  # Apple's /usr/bin/git and /usr/bin/python3 set CPATH for everything they
+  # start, so a build run from a git hook used to compile every C file again.
+  local first="$BATS_TEST_TMPDIR/first"
+  local second="$BATS_TEST_TMPDIR/second"
+  local report="$BATS_TEST_TMPDIR/report.json"
+  write_cpath_project "$first"
+  write_cpath_project "$second"
+  # An absolute entry is shared when it begins with the checkout as mbx names
+  # it. macOS reaches its temporary directory through /var, an alias of
+  # /private/var, and an entry spelled through an alias is keyed as written.
+  first="$(cd "$first" && pwd -P)"
+  second="$(cd "$second" && pwd -P)"
+
+  # Build the checkout at $1 with CPATH naming its directories $2 then $3,
+  # and expect $4 cache hits and the program to exit with $5.
+  build() {
+    (cd "$1" && CPATH="$1/$2:$1/$3" MBX_STATS_REPORT="$report" "$MBX_BIN" exec make value)
+    run grep -E "\"hits\"[[:space:]]*:[[:space:]]*$4" "$report"
+    assert_success
+    run "$1/value"
+    assert_equal "$status" "$5"
+  }
+
+  build "$first" early late 0 7
+  # Each checkout names its own directories, and they share the object.
+  build "$second" early late 1 7
+
+  # A header that appears earlier in the search path is the one the compiler
+  # now reads, though every file the last compile read is unchanged.
+  echo '#define VALUE 9' >"$second/early/value.h"
+  build "$second" early late 0 9
+  build "$second" early late 1 9
+
+  # The order of the directories decides which header is found.
+  build "$second" late early 0 7
+  build "$second" late early 1 7
+}
+
+@test "a header's __FILE__ follows how CPATH spells its directory" {
+  # One directory spelled two ways is two different strings in the object, so
+  # a result compiled under one spelling must not be restored for the other.
+  local first="$BATS_TEST_TMPDIR/first"
+  local second="$BATS_TEST_TMPDIR/second"
+  local report="$BATS_TEST_TMPDIR/report.json"
+  local project
+  for project in "$first" "$second"; do
+    write_cpath_project "$project"
+    echo 'static const char *const where = __FILE__;' >"$project/late/value.h"
+    cat >"$project/src/value.c" <<'SOURCE'
+#include <value.h>
+#include <stdio.h>
+int main(void) { puts(where); return 0; }
+SOURCE
+  done
+
+  # Build the checkout at $1 with CPATH=$2, and expect $3 cache hits and the
+  # program to print $4.
+  spelled() {
+    (cd "$1" && CPATH="$2" MBX_STATS_REPORT="$report" "$MBX_BIN" exec make value)
+    run grep -E "\"hits\"[[:space:]]*:[[:space:]]*$3" "$report"
+    assert_success
+    run "$1/value"
+    assert_output "$4"
+  }
+
+  spelled "$first" late 0 late/value.h
+  # A relative spelling means the same in every checkout.
+  spelled "$second" late 1 late/value.h
+  spelled "$second" ./late 0 ./late/value.h
+  spelled "$second" ./late 1 ./late/value.h
+  # An absolute one names the checkout, and the object keeps it.
+  spelled "$second" "$second/late" 0 "$second/late/value.h"
+  spelled "$second" "$second/late" 1 "$second/late/value.h"
+  spelled "$first" "$first/late" 0 "$first/late/value.h"
+  spelled "$first" late 1 late/value.h
+  # So does one that reaches the checkout through a symlink: the object keeps
+  # the symlink's name, which no other checkout's object has.
+  ln -s "$first" "$BATS_TEST_TMPDIR/link"
+  spelled "$first" "$BATS_TEST_TMPDIR/link/late" 0 "$BATS_TEST_TMPDIR/link/late/value.h"
+  spelled "$first" "$BATS_TEST_TMPDIR/link/late" 1 "$BATS_TEST_TMPDIR/link/late/value.h"
+}
+
+@test "a CPATH directory reached through .. is compiled every time" {
+  # `alias/../early` is `vendor/early` to the compiler and `early` to anything
+  # that removes the `..` itself, so neither can stand for it in a key.
+  local project="$BATS_TEST_TMPDIR/parent"
+  local report="$BATS_TEST_TMPDIR/report.json"
+  local bypass="$BATS_TEST_TMPDIR/bypass.log"
+  write_cpath_project "$project"
+  mkdir -p "$project/vendor/sub"
+  ln -s vendor/sub "$project/alias"
+  cd "$project"
+
+  # Build, and expect the program to exit with $1.
+  build() {
+    CPATH="alias/../early:late" MBX_STATS_REPORT="$report" MBX_BYPASS_LOG="$bypass" "$MBX_BIN" exec make value
+    run grep -E '"hits"[[:space:]]*:[[:space:]]*0' "$report"
+    assert_success
+    run ./value
+    assert_equal "$status" "$1"
+  }
+
+  build 7
+  run grep 'cc-unsupported-environment' "$bypass"
+  assert_success
+  build 7
+
+  mkdir vendor/early
+  echo '#define VALUE 9' >vendor/early/value.h
+  build 9
+}
