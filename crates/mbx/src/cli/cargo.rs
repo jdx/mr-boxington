@@ -508,6 +508,15 @@ fn cargo_with_settings_bypass_log_and_roots(
             &view.join(lane),
             &crate::target_seed::profile_directories(&expanded),
         );
+        // A build directory Cargo keeps outside the target did not move with
+        // it, and holds the build scripts and their launchers itself.
+        #[cfg(unix)]
+        if let Some(build_dir) = separate_build_dir.filter(|_| nested_build_dir.is_none()) {
+            crate::target_seed::repair_all_launchers(
+                build_dir,
+                &crate::target_seed::profile_directories(&expanded),
+            );
+        }
         if config.target.seed {
             seed_target_view(
                 config,

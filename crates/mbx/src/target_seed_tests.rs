@@ -507,6 +507,46 @@ fn a_binary_a_profile_still_pins_is_kept_when_another_is_missing() {
     assert_eq!(pinned_len(&profile, "89ef4567"), running_len());
 }
 
+/// A unit directory that cannot be listed may hold a launcher. Recording the
+/// profile as repaired would keep the next build from looking there again.
+#[cfg(unix)]
+#[test]
+fn a_unit_that_cannot_be_listed_leaves_the_profile_to_be_repaired_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let target = tempfile::tempdir().unwrap();
+    let profile = target.path().join("debug");
+    launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
+    let hidden = shebang_launcher(&profile, "libc-fedcba9876543210", &profile, "89ef4567");
+    let closed = hidden.parent().unwrap();
+    let marker = profile.join(LAUNCHER_ROOT_MARKER);
+    std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let listable = std::fs::read_dir(closed).is_ok();
+
+    repair_launchers(&profile, true);
+    let (listed, recorded) = (pinned_len(&profile, "0123abcd"), marker.exists());
+    // Reopened before anything is asserted, so the directory can be removed.
+    std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if listable {
+        eprintln!("skipped: this user can list a directory with no permissions");
+        return;
+    }
+
+    assert_eq!(
+        listed,
+        running_len(),
+        "a launcher that was found should still be repaired"
+    );
+    assert!(
+        !recorded,
+        "a profile with an unlisted unit is not known to be repaired"
+    );
+
+    repair_launchers(&profile, true);
+
+    assert_eq!(pinned_len(&profile, "89ef4567"), running_len());
+    assert!(marker.exists());
+}
+
 /// Every directory below a target directory is looked at, so one that holds
 /// no launcher has to come through untouched: a profile built without mbx, or
 /// with build-script caching off, and whatever else has a `build` in it.

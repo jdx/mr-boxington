@@ -414,8 +414,18 @@ pub(crate) fn repair_launchers(profile: &Path, wait: bool) {
     let build = profile.join("build");
     // Looked for before anything is written, so a directory that is no
     // profile, or a profile mbx put no launcher in, is left as it was found.
-    if !shims.is_dir() && launchers(&build).is_empty() {
-        return;
+    if !shims.is_dir() {
+        let (found, unread) = launchers(&build);
+        if found.is_empty() {
+            // Nothing says mbx was ever here, so this is not worth a warning.
+            if let Some(error) = unread {
+                log::debug!(
+                    "could not look for build-script launchers in {}: {error}",
+                    profile.display()
+                );
+            }
+            return;
+        }
     }
     let Some(current) = launcher_root(profile) else {
         return;
@@ -448,9 +458,11 @@ pub(crate) fn repair_launchers(profile: &Path, wait: bool) {
         return;
     }
     // Every launcher is tried, so one that cannot be repaired does not leave
-    // the others unable to start.
-    let mut failure = None;
-    for (launcher, depth) in launchers(&build) {
+    // the others unable to start. A directory that could not be listed counts
+    // as a failure too: it may hold a launcher, and recording the profile as
+    // repaired would keep the next build from looking again.
+    let (found, mut failure) = launchers(&build);
+    for (launcher, depth) in found {
         let repaired = crate::build_script::retarget_launcher(&launcher, profile, depth)
             .and_then(|()| pin_launcher_binary(&launcher, profile, |_| std::env::current_exe()));
         if let Err(error) = repaired {
@@ -476,31 +488,69 @@ pub(crate) fn repair_launchers(profile: &Path, wait: bool) {
 /// Cargo 1.100, and `build/<package>/<hash>/out/<name>` from it. Nothing
 /// deeper is listed, so what a build script wrote to its `OUT_DIR` is never
 /// walked.
+///
+/// Returned with them is the first directory that could not be listed, which
+/// may hold launchers this did not find. One that is not there holds none:
+/// only one of the two layouts has an `out` at the second level.
 #[cfg(unix)]
-fn launchers(build: &Path) -> Vec<(PathBuf, usize)> {
-    fn collect(directory: &Path, depth: usize, found: &mut Vec<(PathBuf, usize)>) {
-        let Ok(listing) = std::fs::read_dir(directory) else {
-            return;
-        };
-        for entry in listing.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
+fn launchers(build: &Path) -> (Vec<(PathBuf, usize)>, Option<std::io::Error>) {
+    struct Search {
+        found: Vec<(PathBuf, usize)>,
+        unread: Option<std::io::Error>,
+    }
+    impl Search {
+        fn unread(&mut self, directory: &Path, error: std::io::Error) {
+            use std::io::ErrorKind::{NotADirectory, NotFound};
+            if !matches!(error.kind(), NotFound | NotADirectory) {
+                self.unread.get_or_insert_with(|| {
+                    std::io::Error::new(
+                        error.kind(),
+                        format!("could not list {}: {error}", directory.display()),
+                    )
+                });
+            }
+        }
+
+        /// List `directory`, `depth` levels below the profile: 2 for `build`
+        /// itself, whose entries are units, and 3 or 5 for where a layout
+        /// keeps its build scripts.
+        fn list(&mut self, directory: &Path, depth: usize) {
+            let listing = match std::fs::read_dir(directory) {
+                Ok(listing) => listing,
+                Err(error) => return self.unread(directory, error),
             };
-            if kind.is_dir() && depth == 3 {
-                collect(&entry.path().join("out"), 5, found);
-            } else if kind.is_file() && entry.file_name().to_str().is_some_and(is_launcher_name) {
-                let path = entry.path();
-                if crate::build_script::pinned_identity(&path).is_some() {
-                    found.push((path, depth));
+            for entry in listing {
+                let (kind, entry) = match entry.and_then(|entry| Ok((entry.file_type()?, entry))) {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        self.unread(directory, error);
+                        continue;
+                    }
+                };
+                if kind.is_dir() {
+                    match depth {
+                        2 => self.list(&entry.path(), 3),
+                        3 => self.list(&entry.path().join("out"), 5),
+                        _ => {}
+                    }
+                } else if depth > 2
+                    && kind.is_file()
+                    && entry.file_name().to_str().is_some_and(is_launcher_name)
+                {
+                    let path = entry.path();
+                    if crate::build_script::pinned_identity(&path).is_some() {
+                        self.found.push((path, depth));
+                    }
                 }
             }
         }
     }
-    let mut found = Vec::new();
-    for unit in subdirectories(build) {
-        collect(&unit, 3, &mut found);
-    }
-    found
+    let mut search = Search {
+        found: Vec::new(),
+        unread: None,
+    };
+    search.list(build, 2);
+    (search.found, search.unread)
 }
 
 /// Whether a file in a unit directory has the name of a build script Cargo
