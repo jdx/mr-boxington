@@ -72,7 +72,7 @@ fn bypass_kinds_are_stable_and_field_independent() {
             "compiler-identity-unavailable",
         ),
         (
-            CcBypassReason::UnsupportedEnvironment("CPATH".into()),
+            CcBypassReason::UnsupportedEnvironment("COMPILER_PATH".into()),
             "unsupported-environment",
         ),
         (
@@ -167,7 +167,7 @@ fn bypass_kinds_are_stable_and_field_independent() {
 
 #[test]
 fn actionable_bypasses_carry_remediation() {
-    let remediation = CcBypassReason::UnsupportedEnvironment("CPATH".into())
+    let remediation = CcBypassReason::UnsupportedEnvironment("COMPILER_PATH".into())
         .remediation()
         .unwrap();
     assert!(remediation.contains("Unset"));
@@ -708,7 +708,7 @@ fn a_missing_required_input_is_not_publishable() {
 }
 
 #[test]
-fn include_path_environment_variables_bypass_when_set() {
+fn unmodeled_environment_variables_bypass_when_set() {
     for name in BYPASS_ENVIRONMENT {
         let reason = environment_inputs(
             |candidate| (candidate == *name).then(|| "/opt/include".to_string()),
@@ -718,6 +718,230 @@ fn include_path_environment_variables_bypass_when_set() {
         assert_eq!(reason.kind(), "unsupported-environment");
         assert!(reason.to_string().contains(name), "{reason}");
     }
+}
+
+/// Apple's `/usr/bin/git` and `/usr/bin/python3` give everything they start
+/// `CPATH=/usr/local/include`, so a build started from a git hook used to
+/// compile every C file uncached.
+#[test]
+fn search_path_variables_are_inputs_rather_than_bypasses() {
+    for name in SEARCH_PATH_ENVIRONMENT {
+        assert!(!BYPASS_ENVIRONMENT.contains(name), "{name}");
+        let environment = environment_inputs(
+            |candidate| (candidate == *name).then(|| "include".to_string()),
+            None,
+        )
+        .expect("a search-path variable is keyed");
+        assert_eq!(environment.get(*name), Some(&Some("include".to_string())));
+    }
+    let unset = environment_inputs(|_| None, None).expect("nothing set");
+    for name in SEARCH_PATH_ENVIRONMENT {
+        assert!(
+            !unset.contains_key(*name),
+            "{name} is recorded only when set"
+        );
+    }
+}
+
+/// What separates the directories of a search-path variable on this platform.
+const LIST_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
+
+/// The action of one compile in checkout `name` under these search-path
+/// variables.
+fn action_under(name: &str, variables: &[(&str, String)]) -> Result<CcAction, CcBypassReason> {
+    let (workspace, target) = checkout(name);
+    let arguments = argv(&["-O2", "-c", "-o", "out.o", "src/a.c"]);
+    let invocation = CcInvocation::parse(&arguments).expect("admitted");
+    let mut context = context(&workspace, &target);
+    context.environment = search_path_environment(variables);
+    context.inputs = vec![CcActionInput {
+        path: workspace.join("src/a.c"),
+        digest: digest_of("source"),
+    }];
+    invocation.action(context)
+}
+
+fn search_path_environment(variables: &[(&str, String)]) -> BTreeMap<String, Option<String>> {
+    environment_inputs(
+        |candidate| {
+            variables
+                .iter()
+                .find(|(name, _)| *name == candidate)
+                .map(|(_, value)| value.clone())
+        },
+        None,
+    )
+    .expect("keyed")
+}
+
+fn key_under(name: &str, variables: &[(&str, String)]) -> CacheDigest {
+    action_under(name, variables).expect("action").digest
+}
+
+#[test]
+fn an_unset_search_path_variable_leaves_the_key_as_it_was() {
+    let unset = action_under("one", &[]).expect("action");
+    let descriptor = String::from_utf8(unset.bytes.clone()).expect("JSON");
+    assert!(
+        !descriptor.contains("search_path_environment"),
+        "{descriptor}"
+    );
+    let set = action_under("one", &[("CPATH", "include".into())]).expect("action");
+    assert_ne!(unset.digest, set.digest);
+    let descriptor = String::from_utf8(set.bytes).expect("JSON");
+    assert!(
+        descriptor.contains(r#""search_path_environment":{"CPATH":["${workspace}/include"]}"#),
+        "{descriptor}"
+    );
+    // The value's own text would tie the key to one checkout.
+    assert!(!descriptor.contains(r#""CPATH":"include""#), "{descriptor}");
+}
+
+#[test]
+fn search_path_directories_are_keyed_by_variable_and_in_order() {
+    let list = |entries: &[&str]| entries.join(LIST_SEPARATOR);
+    let forward = key_under("one", &[("CPATH", list(&["first", "second"]))]);
+    assert_eq!(
+        forward,
+        key_under("one", &[("CPATH", list(&["first", "second"]))])
+    );
+    // The driver takes the first directory that has the header.
+    assert_ne!(
+        forward,
+        key_under("one", &[("CPATH", list(&["second", "first"]))])
+    );
+    assert_ne!(forward, key_under("one", &[("CPATH", "first".into())]));
+    // `CPATH` is searched like `-I` and the others like `-isystem`.
+    assert_ne!(
+        key_under("one", &[("CPATH", "first".into())]),
+        key_under("one", &[("C_INCLUDE_PATH", "first".into())])
+    );
+    assert_ne!(
+        key_under("one", &[("C_INCLUDE_PATH", "first".into())]),
+        key_under("one", &[("CPLUS_INCLUDE_PATH", "first".into())])
+    );
+}
+
+#[test]
+fn search_path_directories_are_keyed_where_they_are_not_as_they_are_spelled() {
+    let absolute_in = |name: &str| text(&checkout(name).0.join("include"));
+    let one = key_under("one", &[("CPATH", absolute_in("one"))]);
+    // Two checkouts each naming their own directory share the object.
+    assert_eq!(one, key_under("two", &[("CPATH", absolute_in("two"))]));
+    // A relative directory is the one beneath the compiler's working
+    // directory, which is what the driver searches.
+    assert_eq!(one, key_under("one", &[("CPATH", "include".into())]));
+    // The same relative text in another directory is another directory.
+    assert_ne!(one, key_under("one", &[("CPATH", "src/include".into())]));
+}
+
+#[test]
+fn an_empty_search_path_element_is_the_working_directory() {
+    let with = |value: &str| key_under("one", &[("CPATH", value.replace(':', LIST_SEPARATOR))]);
+    assert_eq!(with("include:"), with("include:."));
+    assert_eq!(with(":include"), with(".:include"));
+    assert_eq!(with("first::second"), with("first:.:second"));
+    assert_ne!(with("include:"), with("include"));
+    // An empty value adds no directory, which is still not the unset key:
+    // nothing is gained by proving the two alike.
+    assert_ne!(with(""), key_under("one", &[]));
+
+    let (workspace, _) = checkout("one");
+    let directories = |value: &str| {
+        environment_search_directories(
+            &search_path_environment(&[("CPATH", value.replace(':', LIST_SEPARATOR))]),
+            &workspace,
+        )
+    };
+    assert_eq!(
+        directories("include:"),
+        [workspace.join("include"), workspace.clone()]
+    );
+    assert_eq!(directories(""), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn every_search_path_variable_contributes_its_directories() {
+    let (workspace, _) = checkout("one");
+    let variables = SEARCH_PATH_ENVIRONMENT
+        .iter()
+        .map(|name| (*name, name.to_lowercase()))
+        .collect::<Vec<_>>();
+    let directories =
+        environment_search_directories(&search_path_environment(&variables), &workspace);
+    assert_eq!(
+        directories,
+        SEARCH_PATH_ENVIRONMENT
+            .iter()
+            .map(|name| workspace.join(name.to_lowercase()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        environment_search_directories(&search_path_environment(&[]), &workspace),
+        Vec::<PathBuf>::new()
+    );
+}
+
+/// A directory nothing maps cannot be named in a key two machines agree on,
+/// which is what `-I` with the same directory already says.
+#[test]
+fn a_search_path_directory_outside_every_root_is_a_bypass() {
+    let outside = text(&absolute(&["opt", "vendor", "include"]));
+    let reason = action_under("one", &[("CPATH", outside.clone())]).unwrap_err();
+    assert_eq!(reason.kind(), "unmapped-absolute-path");
+    assert!(reason.to_string().contains(&outside), "{reason}");
+
+    let (workspace, target) = checkout("one");
+    let arguments = argv(&["-c", "-o", "out.o", "-I", &outside, "src/a.c"]);
+    let invocation = CcInvocation::parse(&arguments).expect("admitted");
+    assert_eq!(
+        invocation
+            .invocation_digest(&context(&workspace, &target))
+            .unwrap_err()
+            .kind(),
+        "unmapped-absolute-path"
+    );
+}
+
+/// The roots are POSIX paths; see `SYSTEM_ROOTS`.
+#[cfg(unix)]
+#[test]
+fn a_system_search_path_directory_is_keyed_verbatim() {
+    let action = action_under("one", &[("CPATH", "/usr/local/include".into())]).expect("action");
+    let descriptor = String::from_utf8(action.bytes).expect("JSON");
+    assert!(
+        descriptor.contains(r#""search_path_environment":{"CPATH":["/usr/local/include"]}"#),
+        "{descriptor}"
+    );
+}
+
+/// A prediction names the directories whose listings enter the key, so one
+/// recorded under another search path would list the wrong ones.
+#[test]
+fn the_prediction_identity_follows_the_search_path() {
+    let identity = |name: &str, variables: &[(&str, String)]| {
+        let (workspace, target) = checkout(name);
+        let arguments = argv(&["-O2", "-c", "-o", "out.o", "src/a.c"]);
+        let invocation = CcInvocation::parse(&arguments).expect("admitted");
+        let mut context = context(&workspace, &target);
+        context.environment = search_path_environment(variables);
+        invocation.invocation_digest(&context).expect("identity")
+    };
+    let unset = identity("one", &[]);
+    let set = identity("one", &[("CPATH", "include".into())]);
+    assert_ne!(unset, set);
+    assert_eq!(set, identity("two", &[("CPATH", "include".into())]));
+    assert_ne!(set, identity("one", &[("CPATH", "other".into())]));
+    // Unset, the identity is the one earlier releases recorded under.
+    let (workspace, target) = checkout("one");
+    let arguments = argv(&["-O2", "-c", "-o", "out.o", "src/a.c"]);
+    let invocation = CcInvocation::parse(&arguments).expect("admitted");
+    assert_eq!(
+        unset,
+        invocation
+            .invocation_digest(&context(&workspace, &target))
+            .expect("identity")
+    );
 }
 
 #[test]

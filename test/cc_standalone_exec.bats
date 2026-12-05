@@ -682,3 +682,54 @@ SCRIPT
   run grep -E '"hits"[[:space:]]*:[[:space:]]*1' "$report"
   assert_success
 }
+
+# Lay a project down at $1 whose only header is found through `CPATH`.
+write_cpath_project() {
+  mkdir -p "$1/src" "$1/early" "$1/late"
+  echo '#define VALUE 7' >"$1/late/value.h"
+  cat >"$1/src/value.c" <<'SOURCE'
+#include <value.h>
+int main(void) { return VALUE; }
+SOURCE
+  cat >"$1/Makefile" <<'MAKEFILE'
+.PHONY: value
+value:
+	$(CC) -O2 -c -o value.o src/value.c
+	$(CC) -o $@ value.o
+MAKEFILE
+  echo 'version = 4' >"$1/Cargo.lock"
+}
+
+@test "a compile that finds its headers through CPATH is cached and follows them" {
+  # Apple's /usr/bin/git and /usr/bin/python3 set CPATH for everything they
+  # start, so a build run from a git hook used to compile every C file again.
+  local first="$BATS_TEST_TMPDIR/first"
+  local second="$BATS_TEST_TMPDIR/second"
+  local report="$BATS_TEST_TMPDIR/report.json"
+  write_cpath_project "$first"
+  write_cpath_project "$second"
+
+  # Build the checkout at $1 with CPATH naming its directories $2 then $3,
+  # and expect $4 cache hits and the program to exit with $5.
+  build() {
+    (cd "$1" && CPATH="$1/$2:$1/$3" MBX_STATS_REPORT="$report" "$MBX_BIN" exec make value)
+    run grep -E "\"hits\"[[:space:]]*:[[:space:]]*$4" "$report"
+    assert_success
+    run "$1/value"
+    assert_equal "$status" "$5"
+  }
+
+  build "$first" early late 0 7
+  # Each checkout names its own directories, and they share the object.
+  build "$second" early late 1 7
+
+  # A header that appears earlier in the search path is the one the compiler
+  # now reads, though every file the last compile read is unchanged.
+  echo '#define VALUE 9' >"$second/early/value.h"
+  build "$second" early late 0 9
+  build "$second" early late 1 9
+
+  # The order of the directories decides which header is found.
+  build "$second" late early 0 7
+  build "$second" late early 1 7
+}

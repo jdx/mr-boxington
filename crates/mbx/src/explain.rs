@@ -771,7 +771,7 @@ pub(crate) fn guidance(kind: &str) -> &'static str {
             "A source or header expands `__DATE__`, `__TIME__`, or `__TIMESTAMP__`, so its object is not a function of its inputs and cannot be reused."
         }
         "cc-unsupported-environment" => {
-            "An include-path or sub-tool environment variable changes the compilation in a way the argv model cannot see. Unset it to make these compilations cacheable."
+            "An environment variable that redirects the compiler's sub-tools or its dependency output changes the compilation in a way the argv model cannot see. Unset it to make these compilations cacheable."
         }
         "cc-search-path-modified-during-compilation" => {
             "An include directory gained or lost a header while the compiler was running, so what it read cannot be established. Avoid writing headers into a search directory during a build."
@@ -847,7 +847,7 @@ mod tests {
         }
     }
 
-    const NAMES: &[&str] = &["CPATH", "COMPILER_PATH"];
+    const NAMES: &[&str] = &["GCC_EXEC_PREFIX", "COMPILER_PATH"];
 
     #[test]
     fn last_build_points_a_bypass_at_the_command_that_names_it() {
@@ -879,14 +879,14 @@ mod tests {
     fn last_build_names_the_environment_variables_that_bypass_cc() {
         let counts = BTreeMap::from([("cc-unsupported-environment", 344)]);
         let lines = bypass_hints(&counts, NAMES, |name| {
-            matches!(name, "CPATH" | "LIBRARY_PATH")
+            matches!(name, "GCC_EXEC_PREFIX" | "LIBRARY_PATH")
         });
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(
             lines[0].contains("MBX_BUILD_SCRIPT_EXECUTION=0"),
             "{lines:?}"
         );
-        assert!(lines[1].contains("CPATH"), "{lines:?}");
+        assert!(lines[1].contains("GCC_EXEC_PREFIX"), "{lines:?}");
         assert!(!lines[1].contains("LIBRARY_PATH"), "{lines:?}");
 
         let lines = bypass_hints(&counts, NAMES, |name| name == "LIBRARY_PATH");
@@ -925,7 +925,7 @@ mod tests {
     #[test]
     fn last_build_names_the_msvc_variables_it_is_given() {
         let counts = BTreeMap::from([("cc-unsupported-environment", 2)]);
-        let names = ["CPATH", "CL", "_CL_"];
+        let names = ["COMPILER_PATH", "CL", "_CL_"];
         let lines = bypass_hints(&counts, &names, |name| name == "_CL_");
         assert!(lines[1].ends_with("uncacheable: _CL_ (MSVC)"), "{lines:?}");
     }

@@ -63,6 +63,57 @@ fn manifest_directories_skip_system_roots_and_include_header_parents() {
     );
 }
 
+/// A header that appears in a directory `CPATH` names can shadow one the
+/// compilation read, exactly as in a directory `-I` names, so both kinds are
+/// listed before the compiler runs and again in the key.
+#[cfg(unix)]
+#[test]
+fn search_path_variables_name_directories_to_manifest() {
+    let arguments = ["-c", "-o", "a.o", "src/a.c"]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+    let invocation = CcInvocation::parse(&arguments).expect("admitted");
+    let context = CcActionContext {
+        compiler: CcCompilerIdentity {
+            family: CcCompilerFamily::AppleClang,
+            version_text: "Apple clang version 21.0.0".into(),
+            target: "arm64-apple-darwin".into(),
+            assembler: String::new(),
+        },
+        working_dir: PathBuf::from("/work/pkg"),
+        path_mappings: Vec::new(),
+        environment: BTreeMap::from([
+            (
+                "CPATH".to_string(),
+                Some("/usr/local/include:vendor:".to_string()),
+            ),
+            (
+                "C_INCLUDE_PATH".to_string(),
+                Some("/work/shared/include".to_string()),
+            ),
+            ("SDKROOT".to_string(), Some("/work/sdk".to_string())),
+        ]),
+        inputs: Vec::new(),
+        search_order_dependent: None,
+        search_order_operands: None,
+    };
+    let expected = BTreeSet::from([
+        // The source's own directory, as before.
+        PathBuf::from("/work/pkg/src"),
+        PathBuf::from("/work/pkg/vendor"),
+        // The empty element after the trailing separator.
+        PathBuf::from("/work/pkg"),
+        PathBuf::from("/work/shared/include"),
+    ]);
+    assert_eq!(searchable_directories(&invocation, &context), expected);
+    let files = BTreeSet::from([PathBuf::from("/work/pkg/src/a.c")]);
+    assert_eq!(
+        manifest_directories(&invocation, &context, &files),
+        expected
+    );
+}
+
 /// GCC resolves its assembler through its own exec prefix, so the first `as` on
 /// `PATH` is often not the one it runs. Keying the wrong one would let two
 /// toolchains share an entry whose object bytes they do not agree on.
