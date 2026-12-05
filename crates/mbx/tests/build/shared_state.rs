@@ -1388,6 +1388,41 @@ fn a_fresh_store_fetches_incremental_state_from_the_remote() {
     assert_eq!(states.last().unwrap()["source"], "fetched", "{states:?}");
     assert_eq!(run_above(project.path()), "42");
 
+    // The same read in CI starts from the state too, but packs none: nothing
+    // it packed could be published.
+    let job = tempfile::tempdir().unwrap();
+    fresh_runner(project.path(), job.path());
+    edit_base(project.path(), 30);
+    let mut settings = bucket.settings("read-only", &SHARED);
+    settings.push(("CI", "true"));
+    let (in_ci, stderr) = build_with(
+        project.path(),
+        job.path(),
+        &reports.path().join("ci.json"),
+        &settings,
+    );
+    assert_restored(&in_ci, 3);
+    assert_eq!(
+        in_ci["shared_state_packed_units"].as_u64(),
+        Some(0),
+        "{in_ci}\n{stderr}"
+    );
+    assert!(!stderr.contains("incremental state was not"), "{stderr}");
+    assert_eq!(bucket.writes(), before, "a read-only remote is not written");
+    assert_eq!(run_above(project.path()), "60");
+
+    // The job's own next edit starts from the state it kept privately.
+    edit_base(project.path(), 31);
+    build_with(
+        project.path(),
+        job.path(),
+        &reports.path().join("ci-again.json"),
+        &settings,
+    );
+    let states = incremental_states_of(job.path(), "base");
+    assert_eq!(states.last().unwrap()["source"], "existing", "{states:?}");
+    assert_eq!(run_above(project.path()), "62");
+
     // A read-write remote takes what the edit packed.
     let writer = tempfile::tempdir().unwrap();
     fresh_runner(project.path(), writer.path());

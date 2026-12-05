@@ -223,6 +223,13 @@ When the setting is on, a build:
   result. The result's outputs are not private, so the crates that depend on
   it are looked up and stored too.
 
+A CI job whose [remote cache](/remote-cache#read-and-write-policy) is
+read-only, such as a pull request job, fetches state but packs none, since it
+could not publish it. Its results are stored without state, and a later
+compile in the same job starts from the job's own private state. A job that
+carries its local store to later jobs by another route, such as
+`mbx cache export`, carries no packed state from those compiles.
+
 A result stored this way has a key of its own: a build with the setting off
 never restores it, and a build with the setting on never restores a result
 stored without it. The result's output tree holds a small record,

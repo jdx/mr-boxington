@@ -230,6 +230,10 @@ fn cargo_with_settings_bypass_log_and_roots(
     let shared_incremental = config.shared_incremental_enabled();
     let eager_incremental = (config.eager_incremental || shared_incremental) && !config.verify;
     let incremental = policy::incremental_allowed(config.incremental) && !eager_incremental;
+    let pack_incremental = policy::packs_incremental_state(
+        config.remote.url.as_deref(),
+        policy::effective_remote_cache_mode(config.remote.mode, config.remote.trust_writes),
+    );
     if config.incremental && !incremental && !eager_incremental {
         log::warn!(
             "incremental compilation is disabled here; it needs an earlier build to build on"
@@ -662,6 +666,10 @@ fn cargo_with_settings_bypass_log_and_roots(
         environment.insert(
             session::SHARED_INCREMENTAL_ENV.into(),
             if shared_incremental { "1" } else { "0" }.into(),
+        );
+        environment.insert(
+            session::PACK_INCREMENTAL_ENV.into(),
+            if pack_incremental { "1" } else { "0" }.into(),
         );
         // Always stated, so a nested session's shims never answer an outer
         // session's request, nor this one's an inner session's.
