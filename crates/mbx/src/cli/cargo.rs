@@ -501,7 +501,8 @@ fn cargo_with_settings_bypass_log_and_roots(
             view.to_path_buf()
         };
         // Launchers name their pinned mbx by absolute path, so a profile that
-        // has moved needs them rewritten whether or not it is also seeded.
+        // has moved needs them rewritten whether or not it is also seeded,
+        // and one that lost its pinned binaries needs them back.
         #[cfg(unix)]
         crate::target_seed::repair_all_launchers(
             &view.join(lane),
@@ -525,7 +526,8 @@ fn cargo_with_settings_bypass_log_and_roots(
         target::touch_managed(config, &roots.workspace_root, &placement.touch_path);
         // A directory mbx does not manage moves too, and in CI it does so
         // routinely: a job's cache step restores `target/` wherever that job
-        // checked the repository out. Build scripts live in the build
+        // checked the repository out, and may have saved the launchers
+        // without the mbx they exec. Build scripts live in the build
         // directory when Cargo keeps one apart from the target directory.
         #[cfg(unix)]
         crate::target_seed::repair_all_launchers(

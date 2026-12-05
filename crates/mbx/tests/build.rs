@@ -8396,6 +8396,85 @@ mod target_views {
         );
     }
 
+    /// `Swatinem/rust-cache` saves a profile's `build`, `.fingerprint` and
+    /// `deps` and nothing beside them, so the target directory the next job
+    /// restores has the build-script launchers without the mbx they exec.
+    /// Cargo runs a build script whose inputs changed without compiling it
+    /// again, through its launcher.
+    #[cfg(unix)]
+    #[test]
+    fn build_scripts_rerun_in_a_target_restored_without_its_pinned_mbx() {
+        let store = tempfile::tempdir().unwrap();
+        let cargo_home = tempfile::tempdir().unwrap();
+        let repository = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        // A short path, so the launchers name the pinned mbx in a shebang as
+        // they do in a CI checkout, where nothing can stand in for it.
+        let project = tempfile::Builder::new()
+            .prefix("m")
+            .tempdir_in("/tmp")
+            .unwrap();
+        write_seeded_dependency(repository.path());
+        write_git_dependent_project(project.path(), repository.path());
+        let home = cargo_home.path().to_str().unwrap();
+        let status = Command::new(cargo())
+            .current_dir(project.path())
+            .args(["generate-lockfile"])
+            .env("CARGO_HOME", home)
+            .status()
+            .expect("cargo should run");
+        assert!(status.success(), "the fixture should resolve");
+        // The cache step saves the checkout's own `target/`.
+        let settings = [("MBX_TARGET_VIEWS", "0"), ("CARGO_HOME", home)];
+
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join("saved.json"),
+            &settings,
+        );
+        let profile = project.path().join("target/debug");
+        assert!(
+            profile.join(".mbx-build-script-shims").is_dir(),
+            "the build should pin the mbx its build-script launchers exec"
+        );
+        for entry in std::fs::read_dir(&profile).unwrap().flatten() {
+            let kept = ["build", ".fingerprint", "deps"]
+                .iter()
+                .any(|kept| entry.file_name() == *kept);
+            if kept {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                std::fs::remove_dir_all(entry.path()).unwrap();
+            } else {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join("restored.json"),
+            &[
+                ("MBX_TARGET_VIEWS", "0"),
+                ("CARGO_HOME", home),
+                ("SEEDED_FLAVOR", "spicy"),
+            ],
+        );
+
+        let flavors = find_files(&profile.join("build"), |path| {
+            file_name_is(path, |name| name == "flavor.rs")
+        })
+        .into_iter()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect::<Vec<_>>();
+        assert!(
+            flavors.iter().any(|flavor| flavor.contains("spicy")),
+            "the build script should have run again: {flavors:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_new_checkouts_first_check_starts_with_another_checkouts_check_units() {
