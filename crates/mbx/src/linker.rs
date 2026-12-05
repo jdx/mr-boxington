@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 /// Environment that selects what the probes below report.
 ///
@@ -587,16 +588,57 @@ fn selected_msvc_arch() -> String {
 
 /// Ask Visual Studio Installer which MSVC toolset rustc will use when no
 /// developer-shell environment has been exported.
+///
+/// Asked once per build rather than once per link. Every wrapper that links
+/// needs the answer before it can even look up the linker identity the
+/// session already holds, and a probe needs it four times over; `vswhere.exe`
+/// is a process each time, which a build with dozens of build scripts and
+/// procedural macros starting together pays for in the wrappers that gate
+/// everything after them. So the answer is kept for the life of this process,
+/// and between the processes of one build by the agent, beside the linker
+/// identity it leads to. It is not kept across builds: nothing on disk pins
+/// which toolset the installer would name next time.
 fn visual_studio_tools_dir() -> Option<PathBuf> {
-    if !cfg!(windows) {
-        return None;
+    static TOOLS: OnceLock<Option<PathBuf>> = OnceLock::new();
+    TOOLS
+        .get_or_init(|| {
+            if !cfg!(windows) {
+                return None;
+            }
+            let program_files = std::env::var_os("ProgramFiles(x86)")
+                .or_else(|| std::env::var_os("ProgramFiles"))?;
+            let vswhere = PathBuf::from(program_files)
+                .join("Microsoft Visual Studio")
+                .join("Installer")
+                .join("vswhere.exe");
+            tools_dir_asked_once(
+                || find_recorded_tools_dir(&vswhere),
+                || ask_vswhere(&vswhere),
+                |tools| record_tools_dir(&vswhere, tools),
+            )
+        })
+        .clone()
+}
+
+/// The toolset directory the build already knows, or else the installer's
+/// answer, left where the build's next process finds it.
+///
+/// A lookup that fails records nothing: the next process asks again, as every
+/// process did before the answer was kept.
+fn tools_dir_asked_once(
+    recorded: impl FnOnce() -> Option<PathBuf>,
+    ask: impl FnOnce() -> Option<PathBuf>,
+    record: impl FnOnce(&Path),
+) -> Option<PathBuf> {
+    if let Some(tools) = recorded() {
+        return Some(tools);
     }
-    let program_files =
-        std::env::var_os("ProgramFiles(x86)").or_else(|| std::env::var_os("ProgramFiles"))?;
-    let vswhere = PathBuf::from(program_files)
-        .join("Microsoft Visual Studio")
-        .join("Installer")
-        .join("vswhere.exe");
+    let tools = ask()?;
+    record(&tools);
+    Some(tools)
+}
+
+fn ask_vswhere(vswhere: &Path) -> Option<PathBuf> {
     let output = Command::new(vswhere)
         .args([
             "-latest",
@@ -619,6 +661,44 @@ fn visual_studio_tools_dir() -> Option<PathBuf> {
     )
     .ok()?;
     Some(installation.join("VC/Tools/MSVC").join(version.trim()))
+}
+
+/// What an earlier process of this build recorded as the installer's answer.
+///
+/// Kept in the agent's executable-identity memo under `vswhere.exe` itself,
+/// with no environment and no pinned files, which is what makes it an answer
+/// for this build only. Any failure to ask is the same as nothing recorded.
+fn find_recorded_tools_dir(vswhere: &Path) -> Option<PathBuf> {
+    let responses = session::request_agent(&[AgentRequest::FindExecutableIdentity {
+        executable: vswhere.to_path_buf(),
+        environment: BTreeMap::new(),
+    }])
+    .ok()?;
+    match responses.into_iter().next()? {
+        AgentResponse::ExecutableIdentity { stdout } => recorded_tools_dir(&stdout?),
+        _ => None,
+    }
+}
+
+/// Read a recorded answer back. Only an absolute path is one: the directory is
+/// about to be searched for `link.exe`, and a relative one would be searched
+/// from wherever this compilation happens to run.
+fn recorded_tools_dir(recorded: &[u8]) -> Option<PathBuf> {
+    let tools = PathBuf::from(std::str::from_utf8(recorded).ok()?);
+    tools.is_absolute().then_some(tools)
+}
+
+fn record_tools_dir(vswhere: &Path, tools: &Path) {
+    // A path that is not UTF-8 is simply asked for again by the next process.
+    let Some(tools) = tools.to_str() else {
+        return;
+    };
+    let _ = session::request_agent(&[AgentRequest::StoreExecutableIdentity {
+        executable: vswhere.to_path_buf(),
+        environment: BTreeMap::new(),
+        stdout: tools.as_bytes().to_vec(),
+        pins: Vec::new(),
+    }]);
 }
 
 fn native_msvc_arch() -> String {
