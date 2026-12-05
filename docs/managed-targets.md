@@ -288,6 +288,27 @@ Path dependencies and workspace members are never copied. Cargo trusts their
 source modification times, so a copied unit could pass as fresh with another
 checkout's contents.
 
+The same build also copies `.rustc_info.json`, the record Cargo keeps of what
+the compiler answered to its probes, into a target directory that has none.
+Before it compiles anything, Cargo asks rustc for its version and for what its
+host and target look like, and in a new target directory it starts rustc for
+each question. With the record in place it reads another checkout's answers
+instead. Cargo checks the record against the compiler it is about to run and
+files each answer under the probe's arguments, so a record from a checkout on
+another toolchain or with other flags is ignored, and Cargo asks rustc as
+before. Only the answers of probes that succeeded are copied: Cargo repeats a
+recorded failure without asking again, so a probe that failed in the other
+checkout is asked afresh here. mbx takes the record from the checkout the
+units came from when that checkout has one, and otherwise from the most
+recently used managed target that does.
+
+A build's own target directory takes the record whichever Cargo version runs
+the build. A check lane or the editor's directory takes it only once that
+directory exists. On a first build there, that means units were copied into
+it, so a lane's first build under a Cargo older than 1.100 asks rustc as
+before: mbx does not create a target directory for Cargo, because Cargo tags
+only the ones it creates itself.
+
 [Collection](#unused-build-units) removes copied units this checkout does not
 use. Where the filesystem does not record access times, as under `noatime`,
 mbx cannot tell which units the other checkout last read. It then copies every

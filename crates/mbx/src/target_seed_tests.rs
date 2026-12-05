@@ -1280,3 +1280,200 @@ fn a_donor_path_in_stdout_spelled_with_forward_slashes_is_found() {
 
     assert!(foreign_path_in_output(&unit, &donor).is_some());
 }
+
+/// A compiler record as Cargo writes it, with one probe per `(key, success)`.
+fn compiler_record(fingerprint: u64, probes: &[(&str, bool)]) -> Vec<u8> {
+    let outputs: serde_json::Map<_, _> = probes
+        .iter()
+        .map(|(key, success)| {
+            let output = serde_json::json!({
+                "success": success,
+                "status": if *success { "" } else { "exit status: 1" },
+                "code": if *success { 0 } else { 1 },
+                "stdout": format!("answer to {key}"),
+                "stderr": "",
+            });
+            (key.to_string(), output)
+        })
+        .collect();
+    serde_json::to_vec(&serde_json::json!({
+        "rustc_fingerprint": fingerprint,
+        "outputs": outputs,
+        "successes": {},
+    }))
+    .unwrap()
+}
+
+fn read_record(path: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn a_target_directory_without_a_compiler_record_takes_a_donors() {
+    let older = tempfile::tempdir().unwrap();
+    let recent = tempfile::tempdir().unwrap();
+    let without = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    std::fs::write(
+        older.path().join(COMPILER_RECORD),
+        compiler_record(1, &[("11", true)]),
+    )
+    .unwrap();
+    // The largest fingerprint Cargo can write has to survive the copy.
+    let recent_record = compiler_record(u64::MAX, &[("21", true), ("22", true)]);
+    std::fs::write(recent.path().join(COMPILER_RECORD), &recent_record).unwrap();
+
+    // Donors arrive most recent first; one with no record is passed over.
+    let donors = [
+        donor(without.path()),
+        donor(recent.path()),
+        donor(older.path()),
+    ];
+    assert!(seed_compiler_record(to.path(), Path::new(""), &donors));
+
+    assert_eq!(
+        read_record(&to.path().join(COMPILER_RECORD)),
+        serde_json::from_slice::<serde_json::Value>(&recent_record).unwrap()
+    );
+    let left: Vec<_> = std::fs::read_dir(to.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [std::ffi::OsString::from(COMPILER_RECORD)]);
+}
+
+#[test]
+fn a_probe_that_failed_in_the_donor_is_asked_again() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    std::fs::write(
+        from.path().join(COMPILER_RECORD),
+        compiler_record(7, &[("1", true), ("2", false), ("3", true)]),
+    )
+    .unwrap();
+
+    assert!(seed_compiler_record(
+        to.path(),
+        Path::new(""),
+        &[donor(from.path())]
+    ));
+
+    // Cargo replays a recorded failure without running rustc, so only what
+    // succeeded may follow into a new checkout.
+    assert_eq!(
+        read_record(&to.path().join(COMPILER_RECORD)),
+        serde_json::from_slice::<serde_json::Value>(&compiler_record(
+            7,
+            &[("1", true), ("3", true)]
+        ))
+        .unwrap()
+    );
+}
+
+#[test]
+fn a_record_with_nothing_to_offer_is_passed_over_for_the_next_donor() {
+    let failed = tempfile::tempdir().unwrap();
+    let garbled = tempfile::tempdir().unwrap();
+    let other_shape = tempfile::tempdir().unwrap();
+    let usable = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    std::fs::write(
+        failed.path().join(COMPILER_RECORD),
+        compiler_record(1, &[("1", false)]),
+    )
+    .unwrap();
+    std::fs::write(garbled.path().join(COMPILER_RECORD), b"{ not json").unwrap();
+    std::fs::write(
+        other_shape.path().join(COMPILER_RECORD),
+        b"{\"outputs\": 3}",
+    )
+    .unwrap();
+    let usable_record = compiler_record(2, &[("9", true)]);
+    std::fs::write(usable.path().join(COMPILER_RECORD), &usable_record).unwrap();
+
+    let all_unusable = [
+        donor(failed.path()),
+        donor(garbled.path()),
+        donor(other_shape.path()),
+    ];
+    assert!(!seed_compiler_record(
+        to.path(),
+        Path::new(""),
+        &all_unusable
+    ));
+    assert_eq!(std::fs::read_dir(to.path()).unwrap().count(), 0);
+
+    let donors = [
+        donor(failed.path()),
+        donor(garbled.path()),
+        donor(other_shape.path()),
+        donor(usable.path()),
+    ];
+    assert!(seed_compiler_record(to.path(), Path::new(""), &donors));
+    assert_eq!(
+        read_record(&to.path().join(COMPILER_RECORD)),
+        serde_json::from_slice::<serde_json::Value>(&usable_record).unwrap()
+    );
+}
+
+#[test]
+fn a_compiler_record_cargo_already_wrote_is_kept() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    std::fs::write(
+        from.path().join(COMPILER_RECORD),
+        compiler_record(1, &[("1", true)]),
+    )
+    .unwrap();
+    std::fs::write(to.path().join(COMPILER_RECORD), b"own").unwrap();
+
+    assert!(!seed_compiler_record(
+        to.path(),
+        Path::new(""),
+        &[donor(from.path())]
+    ));
+
+    assert_eq!(
+        std::fs::read(to.path().join(COMPILER_RECORD)).unwrap(),
+        b"own"
+    );
+}
+
+#[test]
+fn a_lane_takes_the_compiler_record_of_the_same_lane() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(from.path().join("check")).unwrap();
+    std::fs::write(
+        from.path().join(COMPILER_RECORD),
+        compiler_record(1, &[("1", true)]),
+    )
+    .unwrap();
+    let check_record = compiler_record(1, &[("2", true)]);
+    std::fs::write(
+        from.path().join("check").join(COMPILER_RECORD),
+        &check_record,
+    )
+    .unwrap();
+    let donors = [donor(from.path())];
+
+    // Cargo tags a target directory only when it creates it, so a lane that
+    // is not there yet is left for Cargo to create.
+    assert!(!seed_compiler_record(
+        to.path(),
+        Path::new("check"),
+        &donors
+    ));
+    assert!(!to.path().join("check").exists());
+
+    std::fs::create_dir_all(to.path().join("check")).unwrap();
+    assert!(seed_compiler_record(to.path(), Path::new("check"), &donors));
+    assert_eq!(
+        read_record(&to.path().join("check").join(COMPILER_RECORD)),
+        serde_json::from_slice::<serde_json::Value>(&check_record).unwrap()
+    );
+    assert!(
+        !to.path().join(COMPILER_RECORD).exists(),
+        "a lane's build should leave the build's own record alone"
+    );
+}

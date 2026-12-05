@@ -807,7 +807,7 @@ A relative path resolves under `cache_dir`. Changing it moves each checkout's ma
 - **Default:** `true`
 - **Set with:** `MBX_TARGET_SEED`
 
-Copy registry build units from another checkout's managed target into a profile this checkout has not built yet (Cargo 1.100 or later).
+Copy registry build units (Cargo 1.100 or later) and Cargo's record of the compiler's probe answers from another checkout's managed target into a profile this checkout has not built yet.
 
 ### `target.views`
 
