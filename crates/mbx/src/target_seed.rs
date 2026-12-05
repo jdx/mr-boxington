@@ -215,6 +215,59 @@ pub(crate) fn seed(
     outcome
 }
 
+/// Where Cargo keeps what the compiler answered to its probes, at the top of
+/// a target directory.
+const COMPILER_RECORD: &str = ".rustc_info.json";
+
+/// Copy Cargo's record of the compiler's probe answers into a target
+/// directory that has none, from the first of `donors` that has one. Returns
+/// whether a record was copied.
+///
+/// Before it compiles anything, Cargo asks rustc for its version and for what
+/// its host and target look like, and keeps the answers in its target
+/// directory. In a new checkout it would start rustc for each of them again,
+/// to hear what another checkout's build already recorded.
+///
+/// Cargo decides whether to believe the record: it holds a fingerprint of the
+/// compiler it describes, and each answer is filed under the probe's
+/// arguments and environment. A record from a checkout on another toolchain,
+/// or with other flags, is one Cargo discards or adds to, exactly as it would
+/// in a single target directory that both had built into.
+///
+/// The directory is `lane` below `view`, and it is never created here: Cargo
+/// tags a target directory only when it is the one to create it.
+pub(crate) fn seed_compiler_record(view: &Path, lane: &Path, donors: &[Donor]) -> bool {
+    let directory = view.join(lane);
+    let destination = directory.join(COMPILER_RECORD);
+    if !directory.is_dir() || destination.exists() {
+        return false;
+    }
+    // Renamed into place, so a Cargo starting meanwhile reads all of it or
+    // none of it.
+    let staging = directory.join(format!(
+        "{COMPILER_RECORD}{STAGING_SUFFIX}{}",
+        std::process::id()
+    ));
+    for donor in donors {
+        let source = donor.directory.join(lane).join(COMPILER_RECORD);
+        if !source.is_file() {
+            continue;
+        }
+        match std::fs::copy(&source, &staging).and_then(|_| std::fs::rename(&staging, &destination))
+        {
+            Ok(()) => return true,
+            Err(error) => {
+                let _ = std::fs::remove_file(&staging);
+                log::debug!(
+                    "could not copy the compiler record from {}: {error}",
+                    source.display()
+                );
+            }
+        }
+    }
+    false
+}
+
 /// What seeding one profile directory from one donor came to.
 enum Copied {
     /// Units copied; none means the donor had nothing usable, and the next

@@ -1151,10 +1151,11 @@ pub(super) fn place_target_view(
     }
 }
 
-/// Copy registry build units from another checkout into each profile this
-/// build writes that the checkout has not built yet. `lane` is where those
-/// profiles sit below the managed target: nowhere for a build, or the check
-/// lane's or the editor's directory.
+/// Start each profile this build writes that the checkout has not built yet
+/// from another checkout: its registry build units, and Cargo's record of the
+/// compiler's probe answers. `lane` is where those profiles sit below the
+/// managed target: nowhere for a build, or the check lane's or the editor's
+/// directory.
 fn seed_target_view(
     config: &Config,
     cargo: &std::ffi::OsStr,
@@ -1170,16 +1171,42 @@ fn seed_target_view(
     {
         return;
     }
-    let donors = target::seed_donors(&config.target.root, workspace_root);
+    let mut donors = target::seed_donors(&config.target.root, workspace_root);
     if donors.is_empty() {
         return;
     }
-    let Ok(lockfile) = std::fs::read_to_string(workspace_root.join("Cargo.lock")) else {
-        return;
-    };
+    let unit_donor = seed_units(
+        cargo,
+        workspace_root,
+        view,
+        lane,
+        arguments,
+        &profiles,
+        &donors,
+    );
+    // Any checkout's record will do if the same compiler built it, and the one
+    // whose units fit this checkout is the likeliest to be that. This comes
+    // after the units because copying them is what creates a lane's directory
+    // on the first build in it.
+    donors.sort_by_key(|donor| Some(&donor.workspace_root) != unit_donor.as_ref());
+    crate::target_seed::seed_compiler_record(view, lane, &donors);
+}
+
+/// Copy registry build units from the first of `donors` that has them, and
+/// return that checkout.
+fn seed_units(
+    cargo: &std::ffi::OsStr,
+    workspace_root: &Path,
+    view: &Path,
+    lane: &Path,
+    arguments: &[String],
+    profiles: &[PathBuf],
+    donors: &[crate::target_seed::Donor],
+) -> Option<PathBuf> {
+    let lockfile = std::fs::read_to_string(workspace_root.join("Cargo.lock")).ok()?;
     let packages = crate::target_seed::registry_packages(&lockfile);
     if packages.is_empty() {
-        return;
+        return None;
     }
     // An older Cargo never reads units from their own directories, so copying
     // them would only cost space. Asked only on a profile's first build with
@@ -1199,16 +1226,17 @@ fn seed_target_view(
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .is_some_and(|version| crate::target_seed::keeps_units_in_directories(&version));
     if !supported {
-        return;
+        return None;
     }
-    let outcome = crate::target_seed::seed(view, lane, &profiles, &packages, &donors);
-    if let Some(donor) = outcome.donor {
+    let outcome = crate::target_seed::seed(view, lane, profiles, &packages, donors);
+    if let Some(donor) = &outcome.donor {
         crate::session::note(&format!(
             "mbx[target]: copied {} registry build units from {}",
             outcome.units,
             donor.display()
         ));
     }
+    outcome.donor
 }
 
 /// Record the session's savings and leave the store sweep behind it.

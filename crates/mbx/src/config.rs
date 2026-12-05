@@ -650,8 +650,9 @@ struct RawTarget {
     /// They then run beside a build instead of waiting for Cargo's target lock.
     #[usage(env = "MBX_TARGET_LANES", default = true)]
     lanes: bool,
-    /// Copy registry build units from another checkout's managed target into
-    /// a profile this checkout has not built yet (Cargo 1.100 or later).
+    /// Copy registry build units (Cargo 1.100 or later) and Cargo's record of
+    /// the compiler's probe answers from another checkout's managed target
+    /// into a profile this checkout has not built yet.
     #[usage(env = "MBX_TARGET_SEED", default = true)]
     seed: bool,
     /// Managed target root: the directory that holds managed targets.

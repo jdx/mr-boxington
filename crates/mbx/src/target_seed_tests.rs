@@ -1030,3 +1030,80 @@ fn a_donor_path_in_stdout_spelled_with_forward_slashes_is_found() {
 
     assert!(foreign_path_in_output(&unit, &donor).is_some());
 }
+
+#[test]
+fn a_target_directory_without_a_compiler_record_takes_a_donors() {
+    let older = tempfile::tempdir().unwrap();
+    let recent = tempfile::tempdir().unwrap();
+    let without = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    std::fs::write(older.path().join(COMPILER_RECORD), b"older").unwrap();
+    std::fs::write(recent.path().join(COMPILER_RECORD), b"recent").unwrap();
+
+    // Donors arrive most recent first; one with no record is passed over.
+    let donors = [
+        donor(without.path()),
+        donor(recent.path()),
+        donor(older.path()),
+    ];
+    assert!(seed_compiler_record(to.path(), Path::new(""), &donors));
+
+    assert_eq!(
+        std::fs::read(to.path().join(COMPILER_RECORD)).unwrap(),
+        b"recent"
+    );
+    let left: Vec<_> = std::fs::read_dir(to.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [std::ffi::OsString::from(COMPILER_RECORD)]);
+}
+
+#[test]
+fn a_compiler_record_cargo_already_wrote_is_kept() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    std::fs::write(from.path().join(COMPILER_RECORD), b"donor").unwrap();
+    std::fs::write(to.path().join(COMPILER_RECORD), b"own").unwrap();
+
+    assert!(!seed_compiler_record(
+        to.path(),
+        Path::new(""),
+        &[donor(from.path())]
+    ));
+
+    assert_eq!(
+        std::fs::read(to.path().join(COMPILER_RECORD)).unwrap(),
+        b"own"
+    );
+}
+
+#[test]
+fn a_lane_takes_the_compiler_record_of_the_same_lane() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(from.path().join("check")).unwrap();
+    std::fs::write(from.path().join(COMPILER_RECORD), b"build").unwrap();
+    std::fs::write(from.path().join("check").join(COMPILER_RECORD), b"check").unwrap();
+    let donors = [donor(from.path())];
+
+    // Cargo tags a target directory only when it creates it, so a lane that
+    // is not there yet is left for Cargo to create.
+    assert!(!seed_compiler_record(
+        to.path(),
+        Path::new("check"),
+        &donors
+    ));
+    assert!(!to.path().join("check").exists());
+
+    std::fs::create_dir_all(to.path().join("check")).unwrap();
+    assert!(seed_compiler_record(to.path(), Path::new("check"), &donors));
+    assert_eq!(
+        std::fs::read(to.path().join("check").join(COMPILER_RECORD)).unwrap(),
+        b"check"
+    );
+    assert!(
+        !to.path().join(COMPILER_RECORD).exists(),
+        "a lane's build should leave the build's own record alone"
+    );
+}
