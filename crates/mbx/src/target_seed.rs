@@ -364,9 +364,12 @@ pub(crate) const LAUNCHER_ROOT_MARKER: &str = ".mbx-launcher-root";
 /// relative to `root` and written by this build, is waited for. Another may be
 /// held by a Cargo that is waiting on this very build, as when a build script
 /// starts a build in the same workspace, so it is repaired only if it is free.
+///
+/// Every directory at those two levels is offered, since a profile whose
+/// pinned binaries were left out of a restore has nothing but its `build/` to
+/// know it by. One with nothing to repair costs a couple of lookups.
 #[cfg(unix)]
 pub(crate) fn repair_all_launchers(root: &Path, wanted: &[PathBuf]) {
-    let has_shims = |directory: &Path| directory.join(".mbx-build-script-shims").is_dir();
     let repair = |profile: &Path| {
         let wait = profile
             .strip_prefix(root)
@@ -374,13 +377,9 @@ pub(crate) fn repair_all_launchers(root: &Path, wanted: &[PathBuf]) {
         repair_launchers(profile, wait);
     };
     for child in subdirectories(root) {
-        if has_shims(&child) {
-            repair(&child);
-        }
+        repair(&child);
         for grandchild in subdirectories(&child) {
-            if has_shims(&grandchild) {
-                repair(&grandchild);
-            }
+            repair(&grandchild);
         }
     }
 }
@@ -395,19 +394,47 @@ pub(crate) fn launcher_root(profile: &Path) -> Option<Vec<u8>> {
     Some(resolved.as_os_str().as_encoded_bytes().to_vec())
 }
 
-/// Repair the build-script launchers of a profile whose target directory has
-/// moved since they were written, since each names the pinned mbx by absolute
-/// path and Cargo reruns a script without compiling it again. Costs one small
-/// read for a profile that has not moved.
+/// Repair the build-script launchers of a profile, since Cargo reruns a build
+/// script without compiling it again and the launcher standing in for it has
+/// to start. Two things stop one:
+///
+/// - The target directory has moved since the launchers were written. Each
+///   names the pinned mbx by absolute path, so it is rewritten.
+/// - The pinned binaries are gone while the launchers stayed. A CI cache step
+///   that saves only some of a profile does that: `Swatinem/rust-cache` keeps
+///   `build`, `.fingerprint` and `deps` and drops everything beside them. The
+///   running mbx is pinned under each name a launcher still uses, which any
+///   mbx can stand in for.
+///
+/// Costs one small read for a profile that is in order, and a listing of the
+/// unit directories for one that pins nothing.
 #[cfg(unix)]
 pub(crate) fn repair_launchers(profile: &Path, wait: bool) {
     let shims = profile.join(".mbx-build-script-shims");
+    let build = profile.join("build");
+    // Looked for before anything is written, so a directory that is no
+    // profile, or a profile mbx put no launcher in, is left as it was found.
+    if !shims.is_dir() {
+        let (found, unread) = launchers(&build);
+        if found.is_empty() {
+            // Nothing says mbx was ever here, so this is not worth a warning.
+            if let Some(error) = unread {
+                log::debug!(
+                    "could not look for build-script launchers in {}: {error}",
+                    profile.display()
+                );
+            }
+            return;
+        }
+    }
     let Some(current) = launcher_root(profile) else {
         return;
     };
     let current = current.as_slice();
     let marker = profile.join(LAUNCHER_ROOT_MARKER);
-    if !shims.is_dir() || std::fs::read(&marker).is_ok_and(|recorded| recorded == current) {
+    let in_order =
+        || shims.is_dir() && std::fs::read(&marker).is_ok_and(|recorded| recorded == current);
+    if in_order() {
         return;
     }
     // Cargo holds this lock while it builds, and `install` replaces launchers
@@ -427,18 +454,119 @@ pub(crate) fn repair_launchers(profile: &Path, wait: bool) {
     if !locked {
         return;
     }
-    if std::fs::read(&marker).is_ok_and(|recorded| recorded == current) {
+    if in_order() {
         return;
     }
-    match retarget_launchers(&profile.join("build"), profile, 1, None) {
-        Ok(()) => {
+    // A restore can keep the record and lose the binaries. The record is only
+    // true again once every launcher is repaired, and the first binary pinned
+    // below would otherwise make a repair that stops halfway look complete.
+    let _ = std::fs::remove_file(&marker);
+    // Every launcher is tried, so one that cannot be repaired does not leave
+    // the others unable to start. A directory that could not be listed counts
+    // as a failure too: it may hold a launcher, and recording the profile as
+    // repaired would keep the next build from looking again.
+    let (found, mut failure) = launchers(&build);
+    for (launcher, depth) in found {
+        let repaired = crate::build_script::retarget_launcher(&launcher, profile, depth)
+            .and_then(|()| pin_launcher_binary(&launcher, profile, |_| std::env::current_exe()));
+        if let Err(error) = repaired {
+            failure.get_or_insert(error);
+        }
+    }
+    match failure {
+        None => {
             let _ = std::fs::write(&marker, current);
         }
-        Err(error) => log::debug!(
-            "could not repair the build-script launchers in {}: {error}",
+        // Said aloud: Cargo's own error for a launcher that cannot start is
+        // "No such file or directory", which names neither mbx nor the cause.
+        Some(error) => log::warn!(
+            "could not repair the build-script launchers in {}: {error}; a build script \
+             Cargo runs again there may fail to start",
             profile.display()
         ),
     }
+}
+
+/// The build-script launchers below a profile's `build` directory, each with
+/// how many levels it sits below the profile: `build/<unit>/<name>` before
+/// Cargo 1.100, and `build/<package>/<hash>/out/<name>` from it. Nothing
+/// deeper is listed, so what a build script wrote to its `OUT_DIR` is never
+/// walked.
+///
+/// Returned with them is the first directory that could not be listed or
+/// build script that could not be read, either of which may be a launcher
+/// this did not find. A directory that is not there holds none: only one of
+/// the two layouts has an `out` at the second level.
+#[cfg(unix)]
+fn launchers(build: &Path) -> (Vec<(PathBuf, usize)>, Option<std::io::Error>) {
+    struct Search {
+        found: Vec<(PathBuf, usize)>,
+        unread: Option<std::io::Error>,
+    }
+    impl Search {
+        fn unread(&mut self, path: &Path, error: std::io::Error) {
+            use std::io::ErrorKind::{NotADirectory, NotFound};
+            if !matches!(error.kind(), NotFound | NotADirectory) {
+                self.unread.get_or_insert_with(|| {
+                    std::io::Error::new(
+                        error.kind(),
+                        format!("could not read {}: {error}", path.display()),
+                    )
+                });
+            }
+        }
+
+        /// List `directory`, `depth` levels below the profile: 2 for `build`
+        /// itself, whose entries are units, and 3 or 5 for where a layout
+        /// keeps its build scripts.
+        fn list(&mut self, directory: &Path, depth: usize) {
+            let listing = match std::fs::read_dir(directory) {
+                Ok(listing) => listing,
+                Err(error) => return self.unread(directory, error),
+            };
+            for entry in listing {
+                let (kind, entry) = match entry.and_then(|entry| Ok((entry.file_type()?, entry))) {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        self.unread(directory, error);
+                        continue;
+                    }
+                };
+                if kind.is_dir() {
+                    match depth {
+                        2 => self.list(&entry.path(), 3),
+                        3 => self.list(&entry.path().join("out"), 5),
+                        _ => {}
+                    }
+                } else if depth > 2
+                    && kind.is_file()
+                    && entry.file_name().to_str().is_some_and(is_launcher_name)
+                {
+                    let path = entry.path();
+                    match crate::build_script::read_pinned_identity(&path) {
+                        Ok(Some(_)) => self.found.push((path, depth)),
+                        // A compiled build script mbx never replaced.
+                        Ok(None) => {}
+                        Err(error) => self.unread(&path, error),
+                    }
+                }
+            }
+        }
+    }
+    let mut search = Search {
+        found: Vec::new(),
+        unread: None,
+    };
+    search.list(build, 2);
+    (search.found, search.unread)
+}
+
+/// Whether a file in a unit directory has the name of a build script Cargo
+/// runs, rather than of the compiled script mbx kept beside it.
+#[cfg(unix)]
+fn is_launcher_name(name: &str) -> bool {
+    (name.starts_with("build-script-") || name.starts_with("build_script_"))
+        && !name.ends_with(crate::session::BUILD_SCRIPT_REAL_SUFFIX)
 }
 
 /// Point the build-script launchers below `directory` at the mbx pinned in
@@ -458,14 +586,12 @@ fn retarget_launchers(
         let kind = entry.file_type()?;
         if kind.is_dir() {
             retarget_launchers(&path, profile, depth + 1, donor_profile)?;
-        } else if kind.is_file()
-            && entry.file_name().to_str().is_some_and(|name| {
-                (name.starts_with("build-script-") || name.starts_with("build_script_"))
-                    && !name.ends_with(crate::session::BUILD_SCRIPT_REAL_SUFFIX)
-            })
-        {
+        } else if kind.is_file() && entry.file_name().to_str().is_some_and(is_launcher_name) {
             if let Some(donor_profile) = donor_profile {
-                pin_launcher_binary(&path, donor_profile, profile)?;
+                // Fails when the donor does not have the binary either. The
+                // unit is then not copied, and Cargo compiles the build
+                // script here instead.
+                pin_launcher_binary(&path, profile, |pinned| Ok(donor_profile.join(pinned)))?;
             }
             crate::build_script::retarget_launcher(&path, profile, depth + 1)?;
         }
@@ -473,18 +599,17 @@ fn retarget_launchers(
     Ok(())
 }
 
-/// Pin in `profile` the mbx binary `launcher` execs, taken from the profile
-/// the launcher was copied from. One binary serves every launcher that names
-/// it, so only the first of them copies anything, and a binary this profile
-/// already pins is left as it is.
-///
-/// Fails when the donor does not have the binary either. The unit is then not
-/// copied, and Cargo compiles the build script here instead.
+/// Pin in `profile` the mbx binary `launcher` execs. `binary` is given the
+/// binary's path below a profile and says where to take it from: the profile
+/// a copied launcher came from, or the running mbx for a profile that lost
+/// its own. One binary serves every launcher that names it, so only the first
+/// of them copies anything, and a binary this profile already pins is left as
+/// it is.
 #[cfg(unix)]
 fn pin_launcher_binary(
     launcher: &Path,
-    donor_profile: &Path,
     profile: &Path,
+    binary: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
 ) -> std::io::Result<()> {
     let Some(identity) = crate::build_script::pinned_identity(launcher) else {
         return Ok(());
@@ -496,8 +621,8 @@ fn pin_launcher_binary(
     if destination.is_file() {
         return Ok(());
     }
-    let installed =
-        crate::build_script::install_pinned_binary(&donor_profile.join(&pinned), &destination);
+    let installed = binary(&pinned)
+        .and_then(|source| crate::build_script::install_pinned_binary(&source, &destination));
     if installed.is_err() {
         // Leave no empty directory behind for a binary that never arrived.
         // Neither call removes a directory that holds anything.

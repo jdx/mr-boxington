@@ -8396,6 +8396,233 @@ mod target_views {
         );
     }
 
+    /// `Swatinem/rust-cache` saves a profile's `build`, `.fingerprint` and
+    /// `deps` and nothing beside them, so the target directory the next job
+    /// restores has the build-script launchers without the mbx they exec.
+    /// Cargo runs a build script whose inputs changed without compiling it
+    /// again, through its launcher.
+    #[cfg(unix)]
+    #[test]
+    fn build_scripts_rerun_in_a_target_restored_without_its_pinned_mbx() {
+        let store = tempfile::tempdir().unwrap();
+        let cargo_home = tempfile::tempdir().unwrap();
+        let repository = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        // A short path, so the launchers name the pinned mbx in a shebang as
+        // they do in a CI checkout, where nothing can stand in for it.
+        let project = tempfile::Builder::new()
+            .prefix("m")
+            .tempdir_in("/tmp")
+            .unwrap();
+        write_seeded_dependency(repository.path());
+        write_git_dependent_project(project.path(), repository.path());
+        let home = cargo_home.path().to_str().unwrap();
+        let status = Command::new(cargo())
+            .current_dir(project.path())
+            .args(["generate-lockfile"])
+            .env("CARGO_HOME", home)
+            .status()
+            .expect("cargo should run");
+        assert!(status.success(), "the fixture should resolve");
+        // The cache step saves the checkout's own `target/`.
+        let settings = [("MBX_TARGET_VIEWS", "0"), ("CARGO_HOME", home)];
+
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join("saved.json"),
+            &settings,
+        );
+        let profile = project.path().join("target/debug");
+        assert!(
+            profile.join(".mbx-build-script-shims").is_dir(),
+            "the build should pin the mbx its build-script launchers exec"
+        );
+        for entry in std::fs::read_dir(&profile).unwrap().flatten() {
+            let kept = ["build", ".fingerprint", "deps"]
+                .iter()
+                .any(|kept| entry.file_name() == *kept);
+            if kept {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                std::fs::remove_dir_all(entry.path()).unwrap();
+            } else {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join("restored.json"),
+            &[
+                ("MBX_TARGET_VIEWS", "0"),
+                ("CARGO_HOME", home),
+                ("SEEDED_FLAVOR", "spicy"),
+            ],
+        );
+
+        let flavors = find_files(&profile.join("build"), |path| {
+            file_name_is(path, |name| name == "flavor.rs")
+        })
+        .into_iter()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect::<Vec<_>>();
+        assert!(
+            flavors.iter().any(|flavor| flavor.contains("spicy")),
+            "the build script should have run again: {flavors:?}"
+        );
+    }
+
+    /// Build scripts live in Cargo's build directory, which a setting can
+    /// put somewhere other than the top of the target directory mbx manages:
+    /// beside the target, or further down inside it. A cache step can save
+    /// and restore it there like any other directory.
+    #[cfg(unix)]
+    #[test]
+    fn build_scripts_rerun_in_a_build_directory_restored_without_its_pinned_mbx() {
+        // mbx caches nothing built into a directory outside the workspace, so
+        // it puts no launchers there and such a directory is not tried.
+        for build_dir in ["intermediates", "target/cache/intermediates"] {
+            let store = tempfile::tempdir().unwrap();
+            let cargo_home = tempfile::tempdir().unwrap();
+            let repository = tempfile::tempdir().unwrap();
+            let reports = tempfile::tempdir().unwrap();
+            let project = tempfile::Builder::new()
+                .prefix("m")
+                .tempdir_in("/tmp")
+                .unwrap();
+            write_seeded_dependency(repository.path());
+            write_git_dependent_project(project.path(), repository.path());
+            std::fs::create_dir_all(project.path().join(".cargo")).unwrap();
+            std::fs::write(
+                project.path().join(".cargo/config.toml"),
+                format!("[build]\nbuild-dir = \"{build_dir}\"\n"),
+            )
+            .unwrap();
+            let home = cargo_home.path().to_str().unwrap();
+            let status = Command::new(cargo())
+                .current_dir(project.path())
+                .args(["generate-lockfile"])
+                .env("CARGO_HOME", home)
+                .status()
+                .expect("cargo should run");
+            assert!(status.success(), "the fixture should resolve");
+            let settings = [("MBX_TARGET_VIEWS", "1"), ("CARGO_HOME", home)];
+
+            build_with(
+                project.path(),
+                store.path(),
+                &reports.path().join("saved.json"),
+                &settings,
+            );
+            let profile = project.path().join(build_dir).join("debug");
+            if !profile.join("build").is_dir() {
+                eprintln!("skipped: this Cargo keeps no separate build directory");
+                return;
+            }
+            assert!(
+                project.path().join("target").is_symlink(),
+                "the target directory should be managed for this to test anything"
+            );
+            std::fs::remove_dir_all(profile.join(".mbx-build-script-shims")).unwrap_or_else(
+                |error| panic!("{build_dir}: the build should pin mbx for its launchers: {error}"),
+            );
+            let _ = std::fs::remove_file(profile.join(".mbx-launcher-root"));
+
+            build_with(
+                project.path(),
+                store.path(),
+                &reports.path().join("restored.json"),
+                &[
+                    ("MBX_TARGET_VIEWS", "1"),
+                    ("CARGO_HOME", home),
+                    ("SEEDED_FLAVOR", "spicy"),
+                ],
+            );
+
+            let flavors = find_files(&profile.join("build"), |path| {
+                file_name_is(path, |name| name == "flavor.rs")
+            })
+            .into_iter()
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect::<Vec<_>>();
+            assert!(
+                flavors.iter().any(|flavor| flavor.contains("spicy")),
+                "{build_dir}: the build script should have run again: {flavors:?}"
+            );
+        }
+    }
+
+    /// mbx hands some commands to Cargo as they are, `cargo run` with a
+    /// `--config` among them. They build without the cache, into a target
+    /// directory an earlier build through the cache left launchers in.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_handed_to_cargo_runs_build_scripts_restored_without_their_pinned_mbx() {
+        let store = tempfile::tempdir().unwrap();
+        let cargo_home = tempfile::tempdir().unwrap();
+        let repository = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let project = tempfile::Builder::new()
+            .prefix("m")
+            .tempdir_in("/tmp")
+            .unwrap();
+        write_seeded_dependency(repository.path());
+        write_git_dependent_project(project.path(), repository.path());
+        std::fs::write(
+            project.path().join("src/main.rs"),
+            "fn main() {\n    println!(\"flavor: {}\", app::flavor());\n}\n",
+        )
+        .unwrap();
+        let home = cargo_home.path().to_str().unwrap();
+        let status = Command::new(cargo())
+            .current_dir(project.path())
+            .args(["generate-lockfile"])
+            .env("CARGO_HOME", home)
+            .status()
+            .expect("cargo should run");
+        assert!(status.success(), "the fixture should resolve");
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join("saved.json"),
+            &[("MBX_TARGET_VIEWS", "0"), ("CARGO_HOME", home)],
+        );
+        let profile = project.path().join("target/debug");
+        std::fs::remove_dir_all(profile.join(".mbx-build-script-shims"))
+            .expect("the build should pin the mbx its build-script launchers exec");
+        let _ = std::fs::remove_file(profile.join(".mbx-launcher-root"));
+
+        let output = isolated_cargo_command(
+            mbx_command(),
+            project.path(),
+            store.path(),
+            &reports.path().join("run.json"),
+            &["run", "--offline", "--config", "term.quiet=true"],
+            &[
+                ("MBX_TARGET_VIEWS", "0"),
+                ("CARGO_HOME", home),
+                ("SEEDED_FLAVOR", "spicy"),
+            ],
+        )
+        .output()
+        .expect("mbx should run");
+
+        assert!(
+            output.status.success(),
+            "the run failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "flavor: spicy",
+            "the build script should have run again"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_new_checkouts_first_check_starts_with_another_checkouts_check_units() {

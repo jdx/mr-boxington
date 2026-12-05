@@ -135,6 +135,12 @@ fn cargo_with_settings_bypass_log_and_roots(
         let _leases = roots
             .as_ref()
             .map(|roots| passthrough_leases(config, roots));
+        // The command is Cargo's own `run`, which no alias can stand for, so
+        // the arguments as given name the profile it builds.
+        #[cfg(unix)]
+        if let Some(roots) = &roots {
+            repair_launchers_for_plain_launch(roots, arguments);
+        }
         return super::launch::plain_launch(&cargo, arguments, rustc.as_deref());
     }
     let os_arguments = arguments
@@ -299,6 +305,10 @@ fn cargo_with_settings_bypass_log_and_roots(
             require_local_build_dir(build_dir)?;
         }
         let (view_lease, _plain_lease) = passthrough_leases(config, &roots);
+        // What Cargo will run, where an alias could be expanded: it can name
+        // a profile the arguments as given do not.
+        #[cfg(unix)]
+        repair_launchers_for_plain_launch(&roots, &expanded);
         // `arguments` carries any install scratch directory checked above.
         let outcome = super::launch::plain_launch(&cargo, arguments, rustc.as_deref());
         if view_lease.is_some() {
@@ -501,12 +511,24 @@ fn cargo_with_settings_bypass_log_and_roots(
             view.to_path_buf()
         };
         // Launchers name their pinned mbx by absolute path, so a profile that
-        // has moved needs them rewritten whether or not it is also seeded.
+        // has moved needs them rewritten whether or not it is also seeded,
+        // and one that lost its pinned binaries needs them back.
         #[cfg(unix)]
         crate::target_seed::repair_all_launchers(
             &view.join(lane),
             &crate::target_seed::profile_directories(&expanded),
         );
+        // A build directory Cargo keeps apart from the target holds the build
+        // scripts and their launchers itself. One outside the target did not
+        // move with it, and one further down inside it can put its profiles
+        // deeper than the levels looked at above.
+        #[cfg(unix)]
+        if let Some(build_dir) = separate_build_dir {
+            crate::target_seed::repair_all_launchers(
+                build_dir,
+                &crate::target_seed::profile_directories(&expanded),
+            );
+        }
         if config.target.seed {
             seed_target_view(
                 config,
@@ -525,7 +547,8 @@ fn cargo_with_settings_bypass_log_and_roots(
         target::touch_managed(config, &roots.workspace_root, &placement.touch_path);
         // A directory mbx does not manage moves too, and in CI it does so
         // routinely: a job's cache step restores `target/` wherever that job
-        // checked the repository out. Build scripts live in the build
+        // checked the repository out, and may have saved the launchers
+        // without the mbx they exec. Build scripts live in the build
         // directory when Cargo keeps one apart from the target directory.
         #[cfg(unix)]
         crate::target_seed::repair_all_launchers(
@@ -1105,6 +1128,23 @@ pub(super) fn build_dir_named_in(arguments: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Repair the build-script launchers a command handed to Cargo as it is may
+/// run. It builds without the cache, but into a directory where an earlier
+/// build through the cache can have left launchers, and Cargo runs those
+/// whoever started it. They are in the build directory when Cargo keeps one
+/// apart from the target directory.
+///
+/// `arguments` are what Cargo will run, with any alias expanded. They name
+/// the profile this command builds, which is the one whose lock is waited
+/// for; every other profile is repaired only if it is free.
+#[cfg(unix)]
+fn repair_launchers_for_plain_launch(roots: &Roots, arguments: &[String]) {
+    crate::target_seed::repair_all_launchers(
+        roots.build_dir.as_deref().unwrap_or(&roots.target_dir),
+        &crate::target_seed::profile_directories(arguments),
+    );
 }
 
 /// Place the editor's explicit target inside the checkout's managed view.

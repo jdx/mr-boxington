@@ -377,6 +377,256 @@ fn a_unit_whose_launcher_names_a_binary_the_donor_lost_is_not_copied() {
     );
 }
 
+/// Put a build-script launcher where Cargo before 1.100 runs one, naming the
+/// mbx pinned under `identity` in `root` outright, as `install` does when a
+/// shebang can.
+#[cfg(unix)]
+fn shebang_launcher(profile: &Path, unit: &str, root: &Path, identity: &str) -> PathBuf {
+    let launcher = profile.join("build").join(unit).join("build-script-build");
+    std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    std::fs::write(
+        &launcher,
+        format!(
+            "#!{}/.mbx-build-script-shims/{identity}/mbx\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    // The compiled script mbx keeps beside it is not a launcher.
+    std::fs::write(
+        launcher.with_file_name("build-script-build.mbx-real"),
+        b"compiled build script",
+    )
+    .unwrap();
+    launcher
+}
+
+/// The size of what `profile` pins under `identity`, if it pins anything.
+#[cfg(unix)]
+fn pinned_len(profile: &Path, identity: &str) -> Option<u64> {
+    let pinned = profile
+        .join(".mbx-build-script-shims")
+        .join(identity)
+        .join("mbx");
+    std::fs::metadata(pinned)
+        .ok()
+        .map(|metadata| metadata.len())
+}
+
+/// The size of the binary a repair pins: the one running it.
+#[cfg(unix)]
+fn running_len() -> Option<u64> {
+    let running = std::env::current_exe().unwrap();
+    Some(std::fs::metadata(running).unwrap().len())
+}
+
+/// `Swatinem/rust-cache` saves a profile's `build`, `.fingerprint` and `deps`
+/// and nothing beside them, so the next job's profile has the launchers and
+/// neither the binaries they exec nor the record of where the profile was.
+#[cfg(unix)]
+#[test]
+fn a_profile_restored_without_its_pinned_binaries_gets_them_back() {
+    let target = tempfile::Builder::new()
+        .prefix("m")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let profile = target.path().join("debug");
+    // One launcher in each layout, and of each kind.
+    let nested = launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
+    let flat = shebang_launcher(&profile, "libc-fedcba9876543210", &profile, "89ef4567");
+    let written = std::fs::read_to_string(&flat).unwrap();
+
+    repair_all_launchers(target.path(), &[PathBuf::from("debug")]);
+
+    for identity in ["0123abcd", "89ef4567"] {
+        assert_eq!(
+            pinned_len(&profile, identity),
+            running_len(),
+            "the running mbx should be pinned as {identity}"
+        );
+    }
+    assert_eq!(
+        crate::build_script::pinned_identity(&nested).as_deref(),
+        Some("0123abcd")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&flat).unwrap(),
+        written,
+        "a launcher that already names this profile is not rewritten"
+    );
+    assert_eq!(
+        std::fs::read(profile.join(LAUNCHER_ROOT_MARKER)).ok(),
+        launcher_root(&profile),
+        "the profile should be recorded as repaired where it is"
+    );
+}
+
+/// A cache step can also restore the pruned profile somewhere other than
+/// where it was saved, below a target triple as well as directly.
+#[cfg(unix)]
+#[test]
+fn a_profile_restored_elsewhere_without_its_pinned_binaries_is_repaired() {
+    let target = tempfile::Builder::new()
+        .prefix("m")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let profile = target.path().join("x86_64-unknown-linux-gnu/release");
+    let saved = Path::new("/somewhere/else/target/x86_64-unknown-linux-gnu/release");
+    let script = shebang_launcher(&profile, "libc-fedcba9876543210", saved, "89ef4567");
+
+    repair_all_launchers(target.path(), &[]);
+
+    let launcher = std::fs::read_to_string(&script).unwrap();
+    let interpreter = Path::new(launcher.strip_prefix("#!").unwrap().trim_end());
+    assert!(
+        interpreter.starts_with(&profile),
+        "the launcher should name this profile: {launcher:?}"
+    );
+    assert_eq!(
+        std::fs::metadata(interpreter).ok().map(|file| file.len()),
+        running_len(),
+        "the running mbx should be pinned where the launcher names it"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_binary_a_profile_still_pins_is_kept_when_another_is_missing() {
+    let target = tempfile::tempdir().unwrap();
+    let profile = target.path().join("debug");
+    launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
+    launcher(&unit(&profile, "serde", "fedcba9876543210"), "89ef4567");
+    pin(&profile, "0123abcd", b"the mbx that built it");
+
+    repair_launchers(&profile, true);
+
+    assert_eq!(
+        std::fs::read(profile.join(".mbx-build-script-shims/0123abcd/mbx")).unwrap(),
+        b"the mbx that built it"
+    );
+    assert_eq!(pinned_len(&profile, "89ef4567"), running_len());
+}
+
+/// A unit directory that cannot be listed may hold a launcher. Recording the
+/// profile as repaired would keep the next build from looking there again.
+#[cfg(unix)]
+#[test]
+fn a_unit_that_cannot_be_listed_leaves_the_profile_to_be_repaired_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let target = tempfile::tempdir().unwrap();
+    let profile = target.path().join("debug");
+    launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
+    let hidden = shebang_launcher(&profile, "libc-fedcba9876543210", &profile, "89ef4567");
+    let closed = hidden.parent().unwrap();
+    // A restore that kept the record of a repaired profile and not the
+    // binaries: the record must not outlive a repair that stops halfway.
+    let marker = profile.join(LAUNCHER_ROOT_MARKER);
+    std::fs::write(&marker, launcher_root(&profile).unwrap()).unwrap();
+    std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let listable = std::fs::read_dir(closed).is_ok();
+
+    repair_launchers(&profile, true);
+    let (listed, recorded) = (pinned_len(&profile, "0123abcd"), marker.exists());
+    // Reopened before anything is asserted, so the directory can be removed.
+    std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if listable {
+        eprintln!("skipped: this user can list a directory with no permissions");
+        return;
+    }
+
+    assert_eq!(
+        listed,
+        running_len(),
+        "a launcher that was found should still be repaired"
+    );
+    assert!(
+        !recorded,
+        "a profile with an unlisted unit is not known to be repaired"
+    );
+
+    repair_launchers(&profile, true);
+
+    assert_eq!(pinned_len(&profile, "89ef4567"), running_len());
+    assert!(marker.exists());
+}
+
+/// A build script that cannot be read may be a launcher, so it holds the
+/// record back as an unlisted directory does.
+#[cfg(unix)]
+#[test]
+fn a_build_script_that_cannot_be_read_leaves_the_profile_to_be_repaired_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let target = tempfile::tempdir().unwrap();
+    let profile = target.path().join("debug");
+    launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
+    let closed = shebang_launcher(&profile, "libc-fedcba9876543210", &profile, "89ef4567");
+    let marker = profile.join(LAUNCHER_ROOT_MARKER);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read(&closed).is_ok();
+
+    repair_launchers(&profile, true);
+    let (read, recorded) = (pinned_len(&profile, "0123abcd"), marker.exists());
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        eprintln!("skipped: this user can read a file with no permissions");
+        return;
+    }
+
+    assert_eq!(
+        read,
+        running_len(),
+        "a launcher that was read should still be repaired"
+    );
+    assert!(
+        !recorded,
+        "a profile with an unread build script is not known to be repaired"
+    );
+
+    repair_launchers(&profile, true);
+
+    assert_eq!(pinned_len(&profile, "89ef4567"), running_len());
+    assert!(marker.exists());
+}
+
+/// Every directory below a target directory is looked at, so one that holds
+/// no launcher has to come through untouched: a profile built without mbx, or
+/// with build-script caching off, and whatever else has a `build` in it.
+#[cfg(unix)]
+#[test]
+fn a_profile_with_no_launchers_is_left_as_it_was() {
+    let target = tempfile::tempdir().unwrap();
+    let profile = target.path().join("debug");
+    let compiled = unit(&profile, "serde", "0123456789abcdef").join("out/build_script_build");
+    std::fs::write(&compiled, b"a build script mbx never replaced").unwrap();
+    let flat = profile.join("build/libc-fedcba9876543210/build-script-build");
+    std::fs::create_dir_all(flat.parent().unwrap()).unwrap();
+    std::fs::write(&flat, b"#!/bin/sh\nexec /usr/bin/true\n").unwrap();
+    // A launcher's text somewhere Cargo never runs a build script from.
+    let output = profile.join("build/libc-0000000000000000/out/vendor/build-script-build");
+    std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+    std::fs::write(
+        &output,
+        "#!/elsewhere/.mbx-build-script-shims/89ef4567/mbx\n",
+    )
+    .unwrap();
+
+    repair_all_launchers(target.path(), &[PathBuf::from("debug")]);
+
+    assert_eq!(
+        std::fs::read_dir(&profile)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect::<Vec<_>>(),
+        ["build"],
+        "nothing should be added to a profile with no launcher to repair"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        "#!/elsewhere/.mbx-build-script-shims/89ef4567/mbx\n"
+    );
+}
+
 #[test]
 fn only_units_the_donors_last_build_read_are_copied() {
     let from = tempfile::tempdir().unwrap();
