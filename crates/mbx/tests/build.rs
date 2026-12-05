@@ -8476,79 +8476,83 @@ mod target_views {
     }
 
     /// Build scripts live in Cargo's build directory, which a setting can
-    /// keep outside the target directory mbx manages, where a cache step can
-    /// save and restore it like any other.
+    /// put somewhere other than the top of the target directory mbx manages:
+    /// beside the target, or further down inside it. A cache step can save
+    /// and restore it there like any other directory.
     #[cfg(unix)]
     #[test]
-    fn build_scripts_rerun_in_a_separate_build_directory_restored_without_its_pinned_mbx() {
-        let store = tempfile::tempdir().unwrap();
-        let cargo_home = tempfile::tempdir().unwrap();
-        let repository = tempfile::tempdir().unwrap();
-        let reports = tempfile::tempdir().unwrap();
-        let project = tempfile::Builder::new()
-            .prefix("m")
-            .tempdir_in("/tmp")
+    fn build_scripts_rerun_in_a_build_directory_restored_without_its_pinned_mbx() {
+        // mbx caches nothing built into a directory outside the workspace, so
+        // it puts no launchers there and such a directory is not tried.
+        for build_dir in ["intermediates", "target/cache/intermediates"] {
+            let store = tempfile::tempdir().unwrap();
+            let cargo_home = tempfile::tempdir().unwrap();
+            let repository = tempfile::tempdir().unwrap();
+            let reports = tempfile::tempdir().unwrap();
+            let project = tempfile::Builder::new()
+                .prefix("m")
+                .tempdir_in("/tmp")
+                .unwrap();
+            write_seeded_dependency(repository.path());
+            write_git_dependent_project(project.path(), repository.path());
+            std::fs::create_dir_all(project.path().join(".cargo")).unwrap();
+            std::fs::write(
+                project.path().join(".cargo/config.toml"),
+                format!("[build]\nbuild-dir = \"{build_dir}\"\n"),
+            )
             .unwrap();
-        write_seeded_dependency(repository.path());
-        write_git_dependent_project(project.path(), repository.path());
-        std::fs::create_dir_all(project.path().join(".cargo")).unwrap();
-        // Beside the target rather than in it. mbx caches nothing built into
-        // a directory outside the workspace, so it puts no launchers there.
-        std::fs::write(
-            project.path().join(".cargo/config.toml"),
-            "[build]\nbuild-dir = \"intermediates\"\n",
-        )
-        .unwrap();
-        let home = cargo_home.path().to_str().unwrap();
-        let status = Command::new(cargo())
-            .current_dir(project.path())
-            .args(["generate-lockfile"])
-            .env("CARGO_HOME", home)
-            .status()
-            .expect("cargo should run");
-        assert!(status.success(), "the fixture should resolve");
-        let settings = [("MBX_TARGET_VIEWS", "1"), ("CARGO_HOME", home)];
+            let home = cargo_home.path().to_str().unwrap();
+            let status = Command::new(cargo())
+                .current_dir(project.path())
+                .args(["generate-lockfile"])
+                .env("CARGO_HOME", home)
+                .status()
+                .expect("cargo should run");
+            assert!(status.success(), "the fixture should resolve");
+            let settings = [("MBX_TARGET_VIEWS", "1"), ("CARGO_HOME", home)];
 
-        build_with(
-            project.path(),
-            store.path(),
-            &reports.path().join("saved.json"),
-            &settings,
-        );
-        let profile = project.path().join("intermediates/debug");
-        if !profile.join("build").is_dir() {
-            eprintln!("skipped: this Cargo keeps no separate build directory");
-            return;
+            build_with(
+                project.path(),
+                store.path(),
+                &reports.path().join("saved.json"),
+                &settings,
+            );
+            let profile = project.path().join(build_dir).join("debug");
+            if !profile.join("build").is_dir() {
+                eprintln!("skipped: this Cargo keeps no separate build directory");
+                return;
+            }
+            assert!(
+                project.path().join("target").is_symlink(),
+                "the target directory should be managed for this to test anything"
+            );
+            std::fs::remove_dir_all(profile.join(".mbx-build-script-shims")).unwrap_or_else(
+                |error| panic!("{build_dir}: the build should pin mbx for its launchers: {error}"),
+            );
+            let _ = std::fs::remove_file(profile.join(".mbx-launcher-root"));
+
+            build_with(
+                project.path(),
+                store.path(),
+                &reports.path().join("restored.json"),
+                &[
+                    ("MBX_TARGET_VIEWS", "1"),
+                    ("CARGO_HOME", home),
+                    ("SEEDED_FLAVOR", "spicy"),
+                ],
+            );
+
+            let flavors = find_files(&profile.join("build"), |path| {
+                file_name_is(path, |name| name == "flavor.rs")
+            })
+            .into_iter()
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect::<Vec<_>>();
+            assert!(
+                flavors.iter().any(|flavor| flavor.contains("spicy")),
+                "{build_dir}: the build script should have run again: {flavors:?}"
+            );
         }
-        assert!(
-            project.path().join("target").is_symlink(),
-            "the target directory should be managed for this to test anything"
-        );
-        std::fs::remove_dir_all(profile.join(".mbx-build-script-shims"))
-            .expect("the build should pin the mbx its build-script launchers exec");
-        let _ = std::fs::remove_file(profile.join(".mbx-launcher-root"));
-
-        build_with(
-            project.path(),
-            store.path(),
-            &reports.path().join("restored.json"),
-            &[
-                ("MBX_TARGET_VIEWS", "1"),
-                ("CARGO_HOME", home),
-                ("SEEDED_FLAVOR", "spicy"),
-            ],
-        );
-
-        let flavors = find_files(&profile.join("build"), |path| {
-            file_name_is(path, |name| name == "flavor.rs")
-        })
-        .into_iter()
-        .map(|path| std::fs::read_to_string(path).unwrap())
-        .collect::<Vec<_>>();
-        assert!(
-            flavors.iter().any(|flavor| flavor.contains("spicy")),
-            "the build script should have run again: {flavors:?}"
-        );
     }
 
     #[cfg(unix)]

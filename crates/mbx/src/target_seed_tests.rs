@@ -518,7 +518,10 @@ fn a_unit_that_cannot_be_listed_leaves_the_profile_to_be_repaired_again() {
     launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
     let hidden = shebang_launcher(&profile, "libc-fedcba9876543210", &profile, "89ef4567");
     let closed = hidden.parent().unwrap();
+    // A restore that kept the record of a repaired profile and not the
+    // binaries: the record must not outlive a repair that stops halfway.
     let marker = profile.join(LAUNCHER_ROOT_MARKER);
+    std::fs::write(&marker, launcher_root(&profile).unwrap()).unwrap();
     std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o000)).unwrap();
     let listable = std::fs::read_dir(closed).is_ok();
 

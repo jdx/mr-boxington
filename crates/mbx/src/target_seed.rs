@@ -457,6 +457,10 @@ pub(crate) fn repair_launchers(profile: &Path, wait: bool) {
     if in_order() {
         return;
     }
+    // A restore can keep the record and lose the binaries. The record is only
+    // true again once every launcher is repaired, and the first binary pinned
+    // below would otherwise make a repair that stops halfway look complete.
+    let _ = std::fs::remove_file(&marker);
     // Every launcher is tried, so one that cannot be repaired does not leave
     // the others unable to start. A directory that could not be listed counts
     // as a failure too: it may hold a launcher, and recording the profile as
