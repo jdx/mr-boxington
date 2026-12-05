@@ -733,3 +733,72 @@ MAKEFILE
   build "$second" late early 0 7
   build "$second" late early 1 7
 }
+
+@test "a header's __FILE__ follows how CPATH spells its directory" {
+  # One directory spelled two ways is two different strings in the object, so
+  # a result compiled under one spelling must not be restored for the other.
+  local first="$BATS_TEST_TMPDIR/first"
+  local second="$BATS_TEST_TMPDIR/second"
+  local report="$BATS_TEST_TMPDIR/report.json"
+  local project
+  for project in "$first" "$second"; do
+    write_cpath_project "$project"
+    echo 'static const char *const where = __FILE__;' >"$project/late/value.h"
+    cat >"$project/src/value.c" <<'SOURCE'
+#include <value.h>
+#include <stdio.h>
+int main(void) { puts(where); return 0; }
+SOURCE
+  done
+
+  # Build the checkout at $1 with CPATH=$2, and expect $3 cache hits and the
+  # program to print $4.
+  spelled() {
+    (cd "$1" && CPATH="$2" MBX_STATS_REPORT="$report" "$MBX_BIN" exec make value)
+    run grep -E "\"hits\"[[:space:]]*:[[:space:]]*$3" "$report"
+    assert_success
+    run "$1/value"
+    assert_output "$4"
+  }
+
+  spelled "$first" late 0 late/value.h
+  # A relative spelling means the same in every checkout.
+  spelled "$second" late 1 late/value.h
+  spelled "$second" ./late 0 ./late/value.h
+  spelled "$second" ./late 1 ./late/value.h
+  # An absolute one names the checkout, and the object keeps it.
+  spelled "$second" "$second/late" 0 "$second/late/value.h"
+  spelled "$second" "$second/late" 1 "$second/late/value.h"
+  spelled "$first" "$first/late" 0 "$first/late/value.h"
+  spelled "$first" late 1 late/value.h
+}
+
+@test "a CPATH directory reached through .. is compiled every time" {
+  # `alias/../early` is `vendor/early` to the compiler and `early` to anything
+  # that removes the `..` itself, so neither can stand for it in a key.
+  local project="$BATS_TEST_TMPDIR/parent"
+  local report="$BATS_TEST_TMPDIR/report.json"
+  local bypass="$BATS_TEST_TMPDIR/bypass.log"
+  write_cpath_project "$project"
+  mkdir -p "$project/vendor/sub"
+  ln -s vendor/sub "$project/alias"
+  cd "$project"
+
+  # Build, and expect the program to exit with $1.
+  build() {
+    CPATH="alias/../early:late" MBX_STATS_REPORT="$report" MBX_BYPASS_LOG="$bypass" "$MBX_BIN" exec make value
+    run grep -E '"hits"[[:space:]]*:[[:space:]]*0' "$report"
+    assert_success
+    run ./value
+    assert_equal "$status" "$1"
+  }
+
+  build 7
+  run grep 'cc-unsupported-environment' "$bypass"
+  assert_success
+  build 7
+
+  mkdir vendor/early
+  echo '#define VALUE 9' >vendor/early/value.h
+  build 9
+}

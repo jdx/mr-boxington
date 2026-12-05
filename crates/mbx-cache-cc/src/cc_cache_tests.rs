@@ -790,10 +790,12 @@ fn an_unset_search_path_variable_leaves_the_key_as_it_was() {
     assert_ne!(unset.digest, set.digest);
     let descriptor = String::from_utf8(set.bytes).expect("JSON");
     assert!(
-        descriptor.contains(r#""search_path_environment":{"CPATH":["${workspace}/include"]}"#),
+        descriptor.contains(
+            r#""search_path_environment":{"CPATH":[{"directory":"${workspace}/include","spelling":"include"}]}"#
+        ),
         "{descriptor}"
     );
-    // The value's own text would tie the key to one checkout.
+    // The variable is keyed as its directories and not as its text.
     assert!(!descriptor.contains(r#""CPATH":"include""#), "{descriptor}");
 }
 
@@ -823,16 +825,148 @@ fn search_path_directories_are_keyed_by_variable_and_in_order() {
 }
 
 #[test]
-fn search_path_directories_are_keyed_where_they_are_not_as_they_are_spelled() {
+fn search_path_directories_are_shared_between_checkouts() {
     let absolute_in = |name: &str| text(&checkout(name).0.join("include"));
-    let one = key_under("one", &[("CPATH", absolute_in("one"))]);
-    // Two checkouts each naming their own directory share the object.
-    assert_eq!(one, key_under("two", &[("CPATH", absolute_in("two"))]));
-    // A relative directory is the one beneath the compiler's working
-    // directory, which is what the driver searches.
-    assert_eq!(one, key_under("one", &[("CPATH", "include".into())]));
+    // Two checkouts each naming their own directory share the object, and
+    // the root's own text is not in the key.
+    let action = action_under("one", &[("CPATH", absolute_in("one"))]).expect("action");
+    assert_eq!(
+        action.digest,
+        key_under("two", &[("CPATH", absolute_in("two"))])
+    );
+    let descriptor = String::from_utf8(action.bytes).expect("JSON");
+    assert!(
+        descriptor.contains(
+            r#""search_path_environment":{"CPATH":[{"directory":"${workspace}/include"}]}"#
+        ),
+        "{descriptor}"
+    );
+    // So do two that spell it relative to the compiler's working directory.
+    assert_eq!(
+        key_under("one", &[("CPATH", "include".into())]),
+        key_under("two", &[("CPATH", "include".into())])
+    );
     // The same relative text in another directory is another directory.
-    assert_ne!(one, key_under("one", &[("CPATH", "src/include".into())]));
+    assert_ne!(
+        key_under("one", &[("CPATH", "include".into())]),
+        key_under("one", &[("CPATH", "src/include".into())])
+    );
+}
+
+/// The driver spells a header's `__FILE__`, its line markers and its debug
+/// information with the directory as the variable gave it, so one directory
+/// spelled two ways is two different outputs.
+#[test]
+fn a_search_path_directory_is_keyed_with_its_spelling() {
+    let (workspace, _) = checkout("one");
+    let absolute = text(&workspace.join("include"));
+    let separator = std::path::MAIN_SEPARATOR;
+    let spellings = [
+        "include".to_string(),
+        format!(".{separator}include"),
+        format!("include{separator}"),
+        format!("include{separator}."),
+        absolute.clone(),
+        format!("{absolute}{separator}"),
+        format!("{absolute}{separator}."),
+    ];
+    let keys = spellings
+        .iter()
+        .map(|spelling| key_under("one", &[("CPATH", spelling.clone())]))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(keys.len(), spellings.len(), "{spellings:?}");
+
+    // The rest of an absolute spelling is kept as written after the root.
+    let action =
+        action_under("one", &[("CPATH", format!("{absolute}{separator}."))]).expect("action");
+    let descriptor = String::from_utf8(action.bytes).expect("JSON");
+    let expected = serde_json::to_string(&format!("${{workspace}}{separator}include{separator}."))
+        .expect("JSON");
+    assert!(
+        descriptor.contains(&format!(r#""spelling":{expected}"#)),
+        "{descriptor}"
+    );
+    // And another checkout that writes its own the same way shares it.
+    let other = text(&checkout("two").0.join("include"));
+    assert_eq!(
+        action.digest,
+        key_under("two", &[("CPATH", format!("{other}{separator}."))])
+    );
+}
+
+/// `link/../include` is not `include` when `link` is a symlink, and the
+/// driver lets the filesystem decide, so neither the key nor the name
+/// manifest could say which directory was searched.
+#[test]
+fn a_search_path_directory_reached_through_a_parent_is_a_bypass() {
+    let list = |entries: &[&str]| entries.join(LIST_SEPARATOR);
+    for value in [
+        "alias/../early".to_string(),
+        "..".to_string(),
+        list(&["late", "alias/../early"]),
+        text(&checkout("one").0.join("alias").join("..").join("early")),
+    ] {
+        for name in SEARCH_PATH_ENVIRONMENT {
+            let reason = environment_inputs(
+                |candidate| (candidate == *name).then(|| value.clone()),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(reason.kind(), "unsupported-environment", "{value}");
+            assert!(reason.to_string().contains(name), "{reason}");
+        }
+        assert!(
+            unmodeled_search_path(std::ffi::OsStr::new(&value)),
+            "{value}"
+        );
+
+        // A context built without `environment_inputs` is refused as well.
+        let (workspace, target) = checkout("one");
+        let arguments = argv(&["-c", "-o", "out.o", "src/a.c"]);
+        let invocation = CcInvocation::parse(&arguments).expect("admitted");
+        let mut context = context(&workspace, &target);
+        context
+            .environment
+            .insert("CPATH".into(), Some(value.clone()));
+        assert_eq!(
+            invocation.invocation_digest(&context).unwrap_err().kind(),
+            "unsupported-environment",
+            "{value}"
+        );
+    }
+    // A name that merely contains dots is a name.
+    for value in ["include", "..hidden", "a..b", "include/...", ""] {
+        assert!(
+            !unmodeled_search_path(std::ffi::OsStr::new(value)),
+            "{value}"
+        );
+        assert!(
+            environment_inputs(
+                |candidate| (candidate == "CPATH").then(|| value.to_string()),
+                None
+            )
+            .is_ok(),
+            "{value}"
+        );
+    }
+}
+
+/// The manifests have to list the directory the driver opens, so the path is
+/// joined and left alone, as a `-I` directory is.
+#[test]
+fn environment_search_directories_are_joined_and_not_resolved() {
+    let (workspace, _) = checkout("one");
+    let environment = BTreeMap::from([(
+        "CPATH".to_string(),
+        Some(["alias/../early", "late"].join(LIST_SEPARATOR)),
+    )]);
+    assert_eq!(
+        environment_search_directories(&environment, &workspace),
+        [
+            workspace.join("alias").join("..").join("early"),
+            workspace.join("late")
+        ]
+    );
 }
 
 #[test]
@@ -908,10 +1042,16 @@ fn a_search_path_directory_outside_every_root_is_a_bypass() {
 #[test]
 fn a_system_search_path_directory_is_keyed_verbatim() {
     let action = action_under("one", &[("CPATH", "/usr/local/include".into())]).expect("action");
-    let descriptor = String::from_utf8(action.bytes).expect("JSON");
+    let descriptor = String::from_utf8(action.bytes.clone()).expect("JSON");
     assert!(
-        descriptor.contains(r#""search_path_environment":{"CPATH":["/usr/local/include"]}"#),
+        descriptor.contains(
+            r#""search_path_environment":{"CPATH":[{"directory":"/usr/local/include"}]}"#
+        ),
         "{descriptor}"
+    );
+    assert_ne!(
+        action.digest,
+        key_under("one", &[("CPATH", "/usr/local/include/".into())])
     );
 }
 

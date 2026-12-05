@@ -279,12 +279,27 @@ fn display_last(session: &RecordedSession, baselines: &Baselines) {
         crate::session::note("  raise MBX_EVENTS_MAX_SIZE and build again to record all of it");
     }
 
-    // Both lookups match the C adapter's, which reads a value it can decode.
+    // The lookups match the C adapter's. A header search variable is named
+    // only while its value is one the adapter bypasses on, and an MSVC
+    // variable only while the adapter can decode it.
     let mut names = mbx_cache_cc::BYPASS_ENVIRONMENT.to_vec();
     if cfg!(windows) {
         names.extend(mbx_cache_cc::MSVC_BYPASS_ENVIRONMENT);
     }
-    for line in bypass_hints(&counts, &names, |name| std::env::var(name).is_ok()) {
+    names.extend(
+        mbx_cache_cc::SEARCH_PATH_ENVIRONMENT
+            .iter()
+            .copied()
+            .filter(|name| {
+                std::env::var_os(name)
+                    .is_some_and(|value| mbx_cache_cc::unmodeled_search_path(&value))
+            }),
+    );
+    for line in bypass_hints(&counts, &names, |name| {
+        std::env::var_os(name).is_some_and(|value| {
+            value.to_str().is_some() || !mbx_cache_cc::MSVC_BYPASS_ENVIRONMENT.contains(&name)
+        })
+    }) {
         crate::session::note(&line);
     }
 
@@ -771,7 +786,7 @@ pub(crate) fn guidance(kind: &str) -> &'static str {
             "A source or header expands `__DATE__`, `__TIME__`, or `__TIMESTAMP__`, so its object is not a function of its inputs and cannot be reused."
         }
         "cc-unsupported-environment" => {
-            "An environment variable that redirects the compiler's sub-tools or its dependency output changes the compilation in a way the argv model cannot see. Unset it to make these compilations cacheable."
+            "An environment variable changes the compilation in a way the argv model cannot see: one that redirects the compiler's sub-tools or its dependency output, or a header search variable such as `CPATH` that lists a directory through `..` or is not UTF-8. Unset it, or list the directory without `..`, to make these compilations cacheable."
         }
         "cc-search-path-modified-during-compilation" => {
             "An include directory gained or lost a header while the compiler was running, so what it read cannot be established. Avoid writing headers into a search directory during a build."

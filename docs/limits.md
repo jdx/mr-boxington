@@ -456,7 +456,9 @@ for headers adds a manifest of its file names to the key. A header that newly
 shadows one the compilation read therefore changes the key, even when every
 file it read is unchanged. That covers directories given on the command line
 and those listed in `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, and
-`OBJC_INCLUDE_PATH`, which also enter the key in the order listed.
+`OBJC_INCLUDE_PATH`, which also enter the key in the order listed and as they
+are spelled. A directory one of those variables reaches through `..` is not
+modeled, and the compilation bypasses.
 
 The manifest lists the names that could answer an `#include`: headers, sources
 (`#include "generated.c"` is unusual but legal), names without an extension,
