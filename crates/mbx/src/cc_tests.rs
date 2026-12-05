@@ -114,6 +114,31 @@ fn search_path_variables_name_directories_to_manifest() {
     );
 }
 
+/// `std::env::var` reports a value that is not UTF-8 as an error, which the
+/// key would read as the variable being unset.
+#[cfg(unix)]
+#[test]
+fn a_search_path_variable_that_is_not_utf8_is_not_read_as_unset() {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = || OsString::from_vec(vec![b'/', 0xff]);
+    for name in SEARCH_PATH_ENVIRONMENT.iter().chain(BYPASS_ENVIRONMENT) {
+        assert_eq!(
+            undecodable_environment(|candidate| (candidate == *name).then(bytes)),
+            Some(*name)
+        );
+    }
+    assert_eq!(
+        undecodable_environment(|candidate| (candidate == "CPATH").then(|| "/include".into())),
+        None
+    );
+    // Any other variable is the compiler's business.
+    assert_eq!(
+        undecodable_environment(|candidate| (candidate == "LIBRARY_PATH").then(bytes)),
+        None
+    );
+    assert_eq!(undecodable_environment(|_| None), None);
+}
+
 /// GCC resolves its assembler through its own exec prefix, so the first `as` on
 /// `PATH` is often not the one it runs. Keying the wrong one would let two
 /// toolchains share an entry whose object bytes they do not agree on.

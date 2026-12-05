@@ -72,14 +72,8 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // one it needs; the caller's is written by the shim once the files this
     // compilation read are known.
     let compiler_arguments = invocation.compiler_arguments(arguments);
-    // A value that is not UTF-8 reads as unset below, and the driver would
-    // still act on it.
-    if let Some(name) = BYPASS_ENVIRONMENT
-        .iter()
-        .chain(SEARCH_PATH_ENVIRONMENT)
-        .find(|name| std::env::var_os(name).is_some_and(|value| value.to_str().is_none()))
-    {
-        return Err(CcBypassReason::UnsupportedEnvironment((*name).into()).into());
+    if let Some(name) = undecodable_environment(|name| std::env::var_os(name)) {
+        return Err(CcBypassReason::UnsupportedEnvironment(name.into()).into());
     }
     let mut environment = environment_inputs_for(
         |name| std::env::var(name).ok(),
@@ -410,6 +404,18 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
         }
     }
     Ok(exit_code(output.status))
+}
+
+/// The first variable the driver acts on whose value is not UTF-8.
+///
+/// Such a value reads as unset where the environment is keyed, and the driver
+/// would still search the directories it names.
+fn undecodable_environment(lookup: impl Fn(&str) -> Option<OsString>) -> Option<&'static str> {
+    BYPASS_ENVIRONMENT
+        .iter()
+        .chain(SEARCH_PATH_ENVIRONMENT)
+        .copied()
+        .find(|name| lookup(name).is_some_and(|value| value.to_str().is_none()))
 }
 
 /// Digest the inputs the compiler reported, build the key, and store the
