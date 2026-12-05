@@ -135,6 +135,8 @@ fn cargo_with_settings_bypass_log_and_roots(
         let _leases = roots
             .as_ref()
             .map(|roots| passthrough_leases(config, roots));
+        // The command is Cargo's own `run`, which no alias can stand for, so
+        // the arguments as given name the profile it builds.
         #[cfg(unix)]
         if let Some(roots) = &roots {
             repair_launchers_for_plain_launch(roots, arguments);
@@ -303,8 +305,10 @@ fn cargo_with_settings_bypass_log_and_roots(
             require_local_build_dir(build_dir)?;
         }
         let (view_lease, _plain_lease) = passthrough_leases(config, &roots);
+        // What Cargo will run, where an alias could be expanded: it can name
+        // a profile the arguments as given do not.
         #[cfg(unix)]
-        repair_launchers_for_plain_launch(&roots, arguments);
+        repair_launchers_for_plain_launch(&roots, &expanded);
         // `arguments` carries any install scratch directory checked above.
         let outcome = super::launch::plain_launch(&cargo, arguments, rustc.as_deref());
         if view_lease.is_some() {
@@ -1131,6 +1135,10 @@ pub(super) fn build_dir_named_in(arguments: &[String]) -> bool {
 /// build through the cache can have left launchers, and Cargo runs those
 /// whoever started it. They are in the build directory when Cargo keeps one
 /// apart from the target directory.
+///
+/// `arguments` are what Cargo will run, with any alias expanded. They name
+/// the profile this command builds, which is the one whose lock is waited
+/// for; every other profile is repaired only if it is free.
 #[cfg(unix)]
 fn repair_launchers_for_plain_launch(roots: &Roots, arguments: &[String]) {
     crate::target_seed::repair_all_launchers(
