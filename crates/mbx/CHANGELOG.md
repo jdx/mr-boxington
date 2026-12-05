@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1](https://github.com/jdx/mr-boxington/compare/v2.0.0...v2.0.1) - 2026-12-05
+
+### Fixed
+
+- *(build-script)* run build scripts after rust-cache restores the target directory ([#1099](https://github.com/jdx/mr-boxington/pull/1099))
+- *(target)* stop copied build scripts pointing at an mbx binary that is not there ([#1093](https://github.com/jdx/mr-boxington/pull/1093))
+- *(rustc)* rebuild crates when the Apple deployment target changes ([#1089](https://github.com/jdx/mr-boxington/pull/1089))
+
+### Other
+
+- *(target)* reuse Cargo's compiler probe answers in a new checkout ([#1100](https://github.com/jdx/mr-boxington/pull/1100))
+- *(incremental)* skip packing carried state in CI jobs with a read-only remote ([#1098](https://github.com/jdx/mr-boxington/pull/1098))
+
 ## [2.0.0](https://github.com/jdx/mr-boxington/compare/v1.32.0...v2.0.0) - 2026-12-04
 
 ### Added

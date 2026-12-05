@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.24.0...mbx-cache-rustc-v0.24.1) - 2026-12-05
+
+### Fixed
+
+- *(rustc)* rebuild crates when the Apple deployment target changes ([#1089](https://github.com/jdx/mr-boxington/pull/1089))
+
 ## [0.24.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.23.0...mbx-cache-rustc-v0.24.0) - 2026-12-04
 
 ### Added
