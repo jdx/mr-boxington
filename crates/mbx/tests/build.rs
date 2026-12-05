@@ -8555,6 +8555,74 @@ mod target_views {
         }
     }
 
+    /// mbx hands some commands to Cargo as they are, `cargo run` with a
+    /// `--config` among them. They build without the cache, into a target
+    /// directory an earlier build through the cache left launchers in.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_handed_to_cargo_runs_build_scripts_restored_without_their_pinned_mbx() {
+        let store = tempfile::tempdir().unwrap();
+        let cargo_home = tempfile::tempdir().unwrap();
+        let repository = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let project = tempfile::Builder::new()
+            .prefix("m")
+            .tempdir_in("/tmp")
+            .unwrap();
+        write_seeded_dependency(repository.path());
+        write_git_dependent_project(project.path(), repository.path());
+        std::fs::write(
+            project.path().join("src/main.rs"),
+            "fn main() {\n    println!(\"flavor: {}\", app::flavor());\n}\n",
+        )
+        .unwrap();
+        let home = cargo_home.path().to_str().unwrap();
+        let status = Command::new(cargo())
+            .current_dir(project.path())
+            .args(["generate-lockfile"])
+            .env("CARGO_HOME", home)
+            .status()
+            .expect("cargo should run");
+        assert!(status.success(), "the fixture should resolve");
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join("saved.json"),
+            &[("MBX_TARGET_VIEWS", "0"), ("CARGO_HOME", home)],
+        );
+        let profile = project.path().join("target/debug");
+        std::fs::remove_dir_all(profile.join(".mbx-build-script-shims"))
+            .expect("the build should pin the mbx its build-script launchers exec");
+        let _ = std::fs::remove_file(profile.join(".mbx-launcher-root"));
+
+        let output = isolated_cargo_command(
+            mbx_command(),
+            project.path(),
+            store.path(),
+            &reports.path().join("run.json"),
+            &["run", "--offline", "--config", "term.quiet=true"],
+            &[
+                ("MBX_TARGET_VIEWS", "0"),
+                ("CARGO_HOME", home),
+                ("SEEDED_FLAVOR", "spicy"),
+            ],
+        )
+        .output()
+        .expect("mbx should run");
+
+        assert!(
+            output.status.success(),
+            "the run failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "flavor: spicy",
+            "the build script should have run again"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_new_checkouts_first_check_starts_with_another_checkouts_check_units() {

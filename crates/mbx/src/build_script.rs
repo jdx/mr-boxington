@@ -329,10 +329,21 @@ pub(crate) fn retarget_launcher(
 /// script mbx never replaced.
 #[cfg(unix)]
 pub(crate) fn pinned_identity(path: &Path) -> Option<String> {
-    if std::fs::metadata(path).ok()?.len() > 4096 {
-        return None;
+    read_pinned_identity(path).ok().flatten()
+}
+
+/// As [`pinned_identity`], with a file that could not be read told apart from
+/// one that is not a launcher.
+#[cfg(unix)]
+pub(crate) fn read_pinned_identity(path: &Path) -> std::io::Result<Option<String>> {
+    if std::fs::metadata(path)?.len() > 4096 {
+        return Ok(None);
     }
-    launcher_identity(&std::fs::read_to_string(path).ok()?).map(str::to_owned)
+    let content = std::fs::read(path)?;
+    Ok(std::str::from_utf8(&content)
+        .ok()
+        .and_then(launcher_identity)
+        .map(str::to_owned))
 }
 
 #[cfg(unix)]

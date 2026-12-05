@@ -493,9 +493,10 @@ pub(crate) fn repair_launchers(profile: &Path, wait: bool) {
 /// deeper is listed, so what a build script wrote to its `OUT_DIR` is never
 /// walked.
 ///
-/// Returned with them is the first directory that could not be listed, which
-/// may hold launchers this did not find. One that is not there holds none:
-/// only one of the two layouts has an `out` at the second level.
+/// Returned with them is the first directory that could not be listed or
+/// build script that could not be read, either of which may be a launcher
+/// this did not find. A directory that is not there holds none: only one of
+/// the two layouts has an `out` at the second level.
 #[cfg(unix)]
 fn launchers(build: &Path) -> (Vec<(PathBuf, usize)>, Option<std::io::Error>) {
     struct Search {
@@ -503,13 +504,13 @@ fn launchers(build: &Path) -> (Vec<(PathBuf, usize)>, Option<std::io::Error>) {
         unread: Option<std::io::Error>,
     }
     impl Search {
-        fn unread(&mut self, directory: &Path, error: std::io::Error) {
+        fn unread(&mut self, path: &Path, error: std::io::Error) {
             use std::io::ErrorKind::{NotADirectory, NotFound};
             if !matches!(error.kind(), NotFound | NotADirectory) {
                 self.unread.get_or_insert_with(|| {
                     std::io::Error::new(
                         error.kind(),
-                        format!("could not list {}: {error}", directory.display()),
+                        format!("could not read {}: {error}", path.display()),
                     )
                 });
             }
@@ -542,8 +543,11 @@ fn launchers(build: &Path) -> (Vec<(PathBuf, usize)>, Option<std::io::Error>) {
                     && entry.file_name().to_str().is_some_and(is_launcher_name)
                 {
                     let path = entry.path();
-                    if crate::build_script::pinned_identity(&path).is_some() {
-                        self.found.push((path, depth));
+                    match crate::build_script::read_pinned_identity(&path) {
+                        Ok(Some(_)) => self.found.push((path, depth)),
+                        // A compiled build script mbx never replaced.
+                        Ok(None) => {}
+                        Err(error) => self.unread(&path, error),
                     }
                 }
             }

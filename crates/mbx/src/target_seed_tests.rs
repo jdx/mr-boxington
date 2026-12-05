@@ -550,6 +550,44 @@ fn a_unit_that_cannot_be_listed_leaves_the_profile_to_be_repaired_again() {
     assert!(marker.exists());
 }
 
+/// A build script that cannot be read may be a launcher, so it holds the
+/// record back as an unlisted directory does.
+#[cfg(unix)]
+#[test]
+fn a_build_script_that_cannot_be_read_leaves_the_profile_to_be_repaired_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let target = tempfile::tempdir().unwrap();
+    let profile = target.path().join("debug");
+    launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
+    let closed = shebang_launcher(&profile, "libc-fedcba9876543210", &profile, "89ef4567");
+    let marker = profile.join(LAUNCHER_ROOT_MARKER);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read(&closed).is_ok();
+
+    repair_launchers(&profile, true);
+    let (read, recorded) = (pinned_len(&profile, "0123abcd"), marker.exists());
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        eprintln!("skipped: this user can read a file with no permissions");
+        return;
+    }
+
+    assert_eq!(
+        read,
+        running_len(),
+        "a launcher that was read should still be repaired"
+    );
+    assert!(
+        !recorded,
+        "a profile with an unread build script is not known to be repaired"
+    );
+
+    repair_launchers(&profile, true);
+
+    assert_eq!(pinned_len(&profile, "89ef4567"), running_len());
+    assert!(marker.exists());
+}
+
 /// Every directory below a target directory is looked at, so one that holds
 /// no launcher has to come through untouched: a profile built without mbx, or
 /// with build-script caching off, and whatever else has a `build` in it.

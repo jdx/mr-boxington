@@ -135,6 +135,10 @@ fn cargo_with_settings_bypass_log_and_roots(
         let _leases = roots
             .as_ref()
             .map(|roots| passthrough_leases(config, roots));
+        #[cfg(unix)]
+        if let Some(roots) = &roots {
+            repair_launchers_for_plain_launch(roots, arguments);
+        }
         return super::launch::plain_launch(&cargo, arguments, rustc.as_deref());
     }
     let os_arguments = arguments
@@ -299,6 +303,8 @@ fn cargo_with_settings_bypass_log_and_roots(
             require_local_build_dir(build_dir)?;
         }
         let (view_lease, _plain_lease) = passthrough_leases(config, &roots);
+        #[cfg(unix)]
+        repair_launchers_for_plain_launch(&roots, arguments);
         // `arguments` carries any install scratch directory checked above.
         let outcome = super::launch::plain_launch(&cargo, arguments, rustc.as_deref());
         if view_lease.is_some() {
@@ -1118,6 +1124,19 @@ pub(super) fn build_dir_named_in(arguments: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Repair the build-script launchers a command handed to Cargo as it is may
+/// run. It builds without the cache, but into a directory where an earlier
+/// build through the cache can have left launchers, and Cargo runs those
+/// whoever started it. They are in the build directory when Cargo keeps one
+/// apart from the target directory.
+#[cfg(unix)]
+fn repair_launchers_for_plain_launch(roots: &Roots, arguments: &[String]) {
+    crate::target_seed::repair_all_launchers(
+        roots.build_dir.as_deref().unwrap_or(&roots.target_dir),
+        &crate::target_seed::profile_directories(arguments),
+    );
 }
 
 /// Place the editor's explicit target inside the checkout's managed view.
