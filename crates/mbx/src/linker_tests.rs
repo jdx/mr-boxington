@@ -793,3 +793,74 @@ fn relative_linker_searches_key_the_identity_by_working_directory() {
         )))
     );
 }
+
+/// Finding the MSVC toolset costs a `vswhere.exe` process, and every wrapper
+/// that links needs the answer. Once one process of a build has it, no other
+/// may start the installer again.
+#[test]
+fn a_recorded_tools_directory_is_not_asked_for_again() {
+    let recorded = absolute_tools_dir();
+
+    let tools = tools_dir_asked_once(
+        || Some(recorded.clone()),
+        || panic!("the installer was asked although the build knew the answer"),
+        |_| panic!("an answer the build already holds was recorded again"),
+    );
+
+    assert_eq!(tools, Some(recorded));
+}
+
+#[test]
+fn the_installers_answer_is_left_for_the_next_process() {
+    let found = absolute_tools_dir();
+    let asked = std::cell::Cell::new(0);
+    let left = std::cell::RefCell::new(None);
+
+    let tools = tools_dir_asked_once(
+        || None,
+        || {
+            asked.set(asked.get() + 1);
+            Some(found.clone())
+        },
+        |tools| *left.borrow_mut() = Some(tools.to_path_buf()),
+    );
+
+    assert_eq!(tools.as_ref(), Some(&found));
+    assert_eq!(asked.get(), 1);
+    assert_eq!(left.into_inner(), Some(found));
+}
+
+/// A machine without the installer, or one whose answer could not be read,
+/// must not leave anything behind for other processes to trust.
+#[test]
+fn a_failed_installer_lookup_records_nothing() {
+    let tools = tools_dir_asked_once(
+        || None,
+        || None,
+        |_| panic!("a lookup that found nothing was recorded"),
+    );
+
+    assert_eq!(tools, None);
+}
+
+/// The recorded answer is searched for `link.exe`, so only an absolute
+/// directory is accepted back from the agent.
+#[test]
+fn only_an_absolute_recorded_tools_directory_is_used() {
+    let absolute = absolute_tools_dir();
+    assert_eq!(
+        recorded_tools_dir(absolute.to_str().unwrap().as_bytes()),
+        Some(absolute)
+    );
+    assert_eq!(recorded_tools_dir(b"VC/Tools/MSVC/14.44.35207"), None);
+    assert_eq!(recorded_tools_dir(b""), None);
+    assert_eq!(recorded_tools_dir(&[0xff, 0xfe]), None);
+}
+
+fn absolute_tools_dir() -> PathBuf {
+    PathBuf::from(if cfg!(windows) {
+        r"C:\VS\VC\Tools\MSVC\14.44.35207"
+    } else {
+        "/vs/VC/Tools/MSVC/14.44.35207"
+    })
+}
