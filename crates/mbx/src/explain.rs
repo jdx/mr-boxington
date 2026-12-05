@@ -279,25 +279,21 @@ fn display_last(session: &RecordedSession, baselines: &Baselines) {
         crate::session::note("  raise MBX_EVENTS_MAX_SIZE and build again to record all of it");
     }
 
-    // The lookups match the C adapter's. A header search variable is named
-    // only while its value is one the adapter bypasses on, and an MSVC
+    // The lookups match the C adapter's. A header search variable counts as
+    // set only while its value is one the adapter bypasses on, and an MSVC
     // variable only while the adapter can decode it.
     let mut names = mbx_cache_cc::BYPASS_ENVIRONMENT.to_vec();
     if cfg!(windows) {
         names.extend(mbx_cache_cc::MSVC_BYPASS_ENVIRONMENT);
     }
-    names.extend(
-        mbx_cache_cc::SEARCH_PATH_ENVIRONMENT
-            .iter()
-            .copied()
-            .filter(|name| {
-                std::env::var_os(name)
-                    .is_some_and(|value| mbx_cache_cc::unmodeled_search_path(&value))
-            }),
-    );
+    names.extend(mbx_cache_cc::SEARCH_PATH_ENVIRONMENT);
     for line in bypass_hints(&counts, &names, |name| {
         std::env::var_os(name).is_some_and(|value| {
-            value.to_str().is_some() || !mbx_cache_cc::MSVC_BYPASS_ENVIRONMENT.contains(&name)
+            if mbx_cache_cc::SEARCH_PATH_ENVIRONMENT.contains(&name) {
+                mbx_cache_cc::unmodeled_search_path(&value)
+            } else {
+                value.to_str().is_some() || !mbx_cache_cc::MSVC_BYPASS_ENVIRONMENT.contains(&name)
+            }
         })
     }) {
         crate::session::note(&line);
@@ -364,7 +360,8 @@ fn display_last(session: &RecordedSession, baselines: &Baselines) {
 /// local paths, so the results line says that a compilation was bypassed but
 /// not which option or variable did it. `is_set` answers for the current
 /// environment, which is the best guide to the recorded build's when the same
-/// shell runs both.
+/// shell runs both. For a header search variable it answers whether the value
+/// is one the adapter bypasses on, since most values of those are cacheable.
 fn bypass_hints(
     counts: &BTreeMap<&str, u64>,
     names: &[&str],
@@ -394,9 +391,12 @@ fn bypass_hints(
         );
     }
     if counts.contains_key("cc-unsupported-environment") {
+        let is_search_path = |name: &str| mbx_cache_cc::SEARCH_PATH_ENVIRONMENT.contains(&name);
         let label = |name: &str| {
             if mbx_cache_cc::MSVC_BYPASS_ENVIRONMENT.contains(&name) {
                 format!("{name} (MSVC)")
+            } else if is_search_path(name) {
+                format!("{name} (lists a directory through `..`, or is not UTF-8)")
             } else {
                 name.to_string()
             }
@@ -408,10 +408,21 @@ fn bypass_hints(
             .map(label)
             .collect();
         lines.push(if set.is_empty() {
-            format!(
-                "  cc-unsupported-environment: the C compiler ran with one of {} set, and none is set in this environment; the recorded build had a different one",
-                names.iter().copied().map(label).collect::<Vec<_>>().join(", ")
-            )
+            // The recorded build may have had a variable this environment
+            // lacks, so the list is every one that can do it.
+            let (search, plain): (Vec<_>, Vec<_>) =
+                names.iter().copied().partition(|name| is_search_path(name));
+            let plain = plain.into_iter().map(label).collect::<Vec<_>>().join(", ");
+            if search.is_empty() {
+                format!(
+                    "  cc-unsupported-environment: the C compiler ran with one of {plain} set, and none is set in this environment; the recorded build had a different one"
+                )
+            } else {
+                format!(
+                    "  cc-unsupported-environment: the C compiler ran with one of {plain} set, or with one of {} listing a directory through `..` or not UTF-8, and none is set that way in this environment; the recorded build had a different one",
+                    search.join(", ")
+                )
+            }
         } else {
             format!(
                 "  cc-unsupported-environment: set in this environment, and each makes C compiles uncacheable: {}",
@@ -907,6 +918,29 @@ mod tests {
         let lines = bypass_hints(&counts, NAMES, |name| name == "LIBRARY_PATH");
         assert!(lines[1].contains("none is set"), "{lines:?}");
         assert!(lines[1].contains("COMPILER_PATH"), "{lines:?}");
+    }
+
+    /// A header search variable bypasses only for some values, so the build
+    /// that was recorded may have had one this environment no longer has.
+    #[test]
+    fn last_build_keeps_the_search_path_variables_among_the_possible_causes() {
+        let counts = BTreeMap::from([("cc-unsupported-environment", 1)]);
+        let names = ["COMPILER_PATH", "CPATH", "C_INCLUDE_PATH"];
+        let lines = bypass_hints(&counts, &names, |_| false);
+        assert!(
+            lines[1].contains(
+                "one of COMPILER_PATH set, or with one of CPATH, C_INCLUDE_PATH listing a directory through `..`"
+            ),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains("none is set that way"), "{lines:?}");
+
+        let lines = bypass_hints(&counts, &names, |name| name == "CPATH");
+        assert!(
+            lines[1]
+                .ends_with("uncacheable: CPATH (lists a directory through `..`, or is not UTF-8)"),
+            "{lines:?}"
+        );
     }
 
     #[test]

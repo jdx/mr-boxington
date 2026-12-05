@@ -146,7 +146,8 @@ system include directories is reported as `cc-unmapped-absolute-path`, as the
 same directory given with `-I` is. One reached through `..`, such as
 `vendor/../include`, is reported as `cc-unsupported-environment`, and so is a
 value that is not UTF-8; `explain --last` lists the variable while its value
-is one of these.
+is one of these, and names all four as possible causes when nothing in the
+current environment accounts for the bypass.
 
 `mbx explain` also reports cacheability problems that prevent a compilation
 from reaching mbx at all. If `CC`, `CXX`, `HOST_CC`, or `HOST_CXX` was already
