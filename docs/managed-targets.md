@@ -296,7 +296,9 @@ each question. With the record in place it reads another checkout's answers
 instead. Cargo checks the record against the compiler it is about to run and
 files each answer under the probe's arguments, so a record from a checkout on
 another toolchain or with other flags is ignored, and Cargo asks rustc as
-before. mbx takes the record from the checkout the units came from when that
+before. Only the answers of probes that succeeded are copied: Cargo repeats a
+recorded failure without asking again, so a probe that failed in the other
+checkout is asked afresh here. mbx takes the record from the checkout the units came from when that
 checkout has one, and otherwise from the most recently used managed target
 that does. This does not depend on the Cargo version.
 

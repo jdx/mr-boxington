@@ -234,6 +234,11 @@ const COMPILER_RECORD: &str = ".rustc_info.json";
 /// or with other flags, is one Cargo discards or adds to, exactly as it would
 /// in a single target directory that both had built into.
 ///
+/// Only the answers of probes that succeeded are copied. Cargo replays a
+/// recorded failure without asking rustc again, and a probe that failed once
+/// in another checkout, for a reason that has since passed, would then fail
+/// in every checkout started from it.
+///
 /// The directory is `lane` below `view`, and it is never created here: Cargo
 /// tags a target directory only when it is the one to create it.
 pub(crate) fn seed_compiler_record(view: &Path, lane: &Path, donors: &[Donor]) -> bool {
@@ -250,10 +255,14 @@ pub(crate) fn seed_compiler_record(view: &Path, lane: &Path, donors: &[Donor]) -
     ));
     for donor in donors {
         let source = donor.directory.join(lane).join(COMPILER_RECORD);
-        if !source.is_file() {
+        let Some(record) = std::fs::read(&source)
+            .ok()
+            .and_then(|record| successful_probes(&record))
+        else {
             continue;
-        }
-        match std::fs::copy(&source, &staging).and_then(|_| std::fs::rename(&staging, &destination))
+        };
+        match std::fs::write(&staging, record)
+            .and_then(|()| std::fs::rename(&staging, &destination))
         {
             Ok(()) => return true,
             Err(error) => {
@@ -266,6 +275,28 @@ pub(crate) fn seed_compiler_record(view: &Path, lane: &Path, donors: &[Donor]) -
         }
     }
     false
+}
+
+/// Cargo's compiler record with only the probes that succeeded, or nothing
+/// when it is not such a record or none of its probes did.
+fn successful_probes(record: &[u8]) -> Option<Vec<u8>> {
+    let succeeded = |value: &serde_json::Value| value.as_bool() == Some(true);
+    let mut record: serde_json::Value = serde_json::from_slice(record).ok()?;
+    let fields = record.as_object_mut()?;
+    let outputs = fields.get_mut("outputs")?.as_object_mut()?;
+    outputs.retain(|_, output| output.get("success").is_some_and(succeeded));
+    if outputs.is_empty() {
+        return None;
+    }
+    // Cargo leaves this map empty today; an outcome in it is held to the
+    // same rule.
+    if let Some(successes) = fields
+        .get_mut("successes")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        successes.retain(|_, success| succeeded(success));
+    }
+    serde_json::to_vec(&record).ok()
 }
 
 /// What seeding one profile directory from one donor came to.
