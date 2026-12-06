@@ -184,6 +184,29 @@ fn a_live_stream_is_told_apart_from_a_finished_and_an_abandoned_one() {
 }
 
 #[test]
+fn probing_a_live_stream_does_not_rewrite_its_lock_file() {
+    let store = tempfile::tempdir().unwrap();
+    let writer =
+        EventWriter::with_limit(store.path(), Some(crate::config::DEFAULT_EVENTS_MAX_SIZE));
+    writer.started(Path::new("/workspace"), &["build".into()], None);
+    let id = writer.id().to_string();
+    let lock = store.path().join(SESSIONS_DIR).join(format!("{id}.lock"));
+    for _ in 0..3 {
+        assert!(super::locked(&lock));
+    }
+    // The writer's own unlock rewrites the file once; probing must not.
+    drop(writer);
+    let before = std::fs::metadata(&lock).unwrap().modified().unwrap();
+    for _ in 0..3 {
+        assert!(!super::locked(&lock));
+    }
+    assert_eq!(
+        std::fs::metadata(&lock).unwrap().modified().unwrap(),
+        before
+    );
+}
+
+#[test]
 fn a_stream_stops_growing_at_its_cap_but_still_reports_its_totals() {
     let store = tempfile::tempdir().unwrap();
     // A cap of one byte: the first row reaches it, so every later row is

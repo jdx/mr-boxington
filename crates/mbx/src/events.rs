@@ -578,18 +578,21 @@ impl SessionTail {
 /// gone, whether it finished or was killed, because the OS releases the lock
 /// either way. Nothing waits on this lock, so a probe never blocks a build.
 fn locked(lock: &Path) -> bool {
-    match mbx_cache_core::open_shared_lock(lock) {
-        Ok(mut lock) => match lock.try_lock() {
-            // Taking it means nobody else had it. Released again at once: this
-            // is a probe, not a claim.
-            Ok(true) => {
-                let _ = lock.unlock();
-                false
-            }
-            Ok(false) => true,
-            Err(_) => false,
-        },
-        Err(_) => false,
+    // Probe with the standard library's lock rather than `fslock`: `fslock`
+    // truncates the file whenever it unlocks, and on Windows that is a
+    // `SetEndOfFile` request on every probe, which the dashboard repeats for
+    // every unfinished session several times a second. The probe also has no
+    // reason to create a missing lock file, and read access is enough to lock.
+    use std::fs::TryLockError;
+    let Ok(file) = File::open(lock) else {
+        return false;
+    };
+    match file.try_lock() {
+        // Taking it means nobody else had it. It is released when `file`
+        // closes: this is a probe, not a claim.
+        Ok(()) => false,
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(_)) => false,
     }
 }
 
