@@ -19,8 +19,9 @@ use crate::materialize::{
 use crate::session;
 use eyre::{Context, Result, bail};
 use mbx_cache_cc::{
-    CcAction, CcActionContext, CcBypassReason, CcCompilerFamily, CcCompilerIdentity, CcDepfile,
-    CcDiscoveredInputs, CcInputPrediction, CcInvocation, CcLanguage, environment_inputs_for,
+    BYPASS_ENVIRONMENT, CcAction, CcActionContext, CcBypassReason, CcCompilerFamily,
+    CcCompilerIdentity, CcDepfile, CcDiscoveredInputs, CcInputPrediction, CcInvocation, CcLanguage,
+    SEARCH_PATH_ENVIRONMENT, environment_inputs_for, environment_search_directories,
     is_system_path, manifest_snapshot,
 };
 use mbx_cache_core::{
@@ -71,6 +72,9 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // one it needs; the caller's is written by the shim once the files this
     // compilation read are known.
     let compiler_arguments = invocation.compiler_arguments(arguments);
+    if let Some(name) = undecodable_environment(|name| std::env::var_os(name)) {
+        return Err(CcBypassReason::UnsupportedEnvironment(name.into()).into());
+    }
     let mut environment = environment_inputs_for(
         |name| std::env::var(name).ok(),
         invocation.sysroot(),
@@ -297,7 +301,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // Taken before the compiler runs: the manifest that lands in the key is
     // computed afterwards, and comparing the two is what stops a header that
     // appeared mid-compile from being recorded as one the compiler had seen.
-    let searchable = searchable_directories(&invocation, &working_dir);
+    let searchable = searchable_directories(&invocation, &context);
     let before = crate::phase_timing::measure("include_scan", || manifest_snapshot(&searchable));
     // The machine-wide permit is taken after every chance to hit the cache,
     // and the timer starts afterwards: time spent waiting for the machine is
@@ -400,6 +404,18 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
         }
     }
     Ok(exit_code(output.status))
+}
+
+/// The first variable the driver acts on whose value is not UTF-8.
+///
+/// Such a value reads as unset where the environment is keyed, and the driver
+/// would still search the directories it names.
+fn undecodable_environment(lookup: impl Fn(&str) -> Option<OsString>) -> Option<&'static str> {
+    BYPASS_ENVIRONMENT
+        .iter()
+        .chain(SEARCH_PATH_ENVIRONMENT)
+        .copied()
+        .find(|name| lookup(name).is_some_and(|value| value.to_str().is_none()))
 }
 
 /// Digest the inputs the compiler reported, build the key, and store the
@@ -802,15 +818,23 @@ fn discover(
 /// compiler runs.
 ///
 /// The include search path and the source's own directory are named on the
-/// command line, so they can be snapshotted up front. A directory reached only
-/// through a header that includes its neighbour is not known until the
-/// dependency list names it, and is covered by the digests of the files that
-/// were actually read.
-fn searchable_directories(invocation: &CcInvocation, working_dir: &Path) -> BTreeSet<PathBuf> {
+/// command line or by a search-path variable such as `CPATH`, so they can be
+/// snapshotted up front. A directory reached only through a header that
+/// includes its neighbour is not known until the dependency list names it,
+/// and is covered by the digests of the files that were actually read.
+fn searchable_directories(
+    invocation: &CcInvocation,
+    context: &CcActionContext,
+) -> BTreeSet<PathBuf> {
+    let working_dir = &context.working_dir;
     invocation
         .include_dirs()
         .iter()
         .map(|directory| absolute(directory, working_dir))
+        .chain(environment_search_directories(
+            &context.environment,
+            working_dir,
+        ))
         .chain(
             invocation
                 .source()
@@ -843,11 +867,12 @@ fn verify_search_path_unchanged(
 /// Directories whose contents could change which file a future include
 /// resolves to.
 ///
-/// Every search directory named on the command line qualifies, and so does the
-/// directory each discovered header actually came from -- a quoted include
-/// searches the includer's own directory, which never appears in argv. System
-/// roots are left out: enumerating an SDK per compile costs more than the
-/// residual risk, and anything actually read from one is digested anyway.
+/// Every search directory named on the command line or by a search-path
+/// variable such as `CPATH` qualifies, and so does the directory each
+/// discovered header actually came from -- a quoted include searches the
+/// includer's own directory, which never appears in argv. System roots are
+/// left out: enumerating an SDK per compile costs more than the residual
+/// risk, and anything actually read from one is digested anyway.
 fn manifest_directories(
     invocation: &CcInvocation,
     context: &CcActionContext,
@@ -857,6 +882,10 @@ fn manifest_directories(
         .include_dirs()
         .iter()
         .map(|directory| absolute(directory, &context.working_dir))
+        .chain(environment_search_directories(
+            &context.environment,
+            &context.working_dir,
+        ))
         .chain(
             files
                 .iter()

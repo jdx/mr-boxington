@@ -113,8 +113,8 @@ the explanation.
 Actionable bypasses carry their remediation with the reason that produced
 them, and `mbx explain` prints it in place of the category's general guidance.
 For example, links rejected because of `split-debuginfo=packed` point to the
-active Cargo profile or `RUSTFLAGS`, while C compilations affected by `CPATH`
-name the environment variable to unset.
+active Cargo profile or `RUSTFLAGS`, while C compilations affected by
+`COMPILER_PATH` name the environment variable to unset.
 
 `mbx explain --last` counts each recorded bypass by cause and does not keep the
 option or variable behind it. When a recorded build has bypasses beyond Cargo's
@@ -124,11 +124,30 @@ which names them. That command explains only compilations that run, so run
 `--target-dir`, which `mbx clean` does not remove. A restored build script runs
 no C compiler, so set `MBX_BUILD_SCRIPT_EXECUTION=0` to see C compilation
 bypasses. Build-script bypasses are not part of that detail. For `cc-unsupported-environment`, `explain --last`
-also lists which of `CPATH`, `COMPILER_PATH`, `C_INCLUDE_PATH`,
-`CPLUS_INCLUDE_PATH`, `OBJC_INCLUDE_PATH`, `GCC_EXEC_PREFIX`,
-`DEPENDENCIES_OUTPUT`, and `SUNPRO_DEPENDENCIES` are set in the current
-environment, plus `CL` and `_CL_` on Windows, which only MSVC reads.
-`LIBRARY_PATH` affects only linking and does not bypass C compilations.
+also lists which of `COMPILER_PATH`, `GCC_EXEC_PREFIX`, `DEPENDENCIES_OUTPUT`,
+and `SUNPRO_DEPENDENCIES` are set in the current environment, plus `CL` and
+`_CL_` on Windows, which only MSVC reads. `LIBRARY_PATH` affects only linking
+and does not bypass C compilations.
+
+The header search variables `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`,
+and `OBJC_INCLUDE_PATH` do not bypass either. mbx treats the directories they
+list as it treats directories given with `-I`: they are part of the cache key
+in the order listed and as they are spelled, and a header that appears later
+in one of them outside the system roots is a miss. System roots such as
+`/usr/local/include` are
+[exempt from that check](/limits#shadowing-is-modeled-by-name-not-by-content),
+wherever they are named. Apple's `/usr/bin/git` and `/usr/bin/python3` set
+`CPATH=/usr/local/include` for everything they start, so a build run from a
+git hook is cached like one run from a terminal, under a key of its own.
+
+Two kinds of listed directory still bypass. One outside the workspace, the
+target directory, Cargo's and rustup's homes, your home directory and the
+system include directories is reported as `cc-unmapped-absolute-path`, as the
+same directory given with `-I` is. One reached through `..`, such as
+`vendor/../include`, is reported as `cc-unsupported-environment`, and so is a
+value that is not UTF-8; `explain --last` lists the variable while its value
+is one of these, and names all four as possible causes when nothing in the
+current environment accounts for the bypass.
 
 `mbx explain` also reports cacheability problems that prevent a compilation
 from reaching mbx at all. If `CC`, `CXX`, `HOST_CC`, or `HOST_CXX` was already

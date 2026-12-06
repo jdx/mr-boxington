@@ -63,18 +63,41 @@ pub const KEYED_ENVIRONMENT: &[&str] = &[
 
 /// Environment variables that force a bypass when set.
 ///
-/// Each one either injects search paths the argv model cannot see, redirects
-/// sub-tool resolution beneath the identity probe, or makes the driver write an
-/// output the adapter does not model.
+/// Each one either redirects sub-tool resolution beneath the identity probe or
+/// makes the driver write an output the adapter does not model.
 pub const BYPASS_ENVIRONMENT: &[&str] = &[
-    "CPATH",
     "COMPILER_PATH",
-    "CPLUS_INCLUDE_PATH",
-    "C_INCLUDE_PATH",
     "DEPENDENCIES_OUTPUT",
     "GCC_EXEC_PREFIX",
-    "OBJC_INCLUDE_PATH",
     "SUNPRO_DEPENDENCIES",
+];
+
+/// Environment variables that add header search directories.
+///
+/// GCC and Clang search every directory `CPATH` lists as if `-I` named it,
+/// after the `-I` directories on the command line, and those of the other
+/// three as if `-isystem` named them, each for its own language. A variable
+/// that is set is modeled as the directories it names: they enter the key in
+/// the order given, normalized like a search directory on the command line,
+/// and [`environment_search_directories`] hands them to the caller so they
+/// get the name manifests a command-line directory gets. Every variable
+/// counts for every language, which can only separate two keys the driver
+/// would have treated alike. An unset variable leaves the key as it was.
+///
+/// The driver also writes a directory's spelling into what it produces: the
+/// `__FILE__` of a header found there, line markers, debug information. So
+/// the key carries how each directory was spelled beside which directory it
+/// is, with a mapped root replaced by its placeholder.
+///
+/// A directory reached through `..` is a bypass. The driver lets the
+/// filesystem resolve it, and `link/../include` is not `include` when `link`
+/// is a symlink, so neither the key nor the name manifest could say which
+/// directory was searched.
+pub const SEARCH_PATH_ENVIRONMENT: &[&str] = &[
+    "CPATH",
+    "CPLUS_INCLUDE_PATH",
+    "C_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH",
 ];
 
 /// Environment variables that force a bypass when set and the compiler is MSVC.
@@ -322,7 +345,7 @@ impl CcBypassReason {
     pub fn remediation(&self) -> Option<&'static str> {
         match self {
             Self::UnsupportedEnvironment(_) => Some(
-                "Unset the reported environment variable for this build so the compiler invocation describes all of its inputs.",
+                "Unset the reported environment variable for this build so the compiler invocation describes all of its inputs. A header search variable such as CPATH only needs its directories listed without `..`.",
             ),
             Self::LocalCpuTarget(_) => Some(
                 "Replace the reported local-CPU option with an explicit architecture or CPU name.",
@@ -765,7 +788,23 @@ struct CcActionDescriptor {
     compiler: CcCompilerDescriptor,
     arguments: Vec<String>,
     environment: BTreeMap<String, Option<String>>,
+    /// The directories each set [`SEARCH_PATH_ENVIRONMENT`] variable names.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    search_path_environment: BTreeMap<String, Vec<SearchPathEntry>>,
     inputs: Vec<CcInputDescriptor>,
+}
+
+/// One directory a [`SEARCH_PATH_ENVIRONMENT`] variable names.
+#[derive(Debug, Serialize)]
+struct SearchPathEntry {
+    /// Which directory it is, normalized like a `-I` operand.
+    directory: String,
+    /// How the variable spelled it, when that is not `directory` itself: the
+    /// text as given, with a leading mapped root replaced by its placeholder.
+    /// `include`, `./include` and `include/` are one directory and three
+    /// different `__FILE__` strings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spelling: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -779,6 +818,11 @@ struct CcInvocationDescriptor {
     preprocessing: Option<PreprocessingContext>,
     compiler: CcCompilerDescriptor,
     arguments: Vec<String>,
+    /// The directories each set [`SEARCH_PATH_ENVIRONMENT`] variable names.
+    /// A prediction lists the directories whose names were read, so one
+    /// recorded under another search path would name the wrong ones.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    search_path_environment: BTreeMap<String, Vec<SearchPathEntry>>,
     required_inputs: Vec<String>,
 }
 
@@ -1417,6 +1461,13 @@ where
         }
         environment.insert((*name).to_string(), lookup(name));
     }
+    // Recorded only when set, so a build that sets none keeps the key it had.
+    for name in SEARCH_PATH_ENVIRONMENT {
+        if let Some(value) = lookup(name) {
+            modeled_search_path(name, &value)?;
+            environment.insert((*name).to_string(), Some(value));
+        }
+    }
     if family.is_msvc() {
         // INCLUDE changes header resolution without appearing in argv. The
         // toolset and SDK versions make the otherwise machine-local paths
@@ -1436,6 +1487,63 @@ where
         }
     }
     Ok(environment)
+}
+
+/// The directories a [`SEARCH_PATH_ENVIRONMENT`] value names, as the driver
+/// splits it.
+///
+/// GCC and Clang agree: an empty value adds nothing, and an empty element --
+/// a leading, trailing or doubled separator -- is the working directory.
+fn search_path_entries(value: &str) -> impl Iterator<Item = &str> {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    value
+        .split(separator)
+        .filter(move |_| !value.is_empty())
+        .map(|entry| if entry.is_empty() { "." } else { entry })
+}
+
+fn has_parent_component(entry: &str) -> bool {
+    Path::new(entry)
+        .components()
+        .any(|component| component == Component::ParentDir)
+}
+
+/// The directories `value` names, or a bypass when one is reached through
+/// `..`; see [`SEARCH_PATH_ENVIRONMENT`].
+fn modeled_search_path<'a>(name: &str, value: &'a str) -> Result<Vec<&'a str>, CcBypassReason> {
+    let entries = search_path_entries(value).collect::<Vec<_>>();
+    if entries.iter().any(|entry| has_parent_component(entry)) {
+        return Err(CcBypassReason::UnsupportedEnvironment(name.into()));
+    }
+    Ok(entries)
+}
+
+/// Whether a [`SEARCH_PATH_ENVIRONMENT`] value is one that bypasses: it is
+/// not UTF-8, or it names a directory through `..`.
+pub fn unmodeled_search_path(value: &std::ffi::OsStr) -> bool {
+    value
+        .to_str()
+        .is_none_or(|value| search_path_entries(value).any(has_parent_component))
+}
+
+/// The directories the [`SEARCH_PATH_ENVIRONMENT`] variables in `environment`
+/// add to the header search, made absolute against the compiler's working
+/// directory.
+///
+/// A header appearing in one of these can shadow one that was read, exactly
+/// as in a directory named with `-I`, so the caller manifests both alike.
+/// The paths are joined and nothing more, as a `-I` directory is, so that
+/// listing one opens the directory the driver opens.
+pub fn environment_search_directories(
+    environment: &BTreeMap<String, Option<String>>,
+    working_dir: &Path,
+) -> Vec<PathBuf> {
+    SEARCH_PATH_ENVIRONMENT
+        .iter()
+        .filter_map(|name| environment.get(*name)?.as_deref())
+        .flat_map(search_path_entries)
+        .map(|directory| working_dir.join(directory))
+        .collect()
 }
 
 struct ActionBuilder<'a> {
@@ -1532,7 +1640,16 @@ impl<'a> ActionBuilder<'a> {
             order_independent_includes: canonical_includes,
             compiler: invocation.compiler,
             arguments: invocation.arguments,
-            environment: self.context.environment.clone(),
+            // The search-path variables are keyed as the directories they
+            // name, which two checkouts can agree on; their text is not.
+            environment: self
+                .context
+                .environment
+                .iter()
+                .filter(|(name, _)| !SEARCH_PATH_ENVIRONMENT.contains(&name.as_str()))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+            search_path_environment: invocation.search_path_environment,
             inputs,
         };
         let bytes = canonical_json(&descriptor)
@@ -1578,6 +1695,61 @@ impl<'a> ActionBuilder<'a> {
                         .any(|operand| shadowable.contains(operand))
             }
         }
+    }
+
+    /// The directories each set search-path variable names, in the order the
+    /// driver searches them.
+    ///
+    /// Normalized like a `-I` operand, with the same consequence: a directory
+    /// outside every mapped and system root is a bypass. The `-I` directories
+    /// on the command line may still be keyed without their order, because
+    /// the driver searches all of these after all of those.
+    fn search_path_environment(
+        &self,
+    ) -> Result<BTreeMap<String, Vec<SearchPathEntry>>, CcBypassReason> {
+        let mut variables = BTreeMap::new();
+        for name in SEARCH_PATH_ENVIRONMENT {
+            let Some(Some(value)) = self.context.environment.get(*name) else {
+                continue;
+            };
+            let directories = modeled_search_path(name, value)?
+                .into_iter()
+                .map(|entry| {
+                    let directory = self.normalize_path(Path::new(entry))?;
+                    let spelling = Some(self.search_path_spelling(entry))
+                        .filter(|spelling| *spelling != directory);
+                    Ok(SearchPathEntry {
+                        directory,
+                        spelling,
+                    })
+                })
+                .collect::<Result<Vec<_>, CcBypassReason>>()?;
+            variables.insert((*name).to_string(), directories);
+        }
+        Ok(variables)
+    }
+
+    /// The text of one search-path entry, with a leading mapped root replaced
+    /// by its placeholder so two checkouts spell their own directory alike.
+    ///
+    /// Only a root the text itself begins with is replaced, and the rest is
+    /// kept as written, so the placeholder and the root together give back
+    /// exactly what the driver was told. Output that keeps the absolute
+    /// spelling keeps the root, which binds its action to the literal roots.
+    /// An absolute entry that reaches a root some other way, through a
+    /// symlink for one, stays as written.
+    fn search_path_spelling(&self, entry: &str) -> String {
+        if Path::new(entry).is_absolute() {
+            for mapping in &self.context.path_mappings {
+                if let Some(root) = mapping.root.to_str()
+                    && let Some(rest) = entry.strip_prefix(root)
+                    && rest.chars().next().is_none_or(std::path::is_separator)
+                {
+                    return format!("${{{}}}{rest}", mapping.placeholder);
+                }
+            }
+        }
+        entry.to_string()
     }
 
     fn include_directories(&self) -> Vec<PathBuf> {
@@ -1697,6 +1869,7 @@ impl<'a> ActionBuilder<'a> {
                 }),
             compiler: self.compiler_descriptor(),
             arguments,
+            search_path_environment: self.search_path_environment()?,
             required_inputs,
         })
     }
