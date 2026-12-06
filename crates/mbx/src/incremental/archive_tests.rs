@@ -802,3 +802,15 @@ fn unpacking_stops_at_its_limit_on_the_whole_stream() {
     assert!(error.to_string().contains("more than"), "{error}");
     assert!(!target.unit(UNIT_A).exists());
 }
+
+#[test]
+fn a_crate_directory_is_the_crate_and_its_id_with_or_without_a_name_after_it() {
+    assert!(crate_directory_of("base-1g3z3h6fauhf6", "base"));
+    // A recent nightly names the target after the id.
+    assert!(crate_directory_of("base-2bcu16303jk4e-main", "base"));
+    assert!(!crate_directory_of("base-2bcu16303jk4e-main-x", "base"));
+    assert!(!crate_directory_of("base-", "base"));
+    assert!(!crate_directory_of("base-2bcu16303jk4e-", "base"));
+    assert!(!crate_directory_of("other-2bcu16303jk4e", "base"));
+    assert!(!crate_directory_of("base", "base"));
+}
