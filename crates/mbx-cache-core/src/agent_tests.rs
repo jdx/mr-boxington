@@ -8,6 +8,62 @@ use crate::{CacheDirectoryNode, CacheFileNode};
 use std::time::Duration;
 
 #[test]
+fn overlap_timer_counts_concurrent_runs_once() {
+    let timer = OverlapTimer::default();
+    let outer = Instant::now();
+    let first = timer.start();
+    std::thread::sleep(Duration::from_millis(100));
+    let second = timer.start();
+    std::thread::sleep(Duration::from_millis(100));
+    drop(first);
+    std::thread::sleep(Duration::from_millis(100));
+    drop(second);
+    let elapsed = duration_ns(outer);
+
+    // Summing the two runs would give at least 400 ms: more than the time
+    // that passed, by the 100 ms they overlapped.
+    assert!(timer.total_ns() >= 300_000_000);
+    assert!(timer.total_ns() <= elapsed);
+}
+
+#[test]
+fn overlap_timer_reports_a_run_still_active() {
+    let timer = OverlapTimer::default();
+    let outer = Instant::now();
+    let first = timer.start();
+    let second = timer.start();
+    std::thread::sleep(Duration::from_millis(50));
+    drop(first);
+    // One run is still open, so the time so far is part of the reading.
+    let open = timer.total_ns();
+    assert!(open >= 50_000_000);
+    std::thread::sleep(Duration::from_millis(50));
+    drop(second);
+    let elapsed = duration_ns(outer);
+    // Reading did not commit the open interval, so it is counted once.
+    let total = timer.total_ns();
+    assert!(total >= 100_000_000);
+    assert!(total >= open);
+    assert!(total <= elapsed);
+    assert_eq!(timer.total_ns(), total);
+}
+
+#[test]
+fn overlap_timer_leaves_out_time_with_no_run() {
+    let timer = OverlapTimer::default();
+    let outer = Instant::now();
+    drop(timer.start());
+    std::thread::sleep(Duration::from_millis(100));
+    let run = timer.start();
+    std::thread::sleep(Duration::from_millis(50));
+    drop(run);
+    let elapsed = duration_ns(outer);
+
+    assert!(timer.total_ns() >= 50_000_000);
+    assert!(timer.total_ns() <= elapsed - 100_000_000);
+}
+
+#[test]
 fn directory_queue_counts_only_unique_unseen_nodes() {
     let shared = CacheDigest::blake3(b"shared");
     let first = CacheDigest::blake3(b"first");

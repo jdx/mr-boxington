@@ -770,12 +770,19 @@ fn valid_crate_name(name: &str) -> bool {
 }
 
 /// Whether `directory` is the incremental directory rustc gives the crate
-/// `crate_name`: `<crate>-<id>`, the id in base 36.
+/// `crate_name`: `<crate>-<id>`, the id in base 36, and on a recent nightly a
+/// further `-<name>` after it (`<crate>-<id>-main`).
 fn crate_directory_of(directory: &str, crate_name: &str) -> bool {
-    directory
+    let Some(rest) = directory
         .strip_prefix(crate_name)
         .and_then(|rest| rest.strip_prefix('-'))
-        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let plain =
+        |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    parts.next().is_some_and(plain) && parts.next().is_none_or(plain) && parts.next().is_none()
 }
 
 /// A name every supported file system stores as written: the characters rustc
