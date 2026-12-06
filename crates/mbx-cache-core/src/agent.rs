@@ -211,7 +211,7 @@ struct AtomicAgentStats {
     remote_blob_transfer_duration_ns: AtomicU64,
     local_cas_write_duration_ns: AtomicU64,
     prefetch_runs: AtomicU64,
-    prefetch_duration_ns: AtomicU64,
+    prefetch_duration: OverlapTimer,
     materialization_duration_ns: AtomicU64,
     bypasses: Mutex<BTreeMap<String, u64>>,
     avoided_compiler_duration_ns: AtomicU64,
@@ -249,6 +249,54 @@ impl<'a> AtomicDurationTimer<'a> {
 impl Drop for AtomicDurationTimer<'_> {
     fn drop(&mut self) {
         atomic_saturating_add(self.target, duration_ns(self.started));
+    }
+}
+
+/// Time during which at least one of several possibly overlapping runs was
+/// active.
+///
+/// Concurrent runs are counted once, so the total is the time a reader would
+/// have seen something running, not the sum of each run's own duration.
+#[derive(Default)]
+struct OverlapTimer {
+    /// Runs active now, and when the first of them started.
+    active: Mutex<(u32, Option<Instant>)>,
+    total_ns: AtomicU64,
+}
+
+impl OverlapTimer {
+    fn start(&self) -> OverlapTimerGuard<'_> {
+        let mut active = self.active.lock().unwrap();
+        if active.0 == 0 {
+            active.1 = Some(Instant::now());
+        }
+        active.0 += 1;
+        OverlapTimerGuard { timer: self }
+    }
+
+    /// The time counted so far, including the interval still open when a run
+    /// is active. Reading it commits nothing: the last run to end does that.
+    fn total_ns(&self) -> u64 {
+        let active = self.active.lock().unwrap();
+        let open = active.1.map_or(0, duration_ns);
+        self.total_ns.load(Ordering::Relaxed).saturating_add(open)
+    }
+}
+
+/// One active run of an [`OverlapTimer`], ended when dropped.
+struct OverlapTimerGuard<'a> {
+    timer: &'a OverlapTimer,
+}
+
+impl Drop for OverlapTimerGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.timer.active.lock().unwrap();
+        active.0 -= 1;
+        if active.0 == 0
+            && let Some(started) = active.1.take()
+        {
+            atomic_saturating_add(&self.timer.total_ns, duration_ns(started));
+        }
     }
 }
 
@@ -2287,7 +2335,7 @@ impl CacheAgent {
                 .local_cas_write_duration_ns
                 .load(Ordering::Relaxed),
             prefetch_runs: self.stats.prefetch_runs.load(Ordering::Relaxed),
-            prefetch_duration_ns: self.stats.prefetch_duration_ns.load(Ordering::Relaxed),
+            prefetch_duration_ns: self.stats.prefetch_duration.total_ns(),
             materialization_duration_ns: self
                 .stats
                 .materialization_duration_ns
