@@ -196,7 +196,15 @@ fn probing_a_live_stream_does_not_rewrite_its_lock_file() {
     }
     // The writer's own unlock rewrites the file once; probing must not.
     drop(writer);
-    let before = std::fs::metadata(&lock).unwrap().modified().unwrap();
+    // Pin the modification time well in the past, so a rewrite shows even on a
+    // filesystem with coarse timestamps.
+    let before = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&lock)
+        .unwrap()
+        .set_modified(before)
+        .unwrap();
     for _ in 0..3 {
         assert!(!super::locked(&lock));
     }
