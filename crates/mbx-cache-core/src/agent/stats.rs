@@ -143,7 +143,8 @@ pub struct AgentStats {
     pub local_cas_write_duration_ns: u64,
     /// Number of speculative prefetch runs started for task manifests.
     pub prefetch_runs: u64,
-    /// Cumulative wall time of speculative task-manifest prefetch runs.
+    /// Wall time during which at least one speculative task-manifest prefetch
+    /// run was active. Overlapping runs are counted once.
     pub prefetch_duration_ns: u64,
     /// Cumulative time spent staging or materializing and validating cached outputs.
     pub materialization_duration_ns: u64,
