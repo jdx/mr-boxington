@@ -560,6 +560,8 @@ fn icacls(path: &Path, arguments: &[&str]) -> bool {
 }
 
 /// Gives back the directories a test closed, so that they can be removed.
+/// The outer one comes first: until it may be listed again, nothing can be
+/// asked of the one inside it.
 struct Reopen(Vec<PathBuf>);
 
 impl Drop for Reopen {
@@ -579,7 +581,7 @@ fn directories_that_may_not_be_listed_or_opened() {
     std::fs::write(inner.join("lib.rs"), "").unwrap();
     // Everyone, by its well-known identifier, may list neither directory, and
     // may not ask what `inner` is. A file inside can still be opened by name.
-    let _reopen = Reopen(vec![inner.clone(), closed.clone()]);
+    let reopen = Reopen(vec![closed.clone(), inner.clone()]);
     if !icacls(&closed, &["/deny", "*S-1-1-0:(RD)"])
         || !icacls(&inner, &["/deny", "*S-1-1-0:(RD,RA,REA)"])
     {
@@ -613,6 +615,9 @@ fn directories_that_may_not_be_listed_or_opened() {
     assert_eq!(fixture.key(&closed), "${workspace}/closed");
     // And by another case, which only the plain call can settle.
     fixture.key(closed.join("INNER").join("LIB.RS"));
+    // Nothing stays behind that the fixture could not remove.
+    drop(reopen);
+    std::fs::remove_dir_all(&closed).unwrap();
 }
 
 #[test]
