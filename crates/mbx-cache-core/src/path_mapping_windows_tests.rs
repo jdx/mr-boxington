@@ -29,7 +29,7 @@ impl Fixture {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(directory.path()).unwrap();
-        let written = PathBuf::from(text(&root).strip_prefix(r"\\?\").unwrap());
+        let written = unprefixed(&root);
         let physical = written.join("physical");
         std::fs::create_dir_all(physical.join("src")).unwrap();
         std::fs::write(physical.join("src").join("lib.rs"), "").unwrap();
@@ -147,6 +147,19 @@ fn short_spelling(path: &Path) -> Option<PathBuf> {
 
 fn text(path: &Path) -> String {
     path.to_str().unwrap().to_owned()
+}
+
+/// A verbatim path as it is usually written: `C:\dir` for `\\?\C:\dir`, and
+/// `\\server\share\dir` for `\\?\UNC\server\share\dir`.
+fn unprefixed(verbatim: &Path) -> PathBuf {
+    let spelled = text(verbatim);
+    if let Some(share) = spelled.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{share}"))
+    } else if let Some(local) = spelled.strip_prefix(r"\\?\") {
+        PathBuf::from(local)
+    } else {
+        verbatim.to_path_buf()
+    }
 }
 
 #[test]
