@@ -262,6 +262,11 @@ fn cargo_with_settings_bypass_log_and_roots(
         && !incremental
         && !config.verify
         && !eager_incremental;
+    // A learned build seeds each workspace unit's state on its first
+    // compilation and stores that result. `shared_incremental = false` asks
+    // that nothing compiled with state is stored, which leaves learned reuse
+    // as it was: no state until a unit's first edit.
+    let baseline_incremental = learned_incremental && config.shared_incremental != Some(false);
     let config = &config;
 
     // Cargo's intermediate directory usually lies outside the target, where
@@ -693,6 +698,10 @@ fn cargo_with_settings_bypass_log_and_roots(
         environment.insert(
             session::PACK_INCREMENTAL_ENV.into(),
             if pack_incremental { "1" } else { "0" }.into(),
+        );
+        environment.insert(
+            session::BASELINE_INCREMENTAL_ENV.into(),
+            if baseline_incremental { "1" } else { "0" }.into(),
         );
         // Always stated, so a nested session's shims never answer an outer
         // session's request, nor this one's an inner session's.

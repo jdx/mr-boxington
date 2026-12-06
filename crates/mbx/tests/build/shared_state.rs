@@ -46,7 +46,7 @@ fn run_above(project: &Path) -> String {
 
 /// A fresh runner restoring only the store: no target directory and no
 /// private incremental state.
-fn fresh_runner(project: &Path, store: &Path) {
+pub(super) fn fresh_runner(project: &Path, store: &Path) {
     wipe_target(project);
     forget_private_state(store);
 }
@@ -844,7 +844,7 @@ fn ci_with_only_eager_incremental_set_turns_shared_incremental_on() {
 }
 
 /// A library a build script links and a binary linking it as well.
-fn write_converging_project(directory: &Path) {
+pub(super) fn write_converging_project(directory: &Path) {
     std::fs::create_dir_all(directory.join("convlib/src")).unwrap();
     std::fs::create_dir_all(directory.join("app/src")).unwrap();
     std::fs::write(
@@ -881,7 +881,7 @@ fn write_converging_project(directory: &Path) {
 }
 
 /// Every compiled `libconvlib-*` file with extension `extension`, by name.
-fn convlib_outputs(project: &Path, extension: &str) -> BTreeMap<String, Vec<u8>> {
+pub(super) fn convlib_outputs(project: &Path, extension: &str) -> BTreeMap<String, Vec<u8>> {
     let suffix = format!(".{extension}");
     find_files(&project.join("target"), |path| {
         file_name_is(path, |name| {
@@ -899,7 +899,7 @@ fn convlib_outputs(project: &Path, extension: &str) -> BTreeMap<String, Vec<u8>>
 /// Forget every prediction of `krate`'s compilations, in the task manifests
 /// and in the flight records they left, so its next build cannot look its
 /// result up first. Returns how many manifest predictions went.
-fn forget_predictions_of(store: &Path, krate: &str) -> usize {
+pub(super) fn forget_predictions_of(store: &Path, krate: &str) -> usize {
     let mut forgotten = Vec::new();
     for path in find_files(&store.join("actions/task-manifests/v1"), |path| {
         path.extension()
@@ -942,7 +942,7 @@ fn forget_predictions_of(store: &Path, krate: &str) -> usize {
 
 /// The `(crate_name, unit_kind, outcome)` of every compilation the latest
 /// session recorded.
-fn latest_session_actions(store: &Path) -> Vec<(String, String, String)> {
+pub(super) fn latest_session_actions(store: &Path) -> Vec<(String, String, String)> {
     let mut streams = find_files(&store.join("actions/sessions/v1"), |path| {
         path.extension()
             .is_some_and(|extension| extension == "jsonl")

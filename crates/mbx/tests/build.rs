@@ -65,6 +65,8 @@ impl Drop for BuildChildGuard {
     }
 }
 
+#[path = "build/baseline_state.rs"]
+mod baseline_state;
 #[cfg(unix)]
 #[path = "build/restored_binaries.rs"]
 mod restored_binaries;

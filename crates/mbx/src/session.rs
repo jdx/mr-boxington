@@ -115,6 +115,9 @@ pub(crate) const SHARED_INCREMENTAL_ENV: &str = "MBX_SESSION_SHARED_INCREMENTAL"
 /// `0` when shared incremental state is fetched but never packed; see
 /// [`incremental_state_packing_requested`].
 pub(crate) const PACK_INCREMENTAL_ENV: &str = "MBX_SESSION_PACK_INCREMENTAL";
+/// `1` when a workspace unit keeps rustc state from its first compilation and
+/// that result is stored; see [`baseline_incremental_requested`].
+pub(crate) const BASELINE_INCREMENTAL_ENV: &str = "MBX_SESSION_BASELINE_INCREMENTAL";
 /// A file the first rustc-wrapper call of a build writes its compiler's sysroot
 /// to, when the session warming the compiler could not tell which toolchain
 /// Cargo would use; empty when the session wants no answer. See
@@ -2698,6 +2701,15 @@ pub(crate) fn eager_incremental_requested() -> bool {
 /// meaningful in eager mode.
 pub(crate) fn shared_incremental_requested() -> bool {
     std::env::var_os(SHARED_INCREMENTAL_ENV).is_some_and(|value| value == "1")
+}
+
+/// Whether a learned build compiles a workspace unit with private state from
+/// its first compilation and stores that result, so the unit's first edit
+/// finds state to start from. Nothing is packed or fetched: the stored result
+/// is the outputs alone, under the key a result compiled with state has. An
+/// edited unit stays private, as learned reuse keeps it.
+pub(crate) fn baseline_incremental_requested() -> bool {
+    std::env::var_os(BASELINE_INCREMENTAL_ENV).is_some_and(|value| value == "1")
 }
 
 /// Whether a build sharing incremental state packs the state it compiles,
