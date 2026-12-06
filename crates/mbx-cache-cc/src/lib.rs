@@ -19,7 +19,7 @@
 
 use mbx_cache_core::{
     CacheDigest, FileDigestCache, PathAliases, PathMapping, PathNormalizationError, canonical_json,
-    normalize_resolved_mapped_path_with, resolve_path_mappings,
+    normalize_resolved_mapped_path_with, resolve_path_mappings_with,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1557,12 +1557,13 @@ struct ActionBuilder<'a> {
 impl<'a> ActionBuilder<'a> {
     fn new(invocation: &'a CcInvocation, mut context: CcActionContext) -> Self {
         context.path_mappings = PathMapping::ordered(&context.path_mappings);
-        let mappings = resolve_path_mappings(&context.path_mappings);
+        let aliases = PathAliases::default();
+        let mappings = resolve_path_mappings_with(&aliases, &context.path_mappings);
         Self {
             invocation,
             context,
             mappings,
-            aliases: PathAliases::default(),
+            aliases,
         }
     }
 

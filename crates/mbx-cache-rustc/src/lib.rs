@@ -32,7 +32,7 @@ use mbx_cache_core::{
     CacheDigest, FileDigestCache, PathAliases, PathMapping as SharedPathMapping,
     PathNormalizationError, canonical_json, normalize_mapped_path as normalize_shared_path,
     normalize_resolved_mapped_path_with as normalize_resolved_shared_path_with,
-    resolve_path_mappings,
+    resolve_path_mappings_with,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2721,14 +2721,18 @@ struct ActionBuilder<'a> {
 impl<'a> ActionBuilder<'a> {
     fn new(invocation: &'a RustcInvocation, mut context: ActionContext) -> Self {
         context.path_mappings = PathMapping::ordered(&context.path_mappings);
-        let mappings = resolve_path_mappings(&shared_path_mappings(&context.path_mappings));
+        // Before the mappings, so that their roots and the inputs beneath
+        // them resolve the directories they share once.
+        let aliases = PathAliases::default();
+        let mappings =
+            resolve_path_mappings_with(&aliases, &shared_path_mappings(&context.path_mappings));
         Self {
             linker: None,
             incremental_state: None,
             invocation,
             store_root: NIX_STORE_ROOT,
             mappings,
-            aliases: PathAliases::default(),
+            aliases,
             context,
         }
     }

@@ -85,6 +85,7 @@ pub use mbx_cache_protocol::{
 pub use path_mapping::{
     PathAliases, PathMapping, PathNormalizationError, normalize_mapped_path,
     normalize_resolved_mapped_path, normalize_resolved_mapped_path_with, resolve_path_mappings,
+    resolve_path_mappings_with,
 };
 pub use reachability::{is_remote_unreachable, was_skipped_as_unreachable};
 use remote_http::HttpRemoteCache;
