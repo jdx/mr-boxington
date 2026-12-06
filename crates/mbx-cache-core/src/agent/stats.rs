@@ -144,7 +144,8 @@ pub struct AgentStats {
     /// Number of speculative prefetch runs started for task manifests.
     pub prefetch_runs: u64,
     /// Wall time during which at least one speculative task-manifest prefetch
-    /// run was active. Overlapping runs are counted once.
+    /// run was active, including a run still active when the stats were read.
+    /// Overlapping runs are counted once.
     pub prefetch_duration_ns: u64,
     /// Cumulative time spent staging or materializing and validating cached outputs.
     pub materialization_duration_ns: u64,

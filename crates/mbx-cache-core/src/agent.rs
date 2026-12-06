@@ -274,8 +274,12 @@ impl OverlapTimer {
         OverlapTimerGuard { timer: self }
     }
 
+    /// The time counted so far, including the interval still open when a run
+    /// is active. Reading it commits nothing: the last run to end does that.
     fn total_ns(&self) -> u64 {
-        self.total_ns.load(Ordering::Relaxed)
+        let active = self.active.lock().unwrap();
+        let open = active.1.map_or(0, duration_ns);
+        self.total_ns.load(Ordering::Relaxed).saturating_add(open)
     }
 }
 

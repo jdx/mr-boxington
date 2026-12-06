@@ -27,6 +27,28 @@ fn overlap_timer_counts_concurrent_runs_once() {
 }
 
 #[test]
+fn overlap_timer_reports_a_run_still_active() {
+    let timer = OverlapTimer::default();
+    let outer = Instant::now();
+    let first = timer.start();
+    let second = timer.start();
+    std::thread::sleep(Duration::from_millis(50));
+    drop(first);
+    // One run is still open, so the time so far is part of the reading.
+    let open = timer.total_ns();
+    assert!(open >= 50_000_000);
+    std::thread::sleep(Duration::from_millis(50));
+    drop(second);
+    let elapsed = duration_ns(outer);
+    // Reading did not commit the open interval, so it is counted once.
+    let total = timer.total_ns();
+    assert!(total >= 100_000_000);
+    assert!(total >= open);
+    assert!(total <= elapsed);
+    assert_eq!(timer.total_ns(), total);
+}
+
+#[test]
 fn overlap_timer_leaves_out_time_with_no_run() {
     let timer = OverlapTimer::default();
     let outer = Instant::now();
