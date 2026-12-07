@@ -13,8 +13,10 @@ use std::sync::{Arc, Mutex};
 /// charge, as on a CI runner that sets it for the whole job.
 const SHARED: [(&str, &str); 2] = [("MBX_SHARED_INCREMENTAL", "1"), ("CARGO_INCREMENTAL", "0")];
 
-/// The same builds without the mode.
-const PLAIN: [(&str, &str); 1] = [("CARGO_INCREMENTAL", "0")];
+/// The same builds with the mode off. Said outright: a local build that says
+/// nothing stores a workspace unit's first compilation under the key a result
+/// compiled with state has, see `baseline_state.rs`.
+const PLAIN: [(&str, &str); 2] = [("MBX_SHARED_INCREMENTAL", "0"), ("CARGO_INCREMENTAL", "0")];
 
 /// A library, a library above it, and a binary running both.
 fn write_shared_project(directory: &Path) {
@@ -307,8 +309,8 @@ fn shared_incremental_stores_state_with_results_and_a_hit_writes_none() {
 }
 
 /// A result carrying state is keyed apart, so neither kind of build restores
-/// the other's results, and a build without the mode keys its results as
-/// before whether the setting is unset or off.
+/// the other's results, and a build with the mode off keys its results as
+/// before.
 #[test]
 fn shared_incremental_and_plain_builds_do_not_restore_each_other() {
     let project = tempfile::tempdir().unwrap();
@@ -1096,7 +1098,7 @@ fn registry_dependencies_and_release_builds_carry_no_state() {
     generate_lockfile(project.path());
     let home = ("CARGO_HOME", dependency.path().to_str().unwrap());
     let shared = [SHARED[0], SHARED[1], home];
-    let plain = [PLAIN[0], home];
+    let plain = [PLAIN[0], PLAIN[1], home];
 
     let store = tempfile::tempdir().unwrap();
     let (seed, _) = build_with(

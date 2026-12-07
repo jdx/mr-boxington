@@ -216,8 +216,10 @@ pub(crate) struct RawConfig {
     /// and compiles from it. A hit restores the outputs only, and the state is
     /// never downloaded unless a compile needs it. State recorded at another
     /// workspace path is not used. A state that cannot be used never fails the
-    /// build. Off under `MBX_VERIFY`. This may also be set in workspace
-    /// `.mbx.toml`; the environment variable wins.
+    /// build. Off under `MBX_VERIFY`. Outside CI, `false` also keeps
+    /// `learned_incremental` from compiling a workspace crate with state the
+    /// first time, so nothing compiled with state is stored. This may also be
+    /// set in workspace `.mbx.toml`; the environment variable wins.
     #[usage(env = "MBX_SHARED_INCREMENTAL")]
     shared_incremental: Option<bool>,
     /// Read the parts of the compiler a build uses into memory in the background.
@@ -233,12 +235,14 @@ pub(crate) struct RawConfig {
     /// new record there is given at most three seconds after the build.
     #[usage(env = "MBX_COMPILER_WARM")]
     compiler_warm: Option<bool>,
-    /// Use private incremental state for crates whose sources keep changing.
+    /// Use private incremental state for workspace crates and for crates
+    /// whose sources keep changing.
     ///
-    /// A workspace crate qualifies on its first source edit; any other crate
-    /// after three consecutive misses with changed sources. A qualifying
-    /// crate's outputs, and those of crates that link them, stay out of the
-    /// shared cache. Off in CI (`CI` set to `1`, `true`, or `yes`), while
+    /// A workspace crate compiles with state the first time a checkout
+    /// compiles it, and that result is stored without the state. From its
+    /// first source edit, its outputs and those of crates that link them stay
+    /// out of the shared cache. Any other crate keeps state after three
+    /// consecutive misses with changed sources. Off in CI (`CI` set to `1`, `true`, or `yes`), while
     /// `incremental` or `eager_incremental` is in effect, and for compilations
     /// selected for verification by `MBX_VERIFY` or `verify_sample_rate`.
     /// Not used for compiles that use LTO or are optimized at any opt-level

@@ -104,10 +104,12 @@ are the bulk of a cold build.
 
 By default mbx forces `CARGO_INCREMENTAL=0`, except when it
 [defers to another `RUSTC_WRAPPER`](/incremental#cargo-incremental-mode). Instead, it gives a workspace crate
-its own learned incremental state from its first source edit, and any other
-crate after three consecutive misses with changed sources; see
-[learned incremental reuse](/incremental#learned-incremental-reuse). Those
-compilations are never published to the shared cache. See
+its own learned incremental state, and any other crate after three consecutive
+misses with changed sources; see
+[learned incremental reuse](/incremental#learned-incremental-reuse). A local
+build's first compilation of a workspace crate is published without its
+state; compilations of an edited crate are never published to the shared
+cache. See
 [Cargo incremental mode](/incremental#cargo-incremental-mode) for the trade-off
 `MBX_INCREMENTAL=1` makes.
 

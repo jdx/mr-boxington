@@ -6,9 +6,12 @@ use std::os::unix::fs::MetadataExt as _;
 
 /// Linked, with the workspace root mapped so a second checkout restores the
 /// first one's results.
-const LINKED: [(&str, &str); 2] = [
+/// Without baseline state: rustc links a unit's `.rmeta` into its incremental
+/// session, and the store copies a file that has a second name.
+const LINKED: [(&str, &str); 3] = [
     ("MBX_STORE_HARDLINK", "1"),
     ("MBX_SHARE_WORKSPACE_ROOT", "1"),
+    ("MBX_SHARED_INCREMENTAL", "0"),
 ];
 const COPIED: [(&str, &str); 1] = [("MBX_STORE_HARDLINK", "0")];
 
@@ -334,9 +337,10 @@ fn build_script_outputs(project: &Path) -> Vec<PathBuf> {
 /// Linked, with build scripts left to run: a cached build-script run replaces
 /// the compiled script with a shim and keeps a copy of it, so the compiled file
 /// Cargo would run is only in the target when the runs are not cached.
-const LINKED_WITHOUT_SCRIPT_RUNS: [(&str, &str); 3] = [
+const LINKED_WITHOUT_SCRIPT_RUNS: [(&str, &str); 4] = [
     ("MBX_STORE_HARDLINK", "1"),
     ("MBX_SHARE_WORKSPACE_ROOT", "1"),
+    ("MBX_SHARED_INCREMENTAL", "0"),
     ("MBX_BUILD_SCRIPT_EXECUTION", "0"),
 ];
 

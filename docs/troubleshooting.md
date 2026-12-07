@@ -235,7 +235,11 @@ store. `MBX_BYPASS_LOG` and `mbx explain` show what was left out.
 
 For audits across worktrees, populate and verify using the same virtual source
 root. For example, run this from each checkout's workspace root, first with
-`MBX_VERIFY=0` to populate, then with `MBX_VERIFY=1` in the other checkout:
+`MBX_VERIFY=0 MBX_SHARED_INCREMENTAL=0` to populate, then with `MBX_VERIFY=1`
+in the other checkout. `MBX_SHARED_INCREMENTAL=0` makes the populating build
+store workspace crates compiled without
+[incremental state](/incremental#state-from-the-first-build), which is what
+verification compares with:
 
 ```sh
 RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$PWD=/workspace" \

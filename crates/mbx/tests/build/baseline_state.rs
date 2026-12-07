@@ -361,6 +361,17 @@ fn a_local_baseline_carries_no_state_and_is_not_what_verification_reads() {
     assert_eq!(count(&verified, "verifications"), 0, "{verified}");
     assert_eq!(count(&verified, "divergences"), 0, "{verified}");
     assert_eq!(run_above(project.path()), "0");
+
+    // A CI runner reading what the local build stored restores it.
+    fresh_runner(project.path(), store.path());
+    let (ci, _) = build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("ci.json"),
+        &[("CI", "true")],
+    );
+    assert_eq!(count(&ci, "hits"), 3, "{ci}");
+    assert_eq!(run_above(project.path()), "0");
 }
 
 /// A baseline compiled beside a stored result for the same key differs from
