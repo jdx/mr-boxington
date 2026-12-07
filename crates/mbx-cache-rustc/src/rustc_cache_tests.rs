@@ -877,6 +877,160 @@ fn mir_encoding_flags_are_keyed() {
     }
 }
 
+/// `cargo fuzz build` compiles every crate with sanitizer-coverage passes,
+/// their LLVM options, and AddressSanitizer. Each changes the code generated,
+/// so it is keyed as text; options that name files still bypass.
+#[test]
+fn cargo_fuzz_instrumentation_flags_are_keyed() {
+    let source = [("/work/project/src.rs", "source")];
+    let digest = |extra: &[&str]| {
+        let mut argv = vec!["--crate-type=lib", "--emit=link"];
+        argv.extend_from_slice(extra);
+        argv.push("src.rs");
+        RustcInvocation::parse(&args(&argv))
+            .unwrap_or_else(|error| panic!("{extra:?}: {error}"))
+            .action(context(&source))
+            .unwrap()
+            .digest
+    };
+    // The flags cargo-fuzz 0.13 passes on Linux by default.
+    let cargo_fuzz = [
+        "-Cpasses=sancov-module",
+        "-Cllvm-args=-sanitizer-coverage-level=4",
+        "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
+        "-Cllvm-args=-sanitizer-coverage-pc-table",
+        "-Cllvm-args=-sanitizer-coverage-trace-compares",
+        "--cfg",
+        "fuzzing",
+        "-Cllvm-args=-simplifycfg-branch-fold-threshold=0",
+        "-Zsanitizer=address",
+        "-Cllvm-args=-sanitizer-coverage-stack-depth",
+        "-Ccodegen-units=1",
+    ];
+    let base = digest(&[]);
+    let fuzz = digest(&cargo_fuzz);
+    assert_ne!(base, fuzz);
+    for flag in cargo_fuzz {
+        if flag.starts_with('-') && flag != "--cfg" {
+            assert_ne!(base, digest(&[flag]), "{flag} must change the key");
+        }
+    }
+
+    assert_eq!(
+        digest(&["-Cpasses=sancov-module"]),
+        digest(&["-C", "passes=sancov-module"])
+    );
+    // rustc splits a `passes` value on whitespace, and each pass runs again.
+    assert_ne!(
+        digest(&["-Cpasses=sancov-module"]),
+        digest(&["-Cpasses=sancov-module sancov-module"])
+    );
+    assert_ne!(
+        digest(&["-Cllvm-args=-sanitizer-coverage-level=3"]),
+        digest(&["-Cllvm-args=-sanitizer-coverage-level=4"])
+    );
+    // rustc splits an `llvm-args` value on whitespace.
+    assert_ne!(
+        base,
+        digest(&["-Cllvm-args=-sanitizer-coverage-pc-table --sanitizer-coverage-trace-divs"])
+    );
+    assert_ne!(
+        digest(&["-Zsanitizer=address"]),
+        digest(&["-Zsanitizer=memory", "-Zsanitizer-memory-track-origins"])
+    );
+    assert_eq!(
+        digest(&["-Zsanitizer=address,leak"]),
+        digest(&["-Z", "sanitizer=address,leak"])
+    );
+    // Only a native link refuses a sanitizer; the library still caches.
+    assert!(
+        RustcInvocation::parse_with(
+            &args(&[
+                "--crate-type=lib",
+                "--emit=link",
+                "-Zsanitizer=address",
+                "src.rs"
+            ]),
+            ParseOptions::caching_native_links(true),
+        )
+        .is_ok()
+    );
+
+    for (flag, reason) in [
+        (
+            "-Cpasses=dot-cfg",
+            BypassReason::UnknownCodegenOption("passes=dot-cfg".into()),
+        ),
+        // Only reviewed passes are keyed; an unfamiliar one bypasses even
+        // beside an allowed one.
+        (
+            "-Cpasses=sancov-module tsan",
+            BypassReason::UnknownCodegenOption("passes=tsan".into()),
+        ),
+        (
+            "-Cpasses=function(sancov-module)",
+            BypassReason::UnknownCodegenOption("passes=function(sancov-module)".into()),
+        ),
+        (
+            "-Cllvm-args=-sanitizer-coverage-allowlist=allow.txt",
+            BypassReason::UnknownCodegenOption(
+                "llvm-args=-sanitizer-coverage-allowlist=allow.txt".into(),
+            ),
+        ),
+        (
+            "-Cllvm-args=-sanitizer-coverage-pc-table -pass-remarks-output=remarks.yaml",
+            BypassReason::UnknownCodegenOption(
+                "llvm-args=-pass-remarks-output=remarks.yaml".into(),
+            ),
+        ),
+        (
+            "-Cllvm-args=-sanitizer-coverage-level=",
+            BypassReason::UnknownCodegenOption("llvm-args=-sanitizer-coverage-level=".into()),
+        ),
+        (
+            "-Cllvm-args=-sanitizer-coverage-pc-table=maybe",
+            BypassReason::UnknownCodegenOption(
+                "llvm-args=-sanitizer-coverage-pc-table=maybe".into(),
+            ),
+        ),
+        (
+            "-Cllvm-args=sanitizer-coverage-pc-table",
+            BypassReason::UnknownCodegenOption("llvm-args=sanitizer-coverage-pc-table".into()),
+        ),
+        (
+            "-Zsanitizer",
+            BypassReason::MissingValue("-Zsanitizer".into()),
+        ),
+        (
+            "-Zsanitizer=",
+            BypassReason::MissingValue("-Zsanitizer".into()),
+        ),
+        (
+            "-Zsanitizer=address,bogus",
+            BypassReason::UnknownFlag("-Zsanitizer=address,bogus".into()),
+        ),
+        (
+            "-Zsanitizer=address,",
+            BypassReason::UnknownFlag("-Zsanitizer=address,".into()),
+        ),
+        (
+            "-Zsanitizer-memory-track-origins=3",
+            BypassReason::UnknownFlag("-Zsanitizer-memory-track-origins=3".into()),
+        ),
+        (
+            "-Zsanitizer-ignorelist=ignore.txt",
+            BypassReason::UnknownFlag("-Zsanitizer-ignorelist=ignore.txt".into()),
+        ),
+    ] {
+        assert_eq!(
+            RustcInvocation::parse(&args(&["--crate-type=lib", "--emit=link", flag, "src.rs",]))
+                .err(),
+            Some(reason),
+            "{flag} must bypass"
+        );
+    }
+}
+
 /// The archive is keyed by content like an `--extern` artifact, along both
 /// discovery paths: a rebuilt archive with the same name can never be
 /// restored against, and a prediction replays exactly the key dep-info
@@ -2869,6 +3023,12 @@ fn unportable_native_links_still_bypass() {
         (
             "-Clink-self-contained",
             BypassReason::UnportableNativeLink("link-self-contained".into()),
+        ),
+        // The sanitizer runtime comes from a sysroot the key may not cover,
+        // and macOS embeds its directory as an rpath.
+        (
+            "-Zsanitizer=address",
+            BypassReason::UnportableNativeLink("sanitizer=address".into()),
         ),
     ] {
         let arguments = args(&["--test", "--emit=dep-info,link", flag, "src/lib.rs"]);
