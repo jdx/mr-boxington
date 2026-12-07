@@ -166,6 +166,11 @@ const SUPPORTED_CODEGEN_OPTIONS: &[&str] = &[
     "unsafe-allow-abi-mismatch",
 ];
 
+/// The LLVM passes a `-Cpasses` list may name and still be keyed as text:
+/// SanitizerCoverage, which cargo-fuzz adds to every compilation. It
+/// instruments the code in place, reading and writing nothing else.
+const KEYED_LLVM_PASSES: &[&str] = &["sancov-module"];
+
 /// The sanitizers `-Zsanitizer` accepts, as rustc lists them.
 const SANITIZERS: &[&str] = &[
     "address",
@@ -2019,16 +2024,15 @@ impl<'a> Parser<'a> {
             });
             return Ok(());
         }
-        // Extra LLVM passes, such as the `sancov-module` cargo-fuzz adds.
-        // They change the code generated, not what the compilation reads, so
-        // the list is keyed verbatim and in order. The `dot-` and `view-`
-        // passes write graph files beside the output or open a viewer, which
-        // a restored output would not repeat, so those still bypass.
+        // Extra LLVM passes, run in order after rustc's own. A pass can read
+        // or write files of its own (`dot-cfg` writes a graph beside the
+        // output), so the list is keyed verbatim, in order, only when every
+        // entry is a pass known to change just the code generated.
         if name == "passes" {
             let list = value.split_once('=').map_or("", |(_, list)| list);
             if let Some(pass) = list
-                .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
-                .find(|pass| pass.starts_with("dot-") || pass.starts_with("view-"))
+                .split_whitespace()
+                .find(|pass| !KEYED_LLVM_PASSES.contains(pass))
             {
                 return Err(BypassReason::UnknownCodegenOption(format!("passes={pass}")));
             }

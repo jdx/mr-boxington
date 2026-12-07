@@ -920,10 +920,10 @@ fn cargo_fuzz_instrumentation_flags_are_keyed() {
         digest(&["-Cpasses=sancov-module"]),
         digest(&["-C", "passes=sancov-module"])
     );
-    // Passes run in the order given.
+    // rustc splits a `passes` value on whitespace, and each pass runs again.
     assert_ne!(
-        digest(&["-Cpasses=sancov-module", "-Cpasses=tsan"]),
-        digest(&["-Cpasses=tsan", "-Cpasses=sancov-module"])
+        digest(&["-Cpasses=sancov-module"]),
+        digest(&["-Cpasses=sancov-module sancov-module"])
     );
     assert_ne!(
         digest(&["-Cllvm-args=-sanitizer-coverage-level=3"]),
@@ -948,9 +948,15 @@ fn cargo_fuzz_instrumentation_flags_are_keyed() {
             "-Cpasses=dot-cfg",
             BypassReason::UnknownCodegenOption("passes=dot-cfg".into()),
         ),
+        // Only reviewed passes are keyed; an unfamiliar one bypasses even
+        // beside an allowed one.
         (
-            "-Cpasses=sancov-module function(view-cfg)",
-            BypassReason::UnknownCodegenOption("passes=view-cfg".into()),
+            "-Cpasses=sancov-module tsan",
+            BypassReason::UnknownCodegenOption("passes=tsan".into()),
+        ),
+        (
+            "-Cpasses=function(sancov-module)",
+            BypassReason::UnknownCodegenOption("passes=function(sancov-module)".into()),
         ),
         (
             "-Cllvm-args=-sanitizer-coverage-allowlist=allow.txt",
