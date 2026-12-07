@@ -413,9 +413,10 @@ for one core and, when memory scheduling is on, two default memory shares.
 On Linux, a running test gives back cores it is not using. Every second, mbx
 measures the CPU time of the test binary and every process it starts. It
 charges the test's permit for the most cores the test kept busy in any second
-of the last five, at least one, and the cores it gives up go to other builds
-and tests. When the test needs more again, its charge rises at once, up to
-what it was admitted for. The charge is bookkeeping, not a limit, so a test is
+of the last five, and the cores it gives up go to other builds and tests. A
+test that keeps no core busy, such as one waiting on a lock another test
+holds, is charged none. When the test needs more again, its charge rises at
+once, up to what it was admitted for. The charge is bookkeeping, not a limit, so a test is
 never slowed down. When it takes cores back that another build was admitted
 into, the machine is briefly busier than the pool allows. If mbx stops
 updating a lower charge, for example because it can no longer write it, the
@@ -455,13 +456,19 @@ busy host never counts toward `slow-timeout` or `terminate-after`. If the pool
 is busy, mbx says on stderr that the run is waiting and names what holds the
 pool. On Linux, the reservation follows what the run's tests hold and wait
 for. Once fewer tests are left than nextest runs at once, the cores the
-finished ones held go back to the machine after five seconds. They are not
-given back before the first test starts. When the reservation is
-smaller than the run's demand, because the pool is smaller than
+finished ones held go back to the machine after five seconds. Tests that keep
+no core busy, for example while they wait on a shared artifact another test
+builds, give their cores back too, about ten seconds after they go idle: five
+for each test's charge to fall, and five more for the run's. A build outside
+the run that holds a lock that artifact's build needs can then get the cores
+to finish. No cores are given back before the first test starts. When the
+reservation is smaller than the run's demand, because the pool is smaller than
 `--test-threads` times a test's cores, tests wait for one another's cores and
 that wait does count. Lower `--test-threads` to match. The reservation is
-released when the run ends, so another run can start only after it. Tests are
-still measured, and their history sizes later runs.
+released when the run ends, but its cores can go back sooner, so with
+`scheduler.memory = "none"` another run can start while this one is still
+running. With memory scheduling on, the reservation keeps its memory until the
+run ends. Tests are still measured, and their history sizes later runs.
 
 Inside `mbx reserve`, or anywhere `MBX_SCHED_DISABLE` is set, `cargo nextest
 run` takes no reservation of its own: the enclosing lease already pays for its

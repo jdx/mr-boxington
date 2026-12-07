@@ -456,11 +456,13 @@ impl Permit {
         self.granted_cpu
     }
 
-    /// Charge this permit for `cpu` cores from now on, at least one and never
-    /// more than it was admitted for. Its memory charge stays as admitted.
+    /// Charge this permit for `cpu` cores from now on, never more than it was
+    /// admitted for. Its memory charge stays as admitted.
     ///
     /// A running test that keeps fewer cores busy than it was admitted for
     /// gives the rest back this way, and takes them again when it needs them.
+    /// One that keeps none busy, such as a test waiting on a lock, gives back
+    /// all of them.
     /// The lease record is never rewritten: the charge goes in a file of its
     /// own, replaced whole by a rename, so a scan reads either the old charge
     /// or the new one. A charge below the grant lapses unless it is written
@@ -471,7 +473,7 @@ impl Permit {
         let granted = self
             .granted_cpu
             .ok_or_else(|| eyre::eyre!("only an admitted permit can be charged"))?;
-        let cpu = cpu.clamp(1, granted.max(1));
+        let cpu = cpu.min(granted.max(1));
         let (charge, staged) = charge_paths(&self.path)
             .ok_or_else(|| eyre::eyre!("{} is not in a pool", self.path.display()))?;
         if cpu == granted.max(1) {
@@ -4363,7 +4365,7 @@ fn apply_charge(lease: &mut Lease, charge: &Path) {
     else {
         return;
     };
-    let cpu = cpu.clamp(1, granted.max(1));
+    let cpu = cpu.min(granted.max(1));
     let memory_permits = match lease.memory_bytes {
         Some(memory) if lease.bytes_per_permit > 0 => memory.div_ceil(lease.bytes_per_permit),
         _ => 0,
