@@ -5987,7 +5987,39 @@ fn a_charged_permit_gives_cores_back_and_takes_them_again() {
 
     test.charge_cpu(0).unwrap();
     let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
-    assert!(live.iter().any(|lease| lease.cpu == Some(1)));
+    assert!(live.iter().any(|lease| lease.cpu == Some(0)));
+    drop(other);
+    assert!(
+        pool.try_admit(8, None).unwrap().is_some(),
+        "a test charged no core leaves the whole pool free"
+    );
+}
+
+#[test]
+fn tests_waiting_on_a_lock_leave_the_machine_to_the_build_they_wait_for() {
+    // A nextest run holds the whole machine and runs a test on every core.
+    // All of them wait on a lock that a build outside the run must finish
+    // before it gives up, and that build waits for a core.
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 4, 0);
+    let run = pool.reserve(Some(4), None).unwrap();
+    let slice = pool.within_reservation(dir.path().join("run"), 4, None);
+    let tests: Vec<_> = (0..4)
+        .map(|_| slice.reserve(Some(1), None).unwrap())
+        .collect();
+    assert!(pool.try_admit(1, None).unwrap().is_none());
+
+    // Idle, each test is charged no core, and the run follows their total.
+    for test in &tests {
+        test.charge_cpu(0).unwrap();
+    }
+    let demand = slice.demand().unwrap();
+    assert_eq!(demand, 0);
+    run.charge_cpu(demand).unwrap();
+    assert!(
+        pool.try_admit(1, None).unwrap().is_some(),
+        "the outside build is admitted and can release its lock"
+    );
 }
 
 #[test]
@@ -6106,7 +6138,7 @@ fn a_charge_that_cannot_be_read_counts_the_full_grant() {
     let permit = pool.reserve(Some(4), Some(1024)).unwrap();
     permit.charge_cpu(1).unwrap();
     let charge = charge_file(&permit);
-    for (written, cpu) in [("half a", 4), ("", 4), ("100", 4), ("0", 1), ("2\n", 2)] {
+    for (written, cpu) in [("half a", 4), ("", 4), ("100", 4), ("0", 0), ("2\n", 2)] {
         std::fs::write(&charge, written).unwrap();
         assert_eq!(counted(dir.path()).0, Some(cpu), "{written:?}");
     }
