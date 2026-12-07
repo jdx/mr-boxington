@@ -1903,10 +1903,10 @@ impl<'a> Parser<'a> {
                     Some(_) => Err(BypassReason::UnknownFlag(format!("-Z{option}"))),
                 };
             }
-            // Instruments the generated code. A linked output also links the
-            // sanitizer's runtime from the sysroot, which the compiler
-            // identity pins just as it pins the standard library. The
-            // ignorelist and ABI-list options name files and stay unmodeled.
+            // Instruments the generated code. A native link also links the
+            // sanitizer's runtime, which `check_native_link_is_portable`
+            // refuses to cache. The ignorelist and ABI-list options name
+            // files and stay unmodeled.
             if name == "sanitizer" {
                 return match value {
                     Some(list)
@@ -2570,6 +2570,15 @@ impl Parser<'_> {
             let Argument::Plain(value) = argument else {
                 continue;
             };
+            // A sanitizer links its runtime from the sysroot, which is not in
+            // the key when `--sysroot` names one, and on macOS rustc also
+            // embeds that runtime's absolute directory as an rpath. Libraries
+            // carry no runtime, so only the link bypasses.
+            if let Some(sanitizer) = value.strip_prefix("-Zsanitizer=") {
+                return Err(BypassReason::UnportableNativeLink(format!(
+                    "sanitizer={sanitizer}"
+                )));
+            }
             // `-g` is rustc's shorthand for debug info, and arrives as itself
             // rather than as a codegen option.
             let (name, value) = if value == "-g" {

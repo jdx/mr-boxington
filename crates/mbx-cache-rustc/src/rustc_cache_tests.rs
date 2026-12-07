@@ -942,6 +942,19 @@ fn cargo_fuzz_instrumentation_flags_are_keyed() {
         digest(&["-Zsanitizer=address,leak"]),
         digest(&["-Z", "sanitizer=address,leak"])
     );
+    // Only a native link refuses a sanitizer; the library still caches.
+    assert!(
+        RustcInvocation::parse_with(
+            &args(&[
+                "--crate-type=lib",
+                "--emit=link",
+                "-Zsanitizer=address",
+                "src.rs"
+            ]),
+            ParseOptions::caching_native_links(true),
+        )
+        .is_ok()
+    );
 
     for (flag, reason) in [
         (
@@ -3010,6 +3023,12 @@ fn unportable_native_links_still_bypass() {
         (
             "-Clink-self-contained",
             BypassReason::UnportableNativeLink("link-self-contained".into()),
+        ),
+        // The sanitizer runtime comes from a sysroot the key may not cover,
+        // and macOS embeds its directory as an rpath.
+        (
+            "-Zsanitizer=address",
+            BypassReason::UnportableNativeLink("sanitizer=address".into()),
         ),
     ] {
         let arguments = args(&["--test", "--emit=dep-info,link", flag, "src/lib.rs"]);
