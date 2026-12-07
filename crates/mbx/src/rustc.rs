@@ -365,7 +365,12 @@ pub(crate) fn compile(
     // compiles the unit, so the unit's first edit has state to start from
     // instead of compiling from scratch to create it. Every lookup and stored
     // result of such a unit is keyed as a result compiled with state is, so a
-    // plain key still only ever names one compiled without.
+    // plain key still only ever names one compiled without. The reverse does
+    // not hold and need not: a unit that ends up compiling without state, as
+    // when its state is past its budget, keeps that key, as a CI unit whose
+    // fetched state belongs to another checkout path does. A key of its own
+    // would stop it restoring what other checkouts stored, and them restoring
+    // what it stores.
     let workspace_baseline =
         baseline_enabled && !private_inputs && source_is_in_workspace(&compilation);
     let mut baseline = false;

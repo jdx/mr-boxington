@@ -23,7 +23,9 @@ first time it compiles the crate in a checkout, and stores that result in the
 shared cache like any other; see
 [State from the first build](#state-from-the-first-build). An edited crate has
 new source content, so its old shared result cannot match. mbx compiles it from
-the state it already has, and the result never enters the shared cache;
+the state it already has, or creates that state if the checkout restored the
+crate from the cache and so has none, and either way the result never enters
+the shared cache;
 [the build summary](#incremental-counts-in-the-build-summary) counts the
 compilation as `incremental`. A crate outside the workspace, such as a path
 dependency in another directory, keeps no state until three consecutive misses

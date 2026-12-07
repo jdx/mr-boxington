@@ -244,6 +244,150 @@ fn a_second_checkout_hits_a_baseline_while_the_first_one_edits() {
     assert_eq!(run_above(first.path()), "0");
 }
 
+/// A checkout that restored its workspace crates compiled nothing, so it has
+/// no state for them, but the restore recorded what their sources were. The
+/// first edit there is an edit like any other: it creates the state, and the
+/// edited crate and the units above it stay out of the store.
+#[test]
+fn the_first_edit_in_a_checkout_that_restored_its_crates_stays_private() {
+    let store = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    for checkout in [&first, &second] {
+        write_baseline_project(checkout.path());
+    }
+    build_with(
+        first.path(),
+        store.path(),
+        &reports.path().join("first.json"),
+        &LOCAL,
+    );
+    let (warm, _) = build_with(
+        second.path(),
+        store.path(),
+        &reports.path().join("second.json"),
+        &LOCAL,
+    );
+    assert_eq!(count(&warm, "hits"), 3, "{warm}");
+    assert_eq!(units_with_state(store.path(), second.path()), 0);
+    let baseline = stored_results(store.path());
+
+    edit_base(second.path(), 21);
+    let (edited, _) = build_with(
+        second.path(),
+        store.path(),
+        &reports.path().join("second-edited.json"),
+        &LOCAL,
+    );
+    assert_eq!(run_above(second.path()), "42");
+    assert_eq!(
+        compiled_incrementally(&edited),
+        3,
+        "the edited crate and both units above it stay private: {edited}"
+    );
+    assert_eq!(count(&edited, "stored_bytes"), 0, "{edited}");
+    assert_eq!(
+        stored_results(store.path()),
+        baseline,
+        "an edit in a checkout that restored its crates must not add a result to the store"
+    );
+    assert!(
+        latest_compilations(store.path())
+            .iter()
+            .all(|unit| unit.state.as_deref() == Some("cold")),
+        "there was no state to start from, so this edit creates it: {:?}",
+        latest_compilations(store.path())
+    );
+
+    edit_base(second.path(), 22);
+    let (again, _) = build_with(
+        second.path(),
+        store.path(),
+        &reports.path().join("second-edited-again.json"),
+        &LOCAL,
+    );
+    assert_eq!(run_above(second.path()), "44");
+    assert_eq!(count(&again, "stored_bytes"), 0, "{again}");
+    assert_eq!(stored_results(store.path()), baseline);
+    assert!(
+        latest_compilations(store.path())
+            .iter()
+            .all(|unit| unit.state.as_deref() == Some("existing")),
+        "{:?}",
+        latest_compilations(store.path())
+    );
+}
+
+/// State past its budget is left for the collector and the unit compiles
+/// without any. Its result is still looked up and stored under the key a
+/// result compiled with state has, the key every lookup of a workspace unit
+/// uses, so a checkout whose state is within its budget restores that result
+/// instead of compiling the unit and everything above it again.
+#[test]
+fn a_baseline_past_its_state_budget_compiles_without_state_under_the_same_key() {
+    let store = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    for checkout in [&first, &second] {
+        write_baseline_project(checkout.path());
+    }
+    build_with(
+        first.path(),
+        store.path(),
+        &reports.path().join("first.json"),
+        &LOCAL,
+    );
+    // An edit is private, so nothing in the store describes these sources.
+    edit_base(first.path(), 21);
+    let (edited, _) = build_with(
+        first.path(),
+        store.path(),
+        &reports.path().join("first-edited.json"),
+        &LOCAL,
+    );
+    assert_eq!(count(&edited, "stored_bytes"), 0, "{edited}");
+    assert_eq!(units_with_state(store.path(), first.path()), 3);
+
+    // The same sources into an empty target directory would compile from that
+    // state and be stored. With no budget left, the state is not used.
+    wipe_target(first.path());
+    let (rebuilt, _) = build_with(
+        first.path(),
+        store.path(),
+        &reports.path().join("first-over-budget.json"),
+        &[("MBX_GC_INCREMENTAL_MAX_SIZE", "0B")],
+    );
+    assert_eq!(run_above(first.path()), "42");
+    assert_eq!(compiled_incrementally(&rebuilt), 0, "{rebuilt}");
+    assert!(count(&rebuilt, "stored_bytes") > 0, "{rebuilt}");
+    assert_eq!(
+        latest_compilations(store.path()),
+        vec![
+            compiled("above", "miss", None),
+            compiled("above", "miss", None),
+            compiled("base", "miss", None),
+        ],
+        "each unit should compile without state and be stored: {rebuilt}"
+    );
+
+    edit_base(second.path(), 21);
+    let (warm, _) = build_with(
+        second.path(),
+        store.path(),
+        &reports.path().join("second.json"),
+        &LOCAL,
+    );
+    assert_eq!(
+        count(&warm, "hits"),
+        3,
+        "a checkout that would compile with state looks up the same key: {warm}"
+    );
+    assert_eq!(count(&warm, "misses"), 0, "{warm}");
+    assert_eq!(run_above(second.path()), "42");
+}
+
 /// A CI build keeps no baseline state. With shared incremental state off it
 /// compiles without state and stores under the keys a verifying build looks
 /// up; with it on, as CI has it by default, every unit packs its state under
