@@ -194,7 +194,45 @@ server rejects the token. With the example provider, set
 `MBX_REMOTE_OIDC_AUDIENCE` or the action's `oidc-audience` input to
 `https://cache.example.com`.
 
+## Client and server on one machine
+
+With filesystem storage on the same machine as its clients, an object can be on
+the disk twice: in a client's local store (`actions/cas` under its `cache_dir`)
+and under the server's `<data-dir>/blobs`. The two stores do not know about each
+other, including when `remote.url` is a loopback address. You can share their
+disk blocks, shrink the local store, or both.
+
+If both stores are on one XFS filesystem with `reflink=1`, or one Btrfs
+filesystem, [`duperemove`](https://github.com/markfasheh/duperemove) can make
+identical files share their blocks. Each store keeps its own files, and neither
+mbx nor the server needs a setting. For example, with `cache_dir` set to
+`/var/cache/mbx` and the server's data in `/var/lib/mbx-cache`:
+
+```sh
+sudo duperemove -dr --hashfile=/var/lib/mbx-dedupe.hash \
+  /var/cache/mbx/actions/cas /var/lib/mbx-cache/blobs
+```
+
+Objects stored after a run take their own space until the next one, so run it on
+a schedule. The hash file keeps later runs from reading unchanged files again.
+
+To keep fewer objects locally instead, lower
+[`gc.max_size`](/configuration#gc-max-size) on each client:
+
+```sh
+mbx settings set gc.max_size 20GiB
+```
+
+An evicted object that the server also holds is downloaded again when a build
+needs it. Keep the budget larger than what your builds use, or they download the
+same objects repeatedly. An evicted result that was never uploaded, for example
+from a [read-only shell](/remote-cache#read-and-write-policy), has to be
+compiled again.
+
 ## Operations
+
+With filesystem storage, the server never deletes blobs, and `gc.max_size` on a
+client does not limit its data directory. Watch its size.
 
 For S3 or Azure Blob storage, expire blobs with an S3 bucket lifecycle rule or
 an Azure Blob lifecycle management rule. Run a separate metadata sweep to
