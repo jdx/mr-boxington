@@ -877,6 +877,141 @@ fn mir_encoding_flags_are_keyed() {
     }
 }
 
+/// `cargo fuzz build` compiles every crate with sanitizer-coverage passes,
+/// their LLVM options, and AddressSanitizer. Each changes the code generated,
+/// so it is keyed as text; options that name files still bypass.
+#[test]
+fn cargo_fuzz_instrumentation_flags_are_keyed() {
+    let source = [("/work/project/src.rs", "source")];
+    let digest = |extra: &[&str]| {
+        let mut argv = vec!["--crate-type=lib", "--emit=link"];
+        argv.extend_from_slice(extra);
+        argv.push("src.rs");
+        RustcInvocation::parse(&args(&argv))
+            .unwrap_or_else(|error| panic!("{extra:?}: {error}"))
+            .action(context(&source))
+            .unwrap()
+            .digest
+    };
+    // The flags cargo-fuzz 0.13 passes on Linux by default.
+    let cargo_fuzz = [
+        "-Cpasses=sancov-module",
+        "-Cllvm-args=-sanitizer-coverage-level=4",
+        "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
+        "-Cllvm-args=-sanitizer-coverage-pc-table",
+        "-Cllvm-args=-sanitizer-coverage-trace-compares",
+        "--cfg",
+        "fuzzing",
+        "-Cllvm-args=-simplifycfg-branch-fold-threshold=0",
+        "-Zsanitizer=address",
+        "-Cllvm-args=-sanitizer-coverage-stack-depth",
+        "-Ccodegen-units=1",
+    ];
+    let base = digest(&[]);
+    let fuzz = digest(&cargo_fuzz);
+    assert_ne!(base, fuzz);
+    for flag in cargo_fuzz {
+        if flag.starts_with('-') && flag != "--cfg" {
+            assert_ne!(base, digest(&[flag]), "{flag} must change the key");
+        }
+    }
+
+    assert_eq!(
+        digest(&["-Cpasses=sancov-module"]),
+        digest(&["-C", "passes=sancov-module"])
+    );
+    // Passes run in the order given.
+    assert_ne!(
+        digest(&["-Cpasses=sancov-module", "-Cpasses=tsan"]),
+        digest(&["-Cpasses=tsan", "-Cpasses=sancov-module"])
+    );
+    assert_ne!(
+        digest(&["-Cllvm-args=-sanitizer-coverage-level=3"]),
+        digest(&["-Cllvm-args=-sanitizer-coverage-level=4"])
+    );
+    // rustc splits an `llvm-args` value on whitespace.
+    assert_ne!(
+        base,
+        digest(&["-Cllvm-args=-sanitizer-coverage-pc-table --sanitizer-coverage-trace-divs"])
+    );
+    assert_ne!(
+        digest(&["-Zsanitizer=address"]),
+        digest(&["-Zsanitizer=memory", "-Zsanitizer-memory-track-origins"])
+    );
+    assert_eq!(
+        digest(&["-Zsanitizer=address,leak"]),
+        digest(&["-Z", "sanitizer=address,leak"])
+    );
+
+    for (flag, reason) in [
+        (
+            "-Cpasses=dot-cfg",
+            BypassReason::UnknownCodegenOption("passes=dot-cfg".into()),
+        ),
+        (
+            "-Cpasses=sancov-module function(view-cfg)",
+            BypassReason::UnknownCodegenOption("passes=view-cfg".into()),
+        ),
+        (
+            "-Cllvm-args=-sanitizer-coverage-allowlist=allow.txt",
+            BypassReason::UnknownCodegenOption(
+                "llvm-args=-sanitizer-coverage-allowlist=allow.txt".into(),
+            ),
+        ),
+        (
+            "-Cllvm-args=-sanitizer-coverage-pc-table -pass-remarks-output=remarks.yaml",
+            BypassReason::UnknownCodegenOption(
+                "llvm-args=-pass-remarks-output=remarks.yaml".into(),
+            ),
+        ),
+        (
+            "-Cllvm-args=-sanitizer-coverage-level=",
+            BypassReason::UnknownCodegenOption("llvm-args=-sanitizer-coverage-level=".into()),
+        ),
+        (
+            "-Cllvm-args=-sanitizer-coverage-pc-table=maybe",
+            BypassReason::UnknownCodegenOption(
+                "llvm-args=-sanitizer-coverage-pc-table=maybe".into(),
+            ),
+        ),
+        (
+            "-Cllvm-args=sanitizer-coverage-pc-table",
+            BypassReason::UnknownCodegenOption("llvm-args=sanitizer-coverage-pc-table".into()),
+        ),
+        (
+            "-Zsanitizer",
+            BypassReason::MissingValue("-Zsanitizer".into()),
+        ),
+        (
+            "-Zsanitizer=",
+            BypassReason::MissingValue("-Zsanitizer".into()),
+        ),
+        (
+            "-Zsanitizer=address,bogus",
+            BypassReason::UnknownFlag("-Zsanitizer=address,bogus".into()),
+        ),
+        (
+            "-Zsanitizer=address,",
+            BypassReason::UnknownFlag("-Zsanitizer=address,".into()),
+        ),
+        (
+            "-Zsanitizer-memory-track-origins=3",
+            BypassReason::UnknownFlag("-Zsanitizer-memory-track-origins=3".into()),
+        ),
+        (
+            "-Zsanitizer-ignorelist=ignore.txt",
+            BypassReason::UnknownFlag("-Zsanitizer-ignorelist=ignore.txt".into()),
+        ),
+    ] {
+        assert_eq!(
+            RustcInvocation::parse(&args(&["--crate-type=lib", "--emit=link", flag, "src.rs",]))
+                .err(),
+            Some(reason),
+            "{flag} must bypass"
+        );
+    }
+}
+
 /// The archive is keyed by content like an `--extern` artifact, along both
 /// discovery paths: a rebuilt archive with the same name can never be
 /// restored against, and a prediction replays exactly the key dep-info

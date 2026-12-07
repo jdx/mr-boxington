@@ -166,6 +166,24 @@ const SUPPORTED_CODEGEN_OPTIONS: &[&str] = &[
     "unsafe-allow-abi-mismatch",
 ];
 
+/// The sanitizers `-Zsanitizer` accepts, as rustc lists them.
+const SANITIZERS: &[&str] = &[
+    "address",
+    "cfi",
+    "dataflow",
+    "hwaddress",
+    "kcfi",
+    "kernel-address",
+    "kernel-hwaddress",
+    "leak",
+    "memory",
+    "memtag",
+    "realtime",
+    "safestack",
+    "shadow-call-stack",
+    "thread",
+];
+
 const NATIVE_DIRECTORY_PREDICTION_PREFIX: &str = "@native-directory:";
 const MAX_PREDICTED_INPUTS: usize = 16 * 1024;
 // A compact payload is capped on the wire by the protocol. Bound its expanded
@@ -1880,6 +1898,34 @@ impl<'a> Parser<'a> {
                     Some(_) => Err(BypassReason::UnknownFlag(format!("-Z{option}"))),
                 };
             }
+            // Instruments the generated code. A linked output also links the
+            // sanitizer's runtime from the sysroot, which the compiler
+            // identity pins just as it pins the standard library. The
+            // ignorelist and ABI-list options name files and stay unmodeled.
+            if name == "sanitizer" {
+                return match value {
+                    Some(list)
+                        if !list.is_empty()
+                            && list.split(',').all(|entry| SANITIZERS.contains(&entry)) =>
+                    {
+                        self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                        Ok(())
+                    }
+                    None | Some("") => Err(BypassReason::MissingValue(format!("-Z{name}"))),
+                    Some(_) => Err(BypassReason::UnknownFlag(format!("-Z{option}"))),
+                };
+            }
+            // cargo-fuzz adds this with `--sanitizer=memory`. Without a value
+            // rustc tracks origins at level 2.
+            if name == "sanitizer-memory-track-origins" {
+                return match value {
+                    None | Some("0" | "1" | "2") => {
+                        self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                        Ok(())
+                    }
+                    Some(_) => Err(BypassReason::UnknownFlag(format!("-Z{option}"))),
+                };
+            }
             if option.starts_with("threads=") {
                 self.parsed.push(Argument::Plain(format!("-Z{option}")));
                 return Ok(());
@@ -1971,6 +2017,40 @@ impl<'a> Parser<'a> {
                 flag: "-Cprofile-use".into(),
                 path,
             });
+            return Ok(());
+        }
+        // Extra LLVM passes, such as the `sancov-module` cargo-fuzz adds.
+        // They change the code generated, not what the compilation reads, so
+        // the list is keyed verbatim and in order. The `dot-` and `view-`
+        // passes write graph files beside the output or open a viewer, which
+        // a restored output would not repeat, so those still bypass.
+        if name == "passes" {
+            let list = value.split_once('=').map_or("", |(_, list)| list);
+            if let Some(pass) = list
+                .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+                .find(|pass| pass.starts_with("dot-") || pass.starts_with("view-"))
+            {
+                return Err(BypassReason::UnknownCodegenOption(format!("passes={pass}")));
+            }
+            self.parsed
+                .push(Argument::Plain(format!("--codegen={value}")));
+            return Ok(());
+        }
+        // LLVM's own options can name files to read or write, so an
+        // `llvm-args` list is keyed as text only when every option in it is
+        // one that just tunes the code LLVM generates.
+        if name == "llvm-args" {
+            let list = value.split_once('=').map_or("", |(_, list)| list);
+            if let Some(option) = list
+                .split_whitespace()
+                .find(|option| !keyed_llvm_option(option))
+            {
+                return Err(BypassReason::UnknownCodegenOption(format!(
+                    "llvm-args={option}"
+                )));
+            }
+            self.parsed
+                .push(Argument::Plain(format!("--codegen={value}")));
             return Ok(());
         }
         if SUPPORTED_CODEGEN_OPTIONS.binary_search(&name).is_err()
@@ -2578,6 +2658,36 @@ fn apple_deployment_target_variables(triple: &str) -> &'static [&'static str] {
         "watchos" => &["WATCHOS_DEPLOYMENT_TARGET"],
         "visionos" => &["XROS_DEPLOYMENT_TARGET"],
         _ => APPLE_DEPLOYMENT_TARGETS,
+    }
+}
+
+/// Whether one option in a `-Cllvm-args` list can be keyed as text: the
+/// SanitizerCoverage and branch-folding options cargo-fuzz passes, which only
+/// change the code LLVM generates. LLVM accepts one or two leading dashes.
+/// Other SanitizerCoverage options, such as the allowlist and ignorelist,
+/// name files the key would not describe.
+fn keyed_llvm_option(option: &str) -> bool {
+    let Some(option) = option
+        .strip_prefix("--")
+        .or_else(|| option.strip_prefix('-'))
+    else {
+        return false;
+    };
+    let (name, value) = option
+        .split_once('=')
+        .map_or((option, None), |(name, value)| (name, Some(value)));
+    match name {
+        "sanitizer-coverage-level" | "simplifycfg-branch-fold-threshold" => value
+            .is_some_and(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())),
+        "sanitizer-coverage-inline-8bit-counters"
+        | "sanitizer-coverage-pc-table"
+        | "sanitizer-coverage-stack-depth"
+        | "sanitizer-coverage-trace-compares"
+        | "sanitizer-coverage-trace-divs"
+        | "sanitizer-coverage-trace-geps" => {
+            matches!(value, None | Some("true" | "false" | "1" | "0"))
+        }
+        _ => false,
     }
 }
 

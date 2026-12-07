@@ -143,12 +143,17 @@ const SUPPORTED_F_FLAGS: &[&str] = &[
     "no-exceptions",
     "no-fast-math",
     "no-finite-math-only",
+    // GCC merges identical read-only variables and still registers each with
+    // AddressSanitizer, which rustc's runtime reports as an ODR violation;
+    // cc-rs turns the merge off when it adds `-fsanitize=address`.
+    "no-ipa-icf-variables",
     "no-lto",
     "no-math-errno",
     "no-omit-frame-pointer",
     "no-plt",
     "no-reciprocal-math",
     "no-rtti",
+    "no-sanitize",
     "no-semantic-interposition",
     "no-stack-protector",
     "no-strict-aliasing",
@@ -160,6 +165,13 @@ const SUPPORTED_F_FLAGS: &[&str] = &[
     "pie",
     "reciprocal-math",
     "rtti",
+    // cc-rs adds `-fsanitize=address` when Cargo builds Rust with
+    // `-Zsanitizer=address`. Sanitizer names are not paths, and the
+    // ignorelists Clang reads by default come from its own resource
+    // directory and are listed in the dependency file. Options that name
+    // files, such as `-fsanitize-ignorelist=`, have names of their own and
+    // stay unmodeled.
+    "sanitize",
     "sanitize-undefined-strip-path-components",
     "short-enums",
     "signed-char",
