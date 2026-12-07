@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.24.0...mbx-cache-cc-v0.24.1) - 2026-12-06
+
+### Fixed
+
+- *(cc)* cache C compilations started from a git hook on macOS, where CPATH is set ([#1101](https://github.com/jdx/mr-boxington/pull/1101))
+
 ## [0.24.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.23.0...mbx-cache-cc-v0.24.0) - 2026-12-04
 
 ### Fixed

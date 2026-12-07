@@ -314,6 +314,24 @@ Restored state helps only where rustc would have reused it locally:
   `-C metadata`, which is part of the crate's identity to rustc. State saved
   for those crates before the change is not used, so they compile from scratch
   once.
+- A change that moves code to another line in one workspace crate can cost
+  the crates that call it most of their state. rustc's state records source
+  positions, including those of the generic and `async` functions a crate
+  calls in its dependencies. One line added above such a function is enough:
+  rustc uses the state but redoes much of the work for the code that calls
+  it, and for an `async` function also when only a private `async` function
+  it awaits has moved. In a small test, moving a function that is neither
+  generic nor `async` cost its callers nothing. Code added at the end of a
+  file moves nothing, and neither does a new module when its `mod` line goes
+  below the code already in that file. So a change inside one crate
+  recompiles that crate incrementally, while a change that shifts lines in a
+  crate many others call can cost those others nearly a compile from scratch.
+  In one measurement with rustc 1.100.1, one comment line added at the top of
+  a file in a utility crate made a 400,000-line `async` crate that calls it
+  take 67 s to recompile with state, against 79 s without state and about
+  11 s when the same file only gained a function at its end. Plain Cargo on
+  one machine has the same limit; rustc tracks it in
+  [rust-lang/rust#47389](https://github.com/rust-lang/rust/issues/47389).
 - The toolchain, target, profile, features, and build flags must match. A crate
   built differently is a different unit, with its own previous result.
 - Only compiles that keep state carry any: those the

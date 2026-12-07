@@ -256,7 +256,8 @@ impl CacheAgent {
             return;
         }
         self.stats.prefetch_runs.fetch_add(1, Ordering::Relaxed);
-        let _timer = AtomicDurationTimer::start(&self.stats.prefetch_duration_ns);
+        // Runs for different prefetch groups overlap; count that time once.
+        let _timer = self.stats.prefetch_duration.start();
         let actions = select_prefetch_actions(predictions);
         // One request per predicted action is the bulk of a prefetch's latency on
         // a large workspace, so ask for them together where the server allows it.

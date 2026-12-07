@@ -8,6 +8,12 @@
 //! builds and tests. A burst takes them back at once, never past what the test
 //! was admitted for.
 //!
+//! A test that keeps no core busy is charged none. Tests in one suite often
+//! wait on a lock while one of them builds a shared artifact, and a build
+//! outside the suite can hold a lock that build needs while it waits for
+//! cores. Were the waiting tests charged even one core apiece, enough of them
+//! would hold the whole pool, and that outside build would never be admitted.
+//!
 //! The charge is accounting, not a limit: a test is never slowed down. Taking
 //! cores back can briefly oversubscribe the machine when another build was
 //! admitted into them, until one of the two finishes.
@@ -24,7 +30,8 @@ pub(crate) const INTERVAL: Duration = Duration::from_secs(1);
 const WINDOW: usize = 5;
 
 /// Busy time just past a whole core that does not cost another: a test whose
-/// main thread is busy and whose helper wakes now and then is one core.
+/// main thread is busy and whose helper wakes now and then is one core, and
+/// one that only wakes now and then while it waits is none.
 const SLACK: f64 = 0.1;
 
 /// The charge one permit follows, from the cores observed each interval.
@@ -52,7 +59,7 @@ impl Follower {
     /// to the most any of the last `WINDOW` intervals needed, once there have
     /// been that many: a suite between two busy tests keeps its cores.
     pub(crate) fn observe(&mut self, cores: f64) -> Option<u64> {
-        let needed = ((cores - SLACK).ceil().max(1.0) as u64).min(self.granted);
+        let needed = ((cores - SLACK).ceil().max(0.0) as u64).min(self.granted);
         if self.recent.len() == WINDOW {
             self.recent.pop_front();
         }
@@ -287,12 +294,24 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_test_is_charged_one_core() {
+    fn an_idle_test_is_charged_no_core() {
         let mut follower = Follower::new(4);
         for _ in 0..WINDOW - 1 {
             follower.observe(0.0);
         }
-        assert_eq!(follower.observe(f64::NAN), Some(1));
+        assert_eq!(follower.observe(f64::NAN), Some(0));
+        assert_eq!(follower.renewal(), Some(0));
+    }
+
+    #[test]
+    fn a_test_waiting_on_a_lock_gives_back_every_core_and_takes_them_on_waking() {
+        let mut follower = Follower::new(4);
+        for _ in 0..WINDOW - 1 {
+            assert_eq!(follower.observe(0.05), None);
+        }
+        assert_eq!(follower.observe(0.1), Some(0));
+        assert_eq!(follower.observe(0.3), Some(1));
+        assert_eq!(follower.observe(3.0), Some(3));
     }
 
     #[test]

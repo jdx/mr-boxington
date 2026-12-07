@@ -1673,6 +1673,10 @@ fn isa_and_codegen_switches_are_admitted_key_material() {
         "-fno-semantic-interposition",
         "-ftls-model=initial-exec",
         "-fsanitize-undefined-strip-path-components=-1",
+        // What cc-rs adds when Cargo builds Rust with `-Zsanitizer=address`.
+        "-fsanitize=address",
+        "-fno-ipa-icf-variables",
+        "-fno-sanitize=address",
     ] {
         let invocation = CcInvocation::parse(&argv(&[flag, "-c", "-o", "a.o", "a.c"]))
             .unwrap_or_else(|reason| panic!("{flag} should be admitted: {reason}"));
@@ -1686,6 +1690,20 @@ fn isa_and_codegen_switches_are_admitted_key_material() {
             .unwrap_err()
             .kind(),
         "local-cpu-target"
+    );
+    // A list of functions to leave uninstrumented is a file the key does not
+    // describe.
+    assert_eq!(
+        CcInvocation::parse(&argv(&[
+            "-fsanitize-ignorelist=ignore.txt",
+            "-c",
+            "-o",
+            "a.o",
+            "a.c"
+        ]))
+        .unwrap_err()
+        .kind(),
+        "unknown-flag"
     );
 }
 
