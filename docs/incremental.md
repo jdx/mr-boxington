@@ -62,8 +62,8 @@ Each checkout keeps its own incremental state.
 Without that state, the first edit to a crate compiles it from scratch while
 writing the state, and each crate that depends on it does the same. Writing it
 during the first build moves that work there: the workspace crates take a
-little longer to compile the first time, about two seconds on the two projects
-measured, and the first edit then costs what later edits do.
+little longer to compile the first time, about 5% of a cold build on the two
+projects measured, and the first edit then costs what later edits do.
 
 - The state stays in the checkout. Only the crate's outputs are stored, and no
   state is packed, uploaded, or fetched; that is what
