@@ -344,7 +344,11 @@ fn a_disk_smaller_than_the_default_minimum_is_short_only_when_it_fills() {
 
     available.set(GIB / 2);
     schedule_low_disk_sweep(&config, crate::config::MinFree::ShareOfDisk, &disk, &spawn);
-    assert_eq!(spawned.get(), 1, "a small disk that fills is still relieved");
+    assert_eq!(
+        spawned.get(),
+        1,
+        "a small disk that fills is still relieved"
+    );
 }
 
 #[test]
