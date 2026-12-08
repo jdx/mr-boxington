@@ -611,8 +611,11 @@ export MBX_TARGET_EVICT_FIRST=.claude/worktrees,scratch
 The [budgets](#budgets-scale-with-the-disk) are shares of the disk's size, so
 they do not shrink when something else fills the disk. `gc.min_free_size` sets
 how much free space mbx tries to keep: by default 10% of the disk, from 5 GiB
-to 50 GiB. The cache disk and a custom `target.root` volume are each measured
-against their own size.
+to 50 GiB. A disk smaller than 20 GiB, such as a small cache volume or a tmpfs,
+keeps a quarter of its size free instead, because it may never have 5 GiB to
+spare: a 4 GiB volume keeps 1 GiB. A size you set yourself is used as written,
+and one larger than the disk leaves that disk permanently short. The cache disk
+and a custom `target.root` volume are each measured against their own size.
 
 While a disk has less free space than that, collection runs as often as every
 five minutes instead of once per `gc.interval`. It does not wait for a build to

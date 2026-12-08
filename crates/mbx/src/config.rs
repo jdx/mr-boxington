@@ -99,6 +99,16 @@ const MIN_FREE: ScaledBudget = ScaledBudget {
     fallback: 5 * GIB,
 };
 
+/// The largest part of a disk the default free-space minimum asks for, as a
+/// divisor of its size.
+///
+/// The floor above is more than a small cache volume or tmpfs holds at all. A
+/// disk can never have more free space than its size, so a minimum at or past
+/// that size leaves it short for good, and every sweep then empties the store
+/// a build has just filled. A quarter is what the floor already is of a 20 GiB
+/// disk, so only disks smaller than that get a lower minimum.
+const MIN_FREE_DISK_DIVISOR: u64 = 4;
+
 impl ScaledBudget {
     fn resolve(self, disk_total_bytes: Option<u64>) -> u64 {
         let Some(total) = disk_total_bytes.filter(|total| *total > 0) else {
@@ -794,7 +804,7 @@ struct RawGc {
     /// stay, so the disk can remain short.
     #[usage(
         env = "MBX_GC_MIN_FREE_SIZE",
-        default_note = "10% of each disk, from 5 GiB to 50 GiB"
+        default_note = "10% of each disk, from 5 GiB to 50 GiB, and at most a quarter of the disk"
     )]
     min_free_size: Option<String>,
     /// Free space a build leaves on the cache disk when it stores results, or
@@ -1216,7 +1226,10 @@ pub(crate) enum MinFree {
 impl MinFree {
     pub(crate) fn bytes(self, disk_total_bytes: u64) -> u64 {
         match self {
-            Self::ShareOfDisk => MIN_FREE.resolve(Some(disk_total_bytes)),
+            Self::ShareOfDisk => MIN_FREE
+                .resolve(Some(disk_total_bytes))
+                .min(disk_total_bytes / MIN_FREE_DISK_DIVISOR),
+            // A configured size stands whatever the disk holds: the user chose it.
             Self::Bytes(bytes) => bytes,
         }
     }
@@ -2806,6 +2819,33 @@ mod tests {
         assert_eq!(share.bytes(256 * GIB), 25 * GIB);
         assert_eq!(share.bytes(4_096 * GIB), 50 * GIB, "the ceiling");
         assert_eq!(MinFree::Bytes(GIB).bytes(4_096 * GIB), GIB);
+    }
+
+    #[test]
+    fn the_default_free_space_minimum_fits_a_disk_smaller_than_its_floor() {
+        let share = MinFree::ShareOfDisk;
+        assert_eq!(
+            share.bytes(4 * GIB),
+            GIB,
+            "a 4 GiB cache volume can never have 5 GiB free"
+        );
+        assert_eq!(share.bytes(16 * GIB), 4 * GIB);
+        assert_eq!(
+            share.bytes(20 * GIB),
+            5 * GIB,
+            "the floor stands from 20 GiB up"
+        );
+        for total in [1, 4_096, GIB, 4 * GIB, 5 * GIB, 6 * GIB, 19 * GIB] {
+            assert!(
+                share.bytes(total) < total,
+                "a {total}-byte disk must be able to meet its own minimum"
+            );
+        }
+        assert_eq!(
+            MinFree::Bytes(5 * GIB).bytes(4 * GIB),
+            5 * GIB,
+            "a configured size stands"
+        );
     }
 
     #[test]

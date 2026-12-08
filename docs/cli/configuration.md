@@ -244,7 +244,7 @@ A size such as `50GiB` counts logical bytes across the action store, managed tar
 
 - **Type:** `option<string>`
 - **Optional:** true
-- **Default:** 10% of each disk, from 5 GiB to 50 GiB
+- **Default:** 10% of each disk, from 5 GiB to 50 GiB, and at most a quarter of the disk
 - **Set with:** `MBX_GC_MIN_FREE_SIZE`
 
 Free space to keep on the disks that hold the cache directory and managed targets, or `"none"`.
