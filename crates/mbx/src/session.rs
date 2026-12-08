@@ -482,12 +482,14 @@ impl CacheSession {
                 server::initialize_task(&agent, &task).await;
             });
         }
+        let export_group = std::env::var(CACHE_EXPORT_GROUP_ENV).ok();
         let action_run = Some(ActionRun {
             run: identity.clone(),
             receipt: build_receipt_run(&identity),
             identity: identity.clone(),
             workspace_root: workspace_root.to_path_buf(),
-            export_group: std::env::var(CACHE_EXPORT_GROUP_ENV).ok(),
+            _export_lease: export_run_lease(&self.store, export_group.as_deref()),
+            export_group,
             store: self.store.clone(),
             agent: self.agent.clone(),
             initialized: Some(Arc::clone(&self.task)),
@@ -772,6 +774,7 @@ impl CacheSession {
         {
             warn!("this checkout was not recorded as a cache root: {error}");
         }
+        let export_group = std::env::var(CACHE_EXPORT_GROUP_ENV).ok();
         let (protocol_build, action_run) =
             match self.agent.begin_task_on_prediction(&identity).await {
                 Ok(run) => (
@@ -781,7 +784,8 @@ impl CacheSession {
                         run,
                         identity: identity.clone(),
                         workspace_root: project_root.to_path_buf(),
-                        export_group: std::env::var(CACHE_EXPORT_GROUP_ENV).ok(),
+                        _export_lease: export_run_lease(&self.store, export_group.as_deref()),
+                        export_group,
                         store: self.store.clone(),
                         agent: self.agent.clone(),
                         initialized: None,
@@ -1122,9 +1126,29 @@ pub struct ActionRun {
     identity: String,
     workspace_root: PathBuf,
     export_group: Option<String>,
+    /// Keeps a short disk from evicting this build's results before the
+    /// receipt that names them is written. Dropped with the run, after
+    /// `commit` has recorded that receipt.
+    _export_lease: Option<crate::store::ExportRunLease>,
     store: PathBuf,
     agent: CacheAgent,
     initialized: Option<Arc<SessionTask>>,
+}
+
+/// The lease a build recording for `export_group` holds on the store.
+///
+/// A build that cannot take it still runs and still records its receipt; it
+/// only goes without the protection.
+fn export_run_lease(
+    store: &Path,
+    export_group: Option<&str>,
+) -> Option<crate::store::ExportRunLease> {
+    export_group?;
+    crate::store::lease_export_run(store)
+        .inspect_err(|error| {
+            warn!("this build's results are not protected from low-disk collection: {error:#}");
+        })
+        .ok()
 }
 
 impl ActionRun {

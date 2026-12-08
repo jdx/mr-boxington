@@ -2089,6 +2089,126 @@ pub fn gc_dry_run_with_sessions(
     gc_with_mode(store, max_bytes, true, HashSet::new(), sessions)
 }
 
+/// How long a result recorded for an export group stays through
+/// [`gc_for_free_space`] while that group has not exported it.
+///
+/// A receipt is retired only by the export that consumes it, so a job
+/// cancelled before its export leaves receipts nothing will ever retire. The
+/// limit is what stops those from holding a persistent machine's disk for
+/// good. Six hours is the longest a GitHub-hosted job runs, so a job there
+/// always reaches its export inside it.
+pub const PENDING_EXPORT_GRACE: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Locked shared by every build recording for an export group, and
+/// exclusively by a free-space sweep while it evicts.
+const EXPORT_RUNS_LOCK: &str = "build-receipts/v1/locks/export-runs.lock";
+
+/// Held by a build that records for an export group, from before its first
+/// compilation until its receipt is written.
+///
+/// A build's receipt names its actions only once the command has finished.
+/// Until then nothing records which results it has produced or restored, so
+/// [`gc_for_free_space`] leaves every object alone while a lease is held.
+/// The lock is released when the value is dropped, including when the process
+/// exits for any reason, so a build that is killed holds nothing afterwards.
+#[derive(Debug)]
+pub struct ExportRunLease {
+    file: std::fs::File,
+}
+
+impl Drop for ExportRunLease {
+    fn drop(&mut self) {
+        // A child forked before this inherits the descriptor until it execs,
+        // and a lock on an inherited one would outlive closing this file.
+        let _ = self.file.unlock();
+    }
+}
+
+/// Take the lease a build holds while it records for an export group.
+///
+/// Waits for a free-space sweep that is evicting to finish: a result this
+/// build restored a moment after the sweep listed it would otherwise go, and
+/// the build's receipt would name a result the store no longer has.
+pub fn lease_export_run(store: &Path) -> Result<ExportRunLease> {
+    let file = open_export_runs_lock(store)?;
+    file.lock_shared()
+        .wrap_err("could not lock the export group lease")?;
+    Ok(ExportRunLease { file })
+}
+
+fn open_export_runs_lock(store: &Path) -> Result<std::fs::File> {
+    let path = store.join(EXPORT_RUNS_LOCK);
+    std::fs::create_dir_all(path.parent().expect("the lease has a parent"))?;
+    let mut options = std::fs::OpenOptions::new();
+    // Never truncated: the file holds nothing, and on Windows a write to a
+    // file another process has locked fails.
+    options.read(true).write(true).create(true).truncate(false);
+    // As for `open_shared_lock`: the umask decides, so a second user of a
+    // shared cache can open the first's lock.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o666);
+    }
+    options
+        .open(&path)
+        .wrap_err_with(|| format!("could not open {}", path.display()))
+}
+
+/// What [`gc_for_free_space`] removed and what it left for a pending export.
+#[derive(Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FreeSpaceOutcome {
+    pub collected: GcOutcome,
+    /// Objects left in place for an export that has not happened yet. Zero
+    /// when the store was within `max_bytes` to begin with, since nothing was
+    /// weighed.
+    pub kept_export_objects: u64,
+    pub kept_export_bytes: u64,
+    /// Whether they were kept because a build recording for an export group
+    /// was running, which keeps every object, rather than because a group
+    /// recorded them within [`PENDING_EXPORT_GRACE`].
+    pub export_run_active: bool,
+}
+
+/// Collect to free disk space, not to meet the store's own budget.
+///
+/// Evicts like [`gc_with_sessions`], except that what a CI job is about to
+/// export stays even when `max_bytes` cannot be met without it: every object
+/// while a build holds an [`ExportRunLease`], and afterwards the results an
+/// export group recorded within [`PENDING_EXPORT_GRACE`]. A budget sweep only
+/// ranks those last: there the limit is one the user set for the store. Here
+/// the caller is taking space back from a disk, and evicting what a job is
+/// about to save costs that job its whole build and fails its export, where
+/// any other eviction costs a later build one recompilation.
+pub fn gc_for_free_space(
+    store: &Path,
+    max_bytes: u64,
+    sessions: SessionRetention,
+) -> Result<FreeSpaceOutcome> {
+    collect(
+        store,
+        max_bytes,
+        false,
+        HashSet::new(),
+        sessions,
+        PendingExports::KeepRecent {
+            now: SystemTime::now(),
+        },
+    )
+}
+
+/// How a collection treats results an export group has not exported yet.
+#[derive(Clone, Copy)]
+enum PendingExports {
+    /// Evict them after everything else.
+    EvictLast,
+    /// Leave alone those recorded within [`PENDING_EXPORT_GRACE`] of `now`,
+    /// and everything while a build holds an [`ExportRunLease`]; evict older
+    /// ones after everything else.
+    KeepRecent { now: SystemTime },
+}
+
 #[cfg(test)]
 type DanglingReadHook = Box<dyn FnMut(&Path)>;
 
@@ -2109,6 +2229,32 @@ fn gc_with_mode(
     already_removed: HashSet<PathBuf>,
     sessions: SessionRetention,
 ) -> Result<GcOutcome> {
+    collect(
+        store,
+        max_bytes,
+        dry_run,
+        already_removed,
+        sessions,
+        PendingExports::EvictLast,
+    )
+    .map(|outcome| outcome.collected)
+}
+
+fn collect(
+    store: &Path,
+    max_bytes: u64,
+    dry_run: bool,
+    already_removed: HashSet<PathBuf>,
+    sessions: SessionRetention,
+    pending: PendingExports,
+) -> Result<FreeSpaceOutcome> {
+    // Taken before the store is listed and held until eviction is over, so a
+    // grouped build either is seen here or starts once nothing listed below
+    // can still be removed under it.
+    let runs = match pending {
+        PendingExports::EvictLast => ExportRuns::Ignored,
+        PendingExports::KeepRecent { .. } => ExportRuns::probe(store),
+    };
     let mut objects = walk_files(&store.join(CAS_DIR))?;
     let mut results = walk_files(&store.join(ACTION_RESULTS_DIR))?;
     objects.retain(|entry| !already_removed.contains(&entry.path));
@@ -2120,6 +2266,9 @@ fn gc_with_mode(
         .sum::<u64>();
 
     let mut outcome = GcOutcome::default();
+    let mut kept_export_objects = 0;
+    let mut kept_export_bytes = 0;
+    let export_run_active = matches!(runs, ExportRuns::Active);
 
     // Prune before deciding what is rooted, so a checkout deleted since the
     // last sweep stops protecting its artifacts during this one.
@@ -2140,7 +2289,12 @@ fn gc_with_mode(
     outcome.removed_bytes += manifests.removed_bytes;
 
     let mut virtually_removed = already_removed;
-    if live_bytes > max_bytes {
+    if live_bytes > max_bytes && export_run_active {
+        // No receipt names what a running build has produced or restored so
+        // far, so nothing tells its objects from the rest.
+        kept_export_objects = objects.len() as u64;
+        kept_export_bytes = objects.iter().map(|entry| entry.size).sum();
+    } else if live_bytes > max_bytes {
         // Reachability costs a read per action result and per output tree, so
         // it is computed only when something is actually about to be evicted.
         // Under budget a sweep stays a directory walk and nothing more.
@@ -2152,10 +2306,26 @@ fn gc_with_mode(
         // receipt still has to remain exportable until the post-job step runs.
         // Receipt bookkeeping is not part of the cache budget, so consult it
         // only when a sweep is already necessary and root its object closure.
-        rooted.extend(rooted_action_objects(
-            store,
-            grouped_receipt_actions(store)?,
-        ));
+        let (recent, mut older) = match pending {
+            PendingExports::EvictLast => (BTreeSet::new(), grouped_receipt_actions(store)?),
+            PendingExports::KeepRecent { now } => grouped_receipt_actions_by_age(store, now)?,
+        };
+        older.retain(|action| !recent.contains(action));
+        rooted.extend(rooted_action_objects(store, older));
+        // Rooting only ranks an object last, and a sweep that has to free
+        // more than everything else holds would still take it. The closures
+        // a group recorded recently are not candidates at all.
+        if !recent.is_empty() {
+            let held = rooted_action_objects(store, recent);
+            objects.retain(|entry| {
+                let keep = held.contains(&entry.path);
+                if keep {
+                    kept_export_objects += 1;
+                    kept_export_bytes += entry.size;
+                }
+                !keep
+            });
+        }
         // `false` sorts first, so unrooted objects go before rooted ones and
         // each class goes oldest-first. A store with no records at all roots
         // nothing and this is exactly the LRU it was before.
@@ -2172,6 +2342,7 @@ fn gc_with_mode(
         outcome.removed_objects += evicted.removed_objects;
         outcome.removed_bytes += evicted.removed_bytes;
     }
+    drop(runs);
 
     // An action result whose objects are gone can only produce a miss, so drop
     // it rather than leave the index pointing at nothing. This runs whether or
@@ -2287,7 +2458,56 @@ fn gc_with_mode(
         .saturating_add(prune_remote_staging(store, dry_run));
 
     outcome.remaining_bytes = live_bytes;
-    Ok(outcome)
+    Ok(FreeSpaceOutcome {
+        collected: outcome,
+        kept_export_objects,
+        kept_export_bytes,
+        export_run_active: export_run_active && kept_export_objects > 0,
+    })
+}
+
+/// Whether a build recording for an export group is running, as a
+/// free-space sweep found it.
+enum ExportRuns {
+    /// This collection does not ask.
+    Ignored,
+    /// None is. Builds that start wait for this to be dropped.
+    Idle(std::fs::File),
+    /// One holds its lease, or the lease could not be probed. Either way the
+    /// store's objects must be left alone.
+    Active,
+}
+
+impl ExportRuns {
+    fn probe(store: &Path) -> Self {
+        let file = match open_export_runs_lock(store) {
+            Ok(file) => file,
+            Err(error) => {
+                log::warn!(
+                    "could not tell whether a build is recording for an export group: {error:#}"
+                );
+                return Self::Active;
+            }
+        };
+        match file.try_lock() {
+            Ok(()) => Self::Idle(file),
+            Err(std::fs::TryLockError::WouldBlock) => Self::Active,
+            Err(std::fs::TryLockError::Error(error)) => {
+                log::warn!(
+                    "could not tell whether a build is recording for an export group: {error}"
+                );
+                Self::Active
+            }
+        }
+    }
+}
+
+impl Drop for ExportRuns {
+    fn drop(&mut self) {
+        if let Self::Idle(file) = self {
+            let _ = file.unlock();
+        }
+    }
 }
 
 /// Drop cached compilations for Rust compiler versions that have gone unused.
@@ -2893,6 +3113,43 @@ fn grouped_receipt_actions(store: &Path) -> Result<BTreeSet<CacheDigest>> {
         .flat_map(|receipt| receipt.predictions.into_iter())
         .map(|prediction| prediction.action)
         .collect())
+}
+
+/// The same actions, split into those of receipts completed within
+/// [`PENDING_EXPORT_GRACE`] of `now` and those of older receipts.
+///
+/// A receipt dated further than that into the future is old as well: its age
+/// cannot be told, and a clock that was wrong once must not hold its results
+/// for as long as it was wrong by.
+fn grouped_receipt_actions_by_age(
+    store: &Path,
+    now: SystemTime,
+) -> Result<(BTreeSet<CacheDigest>, BTreeSet<CacheDigest>)> {
+    let now = now
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let root = store.join(BUILD_RECEIPTS_DIR).join("groups");
+    let mut recent = BTreeSet::new();
+    let mut older = BTreeSet::new();
+    for receipt in walk_files(&root)?
+        .into_iter()
+        .filter_map(|entry| read_build_receipt(&entry.path))
+    {
+        let age = now.abs_diff(u128::from(receipt.completed_nanos));
+        let actions = if age <= PENDING_EXPORT_GRACE.as_nanos() {
+            &mut recent
+        } else {
+            &mut older
+        };
+        actions.extend(
+            receipt
+                .predictions
+                .into_iter()
+                .map(|prediction| prediction.action),
+        );
+    }
+    Ok((recent, older))
 }
 
 /// Whether a recorded claim still speaks for a checkout that is using this

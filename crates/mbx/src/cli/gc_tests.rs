@@ -443,6 +443,135 @@ fn a_short_disk_reaches_the_store_after_private_collections() {
     );
 }
 
+/// Publish a result with one output and record it for `group`, as a CI
+/// build does with `MBX_CACHE_EXPORT_GROUP` set.
+fn record_grouped_result(store: &Path, workspace: &Path, group: &str) -> CacheDigest {
+    use mbx_cache_core::{
+        ActionPrediction, CacheDirectory, CacheFileNode, LocalActionCache, RemoteActionResult,
+    };
+    let put = |contents: &[u8]| {
+        let digest = CacheDigest::blake3(contents);
+        LocalCas::new(store).store_bytes(&digest, contents).unwrap();
+        digest
+    };
+    let output = put(b"an artifact the job has yet to export");
+    let tree = serde_json::to_vec(&CacheDirectory {
+        directories: Vec::new(),
+        files: vec![CacheFileNode {
+            digest: output,
+            executable: false,
+            mode: 0o644,
+            name: "output".into(),
+        }],
+        symlinks: Vec::new(),
+        version: 1,
+    })
+    .unwrap();
+    let action = put(b"a grouped action");
+    LocalActionCache::new(store)
+        .store(&RemoteActionResult {
+            version: 1,
+            action: action.clone(),
+            metadata: None,
+            output_root: Some(put(&tree)),
+        })
+        .unwrap();
+    store::record_build_receipt(
+        store,
+        &"a".repeat(64),
+        &"b".repeat(64),
+        workspace,
+        Some(group),
+        vec![ActionPrediction {
+            invocation: CacheDigest::blake3(b"a grouped invocation"),
+            action: action.clone(),
+            adapter: "rustc".into(),
+            payload: "{}".into(),
+        }],
+    )
+    .unwrap();
+    action
+}
+
+#[test]
+fn a_short_disk_keeps_results_a_group_has_not_exported() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let store = config.store_dir();
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let group = "github-run-42/short-disk";
+    record_grouped_result(&store, &workspace, group);
+    let spare = CacheDigest::blake3(b"an unrooted shared cache object");
+    LocalCas::new(&store)
+        .store_bytes(&spare, b"an unrooted shared cache object")
+        .unwrap();
+
+    // The shortfall is larger than the store, so the sweep wants all of it.
+    let collection = collect_low_disk(&config, &always_short());
+
+    assert!(
+        LocalCas::new(&store).find(&spare).unwrap().is_none(),
+        "objects no pending export needs still go"
+    );
+    let kept = collection
+        .lines
+        .iter()
+        .filter(|line| line.contains("have not exported yet"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kept.len(),
+        1,
+        "the sweep says once what it left: {:?}",
+        collection.lines
+    );
+    assert!(
+        kept[0].starts_with("kept 3 shared cache objects ("),
+        "{}",
+        kept[0]
+    );
+    let exported = store::export_group(&store, group, &directory.path().join("job.tar")).unwrap();
+    assert_eq!(
+        exported.actions, 1,
+        "the job's post step can still export what it built"
+    );
+}
+
+#[test]
+fn a_short_disk_leaves_the_store_to_a_running_grouped_build() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let store = config.store_dir();
+    // Compiled by a build that has not finished, so no receipt names it.
+    let in_flight = CacheDigest::blake3(b"compiled a moment ago");
+    LocalCas::new(&store)
+        .store_bytes(&in_flight, b"compiled a moment ago")
+        .unwrap();
+    let lease = store::lease_export_run(&store).unwrap();
+
+    let collection = collect_low_disk(&config, &always_short());
+
+    assert!(LocalCas::new(&store).find(&in_flight).unwrap().is_some());
+    assert_eq!(
+        collection
+            .lines
+            .iter()
+            .filter(|line| line.starts_with("kept 1 shared cache objects (")
+                && line.ends_with("while a build recording for an export group is running"))
+            .count(),
+        1,
+        "{:?}",
+        collection.lines
+    );
+
+    drop(lease);
+    collect_low_disk(&config, &always_short());
+    assert!(
+        LocalCas::new(&store).find(&in_flight).unwrap().is_none(),
+        "a build that ended without a receipt holds nothing"
+    );
+}
+
 #[test]
 fn a_stamp_error_still_runs_the_full_automatic_sweep() {
     let directory = tempfile::tempdir().unwrap();

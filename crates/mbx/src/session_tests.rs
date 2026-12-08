@@ -2484,3 +2484,29 @@ fn rustc_shim_entry_reserves_stderr_before_reporting_diagnostics() {
         "{stderr}"
     );
 }
+
+#[test]
+fn only_a_build_recording_for_an_export_group_leases_the_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let contents = b"compiled a moment ago";
+    let digest = mbx_cache_core::CacheDigest::blake3(contents);
+    mbx_cache_core::LocalCas::new(store)
+        .store_bytes(&digest, contents)
+        .unwrap();
+
+    assert!(export_run_lease(store, None).is_none());
+    assert!(
+        !store.join("build-receipts").exists(),
+        "a build with no export group leaves no lease file behind"
+    );
+
+    let lease = export_run_lease(store, Some("github-run-42/job"));
+    assert!(lease.is_some());
+    let swept = crate::store::gc_for_free_space(store, 0, Default::default()).unwrap();
+    assert!(
+        swept.export_run_active,
+        "a low-disk sweep sees the running build"
+    );
+    assert_eq!(swept.collected.removed_objects, 0);
+}

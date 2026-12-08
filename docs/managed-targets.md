@@ -633,9 +633,34 @@ Running commands' state and explicitly kept targets stay. A program started
 directly from `target/` without mbx does not keep its target directory here.
 The shared action
 store can go below `gc.max_size` when the cache disk is short, because keeping the build machine usable takes
-precedence over retaining every shared result. If collection cannot free
-enough, mbx logs a warning and leaves the rest to you. The next build reports
-what was removed and why:
+precedence over retaining every shared result.
+
+One kind of shared result also stays: what a CI job is about to save. A job
+that sets an [export group](/github-action#closure-bundles-for-action-transports)
+exports its results in its post step, and evicting them first would discard
+the build it just ran and fail the export with `action result is missing`.
+So on a short disk:
+
+- While a build recording for an export group is running, no shared cache
+  object is evicted. The build names its results only when it finishes, so
+  until then collection cannot tell them from the rest.
+- Afterwards, the results that build recorded stay until the group is
+  exported, for up to six hours, the longest a GitHub-hosted job can run.
+  After that they are evicted like any other result, so a job cancelled before
+  its export does not hold the disk for good.
+
+A sweep that could not free the shortfall for either reason says so:
+
+```text
+mbx[gc]: kept 5120 shared cache objects (3.2 GiB logical) that export groups recorded in the last 6 hours and have not exported yet
+```
+
+The store's own `gc.max_size` budget is separate: a store over that budget
+still evicts these results, after everything else. Builds with no export
+group, which is every build outside such a CI job, are not affected.
+
+If collection cannot free enough, mbx logs a warning and leaves the rest to
+you. The next build reports what was removed and why:
 
 ```text
 mbx[gc]: 3.1 GiB free on the disk holding /home/me/.cache/mbx, under the 25.0 GiB minimum; collecting private state and managed targets past their budgets, then shared cache objects if the cache disk is short
