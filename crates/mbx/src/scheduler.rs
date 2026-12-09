@@ -1557,9 +1557,12 @@ fn flight_at_inner(
             .limit
             .unwrap_or_else(|| flight_wait_limit(previous.as_deref()));
         crate::session::report_shim_debug(&format!("waiting for flight {adapter}-{invocation}"));
+        warning(&format!(
+            "waiting (0m00s) for another build compiling {label} with the same arguments; this build will reuse its result if it matches, or compile when it finishes"
+        ));
         on_wait();
         let mut delay = POLL_INITIAL;
-        let mut notified = false;
+        let mut last_notice = Duration::ZERO;
         loop {
             let elapsed = started.elapsed();
             if elapsed >= limit {
@@ -1573,14 +1576,16 @@ fn flight_at_inner(
                 ));
                 eyre::bail!("flight {adapter}-{invocation} wait limit reached");
             }
-            if !notified && elapsed >= policy.notice {
-                warning(&format!(
-                    "waited 1 minute for another build compiling {label} with the same arguments; this build will reuse its result if it matches, or compile when it finishes"
-                ));
-                notified = true;
-            }
             if lock.try_lock()? {
                 break;
+            }
+            if elapsed.saturating_sub(last_notice) >= policy.notice {
+                warning(&format!(
+                    "still waiting ({}m{:02}s) for another build compiling {label} with the same arguments; this build will reuse its result if it matches, or compile when it finishes",
+                    elapsed.as_secs() / 60,
+                    elapsed.as_secs() % 60,
+                ));
+                last_notice = elapsed;
             }
             std::thread::sleep(
                 jittered(delay)

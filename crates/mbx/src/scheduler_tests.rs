@@ -5330,13 +5330,13 @@ fn an_unpublished_holder_does_not_release_its_waiter_on_a_miss() {
 }
 
 #[test]
-fn a_flight_wait_warns_once() {
+fn a_flight_wait_warns_immediately_and_stops_when_the_holder_finishes() {
     let dir = tempfile::tempdir().unwrap();
     let holder = flight_at(dir.path(), "rustc", "notice").unwrap();
     let mut messages = Vec::new();
-    // The notice is checked before each lock attempt, so a zero threshold
-    // fires on the first pass whatever the scheduling, and the holder is gone
-    // by then so the wait ends there.
+    // The initial notice releases the holder from the warning callback. A zero
+    // interval would repeat immediately if we warned after acquiring the lock.
+    let mut holder = Some(holder);
     let waiter = flight_at_inner(
         dir.path(),
         "rustc",
@@ -5346,13 +5346,69 @@ fn a_flight_wait_warns_once() {
             notice: Duration::ZERO,
             limit: None,
         },
-        || drop(holder),
-        |message| messages.push(message.to_owned()),
+        || {},
+        |message| {
+            assert!(holder.is_some(), "notice arrives while still blocked");
+            messages.push(message.to_owned());
+            drop(holder.take());
+        },
     )
     .unwrap();
     assert!(waiter.waited());
     assert_eq!(messages.len(), 1, "one notice: {messages:?}");
+    assert!(messages[0].starts_with("waiting (0m00s)"));
     assert!(messages[0].contains("example_crate"));
+}
+
+#[test]
+fn a_flight_wait_repeats_feedback_until_the_holder_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut holder = Some(flight_at(dir.path(), "rustc", "repeat").unwrap());
+    let mut messages = Vec::new();
+    let interval = Duration::from_millis(20);
+    let waiter = flight_at_inner(
+        dir.path(),
+        "rustc",
+        "repeat",
+        "example_crate",
+        FlightWait {
+            notice: interval,
+            limit: Some(Duration::from_secs(10)),
+        },
+        || {},
+        |message| {
+            messages.push(message.to_owned());
+            if messages.len() == 4 {
+                drop(holder.take());
+            }
+        },
+    )
+    .unwrap();
+    assert!(waiter.waited());
+    assert_eq!(messages.len(), 4);
+    assert!(waiter.wait_duration >= interval * 3);
+    assert!(messages[0].starts_with("waiting (0m00s)"));
+    for message in &messages[1..] {
+        assert!(message.starts_with("still waiting ("));
+        assert!(message.contains("example_crate"));
+        assert!(message.contains("reuse its result if it matches"));
+    }
+}
+
+#[test]
+fn an_uncontended_flight_does_not_warn() {
+    let dir = tempfile::tempdir().unwrap();
+    let flight = flight_at_inner(
+        dir.path(),
+        "cc",
+        "uncontended",
+        "example.c",
+        FlightWait::default(),
+        || panic!("uncontended flight must not wait"),
+        |_| panic!("uncontended flight must not warn"),
+    )
+    .unwrap();
+    assert!(!flight.waited());
 }
 
 #[test]
@@ -5373,9 +5429,14 @@ fn a_flight_wait_times_out_without_a_phantom_holder() {
         |message| messages.push(message.to_owned()),
     );
     assert!(result.is_err());
-    assert_eq!(messages.len(), 1, "one timeout warning: {messages:?}");
-    assert!(messages[0].contains("stopped waiting"));
-    assert!(messages[0].contains("example_crate"));
+    assert_eq!(
+        messages.len(),
+        2,
+        "initial notice and timeout: {messages:?}"
+    );
+    assert!(messages[0].starts_with("waiting (0m00s)"));
+    assert!(messages[1].contains("stopped waiting"));
+    assert!(messages[1].contains("example_crate"));
     drop(holder);
     let next = flight_at(dir.path(), "rustc", "timeout").unwrap();
     assert!(!next.waited());
