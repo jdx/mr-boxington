@@ -2451,6 +2451,95 @@ fn transparent_wrapped_compiles_do_not_count_samples_and_clippy_has_its_own_mode
 }
 
 #[test]
+fn scheduler_progress_preserves_compiler_stderr_without_a_live_session() {
+    const CHILD: &str = "MBX_TEST_PROGRESS_STDERR_CHILD";
+    if let Some(mode) = std::env::var_os(CHILD) {
+        if mode == "reserved" {
+            reserve_stderr_for_compiler();
+        }
+        report_shim_progress("scheduler progress regression marker");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    for socket in [
+        None,
+        Some(OsString::new()),
+        Some(directory.path().join("missing.sock").into_os_string()),
+    ] {
+        for mode in ["reserved", "terminal"] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "session::tests::scheduler_progress_preserves_compiler_stderr_without_a_live_session", "--nocapture"])
+                .current_dir(directory.path()).env(CHILD, mode).env_remove(SOCKET_ENV);
+            if let Some(socket) = &socket {
+                command.env(SOCKET_ENV, socket);
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(
+                stderr.contains("scheduler progress regression marker"),
+                mode == "terminal",
+                "socket={socket:?}, {mode}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn session_progress_uses_the_inline_display_capture_without_event_recording() {
+    const CHILD: &str = "MBX_TEST_PROGRESS_CAPTURE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let directory = tempfile::tempdir().unwrap();
+        let capture = crate::logging::Capture::start();
+        let session_dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let config = test_config(directory.path());
+            assert!(!config.events);
+            let session = CacheSession::start(session_dir.path(), &config)
+                .await
+                .unwrap();
+            let socket = OsString::from(&session.socket);
+            let responses = std::thread::spawn(move || {
+                request_agent_at(
+                    &socket,
+                    &[AgentRequest::RecordDebug {
+                        target: "mbx::scheduler-progress".into(),
+                        message: "queue position 2 of 3".into(),
+                    }],
+                )
+            })
+            .join()
+            .unwrap()
+            .unwrap();
+            assert!(matches!(
+                responses.as_slice(),
+                [AgentResponse::DebugRecorded]
+            ));
+            session.finish().await.unwrap();
+        });
+        assert_eq!(
+            String::from_utf8(capture.drain()).unwrap(),
+            "mbx[warning]: queue position 2 of 3\n"
+        );
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "session::tests::session_progress_uses_the_inline_display_capture_without_event_recording", "--nocapture"])
+        .env(CHILD, "1").env("MBX_LOG", "off").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        !String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("queue position")
+    );
+}
+
+#[test]
 fn rustc_shim_entry_reserves_stderr_before_reporting_diagnostics() {
     const CHILD: &str = "MBX_TEST_RUSTC_WARNING_CHILD";
     if std::env::var_os(CHILD).is_some() {

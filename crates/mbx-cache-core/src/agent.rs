@@ -71,6 +71,7 @@ const MAX_DIAGNOSTIC_BYTES: usize = 4 * 1024;
 /// message, which deduplication already collapses; the cap only guards
 /// against a message that embeds something unique per compilation.
 const MAX_DIAGNOSTICS: usize = 128;
+type ProgressReporter = dyn Fn(&str) + Send + Sync;
 const ACTION_DIAGNOSTIC_PREFIX: &str = "@mbx-action-diagnostic\t";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -459,6 +460,9 @@ pub struct CacheAgent {
     /// of each key: a fatal reason must still be surfaced after the same text
     /// appeared as a warning.
     diagnostics: Arc<Mutex<BTreeSet<(DiagnosticLevel, String)>>>,
+    /// Transient progress can share a UI's stderr capture without entering its
+    /// persistent diagnostic history. Independent of optional event recording.
+    progress_reporter: Option<Arc<ProgressReporter>>,
     /// Whether this session has said the store skipped a result for want of
     /// space; it is said once however many results that skips.
     space_refusal_reported: Arc<AtomicBool>,
@@ -1092,6 +1096,7 @@ impl CacheAgent {
             prefetch_transfers: Arc::new(tokio::sync::Semaphore::new(MAX_PREFETCH_TRANSFERS)),
             prefetch_tasks: Arc::new(Mutex::new(Vec::new())),
             diagnostics: Arc::new(Mutex::new(BTreeSet::new())),
+            progress_reporter: None,
             space_refusal_reported: Arc::default(),
             file_digests: Arc::new(Mutex::new(BTreeMap::new())),
             file_digest_locks: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1120,6 +1125,17 @@ impl CacheAgent {
     #[must_use]
     pub fn with_observer(mut self, observer: Arc<dyn AgentEventObserver>) -> Self {
         self.observer = Some(observer);
+        self
+    }
+
+    /// Route transient scheduler feedback through the owning UI. The callback
+    /// receives the single-line message without a severity prefix.
+    #[must_use]
+    pub fn with_progress_reporter(
+        mut self,
+        reporter: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Self {
+        self.progress_reporter = Some(Arc::new(reporter));
         self
     }
 
@@ -2534,7 +2550,11 @@ impl CacheAgent {
                     // Transient warning-level feedback: do not spend the
                     // diagnostic budget or accumulate warning-browser entries
                     // for a new elapsed time or queue position every minute.
-                    eprintln!("mbx[warning]: {message}");
+                    if let Some(reporter) = &self.progress_reporter {
+                        reporter(&message);
+                    } else {
+                        eprintln!("mbx[warning]: {message}");
+                    }
                 } else {
                     debug!(target: &target, "{message}");
                 }

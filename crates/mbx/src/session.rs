@@ -378,7 +378,9 @@ impl CacheSession {
         } else {
             CacheAgent::new(store.clone(), VERSION)
         };
-        let agent = with_store_reserve(agent, config);
+        let agent = with_store_reserve(agent, config).with_progress_reporter(|message| {
+            note(&format!("mbx[warning]: {message}"));
+        });
         let events = config
             .events
             .then(|| Arc::new(EventWriter::with_limit(&store, events_max_size)))

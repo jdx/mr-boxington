@@ -36,12 +36,15 @@ pub(crate) fn report_shim_warning(message: &str) {
 /// in the session's capped diagnostic history. Compiler stderr stays reserved.
 pub(crate) fn report_shim_progress(message: &str) {
     let message = diagnostic_message(message);
-    let response = request_agent(&[AgentRequest::RecordDebug {
+    let request = AgentRequest::RecordDebug {
         target: "mbx::scheduler-progress".into(),
         message: message.clone(),
-    }])
-    .ok()
-    .and_then(|responses| responses.into_iter().next());
+    };
+    // A standalone agent executes in this compiler wrapper and would print
+    // before we can honor its reserved stderr. Only a live session may report.
+    let response = super::session_socket()
+        .and_then(|socket| super::request_agent_at(&socket, &[request]).ok())
+        .and_then(|responses| responses.into_iter().next());
     if !matches!(response, Some(AgentResponse::DebugRecorded))
         && !STDERR_RESERVED.load(std::sync::atomic::Ordering::Relaxed)
     {
