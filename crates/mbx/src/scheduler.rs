@@ -1398,7 +1398,7 @@ impl Flight {
         } else {
             "restore missed, flight kept"
         };
-        crate::session::report_shim_debug(&format!(
+        crate::session::report_shim_wait_debug(&format!(
             "flight {}-{} waited {:.3}s: {outcome}",
             self.adapter,
             self.invocation,
@@ -1659,7 +1659,6 @@ fn flight_at_inner(
             .limit
             .unwrap_or_else(|| duration_wait_limit(previous_duration));
         drop(previous);
-        crate::session::report_shim_debug(&format!("waiting for flight {adapter}-{invocation}"));
         warning(&format!(
             "waiting (0m00s) for another build compiling {label} with the same arguments{}; this build will reuse its result if it matches, or compile when it finishes",
             flight_owner_status(&path, previous_duration),
@@ -1673,10 +1672,6 @@ fn flight_at_inner(
                 warning(&format!(
                     "stopped waiting after {:.1} minutes for another build compiling {label} with the same arguments; this build is compiling it itself",
                     elapsed.as_secs_f64() / 60.0
-                ));
-                crate::session::report_shim_debug(&format!(
-                    "flight {adapter}-{invocation} waited {:.3}s: wait limit reached, compiling without a flight",
-                    elapsed.as_secs_f64()
                 ));
                 eyre::bail!("flight {adapter}-{invocation} wait limit reached");
             }

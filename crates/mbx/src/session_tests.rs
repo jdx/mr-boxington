@@ -2458,6 +2458,7 @@ fn scheduler_progress_preserves_compiler_stderr_without_a_live_session() {
             reserve_stderr_for_compiler();
         }
         report_shim_progress("scheduler progress regression marker");
+        diagnostics::wait_for_progress_delivery();
         return;
     }
     let directory = tempfile::tempdir().unwrap();

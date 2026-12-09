@@ -5334,6 +5334,92 @@ fn an_unpublished_holder_does_not_release_its_waiter_on_a_miss() {
 }
 
 #[test]
+#[cfg(unix)]
+fn stalled_progress_cannot_stop_admission_or_a_flight_timeout() {
+    const CHILD: &str = "MBX_TEST_STALLED_PROGRESS_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let pool = pool_at(&root.join("pool"), 1, 0);
+        let held = pool.try_admit(1, None).unwrap().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            tx.send(pool.reserve(Some(1), None).unwrap()).unwrap();
+        });
+        wait_until("fake agent to accept progress", || {
+            root.join("release").exists()
+        });
+        drop(held);
+        let permit = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("admission must proceed while progress is stalled");
+        waiter.join().unwrap();
+        drop(permit);
+        let holder = flight_at(&root, "rustc", "stalled").unwrap();
+        assert!(
+            flight_at_inner(
+                &root,
+                "rustc",
+                "stalled",
+                "crate",
+                FlightWait {
+                    notice: Duration::from_millis(5),
+                    limit: Some(Duration::from_millis(30)),
+                },
+                || {},
+                crate::session::report_shim_progress
+            )
+            .is_err()
+        );
+        drop(holder);
+        assert!(!flight_at(&root, "rustc", "stalled").unwrap().waited());
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("agent.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "scheduler::tests::stalled_progress_cannot_stop_admission_or_a_flight_timeout",
+            "--nocapture",
+        ])
+        .env(CHILD, directory.path())
+        .env("MBX_SOCKET", socket)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let peer = loop {
+        match listener.accept() {
+            Ok((peer, _)) => break peer,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            other => {
+                let _ = child.kill();
+                panic!("no progress connection: {other:?}");
+            }
+        }
+    };
+    // Keep the socket open without answering even the handshake. Release the
+    // actual permit first: the child must exit while this peer is still stalled.
+    std::fs::write(directory.path().join("release"), "").unwrap();
+    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if child.try_wait().unwrap().is_none() {
+        child.kill().unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    drop(peer);
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
 fn admission_feedback_tracks_live_peers_without_decision_logging() {
     let dir = tempfile::tempdir().unwrap();
     let mut pool = pool_at(dir.path(), 2, 100);
