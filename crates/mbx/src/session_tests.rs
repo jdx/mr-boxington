@@ -2525,7 +2525,7 @@ fn session_progress_uses_the_inline_display_capture_without_event_recording() {
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut output = Vec::new();
-        while output.is_empty() && std::time::Instant::now() < deadline {
+        while !output.contains(&b'\n') && std::time::Instant::now() < deadline {
             output.extend(capture.drain());
             std::thread::yield_now();
         }
