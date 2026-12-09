@@ -463,6 +463,7 @@ pub struct CacheAgent {
     /// Transient progress can share a UI's stderr capture without entering its
     /// persistent diagnostic history. Independent of optional event recording.
     progress_reporter: Option<Arc<ProgressReporter>>,
+    progress_busy: Arc<AtomicBool>,
     /// Whether this session has said the store skipped a result for want of
     /// space; it is said once however many results that skips.
     space_refusal_reported: Arc<AtomicBool>,
@@ -1097,6 +1098,7 @@ impl CacheAgent {
             prefetch_tasks: Arc::new(Mutex::new(Vec::new())),
             diagnostics: Arc::new(Mutex::new(BTreeSet::new())),
             progress_reporter: None,
+            progress_busy: Arc::default(),
             space_refusal_reported: Arc::default(),
             file_digests: Arc::new(Mutex::new(BTreeMap::new())),
             file_digest_locks: Arc::new(Mutex::new(BTreeMap::new())),
@@ -2550,10 +2552,32 @@ impl CacheAgent {
                     // Transient warning-level feedback: do not spend the
                     // diagnostic budget or accumulate warning-browser entries
                     // for a new elapsed time or queue position every minute.
-                    if let Some(reporter) = &self.progress_reporter {
-                        reporter(&message);
-                    } else {
-                        eprintln!("mbx[warning]: {message}");
+                    if !self.progress_busy.swap(true, Ordering::AcqRel) {
+                        let busy = Arc::clone(&self.progress_busy);
+                        let reporter = self.progress_reporter.clone();
+                        // A full stderr pipe must not occupy cache request
+                        // workers. At most one detached print is outstanding;
+                        // further notices are best-effort and can be dropped.
+                        if std::thread::Builder::new()
+                            .name("mbx-progress-output".into())
+                            .spawn(move || {
+                                struct Reset(Arc<AtomicBool>);
+                                impl Drop for Reset {
+                                    fn drop(&mut self) {
+                                        self.0.store(false, Ordering::Release);
+                                    }
+                                }
+                                let _reset = Reset(busy);
+                                if let Some(reporter) = reporter {
+                                    reporter(&message);
+                                } else {
+                                    eprintln!("mbx[warning]: {message}");
+                                }
+                            })
+                            .is_err()
+                        {
+                            self.progress_busy.store(false, Ordering::Release);
+                        }
                     }
                 } else {
                     debug!(target: &target, "{message}");

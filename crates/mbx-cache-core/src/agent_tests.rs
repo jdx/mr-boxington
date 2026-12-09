@@ -183,6 +183,45 @@ async fn records_compiler_time_by_outcome_and_crate() {
 }
 
 #[tokio::test]
+async fn a_stalled_progress_printer_cannot_block_cache_requests() {
+    let directory = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let agent = CacheAgent::new(directory.path().join("cache"), "test-version")
+        .with_progress_reporter(move |_| {
+            entered_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        });
+    let progress = || AgentRequest::RecordDebug {
+        target: "mbx::scheduler-progress".into(),
+        message: "still waiting".into(),
+    };
+    assert!(matches!(
+        agent.respond(progress()).await,
+        AgentResponse::DebugRecorded
+    ));
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    for _ in 0..100 {
+        assert!(matches!(
+            agent.respond(progress()).await,
+            AgentResponse::DebugRecorded
+        ));
+    }
+    assert!(matches!(
+        agent.respond(AgentRequest::RecordUnconsulted).await,
+        AgentResponse::UnconsultedRecorded
+    ));
+    assert!(
+        entered_rx.try_recv().is_err(),
+        "one outstanding printer only"
+    );
+    release_tx.send(()).unwrap();
+}
+
+#[tokio::test]
 async fn scheduler_progress_does_not_consume_or_depend_on_the_diagnostic_budget() {
     let directory = tempfile::tempdir().unwrap();
     let agent = CacheAgent::new(directory.path().join("cache"), "test-version");

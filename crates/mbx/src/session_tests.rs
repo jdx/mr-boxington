@@ -2523,8 +2523,14 @@ fn session_progress_uses_the_inline_display_capture_without_event_recording() {
             ));
             session.finish().await.unwrap();
         });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut output = Vec::new();
+        while output.is_empty() && std::time::Instant::now() < deadline {
+            output.extend(capture.drain());
+            std::thread::yield_now();
+        }
         assert_eq!(
-            String::from_utf8(capture.drain()).unwrap(),
+            String::from_utf8(output).unwrap(),
             "mbx[warning]: queue position 2 of 3\n"
         );
         return;
