@@ -32,6 +32,23 @@ pub(crate) fn report_shim_warning(message: &str) {
     report_shim_diagnostic(Severity::Warning, message);
 }
 
+/// Transient scheduler feedback at warning level, without storing each update
+/// in the session's capped diagnostic history. Compiler stderr stays reserved.
+pub(crate) fn report_shim_progress(message: &str) {
+    let message = diagnostic_message(message);
+    let response = request_agent(&[AgentRequest::RecordDebug {
+        target: "mbx::scheduler-progress".into(),
+        message: message.clone(),
+    }])
+    .ok()
+    .and_then(|responses| responses.into_iter().next());
+    if !matches!(response, Some(AgentResponse::DebugRecorded))
+        && !STDERR_RESERVED.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        note(&format!("mbx[warning]: {message}"));
+    }
+}
+
 /// Report a shim diagnostic that only matters when debugging.
 ///
 /// For expected situations that cost at most one uncached compile. Dropped

@@ -1308,7 +1308,7 @@ fn flight_owner_status(path: &Path, previous_duration: Option<Duration>) -> Stri
     }
     if let Some(duration) = previous_duration.filter(|duration| !duration.is_zero()) {
         details.push(format!(
-            "previous compile took {} (not an ETA)",
+            "estimated compile duration {} (based on previous run; excludes queue and restore time)",
             wait_time(duration)
         ));
     }
@@ -1571,7 +1571,7 @@ pub(crate) fn flight(adapter: &'static str, invocation: &str, label: &str) -> Op
         label,
         FlightWait::default(),
         || {},
-        crate::session::report_shim_warning,
+        crate::session::report_shim_progress,
     ) {
         Ok(flight) => Some(flight),
         Err(error) => {
@@ -2432,7 +2432,7 @@ impl Pool {
                     || "queue snapshot unavailable".into(),
                     |snapshot| snapshot.message(self.priority.as_str(), state.last_gate),
                 );
-                crate::session::report_shim_warning(&format!(
+                crate::session::report_shim_progress(&format!(
                     "{} ({}) for compiler capacity for {}; requesting {} cores and {} memory bytes; {status}",
                     if last_notice.is_none() {
                         "waiting"
@@ -2629,7 +2629,7 @@ impl Pool {
                     || "queue snapshot unavailable".into(),
                     |snapshot| snapshot.message(self.priority.as_str(), state.last_gate),
                 );
-                crate::session::report_shim_warning(&format!(
+                crate::session::report_shim_progress(&format!(
                     "{} ({}) for a resource reservation; requesting {} cores and {} memory bytes; {status}",
                     if last_notice.is_none() {
                         "waiting"

@@ -183,6 +183,59 @@ async fn records_compiler_time_by_outcome_and_crate() {
 }
 
 #[tokio::test]
+async fn scheduler_progress_does_not_consume_or_depend_on_the_diagnostic_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent = CacheAgent::new(directory.path().join("cache"), "test-version");
+    for index in 0..MAX_DIAGNOSTICS + 10 {
+        assert!(matches!(
+            agent
+                .respond(AgentRequest::RecordDebug {
+                    target: "mbx::scheduler-progress".into(),
+                    message: format!("still waiting {index} minutes; queue position 2 of 3"),
+                })
+                .await,
+            AgentResponse::DebugRecorded
+        ));
+    }
+    assert!(agent.diagnostics.lock().unwrap().is_empty());
+    for index in 0..MAX_DIAGNOSTICS {
+        assert!(matches!(
+            agent
+                .respond(AgentRequest::RecordWarning {
+                    message: format!("cache warning {index}"),
+                })
+                .await,
+            AgentResponse::WarningRecorded
+        ));
+    }
+    assert!(matches!(
+        agent
+            .respond(AgentRequest::RecordDebug {
+                target: "mbx::scheduler-progress".into(),
+                message: "still waiting after warning budget was filled".into(),
+            })
+            .await,
+        AgentResponse::DebugRecorded
+    ));
+    assert_eq!(agent.diagnostics.lock().unwrap().len(), MAX_DIAGNOSTICS);
+    for message in [
+        String::new(),
+        "bad\nmessage".into(),
+        "x".repeat(MAX_DIAGNOSTIC_BYTES + 1),
+    ] {
+        assert!(matches!(
+            agent
+                .respond(AgentRequest::RecordDebug {
+                    target: "mbx::scheduler-progress".into(),
+                    message,
+                })
+                .await,
+            AgentResponse::Error { .. }
+        ));
+    }
+}
+
+#[tokio::test]
 async fn surfaces_each_shim_diagnostic_once_per_severity() {
     struct Collected(Mutex<Vec<(DiagnosticLevel, String)>>);
     impl AgentEventObserver for Collected {

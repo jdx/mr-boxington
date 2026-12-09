@@ -5432,7 +5432,9 @@ fn flight_feedback_uses_advisory_owner_identity_and_historical_duration() {
     let status = flight_owner_status(&holder.path, Some(Duration::from_secs(187)));
     assert!(status.contains(&format!("wrapper PID {}", std::process::id())));
     assert!(status.contains("ownership reported"));
-    assert!(status.contains("previous compile took 3m07s (not an ETA)"));
+    assert!(status.contains(
+        "estimated compile duration 3m07s (based on previous run; excludes queue and restore time)"
+    ));
     let mut owner: FlightOwner =
         serde_json::from_slice(&std::fs::read(owner_path(&holder.path)).unwrap()).unwrap();
     owner.attempt = "old-holder".into();

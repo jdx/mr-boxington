@@ -2530,6 +2530,11 @@ impl CacheAgent {
                         .entry(unit)
                         .or_default()
                         .insert(outcome.to_string());
+                } else if target == "mbx::scheduler-progress" {
+                    // Transient warning-level feedback: do not spend the
+                    // diagnostic budget or accumulate warning-browser entries
+                    // for a new elapsed time or queue position every minute.
+                    eprintln!("mbx[warning]: {message}");
                 } else {
                     debug!(target: &target, "{message}");
                 }
