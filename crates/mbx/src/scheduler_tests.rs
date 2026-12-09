@@ -907,6 +907,7 @@ fn the_sweep_keeps_fresh_and_held_flights_and_drops_the_rest() {
             inflight.join(name),
             inflight.join(format!("{name}.prediction")),
             inflight.join(format!("{name}.attempt")),
+            inflight.join(format!("{name}.owner")),
         ] {
             if path.exists() {
                 std::fs::File::options()
@@ -926,8 +927,11 @@ fn the_sweep_keeps_fresh_and_held_flights_and_drops_the_rest() {
     assert!(!inflight.join("rustc-old").exists(), "stale flights go");
     assert!(!inflight.join("rustc-old.prediction").exists());
     assert!(!inflight.join("rustc-old.attempt").exists());
+    assert!(!inflight.join("rustc-old.owner").exists());
     assert!(inflight.join("rustc-fresh").exists(), "fresh flights stay");
     assert!(inflight.join("rustc-fresh.prediction").exists());
+    assert!(inflight.join("rustc-fresh.owner").exists());
+    assert!(inflight.join("rustc-held.owner").exists());
     assert!(
         inflight.join("rustc-held").exists(),
         "a lock that cannot be taken is a live compilation, whatever its age"
@@ -5327,6 +5331,146 @@ fn an_unpublished_holder_does_not_release_its_waiter_on_a_miss() {
         let mut probe = fslock::LockFile::open(&waiter.path).unwrap();
         assert!(!probe.try_lock().unwrap());
     }
+}
+
+#[test]
+fn admission_feedback_tracks_live_peers_without_decision_logging() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(dir.path(), 2, 100);
+    pool.events = false;
+    let held = pool.try_admit(2, None).unwrap().unwrap();
+    let resources = Resources {
+        cpu: 1,
+        memory_bytes: 100,
+    };
+    let mut low_pool = pool_at(dir.path(), 2, 100);
+    low_pool.events = false;
+    low_pool.priority = SchedulerPriority::Low;
+    let mut low = AdmissionState::new(0);
+    assert!(
+        low_pool
+            .try_admit_state(resources, 1, None, &mut low, None)
+            .unwrap()
+            .is_none()
+    );
+    let mut first = AdmissionState::new(0);
+    first.feedback_due = true;
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut first, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        first.queued.as_ref().unwrap().record.is_none(),
+        "events are off"
+    );
+    assert_eq!(first.feedback.as_ref().unwrap().queue, Some((1, 1)));
+    let mut second = AdmissionState::new(0);
+    second.feedback_due = true;
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut second, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(second.feedback.as_ref().unwrap().queue, Some((2, 2)));
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut first, None)
+            .unwrap()
+            .is_none()
+    );
+    let snapshot = first.feedback.as_ref().unwrap();
+    assert_eq!(snapshot.queue, Some((1, 2)), "retry counts self once");
+    assert_eq!(snapshot.active, 1);
+    assert_eq!(
+        snapshot.charged,
+        Resources {
+            cpu: 2,
+            memory_bytes: 200
+        }
+    );
+    assert!(
+        snapshot
+            .message("normal", None)
+            .contains("queue position 1 of 2 among normal-priority requests")
+    );
+    drop(first);
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut second, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        second.feedback.as_ref().unwrap().queue,
+        Some((1, 1)),
+        "cancelled peer leaves queue"
+    );
+
+    pool.available_memory = || Some(crate::util::Available::host(0));
+    assert!(
+        pool.try_admit_state(resources, 1, Some(100), &mut second, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(second.queued.is_none());
+    let snapshot = second.feedback.as_ref().unwrap();
+    assert!(
+        snapshot.queue.is_none(),
+        "a gate must not show the old position"
+    );
+    assert!(
+        snapshot
+            .message("normal", second.last_gate)
+            .contains("not queued; waiting for available-memory")
+    );
+    drop((held, low));
+}
+
+#[test]
+fn flight_feedback_uses_advisory_owner_identity_and_historical_duration() {
+    let dir = tempfile::tempdir().unwrap();
+    let holder = flight_at(dir.path(), "rustc", "owner").unwrap();
+    let status = flight_owner_status(&holder.path, Some(Duration::from_secs(187)));
+    assert!(status.contains(&format!("wrapper PID {}", std::process::id())));
+    assert!(status.contains("ownership reported"));
+    assert!(status.contains("previous compile took 3m07s (not an ETA)"));
+    let mut owner: FlightOwner =
+        serde_json::from_slice(&std::fs::read(owner_path(&holder.path)).unwrap()).unwrap();
+    owner.attempt = "old-holder".into();
+    std::fs::write(
+        owner_path(&holder.path),
+        serde_json::to_vec(&owner).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        flight_owner_status(&holder.path, None).is_empty(),
+        "stale owner ignored"
+    );
+    std::fs::write(owner_path(&holder.path), b"invalid").unwrap();
+    assert!(flight_owner_status(&holder.path, Some(Duration::ZERO)).is_empty());
+    std::fs::remove_file(owner_path(&holder.path)).unwrap();
+    assert!(
+        flight_owner_status(&holder.path, None).is_empty(),
+        "old holder has no metadata"
+    );
+    assert!(flight_owner_status(&holder.path, Some(Duration::from_millis(10))).contains("<1s"));
+}
+
+#[test]
+fn unavailable_owner_metadata_does_not_abandon_a_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(owner_path(
+        &dir.path().join(INFLIGHT_DIR).join("cc-unwritable"),
+    ))
+    .unwrap();
+    let holder = flight_at(dir.path(), "cc", "unwritable").unwrap();
+    holder.leave("prediction");
+    drop(holder);
+    assert_eq!(
+        flight_at(dir.path(), "cc", "unwritable")
+            .unwrap()
+            .inherited(),
+        Some("prediction")
+    );
 }
 
 #[test]
