@@ -129,6 +129,18 @@ produce reports without proposing an update; `source` measures the selected
 source ref instead of the latest release. Do not hand-edit timings to match an
 expected result.
 
+`refresh_report.py` writes that pull request's description. It compares the
+refreshed mbx rows with the published ones and lists what needs a look first: a
+row that slowed by more than 15% with no overlap between the two runs' trials,
+a scenario that gained cache misses, and a tool that newly beat mbx in every
+trial. Where a scenario has a raw cargo row, cargo's change between the same
+two runs is shown beside the mbx row, so a slower runner is not read as a
+slower mbx. The warm scenario has no cargo row and so no control. The
+contention batch uses its unscheduled run, which is still mbx and shares any
+cost mbx adds to a cold build.
+When a project has nothing published, or its published file cannot be read, the
+description says that nothing was compared instead of reporting no changes.
+
 ## CI cache actions
 
 The [`bench-ci-caches` workflow](../.github/workflows/bench-ci-caches.yml)
