@@ -15,10 +15,11 @@
 //! being recorded, because it is the lockfile that says what is unused.
 
 use mbx_cache_core::CacheDigest;
+use mbx_cache_store::checkout_reads;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// Records, in a managed target directory, which `Cargo.lock` the last build
 /// that succeeded there used. Its modification time is when builds there
@@ -56,13 +57,27 @@ impl LockedPackages {
     /// The packages of `workspace_root`'s lockfile, if the last successful
     /// build into `view` used it as it is now, and one already had before
     /// `settled`.
+    ///
+    /// This runs in a collection, for every checkout with a managed target,
+    /// so a lockfile that cannot be read in time counts as one that cannot be
+    /// read: see [`mbx_cache_store::checkout_reads`].
     pub(crate) fn built(view: &Path, workspace_root: &Path, settled: SystemTime) -> Option<Self> {
+        Self::built_within(view, workspace_root, settled, checkout_reads::LIMIT)
+    }
+
+    pub(crate) fn built_within(
+        view: &Path,
+        workspace_root: &Path,
+        settled: SystemTime,
+        limit: Duration,
+    ) -> Option<Self> {
         let stamp = view.join(STAMP);
         if std::fs::metadata(&stamp).ok()?.modified().ok()? > settled {
             return None;
         }
         let recorded = std::fs::read_to_string(stamp).ok()?;
-        let lockfile = std::fs::read(workspace_root.join("Cargo.lock")).ok()?;
+        let lockfile =
+            checkout_reads::read_within(&workspace_root.join("Cargo.lock"), limit).ok()?;
         if CacheDigest::blake3(&lockfile).hash != recorded {
             return None;
         }
