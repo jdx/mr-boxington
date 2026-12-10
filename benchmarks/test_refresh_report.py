@@ -262,13 +262,19 @@ class BodyTest(unittest.TestCase):
                 wrong_shape = refresh_report.body(
                     root / "published", root / "refreshed", root / "summaries", "https://example.test/run"
                 )
-        self.assertEqual(warnings.getvalue().count("::warning::"), 2)
+                (root / "published" / "results.json").write_text(
+                    '{"versions": {"mbx": "1.9.0"}, "scenarios": "broken"}', encoding="utf-8"
+                )
+                not_a_list = refresh_report.body(
+                    root / "published", root / "refreshed", root / "summaries", "https://example.test/run"
+                )
+        self.assertEqual(warnings.getvalue().count("::warning::"), 3)
 
         self.assertIn("Nothing stands out", body)
         self.assertIn("Nothing was compared for hk or aube", first)
         self.assertNotIn("Nothing stands out", first)
         self.assertIn("### hk: mbx 2.0.0, first measurement", first)
-        for text in (broken, wrong_shape):
+        for text in (broken, wrong_shape, not_a_list):
             # Rows of a file that was there are not new.
             self.assertIn("| commit | - | 10.0 s | - | - | - | not compared |", text)
             self.assertIn("\n1 not compared. The published results for this subject", text)

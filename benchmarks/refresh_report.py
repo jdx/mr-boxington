@@ -93,9 +93,14 @@ def published_scenarios(
     """
     if result is None:
         return {}, 0
+    entries = result["scenarios"]
+    if not isinstance(entries, list):
+        # Text or a mapping would iterate, one character or key at a time.
+        # That is not a list with bad entries; the whole file is unreadable.
+        raise TypeError("the published scenarios are not a list")
     found: dict[str, dict[str, object]] = {}
     lost = 0
-    for entry in result["scenarios"]:  # type: ignore[union-attr]
+    for entry in entries:
         try:
             found[str(entry["scenario"])] = entry
         except UNREADABLE:
