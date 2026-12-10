@@ -326,6 +326,26 @@ class BodyTest(unittest.TestCase):
         self.assertTrue(findings[1].startswith("**hk commit**: mbx took 13.0 s, up from 10.0 s (+30%)"))
         self.assertEqual(len(findings), 2)
 
+    def test_unreadable_rows_are_not_called_new(self) -> None:
+        broken = cell("mbx", 3.0, 3.0, 3.0)
+        del broken["wall_duration_ns"]
+        published = results(scenario("warm", broken, cell("kache", 4.0, 4.0, 4.0)))
+        refreshed = results(scenario("warm", cell("mbx", 3.0, 3.0, 3.0), cell("kache", 2.0, 2.0, 2.0)))
+
+        with tempfile.TemporaryDirectory() as directory:
+            body = self.write(Path(directory), published, refreshed)
+        look = body[body.index("### Needs a look") : body.index("### hk:")]
+
+        self.assertIn("Nothing was compared for hk or aube: the published results are missing,", look)
+        self.assertNotIn("is new", look)
+        self.assertNotIn("Nothing stands out", look)
+        self.assertIn(
+            "kache is ahead of mbx in every trial (2.00 s against 3.00 s). "
+            "The published row could not be read, so this may not be new.",
+            look,
+        )
+        self.assertNotIn("The site has no earlier number", look)
+
     def test_a_published_file_without_its_mbx_version_is_still_compared(self) -> None:
         published = results(scenario("commit", cell("mbx", 10.0, 10.0, 10.1)))
         del published["versions"]

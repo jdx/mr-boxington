@@ -298,6 +298,8 @@ def compare_row(
             if disjoint(was, before) and seconds(was) < seconds(before):
                 continue  # Already behind this tool on the site.
             since = "On the site now it is not."
+        elif unreadable:
+            since = "The published row could not be read, so this may not be new."
         else:
             since = "The site has no earlier number for this pair."
         findings.append(
@@ -414,7 +416,7 @@ def body(published: Path, refreshed: Path, summaries: Path, run_url: str) -> str
         # An all-clear would claim a comparison that was not made.
         lines.append(
             f"Nothing was compared for {' or '.join(uncompared)}: the published results are "
-            "missing, unreadable, or share no scenario with this run, so every row there is new."
+            "missing, unreadable, or share no scenario with this run."
         )
         if findings or len(uncompared) < len(SUBJECT_FILES):
             lines.append("")
