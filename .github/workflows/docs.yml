@@ -33,7 +33,9 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # A changed benchmark invalidates the reels. Give a cold runner time
+    # to fetch system packages, render both videos, and still build the site.
+    timeout-minutes: 35
     # Read-only: this job also runs pull request code. configure-pages only
     # reads the site's settings; publishing needs write access, which only the
     # deploy job below has, and it runs only on main.
@@ -78,7 +80,7 @@ jobs:
         if: steps.showreel.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q ffmpeg
+          sudo apt-get install -y -q --no-install-recommends ffmpeg
           (cd docs && aube install && aube exec playwright-core install --with-deps chromium-headless-shell)
           echo "SHOWREEL_REQUIRE_CHROMIUM=1" >> "$GITHUB_ENV"
           mise run render:showreel
