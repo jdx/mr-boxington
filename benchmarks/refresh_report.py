@@ -219,7 +219,9 @@ def compare(
                 f"({percent(change(before, now))}), and no trial of one run reached the other's range."
             )
             if control_text != "-":
-                finding += f" The control moved less: {control_text}."
+                # Stated, not characterized: the control may have moved less
+                # the same way, or the other way entirely.
+                finding += f" Its control: {control_text}."
             findings.append(finding)
         if missed is not None and missed_before is not None and missed > missed_before:
             findings.append(
@@ -298,8 +300,9 @@ def body(published: Path, refreshed: Path, summaries: Path, run_url: str) -> str
         lines += [f"- {finding}" for finding in findings]
     else:
         lines.append(
-            f"Nothing stands out: no mbx row slowed by more than {NOISE:.0%} clear of its trials, "
-            "no scenario gained cache misses, and no tool newly beat mbx in every trial."
+            f"Nothing stands out: no mbx row slowed by more than {NOISE:.0%}, clear of its trials, "
+            "without its control slowing as far; no scenario gained cache misses; and no tool "
+            "newly beat mbx in every trial."
         )
     lines += [
         "",

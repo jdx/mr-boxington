@@ -83,7 +83,16 @@ class CompareTest(unittest.TestCase):
         self.assertIn("| commit | 10.0 s | 12.0 s | +20% | cargo +5% | - | slower |", section)
         self.assertEqual(len(findings), 1)
         self.assertIn("**hk commit**: mbx took 12.0 s, up from 10.0 s (+20%)", findings[0])
-        self.assertIn("The control moved less: cargo +5%.", findings[0])
+        self.assertIn("Its control: cargo +5%.", findings[0])
+
+    def test_does_not_call_a_control_that_sped_up_a_smaller_move(self) -> None:
+        published = results(scenario("commit", cell("cargo", 20.0), cell("mbx", 10.0, 10.0, 10.0)))
+        refreshed = results(scenario("commit", cell("cargo", 14.0), cell("mbx", 12.0, 12.0, 12.0)))
+
+        _, findings = refresh_report.compare("hk", published, refreshed)
+
+        self.assertEqual(len(findings), 1)
+        self.assertTrue(findings[0].endswith("Its control: cargo -30%."), findings[0])
 
     def test_the_contention_batch_is_read_against_the_unscheduled_run(self) -> None:
         published = results(
@@ -209,6 +218,19 @@ class BodyTest(unittest.TestCase):
 
         self.assertIn("Nothing stands out", body)
         self.assertIn("### hk: mbx 2.0.0, measured again", body)
+
+    def test_the_clear_report_does_not_deny_a_slowdown_the_control_shared(self) -> None:
+        published = results(scenario("commit", cell("cargo", 20.0), cell("mbx", 10.0, 10.0, 10.0)))
+        refreshed = results(scenario("commit", cell("cargo", 25.0), cell("mbx", 12.0, 12.0, 12.0)))
+
+        with tempfile.TemporaryDirectory() as directory:
+            body = self.write(Path(directory), published, refreshed)
+
+        self.assertIn("| commit | 10.0 s | 12.0 s | +20% | cargo +25% | - | follows the control |", body)
+        self.assertIn(
+            "no mbx row slowed by more than 15%, clear of its trials, without its control slowing as far",
+            body,
+        )
 
 
 if __name__ == "__main__":
