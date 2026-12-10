@@ -57,6 +57,10 @@ def load(path: Path) -> dict[str, object] | None:
         return None
 
 
+# What reading a malformed results file raises.
+UNREADABLE = (AttributeError, KeyError, TypeError, ValueError, ZeroDivisionError)
+
+
 def load_published(path: Path) -> tuple[dict[str, object] | None, bool]:
     """The published results, and whether a file was there but unreadable.
 
@@ -214,10 +218,93 @@ def heading(
         return f"### {subject}: mbx {new}, nothing to compare with"
     if published is None:
         return f"### {subject}: mbx {new}, first measurement"
-    old = published["versions"]["mbx"]  # type: ignore[index]
+    versions = published.get("versions")
+    old = versions.get("mbx") if isinstance(versions, dict) else None
+    if old is None:
+        return f"### {subject}: mbx {new}, published version not recorded"
     if old == new:
         return f"### {subject}: mbx {new}, measured again"
     return f"### {subject}: mbx {old} to {new}"
+
+
+def compare_row(
+    subject: str,
+    name: str,
+    scenario: dict[str, object],
+    published: dict[str, object] | None,
+    unreadable: bool = False,
+) -> tuple[str, list[str], str] | None:
+    """One scenario's table row, its findings and its verdict; None when the
+    run has no mbx row for it. `unreadable` marks a published scenario that
+    was there and could not be read, which is not the same as a new row."""
+    findings: list[str] = []
+    now_tools = tools(scenario)
+    before_tools = tools(published)
+    now = now_tools.get(MBX)
+    if now is None:
+        return None
+    before = before_tools.get(MBX)
+    control = control_name(scenario)
+    verdict = read(before, now, before_tools.get(control), now_tools.get(control))
+    if unreadable:
+        verdict = "not compared"
+    where = f"**{subject} {name}**"
+
+    control_text = "-"
+    if control in before_tools and control in now_tools:
+        drift = percent(change(before_tools[control], now_tools[control]))
+        control_text = f"{control.removeprefix('mbx-')} {drift}"
+
+    missed, missed_before = misses(now), misses(before)
+    if missed is None:
+        misses_text = "-"
+    elif missed_before is None or missed_before == missed:
+        misses_text = str(missed)
+    else:
+        misses_text = f"{missed_before} to {missed}"
+
+    row = (
+        f"| {name} | {duration_text(before) if before else '-'} | {duration_text(now)} "
+        f"| {percent(change(before, now)) if before else '-'} | {control_text} "
+        f"| {misses_text} | {verdict} |"
+    )
+    if unreadable:
+        findings.append(
+            f"{where}: the published row could not be read, so this row was not compared."
+        )
+
+    if verdict == "slower" and before is not None:
+        finding = (
+            f"{where}: mbx took {duration_text(now)}, up from {duration_text(before)} "
+            f"({percent(change(before, now))}), and no trial of one run reached the other's range."
+        )
+        if control_text != "-":
+            # Stated, not characterized: the control may have moved less
+            # the same way, or the other way entirely.
+            finding += f" Its control: {control_text}."
+        else:
+            finding += " This row has no control, so the move may be the runner's."
+        findings.append(finding)
+    if missed is not None and missed_before is not None and missed > missed_before:
+        findings.append(
+            f"{where}: mbx missed the cache {times(missed)}, up from {missed_before}. "
+            "A miss count does not depend on the runner's speed."
+        )
+    for tool, cell in now_tools.items():
+        if tool == MBX or not (disjoint(cell, now) and seconds(cell) < seconds(now)):
+            continue
+        was = before_tools.get(tool)
+        if before is not None and was is not None:
+            if disjoint(was, before) and seconds(was) < seconds(before):
+                continue  # Already behind this tool on the site.
+            since = "On the site now it is not."
+        else:
+            since = "The site has no earlier number for this pair."
+        findings.append(
+            f"{where}: {tool} is ahead of mbx in every trial "
+            f"({duration_text(cell)} against {duration_text(now)}). {since}"
+        )
+    return row, findings, verdict
 
 
 def compare(
@@ -234,71 +321,26 @@ def compare(
     reads: list[str] = []
 
     for name, scenario in scenarios(refreshed).items():
-        now_tools = tools(scenario)
-        before_tools = tools(before_scenarios.get(name))
-        now = now_tools.get(MBX)
-        if now is None:
+        was = before_scenarios.get(name)
+        try:
+            outcome = compare_row(subject, name, scenario, was)
+        except UNREADABLE:
+            if was is None:
+                raise
+            # One published row that cannot be read costs that row its
+            # comparison, not every other row its findings. If the fault is
+            # in the refreshed row, this raises again.
+            outcome = compare_row(subject, name, scenario, None, unreadable=True)
+        if outcome is None:
             continue
-        before = before_tools.get(MBX)
-        control = control_name(scenario)
-        verdict = read(before, now, before_tools.get(control), now_tools.get(control))
+        row, found, verdict = outcome
+        rows.append(row)
+        findings += found
         reads.append(verdict)
-        where = f"**{subject} {name}**"
-
-        control_text = "-"
-        if control in before_tools and control in now_tools:
-            drift = percent(change(before_tools[control], now_tools[control]))
-            control_text = f"{control.removeprefix('mbx-')} {drift}"
-
-        missed, missed_before = misses(now), misses(before)
-        if missed is None:
-            misses_text = "-"
-        elif missed_before is None or missed_before == missed:
-            misses_text = str(missed)
-        else:
-            misses_text = f"{missed_before} to {missed}"
-
-        rows.append(
-            f"| {name} | {duration_text(before) if before else '-'} | {duration_text(now)} "
-            f"| {percent(change(before, now)) if before else '-'} | {control_text} "
-            f"| {misses_text} | {verdict} |"
-        )
-
-        if verdict == "slower" and before is not None:
-            finding = (
-                f"{where}: mbx took {duration_text(now)}, up from {duration_text(before)} "
-                f"({percent(change(before, now))}), and no trial of one run reached the other's range."
-            )
-            if control_text != "-":
-                # Stated, not characterized: the control may have moved less
-                # the same way, or the other way entirely.
-                finding += f" Its control: {control_text}."
-            else:
-                finding += " This row has no control, so the move may be the runner's."
-            findings.append(finding)
-        if missed is not None and missed_before is not None and missed > missed_before:
-            findings.append(
-                f"{where}: mbx missed the cache {times(missed)}, up from {missed_before}. "
-                "A miss count does not depend on the runner's speed."
-            )
-        for tool, cell in now_tools.items():
-            if tool == MBX or not (disjoint(cell, now) and seconds(cell) < seconds(now)):
-                continue
-            was = before_tools.get(tool)
-            if before is not None and was is not None:
-                if disjoint(was, before) and seconds(was) < seconds(before):
-                    continue  # Already behind this tool on the site.
-                since = "On the site now it is not."
-            else:
-                since = "The site has no earlier number for this pair."
-            findings.append(
-                f"{where}: {tool} is ahead of mbx in every trial "
-                f"({duration_text(cell)} against {duration_text(now)}). {since}"
-            )
 
     counts = ", ".join(
         f"{reads.count(verdict)} {verdict}"
-        for verdict in ("slower", "faster", "follows the control", "within noise", "new")
+        for verdict in ("not compared", "slower", "faster", "follows the control", "within noise", "new")
         if verdict in reads
     )
     section = [
@@ -311,7 +353,7 @@ def compare(
         *rows,
         "",
     ]
-    return section, findings, sum(verdict != "new" for verdict in reads)
+    return section, findings, sum(verdict not in ("new", "not compared") for verdict in reads)
 
 
 def body(published: Path, refreshed: Path, summaries: Path, run_url: str) -> str:
@@ -330,10 +372,11 @@ def body(published: Path, refreshed: Path, summaries: Path, run_url: str) -> str
         old, unreadable = load_published(published / name)
         try:
             section, found, matched = compare(subject, old, new)
-        except (AttributeError, KeyError, TypeError, ValueError, ZeroDivisionError):
+        except UNREADABLE:
             if old is None:
                 raise
-            # It parsed, but is not a results file this can read.
+            # It parsed, but is not a results file at all: a row that cannot
+            # be read is handled in `compare`, and costs only that row.
             old, unreadable = None, True
         if old is None:
             section, found, matched = compare(subject, None, new, unreadable)

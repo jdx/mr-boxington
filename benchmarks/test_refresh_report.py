@@ -300,6 +300,51 @@ class BodyTest(unittest.TestCase):
             findings[0],
         )
 
+    def test_one_unreadable_published_row_costs_only_that_row(self) -> None:
+        broken = cell("mbx", 3.0, 3.0, 3.0)
+        del broken["wall_duration_ns"]
+        published = results(
+            scenario("warm", broken),
+            scenario("commit", cell("mbx", 10.0, 10.0, 10.1), cell("cargo", 20.0, 20.0, 20.1)),
+            mbx="1.9.0",
+        )
+        refreshed = results(
+            scenario("warm", cell("mbx", 3.0, 3.0, 3.0)),
+            scenario("commit", cell("mbx", 13.0, 13.0, 13.1), cell("cargo", 20.0, 20.0, 20.1)),
+        )
+
+        section, findings, matched = refresh_report.compare("hk", published, refreshed)
+
+        self.assertEqual(matched, 1)
+        self.assertEqual(section[0], "### hk: mbx 1.9.0 to 2.0.0")
+        self.assertTrue(section[2].startswith("1 not compared, 1 slower. "), section[2])
+        self.assertIn("| warm | - | 3.00 s | - | - | - | not compared |", section)
+        self.assertEqual(
+            findings[0],
+            "**hk warm**: the published row could not be read, so this row was not compared.",
+        )
+        self.assertTrue(findings[1].startswith("**hk commit**: mbx took 13.0 s, up from 10.0 s (+30%)"))
+        self.assertEqual(len(findings), 2)
+
+    def test_a_published_file_without_its_mbx_version_is_still_compared(self) -> None:
+        published = results(scenario("commit", cell("mbx", 10.0, 10.0, 10.1)))
+        del published["versions"]
+        refreshed = results(scenario("commit", cell("mbx", 13.0, 13.0, 13.1)))
+
+        section, findings, matched = refresh_report.compare("hk", published, refreshed)
+
+        self.assertEqual(matched, 1)
+        self.assertEqual(section[0], "### hk: mbx 2.0.0, published version not recorded")
+        self.assertEqual(len(findings), 1)
+
+    def test_an_unreadable_refreshed_row_is_still_fatal(self) -> None:
+        broken = cell("mbx", 3.0, 3.0, 3.0)
+        del broken["wall_duration_ns"]
+        published = results(scenario("warm", cell("mbx", 3.0, 3.0, 3.0)))
+
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(KeyError):
+            self.write(Path(directory), published, results(scenario("warm", broken)))
+
     def test_a_malformed_refreshed_file_is_still_fatal(self) -> None:
         same = results(scenario("commit", cell("mbx", 10.0, 10.0, 10.0)))
 
