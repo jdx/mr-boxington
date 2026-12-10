@@ -74,7 +74,10 @@ def load_published(path: Path) -> tuple[dict[str, object] | None, bool]:
         published = load(path)
     except ValueError:
         return None, True
-    if published is not None and not isinstance(published, dict):
+    if published is None:
+        # No file, or a file that holds JSON null: only the first is missing.
+        return None, path.is_file()
+    if not isinstance(published, dict):
         return None, True
     return published, False
 

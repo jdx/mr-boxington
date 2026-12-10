@@ -449,6 +449,16 @@ class BodyTest(unittest.TestCase):
                     refresh_report.compare("hk", old, refreshed)
                 self.assertIn("refreshed warm: mbx has the duration", str(raised.exception))
 
+    def test_a_published_file_holding_null_is_unreadable_not_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.json"
+            missing = refresh_report.load_published(path)
+            path.write_text("null", encoding="utf-8")
+            null = refresh_report.load_published(path)
+
+        self.assertEqual(missing, (None, False))
+        self.assertEqual(null, (None, True))
+
     def test_a_malformed_refreshed_file_is_still_fatal(self) -> None:
         same = results(scenario("commit", cell("mbx", 10.0, 10.0, 10.0)))
 
