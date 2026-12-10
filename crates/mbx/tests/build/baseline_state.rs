@@ -407,15 +407,6 @@ fn a_ci_build_keeps_no_baseline_state_and_a_local_build_restores_its_results() {
     let project = tempfile::tempdir().unwrap();
     let reports = tempfile::tempdir().unwrap();
     write_baseline_project(project.path());
-    // Windows embeds the physical object paths in debug information.
-    // Verification compares bytes, so keep that unrelated difference out
-    // of this fixture while retaining the same profile for every build.
-    let mut manifest = std::fs::OpenOptions::new()
-        .append(true)
-        .open(project.path().join("Cargo.toml"))
-        .unwrap();
-    use std::io::Write as _;
-    writeln!(manifest, "\n[profile.dev]\ndebug = 0").unwrap();
 
     let plain = tempfile::tempdir().unwrap();
     let (stats, _) = build_with(
@@ -435,7 +426,7 @@ fn a_ci_build_keeps_no_baseline_state_and_a_local_build_restores_its_results() {
     let ci_plain = stored_results(plain.path());
     assert_eq!(ci_plain.len(), 3, "{ci_plain:?}");
     wipe_target(project.path());
-    let (verified, _) = build_with(
+    let (verified, stderr) = build_with(
         project.path(),
         plain.path(),
         &reports.path().join("ci-plain-verified.json"),
@@ -446,7 +437,22 @@ fn a_ci_build_keeps_no_baseline_state_and_a_local_build_restores_its_results() {
         3,
         "a CI result compiled without state is under the key verification reads: {verified}"
     );
-    assert_eq!(count(&verified, "divergences"), 0, "{verified}");
+    // The MSVC linker stamps each executable it writes, so on Windows the one
+    // binary among the three differs between two links of the same inputs.
+    // Nothing else may differ there, and nothing at all elsewhere.
+    let relinked = u64::from(cfg!(windows));
+    assert!(
+        count(&verified, "divergences") <= relinked,
+        "{verified}\n{stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .filter(|line| line.contains("shadow verification diverged"))
+            .all(|line| line.contains(".exe has different contents")
+                || line.contains(".pdb has different contents")),
+        "{stderr}"
+    );
 
     let shared = tempfile::tempdir().unwrap();
     wipe_target(project.path());
