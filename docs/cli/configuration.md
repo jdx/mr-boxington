@@ -335,9 +335,9 @@ mbx stops forcing `CARGO_INCREMENTAL=0`, so Cargo's profiles decide: by default,
 - **Default:** `true`
 - **Set with:** `MBX_LEARNED_INCREMENTAL`
 
-Use private incremental state for crates whose sources keep changing.
+Use private incremental state for workspace crates and for crates whose sources keep changing.
 
-A workspace crate qualifies on its first source edit; any other crate after three consecutive misses with changed sources. A qualifying crate's outputs, and those of crates that link them, stay out of the shared cache. Off in CI (`CI` set to `1`, `true`, or `yes`), while `incremental` or `eager_incremental` is in effect, and for compilations selected for verification by `MBX_VERIFY` or `verify_sample_rate`. Not used for compiles that use LTO or are optimized at any opt-level above 0 (1, 2, 3, `s`, or `z`), where rustc's incremental local ThinLTO can produce rlibs that do not link. A profile with `lto = "off"` or `codegen-units = 1` stays eligible; Cargo's default `lto = false` does not.
+A workspace crate compiles with state the first time a checkout compiles it, and that result is stored without the state. From its first source edit, its outputs and those of crates that link them stay out of the shared cache. Any other crate keeps state after three consecutive misses with changed sources. Off in CI (`CI` set to `1`, `true`, or `yes`), while `incremental` or `eager_incremental` is in effect, and for compilations selected for verification by `MBX_VERIFY` or `verify_sample_rate`. Not used for compiles that use LTO or are optimized at any opt-level above 0 (1, 2, 3, `s`, or `z`), where rustc's incremental local ThinLTO can produce rlibs that do not link. A profile with `lto = "off"` or `codegen-units = 1` stays eligible; Cargo's default `lto = false` does not.
 
 ### `linker.default`
 
@@ -666,7 +666,7 @@ A crate rebuilt in a second checkout then comes out byte-identical, so its depen
 
 Carry workspace crates' incremental state inside cached results.
 
-On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or `yes`) and off elsewhere; `true` turns it on anywhere and `false` off anywhere. It turns on `eager_incremental`, with the same limits, and changes what an eligible crate stores: the result of compiling it with private state is stored under a key of its own, with the finished incremental session attached. A later build at the same workspace path that misses fetches the state of the previous result and compiles from it. A hit restores the outputs only, and the state is never downloaded unless a compile needs it. State recorded at another workspace path is not used. A state that cannot be used never fails the build. Off under `MBX_VERIFY`. This may also be set in workspace `.mbx.toml`; the environment variable wins.
+On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or `yes`) and off elsewhere; `true` turns it on anywhere and `false` off anywhere. It turns on `eager_incremental`, with the same limits, and changes what an eligible crate stores: the result of compiling it with private state is stored under a key of its own, with the finished incremental session attached. A later build at the same workspace path that misses fetches the state of the previous result and compiles from it. A hit restores the outputs only, and the state is never downloaded unless a compile needs it. State recorded at another workspace path is not used. A state that cannot be used never fails the build. Off under `MBX_VERIFY`. Outside CI, `false` also keeps `learned_incremental` from compiling a workspace crate with state the first time, so nothing compiled with state is stored. This may also be set in workspace `.mbx.toml`; the environment variable wins.
 
 ### `shims_dir`
 

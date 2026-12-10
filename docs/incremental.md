@@ -3,26 +3,33 @@ description: Understand how mbx combines shared compiler caching with private in
 ---
 # Incremental builds
 
-mbx automatically keeps private incremental state for crates you edit. Unchanged
-work remains eligible for the shared cache. Leave the defaults in place for a
-normal edit/build loop.
+On your machine, mbx keeps private incremental state for the crates of your
+workspace from the first time it compiles them, so an edit recompiles only what
+changed. Unchanged work remains eligible for the shared cache. Leave the
+defaults in place for a normal edit/build loop.
 
 | Mode | What is reused | Scope |
 | --- | --- | --- |
 | Shared cache | Complete matching compiler outputs | Across equivalent builds and checkouts |
-| Learned incremental reuse | Intermediate work from earlier source edits | Private to one checkout |
+| Learned incremental reuse | Intermediate work from a crate's first compile and from earlier source edits | Private to one checkout |
 | Eager incremental reuse | Private intermediate work saved on the first compilation | One checkout, locally or in CI |
 | Shared incremental state | Eager reuse whose state cached results carry to the next build; on by default in CI | One checkout path, across runners |
 | Cargo incremental mode | Cargo-managed incremental state | Private to Cargo's target directory |
 
 ## Learned incremental reuse
 
-An edited crate has new source content, so its old shared result cannot match.
-On the first source edit to a workspace crate, mbx compiles it with private
-incremental state. A crate outside the workspace switches after three
-consecutive misses with changed sources. The result never enters the shared
-cache; [the build summary](#incremental-counts-in-the-build-summary) counts the
-compilation as `incremental`.
+A local build compiles each workspace crate with private incremental state the
+first time it compiles the crate in a checkout, and stores that result in the
+shared cache like any other; see
+[State from the first build](#state-from-the-first-build). An edited crate has
+new source content, so its old shared result cannot match. mbx compiles it from
+the state it already has, or creates that state if the checkout restored the
+crate from the cache and so has none, and either way the result never enters
+the shared cache;
+[the build summary](#incremental-counts-in-the-build-summary) counts the
+compilation as `incremental`. A crate outside the workspace, such as a path
+dependency in another directory, keeps no state until three consecutive misses
+with changed sources.
 
 mbx does not add incremental state to compiles that use LTO, or to compiles
 optimized at any opt-level above 0 (1, 2, 3, `s`, or `z`). Above opt-level 0,
@@ -37,7 +44,8 @@ not turn it off.
 The trigger is a source change, or a changed value of an environment variable
 the crate reads with `env!` or `option_env!`, such as one its build script sets
 with `cargo:rustc-env`. An unchanged crate in a fresh target or a new checkout
-still compiles and publishes normally when it misses the cache. Later source
+still compiles and publishes when it misses the cache, with state as on its
+first build. Later source
 edits to a known active workspace crate look up the cache first and fall back
 to its private state on a miss. Returning to content the cache already holds,
 as after a revert, a rebase onto a cached branch, or a branch switch, restores
@@ -50,6 +58,43 @@ because their inputs contain an artifact other checkouts cannot share. They can
 publish again after the edited crate compiles once more without a source change.
 
 Each checkout keeps its own incremental state.
+
+### State from the first build
+
+Without that state, the first edit to a crate compiles it from scratch while
+writing the state, and each crate that depends on it does the same. Writing it
+during the first build moves that work there: the workspace crates take a
+little longer to compile the first time, about 5% of a cold build on the two
+projects measured, and the first edit then costs what later edits do.
+
+- The state stays in the checkout. Only the crate's outputs are stored, and no
+  state is packed, uploaded, or fetched; that is what
+  [`shared_incremental`](#carry-state-in-the-cache) does in CI.
+- State is kept for every workspace crate a checkout compiles, not only the
+  ones you edit, so it takes more disk; see
+  [Storage and collection](#storage-and-collection). A checkout that restores
+  a crate from the cache compiles nothing and keeps no state for it, so its
+  first edit to that crate compiles from scratch once, as rustc cannot use
+  state written at another path. A workspace crate that misses in such a
+  checkout compiles with state, which takes a little longer than without.
+- The stored result has the key of a result compiled with state, the one CI
+  uses under `shared_incremental`. A local build restores what CI stored for a
+  workspace crate, without its state, and the reverse. It does not restore a
+  result stored without state, such as one an mbx before this change stored,
+  so workspace crates compile once more after updating.
+- [`MBX_VERIFY=1`](/troubleshooting#verify-mode) compiles without state and
+  compares with results stored without state, so it does not check these
+  results. Populate the cache with `MBX_SHARED_INCREMENTAL=0` for an audit.
+- rustc gives the object files inside an rlib compiled with state names that
+  differ from one compile to the next. A binary, test, or other unit that
+  links such an rlib is keyed on its bytes, so it hits when the rlib was
+  restored from the cache and misses when the rlib was compiled again. When a
+  compile finds a result already stored for its key, mbx replaces its outputs
+  with the stored ones, so the units above it still hit.
+
+Set `shared_incremental = false`, or `MBX_SHARED_INCREMENTAL=0`, to store
+nothing that was compiled with state. A workspace crate then compiles without
+state until its first edit, as before.
 
 ### Where state lives
 
@@ -230,9 +275,12 @@ compile in the same job starts from the job's own private state. A job that
 carries its local store to later jobs by another route, such as
 `mbx cache export`, carries no packed state from those compiles.
 
-A result stored this way has a key of its own: a build with the setting off
-never restores it, and a build with the setting on never restores a result
-stored without it. The result's output tree holds a small record,
+A result stored this way has a key of its own: a build with the setting set
+to `false` never restores it, and a build with the setting on never restores a
+result stored without it. A local build that leaves the setting unset uses the
+same key for its workspace crates, so it restores these results, without
+their state; see [State from the first build](#state-from-the-first-build).
+The result's output tree holds a small record,
 `.mbx-incremental-state/state.json`, which names the packed state by digest;
 restoring the result never writes that record into the target directory. The
 packed state is a separate object in the store and on the remote, so a store
@@ -346,7 +394,9 @@ environment applies, and otherwise Cargo's profile settings decide.
   private workspace state from the first compilation, locally or in CI.
 - `MBX_SHARED_INCREMENTAL` turns on eager incremental reuse and
   [carries its state in the cache](#carry-state-in-the-cache). Unset, it is on
-  in CI and off elsewhere; `0` turns it off in CI.
+  in CI and off elsewhere; `0` turns it off in CI. Outside CI, `0` also stops
+  learned incremental reuse keeping
+  [state from a workspace crate's first build](#state-from-the-first-build).
 - `MBX_VERIFY=1` disables learned and eager incremental reuse for the build
   being verified, and turns `shared_incremental` off.
 - When `CI` is `1`, `true`, or `yes` (case-insensitive), mbx always turns off
@@ -372,7 +422,8 @@ records the count as `incremental_compilations`.
 
 Under the `shared_incremental` setting, mbx stores the results of these
 compilations, and the summary counts them as misses rather than as
-`incremental`. The CI and full summaries add a line about the state they
+`incremental`. A local build's first compilation of a workspace crate is
+stored and counted the same way. The CI and full summaries add a line about the state they
 carried when a build fetched or packed any. This one is from an edit to a
 small package on a runner whose own state was removed:
 

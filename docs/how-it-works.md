@@ -299,7 +299,9 @@ cache. Compilations that keep private incremental state, through
 [learned](/incremental#learned-incremental-reuse) or
 [eager incremental reuse](/incremental#eager-incremental-reuse), are never
 published either, but the build summary counts them as `incremental`, not as
-bypasses. Under the
+bypasses. A local build's
+[first compilation of a workspace crate](/incremental#state-from-the-first-build)
+is published, without its state. Under the
 [`shared_incremental` setting](/incremental#carry-state-in-the-cache), on by
 default in CI, mbx stores them with the state they were compiled with, under
 keys that results compiled without it never share.

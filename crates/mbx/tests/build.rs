@@ -65,6 +65,8 @@ impl Drop for BuildChildGuard {
     }
 }
 
+#[path = "build/baseline_state.rs"]
+mod baseline_state;
 #[cfg(unix)]
 #[path = "build/restored_binaries.rs"]
 mod restored_binaries;
@@ -8793,11 +8795,13 @@ mod target_views {
         let reports = tempfile::tempdir().unwrap();
         write_project(gone.path());
 
+        // Without baseline state: a unit rustc wrote within the last minute
+        // is never collected, and this checkout's directory would stay.
         build_with(
             gone.path(),
             store.path(),
             &reports.path().join("gone.json"),
-            &[("MBX_TARGET_VIEWS", "1")],
+            &[("MBX_TARGET_VIEWS", "1"), ("MBX_SHARED_INCREMENTAL", "0")],
         );
         let directory = managed(gone.path());
         std::fs::remove_dir_all(gone.path()).unwrap();
@@ -8997,7 +9001,13 @@ fn verification_is_clean_across_target_directories() {
     let second = tempfile::tempdir().unwrap();
     write_project(project.path());
 
-    build_into_target(project.path(), store.path(), first.path(), &[]);
+    // Stored without state, so verification has a result to compare with.
+    build_into_target(
+        project.path(),
+        store.path(),
+        first.path(),
+        &[("MBX_SHARED_INCREMENTAL", "0")],
+    );
     let report = reports.path().join("verify.json");
     let stderr = build_into_target(
         project.path(),
@@ -9063,6 +9073,8 @@ exit "$status"
     let rustc = which::which("rustc").unwrap();
     let settings = [
         ("MBX_INCREMENTAL", "0"),
+        // Stored without state, so verification has a result to audit.
+        ("MBX_SHARED_INCREMENTAL", "0"),
         ("MBX_CACHE_LINKS", "0"),
         ("RUSTC", wrapper.to_str().unwrap()),
         ("TEST_REAL_RUSTC", rustc.to_str().unwrap()),
@@ -9650,7 +9662,13 @@ fn sampled_verification_reaches_wrappers_and_full_verification_overrides_it() {
     let store = tempfile::tempdir().unwrap();
     let reports = tempfile::tempdir().unwrap();
     write_project(project.path());
-    let settings = [("MBX_TARGET_VIEWS", "0"), ("MBX_INCREMENTAL", "0")];
+    // Verification compares against a result compiled without state, which a
+    // local build only stores for a workspace crate with the baseline off.
+    let settings = [
+        ("MBX_TARGET_VIEWS", "0"),
+        ("MBX_INCREMENTAL", "0"),
+        ("MBX_SHARED_INCREMENTAL", "0"),
+    ];
     build_with(
         project.path(),
         store.path(),

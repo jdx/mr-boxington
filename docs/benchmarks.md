@@ -236,9 +236,11 @@ Two details make the comparison useful:
   CI because fresh runners have no earlier edit state to reuse.
 - The first edit establishes incremental state; the second supplies the
   headline timing. Cargo's full build already wrote its incremental state,
-  while mbx builds an edited crate's learned incremental state on the first
-  edit and reuses it afterwards. The card also shows what that first edit
-  cost, since you wait for it once per fresh build.
+  while the mbx measured here, 2.0.0, built an edited crate's learned
+  incremental state on the first edit and reused it afterwards. The card also
+  shows what that first edit cost. mbx now writes that state
+  [during the full build](/incremental#state-from-the-first-build), so these
+  first-edit figures are out of date until the benchmark is run again.
 
 ### Six parallel jobs
 

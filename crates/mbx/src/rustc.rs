@@ -322,6 +322,8 @@ pub(crate) fn compile(
         ));
     }
     let learned_enabled = learned_requested && !verify && incremental_safe;
+    let baseline_enabled =
+        learned_enabled && !eager_requested && session::baseline_incremental_requested();
     let mut verification = None;
     let mut action_lookup_attempted = false;
     let mut current_diagnostic = None;
@@ -359,6 +361,26 @@ pub(crate) fn compile(
             ChangedEnvironment::LookUp,
         )
     };
+    // A learned build keeps state for a workspace unit from the first time it
+    // compiles the unit, so the unit's first edit has state to start from
+    // instead of compiling from scratch to create it. Every lookup and stored
+    // result of such a unit is keyed as a result compiled with state is, so a
+    // plain key still only ever names one compiled without. The reverse does
+    // not hold and need not: a unit that ends up compiling without state, as
+    // when its state is past its budget, keeps that key, as a CI unit whose
+    // fetched state belongs to another checkout path does. A key of its own
+    // would stop it restoring what other checkouts stored, and them restoring
+    // what it stores.
+    let workspace_baseline =
+        baseline_enabled && !private_inputs && source_is_in_workspace(&compilation);
+    let mut baseline = false;
+    if workspace_baseline
+        && !learned.engaged()
+        && let Some(plan) = baseline_incremental_plan(&compilation, &outputs)
+    {
+        baseline = plan.engaged();
+        learned = plan;
+    }
     // A workspace crate whose sources changed again is planned for private
     // incremental state without a lookup. Returning to content the cache holds,
     // as after a branch switch or a revert, would then recompile the crate and
@@ -369,6 +391,7 @@ pub(crate) fn compile(
         private_inputs,
         eager_requested,
         session::shared_incremental_requested(),
+        baseline,
         learned.engaged(),
         learned.record.is_some(),
         outputs.dep_info.is_file(),
@@ -376,8 +399,10 @@ pub(crate) fn compile(
     // Shared incremental state: an eager unit compiled this way is stored like
     // any miss, under a key of its own and with its state attached, so its
     // outputs are not private and its dependents may hit too.
-    let publish_eager = lookup_first == LookupFirst::EagerPublish;
-    if publish_eager {
+    let carry_state = lookup_first == LookupFirst::EagerPublish;
+    // A baseline is stored the same way, without its state.
+    let publish_eager = carry_state || lookup_first == LookupFirst::Baseline;
+    if publish_eager || workspace_baseline {
         compilation.incremental_state = Some(incremental::STATE_GENERATION.into());
     }
     let hot_after_lookup = if lookup_first == LookupFirst::No {
@@ -664,7 +689,7 @@ pub(crate) fn compile(
     // the state its previous result carried, when that fits this checkout.
     let mut fetched_state = None;
     let mut state_record_only = false;
-    if publish_eager
+    if carry_state
         && learned.engaged()
         && let Some(unit) = learned.directory.clone()
         && !incremental::holds_finished_session(&unit)
@@ -1120,7 +1145,7 @@ pub(crate) fn compile(
                                 .directory
                                 .as_deref()
                                 .filter(|_| {
-                                    publish_eager && session::incremental_state_packing_requested()
+                                    carry_state && session::incremental_state_packing_requested()
                                 })
                                 .map(StateToAttach::Unit)
                         };
@@ -1985,6 +2010,10 @@ enum LookupFirst {
     /// carried if the unit has none, and is then stored under that key with
     /// its state attached.
     EagerPublish,
+    /// A workspace unit's baseline in a learned build: looked up under the
+    /// same key, compiled with private state on a miss and stored under that
+    /// key. Its state stays in this checkout; none is fetched or attached.
+    Baseline,
 }
 
 /// Decide [`LookupFirst`] for a unit whose plan is already made.
@@ -1992,11 +2021,13 @@ enum LookupFirst {
 /// A unit consuming a private artifact can never be described by a shared
 /// key, and verification never carries incremental state, so neither looks up
 /// here. Eager mode skips the lookup unless it shares its state.
+#[allow(clippy::too_many_arguments)]
 fn lookup_before_private_state(
     verify: bool,
     private_inputs: bool,
     eager_requested: bool,
     shared_incremental: bool,
+    baseline: bool,
     engaged: bool,
     learned_record: bool,
     dep_info_exists: bool,
@@ -2009,6 +2040,8 @@ fn lookup_before_private_state(
         } else {
             LookupFirst::No
         }
+    } else if baseline {
+        LookupFirst::Baseline
     } else if learned_record && dep_info_exists {
         LookupFirst::Learned
     } else {
@@ -2599,6 +2632,55 @@ fn eager_incremental_plan(compilation: &Compilation<'_>) -> LearnedPlan {
             "eager incremental state was not prepared: {error:#}"
         ));
         LearnedPlan::default()
+    })
+}
+
+/// The plan for a workspace unit this checkout is not editing: private state
+/// from this compilation on, and a result that is stored all the same.
+///
+/// A unit this checkout has no record of has never compiled here, and one
+/// whose sources match its record lost its result some other way, such as a
+/// changed dependency or a collected store. Either result describes the
+/// sources and nothing else, so it is worth storing, and compiling it with
+/// state is what lets the first edit reuse it. A unit whose sources moved
+/// from its record is being edited: `None` leaves it to learned reuse, which
+/// keeps it private. So does a record with no dep-info left to compare with.
+fn baseline_incremental_plan(
+    compilation: &Compilation<'_>,
+    outputs: &RustcOutputs,
+) -> Option<LearnedPlan> {
+    let planned = (|| {
+        let unit = incremental_unit_identity(compilation)?;
+        let Some(state_path) = churn_state_path(&unit) else {
+            return Result::<Option<LearnedPlan>>::Ok(None);
+        };
+        let record = match read_churn_state(&state_path) {
+            None => None,
+            Some(recorded) => {
+                if !outputs.dep_info.is_file() {
+                    return Ok(None);
+                }
+                let dep_info = RustcDepInfo::read(&outputs.dep_info)?;
+                let (discovered, absent) = discover_for_churn(compilation, &dep_info)?;
+                let sources = churn_fingerprint(compilation, &discovered, &absent);
+                if recorded.sources != sources.key() {
+                    return Ok(None);
+                }
+                Some((state_path, sources))
+            }
+        };
+        let plan = LearnedPlan {
+            hot: true,
+            record,
+            ..LearnedPlan::default()
+        }
+        .resolved(compilation, &unit);
+        // State past its budget compiles without any, as a hot unit's does.
+        Ok((plan.engaged() || plan.backstop_rejected).then_some(plan))
+    })();
+    planned.unwrap_or_else(|error| {
+        session::report_shim_debug(&format!("baseline state was not prepared: {error:#}"));
+        None
     })
 }
 

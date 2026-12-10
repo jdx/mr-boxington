@@ -160,7 +160,11 @@ not bypass counts, because mbx never observed the compiler invocations.
 mbx compiles a crate with private incremental state, through
 [learned incremental reuse](/incremental#learned-incremental-reuse) or
 [eager incremental reuse](/incremental#eager-incremental-reuse). The result
-never enters the shared cache. The short summary counts these compilations as
+never enters the shared cache, except a local build's
+[first compilation of a workspace crate](/incremental#state-from-the-first-build),
+which is stored and counted as any stored compilation is: as a [miss](#miss),
+or as [not looked up](#could-not-look-up) when mbx had nothing to derive its
+key from, as on a cold build. The short summary counts the others as
 `incremental`, and the full summary says how many
 `kept their own incremental state, so they were not stored`.
 
