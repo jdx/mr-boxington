@@ -539,7 +539,13 @@ impl Decoder {
                     && ((!model.build_finished && (model.cargo(line) || model.status(line)))
                         || (matches!(mode, Mode::Test) && model.test_line(line)));
                 self.swallow_lf = handled && chunk.ends_with(b"\r");
-                if !handled {
+                // Forwarding an erased progress line would leave a blank row:
+                // the frame ends a line that stops at a bare CR.
+                let erase = !model.build_finished
+                    && !self.partial
+                    && chunk.ends_with(b"\r")
+                    && is_control_only(&self.pending);
+                if !handled && !erase {
                     screen.write(&self.pending)?;
                 }
                 self.pending.clear();
@@ -568,8 +574,11 @@ impl Decoder {
     fn flush_partial(&mut self, screen: &mut Screen, native_output: bool) -> io::Result<()> {
         // Compiler JSON may be emitted in many writes; retain a bounded record.
         // Ordinary partial output (prompts, custom harnesses) is forwarded now.
+        // During the build, control sequences wait for the line they belong to.
         if !self.pending.is_empty()
-            && (native_output || self.partial || !self.pending.starts_with(b"{"))
+            && (native_output
+                || self.partial
+                || !(self.pending.starts_with(b"{") || is_control_only(&self.pending)))
         {
             screen.write(&self.pending)?;
             self.pending.clear();
@@ -585,6 +594,15 @@ impl Decoder {
         }
         Ok(())
     }
+}
+
+/// Whether output holds terminal control sequences and nothing to read, as when
+/// ConPTY sets up its console or erases Cargo's progress line.
+fn is_control_only(bytes: &[u8]) -> bool {
+    bytes.contains(&0x1b)
+        && strip_ansi(&String::from_utf8_lossy(bytes))
+            .trim()
+            .is_empty()
 }
 
 /// The progress block on screen and the child output waiting to be shown with it.

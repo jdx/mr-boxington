@@ -896,3 +896,66 @@ fn block_height_stays_within_half_the_terminal() {
     assert_eq!(block_height(42), 21);
     assert_eq!(block_height(200), 27);
 }
+
+/// Feed ConPTY reads to a build-mode decoder, flushing after each as an idle
+/// reader does, and return what reached the frame.
+fn decode_reads(model: &mut Model, reads: &[&[u8]]) -> Vec<u8> {
+    let mut screen = Screen {
+        frame: drawn_frame(),
+        diagnostics: crate::logging::Capture::start(),
+    };
+    let mut decoder = Decoder::default();
+    let mut proxy = false;
+    for bytes in reads {
+        decoder
+            .feed(
+                bytes,
+                model,
+                &mut screen,
+                Mode::Build,
+                &mut proxy,
+                &AgentStats::default,
+            )
+            .unwrap();
+        decoder
+            .flush_partial(&mut screen, model.build_finished)
+            .unwrap();
+    }
+    assert!(decoder.pending.is_empty() && !decoder.partial);
+    let held = std::mem::take(&mut screen.frame.held);
+    screen.commit();
+    held
+}
+
+#[test]
+fn conpty_progress_erases_do_not_become_blank_rows() {
+    let mut model = Model::new(&["build".into()]);
+    // Captured from ConPTY: the erase and its CR arrive in separate reads.
+    let held = decode_reads(&mut model, &[b"\x1b[4096X\x1b[4096C", b"\r"]);
+    assert!(held.is_empty(), "{held:?}");
+}
+
+#[test]
+fn conpty_startup_sequences_do_not_expose_the_first_json_line() {
+    let mut model = Model::new(&["build".into()]);
+    let held = decode_reads(
+        &mut model,
+        &[
+            b"\x1b[?9001h\x1b[?1004h",
+            b"\x1b[m\x1b]0;W:\\cargo\\bin\\cargo.EXE\x07\x1b[?25h",
+            b"{\"reason\":\"build-finished\",\"success\":true}\r\n",
+        ],
+    );
+    assert_eq!(model.build_ok, Some(true));
+    // Only the LF that the swallowed CR leaves behind may remain.
+    assert!(matches!(held.as_slice(), b"" | b"\n"), "{held:?}");
+}
+
+#[test]
+fn control_only_output_is_told_apart_from_readable_output() {
+    assert!(is_control_only(b"\x1b[4096X\x1b[4096C\r"));
+    assert!(is_control_only(b"\x1b]0;title\x1b\\"));
+    for output in [&b"\r\n"[..], b"   ", b"50%\r", b"\x1b[32mok\x1b[m\r"] {
+        assert!(!is_control_only(output), "{output:?}");
+    }
+}
