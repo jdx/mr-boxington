@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -235,6 +237,56 @@ class BodyTest(unittest.TestCase):
 
         self.assertIn("Nothing stands out", body)
         self.assertIn("### hk: mbx 2.0.0, measured again", body)
+
+    def test_gives_no_all_clear_when_nothing_was_compared(self) -> None:
+        refreshed = results(scenario("commit", cell("mbx", 10.0, 10.0, 10.0)))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            body = self.write(root, refreshed, refreshed)
+            for name in refresh_report.SUBJECT_FILES.values():
+                (root / "published" / name).unlink()
+            first = refresh_report.body(
+                root / "published", root / "refreshed", root / "summaries", "https://example.test/run"
+            )
+            (root / "published" / "results.json").write_text("{not json", encoding="utf-8")
+            (root / "published" / "results-aube.json").write_text(
+                json.dumps(refreshed), encoding="utf-8"
+            )
+            warnings = io.StringIO()
+            with contextlib.redirect_stderr(warnings):
+                broken = refresh_report.body(
+                    root / "published", root / "refreshed", root / "summaries", "https://example.test/run"
+                )
+                (root / "published" / "results.json").write_text('{"versions": {}}', encoding="utf-8")
+                wrong_shape = refresh_report.body(
+                    root / "published", root / "refreshed", root / "summaries", "https://example.test/run"
+                )
+        self.assertEqual(warnings.getvalue().count("::warning::"), 2)
+
+        self.assertIn("Nothing stands out", body)
+        self.assertIn("Nothing was compared for hk or aube", first)
+        self.assertNotIn("Nothing stands out", first)
+        self.assertIn("### hk: mbx 2.0.0, first measurement", first)
+        for text in (broken, wrong_shape):
+            # aube was compared and is clear; hk was not, and says so.
+            self.assertIn("Nothing was compared for hk:", text)
+            self.assertIn("Nothing stands out", text)
+            self.assertIn("### hk: mbx 2.0.0, nothing to compare with", text)
+            self.assertIn("The published results for this subject could not be read", text)
+            self.assertIn("### aube: mbx 2.0.0, measured again", text)
+
+    def test_a_malformed_refreshed_file_is_still_fatal(self) -> None:
+        same = results(scenario("commit", cell("mbx", 10.0, 10.0, 10.0)))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write(root, same, same)
+            (root / "refreshed" / "results.json").write_text("{not json", encoding="utf-8")
+            with self.assertRaises(json.JSONDecodeError):
+                refresh_report.body(
+                    root / "published", root / "refreshed", root / "summaries", "https://example.test/run"
+                )
 
     def test_the_clear_report_does_not_deny_a_slowdown_the_control_shared(self) -> None:
         published = results(scenario("commit", cell("cargo", 20.0), cell("mbx", 10.0, 10.0, 10.0)))

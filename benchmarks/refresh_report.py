@@ -57,6 +57,22 @@ def load(path: Path) -> dict[str, object] | None:
         return None
 
 
+def load_published(path: Path) -> tuple[dict[str, object] | None, bool]:
+    """The published results, and whether a file was there but unreadable.
+
+    The workflow re-measures when main's file does not parse, so the refresh
+    pull request is how a broken file gets replaced. Failing here would leave
+    it broken; the report says nothing was compared instead.
+    """
+    try:
+        published = load(path)
+    except ValueError:
+        return None, True
+    if published is not None and not isinstance(published, dict):
+        return None, True
+    return published, False
+
+
 def scenarios(result: dict[str, object] | None) -> dict[str, dict[str, object]]:
     if result is None:
         return {}
@@ -145,10 +161,23 @@ def short(revision: object) -> str:
     return str(revision)[:8]
 
 
-def context(subject: str, published: dict[str, object] | None, refreshed: dict[str, object]) -> str:
+def context(
+    subject: str,
+    published: dict[str, object] | None,
+    refreshed: dict[str, object],
+    unreadable: bool = False,
+) -> str:
     """What else differs between the two measurements besides mbx."""
+    if unreadable:
+        return (
+            "The published results for this subject could not be read, so nothing is compared "
+            "and every row is new."
+        )
     if published is None:
-        return "Nothing is published for this subject yet, so every row is new."
+        return (
+            "Nothing is published for this subject yet, so nothing is compared and every row "
+            "is new."
+        )
     notes = []
     if published.get("revision") != refreshed.get("revision"):
         notes.append(
@@ -174,8 +203,15 @@ def context(subject: str, published: dict[str, object] | None, refreshed: dict[s
     return f"Also different from the published run: {text}."
 
 
-def heading(subject: str, published: dict[str, object] | None, refreshed: dict[str, object]) -> str:
+def heading(
+    subject: str,
+    published: dict[str, object] | None,
+    refreshed: dict[str, object],
+    unreadable: bool = False,
+) -> str:
     new = refreshed["versions"]["mbx"]  # type: ignore[index]
+    if unreadable:
+        return f"### {subject}: mbx {new}, nothing to compare with"
     if published is None:
         return f"### {subject}: mbx {new}, first measurement"
     old = published["versions"]["mbx"]  # type: ignore[index]
@@ -185,7 +221,10 @@ def heading(subject: str, published: dict[str, object] | None, refreshed: dict[s
 
 
 def compare(
-    subject: str, published: dict[str, object] | None, refreshed: dict[str, object]
+    subject: str,
+    published: dict[str, object] | None,
+    refreshed: dict[str, object],
+    unreadable: bool = False,
 ) -> tuple[list[str], list[str]]:
     """One subject's section, and the findings that belong above every table."""
     before_scenarios = scenarios(published)
@@ -260,9 +299,9 @@ def compare(
         if verdict in reads
     )
     section = [
-        heading(subject, published, refreshed),
+        heading(subject, published, refreshed, unreadable),
         "",
-        f"{counts}. {context(subject, published, refreshed)}",
+        f"{counts}. {context(subject, published, refreshed, unreadable)}",
         "",
         "| Scenario | Published | Refreshed | Change | Control | Misses | Read |",
         "| :--- | ---: | ---: | ---: | :--- | :--- | :--- |",
@@ -277,6 +316,7 @@ def body(published: Path, refreshed: Path, summaries: Path, run_url: str) -> str
     findings: list[str] = []
     folded: list[str] = []
     versions: list[str] = []
+    uncompared: list[str] = []
     for subject, name in SUBJECT_FILES.items():
         new = load(refreshed / name)
         if new is None:
@@ -284,7 +324,23 @@ def body(published: Path, refreshed: Path, summaries: Path, run_url: str) -> str
         version = str(new["versions"]["mbx"])  # type: ignore[index]
         if version not in versions:
             versions.append(version)
-        section, found = compare(subject, load(published / name), new)
+        old, unreadable = load_published(published / name)
+        try:
+            section, found = compare(subject, old, new)
+        except (AttributeError, KeyError, TypeError, ValueError, ZeroDivisionError):
+            if old is None:
+                raise
+            # It parsed, but is not a results file this can read.
+            old, unreadable = None, True
+        if old is None:
+            section, found = compare(subject, None, new, unreadable)
+            uncompared.append(subject)
+        if unreadable:
+            print(
+                f"::warning::the published results at {published / name} could not be read; "
+                f"nothing is compared for {subject}",
+                file=sys.stderr,
+            )
         sections += section
         findings += found
         summary = summaries / subject / "real-world.md"
@@ -307,9 +363,17 @@ def body(published: Path, refreshed: Path, summaries: Path, run_url: str) -> str
         "### Needs a look",
         "",
     ]
+    if uncompared:
+        # An all-clear would claim a comparison that was not made.
+        lines.append(
+            f"Nothing was compared for {' or '.join(uncompared)}: there are no readable published "
+            "results, so every row there is new."
+        )
+        if findings or len(uncompared) < len(SUBJECT_FILES):
+            lines.append("")
     if findings:
         lines += [f"- {finding}" for finding in findings]
-    else:
+    elif len(uncompared) < len(SUBJECT_FILES):
         lines.append(
             f"Nothing stands out: no mbx row slowed by more than {NOISE:.0%}, clear of its trials, "
             "without its control slowing as far; no scenario gained cache misses; and no tool "
