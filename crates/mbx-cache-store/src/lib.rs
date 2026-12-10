@@ -2118,6 +2118,16 @@ pub struct ExportRunLease {
     directory: Option<std::fs::File>,
 }
 
+impl ExportRunLease {
+    fn single(file: std::fs::File) -> Self {
+        Self {
+            file,
+            #[cfg(unix)]
+            directory: None,
+        }
+    }
+}
+
 impl Drop for ExportRunLease {
     fn drop(&mut self) {
         // A child forked before this inherits the descriptor until it execs,
@@ -2136,10 +2146,16 @@ impl Drop for ExportRunLease {
 /// build restored a moment after the sweep listed it would otherwise go, and
 /// the build's receipt would name a result the store no longer has.
 pub fn lease_export_run(store: &Path) -> Result<ExportRunLease> {
-    // A first sweep of an existing Unix store may be locking the directory
-    // because the regular lease file does not yet exist. Take this lock
-    // before opening/creating the regular file. If the filesystem cannot
-    // lock directories, the collector uses the regular file too.
+    lease_export_run_with(store, |path| open_export_runs_file(path, true))
+}
+
+fn lease_export_run_with(
+    store: &Path,
+    open_file: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
+) -> Result<ExportRunLease> {
+    // Take the directory lease first, before restoring any result or opening
+    // the regular lease file. A sweep uses the regular lease on filesystems
+    // that cannot lock directories exclusively.
     #[cfg(unix)]
     let directory = {
         std::fs::create_dir_all(store)?;
@@ -2151,8 +2167,19 @@ pub fn lease_export_run(store: &Path) -> Result<ExportRunLease> {
             .ok()
     };
     let path = store.join(EXPORT_RUNS_LOCK);
-    let file = open_export_runs_file(&path, true)
-        .wrap_err_with(|| format!("could not open {}", path.display()))?;
+    let file = match open_file(&path) {
+        Ok(file) => file,
+        Err(error) => {
+            #[cfg(unix)]
+            if error.kind() == std::io::ErrorKind::StorageFull
+                && let Some(directory) = directory
+                && directory_lease_blocks_sweep(store)
+            {
+                return Ok(ExportRunLease::single(directory));
+            }
+            return Err(error).wrap_err_with(|| format!("could not open {}", path.display()));
+        }
+    };
     file.lock_shared()
         .wrap_err("could not lock the export group lease")?;
     Ok(ExportRunLease {
@@ -2160,6 +2187,15 @@ pub fn lease_export_run(store: &Path) -> Result<ExportRunLease> {
         #[cfg(unix)]
         directory,
     })
+}
+
+#[cfg(unix)]
+fn directory_lease_blocks_sweep(store: &Path) -> bool {
+    // A shared directory lock alone is insufficient on filesystems where
+    // exclusive locks on read-only descriptors are not supported (e.g. NFS).
+    // A fresh descriptor must see contention with our existing shared lock.
+    std::fs::File::open(store)
+        .is_ok_and(|probe| matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
 fn open_export_runs_file(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
@@ -2499,7 +2535,7 @@ enum ExportRuns {
     /// This collection does not ask.
     Ignored,
     /// None is. Builds that start wait for this to be dropped.
-    Idle(std::fs::File),
+    Idle(ExportRunLease),
     /// Another process holds the lease.
     Active,
     /// The lease could not be checked. Leave objects alone conservatively.
@@ -2524,30 +2560,28 @@ impl ExportRuns {
         try_directory: impl FnOnce(&Path) -> std::io::Result<Option<std::fs::File>>,
     ) -> Self {
         let path = store.join(EXPORT_RUNS_LOCK);
-        match open_export_runs_file(&path, false) {
-            Ok(file) => return Self::try_file_lock(file, &path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Self::probe_failed(&path, error),
-        }
-
-        // With no lease file yet, lock the existing directory without
-        // allocating anything. If directory flock is not supported (e.g.
-        // an exclusive flock on a read-only NFS descriptor), use the same
-        // regular file that grouped builds always lock.
+        // Even after the regular file appears, a build that started when the
+        // store was full may hold only the directory lease. Keep both locks
+        // when available so builders on either path wait until eviction ends.
         let directory = match try_directory(store) {
             Ok(Some(directory)) => directory,
             Ok(None) => return Self::Active,
             Err(_) => return Self::probe_file(&path),
         };
-        // A build may have created the regular lease while we were trying
-        // the directory. Follow that lease if it appeared in the meantime.
         match open_export_runs_file(&path, false) {
-            Ok(file) => {
-                let outcome = Self::try_file_lock(file, &path);
-                let _ = directory.unlock();
-                outcome
+            Ok(file) => match Self::try_file_lock(file, &path) {
+                Self::Idle(mut locks) => {
+                    locks.directory = Some(directory);
+                    Self::Idle(locks)
+                }
+                outcome => {
+                    let _ = directory.unlock();
+                    outcome
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Self::Idle(ExportRunLease::single(directory))
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Idle(directory),
             Err(error) => {
                 let _ = directory.unlock();
                 Self::probe_failed(&path, error)
@@ -2582,7 +2616,7 @@ impl ExportRuns {
 
     fn try_file_lock(file: std::fs::File, path: &Path) -> Self {
         match file.try_lock() {
-            Ok(()) => Self::Idle(file),
+            Ok(()) => Self::Idle(ExportRunLease::single(file)),
             Err(std::fs::TryLockError::WouldBlock) => Self::Active,
             Err(std::fs::TryLockError::Error(error)) => Self::probe_failed(path, error),
         }
@@ -2594,14 +2628,6 @@ impl ExportRuns {
             path.display()
         );
         Self::ProbeFailed
-    }
-}
-
-impl Drop for ExportRuns {
-    fn drop(&mut self) {
-        if let Self::Idle(file) = self {
-            let _ = file.unlock();
-        }
     }
 }
 

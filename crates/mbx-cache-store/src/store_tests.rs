@@ -2007,6 +2007,67 @@ fn a_filesystem_that_rejects_directory_locks_uses_the_regular_lease() {
     assert!(matches!(ExportRuns::probe(store), ExportRuns::Idle(_)));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_full_store_keeps_the_directory_lease_even_if_a_regular_lock_appears() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let output = store_object(
+        store,
+        b"output from the build that could not create its lock file",
+    );
+    let lease = lease_export_run_with(store, |_| {
+        Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+    })
+    .unwrap();
+
+    assert!(!store.join(EXPORT_RUNS_LOCK).exists());
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+    assert!(swept.export_run_active);
+    assert_eq!(swept.kept_export_objects, 1);
+    assert!(LocalCas::new(store).find(&output).unwrap().is_some());
+
+    // Once space is available, another build could create the regular file
+    // and release its own lease while the first build is still running.
+    drop(lease_export_run(store).unwrap());
+    assert!(store.join(EXPORT_RUNS_LOCK).exists());
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+    assert!(swept.export_run_active);
+    assert_eq!(swept.kept_export_objects, 1);
+    assert!(LocalCas::new(store).find(&output).unwrap().is_some());
+
+    drop(lease);
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+    assert!(!swept.export_run_active);
+    assert_eq!(swept.collected.removed_objects, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sweep_observes_regular_only_builds_and_holds_both_locks_when_idle() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let file = open_export_runs_file(&store.join(EXPORT_RUNS_LOCK), true).unwrap();
+    file.lock_shared().unwrap();
+    assert!(matches!(ExportRuns::probe(store), ExportRuns::Active));
+    file.unlock().unwrap();
+
+    let sweep = ExportRuns::probe(store);
+    assert!(matches!(sweep, ExportRuns::Idle(_)));
+    assert!(matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    let directory = std::fs::File::open(store).unwrap();
+    assert!(matches!(
+        directory.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(sweep);
+    file.try_lock_shared().unwrap();
+    directory.try_lock_shared().unwrap();
+}
+
 #[test]
 fn failed_export_probe_keeps_objects_but_does_not_claim_a_running_build() {
     let directory = tempfile::tempdir().unwrap();
