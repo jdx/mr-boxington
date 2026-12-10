@@ -64,7 +64,9 @@ fn latest_compilations(store: &Path) -> Vec<Compiled> {
             .unwrap()
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|event| event["type"] == "action")
+            // A rustc stdin/query bypass can carry a crate name (e.g.
+            // Cargo's `___` probe). It is not one of the compiled units.
+            .filter(|event| event["type"] == "action" && event["outcome"]["kind"] != "bypass")
             .filter_map(|event| {
                 Some(Compiled {
                     krate: event["crate_name"].as_str()?.to_string(),
@@ -103,7 +105,14 @@ fn units_with_state(store: &Path, project: &Path) -> usize {
     incremental_checkouts(store)
         .into_iter()
         .filter(|(root, _)| root.canonicalize().is_ok_and(|root| root == project))
-        .map(|(_, state)| finished_learned_sessions(&state).len())
+        .map(|(_, state)| {
+            // rustc can keep more than one completed session per unit.
+            finished_learned_sessions(&state)
+                .iter()
+                .filter_map(|session| session.parent())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        })
         .sum()
 }
 
@@ -398,6 +407,15 @@ fn a_ci_build_keeps_no_baseline_state_and_a_local_build_restores_its_results() {
     let project = tempfile::tempdir().unwrap();
     let reports = tempfile::tempdir().unwrap();
     write_baseline_project(project.path());
+    // Windows embeds the physical object paths in debug information.
+    // Verification compares bytes, so keep that unrelated difference out
+    // of this fixture while retaining the same profile for every build.
+    let mut manifest = std::fs::OpenOptions::new()
+        .append(true)
+        .open(project.path().join("Cargo.toml"))
+        .unwrap();
+    use std::io::Write as _;
+    writeln!(manifest, "\n[profile.dev]\ndebug = 0").unwrap();
 
     let plain = tempfile::tempdir().unwrap();
     let (stats, _) = build_with(
