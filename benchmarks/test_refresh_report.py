@@ -436,6 +436,19 @@ class BodyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, self.assertRaises(KeyError):
             self.write(Path(directory), published, results(scenario("warm", broken)))
 
+    def test_a_refreshed_duration_that_is_not_a_usable_number_is_fatal(self) -> None:
+        published = results(scenario("warm", cell("mbx", 3.0, 3.0, 3.0)))
+        for value in (float("inf"), float("nan"), 0, "3000000000", None):
+            broken = cell("mbx", 3.0, 3.0, 3.0)
+            broken["wall_duration_ns"] = value
+            refreshed = results(scenario("warm", broken))
+
+            # Not blamed on the published row, with or without one to compare.
+            for old in (published, None):
+                with self.assertRaises((ValueError, TypeError)) as raised:
+                    refresh_report.compare("hk", old, refreshed)
+                self.assertIn("refreshed warm: mbx has the duration", str(raised.exception))
+
     def test_a_malformed_refreshed_file_is_still_fatal(self) -> None:
         same = results(scenario("commit", cell("mbx", 10.0, 10.0, 10.0)))
 

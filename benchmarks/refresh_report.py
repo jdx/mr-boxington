@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -113,6 +114,25 @@ def tools(scenario: dict[str, object] | None) -> dict[str, Cell]:
     if scenario is None:
         return {}
     return {str(cell["tool"]): cell for cell in scenario["results"]}  # type: ignore[union-attr,index]
+
+
+def checked(scenario: dict[str, object]) -> dict[str, object]:
+    """A refreshed scenario, once every duration in it is a usable number.
+
+    The refreshed file is this run's own output, so a fault in it is fatal.
+    It has to be caught here: `compare` takes an error during a row's
+    comparison to be the published row's, and an infinite duration raises
+    only once it is compared with something.
+    """
+    for tool, cell in tools(scenario).items():
+        durations = [cell["wall_duration_ns"], *(cell.get("wall_durations_ns") or [])]  # type: ignore[misc]
+        for value in durations:
+            usable = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if not usable or not math.isfinite(value) or value <= 0:
+                raise ValueError(
+                    f"refreshed {scenario.get('scenario')}: {tool} has the duration {value!r}"
+                )
+    return scenario
 
 
 def seconds(cell: Cell) -> float:
@@ -350,6 +370,7 @@ def compare(
         )
 
     for name, scenario in scenarios(refreshed).items():
+        checked(scenario)
         was = before_scenarios.get(name)
         try:
             # `unreadable` here is the whole published file: its rows are not
@@ -359,8 +380,8 @@ def compare(
             if was is None:
                 raise
             # One published row that cannot be read costs that row its
-            # comparison, not every other row its findings. If the fault is
-            # in the refreshed row, this raises again.
+            # comparison, not every other row its findings. The refreshed
+            # row was checked above, so the fault is the published one's.
             outcome = compare_row(subject, name, scenario, None, unreadable=True)
             if outcome is not None:
                 note = f"**{subject} {name}**: the published row could not be read, so this row was not compared."
