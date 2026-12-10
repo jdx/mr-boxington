@@ -1961,6 +1961,26 @@ fn a_free_space_sweep_reports_nothing_kept_when_it_evicts_nothing() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn first_free_space_sweep_needs_no_file_for_its_export_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let spare = store_object(store, b"an object from before export leases");
+    let receipts = store.join("build-receipts");
+    assert!(!receipts.exists(), "the store predates export leases");
+
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+
+    assert!(
+        !receipts.exists(),
+        "a full store cannot allocate a new lock"
+    );
+    assert!(!swept.export_run_active);
+    assert_eq!(swept.collected.removed_objects, 1);
+    assert!(LocalCas::new(store).find(&spare).unwrap().is_none());
+}
+
 #[test]
 fn a_free_space_sweep_leaves_the_store_alone_while_a_grouped_build_runs() {
     let directory = tempfile::tempdir().unwrap();

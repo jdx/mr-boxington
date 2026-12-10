@@ -2101,6 +2101,7 @@ pub const PENDING_EXPORT_GRACE: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Locked shared by every build recording for an export group, and
 /// exclusively by a free-space sweep while it evicts.
+#[cfg(not(unix))]
 const EXPORT_RUNS_LOCK: &str = "build-receipts/v1/locks/export-runs.lock";
 
 /// Held by a build that records for an export group, from before its first
@@ -2136,6 +2137,17 @@ pub fn lease_export_run(store: &Path) -> Result<ExportRunLease> {
     Ok(ExportRunLease { file })
 }
 
+// On Unix, flock can lock the store directory itself. Opening an existing
+// directory allocates no disk space, so the first cleanup after an upgrade
+// can still evict objects even if the volume cannot create a new lock file.
+#[cfg(unix)]
+fn open_export_runs_lock(store: &Path) -> Result<std::fs::File> {
+    std::fs::create_dir_all(store)?;
+    std::fs::File::open(store).wrap_err_with(|| format!("could not open {}", store.display()))
+}
+
+// Windows locks byte ranges on a regular file, not the directory.
+#[cfg(not(unix))]
 fn open_export_runs_lock(store: &Path) -> Result<std::fs::File> {
     let path = store.join(EXPORT_RUNS_LOCK);
     std::fs::create_dir_all(path.parent().expect("the lease has a parent"))?;
@@ -2143,13 +2155,6 @@ fn open_export_runs_lock(store: &Path) -> Result<std::fs::File> {
     // Never truncated: the file holds nothing, and on Windows a write to a
     // file another process has locked fails.
     options.read(true).write(true).create(true).truncate(false);
-    // As for `open_shared_lock`: the umask decides, so a second user of a
-    // shared cache can open the first's lock.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o666);
-    }
     options
         .open(&path)
         .wrap_err_with(|| format!("could not open {}", path.display()))
