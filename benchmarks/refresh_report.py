@@ -225,8 +225,9 @@ def compare(
     published: dict[str, object] | None,
     refreshed: dict[str, object],
     unreadable: bool = False,
-) -> tuple[list[str], list[str]]:
-    """One subject's section, and the findings that belong above every table."""
+) -> tuple[list[str], list[str], int]:
+    """One subject's section, the findings that belong above every table, and
+    how many rows had a published one to compare with."""
     before_scenarios = scenarios(published)
     rows: list[str] = []
     findings: list[str] = []
@@ -272,6 +273,8 @@ def compare(
                 # Stated, not characterized: the control may have moved less
                 # the same way, or the other way entirely.
                 finding += f" Its control: {control_text}."
+            else:
+                finding += " This row has no control, so the move may be the runner's."
             findings.append(finding)
         if missed is not None and missed_before is not None and missed > missed_before:
             findings.append(
@@ -308,7 +311,7 @@ def compare(
         *rows,
         "",
     ]
-    return section, findings
+    return section, findings, sum(verdict != "new" for verdict in reads)
 
 
 def body(published: Path, refreshed: Path, summaries: Path, run_url: str) -> str:
@@ -326,14 +329,15 @@ def body(published: Path, refreshed: Path, summaries: Path, run_url: str) -> str
             versions.append(version)
         old, unreadable = load_published(published / name)
         try:
-            section, found = compare(subject, old, new)
+            section, found, matched = compare(subject, old, new)
         except (AttributeError, KeyError, TypeError, ValueError, ZeroDivisionError):
             if old is None:
                 raise
             # It parsed, but is not a results file this can read.
             old, unreadable = None, True
         if old is None:
-            section, found = compare(subject, None, new, unreadable)
+            section, found, matched = compare(subject, None, new, unreadable)
+        if not matched:
             uncompared.append(subject)
         if unreadable:
             print(
@@ -366,8 +370,8 @@ def body(published: Path, refreshed: Path, summaries: Path, run_url: str) -> str
     if uncompared:
         # An all-clear would claim a comparison that was not made.
         lines.append(
-            f"Nothing was compared for {' or '.join(uncompared)}: there are no readable published "
-            "results, so every row there is new."
+            f"Nothing was compared for {' or '.join(uncompared)}: the published results are "
+            "missing, unreadable, or share no scenario with this run, so every row there is new."
         )
         if findings or len(uncompared) < len(SUBJECT_FILES):
             lines.append("")

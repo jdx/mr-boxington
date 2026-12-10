@@ -97,7 +97,7 @@ class CompareTest(unittest.TestCase):
         published = results(scenario("commit", cell("cargo", 20.0), cell("mbx", 10.0, 10.0, 10.0)))
         refreshed = results(scenario("commit", cell("cargo", 21.0), cell("mbx", 12.0, 12.0, 12.0)))
 
-        section, findings = refresh_report.compare("hk", published, refreshed)
+        section, findings, _ = refresh_report.compare("hk", published, refreshed)
 
         self.assertIn("| commit | 10.0 s | 12.0 s | +20% | cargo +5% | - | slower |", section)
         self.assertEqual(len(findings), 1)
@@ -108,7 +108,7 @@ class CompareTest(unittest.TestCase):
         published = results(scenario("commit", cell("cargo", 20.0), cell("mbx", 10.0, 10.0, 10.0)))
         refreshed = results(scenario("commit", cell("cargo", 14.0), cell("mbx", 12.0, 12.0, 12.0)))
 
-        _, findings = refresh_report.compare("hk", published, refreshed)
+        _, findings, _ = refresh_report.compare("hk", published, refreshed)
 
         self.assertEqual(len(findings), 1)
         self.assertTrue(findings[0].endswith("Its control: cargo -30%."), findings[0])
@@ -121,7 +121,7 @@ class CompareTest(unittest.TestCase):
             scenario("contention", cell("mbx-unscheduled", 65.0), cell("mbx", 36.0), kind="contention")
         )
 
-        section, findings = refresh_report.compare("hk", published, refreshed)
+        section, findings, _ = refresh_report.compare("hk", published, refreshed)
 
         self.assertIn(
             "| contention | 30.0 s | 36.0 s | +20% | unscheduled +30% | - | follows the control |",
@@ -133,7 +133,7 @@ class CompareTest(unittest.TestCase):
         published = results(scenario("warm", cell("mbx", 1.25, misses=0)))
         refreshed = results(scenario("warm", cell("mbx", 1.25, misses=1)))
 
-        section, findings = refresh_report.compare("hk", published, refreshed)
+        section, findings, _ = refresh_report.compare("hk", published, refreshed)
 
         self.assertIn("| warm | 1.25 s | 1.25 s | 0% | - | 0 to 1 | within noise |", section)
         self.assertEqual(
@@ -152,7 +152,7 @@ class CompareTest(unittest.TestCase):
             scenario("warm", cell("mbx", 4.2, 4.2, 4.5), cell("kache", 2.5, 2.6, 3.0))
         )
 
-        _, findings = refresh_report.compare("hk", published, refreshed)
+        _, findings, _ = refresh_report.compare("hk", published, refreshed)
 
         self.assertEqual(
             findings,
@@ -166,14 +166,14 @@ class CompareTest(unittest.TestCase):
         led = scenario("edit", cell("mbx", 3.0, 3.1, 3.2), cell("cargo", 2.0, 2.1, 2.2))
         tie = scenario("warm", cell("mbx", 1.2, 1.3, 1.5), cell("kache", 1.1, 1.2, 1.3))
 
-        _, findings = refresh_report.compare("hk", results(led, tie), results(led, tie))
+        _, findings, _ = refresh_report.compare("hk", results(led, tie), results(led, tie))
 
         self.assertEqual(findings, [])
 
     def test_a_scenario_the_site_does_not_have_is_new(self) -> None:
         refreshed = results(scenario("worktree", cell("cargo", 22.0), cell("mbx", 1.5, misses=0)))
 
-        section, findings = refresh_report.compare("hk", results(), refreshed)
+        section, findings, _ = refresh_report.compare("hk", results(), refreshed)
 
         self.assertIn("| worktree | - | 1.50 s | - | - | 0 | new |", section)
         self.assertEqual(findings, [])
@@ -182,7 +182,7 @@ class CompareTest(unittest.TestCase):
         published = results(mbx="1.19.0", revision="b" * 40)
         published["versions"]["kache"] = "kache 0.26.3"  # type: ignore[index]
 
-        section, _ = refresh_report.compare("aube", published, results())
+        section, _, _ = refresh_report.compare("aube", published, results())
 
         self.assertEqual(section[0], "### aube: mbx 1.19.0 to 2.0.0")
         self.assertIn("the pinned aube revision moved (`bbbbbbbb` to `aaaaaaaa`)", section[2])
@@ -191,7 +191,7 @@ class CompareTest(unittest.TestCase):
     def test_a_subject_with_nothing_published_is_all_new(self) -> None:
         refreshed = results(scenario("warm", cell("mbx", 1.0, misses=0)))
 
-        section, findings = refresh_report.compare("hk", None, refreshed)
+        section, findings, _ = refresh_report.compare("hk", None, refreshed)
 
         self.assertEqual(section[0], "### hk: mbx 2.0.0, first measurement")
         self.assertIn("| warm | - | 1.00 s | - | - | 0 | new |", section)
@@ -275,6 +275,30 @@ class BodyTest(unittest.TestCase):
             self.assertIn("### hk: mbx 2.0.0, nothing to compare with", text)
             self.assertIn("The published results for this subject could not be read", text)
             self.assertIn("### aube: mbx 2.0.0, measured again", text)
+
+    def test_gives_no_all_clear_when_no_scenario_is_shared(self) -> None:
+        published = results(scenario("warm", cell("mbx", 10.0, 10.0, 10.0)))
+        refreshed = results(scenario("commit", cell("mbx", 10.0, 10.0, 10.0)))
+
+        with tempfile.TemporaryDirectory() as directory:
+            body = self.write(Path(directory), published, refreshed)
+
+        self.assertIn("Nothing was compared for hk or aube: the published results are missing,", body)
+        self.assertIn("| commit | - | 10.0 s | - | - | - | new |", body)
+        self.assertNotIn("Nothing stands out", body)
+
+    def test_a_slowdown_with_no_control_says_it_has_none(self) -> None:
+        published = results(scenario("warm", cell("mbx", 10.0, 10.0, 10.1)))
+        refreshed = results(scenario("warm", cell("mbx", 12.0, 12.0, 12.1)))
+
+        _, findings, matched = refresh_report.compare("hk", published, refreshed)
+
+        self.assertEqual(matched, 1)
+        self.assertEqual(len(findings), 1)
+        self.assertTrue(
+            findings[0].endswith("This row has no control, so the move may be the runner's."),
+            findings[0],
+        )
 
     def test_a_malformed_refreshed_file_is_still_fatal(self) -> None:
         same = results(scenario("commit", cell("mbx", 10.0, 10.0, 10.0)))
