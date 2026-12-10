@@ -183,6 +183,98 @@ async fn records_compiler_time_by_outcome_and_crate() {
 }
 
 #[tokio::test]
+async fn a_stalled_progress_printer_cannot_block_cache_requests() {
+    let directory = tempfile::tempdir().unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let agent = CacheAgent::new(directory.path().join("cache"), "test-version")
+        .with_progress_reporter(move |_| {
+            entered_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        });
+    let progress = || AgentRequest::RecordDebug {
+        target: "mbx::scheduler-progress".into(),
+        message: "still waiting".into(),
+    };
+    assert!(matches!(
+        agent.respond(progress()).await,
+        AgentResponse::DebugRecorded
+    ));
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    for _ in 0..100 {
+        assert!(matches!(
+            agent.respond(progress()).await,
+            AgentResponse::DebugRecorded
+        ));
+    }
+    assert!(matches!(
+        agent.respond(AgentRequest::RecordUnconsulted).await,
+        AgentResponse::UnconsultedRecorded
+    ));
+    assert!(
+        entered_rx.try_recv().is_err(),
+        "one outstanding printer only"
+    );
+    release_tx.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn scheduler_progress_does_not_consume_or_depend_on_the_diagnostic_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent = CacheAgent::new(directory.path().join("cache"), "test-version");
+    for index in 0..MAX_DIAGNOSTICS + 10 {
+        assert!(matches!(
+            agent
+                .respond(AgentRequest::RecordDebug {
+                    target: "mbx::scheduler-progress".into(),
+                    message: format!("still waiting {index} minutes; queue position 2 of 3"),
+                })
+                .await,
+            AgentResponse::DebugRecorded
+        ));
+    }
+    assert!(agent.diagnostics.lock().unwrap().is_empty());
+    for index in 0..MAX_DIAGNOSTICS {
+        assert!(matches!(
+            agent
+                .respond(AgentRequest::RecordWarning {
+                    message: format!("cache warning {index}"),
+                })
+                .await,
+            AgentResponse::WarningRecorded
+        ));
+    }
+    assert!(matches!(
+        agent
+            .respond(AgentRequest::RecordDebug {
+                target: "mbx::scheduler-progress".into(),
+                message: "still waiting after warning budget was filled".into(),
+            })
+            .await,
+        AgentResponse::DebugRecorded
+    ));
+    assert_eq!(agent.diagnostics.lock().unwrap().len(), MAX_DIAGNOSTICS);
+    for message in [
+        String::new(),
+        "bad\nmessage".into(),
+        "x".repeat(MAX_DIAGNOSTIC_BYTES + 1),
+    ] {
+        assert!(matches!(
+            agent
+                .respond(AgentRequest::RecordDebug {
+                    target: "mbx::scheduler-progress".into(),
+                    message,
+                })
+                .await,
+            AgentResponse::Error { .. }
+        ));
+    }
+}
+
+#[tokio::test]
 async fn surfaces_each_shim_diagnostic_once_per_severity() {
     struct Collected(Mutex<Vec<(DiagnosticLevel, String)>>);
     impl AgentEventObserver for Collected {

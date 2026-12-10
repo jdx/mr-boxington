@@ -223,7 +223,7 @@ const POLL_MAX: Duration = Duration::from_millis(25);
 const PRIORITY_WAIT_FRESHNESS: Duration = Duration::from_secs(2);
 /// How often one waiter refreshes that stamp, well inside its freshness.
 const PRIORITY_STAMP_INTERVAL: Duration = Duration::from_millis(500);
-/// How long one compilation waits before saying so in the debug log.
+/// How often a blocked compilation reports its wait status.
 const SLOW_WAIT_NOTICE: Duration = Duration::from_secs(60);
 /// How long the available-memory gate may defer one compilation.
 ///
@@ -622,6 +622,8 @@ struct AdmissionState {
     queued: Option<QueueEntry>,
     first_arrival_ms: u64,
     last_gate: Option<&'static str>,
+    feedback_due: bool,
+    feedback: Option<WaitSnapshot>,
 }
 
 impl AdmissionState {
@@ -630,7 +632,34 @@ impl AdmissionState {
             queued: None,
             first_arrival_ms,
             last_gate: None,
+            feedback_due: false,
+            feedback: None,
         }
+    }
+}
+
+struct WaitSnapshot {
+    queue: Option<(usize, usize)>,
+    active: usize,
+    charged: Resources,
+    budget: Resources,
+}
+
+impl WaitSnapshot {
+    fn message(&self, priority: &str, gate: Option<&str>) -> String {
+        let queue = match self.queue {
+            Some((position, total)) => format!(
+                "queue position {position} of {total} among {priority}-priority requests (resource fit may change execution order)"
+            ),
+            None => format!(
+                "not queued; waiting for {}",
+                gate.unwrap_or("scheduler admission")
+            ),
+        };
+        format!(
+            "{queue}; {} active permits, charged {} of {} pool cores and {} memory bytes",
+            self.active, self.charged.cpu, self.budget.cpu, self.charged.memory_bytes
+        )
     }
 }
 
@@ -1224,6 +1253,72 @@ struct FlightRecord {
     attempt: Option<String>,
 }
 
+/// Advisory status only. The attempt ties this to a holder even across upgrades
+/// or a crash; neither admission nor artifact reuse depends on this file.
+#[derive(Serialize, Deserialize)]
+struct FlightOwner {
+    attempt: String,
+    pid: u32,
+    build: Option<String>,
+    started: crate::util::Stamp,
+}
+
+fn wait_time(duration: Duration) -> String {
+    if !duration.is_zero() && duration.as_secs() == 0 {
+        return "<1s".into();
+    }
+    format!(
+        "{}m{:02}s",
+        duration.as_secs() / 60,
+        duration.as_secs() % 60
+    )
+}
+
+fn owner_path(lock_path: &Path) -> PathBuf {
+    let mut path = lock_path.as_os_str().to_owned();
+    path.push(".owner");
+    PathBuf::from(path)
+}
+
+fn flight_owner_status(path: &Path, previous_duration: Option<Duration>) -> String {
+    let mut details = Vec::new();
+    let owner = std::fs::read(owner_path(path))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<FlightOwner>(&bytes).ok())
+        .filter(|owner| {
+            std::fs::read_to_string(attempt_path(path)).ok().as_ref() == Some(&owner.attempt)
+        });
+    if let Some(owner) = owner {
+        details.push(format!(
+            "last reported owner: wrapper PID {} (namespace-local)",
+            owner.pid
+        ));
+        if let Some(build) = owner.build {
+            details.push(format!("build {build}"));
+        }
+        if let Some(ms) = crate::util::Stamp::now()
+            .wall_ms
+            .checked_sub(owner.started.wall_ms)
+        {
+            details.push(format!(
+                "ownership reported {} ago",
+                wait_time(Duration::from_millis(ms))
+            ));
+        }
+    }
+    if let Some(duration) = previous_duration.filter(|duration| !duration.is_zero()) {
+        details.push(format!(
+            "estimated compile duration {} (based on previous run; excludes queue and restore time)",
+            wait_time(duration)
+        ));
+    }
+    if details.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", details.join(", "))
+    }
+}
+
 /// Exclusive occupancy of one invocation identity, machine-wide.
 ///
 /// Concurrent builds duplicate work the permit pool can only pace: four CI
@@ -1303,7 +1398,7 @@ impl Flight {
         } else {
             "restore missed, flight kept"
         };
-        crate::session::report_shim_debug(&format!(
+        crate::session::report_shim_wait_debug(&format!(
             "flight {}-{} waited {:.3}s: {outcome}",
             self.adapter,
             self.invocation,
@@ -1389,10 +1484,9 @@ pub(crate) fn prune_flights(cache_dir: &Path) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path
-            .extension()
-            .is_some_and(|extension| extension == "prediction" || extension == "attempt")
-        {
+        if path.extension().is_some_and(|extension| {
+            extension == "prediction" || extension == "attempt" || extension == "owner"
+        }) {
             // Swept with its lock below while the lock exists; on its own it
             // is a leftover from an interrupted sweep.
             if stale(&path) && !path.with_extension("").exists() {
@@ -1410,6 +1504,7 @@ pub(crate) fn prune_flights(cache_dir: &Path) {
         if lock.try_lock().is_ok_and(|taken| taken) {
             let _ = std::fs::remove_file(&record);
             let _ = std::fs::remove_file(attempt_path(&path));
+            let _ = std::fs::remove_file(owner_path(&path));
             // Closed before the removal, because Windows will not delete a
             // file that is still open anywhere.
             drop(lock);
@@ -1476,7 +1571,7 @@ pub(crate) fn flight(adapter: &'static str, invocation: &str, label: &str) -> Op
         label,
         FlightWait::default(),
         || {},
-        crate::session::report_shim_warning,
+        crate::session::report_shim_progress,
     ) {
         Ok(flight) => Some(flight),
         Err(error) => {
@@ -1503,7 +1598,18 @@ impl Default for FlightWait {
     }
 }
 
+#[cfg(test)]
 fn flight_wait_limit(record: Option<&[u8]>) -> Duration {
+    duration_wait_limit(previous_compiler_duration(record))
+}
+
+fn duration_wait_limit(previous: Option<Duration>) -> Duration {
+    previous
+        .map(|duration| duration.saturating_mul(4).max(FLIGHT_WAIT_MIN))
+        .unwrap_or(FLIGHT_WAIT_MIN)
+}
+
+fn previous_compiler_duration(record: Option<&[u8]>) -> Option<Duration> {
     record
         .and_then(|bytes| serde_json::from_slice::<FlightRecord>(bytes).ok())
         .and_then(|record| serde_json::from_str::<serde_json::Value>(&record.payload).ok())
@@ -1512,12 +1618,7 @@ fn flight_wait_limit(record: Option<&[u8]>) -> Duration {
                 .get("compiler_duration_ns")
                 .and_then(|value| value.as_u64())
         })
-        .map(|ns| {
-            Duration::from_nanos(ns)
-                .saturating_mul(4)
-                .max(FLIGHT_WAIT_MIN)
-        })
-        .unwrap_or(FLIGHT_WAIT_MIN)
+        .map(Duration::from_nanos)
 }
 
 #[cfg(test)]
@@ -1553,13 +1654,18 @@ fn flight_at_inner(
     let started = Instant::now();
     if waited {
         let previous = std::fs::read(record_path(&path)).ok();
+        let previous_duration = previous_compiler_duration(previous.as_deref());
         let limit = policy
             .limit
-            .unwrap_or_else(|| flight_wait_limit(previous.as_deref()));
-        crate::session::report_shim_debug(&format!("waiting for flight {adapter}-{invocation}"));
+            .unwrap_or_else(|| duration_wait_limit(previous_duration));
+        drop(previous);
+        warning(&format!(
+            "waiting (0m00s) for another build compiling {label} with the same arguments{}; this build will reuse its result if it matches, or compile when it finishes",
+            flight_owner_status(&path, previous_duration),
+        ));
         on_wait();
         let mut delay = POLL_INITIAL;
-        let mut notified = false;
+        let mut last_notice = Duration::ZERO;
         loop {
             let elapsed = started.elapsed();
             if elapsed >= limit {
@@ -1567,20 +1673,18 @@ fn flight_at_inner(
                     "stopped waiting after {:.1} minutes for another build compiling {label} with the same arguments; this build is compiling it itself",
                     elapsed.as_secs_f64() / 60.0
                 ));
-                crate::session::report_shim_debug(&format!(
-                    "flight {adapter}-{invocation} waited {:.3}s: wait limit reached, compiling without a flight",
-                    elapsed.as_secs_f64()
-                ));
                 eyre::bail!("flight {adapter}-{invocation} wait limit reached");
-            }
-            if !notified && elapsed >= policy.notice {
-                warning(&format!(
-                    "waited 1 minute for another build compiling {label} with the same arguments; this build will reuse its result if it matches, or compile when it finishes"
-                ));
-                notified = true;
             }
             if lock.try_lock()? {
                 break;
+            }
+            if elapsed.saturating_sub(last_notice) >= policy.notice {
+                warning(&format!(
+                    "still waiting ({}) for another build compiling {label} with the same arguments{}; this build will reuse its result if it matches, or compile when it finishes",
+                    wait_time(elapsed),
+                    flight_owner_status(&path, previous_duration),
+                ));
+                last_notice = elapsed;
             }
             std::thread::sleep(
                 jittered(delay)
@@ -1612,6 +1716,15 @@ fn flight_at_inner(
     // last established attempt remains the one whose publication we inspected.
     let attempt = crate::util::random_string(32);
     crate::util::write_advisory(&attempt_path(&path), attempt.as_bytes())?;
+    let owner = FlightOwner {
+        attempt: attempt.clone(),
+        pid: std::process::id(),
+        build: std::env::var(SCHED_BUILD_ID_ENV).ok(),
+        started: crate::util::Stamp::now(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&owner) {
+        let _ = crate::util::write_advisory(&owner_path(&path), &bytes);
+    }
     Ok(Flight {
         lock: Some(lock),
         path,
@@ -2264,7 +2377,7 @@ impl Pool {
         let mut state = AdmissionState::new(if self.events { (self.clock)() } else { 0 });
         let mut delay = POLL_INITIAL;
         let mut stamped: Option<Instant> = None;
-        let mut complained = false;
+        let mut last_notice: Option<Duration> = None;
         let mut ledger_cache = None;
         loop {
             // Polls run every 2 to 25 ms. Reuse the plan until history reloads;
@@ -2279,6 +2392,8 @@ impl Pool {
             // The gate stops applying at its deadline so a machine that stays
             // short of memory delays this compilation rather than starving it.
             let gate = predicted.filter(|_| started.elapsed() < GATE_DEADLINE);
+            state.feedback_due = last_notice
+                .is_none_or(|last| started.elapsed().saturating_sub(last) >= SLOW_WAIT_NOTICE);
             match self.try_admit_state(resources, weight, gate, &mut state, Some(demand)) {
                 Ok(Some(permit)) => {
                     demand.observation.set(Some(accuracy::Admission {
@@ -2306,22 +2421,25 @@ impl Pool {
                 self.mark_priority_wait();
                 stamped = Some(Instant::now());
             }
-            // A pool that is genuinely full is a pool doing its job, so this
-            // waits rather than giving up. Said once, because the alternative
-            // is a build that looks hung with nothing to explain it: the
-            // permits are held by compilers that are really running.
-            if !complained && started.elapsed() >= SLOW_WAIT_NOTICE {
-                complained = true;
-                if self.pressure && self.bytes_per_permit > 0 {
-                    debug!(
-                        "compiler admission may be waiting for memory pressure to recover ({})",
-                        demand.name
-                    );
-                }
-                debug!(
-                    "waiting for {} cores and {} memory bytes ({})",
-                    resources.cpu, resources.memory_bytes, demand.name
+            let elapsed = started.elapsed();
+            if state.feedback_due {
+                let status = state.feedback.as_ref().map_or_else(
+                    || "queue snapshot unavailable".into(),
+                    |snapshot| snapshot.message(self.priority.as_str(), state.last_gate),
                 );
+                crate::session::report_shim_progress(&format!(
+                    "{} ({}) for compiler capacity for {}; requesting {} cores and {} memory bytes; {status}",
+                    if last_notice.is_none() {
+                        "waiting"
+                    } else {
+                        "still waiting"
+                    },
+                    wait_time(elapsed),
+                    demand.name,
+                    resources.cpu,
+                    resources.memory_bytes,
+                ));
+                last_notice = Some(elapsed);
             }
             std::thread::sleep(jittered(delay));
             delay = (delay * 2).min(POLL_MAX);
@@ -2475,10 +2593,13 @@ impl Pool {
         let mut state = AdmissionState::new(if self.events { (self.clock)() } else { 0 });
         let mut delay = POLL_INITIAL;
         let mut stamped: Option<Instant> = None;
+        let mut last_notice: Option<Duration> = None;
         loop {
             // Like compiler admission, a persistently low available-memory
             // reading must not turn an advisory gate into permanent starvation.
             let gate = memory_bytes.filter(|_| started.elapsed() < GATE_DEADLINE);
+            state.feedback_due = last_notice
+                .is_none_or(|last| started.elapsed().saturating_sub(last) >= SLOW_WAIT_NOTICE);
             if let Some(permit) = self.try_admit_state(
                 Resources {
                     cpu: cpus.unwrap_or(0),
@@ -2496,6 +2617,25 @@ impl Pool {
             {
                 self.mark_priority_wait();
                 stamped = Some(Instant::now());
+            }
+            if state.feedback_due {
+                let elapsed = started.elapsed();
+                let status = state.feedback.as_ref().map_or_else(
+                    || "queue snapshot unavailable".into(),
+                    |snapshot| snapshot.message(self.priority.as_str(), state.last_gate),
+                );
+                crate::session::report_shim_progress(&format!(
+                    "{} ({}) for a resource reservation; requesting {} cores and {} memory bytes; {status}",
+                    if last_notice.is_none() {
+                        "waiting"
+                    } else {
+                        "still waiting"
+                    },
+                    wait_time(elapsed),
+                    cpus.unwrap_or(0),
+                    memory_bytes.unwrap_or(0),
+                ));
+                last_notice = Some(elapsed);
             }
             std::thread::sleep(jittered(delay));
             delay = (delay * 2).min(POLL_MAX);
@@ -2716,8 +2856,7 @@ impl Pool {
             .unwrap_or_else(|| (self.clock)());
         let mut state = AdmissionState {
             queued: queued.take(),
-            first_arrival_ms,
-            last_gate: None,
+            ..AdmissionState::new(first_arrival_ms)
         };
         let result = self.try_admit_state(resources, weight, predicted, &mut state, demand);
         *queued = state.queued;
@@ -2760,6 +2899,14 @@ impl Pool {
         let mut registrar = fslock::LockFile::open(&registrar_path)?;
         registrar.lock()?;
         let live = scan_leases(&leases)?;
+        if state.feedback_due {
+            state.feedback = Some(WaitSnapshot {
+                queue: None,
+                active: live.len(),
+                charged: scope_used(live.iter()),
+                budget: self.effective_budget(),
+            });
+        }
         let now = (self.clock)();
         let first_arrival_ms = state.first_arrival_ms;
         // Broken sensing disables only this advisory gate, never CPU scheduling.
@@ -2901,6 +3048,23 @@ impl Pool {
                 });
                 self.decision_event("enqueued", &record, None, events);
                 state.last_gate = None;
+            }
+            if let Some(snapshot) = state.feedback.as_mut().filter(|_| state.feedback_due) {
+                let ticket = state
+                    .queued
+                    .as_ref()
+                    .expect("waiting request is queued")
+                    .ticket;
+                let peers: Vec<_> = waiting
+                    .iter()
+                    .filter(|entry| {
+                        entry.priority == self.priority.as_str() && entry.ticket != ticket
+                    })
+                    .collect();
+                snapshot.queue = Some((
+                    peers.iter().filter(|entry| entry.ticket < ticket).count() + 1,
+                    peers.len() + 1,
+                ));
             }
             return Ok(None);
         }

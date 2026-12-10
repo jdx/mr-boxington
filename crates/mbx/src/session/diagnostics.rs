@@ -32,6 +32,84 @@ pub(crate) fn report_shim_warning(message: &str) {
     report_shim_diagnostic(Severity::Warning, message);
 }
 
+/// Transient scheduler feedback at warning level, without storing each update
+/// in the session's capped diagnostic history. Compiler stderr stays reserved.
+pub(crate) fn report_shim_progress(message: &str) {
+    send_wait_message(message, true);
+}
+
+pub(crate) fn report_shim_wait_debug(message: &str) {
+    send_wait_message(message, false);
+}
+
+static PROGRESS_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WAIT_DEBUG_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn send_wait_message(message: &str, progress: bool) {
+    use std::sync::atomic::Ordering;
+    let socket = super::session_socket();
+    let fallback = progress && !STDERR_RESERVED.load(Ordering::Relaxed);
+    if socket.is_none() && !fallback {
+        return;
+    }
+    let busy = if progress {
+        &PROGRESS_BUSY
+    } else {
+        &WAIT_DEBUG_BUSY
+    };
+    if busy
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return; // One outstanding message per kind; a stalled display drops updates.
+    }
+    let message = diagnostic_message(message);
+    // A short-lived thread owns its connection. Never join or flush it from
+    // the scheduling path; when it exits the client's cached connection closes.
+    if std::thread::Builder::new()
+        .name("mbx-wait-notice".into())
+        .spawn(move || {
+            struct Reset(&'static std::sync::atomic::AtomicBool);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _reset = Reset(busy);
+            let request = AgentRequest::RecordDebug {
+                target: if progress {
+                    "mbx::scheduler-progress"
+                } else {
+                    module_path!()
+                }
+                .into(),
+                message: message.clone(),
+            };
+            let response = socket
+                .and_then(|socket| super::request_agent_at(&socket, &[request]).ok())
+                .and_then(|responses| responses.into_iter().next());
+            if !matches!(response, Some(AgentResponse::DebugRecorded)) && fallback {
+                note(&format!("mbx[warning]: {message}"));
+            }
+        })
+        .is_err()
+    {
+        busy.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn wait_for_progress_delivery() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while PROGRESS_BUSY.load(std::sync::atomic::Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "progress delivery stuck"
+        );
+        std::thread::yield_now();
+    }
+}
+
 /// Report a shim diagnostic that only matters when debugging.
 ///
 /// For expected situations that cost at most one uncached compile. Dropped

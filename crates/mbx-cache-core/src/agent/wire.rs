@@ -400,6 +400,9 @@ pub enum AgentRequest {
     /// Emit a routine shim log through the owning session's logger.
     /// Filtering uses the original target; these records never consume the
     /// warning/error allowance or enter compiler output.
+    /// The reserved `mbx::scheduler-progress` target prints transient progress
+    /// at warning level without retaining it in diagnostic history. Older
+    /// agents treat that target as an ordinary filtered debug record.
     RecordDebug {
         /// Original logging module target.
         target: String,

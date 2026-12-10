@@ -10725,7 +10725,7 @@ exec "$TEST_REAL_RUSTC" "$@"
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let text = std::fs::read_to_string(&log).unwrap();
-            if text.contains("waiting for flight rustc-") {
+            if text.contains("waiting (0m00s) for another build compiling fixture") {
                 break;
             }
             assert!(

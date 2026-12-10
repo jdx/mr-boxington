@@ -907,6 +907,7 @@ fn the_sweep_keeps_fresh_and_held_flights_and_drops_the_rest() {
             inflight.join(name),
             inflight.join(format!("{name}.prediction")),
             inflight.join(format!("{name}.attempt")),
+            inflight.join(format!("{name}.owner")),
         ] {
             if path.exists() {
                 std::fs::File::options()
@@ -926,8 +927,11 @@ fn the_sweep_keeps_fresh_and_held_flights_and_drops_the_rest() {
     assert!(!inflight.join("rustc-old").exists(), "stale flights go");
     assert!(!inflight.join("rustc-old.prediction").exists());
     assert!(!inflight.join("rustc-old.attempt").exists());
+    assert!(!inflight.join("rustc-old.owner").exists());
     assert!(inflight.join("rustc-fresh").exists(), "fresh flights stay");
     assert!(inflight.join("rustc-fresh.prediction").exists());
+    assert!(inflight.join("rustc-fresh.owner").exists());
+    assert!(inflight.join("rustc-held.owner").exists());
     assert!(
         inflight.join("rustc-held").exists(),
         "a lock that cannot be taken is a live compilation, whatever its age"
@@ -5330,13 +5334,241 @@ fn an_unpublished_holder_does_not_release_its_waiter_on_a_miss() {
 }
 
 #[test]
-fn a_flight_wait_warns_once() {
+#[cfg(unix)]
+fn stalled_progress_cannot_stop_admission_or_a_flight_timeout() {
+    const CHILD: &str = "MBX_TEST_STALLED_PROGRESS_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let pool = pool_at(&root.join("pool"), 1, 0);
+        let held = pool.try_admit(1, None).unwrap().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            tx.send(pool.reserve(Some(1), None).unwrap()).unwrap();
+        });
+        wait_until("fake agent to accept progress", || {
+            root.join("release").exists()
+        });
+        drop(held);
+        let permit = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("admission must proceed while progress is stalled");
+        waiter.join().unwrap();
+        drop(permit);
+        let holder = flight_at(&root, "rustc", "stalled").unwrap();
+        assert!(
+            flight_at_inner(
+                &root,
+                "rustc",
+                "stalled",
+                "crate",
+                FlightWait {
+                    notice: Duration::from_millis(5),
+                    limit: Some(Duration::from_millis(30)),
+                },
+                || {},
+                crate::session::report_shim_progress
+            )
+            .is_err()
+        );
+        drop(holder);
+        assert!(!flight_at(&root, "rustc", "stalled").unwrap().waited());
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("agent.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "scheduler::tests::stalled_progress_cannot_stop_admission_or_a_flight_timeout",
+            "--nocapture",
+        ])
+        .env(CHILD, directory.path())
+        .env("MBX_SOCKET", socket)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let peer = loop {
+        match listener.accept() {
+            Ok((peer, _)) => break peer,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            other => {
+                let _ = child.kill();
+                panic!("no progress connection: {other:?}");
+            }
+        }
+    };
+    // Keep the socket open without answering even the handshake. Release the
+    // actual permit first: the child must exit while this peer is still stalled.
+    std::fs::write(directory.path().join("release"), "").unwrap();
+    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if child.try_wait().unwrap().is_none() {
+        child.kill().unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    drop(peer);
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn admission_feedback_tracks_live_peers_without_decision_logging() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(dir.path(), 2, 100);
+    pool.events = false;
+    let held = pool.try_admit(2, None).unwrap().unwrap();
+    let resources = Resources {
+        cpu: 1,
+        memory_bytes: 100,
+    };
+    let mut low_pool = pool_at(dir.path(), 2, 100);
+    low_pool.events = false;
+    low_pool.priority = SchedulerPriority::Low;
+    let mut low = AdmissionState::new(0);
+    assert!(
+        low_pool
+            .try_admit_state(resources, 1, None, &mut low, None)
+            .unwrap()
+            .is_none()
+    );
+    let mut first = AdmissionState::new(0);
+    first.feedback_due = true;
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut first, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        first.queued.as_ref().unwrap().record.is_none(),
+        "events are off"
+    );
+    assert_eq!(first.feedback.as_ref().unwrap().queue, Some((1, 1)));
+    let mut second = AdmissionState::new(0);
+    second.feedback_due = true;
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut second, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(second.feedback.as_ref().unwrap().queue, Some((2, 2)));
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut first, None)
+            .unwrap()
+            .is_none()
+    );
+    let snapshot = first.feedback.as_ref().unwrap();
+    assert_eq!(snapshot.queue, Some((1, 2)), "retry counts self once");
+    assert_eq!(snapshot.active, 1);
+    assert_eq!(
+        snapshot.charged,
+        Resources {
+            cpu: 2,
+            memory_bytes: 200
+        }
+    );
+    assert!(
+        snapshot
+            .message("normal", None)
+            .contains("queue position 1 of 2 among normal-priority requests")
+    );
+    drop(first);
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut second, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        second.feedback.as_ref().unwrap().queue,
+        Some((1, 1)),
+        "cancelled peer leaves queue"
+    );
+
+    pool.available_memory = || Some(crate::util::Available::host(0));
+    assert!(
+        pool.try_admit_state(resources, 1, Some(100), &mut second, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(second.queued.is_none());
+    let snapshot = second.feedback.as_ref().unwrap();
+    assert!(
+        snapshot.queue.is_none(),
+        "a gate must not show the old position"
+    );
+    assert!(
+        snapshot
+            .message("normal", second.last_gate)
+            .contains("not queued; waiting for available-memory")
+    );
+    drop((held, low));
+}
+
+#[test]
+fn flight_feedback_uses_advisory_owner_identity_and_historical_duration() {
+    let dir = tempfile::tempdir().unwrap();
+    let holder = flight_at(dir.path(), "rustc", "owner").unwrap();
+    let status = flight_owner_status(&holder.path, Some(Duration::from_secs(187)));
+    assert!(status.contains(&format!("wrapper PID {}", std::process::id())));
+    assert!(status.contains("ownership reported"));
+    assert!(status.contains(
+        "estimated compile duration 3m07s (based on previous run; excludes queue and restore time)"
+    ));
+    let mut owner: FlightOwner =
+        serde_json::from_slice(&std::fs::read(owner_path(&holder.path)).unwrap()).unwrap();
+    owner.attempt = "old-holder".into();
+    std::fs::write(
+        owner_path(&holder.path),
+        serde_json::to_vec(&owner).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        flight_owner_status(&holder.path, None).is_empty(),
+        "stale owner ignored"
+    );
+    std::fs::write(owner_path(&holder.path), b"invalid").unwrap();
+    assert!(flight_owner_status(&holder.path, Some(Duration::ZERO)).is_empty());
+    std::fs::remove_file(owner_path(&holder.path)).unwrap();
+    assert!(
+        flight_owner_status(&holder.path, None).is_empty(),
+        "old holder has no metadata"
+    );
+    assert!(flight_owner_status(&holder.path, Some(Duration::from_millis(10))).contains("<1s"));
+}
+
+#[test]
+fn unavailable_owner_metadata_does_not_abandon_a_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(owner_path(
+        &dir.path().join(INFLIGHT_DIR).join("cc-unwritable"),
+    ))
+    .unwrap();
+    let holder = flight_at(dir.path(), "cc", "unwritable").unwrap();
+    holder.leave("prediction");
+    drop(holder);
+    assert_eq!(
+        flight_at(dir.path(), "cc", "unwritable")
+            .unwrap()
+            .inherited(),
+        Some("prediction")
+    );
+}
+
+#[test]
+fn a_flight_wait_warns_immediately_and_stops_when_the_holder_finishes() {
     let dir = tempfile::tempdir().unwrap();
     let holder = flight_at(dir.path(), "rustc", "notice").unwrap();
     let mut messages = Vec::new();
-    // The notice is checked before each lock attempt, so a zero threshold
-    // fires on the first pass whatever the scheduling, and the holder is gone
-    // by then so the wait ends there.
+    // The initial notice releases the holder from the warning callback. A zero
+    // interval would repeat immediately if we warned after acquiring the lock.
+    let mut holder = Some(holder);
     let waiter = flight_at_inner(
         dir.path(),
         "rustc",
@@ -5346,13 +5578,69 @@ fn a_flight_wait_warns_once() {
             notice: Duration::ZERO,
             limit: None,
         },
-        || drop(holder),
-        |message| messages.push(message.to_owned()),
+        || {},
+        |message| {
+            assert!(holder.is_some(), "notice arrives while still blocked");
+            messages.push(message.to_owned());
+            drop(holder.take());
+        },
     )
     .unwrap();
     assert!(waiter.waited());
     assert_eq!(messages.len(), 1, "one notice: {messages:?}");
+    assert!(messages[0].starts_with("waiting (0m00s)"));
     assert!(messages[0].contains("example_crate"));
+}
+
+#[test]
+fn a_flight_wait_repeats_feedback_until_the_holder_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut holder = Some(flight_at(dir.path(), "rustc", "repeat").unwrap());
+    let mut messages = Vec::new();
+    let interval = Duration::from_millis(20);
+    let waiter = flight_at_inner(
+        dir.path(),
+        "rustc",
+        "repeat",
+        "example_crate",
+        FlightWait {
+            notice: interval,
+            limit: Some(Duration::from_secs(10)),
+        },
+        || {},
+        |message| {
+            messages.push(message.to_owned());
+            if messages.len() == 4 {
+                drop(holder.take());
+            }
+        },
+    )
+    .unwrap();
+    assert!(waiter.waited());
+    assert_eq!(messages.len(), 4);
+    assert!(waiter.wait_duration >= interval * 3);
+    assert!(messages[0].starts_with("waiting (0m00s)"));
+    for message in &messages[1..] {
+        assert!(message.starts_with("still waiting ("));
+        assert!(message.contains("example_crate"));
+        assert!(message.contains("reuse its result if it matches"));
+    }
+}
+
+#[test]
+fn an_uncontended_flight_does_not_warn() {
+    let dir = tempfile::tempdir().unwrap();
+    let flight = flight_at_inner(
+        dir.path(),
+        "cc",
+        "uncontended",
+        "example.c",
+        FlightWait::default(),
+        || panic!("uncontended flight must not wait"),
+        |_| panic!("uncontended flight must not warn"),
+    )
+    .unwrap();
+    assert!(!flight.waited());
 }
 
 #[test]
@@ -5373,9 +5661,14 @@ fn a_flight_wait_times_out_without_a_phantom_holder() {
         |message| messages.push(message.to_owned()),
     );
     assert!(result.is_err());
-    assert_eq!(messages.len(), 1, "one timeout warning: {messages:?}");
-    assert!(messages[0].contains("stopped waiting"));
-    assert!(messages[0].contains("example_crate"));
+    assert_eq!(
+        messages.len(),
+        2,
+        "initial notice and timeout: {messages:?}"
+    );
+    assert!(messages[0].starts_with("waiting (0m00s)"));
+    assert!(messages[1].contains("stopped waiting"));
+    assert!(messages[1].contains("example_crate"));
     drop(holder);
     let next = flight_at(dir.path(), "rustc", "timeout").unwrap();
     assert!(!next.waited());
