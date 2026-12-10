@@ -129,6 +129,13 @@ produce reports without proposing an update; `source` measures the selected
 source ref instead of the latest release. Do not hand-edit timings to match an
 expected result.
 
+`refresh_report.py` writes that pull request's description. It compares the
+refreshed mbx rows with the published ones and lists what needs a look first: a
+row that slowed by more than 15% with no overlap between the two runs' trials,
+a scenario that gained cache misses, and a tool that newly beat mbx in every
+trial. Raw cargo's change in the same scenario is shown beside each row, so a
+slower runner is not read as a slower mbx.
+
 ## CI cache actions
 
 The [`bench-ci-caches` workflow](../.github/workflows/bench-ci-caches.yml)

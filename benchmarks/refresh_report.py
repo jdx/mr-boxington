@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Write the pull request body for a benchmark refresh.
+
+The refresh pull request exists to be read by someone deciding whether new
+numbers may go on the site. What they need first is what moved since the
+numbers the site shows now, and whether a move is mbx or the machine. The
+tables `real_world.py` prints answer neither: they hold one run, so the reader
+has to open the site beside them and do the subtraction.
+
+This compares the published results with the refreshed ones and leads with
+the answer: the rows that need a look, then one before-and-after table per
+subject. The full per-tool tables follow, folded away.
+
+A timing is only called faster or slower when it moved by more than `NOISE`
+and the two sets of trials do not overlap. Cache misses are reported as well,
+because a count does not depend on how fast the runner was that day.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+SITE = "https://mr-boxington.jdx.dev/benchmarks"
+
+# Where each subject's published results live, in the order they are reported.
+SUBJECT_FILES = {"hk": "results.json", "aube": "results-aube.json"}
+
+# The row the page is about. Every comparison is of this tool with itself.
+MBX = "mbx"
+
+# A tool in the same scenario that mbx's changes do not reach, by scenario
+# kind. When it moved as far as mbx did, the runner is the likelier cause.
+# Raw cargo is that control wherever it runs. The contention batch has no
+# cargo row; its unscheduled variant is the nearest thing, a cold build with
+# the scheduler off, though it is still mbx and shares any cold-build cost.
+CONTROLS = {"build": "cargo", "contention": "mbx-unscheduled"}
+
+# Below this a change in a median is not reported as one. Measured on the
+# refresh runner: raw cargo cold-building the same hk commit took 19.9 s and
+# 25.1 s a week apart (26%), and 22.4 s and 25.1 s in two scenarios of one run
+# (12%). A tool's three trials run back to back, so their range is narrower
+# than the drift between two runs and cannot stand in for it.
+NOISE = 0.15
+
+Cell = dict[str, object]
+
+
+def load(path: Path) -> dict[str, object] | None:
+    """One results file, or None when it has not been published yet."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))  # type: ignore[no-any-return]
+    except FileNotFoundError:
+        return None
+
+
+def scenarios(result: dict[str, object] | None) -> dict[str, dict[str, object]]:
+    if result is None:
+        return {}
+    return {str(entry["scenario"]): entry for entry in result["scenarios"]}  # type: ignore[union-attr,index]
+
+
+def tools(scenario: dict[str, object] | None) -> dict[str, Cell]:
+    if scenario is None:
+        return {}
+    return {str(cell["tool"]): cell for cell in scenario["results"]}  # type: ignore[union-attr,index]
+
+
+def seconds(cell: Cell) -> float:
+    return float(cell["wall_duration_ns"]) / 1e9  # type: ignore[arg-type]
+
+
+def spread(cell: Cell) -> tuple[float, float]:
+    """The fastest and slowest trial; a single trial is its own range."""
+    durations = cell.get("wall_durations_ns")
+    if not isinstance(durations, list) or not durations:
+        return seconds(cell), seconds(cell)
+    return min(durations) / 1e9, max(durations) / 1e9
+
+
+def disjoint(first: Cell, second: Cell) -> bool:
+    """Whether no trial of one landed inside the other's range."""
+    low, high = spread(first)
+    other_low, other_high = spread(second)
+    return high < other_low or other_high < low
+
+
+def change(before: Cell, now: Cell) -> float:
+    return seconds(now) / seconds(before) - 1
+
+
+def duration_text(cell: Cell) -> str:
+    value = seconds(cell)
+    # Two places under ten seconds: several rows differ only in the second one.
+    return f"{value:.2f} s" if value < 10 else f"{value:.1f} s"
+
+
+def percent(value: float) -> str:
+    return "0%" if round(value * 100) == 0 else f"{value:+.0%}"
+
+
+def misses(cell: Cell | None) -> int | None:
+    """Cache misses, where the cell recorded them. The contention batch does not."""
+    stats = cell.get("stats") if cell is not None else None
+    count = stats.get("misses") if isinstance(stats, dict) else None
+    return count if isinstance(count, int) else None
+
+
+def times(count: int) -> str:
+    return "once" if count == 1 else f"{count} times"
+
+
+def control_name(scenario: dict[str, object]) -> str:
+    return CONTROLS[str(scenario.get("kind", "build"))]
+
+
+def read(before: Cell | None, now: Cell, control_before: Cell | None, control_now: Cell | None) -> str:
+    """What one mbx row's movement amounts to, in a word or two."""
+    if before is None:
+        return "new"
+    delta = change(before, now)
+    if abs(delta) < NOISE or not disjoint(before, now):
+        return "within noise"
+    if control_before is not None and control_now is not None:
+        drift = change(control_before, control_now)
+        if drift * delta > 0 and abs(drift) >= abs(delta):
+            return "follows the control"
+    return "slower" if delta > 0 else "faster"
+
+
+def short(revision: object) -> str:
+    return str(revision)[:8]
+
+
+def context(subject: str, published: dict[str, object] | None, refreshed: dict[str, object]) -> str:
+    """What else differs between the two measurements besides mbx."""
+    if published is None:
+        return "Nothing is published for this subject yet, so every row is new."
+    notes = []
+    if published.get("revision") != refreshed.get("revision"):
+        notes.append(
+            f"the pinned {subject} revision moved (`{short(published.get('revision'))}` to "
+            f"`{short(refreshed.get('revision'))}`), so part of every change below is "
+            f"{subject} itself rather than mbx"
+        )
+    if published.get("toolchain") != refreshed.get("toolchain"):
+        notes.append(
+            f"Rust went from {published.get('toolchain')} to {refreshed.get('toolchain')}, "
+            "which changes every compile time"
+        )
+    old_versions = published.get("versions") or {}
+    new_versions = refreshed.get("versions") or {}
+    # `kache --version` prints its own name first.
+    old_kache = str(old_versions.get("kache") or "").removeprefix("kache ")  # type: ignore[union-attr]
+    new_kache = str(new_versions.get("kache") or "").removeprefix("kache ")  # type: ignore[union-attr]
+    if old_kache != new_kache and old_kache and new_kache:
+        notes.append(f"kache went from {old_kache} to {new_kache}")
+    if not notes:
+        return "Same pinned revision, Rust and kache as the published run."
+    text = "; ".join(notes)
+    return f"Also different from the published run: {text}."
+
+
+def heading(subject: str, published: dict[str, object] | None, refreshed: dict[str, object]) -> str:
+    new = refreshed["versions"]["mbx"]  # type: ignore[index]
+    if published is None:
+        return f"### {subject}: mbx {new}, first measurement"
+    old = published["versions"]["mbx"]  # type: ignore[index]
+    if old == new:
+        return f"### {subject}: mbx {new}, measured again"
+    return f"### {subject}: mbx {old} to {new}"
+
+
+def compare(
+    subject: str, published: dict[str, object] | None, refreshed: dict[str, object]
+) -> tuple[list[str], list[str]]:
+    """One subject's section, and the findings that belong above every table."""
+    before_scenarios = scenarios(published)
+    rows: list[str] = []
+    findings: list[str] = []
+    reads: list[str] = []
+
+    for name, scenario in scenarios(refreshed).items():
+        now_tools = tools(scenario)
+        before_tools = tools(before_scenarios.get(name))
+        now = now_tools.get(MBX)
+        if now is None:
+            continue
+        before = before_tools.get(MBX)
+        control = control_name(scenario)
+        verdict = read(before, now, before_tools.get(control), now_tools.get(control))
+        reads.append(verdict)
+        where = f"**{subject} {name}**"
+
+        control_text = "-"
+        if control in before_tools and control in now_tools:
+            drift = percent(change(before_tools[control], now_tools[control]))
+            control_text = f"{control.removeprefix('mbx-')} {drift}"
+
+        missed, missed_before = misses(now), misses(before)
+        if missed is None:
+            misses_text = "-"
+        elif missed_before is None or missed_before == missed:
+            misses_text = str(missed)
+        else:
+            misses_text = f"{missed_before} to {missed}"
+
+        rows.append(
+            f"| {name} | {duration_text(before) if before else '-'} | {duration_text(now)} "
+            f"| {percent(change(before, now)) if before else '-'} | {control_text} "
+            f"| {misses_text} | {verdict} |"
+        )
+
+        if verdict == "slower" and before is not None:
+            finding = (
+                f"{where}: mbx took {duration_text(now)}, up from {duration_text(before)} "
+                f"({percent(change(before, now))}), and no trial of one run reached the other's range."
+            )
+            if control_text != "-":
+                finding += f" The control moved less: {control_text}."
+            findings.append(finding)
+        if missed is not None and missed_before is not None and missed > missed_before:
+            findings.append(
+                f"{where}: mbx missed the cache {times(missed)}, up from {missed_before}. "
+                "A miss count does not depend on the runner's speed."
+            )
+        for tool, cell in now_tools.items():
+            if tool == MBX or not (disjoint(cell, now) and seconds(cell) < seconds(now)):
+                continue
+            was = before_tools.get(tool)
+            if before is not None and was is not None:
+                if disjoint(was, before) and seconds(was) < seconds(before):
+                    continue  # Already behind this tool on the site.
+                since = "On the site now it is not."
+            else:
+                since = "The site has no earlier number for this pair."
+            findings.append(
+                f"{where}: {tool} is ahead of mbx in every trial "
+                f"({duration_text(cell)} against {duration_text(now)}). {since}"
+            )
+
+    counts = ", ".join(
+        f"{reads.count(verdict)} {verdict}"
+        for verdict in ("slower", "faster", "follows the control", "within noise", "new")
+        if verdict in reads
+    )
+    section = [
+        heading(subject, published, refreshed),
+        "",
+        f"{counts}. {context(subject, published, refreshed)}",
+        "",
+        "| Scenario | Published | Refreshed | Change | Control | Misses | Read |",
+        "| :--- | ---: | ---: | ---: | :--- | :--- | :--- |",
+        *rows,
+        "",
+    ]
+    return section, findings
+
+
+def body(published: Path, refreshed: Path, summaries: Path, run_url: str) -> str:
+    sections: list[str] = []
+    findings: list[str] = []
+    folded: list[str] = []
+    versions: list[str] = []
+    for subject, name in SUBJECT_FILES.items():
+        new = load(refreshed / name)
+        if new is None:
+            raise SystemExit(f"no refreshed results for {subject} at {refreshed / name}")
+        version = str(new["versions"]["mbx"])  # type: ignore[index]
+        if version not in versions:
+            versions.append(version)
+        section, found = compare(subject, load(published / name), new)
+        sections += section
+        findings += found
+        summary = summaries / subject / "real-world.md"
+        folded += [
+            "<details>",
+            f"<summary>Every tool in every {subject} scenario</summary>",
+            "",
+            summary.read_text(encoding="utf-8").rstrip(),
+            "",
+            "</details>",
+            "",
+        ]
+
+    lines = [
+        "## Refreshed real-world benchmarks",
+        "",
+        f"`mbx {' and '.join(versions)}`, compared with the numbers {SITE} shows now. "
+        "Merging publishes the refreshed numbers.",
+        "",
+        "### Needs a look",
+        "",
+    ]
+    if findings:
+        lines += [f"- {finding}" for finding in findings]
+    else:
+        lines.append(
+            f"Nothing stands out: no mbx row slowed by more than {NOISE:.0%} clear of its trials, "
+            "no scenario gained cache misses, and no tool newly beat mbx in every trial."
+        )
+    lines += [
+        "",
+        *sections,
+        "### How to read the tables",
+        "",
+        "- **Published** is the mbx row on the site now and **Refreshed** is this run. "
+        "Both are the median of the trials.",
+        f"- **Read** says faster or slower only when the median moved by more than {NOISE:.0%} "
+        "and no trial of one run landed inside the other's range. Raw cargo building the same "
+        "commit on this runner has measured 12% apart within one run and 26% apart a week later, "
+        "so a smaller move is within noise.",
+        "- **Control** is how a row that mbx's changes do not reach moved between the same two "
+        "runs: raw cargo, or for the contention batch the run with mbx's scheduler off. "
+        "A row that moved no further than its control follows the control.",
+        "- **Misses** counts mbx cache misses, and is the same on a slow runner as a fast one.",
+        "",
+        *folded,
+        "---",
+        "Measured on the fixed Namespace Linux xlarge profile: pinned checkouts of jdx/hk and "
+        "jdx/aube built under raw cargo, mbx, and kache, three trials of each scenario. "
+        f"The [run]({run_url}) has the per-build logs. Generated by the `bench-refresh` workflow.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--published", type=Path, required=True, help="directory holding the results on the site now")
+    parser.add_argument("--refreshed", type=Path, required=True, help="directory holding this run's results")
+    parser.add_argument("--summaries", type=Path, required=True, help="directory holding <subject>/real-world.md")
+    parser.add_argument("--run-url", required=True, help="the workflow run that measured the refreshed results")
+    args = parser.parse_args()
+    sys.stdout.write(body(args.published, args.refreshed, args.summaries, args.run_url))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
