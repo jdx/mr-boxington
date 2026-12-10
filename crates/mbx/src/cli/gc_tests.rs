@@ -538,6 +538,38 @@ fn a_short_disk_keeps_results_a_group_has_not_exported() {
 }
 
 #[test]
+fn a_short_disk_reports_a_failed_lease_probe_without_claiming_a_running_build() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let store = config.store_dir();
+    let object = CacheDigest::blake3(b"the lease state is unknown");
+    LocalCas::new(&store)
+        .store_bytes(&object, b"the lease state is unknown")
+        .unwrap();
+    std::fs::create_dir_all(store.join("build-receipts/v1/locks/export-runs.lock")).unwrap();
+
+    let collection = collect_low_disk(&config, &always_short());
+
+    assert!(LocalCas::new(&store).find(&object).unwrap().is_some());
+    assert!(
+        collection
+            .lines
+            .iter()
+            .any(|line| line.ends_with("because the export group lease could not be checked")),
+        "{:?}",
+        collection.lines
+    );
+    assert!(
+        collection
+            .lines
+            .iter()
+            .all(|line| !line.contains("holds the export group lease")),
+        "{:?}",
+        collection.lines
+    );
+}
+
+#[test]
 fn a_short_disk_leaves_the_store_to_a_running_grouped_build() {
     let directory = tempfile::tempdir().unwrap();
     let config = super::cargo_tests::managed_target_config(directory.path());
@@ -557,7 +589,7 @@ fn a_short_disk_leaves_the_store_to_a_running_grouped_build() {
             .lines
             .iter()
             .filter(|line| line.starts_with("kept 1 shared cache objects (")
-                && line.ends_with("while a build recording for an export group is running"))
+                && line.ends_with("while another process holds the export group lease"))
             .count(),
         1,
         "{:?}",

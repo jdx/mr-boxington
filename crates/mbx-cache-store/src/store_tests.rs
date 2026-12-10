@@ -1981,6 +1981,48 @@ fn first_free_space_sweep_needs_no_file_for_its_export_lock() {
     assert!(LocalCas::new(store).find(&spare).unwrap().is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_filesystem_that_rejects_directory_locks_uses_the_regular_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let sweep = ExportRuns::probe_with_directory(store, |_| {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    });
+    assert!(matches!(sweep, ExportRuns::Idle(_)));
+
+    let path = store.join(EXPORT_RUNS_LOCK);
+    let file = open_export_runs_file(&path, false).unwrap();
+    assert!(matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(sweep);
+
+    // Once created, both paths use the same regular lease. They do not
+    // depend on a working directory flock.
+    let grouped = lease_export_run(store).unwrap();
+    assert!(matches!(ExportRuns::probe(store), ExportRuns::Active));
+    drop(grouped);
+    assert!(matches!(ExportRuns::probe(store), ExportRuns::Idle(_)));
+}
+
+#[test]
+fn failed_export_probe_keeps_objects_but_does_not_claim_a_running_build() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let object = store_object(store, b"the lease state is unknown");
+    // A directory at the regular lock's path is not openable for a lock.
+    std::fs::create_dir_all(store.join(EXPORT_RUNS_LOCK)).unwrap();
+
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+
+    assert!(!swept.export_run_active);
+    assert!(swept.export_lock_probe_failed);
+    assert_eq!(swept.kept_export_objects, 1);
+    assert!(LocalCas::new(store).find(&object).unwrap().is_some());
+}
+
 #[test]
 fn a_free_space_sweep_leaves_the_store_alone_while_a_grouped_build_runs() {
     let directory = tempfile::tempdir().unwrap();

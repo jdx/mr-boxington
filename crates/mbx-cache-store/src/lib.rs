@@ -2101,7 +2101,6 @@ pub const PENDING_EXPORT_GRACE: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Locked shared by every build recording for an export group, and
 /// exclusively by a free-space sweep while it evicts.
-#[cfg(not(unix))]
 const EXPORT_RUNS_LOCK: &str = "build-receipts/v1/locks/export-runs.lock";
 
 /// Held by a build that records for an export group, from before its first
@@ -2115,6 +2114,8 @@ const EXPORT_RUNS_LOCK: &str = "build-receipts/v1/locks/export-runs.lock";
 #[derive(Debug)]
 pub struct ExportRunLease {
     file: std::fs::File,
+    #[cfg(unix)]
+    directory: Option<std::fs::File>,
 }
 
 impl Drop for ExportRunLease {
@@ -2122,6 +2123,10 @@ impl Drop for ExportRunLease {
         // A child forked before this inherits the descriptor until it execs,
         // and a lock on an inherited one would outlive closing this file.
         let _ = self.file.unlock();
+        #[cfg(unix)]
+        if let Some(directory) = &self.directory {
+            let _ = directory.unlock();
+        }
     }
 }
 
@@ -2131,33 +2136,45 @@ impl Drop for ExportRunLease {
 /// build restored a moment after the sweep listed it would otherwise go, and
 /// the build's receipt would name a result the store no longer has.
 pub fn lease_export_run(store: &Path) -> Result<ExportRunLease> {
-    let file = open_export_runs_lock(store)?;
+    // A first sweep of an existing Unix store may be locking the directory
+    // because the regular lease file does not yet exist. Take this lock
+    // before opening/creating the regular file. If the filesystem cannot
+    // lock directories, the collector uses the regular file too.
+    #[cfg(unix)]
+    let directory = {
+        std::fs::create_dir_all(store)?;
+        std::fs::File::open(store)
+            .and_then(|file| {
+                file.lock_shared()?;
+                Ok(file)
+            })
+            .ok()
+    };
+    let path = store.join(EXPORT_RUNS_LOCK);
+    let file = open_export_runs_file(&path, true)
+        .wrap_err_with(|| format!("could not open {}", path.display()))?;
     file.lock_shared()
         .wrap_err("could not lock the export group lease")?;
-    Ok(ExportRunLease { file })
+    Ok(ExportRunLease {
+        file,
+        #[cfg(unix)]
+        directory,
+    })
 }
 
-// On Unix, flock can lock the store directory itself. Opening an existing
-// directory allocates no disk space, so the first cleanup after an upgrade
-// can still evict objects even if the volume cannot create a new lock file.
-#[cfg(unix)]
-fn open_export_runs_lock(store: &Path) -> Result<std::fs::File> {
-    std::fs::create_dir_all(store)?;
-    std::fs::File::open(store).wrap_err_with(|| format!("could not open {}", store.display()))
-}
-
-// Windows locks byte ranges on a regular file, not the directory.
-#[cfg(not(unix))]
-fn open_export_runs_lock(store: &Path) -> Result<std::fs::File> {
-    let path = store.join(EXPORT_RUNS_LOCK);
-    std::fs::create_dir_all(path.parent().expect("the lease has a parent"))?;
+fn open_export_runs_file(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    if create {
+        std::fs::create_dir_all(path.parent().expect("the lease has a parent"))?;
+    }
     let mut options = std::fs::OpenOptions::new();
-    // Never truncated: the file holds nothing, and on Windows a write to a
-    // file another process has locked fails.
-    options.read(true).write(true).create(true).truncate(false);
+    // An exclusive flock on NFS needs a writable descriptor. On Windows
+    // this file is locked via byte ranges. Never truncate it.
     options
-        .open(&path)
-        .wrap_err_with(|| format!("could not open {}", path.display()))
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
+    options.open(path)
 }
 
 /// What [`gc_for_free_space`] removed and what it left for a pending export.
@@ -2174,6 +2191,9 @@ pub struct FreeSpaceOutcome {
     /// was running, which keeps every object, rather than because a group
     /// recorded them within [`PENDING_EXPORT_GRACE`].
     pub export_run_active: bool,
+    /// Whether the sweep kept objects because it could not probe the lease,
+    /// rather than because another process was known to hold it.
+    pub export_lock_probe_failed: bool,
 }
 
 /// Collect to free disk space, not to meet the store's own budget.
@@ -2274,6 +2294,7 @@ fn collect(
     let mut kept_export_objects = 0;
     let mut kept_export_bytes = 0;
     let export_run_active = matches!(runs, ExportRuns::Active);
+    let export_lock_probe_failed = matches!(runs, ExportRuns::ProbeFailed);
 
     // Prune before deciding what is rooted, so a checkout deleted since the
     // last sweep stops protecting its artifacts during this one.
@@ -2294,9 +2315,9 @@ fn collect(
     outcome.removed_bytes += manifests.removed_bytes;
 
     let mut virtually_removed = already_removed;
-    if live_bytes > max_bytes && export_run_active {
+    if live_bytes > max_bytes && (export_run_active || export_lock_probe_failed) {
         // No receipt names what a running build has produced or restored so
-        // far, so nothing tells its objects from the rest.
+        // far. If one runs or we cannot rule one out, keep all objects.
         kept_export_objects = objects.len() as u64;
         kept_export_bytes = objects.iter().map(|entry| entry.size).sum();
     } else if live_bytes > max_bytes {
@@ -2468,6 +2489,7 @@ fn collect(
         kept_export_objects,
         kept_export_bytes,
         export_run_active: export_run_active && kept_export_objects > 0,
+        export_lock_probe_failed: export_lock_probe_failed && kept_export_objects > 0,
     })
 }
 
@@ -2478,32 +2500,100 @@ enum ExportRuns {
     Ignored,
     /// None is. Builds that start wait for this to be dropped.
     Idle(std::fs::File),
-    /// One holds its lease, or the lease could not be probed. Either way the
-    /// store's objects must be left alone.
+    /// Another process holds the lease.
     Active,
+    /// The lease could not be checked. Leave objects alone conservatively.
+    ProbeFailed,
 }
 
 impl ExportRuns {
     fn probe(store: &Path) -> Self {
-        let file = match open_export_runs_lock(store) {
-            Ok(file) => file,
-            Err(error) => {
-                log::warn!(
-                    "could not tell whether a build is recording for an export group: {error:#}"
-                );
-                return Self::Active;
-            }
+        #[cfg(unix)]
+        {
+            Self::probe_with_directory(store, Self::try_directory)
+        }
+        #[cfg(not(unix))]
+        {
+            Self::probe_file(&store.join(EXPORT_RUNS_LOCK))
+        }
+    }
+
+    #[cfg(unix)]
+    fn probe_with_directory(
+        store: &Path,
+        try_directory: impl FnOnce(&Path) -> std::io::Result<Option<std::fs::File>>,
+    ) -> Self {
+        let path = store.join(EXPORT_RUNS_LOCK);
+        match open_export_runs_file(&path, false) {
+            Ok(file) => return Self::try_file_lock(file, &path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Self::probe_failed(&path, error),
+        }
+
+        // With no lease file yet, lock the existing directory without
+        // allocating anything. If directory flock is not supported (e.g.
+        // an exclusive flock on a read-only NFS descriptor), use the same
+        // regular file that grouped builds always lock.
+        let directory = match try_directory(store) {
+            Ok(Some(directory)) => directory,
+            Ok(None) => return Self::Active,
+            Err(_) => return Self::probe_file(&path),
         };
+        // A build may have created the regular lease while we were trying
+        // the directory. Follow that lease if it appeared in the meantime.
+        match open_export_runs_file(&path, false) {
+            Ok(file) => {
+                let outcome = Self::try_file_lock(file, &path);
+                let _ = directory.unlock();
+                outcome
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Idle(directory),
+            Err(error) => {
+                let _ = directory.unlock();
+                Self::probe_failed(&path, error)
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn try_directory(store: &Path) -> std::io::Result<Option<std::fs::File>> {
+        use std::fs::TryLockError;
+        let directory = std::fs::File::open(store)?;
+        // Use a directory for eviction only if a writer can also lock it.
+        // Do not upgrade an open lock: release the probe and acquire anew.
+        match directory.try_lock_shared() {
+            Ok(()) => directory.unlock()?,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error),
+        };
+        match directory.try_lock() {
+            Ok(()) => Ok(Some(directory)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    fn probe_file(path: &Path) -> Self {
+        match open_export_runs_file(path, true) {
+            Ok(file) => Self::try_file_lock(file, path),
+            Err(error) => Self::probe_failed(path, error),
+        }
+    }
+
+    fn try_file_lock(file: std::fs::File, path: &Path) -> Self {
         match file.try_lock() {
             Ok(()) => Self::Idle(file),
             Err(std::fs::TryLockError::WouldBlock) => Self::Active,
-            Err(std::fs::TryLockError::Error(error)) => {
-                log::warn!(
-                    "could not tell whether a build is recording for an export group: {error}"
-                );
-                Self::Active
-            }
+            Err(std::fs::TryLockError::Error(error)) => Self::probe_failed(path, error),
         }
+    }
+
+    fn probe_failed(path: &Path, error: std::io::Error) -> Self {
+        log::warn!(
+            "could not check the export group lease at {}: {error}",
+            path.display()
+        );
+        Self::ProbeFailed
     }
 }
 
