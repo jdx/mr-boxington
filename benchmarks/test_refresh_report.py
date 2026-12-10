@@ -395,6 +395,28 @@ class BodyTest(unittest.TestCase):
         self.assertTrue(findings[1].startswith("**hk commit**: mbx took 13.0 s, up from 10.0 s (+30%)"))
         self.assertEqual(len(findings), 2)
 
+    def test_infinite_or_null_published_results_cost_only_their_row(self) -> None:
+        infinite = cell("mbx", 3.0, 3.0, 3.0)
+        infinite["wall_duration_ns"] = float("inf")
+        null_results = scenario("warm")
+        null_results["results"] = None
+        for broken in (scenario("warm", infinite), null_results):
+            published = results(broken, scenario("commit", cell("mbx", 10.0, 10.0, 10.1)), mbx="1.9.0")
+            refreshed = results(
+                scenario("warm", cell("mbx", 3.0, 3.0, 3.0)),
+                scenario("commit", cell("mbx", 13.0, 13.0, 13.1)),
+            )
+
+            section, findings, matched = refresh_report.compare("hk", published, refreshed)
+
+            self.assertEqual(matched, 1)
+            self.assertIn("| warm | - | 3.00 s | - | - | - | not compared |", section)
+            self.assertEqual(
+                findings[0],
+                "**hk warm**: the published row could not be read, so this row was not compared.",
+            )
+            self.assertTrue(findings[1].startswith("**hk commit**: mbx took 13.0 s, up from 10.0 s (+30%)"))
+
     def test_a_published_file_without_its_mbx_version_is_still_compared(self) -> None:
         published = results(scenario("commit", cell("mbx", 10.0, 10.0, 10.1)))
         del published["versions"]

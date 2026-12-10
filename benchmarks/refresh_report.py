@@ -57,8 +57,9 @@ def load(path: Path) -> dict[str, object] | None:
         return None
 
 
-# What reading a malformed results file raises.
-UNREADABLE = (AttributeError, KeyError, TypeError, ValueError, ZeroDivisionError)
+# What reading a malformed results file raises. ArithmeticError covers a zero
+# duration and JSON's 1e400, which parses as infinity and does not fit an int.
+UNREADABLE = (AttributeError, KeyError, TypeError, ValueError, ArithmeticError)
 
 
 def load_published(path: Path) -> tuple[dict[str, object] | None, bool]:
