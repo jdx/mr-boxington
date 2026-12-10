@@ -2146,33 +2146,38 @@ impl Drop for ExportRunLease {
 /// build restored a moment after the sweep listed it would otherwise go, and
 /// the build's receipt would name a result the store no longer has.
 pub fn lease_export_run(store: &Path) -> Result<ExportRunLease> {
-    lease_export_run_with(store, |path| open_export_runs_file(path, true))
+    lease_export_run_with(
+        store,
+        |path| open_export_runs_file(path, true),
+        #[cfg(unix)]
+        lock_shared_export_directory,
+    )
 }
 
 fn lease_export_run_with(
     store: &Path,
     open_file: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
+    #[cfg(unix)] open_directory: impl FnOnce(&Path) -> std::io::Result<Option<std::fs::File>>,
 ) -> Result<ExportRunLease> {
     // Take the directory lease first, before restoring any result or opening
     // the regular lease file. A sweep uses the regular lease on filesystems
     // that cannot lock directories exclusively.
     #[cfg(unix)]
-    let directory = {
-        std::fs::create_dir_all(store)?;
-        std::fs::File::open(store)
-            .and_then(|file| {
-                file.lock_shared()?;
-                Ok(file)
-            })
-            .ok()
-    };
+    let directory = open_directory(store).wrap_err_with(|| {
+        format!(
+            "could not lock the export group directory {}",
+            store.display()
+        )
+    })?;
     let path = store.join(EXPORT_RUNS_LOCK);
     let file = match open_file(&path) {
         Ok(file) => file,
         Err(error) => {
             #[cfg(unix)]
-            if error.kind() == std::io::ErrorKind::StorageFull
-                && let Some(directory) = directory
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            ) && let Some(directory) = directory
                 && directory_lease_blocks_sweep(store)
             {
                 return Ok(ExportRunLease::single(directory));
@@ -2187,6 +2192,17 @@ fn lease_export_run_with(
         #[cfg(unix)]
         directory,
     })
+}
+
+#[cfg(unix)]
+fn lock_shared_export_directory(store: &Path) -> std::io::Result<Option<std::fs::File>> {
+    std::fs::create_dir_all(store)?;
+    let directory = std::fs::File::open(store)?;
+    match directory.lock_shared() {
+        Ok(()) => Ok(Some(directory)),
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(unix)]
@@ -2535,11 +2551,33 @@ enum ExportRuns {
     /// This collection does not ask.
     Ignored,
     /// None is. Builds that start wait for this to be dropped.
-    Idle(ExportRunLease),
+    Idle { _lease: ExportRunLease },
     /// Another process holds the lease.
     Active,
     /// The lease could not be checked. Leave objects alone conservatively.
     ProbeFailed,
+}
+
+#[cfg(unix)]
+fn exclusive_directory_lock_unsupported(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    // On Linux NFS, flock is emulated with POSIX locks, which require a
+    // writable descriptor for an exclusive lock. A directory cannot be
+    // opened writable. Only classify EBADF from the exclusive lock itself.
+    #[cfg(target_os = "linux")]
+    if error.raw_os_error() == Some(libc::EBADF) {
+        return true;
+    }
+    false
+}
+
+#[cfg(unix)]
+enum ExportDirectory {
+    Idle(std::fs::File),
+    Active,
+    Unsupported,
 }
 
 impl ExportRuns {
@@ -2557,31 +2595,32 @@ impl ExportRuns {
     #[cfg(unix)]
     fn probe_with_directory(
         store: &Path,
-        try_directory: impl FnOnce(&Path) -> std::io::Result<Option<std::fs::File>>,
+        try_directory: impl FnOnce(&Path) -> std::io::Result<ExportDirectory>,
     ) -> Self {
         let path = store.join(EXPORT_RUNS_LOCK);
         // Even after the regular file appears, a build that started when the
         // store was full may hold only the directory lease. Keep both locks
         // when available so builders on either path wait until eviction ends.
         let directory = match try_directory(store) {
-            Ok(Some(directory)) => directory,
-            Ok(None) => return Self::Active,
-            Err(_) => return Self::probe_file(&path),
+            Ok(ExportDirectory::Idle(directory)) => directory,
+            Ok(ExportDirectory::Active) => return Self::Active,
+            Ok(ExportDirectory::Unsupported) => return Self::probe_file(&path),
+            Err(error) => return Self::probe_failed(store, error),
         };
         match open_export_runs_file(&path, false) {
             Ok(file) => match Self::try_file_lock(file, &path) {
-                Self::Idle(mut locks) => {
-                    locks.directory = Some(directory);
-                    Self::Idle(locks)
+                Self::Idle { mut _lease } => {
+                    _lease.directory = Some(directory);
+                    Self::Idle { _lease }
                 }
                 outcome => {
                     let _ = directory.unlock();
                     outcome
                 }
             },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Self::Idle(ExportRunLease::single(directory))
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Idle {
+                _lease: ExportRunLease::single(directory),
+            },
             Err(error) => {
                 let _ = directory.unlock();
                 Self::probe_failed(&path, error)
@@ -2590,19 +2629,25 @@ impl ExportRuns {
     }
 
     #[cfg(unix)]
-    fn try_directory(store: &Path) -> std::io::Result<Option<std::fs::File>> {
+    fn try_directory(store: &Path) -> std::io::Result<ExportDirectory> {
         use std::fs::TryLockError;
         let directory = std::fs::File::open(store)?;
         // Use a directory for eviction only if a writer can also lock it.
         // Do not upgrade an open lock: release the probe and acquire anew.
         match directory.try_lock_shared() {
             Ok(()) => directory.unlock()?,
-            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::WouldBlock) => return Ok(ExportDirectory::Active),
+            Err(TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::Unsupported => {
+                return Ok(ExportDirectory::Unsupported);
+            }
             Err(TryLockError::Error(error)) => return Err(error),
-        };
+        }
         match directory.try_lock() {
-            Ok(()) => Ok(Some(directory)),
-            Err(TryLockError::WouldBlock) => Ok(None),
+            Ok(()) => Ok(ExportDirectory::Idle(directory)),
+            Err(TryLockError::WouldBlock) => Ok(ExportDirectory::Active),
+            Err(TryLockError::Error(error)) if exclusive_directory_lock_unsupported(&error) => {
+                Ok(ExportDirectory::Unsupported)
+            }
             Err(TryLockError::Error(error)) => Err(error),
         }
     }
@@ -2616,7 +2661,9 @@ impl ExportRuns {
 
     fn try_file_lock(file: std::fs::File, path: &Path) -> Self {
         match file.try_lock() {
-            Ok(()) => Self::Idle(ExportRunLease::single(file)),
+            Ok(()) => Self::Idle {
+                _lease: ExportRunLease::single(file),
+            },
             Err(std::fs::TryLockError::WouldBlock) => Self::Active,
             Err(std::fs::TryLockError::Error(error)) => Self::probe_failed(path, error),
         }

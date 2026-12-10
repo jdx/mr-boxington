@@ -641,9 +641,9 @@ exports its results in its post step, and evicting them first would discard
 the build it just ran and fail the export with `action result is missing`.
 So on a short disk:
 
-- While a build recording for an export group is running, no shared cache
-  object is evicted. The build names its results only when it finishes, so
-  until then collection cannot tell them from the rest.
+- While a build holds the export-group lease, no shared cache object is
+  evicted. The build names its results only when it finishes, so until then
+  collection cannot tell them from the rest.
 - Afterwards, the results that build recorded stay until the group is
   exported, for up to six hours, the longest a GitHub-hosted job can run.
   After that they are evicted like any other result, so a job cancelled before
@@ -654,6 +654,10 @@ A sweep that could not free the shortfall for either reason says so:
 ```text
 mbx[gc]: kept 5120 shared cache objects (3.2 GiB logical) that export groups recorded in the last 6 hours and have not exported yet
 ```
+
+If collection cannot check the lease, it keeps the shared objects and reports
+that the lease could not be checked. A build that cannot acquire its lease
+warns and continues without that protection.
 
 The store's own `gc.max_size` budget is separate: a store over that budget
 still evicts these results, after everything else. Builds with no export

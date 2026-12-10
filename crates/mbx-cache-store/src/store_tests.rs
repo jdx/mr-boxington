@@ -1986,10 +1986,8 @@ fn first_free_space_sweep_needs_no_file_for_its_export_lock() {
 fn a_filesystem_that_rejects_directory_locks_uses_the_regular_lease() {
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path();
-    let sweep = ExportRuns::probe_with_directory(store, |_| {
-        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-    });
-    assert!(matches!(sweep, ExportRuns::Idle(_)));
+    let sweep = ExportRuns::probe_with_directory(store, |_| Ok(ExportDirectory::Unsupported));
+    assert!(matches!(sweep, ExportRuns::Idle { .. }));
 
     let path = store.join(EXPORT_RUNS_LOCK);
     let file = open_export_runs_file(&path, false).unwrap();
@@ -2001,10 +1999,15 @@ fn a_filesystem_that_rejects_directory_locks_uses_the_regular_lease() {
 
     // Once created, both paths use the same regular lease. They do not
     // depend on a working directory flock.
-    let grouped = lease_export_run(store).unwrap();
+    let grouped = lease_export_run_with(
+        store,
+        |path| open_export_runs_file(path, true),
+        |_| Ok(None),
+    )
+    .unwrap();
     assert!(matches!(ExportRuns::probe(store), ExportRuns::Active));
     drop(grouped);
-    assert!(matches!(ExportRuns::probe(store), ExportRuns::Idle(_)));
+    assert!(matches!(ExportRuns::probe(store), ExportRuns::Idle { .. }));
 }
 
 #[cfg(unix)]
@@ -2016,9 +2019,11 @@ fn a_full_store_keeps_the_directory_lease_even_if_a_regular_lock_appears() {
         store,
         b"output from the build that could not create its lock file",
     );
-    let lease = lease_export_run_with(store, |_| {
-        Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
-    })
+    let lease = lease_export_run_with(
+        store,
+        |_| Err(std::io::Error::from(std::io::ErrorKind::StorageFull)),
+        lock_shared_export_directory,
+    )
     .unwrap();
 
     assert!(!store.join(EXPORT_RUNS_LOCK).exists());
@@ -2044,6 +2049,44 @@ fn a_full_store_keeps_the_directory_lease_even_if_a_regular_lock_appears() {
 
 #[cfg(unix)]
 #[test]
+fn an_exhausted_quota_keeps_the_directory_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let lease = lease_export_run_with(
+        store,
+        |_| Err(std::io::Error::from(std::io::ErrorKind::QuotaExceeded)),
+        lock_shared_export_directory,
+    )
+    .unwrap();
+    assert!(!store.join(EXPORT_RUNS_LOCK).exists());
+    assert!(matches!(ExportRuns::probe(store), ExportRuns::Active));
+    drop(lease);
+    assert!(matches!(ExportRuns::probe(store), ExportRuns::Idle { .. }));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_access_error_is_not_a_regular_file_fallback() {
+    use std::io::{Error, ErrorKind};
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    open_export_runs_file(&store.join(EXPORT_RUNS_LOCK), true).unwrap();
+
+    let sweep =
+        ExportRuns::probe_with_directory(store, |_| Err(Error::from(ErrorKind::PermissionDenied)));
+    assert!(matches!(sweep, ExportRuns::ProbeFailed));
+
+    let grouped = lease_export_run_with(
+        store,
+        |_| panic!("must not open the regular lock without checking the directory"),
+        |_| Err(Error::from(ErrorKind::PermissionDenied)),
+    );
+    assert!(grouped.is_err());
+}
+
+#[cfg(unix)]
+#[test]
 fn a_sweep_observes_regular_only_builds_and_holds_both_locks_when_idle() {
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path();
@@ -2053,7 +2096,7 @@ fn a_sweep_observes_regular_only_builds_and_holds_both_locks_when_idle() {
     file.unlock().unwrap();
 
     let sweep = ExportRuns::probe(store);
-    assert!(matches!(sweep, ExportRuns::Idle(_)));
+    assert!(matches!(sweep, ExportRuns::Idle { .. }));
     assert!(matches!(
         file.try_lock_shared(),
         Err(std::fs::TryLockError::WouldBlock)
@@ -2122,7 +2165,7 @@ fn a_grouped_build_starts_only_after_a_free_space_sweep_stops_evicting() {
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path().to_path_buf();
     let sweeping = ExportRuns::probe(&store);
-    assert!(matches!(sweeping, ExportRuns::Idle(_)));
+    assert!(matches!(sweeping, ExportRuns::Idle { .. }));
     let (started, build) = std::sync::mpsc::channel();
     let builder = std::thread::spawn({
         let store = store.clone();
@@ -2142,7 +2185,7 @@ fn a_grouped_build_starts_only_after_a_free_space_sweep_stops_evicting() {
     let lease = builder.join().unwrap();
     assert!(matches!(ExportRuns::probe(&store), ExportRuns::Active));
     drop(lease);
-    assert!(matches!(ExportRuns::probe(&store), ExportRuns::Idle(_)));
+    assert!(matches!(ExportRuns::probe(&store), ExportRuns::Idle { .. }));
 }
 
 #[test]
