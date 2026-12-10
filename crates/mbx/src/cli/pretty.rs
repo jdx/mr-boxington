@@ -574,11 +574,13 @@ impl Decoder {
     fn flush_partial(&mut self, screen: &mut Screen, native_output: bool) -> io::Result<()> {
         // Compiler JSON may be emitted in many writes; retain a bounded record.
         // Ordinary partial output (prompts, custom harnesses) is forwarded now.
-        // During the build, control sequences wait for the line they belong to.
+        // During the build, control sequences wait for the line they belong to,
+        // and may precede the start of a record.
         if !self.pending.is_empty()
             && (native_output
                 || self.partial
-                || !(self.pending.starts_with(b"{") || is_control_only(&self.pending)))
+                || !(is_control_only(&self.pending)
+                    || strip_ansi(&String::from_utf8_lossy(&self.pending)).starts_with('{')))
         {
             screen.write(&self.pending)?;
             self.pending.clear();

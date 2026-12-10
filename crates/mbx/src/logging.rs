@@ -55,12 +55,24 @@ pub(crate) fn note(message: &str) {
 
 /// The screen owns this guard; its destructor restores terminal mode before
 /// this field is dropped, so even diagnostics arriving during shutdown survive.
-pub(crate) struct Capture;
+pub(crate) struct Capture {
+    /// The queue is process-wide, so tests that own it take turns.
+    #[cfg(test)]
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
 
 impl Capture {
     pub(crate) fn start() -> Self {
+        #[cfg(test)]
+        let turn = {
+            static TURN: Mutex<()> = Mutex::new(());
+            TURN.lock().unwrap_or_else(|error| error.into_inner())
+        };
         *CAPTURE.lock().unwrap_or_else(|error| error.into_inner()) = Some(Vec::new());
-        Self
+        Self {
+            #[cfg(test)]
+            _turn: turn,
+        }
     }
 
     pub(crate) fn drain(&self) -> Vec<u8> {

@@ -952,6 +952,20 @@ fn conpty_startup_sequences_do_not_expose_the_first_json_line() {
 }
 
 #[test]
+fn a_first_json_line_split_after_startup_sequences_is_still_read() {
+    let mut model = Model::new(&["build".into()]);
+    let held = decode_reads(
+        &mut model,
+        &[
+            b"\x1b[m\x1b]0;cargo.EXE\x07\x1b[?25h{\"reason\":\"build-",
+            b"finished\",\"success\":true}\r\n",
+        ],
+    );
+    assert_eq!(model.build_ok, Some(true));
+    assert!(matches!(held.as_slice(), b"" | b"\n"), "{held:?}");
+}
+
+#[test]
 fn control_only_output_is_told_apart_from_readable_output() {
     assert!(is_control_only(b"\x1b[4096X\x1b[4096C\r"));
     assert!(is_control_only(b"\x1b]0;title\x1b\\"));
