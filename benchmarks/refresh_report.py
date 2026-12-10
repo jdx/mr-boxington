@@ -83,6 +83,26 @@ def scenarios(result: dict[str, object] | None) -> dict[str, dict[str, object]]:
     return {str(entry["scenario"]): entry for entry in result["scenarios"]}  # type: ignore[union-attr,index]
 
 
+def published_scenarios(
+    result: dict[str, object] | None,
+) -> tuple[dict[str, dict[str, object]], int]:
+    """The published scenarios by name, and how many entries could not be read.
+
+    One malformed entry costs its own row its comparison, not the others
+    theirs. The refreshed file gets no such allowance: see `scenarios`.
+    """
+    if result is None:
+        return {}, 0
+    found: dict[str, dict[str, object]] = {}
+    lost = 0
+    for entry in result["scenarios"]:  # type: ignore[union-attr]
+        try:
+            found[str(entry["scenario"])] = entry
+        except UNREADABLE:
+            lost += 1
+    return found, lost
+
+
 def tools(scenario: dict[str, object] | None) -> dict[str, Cell]:
     if scenario is None:
         return {}
@@ -174,8 +194,7 @@ def context(
     """What else differs between the two measurements besides mbx."""
     if unreadable:
         return (
-            "The published results for this subject could not be read, so nothing is compared "
-            "and every row is new."
+            "The published results for this subject could not be read, so no row is compared."
         )
     if published is None:
         return (
@@ -235,8 +254,9 @@ def compare_row(
     unreadable: bool = False,
 ) -> tuple[str, list[str], str] | None:
     """One scenario's table row, its findings and its verdict; None when the
-    run has no mbx row for it. `unreadable` marks a published scenario that
-    was there and could not be read, which is not the same as a new row."""
+    run has no mbx row for it. `unreadable` marks a published scenario, or a
+    whole published file, that was there and could not be read, which is not
+    the same as a new row."""
     findings: list[str] = []
     now_tools = tools(scenario)
     before_tools = tools(published)
@@ -268,10 +288,6 @@ def compare_row(
         f"| {percent(change(before, now)) if before else '-'} | {control_text} "
         f"| {misses_text} | {verdict} |"
     )
-    if unreadable:
-        findings.append(
-            f"{where}: the published row could not be read, so this row was not compared."
-        )
 
     if verdict == "slower" and before is not None:
         finding = (
@@ -317,15 +333,22 @@ def compare(
 ) -> tuple[list[str], list[str], int]:
     """One subject's section, the findings that belong above every table, and
     how many rows had a published one to compare with."""
-    before_scenarios = scenarios(published)
+    before_scenarios, lost = published_scenarios(published)
     rows: list[str] = []
     findings: list[str] = []
     reads: list[str] = []
+    if lost:
+        findings.append(
+            f"**{subject}**: {lost} published scenario {'entry' if lost == 1 else 'entries'} "
+            "could not be read, so a row that was among them reads as new."
+        )
 
     for name, scenario in scenarios(refreshed).items():
         was = before_scenarios.get(name)
         try:
-            outcome = compare_row(subject, name, scenario, was)
+            # `unreadable` here is the whole published file: its rows are not
+            # new, and the section says once why none is compared.
+            outcome = compare_row(subject, name, scenario, was, unreadable)
         except UNREADABLE:
             if was is None:
                 raise
@@ -333,6 +356,9 @@ def compare(
             # comparison, not every other row its findings. If the fault is
             # in the refreshed row, this raises again.
             outcome = compare_row(subject, name, scenario, None, unreadable=True)
+            if outcome is not None:
+                note = f"**{subject} {name}**: the published row could not be read, so this row was not compared."
+                outcome = (outcome[0], [note, *outcome[1]], outcome[2])
         if outcome is None:
             continue
         row, found, verdict = outcome

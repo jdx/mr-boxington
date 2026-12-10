@@ -269,6 +269,9 @@ class BodyTest(unittest.TestCase):
         self.assertNotIn("Nothing stands out", first)
         self.assertIn("### hk: mbx 2.0.0, first measurement", first)
         for text in (broken, wrong_shape):
+            # Rows of a file that was there are not new.
+            self.assertIn("| commit | - | 10.0 s | - | - | - | not compared |", text)
+            self.assertIn("\n1 not compared. The published results for this subject", text)
             # aube was compared and is clear; hk was not, and says so.
             self.assertIn("Nothing was compared for hk:", text)
             self.assertIn("Nothing stands out", text)
@@ -345,6 +348,46 @@ class BodyTest(unittest.TestCase):
             look,
         )
         self.assertNotIn("The site has no earlier number", look)
+
+    def test_an_unreadable_file_does_not_claim_no_earlier_number(self) -> None:
+        refreshed = results(scenario("warm", cell("mbx", 3.0, 3.0, 3.0), cell("kache", 2.0, 2.0, 2.0)))
+
+        _, findings, matched = refresh_report.compare("hk", None, refreshed, unreadable=True)
+        _, first, _ = refresh_report.compare("hk", None, refreshed)
+
+        self.assertEqual(matched, 0)
+        self.assertEqual(
+            findings,
+            [
+                "**hk warm**: kache is ahead of mbx in every trial (2.00 s against 3.00 s). "
+                "The published row could not be read, so this may not be new."
+            ],
+        )
+        # With nothing published at all, the row is new and there is no earlier number.
+        self.assertTrue(first[0].endswith("The site has no earlier number for this pair."))
+
+    def test_a_malformed_published_entry_costs_only_itself(self) -> None:
+        published = results(
+            scenario("commit", cell("mbx", 10.0, 10.0, 10.1), cell("cargo", 20.0, 20.0, 20.1)),
+            mbx="1.9.0",
+        )
+        published["scenarios"].insert(0, None)  # type: ignore[union-attr]
+        refreshed = results(
+            scenario("warm", cell("mbx", 3.0, 3.0, 3.0)),
+            scenario("commit", cell("mbx", 13.0, 13.0, 13.1), cell("cargo", 20.0, 20.0, 20.1)),
+        )
+
+        section, findings, matched = refresh_report.compare("hk", published, refreshed)
+
+        self.assertEqual(matched, 1)
+        self.assertEqual(section[0], "### hk: mbx 1.9.0 to 2.0.0")
+        self.assertEqual(
+            findings[0],
+            "**hk**: 1 published scenario entry could not be read, so a row that was among "
+            "them reads as new.",
+        )
+        self.assertTrue(findings[1].startswith("**hk commit**: mbx took 13.0 s, up from 10.0 s (+30%)"))
+        self.assertEqual(len(findings), 2)
 
     def test_a_published_file_without_its_mbx_version_is_still_compared(self) -> None:
         published = results(scenario("commit", cell("mbx", 10.0, 10.0, 10.1)))
