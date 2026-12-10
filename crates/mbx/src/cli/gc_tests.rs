@@ -312,6 +312,45 @@ fn a_disk_with_room_does_not_start_a_collector() {
     assert_eq!(spawned.get(), 0);
 }
 
+/// A 4 GiB cache volume can never have the 5 GiB the default minimum asks of
+/// a larger disk. Counting it as short would start a collector after every
+/// compilation and evict the results a CI job is about to export.
+#[test]
+fn a_disk_smaller_than_the_default_minimum_is_short_only_when_it_fills() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.target.views = false;
+    config.gc.interval = Duration::from_secs(3600);
+    let spawned = std::cell::Cell::new(0);
+    let available = std::cell::Cell::new(4 * GIB - 64 * 1024 * 1024);
+    let disk = |_path: &Path| {
+        Some(crate::util::DiskSpace {
+            total: 4 * GIB,
+            available: available.get(),
+        })
+    };
+    let spawn = |_config: &Config| {
+        spawned.set(spawned.get() + 1);
+        Ok(())
+    };
+
+    schedule_low_disk_sweep(&config, crate::config::MinFree::ShareOfDisk, &disk, &spawn);
+    assert_eq!(
+        spawned.get(),
+        0,
+        "a nearly empty small disk is not short of space"
+    );
+
+    available.set(GIB / 2);
+    schedule_low_disk_sweep(&config, crate::config::MinFree::ShareOfDisk, &disk, &spawn);
+    assert_eq!(
+        spawned.get(),
+        1,
+        "a small disk that fills is still relieved"
+    );
+}
+
 #[test]
 fn low_disk_collection_respects_auto_off_and_the_sweep_stamp() {
     let directory = tempfile::tempdir().unwrap();
