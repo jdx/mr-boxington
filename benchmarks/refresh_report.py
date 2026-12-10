@@ -43,7 +43,8 @@ CONTROLS = {"build": "cargo", "contention": "mbx-unscheduled"}
 # 25.1 s a week apart (26%), and 22.4 s and 25.1 s in two scenarios of one run
 # (12%). A tool's three trials run back to back, so their range is narrower
 # than the drift between two runs and cannot stand in for it.
-NOISE = 0.15
+NOISE_PERCENT = 15
+NOISE = NOISE_PERCENT / 100
 
 Cell = dict[str, object]
 
@@ -91,6 +92,16 @@ def change(before: Cell, now: Cell) -> float:
     return seconds(now) / seconds(before) - 1
 
 
+def beyond_noise(before: Cell, now: Cell) -> bool:
+    """Whether the median moved by more than the noise threshold, either way.
+
+    In whole nanoseconds: as a ratio, a 15% drop comes out a hair past 0.15
+    and a 15% rise a hair short of it, and the two would read differently.
+    """
+    was, new = int(before["wall_duration_ns"]), int(now["wall_duration_ns"])  # type: ignore[call-overload]
+    return abs(new - was) * 100 > was * NOISE_PERCENT
+
+
 def duration_text(cell: Cell) -> str:
     value = seconds(cell)
     # Two places under ten seconds: several rows differ only in the second one.
@@ -121,7 +132,7 @@ def read(before: Cell | None, now: Cell, control_before: Cell | None, control_no
     if before is None:
         return "new"
     delta = change(before, now)
-    if abs(delta) < NOISE or not disjoint(before, now):
+    if not beyond_noise(before, now) or not disjoint(before, now):
         return "within noise"
     if control_before is not None and control_now is not None:
         drift = change(control_before, control_now)

@@ -40,6 +40,23 @@ class ReadTest(unittest.TestCase):
 
         self.assertEqual(refresh_report.read(before, now, None, None), "within noise")
 
+    def test_a_move_of_exactly_the_threshold_is_noise_in_both_directions(self) -> None:
+        middle = cell("mbx", 10.0, 10.0, 10.0)
+        up, down = cell("mbx", 11.5, 11.5, 11.5), cell("mbx", 8.5, 8.5, 8.5)
+
+        self.assertEqual(refresh_report.read(middle, up, None, None), "within noise")
+        self.assertEqual(refresh_report.read(middle, down, None, None), "within noise")
+
+    def test_a_move_one_nanosecond_past_the_threshold_is_named(self) -> None:
+        middle = cell("mbx", 10.0, 10.0, 10.0)
+        up, down = cell("mbx", 11.5, 11.5, 11.5), cell("mbx", 8.5, 8.5, 8.5)
+        for moved, step in ((up, 1), (down, -1)):
+            moved["wall_duration_ns"] += step  # type: ignore[operator]
+            moved["wall_durations_ns"] = [moved["wall_duration_ns"]] * 3
+
+        self.assertEqual(refresh_report.read(middle, up, None, None), "slower")
+        self.assertEqual(refresh_report.read(middle, down, None, None), "faster")
+
     def test_a_large_move_is_noise_while_the_trials_overlap(self) -> None:
         before, now = cell("mbx", 9.0, 10.0, 13.0), cell("mbx", 12.5, 13.0, 14.0)
 

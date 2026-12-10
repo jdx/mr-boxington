@@ -133,8 +133,11 @@ expected result.
 refreshed mbx rows with the published ones and lists what needs a look first: a
 row that slowed by more than 15% with no overlap between the two runs' trials,
 a scenario that gained cache misses, and a tool that newly beat mbx in every
-trial. Raw cargo's change in the same scenario is shown beside each row, so a
-slower runner is not read as a slower mbx.
+trial. Where a scenario has a raw cargo row, cargo's change between the same
+two runs is shown beside the mbx row, so a slower runner is not read as a
+slower mbx. The warm scenario has no cargo row and so no control. The
+contention batch uses its unscheduled run, which is still mbx and shares any
+cost mbx adds to a cold build.
 
 ## CI cache actions
 
