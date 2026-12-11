@@ -657,7 +657,14 @@ mbx[gc]: kept 5120 shared cache objects (3.2 GiB logical) that export groups rec
 
 If collection cannot check the lease, it keeps the shared objects and reports
 that the lease could not be checked. A build that cannot acquire its lease
-warns and continues without that protection.
+warns and continues, but its results are not recorded for grouped export.
+On Unix, the filesystem must support locking the export-lock file with the
+store users' permissions. For example, on NFS where exclusive locks need
+write access, give shared-store users write access to the lock at
+`build-receipts/v1/locks/export-runs.lock` beneath the store.
+On Windows, mbx prepares the lock when starting a cached build or importing
+objects. An existing store already out of space and missing the lock may need
+a small amount of space freed before low-disk collection can safely resume.
 
 The store's own `gc.max_size` budget is separate: a store over that budget
 still evicts these results, after everything else. Builds with no export

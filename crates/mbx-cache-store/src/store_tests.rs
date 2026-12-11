@@ -1880,6 +1880,37 @@ fn a_free_space_sweep_keeps_what_a_group_has_not_exported() {
 }
 
 #[test]
+fn a_free_space_sweep_keeps_captured_output_used_by_group_export() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let group = "github-run-42/captured-output";
+    let (action, _, spare) = pending_export(store, group);
+    let stdout = store_object(store, b"the captured standard output");
+    let stderr = store_object(store, b"the captured standard error");
+    let metadata = store_object(
+        store,
+        &serde_json::to_vec(&serde_json::json!({ "stdout": stdout, "stderr": stderr })).unwrap(),
+    );
+    let actions = LocalActionCache::new(store);
+    let mut result = actions.find(&action).unwrap().unwrap();
+    result.metadata = Some(metadata);
+    // Replace the fixture's original result with one that a non-Rust
+    // adapter could have stored.
+    std::fs::remove_file(actions.path_for(&action).unwrap()).unwrap();
+    actions.store(&result).unwrap();
+
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+    assert_eq!(swept.collected.removed_objects, 1);
+    let cas = LocalCas::new(store);
+    assert!(cas.find(&spare).unwrap().is_none());
+    assert!(cas.find(&stdout).unwrap().is_some());
+    assert!(cas.find(&stderr).unwrap().is_some());
+    let archive = store.join("job.tar");
+    let exported = export_group(store, group, &archive).unwrap();
+    assert_eq!(exported.actions, 1);
+}
+
+#[test]
 fn a_free_space_sweep_takes_results_left_unexported_too_long() {
     for (case, offset_secs) in [
         ("recorded long ago", 60_i64),
@@ -1961,6 +1992,28 @@ fn a_free_space_sweep_reports_nothing_kept_when_it_evicts_nothing() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn a_windows_store_can_prepare_the_export_lock_before_an_ungrouped_build() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let path = store.join(EXPORT_RUNS_LOCK);
+    assert!(!path.exists());
+
+    prepare_export_run_lock(&store).unwrap();
+    assert!(path.is_file());
+    let spare = store_object(&store, b"an object from an ungrouped build");
+    let sweep = gc_for_free_space(&store, 0, SessionRetention::default()).unwrap();
+
+    assert!(!sweep.export_lock_probe_failed);
+    assert_eq!(sweep.collected.removed_objects, 1);
+    assert!(
+        path.is_file(),
+        "a sweep must leave the preallocated lock behind"
+    );
+    assert!(LocalCas::new(&store).find(&spare).unwrap().is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn first_free_space_sweep_needs_no_file_for_its_export_lock() {
@@ -2008,6 +2061,33 @@ fn a_filesystem_that_rejects_directory_locks_uses_the_regular_lease() {
     assert!(matches!(ExportRuns::probe(store), ExportRuns::Active));
     drop(grouped);
     assert!(matches!(ExportRuns::probe(store), ExportRuns::Idle { .. }));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_readable_existing_export_lock_does_not_require_write_access() {
+    use std::fs::TryLockError;
+    use std::io::{Error, ErrorKind};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(EXPORT_RUNS_LOCK);
+    let original = open_export_runs_file(&path, true).unwrap();
+    let reopen =
+        || reopen_export_runs_read_only(&path, || Err(Error::from(ErrorKind::PermissionDenied)));
+
+    let builder = reopen().unwrap();
+    builder.lock_shared().unwrap();
+    let collector = reopen().unwrap();
+    assert!(matches!(
+        collector.try_lock(),
+        Err(TryLockError::WouldBlock)
+    ));
+    drop(builder);
+    collector.try_lock().unwrap();
+    assert!(matches!(
+        original.try_lock_shared(),
+        Err(TryLockError::WouldBlock)
+    ));
 }
 
 #[cfg(unix)]

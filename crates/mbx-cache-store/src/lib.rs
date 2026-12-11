@@ -19,8 +19,8 @@ use eyre::{Context, Result};
 use locked::LockedPackages;
 use mbx_cache_core::{
     ActionPrediction, ActionSlot, CacheDigest, CacheDirectory, CapturedOutput, LocalCas,
-    RemoteActionResult, RustcMetadata, TaskActionManifest, is_task_identity,
-    merge_task_action_predictions, task_manifest_actions,
+    RemoteActionResult, TaskActionManifest, is_task_identity, merge_task_action_predictions,
+    task_manifest_actions,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -976,6 +976,10 @@ pub fn import_archive_with_attachments(store: &Path, archive: &Path) -> Result<I
         .collect::<Result<Vec<_>>>()
         .wrap_err("cache export is incomplete or corrupt")?;
 
+    #[cfg(windows)]
+    if let Err(error) = prepare_export_run_lock(store) {
+        log::debug!("could not prepare the export lock before importing cache objects: {error}");
+    }
     let cas = LocalCas::new(store);
     for path in &closure.objects {
         let relative = path.strip_prefix(root)?;
@@ -1828,9 +1832,9 @@ impl Reachability {
             self.push_digest(&mut paths, &result.action);
             if let Some(metadata) = &result.metadata {
                 self.push_digest(&mut paths, metadata);
-                if let Some(rustc) = read_rustc_metadata(&self.cas, metadata) {
-                    self.push_digest(&mut paths, &rustc.stdout);
-                    self.push_digest(&mut paths, &rustc.stderr);
+                if let Some(captured) = read_captured_output(&self.cas, metadata) {
+                    self.push_digest(&mut paths, &captured.stdout);
+                    self.push_digest(&mut paths, &captured.stderr);
                 }
             }
             if let Some(output_root) = &result.output_root {
@@ -2140,6 +2144,14 @@ impl Drop for ExportRunLease {
     }
 }
 
+/// Prepare the regular export lock before a Windows store accumulates bytes.
+/// Opening an existing lock for collection then needs no disk allocation.
+/// This does not acquire a lease or mark a build as a grouped export.
+#[cfg(windows)]
+pub fn prepare_export_run_lock(store: &Path) -> std::io::Result<()> {
+    open_export_runs_file(&store.join(EXPORT_RUNS_LOCK), true).map(drop)
+}
+
 /// Take the lease a build holds while it records for an export group.
 ///
 /// Waits for a free-space sweep that is evicting to finish: a result this
@@ -2219,14 +2231,36 @@ fn open_export_runs_file(path: &Path, create: bool) -> std::io::Result<std::fs::
         std::fs::create_dir_all(path.parent().expect("the lease has a parent"))?;
     }
     let mut options = std::fs::OpenOptions::new();
-    // An exclusive flock on NFS needs a writable descriptor. On Windows
-    // this file is locked via byte ranges. Never truncate it.
+    // Prefer a writable descriptor for NFS's exclusive lock. An existing
+    // lock can still be shared by users who cannot write it on local Unix
+    // filesystems where read-only descriptors also support exclusive locks.
+    // On Windows this file is locked via byte ranges. Never truncate it.
     options
         .read(true)
         .write(true)
         .create(create)
         .truncate(false);
-    options.open(path)
+    #[cfg(unix)]
+    {
+        reopen_export_runs_read_only(path, || options.open(path))
+    }
+    #[cfg(not(unix))]
+    {
+        options.open(path)
+    }
+}
+
+#[cfg(unix)]
+fn reopen_export_runs_read_only(
+    path: &Path,
+    open_writable: impl FnOnce() -> std::io::Result<std::fs::File>,
+) -> std::io::Result<std::fs::File> {
+    match open_writable() {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            std::fs::File::open(path)
+        }
+        result => result,
+    }
 }
 
 /// What [`gc_for_free_space`] removed and what it left for a pending export.
@@ -2670,6 +2704,17 @@ impl ExportRuns {
     }
 
     fn probe_failed(path: &Path, error: std::io::Error) -> Self {
+        #[cfg(windows)]
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+        ) {
+            log::warn!(
+                "could not check the export group lease at {}: {error}; free some space before retrying low-disk collection",
+                path.display()
+            );
+            return Self::ProbeFailed;
+        }
         log::warn!(
             "could not check the export group lease at {}: {error}",
             path.display()
@@ -3534,9 +3579,9 @@ fn rooted_action_objects(
             // unrooted -- including the one empty blob that every silent
             // compilation shares, which is enough on its own to turn a
             // rooted hit back into a miss.
-            if let Some(rustc) = read_rustc_metadata(&cas, metadata) {
-                root_digest(&cas, &mut rooted, &rustc.stdout);
-                root_digest(&cas, &mut rooted, &rustc.stderr);
+            if let Some(captured) = read_captured_output(&cas, metadata) {
+                root_digest(&cas, &mut rooted, &captured.stdout);
+                root_digest(&cas, &mut rooted, &captured.stderr);
             }
         }
         if let Some(output_root) = &result.output_root {
@@ -3582,7 +3627,7 @@ fn root_tree(
     }
 }
 
-fn read_rustc_metadata(cas: &LocalCas, digest: &CacheDigest) -> Option<RustcMetadata> {
+fn read_captured_output(cas: &LocalCas, digest: &CacheDigest) -> Option<CapturedOutput> {
     let bytes = std::fs::read(cas.path_for(digest).ok()?).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
