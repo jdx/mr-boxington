@@ -5,7 +5,7 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/advisories.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83'
+        - 'taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960'
     '.github/workflows/aube-lock.yml': []
     '.github/workflows/auto-merge-release.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -26,13 +26,13 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-        - 'jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78'
-        - 'jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd'
+        - 'jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92'
+        - 'jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/ci.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'embarkstudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa'
-        - 'jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78'
+        - 'jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92'
         - 'namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/comment-release-fixes.yml': []
@@ -42,14 +42,14 @@ workflows:
         - 'actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d'
         - 'actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346'
         - 'actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9'
-        - 'jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78'
+        - 'jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/link-discussions.yml': []
     '.github/workflows/measure.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-        - 'jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78'
+        - 'jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/notify-docs-failure.yml': []
     '.github/workflows/perf-pr-preflight.yml': []
@@ -57,22 +57,22 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-        - 'jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78'
+        - 'jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92'
     '.github/workflows/pr-closer.yml':
         - 'jdx/pr-closer@cfa2025cb55ac202d3e329fc4cc412449de884e2'
     '.github/workflows/release-plz.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78'
+        - 'jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92'
         - 'namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
-        - 'release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b'
+        - 'release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b'
         - 'rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9'
     '.github/workflows/release.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c'
-        - 'jdx/packslip@9d5b1c469ba90d26b6dbd0a0162e84a95da524d5'
-        - 'taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83'
+        - 'jdx/packslip@85105b1b987eb6f1e7c90e8a7bb84ac204370749'
+        - 'taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960'
 dependencies:
     'actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8':
         ref: 'v4.2.2'
@@ -133,9 +133,9 @@ dependencies:
         commit: 'sha1-288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c'
         owner_id: 60242489
         repo_id: 235022350
-    'cargo-bins/cargo-binstall@851112458b5f28a29e5bc14a690c3f283d9dcc6f':
-        ref: 'v1.26.2'
-        commit: 'sha1-851112458b5f28a29e5bc14a690c3f283d9dcc6f'
+    'cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536':
+        ref: 'v1.29.0'
+        commit: 'sha1-4d49f1d1ac88532b821c23d8f99c7ead3753d536'
         owner_id: 110581826
         repo_id: 321270638
     'embarkstudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa':
@@ -143,24 +143,24 @@ dependencies:
         commit: 'sha1-bb119f768ea239e765aeaef5769558d4f21213aa'
         owner_id: 44887257
         repo_id: 228054692
-    'jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78':
-        ref: 'v5.3.0'
-        commit: 'sha1-924e7c586e33d7d4bae9c14e26c5d22e2beb6e78'
+    'jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92':
+        ref: 'v5.5.0'
+        commit: 'sha1-7e2b3c3d1450331892809a84e22e30e3f52c1e92'
         owner_id: 216188
         repo_id: 738284564
+    'jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb':
+        ref: 'v1.7.5'
+        commit: 'sha1-00e19edad7cad5629639829cac4076ef979148eb'
+        owner_id: 216188
+        repo_id: 1345301886
     'jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9':
         ref: 'v1.8.0'
         commit: 'sha1-135272c4f3b4a44642b52dab5df66a49403b8dd9'
         owner_id: 216188
         repo_id: 1345301886
-    'jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd':
-        ref: 'v1.7.4'
-        commit: 'sha1-b3ef673bd77c5426927fe8836c6185cdae04c2dd'
-        owner_id: 216188
-        repo_id: 1345301886
-    'jdx/packslip@9d5b1c469ba90d26b6dbd0a0162e84a95da524d5':
-        ref: 'v1.11.5'
-        commit: 'sha1-9d5b1c469ba90d26b6dbd0a0162e84a95da524d5'
+    'jdx/packslip@85105b1b987eb6f1e7c90e8a7bb84ac204370749':
+        ref: 'v1.11.6'
+        commit: 'sha1-85105b1b987eb6f1e7c90e8a7bb84ac204370749'
         owner_id: 216188
         repo_id: 1356006409
         uses:
@@ -180,15 +180,15 @@ dependencies:
         commit: 'sha1-1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
         owner_id: 90391633
         repo_id: 661707400
-    'release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b':
-        ref: 'v0.5.148'
-        commit: 'sha1-66b324fd6c72d05d2a08568492ecdd62bfb8a62b'
+    'release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b':
+        ref: 'v0.5.149'
+        commit: 'sha1-9e6a522cd311cdbedafbbb111a9aa82d2f97f90b'
         owner_id: 188756284
         repo_id: 476470908
         uses:
-            - 'cargo-bins/cargo-binstall@851112458b5f28a29e5bc14a690c3f283d9dcc6f'
+            - 'cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536'
             - 'release-plz/git-config@59144859caf016f8b817a2ac9b051578729173c4'
-            - 'taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b'
+            - 'taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a'
     'release-plz/git-config@59144859caf016f8b817a2ac9b051578729173c4':
         ref: 'v0.1.2'
         commit: 'sha1-59144859caf016f8b817a2ac9b051578729173c4'
@@ -204,13 +204,13 @@ dependencies:
         commit: 'sha1-d1527c8f67ef9af357290475d4af4b0fab8f12e0'
         owner_id: 580492
         repo_id: 298565987
-    'taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83':
-        ref: 'v2.90.11'
-        commit: 'sha1-073e1fd0bc889c9aee68dbaaa927cde1b5653a83'
+    'taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a':
+        ref: 'v2.90.12'
+        commit: 'sha1-43dc658ea8a4fa76c68a84c0acd17c34169b6e2a'
         owner_id: 43724913
         repo_id: 442947557
-    'taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b':
-        ref: 'v2.89.0'
-        commit: 'sha1-1919c4a95903d2c33e4a221102edca87309fc14b'
+    'taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960':
+        ref: 'v2.90.13'
+        commit: 'sha1-b581dad4aab2de49d9f6c9a8dfadeeef765c8960'
         owner_id: 43724913
         repo_id: 442947557
