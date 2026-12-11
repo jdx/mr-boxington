@@ -2580,3 +2580,44 @@ fn rustc_shim_entry_reserves_stderr_before_reporting_diagnostics() {
         "{stderr}"
     );
 }
+
+#[test]
+fn only_a_build_recording_for_an_export_group_leases_the_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let contents = b"compiled a moment ago";
+    let digest = mbx_cache_core::CacheDigest::blake3(contents);
+    mbx_cache_core::LocalCas::new(store)
+        .store_bytes(&digest, contents)
+        .unwrap();
+
+    assert!(matches!(export_run_lease(store, None), (None, None)));
+    assert!(
+        !store.join("build-receipts").exists(),
+        "a build with no export group leaves no lease file behind"
+    );
+
+    let (group, lease) = export_run_lease(store, Some("github-run-42/job".to_owned()));
+    assert_eq!(group.as_deref(), Some("github-run-42/job"));
+    assert!(lease.is_some());
+    let swept = crate::store::gc_for_free_space(store, 0, Default::default()).unwrap();
+    assert!(
+        swept.export_run_active,
+        "a low-disk sweep sees the running build"
+    );
+    assert_eq!(swept.collected.removed_objects, 0);
+}
+
+#[test]
+fn a_build_without_a_lease_does_not_record_for_grouped_export() {
+    let directory = tempfile::tempdir().unwrap();
+    // This is not a usable store. Trying to open the lease must fail even
+    // on a machine where the tests run with elevated filesystem access.
+    let store = directory.path().join("store");
+    std::fs::write(&store, b"not a directory").unwrap();
+
+    let (group, lease) = export_run_lease(&store, Some("github-run-42/job".to_owned()));
+
+    assert!(group.is_none());
+    assert!(lease.is_none());
+}

@@ -422,6 +422,11 @@ archives a directory itself, as `actions/cache` does; a tar inside that archive
 means every byte is written twice on restore. `jdx/mr-boxington-action` uses
 the directory form with mbx 1.12 or newer.
 
+Results a job recorded for its group stay in the store until the export, even
+when the disk is short of `gc.min_free_size`. That protection covers a build
+while it runs and lasts six hours after it finishes. See
+[When the disk runs low](/managed-targets#when-the-disk-runs-low).
+
 A post step should skip saving when no completed build was recorded, which
 export reports as `no completed mbx builds are recorded for export group`, or
 when the workflow's trust policy forbids a cache write.

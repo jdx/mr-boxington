@@ -19,8 +19,8 @@ use eyre::{Context, Result};
 use locked::LockedPackages;
 use mbx_cache_core::{
     ActionPrediction, ActionSlot, CacheDigest, CacheDirectory, CapturedOutput, LocalCas,
-    RemoteActionResult, RustcMetadata, TaskActionManifest, is_task_identity,
-    merge_task_action_predictions, task_manifest_actions,
+    RemoteActionResult, TaskActionManifest, is_task_identity, merge_task_action_predictions,
+    task_manifest_actions,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -976,6 +976,10 @@ pub fn import_archive_with_attachments(store: &Path, archive: &Path) -> Result<I
         .collect::<Result<Vec<_>>>()
         .wrap_err("cache export is incomplete or corrupt")?;
 
+    #[cfg(windows)]
+    if let Err(error) = prepare_export_run_lock(store) {
+        log::debug!("could not prepare the export lock before importing cache objects: {error}");
+    }
     let cas = LocalCas::new(store);
     for path in &closure.objects {
         let relative = path.strip_prefix(root)?;
@@ -1828,9 +1832,9 @@ impl Reachability {
             self.push_digest(&mut paths, &result.action);
             if let Some(metadata) = &result.metadata {
                 self.push_digest(&mut paths, metadata);
-                if let Some(rustc) = read_rustc_metadata(&self.cas, metadata) {
-                    self.push_digest(&mut paths, &rustc.stdout);
-                    self.push_digest(&mut paths, &rustc.stderr);
+                if let Some(captured) = read_captured_output(&self.cas, metadata) {
+                    self.push_digest(&mut paths, &captured.stdout);
+                    self.push_digest(&mut paths, &captured.stderr);
                 }
             }
             if let Some(output_root) = &result.output_root {
@@ -2089,6 +2093,233 @@ pub fn gc_dry_run_with_sessions(
     gc_with_mode(store, max_bytes, true, HashSet::new(), sessions)
 }
 
+/// How long a result recorded for an export group stays through
+/// [`gc_for_free_space`] while that group has not exported it.
+///
+/// A receipt is retired only by the export that consumes it, so a job
+/// cancelled before its export leaves receipts nothing will ever retire. The
+/// limit is what stops those from holding a persistent machine's disk for
+/// good. Six hours is the longest a GitHub-hosted job runs, so a job there
+/// always reaches its export inside it.
+pub const PENDING_EXPORT_GRACE: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Locked shared by every build recording for an export group, and
+/// exclusively by a free-space sweep while it evicts.
+const EXPORT_RUNS_LOCK: &str = "build-receipts/v1/locks/export-runs.lock";
+
+/// Held by a build that records for an export group, from before its first
+/// compilation until its receipt is written.
+///
+/// A build's receipt names its actions only once the command has finished.
+/// Until then nothing records which results it has produced or restored, so
+/// [`gc_for_free_space`] leaves every object alone while a lease is held.
+/// The lock is released when the value is dropped, including when the process
+/// exits for any reason, so a build that is killed holds nothing afterwards.
+#[derive(Debug)]
+pub struct ExportRunLease {
+    file: std::fs::File,
+    #[cfg(unix)]
+    directory: Option<std::fs::File>,
+}
+
+impl ExportRunLease {
+    fn single(file: std::fs::File) -> Self {
+        Self {
+            file,
+            #[cfg(unix)]
+            directory: None,
+        }
+    }
+}
+
+impl Drop for ExportRunLease {
+    fn drop(&mut self) {
+        // A child forked before this inherits the descriptor until it execs,
+        // and a lock on an inherited one would outlive closing this file.
+        let _ = self.file.unlock();
+        #[cfg(unix)]
+        if let Some(directory) = &self.directory {
+            let _ = directory.unlock();
+        }
+    }
+}
+
+/// Prepare the regular export lock before a Windows store accumulates bytes.
+/// Opening an existing lock for collection then needs no disk allocation.
+/// This does not acquire a lease or mark a build as a grouped export.
+#[cfg(windows)]
+pub fn prepare_export_run_lock(store: &Path) -> std::io::Result<()> {
+    open_export_runs_file(&store.join(EXPORT_RUNS_LOCK), true).map(drop)
+}
+
+/// Take the lease a build holds while it records for an export group.
+///
+/// Waits for a free-space sweep that is evicting to finish: a result this
+/// build restored a moment after the sweep listed it would otherwise go, and
+/// the build's receipt would name a result the store no longer has.
+pub fn lease_export_run(store: &Path) -> Result<ExportRunLease> {
+    lease_export_run_with(
+        store,
+        |path| open_export_runs_file(path, true),
+        #[cfg(unix)]
+        lock_shared_export_directory,
+    )
+}
+
+fn lease_export_run_with(
+    store: &Path,
+    open_file: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
+    #[cfg(unix)] open_directory: impl FnOnce(&Path) -> std::io::Result<Option<std::fs::File>>,
+) -> Result<ExportRunLease> {
+    // Take the directory lease first, before restoring any result or opening
+    // the regular lease file. A sweep uses the regular lease on filesystems
+    // that cannot lock directories exclusively.
+    #[cfg(unix)]
+    let directory = open_directory(store).wrap_err_with(|| {
+        format!(
+            "could not lock the export group directory {}",
+            store.display()
+        )
+    })?;
+    let path = store.join(EXPORT_RUNS_LOCK);
+    let file = match open_file(&path) {
+        Ok(file) => file,
+        Err(error) => {
+            #[cfg(unix)]
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            ) && let Some(directory) = directory
+                && directory_lease_blocks_sweep(store)
+            {
+                return Ok(ExportRunLease::single(directory));
+            }
+            return Err(error).wrap_err_with(|| format!("could not open {}", path.display()));
+        }
+    };
+    file.lock_shared()
+        .wrap_err("could not lock the export group lease")?;
+    Ok(ExportRunLease {
+        file,
+        #[cfg(unix)]
+        directory,
+    })
+}
+
+#[cfg(unix)]
+fn lock_shared_export_directory(store: &Path) -> std::io::Result<Option<std::fs::File>> {
+    std::fs::create_dir_all(store)?;
+    let directory = std::fs::File::open(store)?;
+    match directory.lock_shared() {
+        Ok(()) => Ok(Some(directory)),
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn directory_lease_blocks_sweep(store: &Path) -> bool {
+    // A shared directory lock alone is insufficient on filesystems where
+    // exclusive locks on read-only descriptors are not supported (e.g. NFS).
+    // A fresh descriptor must see contention with our existing shared lock.
+    std::fs::File::open(store)
+        .is_ok_and(|probe| matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+fn open_export_runs_file(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    if create {
+        std::fs::create_dir_all(path.parent().expect("the lease has a parent"))?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    // Prefer a writable descriptor for NFS's exclusive lock. An existing
+    // lock can still be shared by users who cannot write it on local Unix
+    // filesystems where read-only descriptors also support exclusive locks.
+    // On Windows this file is locked via byte ranges. Never truncate it.
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        reopen_export_runs_read_only(path, || options.open(path))
+    }
+    #[cfg(not(unix))]
+    {
+        options.open(path)
+    }
+}
+
+#[cfg(unix)]
+fn reopen_export_runs_read_only(
+    path: &Path,
+    open_writable: impl FnOnce() -> std::io::Result<std::fs::File>,
+) -> std::io::Result<std::fs::File> {
+    match open_writable() {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            std::fs::File::open(path)
+        }
+        result => result,
+    }
+}
+
+/// What [`gc_for_free_space`] removed and what it left for a pending export.
+#[derive(Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FreeSpaceOutcome {
+    pub collected: GcOutcome,
+    /// Objects left in place for an export that has not happened yet. Zero
+    /// when the store was within `max_bytes` to begin with, since nothing was
+    /// weighed.
+    pub kept_export_objects: u64,
+    pub kept_export_bytes: u64,
+    /// Whether they were kept because a build recording for an export group
+    /// was running, which keeps every object, rather than because a group
+    /// recorded them within [`PENDING_EXPORT_GRACE`].
+    pub export_run_active: bool,
+    /// Whether the sweep kept objects because it could not probe the lease,
+    /// rather than because another process was known to hold it.
+    pub export_lock_probe_failed: bool,
+}
+
+/// Collect to free disk space, not to meet the store's own budget.
+///
+/// Evicts like [`gc_with_sessions`], except that what a CI job is about to
+/// export stays even when `max_bytes` cannot be met without it: every object
+/// while a build holds an [`ExportRunLease`], and afterwards the results an
+/// export group recorded within [`PENDING_EXPORT_GRACE`]. A budget sweep only
+/// ranks those last: there the limit is one the user set for the store. Here
+/// the caller is taking space back from a disk, and evicting what a job is
+/// about to save costs that job its whole build and fails its export, where
+/// any other eviction costs a later build one recompilation.
+pub fn gc_for_free_space(
+    store: &Path,
+    max_bytes: u64,
+    sessions: SessionRetention,
+) -> Result<FreeSpaceOutcome> {
+    collect(
+        store,
+        max_bytes,
+        false,
+        HashSet::new(),
+        sessions,
+        PendingExports::KeepRecent {
+            now: SystemTime::now(),
+        },
+    )
+}
+
+/// How a collection treats results an export group has not exported yet.
+#[derive(Clone, Copy)]
+enum PendingExports {
+    /// Evict them after everything else.
+    EvictLast,
+    /// Leave alone those recorded within [`PENDING_EXPORT_GRACE`] of `now`,
+    /// and everything while a build holds an [`ExportRunLease`]; evict older
+    /// ones after everything else.
+    KeepRecent { now: SystemTime },
+}
+
 #[cfg(test)]
 type DanglingReadHook = Box<dyn FnMut(&Path)>;
 
@@ -2109,6 +2340,32 @@ fn gc_with_mode(
     already_removed: HashSet<PathBuf>,
     sessions: SessionRetention,
 ) -> Result<GcOutcome> {
+    collect(
+        store,
+        max_bytes,
+        dry_run,
+        already_removed,
+        sessions,
+        PendingExports::EvictLast,
+    )
+    .map(|outcome| outcome.collected)
+}
+
+fn collect(
+    store: &Path,
+    max_bytes: u64,
+    dry_run: bool,
+    already_removed: HashSet<PathBuf>,
+    sessions: SessionRetention,
+    pending: PendingExports,
+) -> Result<FreeSpaceOutcome> {
+    // Taken before the store is listed and held until eviction is over, so a
+    // grouped build either is seen here or starts once nothing listed below
+    // can still be removed under it.
+    let runs = match pending {
+        PendingExports::EvictLast => ExportRuns::Ignored,
+        PendingExports::KeepRecent { .. } => ExportRuns::probe(store),
+    };
     let mut objects = walk_files(&store.join(CAS_DIR))?;
     let mut results = walk_files(&store.join(ACTION_RESULTS_DIR))?;
     objects.retain(|entry| !already_removed.contains(&entry.path));
@@ -2120,6 +2377,10 @@ fn gc_with_mode(
         .sum::<u64>();
 
     let mut outcome = GcOutcome::default();
+    let mut kept_export_objects = 0;
+    let mut kept_export_bytes = 0;
+    let export_run_active = matches!(runs, ExportRuns::Active);
+    let export_lock_probe_failed = matches!(runs, ExportRuns::ProbeFailed);
 
     // Prune before deciding what is rooted, so a checkout deleted since the
     // last sweep stops protecting its artifacts during this one.
@@ -2140,7 +2401,12 @@ fn gc_with_mode(
     outcome.removed_bytes += manifests.removed_bytes;
 
     let mut virtually_removed = already_removed;
-    if live_bytes > max_bytes {
+    if live_bytes > max_bytes && (export_run_active || export_lock_probe_failed) {
+        // No receipt names what a running build has produced or restored so
+        // far. If one runs or we cannot rule one out, keep all objects.
+        kept_export_objects = objects.len() as u64;
+        kept_export_bytes = objects.iter().map(|entry| entry.size).sum();
+    } else if live_bytes > max_bytes {
         // Reachability costs a read per action result and per output tree, so
         // it is computed only when something is actually about to be evicted.
         // Under budget a sweep stays a directory walk and nothing more.
@@ -2152,10 +2418,26 @@ fn gc_with_mode(
         // receipt still has to remain exportable until the post-job step runs.
         // Receipt bookkeeping is not part of the cache budget, so consult it
         // only when a sweep is already necessary and root its object closure.
-        rooted.extend(rooted_action_objects(
-            store,
-            grouped_receipt_actions(store)?,
-        ));
+        let (recent, mut older) = match pending {
+            PendingExports::EvictLast => (BTreeSet::new(), grouped_receipt_actions(store)?),
+            PendingExports::KeepRecent { now } => grouped_receipt_actions_by_age(store, now)?,
+        };
+        older.retain(|action| !recent.contains(action));
+        rooted.extend(rooted_action_objects(store, older));
+        // Rooting only ranks an object last, and a sweep that has to free
+        // more than everything else holds would still take it. The closures
+        // a group recorded recently are not candidates at all.
+        if !recent.is_empty() {
+            let held = rooted_action_objects(store, recent);
+            objects.retain(|entry| {
+                let keep = held.contains(&entry.path);
+                if keep {
+                    kept_export_objects += 1;
+                    kept_export_bytes += entry.size;
+                }
+                !keep
+            });
+        }
         // `false` sorts first, so unrooted objects go before rooted ones and
         // each class goes oldest-first. A store with no records at all roots
         // nothing and this is exactly the LRU it was before.
@@ -2172,6 +2454,7 @@ fn gc_with_mode(
         outcome.removed_objects += evicted.removed_objects;
         outcome.removed_bytes += evicted.removed_bytes;
     }
+    drop(runs);
 
     // An action result whose objects are gone can only produce a miss, so drop
     // it rather than leave the index pointing at nothing. This runs whether or
@@ -2287,7 +2570,157 @@ fn gc_with_mode(
         .saturating_add(prune_remote_staging(store, dry_run));
 
     outcome.remaining_bytes = live_bytes;
-    Ok(outcome)
+    Ok(FreeSpaceOutcome {
+        collected: outcome,
+        kept_export_objects,
+        kept_export_bytes,
+        export_run_active: export_run_active && kept_export_objects > 0,
+        export_lock_probe_failed: export_lock_probe_failed && kept_export_objects > 0,
+    })
+}
+
+/// Whether a build recording for an export group is running, as a
+/// free-space sweep found it.
+enum ExportRuns {
+    /// This collection does not ask.
+    Ignored,
+    /// None is. Builds that start wait for this to be dropped.
+    Idle { _lease: ExportRunLease },
+    /// Another process holds the lease.
+    Active,
+    /// The lease could not be checked. Leave objects alone conservatively.
+    ProbeFailed,
+}
+
+#[cfg(unix)]
+fn exclusive_directory_lock_unsupported(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    // On Linux NFS, flock is emulated with POSIX locks, which require a
+    // writable descriptor for an exclusive lock. A directory cannot be
+    // opened writable. Only classify EBADF from the exclusive lock itself.
+    #[cfg(target_os = "linux")]
+    if error.raw_os_error() == Some(libc::EBADF) {
+        return true;
+    }
+    false
+}
+
+#[cfg(unix)]
+enum ExportDirectory {
+    Idle(std::fs::File),
+    Active,
+    Unsupported,
+}
+
+impl ExportRuns {
+    fn probe(store: &Path) -> Self {
+        #[cfg(unix)]
+        {
+            Self::probe_with_directory(store, Self::try_directory)
+        }
+        #[cfg(not(unix))]
+        {
+            Self::probe_file(&store.join(EXPORT_RUNS_LOCK))
+        }
+    }
+
+    #[cfg(unix)]
+    fn probe_with_directory(
+        store: &Path,
+        try_directory: impl FnOnce(&Path) -> std::io::Result<ExportDirectory>,
+    ) -> Self {
+        let path = store.join(EXPORT_RUNS_LOCK);
+        // Even after the regular file appears, a build that started when the
+        // store was full may hold only the directory lease. Keep both locks
+        // when available so builders on either path wait until eviction ends.
+        let directory = match try_directory(store) {
+            Ok(ExportDirectory::Idle(directory)) => directory,
+            Ok(ExportDirectory::Active) => return Self::Active,
+            Ok(ExportDirectory::Unsupported) => return Self::probe_file(&path),
+            Err(error) => return Self::probe_failed(store, error),
+        };
+        match open_export_runs_file(&path, false) {
+            Ok(file) => match Self::try_file_lock(file, &path) {
+                Self::Idle { mut _lease } => {
+                    _lease.directory = Some(directory);
+                    Self::Idle { _lease }
+                }
+                outcome => {
+                    let _ = directory.unlock();
+                    outcome
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Idle {
+                _lease: ExportRunLease::single(directory),
+            },
+            Err(error) => {
+                let _ = directory.unlock();
+                Self::probe_failed(&path, error)
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn try_directory(store: &Path) -> std::io::Result<ExportDirectory> {
+        use std::fs::TryLockError;
+        let directory = std::fs::File::open(store)?;
+        // Use a directory for eviction only if a writer can also lock it.
+        // Do not upgrade an open lock: release the probe and acquire anew.
+        match directory.try_lock_shared() {
+            Ok(()) => directory.unlock()?,
+            Err(TryLockError::WouldBlock) => return Ok(ExportDirectory::Active),
+            Err(TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::Unsupported => {
+                return Ok(ExportDirectory::Unsupported);
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        match directory.try_lock() {
+            Ok(()) => Ok(ExportDirectory::Idle(directory)),
+            Err(TryLockError::WouldBlock) => Ok(ExportDirectory::Active),
+            Err(TryLockError::Error(error)) if exclusive_directory_lock_unsupported(&error) => {
+                Ok(ExportDirectory::Unsupported)
+            }
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    fn probe_file(path: &Path) -> Self {
+        match open_export_runs_file(path, true) {
+            Ok(file) => Self::try_file_lock(file, path),
+            Err(error) => Self::probe_failed(path, error),
+        }
+    }
+
+    fn try_file_lock(file: std::fs::File, path: &Path) -> Self {
+        match file.try_lock() {
+            Ok(()) => Self::Idle {
+                _lease: ExportRunLease::single(file),
+            },
+            Err(std::fs::TryLockError::WouldBlock) => Self::Active,
+            Err(std::fs::TryLockError::Error(error)) => Self::probe_failed(path, error),
+        }
+    }
+
+    fn probe_failed(path: &Path, error: std::io::Error) -> Self {
+        #[cfg(windows)]
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+        ) {
+            log::warn!(
+                "could not check the export group lease at {}: {error}; free some space before retrying low-disk collection",
+                path.display()
+            );
+            return Self::ProbeFailed;
+        }
+        log::warn!(
+            "could not check the export group lease at {}: {error}",
+            path.display()
+        );
+        Self::ProbeFailed
+    }
 }
 
 /// Drop cached compilations for Rust compiler versions that have gone unused.
@@ -2895,6 +3328,43 @@ fn grouped_receipt_actions(store: &Path) -> Result<BTreeSet<CacheDigest>> {
         .collect())
 }
 
+/// The same actions, split into those of receipts completed within
+/// [`PENDING_EXPORT_GRACE`] of `now` and those of older receipts.
+///
+/// A receipt dated further than that into the future is old as well: its age
+/// cannot be told, and a clock that was wrong once must not hold its results
+/// for as long as it was wrong by.
+fn grouped_receipt_actions_by_age(
+    store: &Path,
+    now: SystemTime,
+) -> Result<(BTreeSet<CacheDigest>, BTreeSet<CacheDigest>)> {
+    let now = now
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let root = store.join(BUILD_RECEIPTS_DIR).join("groups");
+    let mut recent = BTreeSet::new();
+    let mut older = BTreeSet::new();
+    for receipt in walk_files(&root)?
+        .into_iter()
+        .filter_map(|entry| read_build_receipt(&entry.path))
+    {
+        let age = now.abs_diff(u128::from(receipt.completed_nanos));
+        let actions = if age <= PENDING_EXPORT_GRACE.as_nanos() {
+            &mut recent
+        } else {
+            &mut older
+        };
+        actions.extend(
+            receipt
+                .predictions
+                .into_iter()
+                .map(|prediction| prediction.action),
+        );
+    }
+    Ok((recent, older))
+}
+
 /// Whether a recorded claim still speaks for a checkout that is using this
 /// store.
 fn claim_is_live(store: &Path, record: &CheckoutRecord) -> bool {
@@ -3109,9 +3579,9 @@ fn rooted_action_objects(
             // unrooted -- including the one empty blob that every silent
             // compilation shares, which is enough on its own to turn a
             // rooted hit back into a miss.
-            if let Some(rustc) = read_rustc_metadata(&cas, metadata) {
-                root_digest(&cas, &mut rooted, &rustc.stdout);
-                root_digest(&cas, &mut rooted, &rustc.stderr);
+            if let Some(captured) = read_captured_output(&cas, metadata) {
+                root_digest(&cas, &mut rooted, &captured.stdout);
+                root_digest(&cas, &mut rooted, &captured.stderr);
             }
         }
         if let Some(output_root) = &result.output_root {
@@ -3157,7 +3627,7 @@ fn root_tree(
     }
 }
 
-fn read_rustc_metadata(cas: &LocalCas, digest: &CacheDigest) -> Option<RustcMetadata> {
+fn read_captured_output(cas: &LocalCas, digest: &CacheDigest) -> Option<CapturedOutput> {
     let bytes = std::fs::read(cas.path_for(digest).ok()?).ok()?;
     serde_json::from_slice(&bytes).ok()
 }

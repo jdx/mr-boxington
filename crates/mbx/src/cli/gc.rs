@@ -1300,6 +1300,9 @@ pub(super) struct LowDiskCollection {
     pub(super) targets: Option<target::CollectionOutcome>,
     store: Option<store::GcOutcome>,
     freed_target_bytes: u64,
+    /// Whether `lines` already says what the store kept for pending exports,
+    /// so a later round over the same store does not say it again.
+    reported_kept_exports: bool,
     pub(super) lines: Vec<String>,
 }
 
@@ -1518,13 +1521,46 @@ fn collect_low_disk_store(
         return false;
     };
     let limit = usage.saturating_sub(shortfall);
-    let outcome = match store::gc_with_sessions(&store, limit, retention.sessions()) {
-        Ok(outcome) => outcome,
+    // A CI job's results wait in the store for the export in its post step,
+    // and a build still running has not yet recorded which ones are its own.
+    // Taking them would not make this machine more usable for that job, only
+    // cost it the build it just ran, so they are not part of what a short
+    // disk can claim. `gc.store_reserve_size` still stops the store from
+    // taking the last of the disk.
+    let swept = match store::gc_for_free_space(&store, limit, retention.sessions()) {
+        Ok(swept) => swept,
         Err(error) => {
             log::warn!("the store was not swept: {error}");
             return false;
         }
     };
+    let kept_export_objects = swept.kept_export_objects;
+    let kept_export_bytes = swept.kept_export_bytes;
+    let export_run_active = swept.export_run_active;
+    let export_lock_probe_failed = swept.export_lock_probe_failed;
+    let outcome = swept.collected;
+    // Worth a line only when keeping them is why the shortfall was not freed.
+    if kept_export_objects > 0
+        && outcome.remaining_bytes > limit
+        && !collection.reported_kept_exports
+    {
+        collection.reported_kept_exports = true;
+        let why = if export_run_active {
+            "while another process holds the export group lease".to_string()
+        } else if export_lock_probe_failed {
+            "because the export group lease could not be checked".to_string()
+        } else {
+            format!(
+                "that export groups recorded in the last {} hours and have not exported yet",
+                store::PENDING_EXPORT_GRACE.as_secs() / 3600
+            )
+        };
+        collection.lines.push(format!(
+            "kept {} shared cache objects ({} logical) {why}",
+            kept_export_objects,
+            ByteSize::b(kept_export_bytes).display().iec(),
+        ));
+    }
     let freed = outcome.removed_bytes;
     let removed_objects = outcome.removed_objects;
     let removed_action_results = outcome.removed_action_results;

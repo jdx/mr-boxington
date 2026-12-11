@@ -1805,6 +1805,515 @@ fn failed_group_export_keeps_its_receipts_pending() {
     );
 }
 
+/// One grouped build of a result with one output, beside an object nothing
+/// recorded. Returns the action, its output and the spare.
+fn pending_export(store: &Path, group: &str) -> (CacheDigest, CacheDigest, CacheDigest) {
+    let workspace = store.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let output = store_object(store, b"an artifact the job has yet to export");
+    let action = store_result(store, "pending action", std::slice::from_ref(&output));
+    record_build_in_group(
+        store,
+        &"4".repeat(64),
+        &workspace,
+        std::slice::from_ref(&action),
+        Some(group),
+    );
+    let spare = store_object(store, b"an object no receipt names");
+    (action, output, spare)
+}
+
+#[test]
+fn a_free_space_sweep_keeps_what_a_group_has_not_exported() {
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let group = "github-run-42/short-disk";
+    let (action, output, spare) = pending_export(source.path(), group);
+    let closure = rooted_action_objects(source.path(), std::iter::once(action.clone()));
+    let closure_bytes = closure
+        .iter()
+        .map(|path| std::fs::metadata(path).unwrap().len())
+        .sum::<u64>();
+
+    // A disk short by more than the store holds asks for all of it.
+    let swept = gc_for_free_space(source.path(), 0, SessionRetention::default()).unwrap();
+
+    assert!(
+        LocalCas::new(source.path()).find(&spare).unwrap().is_none(),
+        "everything no pending export needs still goes"
+    );
+    assert_eq!(swept.collected.removed_objects, 1);
+    assert_eq!(swept.collected.removed_action_results, 0);
+    assert_eq!(swept.kept_export_objects, closure.len() as u64);
+    assert_eq!(swept.kept_export_bytes, closure_bytes);
+    assert!(
+        swept.collected.remaining_bytes >= closure_bytes,
+        "what stays is still counted as held by the store"
+    );
+    assert!(
+        LocalCas::new(source.path())
+            .find(&output)
+            .unwrap()
+            .is_some()
+    );
+
+    let archive = source.path().join("job.tar");
+    let exported = export_group(source.path(), group, &archive).unwrap();
+    assert_eq!(exported.actions, 1);
+    assert_eq!(
+        import_archive(destination.path(), &archive)
+            .unwrap()
+            .actions,
+        1
+    );
+
+    // The export retired the receipt, so nothing holds the closure now.
+    let swept = gc_for_free_space(source.path(), 0, SessionRetention::default()).unwrap();
+    assert_eq!(swept.kept_export_objects, 0);
+    assert!(
+        LocalActionCache::new(source.path())
+            .find(&action)
+            .unwrap()
+            .is_none(),
+        "an exported result is ordinary cache content again"
+    );
+}
+
+#[test]
+fn a_free_space_sweep_keeps_captured_output_used_by_group_export() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let group = "github-run-42/captured-output";
+    let (action, _, spare) = pending_export(store, group);
+    let stdout = store_object(store, b"the captured standard output");
+    let stderr = store_object(store, b"the captured standard error");
+    let metadata = store_object(
+        store,
+        &serde_json::to_vec(&serde_json::json!({ "stdout": stdout, "stderr": stderr })).unwrap(),
+    );
+    let actions = LocalActionCache::new(store);
+    let mut result = actions.find(&action).unwrap().unwrap();
+    result.metadata = Some(metadata);
+    // Replace the fixture's original result with one that a non-Rust
+    // adapter could have stored.
+    std::fs::remove_file(actions.path_for(&action).unwrap()).unwrap();
+    actions.store(&result).unwrap();
+
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+    assert_eq!(swept.collected.removed_objects, 1);
+    let cas = LocalCas::new(store);
+    assert!(cas.find(&spare).unwrap().is_none());
+    assert!(cas.find(&stdout).unwrap().is_some());
+    assert!(cas.find(&stderr).unwrap().is_some());
+    let archive = store.join("job.tar");
+    let exported = export_group(store, group, &archive).unwrap();
+    assert_eq!(exported.actions, 1);
+}
+
+#[test]
+fn a_free_space_sweep_takes_results_left_unexported_too_long() {
+    for (case, offset_secs) in [
+        ("recorded long ago", 60_i64),
+        ("dated far in the future", -60),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path();
+        let (action, output, _) = pending_export(store, "github-run-42/cancelled");
+        let grace = PENDING_EXPORT_GRACE + Duration::from_secs(offset_secs.unsigned_abs());
+        let now = if offset_secs > 0 {
+            SystemTime::now() + grace
+        } else {
+            SystemTime::now() - grace
+        };
+
+        let swept = collect(
+            store,
+            0,
+            false,
+            HashSet::new(),
+            SessionRetention::default(),
+            PendingExports::KeepRecent { now },
+        )
+        .unwrap();
+
+        assert_eq!(swept.kept_export_objects, 0, "{case}");
+        assert!(
+            LocalCas::new(store).find(&output).unwrap().is_none(),
+            "{case}: a job that never exported must not hold the disk for good"
+        );
+        assert!(
+            LocalActionCache::new(store)
+                .find(&action)
+                .unwrap()
+                .is_none(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_free_space_sweep_keeps_a_group_just_inside_the_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let (_, output, _) = pending_export(store, "github-run-42/long-job");
+    let now = SystemTime::now() + PENDING_EXPORT_GRACE - Duration::from_secs(60);
+
+    let swept = collect(
+        store,
+        0,
+        false,
+        HashSet::new(),
+        SessionRetention::default(),
+        PendingExports::KeepRecent { now },
+    )
+    .unwrap();
+
+    assert!(swept.kept_export_objects > 0);
+    assert!(LocalCas::new(store).find(&output).unwrap().is_some());
+}
+
+#[test]
+fn a_free_space_sweep_reports_nothing_kept_when_it_evicts_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    pending_export(store, "github-run-42/roomy");
+
+    let swept = gc_for_free_space(store, u64::MAX, SessionRetention::default()).unwrap();
+
+    assert_eq!(
+        swept,
+        FreeSpaceOutcome {
+            collected: GcOutcome {
+                remaining_bytes: stats(store).unwrap().total_bytes(),
+                ..GcOutcome::default()
+            },
+            ..FreeSpaceOutcome::default()
+        }
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_store_can_prepare_the_export_lock_before_an_ungrouped_build() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let path = store.join(EXPORT_RUNS_LOCK);
+    assert!(!path.exists());
+
+    prepare_export_run_lock(&store).unwrap();
+    assert!(path.is_file());
+    let spare = store_object(&store, b"an object from an ungrouped build");
+    let sweep = gc_for_free_space(&store, 0, SessionRetention::default()).unwrap();
+
+    assert!(!sweep.export_lock_probe_failed);
+    assert_eq!(sweep.collected.removed_objects, 1);
+    assert!(
+        path.is_file(),
+        "a sweep must leave the preallocated lock behind"
+    );
+    assert!(LocalCas::new(&store).find(&spare).unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn first_free_space_sweep_needs_no_file_for_its_export_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let spare = store_object(store, b"an object from before export leases");
+    let receipts = store.join("build-receipts");
+    assert!(!receipts.exists(), "the store predates export leases");
+
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+
+    assert!(
+        !receipts.exists(),
+        "a full store cannot allocate a new lock"
+    );
+    assert!(!swept.export_run_active);
+    assert_eq!(swept.collected.removed_objects, 1);
+    assert!(LocalCas::new(store).find(&spare).unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_filesystem_that_rejects_directory_locks_uses_the_regular_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let sweep = ExportRuns::probe_with_directory(store, |_| Ok(ExportDirectory::Unsupported));
+    assert!(matches!(sweep, ExportRuns::Idle { .. }));
+
+    let path = store.join(EXPORT_RUNS_LOCK);
+    let file = open_export_runs_file(&path, false).unwrap();
+    assert!(matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(sweep);
+
+    // Once created, both paths use the same regular lease. They do not
+    // depend on a working directory flock.
+    let grouped = lease_export_run_with(
+        store,
+        |path| open_export_runs_file(path, true),
+        |_| Ok(None),
+    )
+    .unwrap();
+    assert!(matches!(ExportRuns::probe(store), ExportRuns::Active));
+    drop(grouped);
+    assert!(matches!(ExportRuns::probe(store), ExportRuns::Idle { .. }));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_readable_existing_export_lock_does_not_require_write_access() {
+    use std::fs::TryLockError;
+    use std::io::{Error, ErrorKind};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(EXPORT_RUNS_LOCK);
+    let original = open_export_runs_file(&path, true).unwrap();
+    let reopen =
+        || reopen_export_runs_read_only(&path, || Err(Error::from(ErrorKind::PermissionDenied)));
+
+    let builder = reopen().unwrap();
+    builder.lock_shared().unwrap();
+    let collector = reopen().unwrap();
+    assert!(matches!(
+        collector.try_lock(),
+        Err(TryLockError::WouldBlock)
+    ));
+    drop(builder);
+    collector.try_lock().unwrap();
+    assert!(matches!(
+        original.try_lock_shared(),
+        Err(TryLockError::WouldBlock)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_full_store_keeps_the_directory_lease_even_if_a_regular_lock_appears() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let output = store_object(
+        store,
+        b"output from the build that could not create its lock file",
+    );
+    let lease = lease_export_run_with(
+        store,
+        |_| Err(std::io::Error::from(std::io::ErrorKind::StorageFull)),
+        lock_shared_export_directory,
+    )
+    .unwrap();
+
+    assert!(!store.join(EXPORT_RUNS_LOCK).exists());
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+    assert!(swept.export_run_active);
+    assert_eq!(swept.kept_export_objects, 1);
+    assert!(LocalCas::new(store).find(&output).unwrap().is_some());
+
+    // Once space is available, another build could create the regular file
+    // and release its own lease while the first build is still running.
+    drop(lease_export_run(store).unwrap());
+    assert!(store.join(EXPORT_RUNS_LOCK).exists());
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+    assert!(swept.export_run_active);
+    assert_eq!(swept.kept_export_objects, 1);
+    assert!(LocalCas::new(store).find(&output).unwrap().is_some());
+
+    drop(lease);
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+    assert!(!swept.export_run_active);
+    assert_eq!(swept.collected.removed_objects, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_exhausted_quota_keeps_the_directory_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let lease = lease_export_run_with(
+        store,
+        |_| Err(std::io::Error::from(std::io::ErrorKind::QuotaExceeded)),
+        lock_shared_export_directory,
+    )
+    .unwrap();
+    assert!(!store.join(EXPORT_RUNS_LOCK).exists());
+    assert!(matches!(ExportRuns::probe(store), ExportRuns::Active));
+    drop(lease);
+    assert!(matches!(ExportRuns::probe(store), ExportRuns::Idle { .. }));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_access_error_is_not_a_regular_file_fallback() {
+    use std::io::{Error, ErrorKind};
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    open_export_runs_file(&store.join(EXPORT_RUNS_LOCK), true).unwrap();
+
+    let sweep =
+        ExportRuns::probe_with_directory(store, |_| Err(Error::from(ErrorKind::PermissionDenied)));
+    assert!(matches!(sweep, ExportRuns::ProbeFailed));
+
+    let grouped = lease_export_run_with(
+        store,
+        |_| panic!("must not open the regular lock without checking the directory"),
+        |_| Err(Error::from(ErrorKind::PermissionDenied)),
+    );
+    assert!(grouped.is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sweep_observes_regular_only_builds_and_holds_both_locks_when_idle() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let file = open_export_runs_file(&store.join(EXPORT_RUNS_LOCK), true).unwrap();
+    file.lock_shared().unwrap();
+    assert!(matches!(ExportRuns::probe(store), ExportRuns::Active));
+    file.unlock().unwrap();
+
+    let sweep = ExportRuns::probe(store);
+    assert!(matches!(sweep, ExportRuns::Idle { .. }));
+    assert!(matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    let directory = std::fs::File::open(store).unwrap();
+    assert!(matches!(
+        directory.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(sweep);
+    file.try_lock_shared().unwrap();
+    directory.try_lock_shared().unwrap();
+}
+
+#[test]
+fn failed_export_probe_keeps_objects_but_does_not_claim_a_running_build() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let object = store_object(store, b"the lease state is unknown");
+    // A directory at the regular lock's path is not openable for a lock.
+    std::fs::create_dir_all(store.join(EXPORT_RUNS_LOCK)).unwrap();
+
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+
+    assert!(!swept.export_run_active);
+    assert!(swept.export_lock_probe_failed);
+    assert_eq!(swept.kept_export_objects, 1);
+    assert!(LocalCas::new(store).find(&object).unwrap().is_some());
+}
+
+#[test]
+fn a_free_space_sweep_leaves_the_store_alone_while_a_grouped_build_runs() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    // What a build has produced so far: no receipt names it until the
+    // command finishes.
+    let output = store_object(store, b"compiled a moment ago");
+    let action = store_result(store, "in-flight action", std::slice::from_ref(&output));
+    let objects = stats(store).unwrap().objects;
+    let lease = lease_export_run(store).unwrap();
+
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+
+    assert!(swept.export_run_active);
+    assert_eq!(swept.kept_export_objects, objects);
+    assert_eq!(swept.collected.removed_objects, 0);
+    assert_eq!(swept.collected.removed_action_results, 0);
+    assert!(
+        LocalActionCache::new(store)
+            .find(&action)
+            .unwrap()
+            .is_some()
+    );
+
+    // The build ended without a receipt, as a failed one does.
+    drop(lease);
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+
+    assert!(!swept.export_run_active);
+    assert_eq!(swept.kept_export_objects, 0);
+    assert!(LocalCas::new(store).find(&output).unwrap().is_none());
+}
+
+#[test]
+fn a_grouped_build_starts_only_after_a_free_space_sweep_stops_evicting() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().to_path_buf();
+    let sweeping = ExportRuns::probe(&store);
+    assert!(matches!(sweeping, ExportRuns::Idle { .. }));
+    let (started, build) = std::sync::mpsc::channel();
+    let builder = std::thread::spawn({
+        let store = store.clone();
+        move || {
+            let lease = lease_export_run(&store).unwrap();
+            started.send(()).unwrap();
+            lease
+        }
+    });
+
+    assert!(
+        build.recv_timeout(Duration::from_millis(200)).is_err(),
+        "a build must not restore results a sweep has already listed for eviction"
+    );
+    drop(sweeping);
+    build.recv_timeout(Duration::from_secs(30)).unwrap();
+    let lease = builder.join().unwrap();
+    assert!(matches!(ExportRuns::probe(&store), ExportRuns::Active));
+    drop(lease);
+    assert!(matches!(ExportRuns::probe(&store), ExportRuns::Idle { .. }));
+}
+
+#[test]
+fn grouped_builds_share_the_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = lease_export_run(directory.path()).unwrap();
+    let second = lease_export_run(directory.path()).unwrap();
+
+    drop(first);
+
+    assert!(
+        matches!(ExportRuns::probe(directory.path()), ExportRuns::Active),
+        "one build finishing must not expose another still running"
+    );
+    drop(second);
+}
+
+#[test]
+fn a_budget_sweep_does_not_wait_on_grouped_builds() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let output = store_object(store, b"compiled a moment ago");
+    let _lease = lease_export_run(store).unwrap();
+
+    gc(store, 0).unwrap();
+
+    assert!(LocalCas::new(store).find(&output).unwrap().is_none());
+}
+
+#[test]
+fn a_budget_sweep_can_still_evict_what_a_group_has_not_exported() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let (action, output, _) = pending_export(store, "github-run-42/over-budget");
+
+    // `gc.max_size` is a limit the user set for the store itself, so a store
+    // that cannot meet it any other way gives these up, last.
+    gc(store, 0).unwrap();
+
+    assert!(LocalCas::new(store).find(&output).unwrap().is_none());
+    assert!(
+        LocalActionCache::new(store)
+            .find(&action)
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[test]
 fn counts_objects_and_results() {
     let directory = tempfile::tempdir().unwrap();
