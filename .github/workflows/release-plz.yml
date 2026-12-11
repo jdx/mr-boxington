@@ -71,7 +71,7 @@ jobs:
 
       - name: Run release-plz
         id: release-plz
-        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release
         env:
@@ -183,7 +183,7 @@ jobs:
 
       # MISE_LOCKED prevents a future `latest` from silently replacing the
       # reviewed Communiqué build. Bump it deliberately with `mise lock`.
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           minimum_release_age: 0s
           install_args: communique
@@ -258,7 +258,7 @@ jobs:
           cache: rust
 
       - name: Install documentation tools
-        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           minimum_release_age: 0s
 
@@ -271,7 +271,7 @@ jobs:
 
       - name: Run release-plz
         id: release-plz
-        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release-pr
         env:
