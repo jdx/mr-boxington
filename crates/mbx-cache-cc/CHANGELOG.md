@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.2](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.24.1...mbx-cache-cc-v0.24.2) - 2026-12-12
+
+### Added
+
+- *(cache)* cache the compilations of cargo fuzz builds ([#1112](https://github.com/jdx/mr-boxington/pull/1112))
+
 ## [0.24.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.24.0...mbx-cache-cc-v0.24.1) - 2026-12-06
 
 ### Fixed
