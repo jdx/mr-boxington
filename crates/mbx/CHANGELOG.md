@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0](https://github.com/jdx/mr-boxington/compare/v2.0.1...v2.1.0) - 2026-12-12
+
+### Added
+
+- *(incremental)* make the first edit after a local build as fast as later edits ([#1116](https://github.com/jdx/mr-boxington/pull/1116))
+
+### Fixed
+
+- *(deps)* update rust crates ([#1138](https://github.com/jdx/mr-boxington/pull/1138))
+- *(scheduler)* show progress and queue positions during build waits ([#1125](https://github.com/jdx/mr-boxington/pull/1125))
+- *(gc)* stop evicting the whole cache on disks smaller than 5 GiB ([#1120](https://github.com/jdx/mr-boxington/pull/1120))
+- *(scheduler)* let tests waiting on a lock give back all their cores ([#1113](https://github.com/jdx/mr-boxington/pull/1113))
+
 ## [2.0.1](https://github.com/jdx/mr-boxington/compare/v2.0.0...v2.0.1) - 2026-12-06
 
 ### Fixed
