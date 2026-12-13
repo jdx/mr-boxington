@@ -881,6 +881,22 @@ fn unproven_task_predictions<'a>(
         .collect()
 }
 
+/// How many withheld predictions are news: ones this run changed, or whose
+/// upload failed.
+///
+/// The rest are local history the remote manifest no longer lists, as when a
+/// cache server has evicted their results, which leaves nothing to warn about.
+fn newly_withheld<V>(
+    withheld: &BTreeSet<CacheDigest>,
+    changed: &BTreeMap<CacheDigest, V>,
+    failed: &BTreeSet<CacheDigest>,
+) -> usize {
+    withheld
+        .iter()
+        .filter(|invocation| changed.contains_key(invocation) || failed.contains(invocation))
+        .count()
+}
+
 /// Remove new or replacement predictions whose actions did not publish,
 /// restoring only the last value observed in the remote manifest.
 fn withhold_unpublished_updates(
@@ -1867,7 +1883,7 @@ impl CacheAgent {
                     let replaced = replaced_task_predictions(remote_predictions, &candidates);
                     // A successful upload by this queue proves an otherwise
                     // local-only value is now safe to advertise.
-                    let unpublished = unpublished_task_actions(unproven, &held, failed);
+                    let unpublished = unpublished_task_actions(unproven, &held, failed.clone());
                     (candidates, replaced, unpublished)
                 } else {
                     // Unknown provenance must not turn an inherited baseline
@@ -1891,10 +1907,16 @@ impl CacheAgent {
                         .filter(|prediction| candidates.contains(&prediction.invocation))
                         .map(|prediction| prediction.action.clone())
                         .collect();
-                    let unpublished = unpublished_task_actions(unproven, &held, failed);
+                    let unpublished = unpublished_task_actions(unproven, &held, failed.clone());
                     (candidates, Vec::new(), unpublished)
                 };
             let prediction_count = manifest.predictions.len();
+            let failed_invocations = manifest
+                .predictions
+                .iter()
+                .filter(|prediction| failed.contains(&prediction.action))
+                .map(|prediction| prediction.invocation.clone())
+                .collect();
             let withheld = withhold_unpublished_updates(
                 &mut manifest,
                 &withhold_candidates,
@@ -1907,13 +1929,13 @@ impl CacheAgent {
                 .remote
                 .as_ref()
                 .is_some_and(|remote| remote.is_unreachable());
-            if !withheld.is_empty() && !unreachable {
+            let omitted =
+                newly_withheld(&withheld, &state.changed_predictions, &failed_invocations);
+            if omitted != 0 && !unreachable {
                 // The local manifest keeps them: this checkout can still use
                 // what it built, and a later session can publish it.
                 warn!(
-                    "{} of {} predicted actions were not published, so the remote task action manifest omits them",
-                    withheld.len(),
-                    prediction_count
+                    "{omitted} of {prediction_count} predicted actions were not published, so the remote task action manifest omits them"
                 );
             }
             let published: BTreeMap<_, _> = manifest
