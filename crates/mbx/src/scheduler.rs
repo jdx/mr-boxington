@@ -1659,7 +1659,7 @@ fn flight_at_inner(
             .limit
             .unwrap_or_else(|| duration_wait_limit(previous_duration));
         drop(previous);
-        crate::session::report_shim_wait_debug(&format!(
+        crate::session::report_shim_flight_join_debug(&format!(
             "waiting for flight {adapter}-{invocation}"
         ));
         on_wait();

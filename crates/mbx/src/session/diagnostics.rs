@@ -35,28 +35,30 @@ pub(crate) fn report_shim_warning(message: &str) {
 /// Transient scheduler feedback at warning level, without storing each update
 /// in the session's capped diagnostic history. Compiler stderr stays reserved.
 pub(crate) fn report_shim_progress(message: &str) {
-    send_wait_message(message, true);
+    send_wait_message(message, true, &PROGRESS_BUSY);
 }
 
 pub(crate) fn report_shim_wait_debug(message: &str) {
-    send_wait_message(message, false);
+    send_wait_message(message, false, &WAIT_DEBUG_BUSY);
+}
+
+/// The debug line for joining a flight. It has its own slot so that one still
+/// in delivery cannot drop the wait's outcome.
+pub(crate) fn report_shim_flight_join_debug(message: &str) {
+    send_wait_message(message, false, &FLIGHT_JOIN_BUSY);
 }
 
 static PROGRESS_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WAIT_DEBUG_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FLIGHT_JOIN_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn send_wait_message(message: &str, progress: bool) {
+fn send_wait_message(message: &str, progress: bool, busy: &'static std::sync::atomic::AtomicBool) {
     use std::sync::atomic::Ordering;
     let socket = super::session_socket();
     let fallback = progress && !STDERR_RESERVED.load(Ordering::Relaxed);
     if socket.is_none() && !fallback {
         return;
     }
-    let busy = if progress {
-        &PROGRESS_BUSY
-    } else {
-        &WAIT_DEBUG_BUSY
-    };
     if busy
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
