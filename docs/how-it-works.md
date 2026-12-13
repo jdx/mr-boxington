@@ -309,8 +309,8 @@ keys that results compiled without it never share.
 A proc macro's dependents are keyed by the compilation that produced it, not
 by the bytes of its library, because two links of the same macro need not be
 identical. mbx leaves a `.mbx-action` file beside each proc macro it builds or
-restores. A library without one, or one rebuilt since without mbx, is keyed by
-its bytes.
+restores, except one compiled with private incremental state. A library without
+one, or one rebuilt since without mbx, is keyed by its bytes.
 
 A compilation that links nothing is cached whatever its crate type:
 `cargo check` and `cargo clippy` compile every binary and test target that
