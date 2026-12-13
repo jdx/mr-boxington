@@ -5562,34 +5562,20 @@ fn unavailable_owner_metadata_does_not_abandon_a_flight() {
 }
 
 #[test]
-fn a_flight_wait_warns_immediately_and_stops_when_the_holder_finishes() {
+fn a_short_flight_wait_is_silent() {
     let dir = tempfile::tempdir().unwrap();
-    let holder = flight_at(dir.path(), "rustc", "notice").unwrap();
-    let mut messages = Vec::new();
-    // The initial notice releases the holder from the warning callback. A zero
-    // interval would repeat immediately if we warned after acquiring the lock.
-    let mut holder = Some(holder);
+    let mut holder = Some(flight_at(dir.path(), "rustc", "notice").unwrap());
     let waiter = flight_at_inner(
         dir.path(),
         "rustc",
         "notice",
         "example_crate",
-        FlightWait {
-            notice: Duration::ZERO,
-            limit: None,
-        },
-        || {},
-        |message| {
-            assert!(holder.is_some(), "notice arrives while still blocked");
-            messages.push(message.to_owned());
-            drop(holder.take());
-        },
+        FlightWait::default(),
+        || drop(holder.take()),
+        |message| panic!("short flight wait must not warn: {message}"),
     )
     .unwrap();
     assert!(waiter.waited());
-    assert_eq!(messages.len(), 1, "one notice: {messages:?}");
-    assert!(messages[0].starts_with("waiting (0m00s)"));
-    assert!(messages[0].contains("example_crate"));
 }
 
 #[test]
@@ -5618,8 +5604,8 @@ fn a_flight_wait_repeats_feedback_until_the_holder_finishes() {
     .unwrap();
     assert!(waiter.waited());
     assert_eq!(messages.len(), 4);
-    assert!(waiter.wait_duration >= interval * 3);
-    assert!(messages[0].starts_with("waiting (0m00s)"));
+    assert!(waiter.wait_duration >= interval * 4);
+    assert!(messages[0].starts_with("waiting ("));
     for message in &messages[1..] {
         assert!(message.starts_with("still waiting ("));
         assert!(message.contains("example_crate"));
@@ -5661,14 +5647,9 @@ fn a_flight_wait_times_out_without_a_phantom_holder() {
         |message| messages.push(message.to_owned()),
     );
     assert!(result.is_err());
-    assert_eq!(
-        messages.len(),
-        2,
-        "initial notice and timeout: {messages:?}"
-    );
-    assert!(messages[0].starts_with("waiting (0m00s)"));
-    assert!(messages[1].contains("stopped waiting"));
-    assert!(messages[1].contains("example_crate"));
+    assert_eq!(messages.len(), 1, "only the timeout: {messages:?}");
+    assert!(messages[0].contains("stopped waiting"));
+    assert!(messages[0].contains("example_crate"));
     drop(holder);
     let next = flight_at(dir.path(), "rustc", "timeout").unwrap();
     assert!(!next.waited());
