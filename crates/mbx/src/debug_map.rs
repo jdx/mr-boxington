@@ -180,7 +180,12 @@ fn rebased(bytes: &[u8], prefix: &Path) -> Option<(Vec<u8>, bool)> {
     let renamed = entries(bytes, &layout)
         .filter(|(_, name)| {
             let file = name.split_once('(').map_or(*name, |(archive, _)| archive);
-            !name.starts_with('/') && Path::new(prefix).join(file).is_file()
+            // A Mach-O name is absolute when it starts with `/`; the host's own
+            // rule covers the names this wrote on a host that spells them
+            // otherwise.
+            !name.starts_with('/')
+                && !Path::new(file).is_absolute()
+                && Path::new(prefix).join(file).is_file()
         })
         .map(|(symbol, name)| (symbol, format!("{prefix}/{name}")))
         .collect::<Vec<_>>();
