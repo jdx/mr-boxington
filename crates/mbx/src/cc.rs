@@ -1295,12 +1295,33 @@ fn find_prediction(
     invocation: &CacheDigest,
     earlier: &CacheDigest,
 ) -> Result<Option<CcInputPrediction>> {
-    let recorded = prediction_lookups(std::env::var(session::BUILD_ENV).ok(), invocation, earlier);
-    let responses = session::request_agent(
-        &recorded
-            .clone()
-            .map(|(task, invocation, _)| AgentRequest::FindActionPrediction { task, invocation }),
-    )?;
+    find_prediction_with(
+        session::request_agent,
+        std::env::var(session::BUILD_ENV).ok(),
+        invocation,
+        earlier,
+    )
+}
+
+/// [`find_prediction`], asking through `request`.
+fn find_prediction_with(
+    request: impl Fn(&[AgentRequest]) -> Result<Vec<AgentResponse>>,
+    build: Option<String>,
+    invocation: &CacheDigest,
+    earlier: &CacheDigest,
+) -> Result<Option<CcInputPrediction>> {
+    let recorded = prediction_lookups(build, invocation, earlier);
+    let requests = recorded
+        .clone()
+        .map(|(task, invocation, _)| AgentRequest::FindActionPrediction { task, invocation });
+    let responses = match request(&requests) {
+        Ok(responses) => responses,
+        // Outside a build the earlier record is in a task of its own, and a
+        // task that cannot be loaded fails the exchange. The earlier record
+        // is a convenience, so ask again as releases before this one did, for
+        // this release's record alone.
+        Err(_) => request(&requests[..1])?,
+    };
     for (response, (_, _, adapter)) in responses.into_iter().zip(recorded) {
         let AgentResponse::ActionPrediction {
             prediction: Some(prediction),

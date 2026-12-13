@@ -585,6 +585,83 @@ fn an_earlier_prediction_is_looked_up_in_the_task_it_was_filed_under() {
     assert_eq!((current.1, previous.1), (invocation, earlier));
 }
 
+/// The earlier record must not cost this release's own: a task that cannot be
+/// loaded fails the whole exchange, and the lookup then asks for its own alone.
+#[test]
+fn a_failed_exchange_for_both_records_still_finds_this_releases() {
+    let invocation = CacheDigest::blake3(b"current");
+    let earlier = CacheDigest::blake3(b"earlier");
+    let recorded = |adapter: &str, source_name: &str| AgentResponse::ActionPrediction {
+        prediction: Some(ActionPrediction {
+            invocation: invocation.clone(),
+            action: CacheDigest::blake3(b"action"),
+            adapter: adapter.into(),
+            payload: serde_json::to_string(&CcInputPrediction {
+                path_specific: false,
+                bound_roots: None,
+                version: mbx_cache_cc::PREDICTION_VERSION,
+                inputs: Vec::new(),
+                environment: Vec::new(),
+                compiler_duration_ns: 0,
+                source_name: source_name.into(),
+                search_order_dependent: None,
+                search_order_scanned: None,
+                search_order_operands: None,
+            })
+            .unwrap(),
+        }),
+    };
+    let absent = || AgentResponse::ActionPrediction { prediction: None };
+    let asked = std::cell::RefCell::new(Vec::new());
+
+    // Asking for both fails; this release's record is then asked for alone.
+    let found = find_prediction_with(
+        |requests| {
+            asked.borrow_mut().push(requests.len());
+            if requests.len() == 2 {
+                eyre::bail!("the earlier task could not be loaded");
+            }
+            Ok(vec![recorded(PREDICTION_ADAPTER, "current.c")])
+        },
+        None,
+        &invocation,
+        &earlier,
+    )
+    .unwrap();
+    assert_eq!(found.unwrap().source_name, "current.c");
+    assert_eq!(*asked.borrow(), [2, 1]);
+
+    // With nothing of its own, the record an earlier release wrote is used.
+    let found = find_prediction_with(
+        |_| {
+            Ok(vec![
+                absent(),
+                recorded(EARLIER_PREDICTION_ADAPTER, "earlier.c"),
+            ])
+        },
+        None,
+        &invocation,
+        &earlier,
+    )
+    .unwrap();
+    assert_eq!(found.unwrap().source_name, "earlier.c");
+
+    // A record another adapter wrote is not this compile's.
+    let found = find_prediction_with(
+        |_| Ok(vec![recorded("rustc", "other.c"), absent()]),
+        None,
+        &invocation,
+        &earlier,
+    )
+    .unwrap();
+    assert!(found.is_none());
+
+    // An exchange that keeps failing is still an error, as it was.
+    assert!(
+        find_prediction_with(|_| eyre::bail!("no agent"), None, &invocation, &earlier).is_err()
+    );
+}
+
 /// A record an earlier release wrote is read from where that release filed it.
 #[test]
 fn earlier_predictions_are_filed_apart_from_this_release() {
