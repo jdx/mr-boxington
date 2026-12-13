@@ -39,7 +39,12 @@ use std::time::{Instant, SystemTime};
 const ADAPTER: &str = "cc";
 // Keep the extended prediction payload out of older shims' manifests and
 // flights. They reject unknown fields before checking the payload version.
-const PREDICTION_ADAPTER: &str = "cc-path-binding-v3";
+const PREDICTION_ADAPTER: &str = "cc-path-binding-v4";
+/// The name the previous payload was recorded under. This release reads it
+/// when it has no record of its own, so updating mbx does not recompile every
+/// C object once. Nothing is written under it. It can go once stores no longer
+/// hold records an earlier release wrote.
+const EARLIER_PREDICTION_ADAPTER: &str = "cc-path-binding-v3";
 
 /// Compile one C or C++ translation unit, consulting the cache around it.
 ///
@@ -96,7 +101,9 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     };
 
     drop(setup);
-    let invocation_digest = prediction_invocation(&invocation.invocation_digest(&context)?);
+    let unversioned_digest = invocation.invocation_digest(&context)?;
+    let invocation_digest = prediction_invocation(&unversioned_digest);
+    let earlier_digest = versioned_invocation(EARLIER_PREDICTION_ADAPTER, &unversioned_digest);
     let _verification = session::verification::select(|| Ok(invocation_digest.clone()))?;
     let verify = session::verify_requested();
     let task = prediction_task(&invocation_digest);
@@ -107,7 +114,8 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // key, so bypassing here would leave the compilation permanently uncached,
     // with the same stale prediction failing the same way on every later build.
     // Falling through compiles and republishes, which replaces it.
-    let usable = find_prediction(&task, &invocation_digest)?.and_then(|prediction| {
+    let found = find_prediction(&task, &invocation_digest, &earlier_digest)?;
+    let usable = found.and_then(|prediction| {
         let _phase = crate::phase_timing::phase("key");
         let discovered = prediction
             .discover(
@@ -126,9 +134,9 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
         let mut candidate = context.clone();
         discovered.clone().apply_to(&mut candidate)?;
         let action = crate::phase_timing::measure("key", || {
-            invocation.action_with_path_binding(candidate, prediction.path_specific)
+            invocation.action_bound_to(candidate, prediction.path_binding())
         })?;
-        lookup.record(&action, &invocation_digest, prediction.path_specific);
+        lookup.record(&action, &invocation_digest, &prediction);
         // A restore that fails is a miss, not a bypass. Bypassing would leave
         // the compilation uncached and publish nothing, so a partial or corrupt
         // entry would fail the same way on every later build; compiling and
@@ -454,14 +462,16 @@ fn publish(
     // share it. OpenSSL's makefiles compile every object that way.
     let object = invocation.output_in(&context.working_dir);
     let mut prediction = invocation.prediction(context, duration_ns)?;
-    prediction.path_specific = !portable.outputs_are_clean(&object, &context.path_mappings);
-    if prediction.path_specific
+    let retained = portable.retained(&object, &context.path_mappings);
+    prediction.path_specific = !retained.is_clean();
+    prediction.bound_roots = retained.bound_roots();
+    if retained.names_the_checkout()
         && std::env::var_os("MBX_CC_STORE_PATH_SPECIFIC")
             .is_some_and(|value| value == "0" || value.is_empty())
     {
         return Err(CcBypassReason::PathSpecificStorageDisabled.into());
     }
-    let action = invocation.action_with_path_binding(context.clone(), prediction.path_specific)?;
+    let action = invocation.action_bound_to(context.clone(), prediction.path_binding())?;
     if let Err(error) = publish_result(&action, &object, output, &context.path_mappings) {
         // GCC can name a random assembler tempfile in stderr. An immutable
         // result may already exist even though this task has no prediction.
@@ -498,18 +508,34 @@ struct LookupState {
 }
 
 impl LookupState {
-    fn record(&mut self, action: &CcAction, invocation: &CacheDigest, path_specific: bool) {
+    fn record(
+        &mut self,
+        action: &CcAction,
+        invocation: &CacheDigest,
+        prediction: &CcInputPrediction,
+    ) {
         self.attempted = true;
-        self.diagnostic = path_specific.then(|| mbx_cache_core::ActionDiagnostic {
-            action: action.digest.clone(),
-            components: BTreeMap::from([
+        self.diagnostic = prediction.path_specific.then(|| {
+            let mut components = BTreeMap::from([
                 ("compilation unit".into(), invocation.clone()),
                 (
                     "path-specific C object".into(),
                     CacheDigest::blake3(b"path-specific"),
                 ),
-            ]),
-            inputs: Default::default(),
+            ]);
+            // Which roots the object names, for `mbx explain` to say where it
+            // can be reused.
+            for root in prediction.bound_roots.iter().flatten() {
+                components.insert(
+                    format!("{}{root}", crate::explain::RETAINED_ROOT_COMPONENT),
+                    CacheDigest::blake3(root.as_bytes()),
+                );
+            }
+            mbx_cache_core::ActionDiagnostic {
+                action: action.digest.clone(),
+                components,
+                inputs: Default::default(),
+            }
         });
     }
 }
@@ -540,12 +566,12 @@ fn restore_flight_prediction(
     let mut candidate = context.clone();
     discovered.clone().apply_to(&mut candidate)?;
     let action = crate::phase_timing::measure("key", || {
-        invocation.action_with_path_binding(candidate, prediction.path_specific)
+        invocation.action_bound_to(candidate, prediction.path_binding())
     })?;
     if recorded_action.is_some_and(|recorded| recorded != &action.digest) {
         bail!("the action promise no longer matches its predicted inputs");
     }
-    lookup.record(&action, invocation_digest, prediction.path_specific);
+    lookup.record(&action, invocation_digest, &prediction);
     let restored = restore_result(
         &action,
         invocation,
@@ -719,33 +745,44 @@ impl Portable {
         Cow::Owned(applied)
     }
 
-    /// Whether an output is free of every value the flags normalized away.
-    fn outputs_are_clean(&self, path: &Path, mappings: &[PathMapping]) -> bool {
+    /// Which of the values the key normalized away an output still names.
+    ///
+    /// The answer is per mapped root, because that is what decides who can
+    /// reuse the object. One that names a registry source through `__FILE__`
+    /// is the same object in every checkout with that Cargo home; one that
+    /// names a file of the checkout is not.
+    fn retained(&self, path: &Path, mappings: &[PathMapping]) -> Retained {
         // Keys normalize every mapped root, even when no debug-prefix flag
         // was injected for it (for example a generated source under target).
         // Check both logical and canonical spellings, as the key builder does.
-        let values = self
+        // A value is a spelling of a directory under some root, and is looked
+        // up only if the output names it.
+        let mut spellings = self
             .values
             .iter()
-            .cloned()
-            .chain(mappings.iter().flat_map(|mapping| {
-                [
-                    Some(mapping.root.clone()),
-                    std::fs::canonicalize(&mapping.root).ok(),
-                ]
-                .into_iter()
-                .flatten()
-                .flat_map(mapping_root_spellings)
-            }))
-            .collect::<BTreeSet<_>>();
-        if values.is_empty() {
-            return true;
+            .map(|value| (value.clone(), None))
+            .collect::<BTreeMap<String, Option<&str>>>();
+        for mapping in mappings {
+            for spelling in [
+                Some(mapping.root.clone()),
+                std::fs::canonicalize(&mapping.root).ok(),
+            ]
+            .into_iter()
+            .flatten()
+            .flat_map(mapping_root_spellings)
+            {
+                spellings.insert(spelling, Some(&mapping.placeholder));
+            }
+        }
+        if spellings.is_empty() {
+            return Retained::Roots(BTreeSet::new());
         }
         let Ok(contents) = std::fs::read(path) else {
             // Unreadable is not evidence of cleanliness.
-            return false;
+            return Retained::Unknown;
         };
-        !values.iter().any(|value| {
+        let mut roots = BTreeSet::new();
+        for (value, placeholder) in &spellings {
             let slashes = value.replace('\\', "/");
             // Windows canonicalization returns verbatim paths, while compiler
             // strings usually use ordinary drive or UNC spellings.
@@ -754,11 +791,76 @@ impl Portable {
             } else {
                 slashes.strip_prefix("//?/").unwrap_or(&slashes).to_owned()
             };
-            [value.as_str(), &slashes, &plain, &plain.replace('/', "\\")]
+            if ![value.as_str(), &slashes, &plain, &plain.replace('/', "\\")]
                 .iter()
                 .any(|spelling| memchr::memmem::find(&contents, spelling.as_bytes()).is_some())
-        })
+            {
+                continue;
+            }
+            let placeholder = match placeholder {
+                Some(placeholder) => Some((*placeholder).to_owned()),
+                None => root_placeholder(value, mappings),
+            };
+            match placeholder {
+                Some(placeholder) => roots.insert(placeholder),
+                // Named, and under no root that could be bound for it.
+                None => return Retained::Unknown,
+            };
+        }
+        Retained::Roots(roots)
     }
+}
+
+/// The roots that are one checkout's own. An object that names any of them is
+/// of no use to another checkout. One that names only the others (Cargo's
+/// home, the toolchain, an SDK) is the same object wherever those are the same.
+pub(crate) const CHECKOUT_ROOTS: &[&str] = &["target", "workspace", "package"];
+
+/// What an output still names of the paths its key normalized away.
+#[derive(Debug, PartialEq, Eq)]
+enum Retained {
+    /// Paths under the roots with these placeholders, and no others. Empty
+    /// for an output that names none.
+    Roots(BTreeSet<String>),
+    /// A path that belongs to no known root, or an output that was not read.
+    Unknown,
+}
+
+impl Retained {
+    /// Whether the output can be shared by every equivalent checkout.
+    fn is_clean(&self) -> bool {
+        matches!(self, Self::Roots(roots) if roots.is_empty())
+    }
+
+    /// Whether only the checkout that built the output can reuse it, which is
+    /// what `cc_store_path_specific = false` declines to store.
+    fn names_the_checkout(&self) -> bool {
+        match self {
+            Self::Unknown => true,
+            Self::Roots(roots) => roots
+                .iter()
+                .any(|root| CHECKOUT_ROOTS.contains(&root.as_str())),
+        }
+    }
+
+    /// The roots a prediction records for an output that is not clean. `None`
+    /// leaves the action tied to every root.
+    fn bound_roots(&self) -> Option<Vec<String>> {
+        match self {
+            Self::Roots(roots) if !roots.is_empty() => Some(roots.iter().cloned().collect()),
+            _ => None,
+        }
+    }
+}
+
+/// The placeholder of the root a directory lies under, by either spelling.
+fn root_placeholder(value: &str, mappings: &[PathMapping]) -> Option<String> {
+    let canonical = std::fs::canonicalize(value).unwrap_or_else(|_| PathBuf::from(value));
+    let normalized = normalize_mapped_path(Path::new(value), Path::new("/"), mappings)
+        .or_else(|_| normalize_mapped_path(&canonical, Path::new("/"), mappings))
+        .ok()?;
+    let (placeholder, _) = normalized.strip_prefix("${")?.split_once('}')?;
+    Some(placeholder.to_owned())
 }
 
 /// Include the logical spellings of macOS's system directory aliases only
@@ -1172,25 +1274,47 @@ fn probe_executable(executable: &Path, arguments: &[&str], memo: &Path) -> Resul
 
 /// Separate extended predictions from legacy manifests and flight identities.
 fn prediction_invocation(invocation: &CacheDigest) -> CacheDigest {
-    CacheDigest::blake3(format!("{PREDICTION_ADAPTER}\0{}", invocation.hash).as_bytes())
+    versioned_invocation(PREDICTION_ADAPTER, invocation)
 }
 
-fn find_prediction(task: &str, invocation: &CacheDigest) -> Result<Option<CcInputPrediction>> {
-    let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
-        task: task.to_string(),
-        invocation: invocation.clone(),
-    }])?;
-    let Some(AgentResponse::ActionPrediction { prediction }) = responses.into_iter().next() else {
-        return Ok(None);
-    };
-    let Some(prediction) = prediction else {
-        return Ok(None);
-    };
-    if prediction.adapter != PREDICTION_ADAPTER {
-        return Ok(None);
+/// The identity predictions and flights of one payload version are filed
+/// under, so a release never reads a payload it cannot parse.
+fn versioned_invocation(adapter: &str, invocation: &CacheDigest) -> CacheDigest {
+    CacheDigest::blake3(format!("{adapter}\0{}", invocation.hash).as_bytes())
+}
+
+/// This release's prediction for a compile, or failing that the one an earlier
+/// release recorded. Both are asked for at once, so a build with nothing
+/// recorded pays for one exchange with the agent, as it did before.
+fn find_prediction(
+    task: &str,
+    invocation: &CacheDigest,
+    earlier: &CacheDigest,
+) -> Result<Option<CcInputPrediction>> {
+    let recorded = [
+        (invocation, PREDICTION_ADAPTER),
+        (earlier, EARLIER_PREDICTION_ADAPTER),
+    ];
+    let responses = session::request_agent(&recorded.map(|(invocation, _)| {
+        AgentRequest::FindActionPrediction {
+            task: task.to_string(),
+            invocation: invocation.clone(),
+        }
+    }))?;
+    for (response, (_, adapter)) in responses.into_iter().zip(recorded) {
+        let AgentResponse::ActionPrediction {
+            prediction: Some(prediction),
+        } = response
+        else {
+            continue;
+        };
+        if prediction.adapter != adapter {
+            continue;
+        }
+        let payload: CcInputPrediction = serde_json::from_str(&prediction.payload)?;
+        return Ok(Some(payload));
     }
-    let payload: CcInputPrediction = serde_json::from_str(&prediction.payload)?;
-    Ok(Some(payload))
+    Ok(None)
 }
 
 fn record_prediction(

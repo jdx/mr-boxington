@@ -655,6 +655,123 @@ fn registry_sources_normalize_under_the_cargo_home_placeholder() {
     );
 }
 
+/// An object that names only a registry source, through `__FILE__`, is the
+/// same object in every checkout that shares the Cargo home.
+#[test]
+fn actions_bound_to_the_roots_an_object_retains_are_shared_by_other_checkouts() {
+    let build =
+        |checkout_name: &str, target_name: &str, home: &str, source: &str, bound: &[&str]| {
+            let (workspace, _) = checkout(checkout_name);
+            let target = workspace.join(target_name);
+            let cargo_home = absolute(&["home", home, ".cargo"]);
+            let package = cargo_home.join("registry/src/index/aws-lc-sys-0.47.0");
+            let include = text(&package.join("include"));
+            let object = text(&target.join("debug/build/aws-lc-sys-1/out/bcm.o"));
+            let arguments = argv(&["-c", "-I", &include, "-o", &object, source]);
+            let invocation = CcInvocation::parse(&arguments).unwrap();
+            let mut context = context(&workspace, &target);
+            context.working_dir = package.clone();
+            context
+                .path_mappings
+                .push(PathMapping::new(&cargo_home, "cargo_home"));
+            context.inputs.push(CcActionInput {
+                path: package.join("crypto/bcm.c"),
+                digest: digest_of("source"),
+            });
+            let bound = bound
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>();
+            invocation
+                .action_bound_to(context, CcPathBindingScope::Roots(&bound))
+                .unwrap()
+                .digest
+        };
+    let registry = build("one", "target", "u", "crypto/bcm.c", &["cargo_home"]);
+    // Neither the checkout nor its target directory is named by the object.
+    assert_eq!(
+        registry,
+        build("two", "other-target", "u", "crypto/bcm.c", &["cargo_home"])
+    );
+    // Another Cargo home is another `__FILE__`, and so is another spelling.
+    assert_ne!(
+        registry,
+        build("one", "target", "v", "crypto/bcm.c", &["cargo_home"])
+    );
+    assert_ne!(
+        registry,
+        build("one", "target", "u", "./crypto/bcm.c", &["cargo_home"])
+    );
+    // An object that also names its target directory stays with it.
+    let bound = ["cargo_home", "target"];
+    let with_target = build("one", "target", "u", "crypto/bcm.c", &bound);
+    assert_ne!(with_target, registry);
+    assert_ne!(
+        with_target,
+        build("one", "other-target", "u", "crypto/bcm.c", &bound)
+    );
+    assert_ne!(
+        with_target,
+        build("two", "target", "u", "crypto/bcm.c", &bound)
+    );
+    // A root this compilation has no path for matches nothing that was stored.
+    assert_ne!(
+        registry,
+        build(
+            "one",
+            "target",
+            "u",
+            "crypto/bcm.c",
+            &["cargo_home", "elsewhere"]
+        )
+    );
+}
+
+/// Narrowing the binding must not move the keys of objects already stored.
+#[test]
+fn portable_and_fully_bound_actions_keep_their_descriptors() {
+    let (workspace, target) = checkout("one");
+    let invocation = CcInvocation::parse(&argv(&["-c", "-o", "out.o", "src/a.c"])).unwrap();
+    let build = |scope: CcPathBindingScope<'_>| {
+        let mut context = context(&workspace, &target);
+        context.inputs.push(CcActionInput {
+            path: workspace.join("src/a.c"),
+            digest: digest_of("source"),
+        });
+        let action = invocation.action_bound_to(context, scope).unwrap();
+        String::from_utf8(action.bytes).unwrap()
+    };
+    let portable = build(CcPathBindingScope::Portable);
+    assert!(!portable.contains("path_binding") && !portable.contains("bound_paths"));
+    let every = build(CcPathBindingScope::EveryRoot);
+    assert!(every.contains("path_binding") && !every.contains("bound_paths"));
+    let bound = ["workspace".to_owned()];
+    let some = build(CcPathBindingScope::Roots(&bound));
+    assert!(!some.contains("path_binding") && some.contains("bound_paths"));
+}
+
+#[test]
+fn a_prediction_says_which_roots_its_object_retains() {
+    let mut prediction = header_heavy_prediction();
+    assert_eq!(prediction.path_binding(), CcPathBindingScope::Portable);
+    // What an earlier release recorded for an object that retains a path: no
+    // list, so every root stays bound.
+    prediction.path_specific = true;
+    let earlier = serde_json::to_string(&prediction).unwrap();
+    assert!(!earlier.contains("bound_roots"));
+    let read: CcInputPrediction = serde_json::from_str(&earlier).unwrap();
+    assert_eq!(read.path_binding(), CcPathBindingScope::EveryRoot);
+
+    prediction.bound_roots = Some(vec!["cargo_home".into()]);
+    let written = serde_json::to_string(&prediction).unwrap();
+    let read: CcInputPrediction = serde_json::from_str(&written).unwrap();
+    assert_eq!(read, prediction);
+    assert_eq!(
+        read.path_binding(),
+        CcPathBindingScope::Roots(&["cargo_home".to_owned()])
+    );
+}
+
 /// The system roots are POSIX paths, and the shims are only installed on unix.
 #[cfg(unix)]
 #[test]
@@ -1336,6 +1453,7 @@ fn header_heavy_prediction() -> CcInputPrediction {
     inputs.sort();
     CcInputPrediction {
         path_specific: false,
+        bound_roots: None,
         version: PREDICTION_VERSION,
         inputs,
         environment: vec!["CFLAGS".into()],
@@ -1439,6 +1557,7 @@ fn a_malformed_compact_prediction_is_refused() {
 fn a_prediction_from_a_future_schema_bypasses() {
     let prediction = CcInputPrediction {
         path_specific: false,
+        bound_roots: None,
         version: PREDICTION_VERSION + 1,
         inputs: Vec::new(),
         environment: Vec::new(),

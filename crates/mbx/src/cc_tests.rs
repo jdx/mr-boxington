@@ -311,16 +311,20 @@ fn a_portable_compilation_remaps_its_paths_and_refuses_an_output_that_kept_one()
 
     let clean = directory.path().join("clean.o");
     std::fs::write(&clean, b"nothing here names a checkout").unwrap();
-    assert!(portable.outputs_are_clean(&clean, &[]));
+    assert!(portable.retained(&clean, &[]).is_clean());
 
     // A path the source kept as a string survives the remap, and an object
     // carrying one must not be published under a key that normalized it.
     let dirty = directory.path().join("dirty.o");
     std::fs::write(&dirty, format!("built in {out_dir} and says so").as_bytes()).unwrap();
-    assert!(!portable.outputs_are_clean(&dirty, &[]));
+    assert!(!portable.retained(&dirty, &[]).is_clean());
 
     // An unreadable output is not evidence of cleanliness.
-    assert!(!portable.outputs_are_clean(&directory.path().join("absent.o"), &[]));
+    assert!(
+        !portable
+            .retained(&directory.path().join("absent.o"), &[])
+            .is_clean()
+    );
 
     // With nothing remapped there is nothing to promise, and every output
     // passes -- which is what a build with OUT_DIR sharing off looks like.
@@ -328,7 +332,7 @@ fn a_portable_compilation_remaps_its_paths_and_refuses_an_output_that_kept_one()
         arguments: Vec::new(),
         values: Vec::new(),
     };
-    assert!(inert.outputs_are_clean(&dirty, &[]));
+    assert!(inert.retained(&dirty, &[]).is_clean());
     assert!(matches!(inert.applied_to(&arguments), Cow::Borrowed(_)));
 }
 
@@ -409,8 +413,106 @@ fn output_scan_covers_roots_without_debug_remaps() {
         arguments: Vec::new(),
         values: Vec::new(),
     };
-    assert!(portable.outputs_are_clean(&object, &[]));
-    assert!(!portable.outputs_are_clean(&object, &[PathMapping::new(&target, "target")]));
+    assert!(portable.retained(&object, &[]).is_clean());
+    assert!(
+        !portable
+            .retained(&object, &[PathMapping::new(&target, "target")])
+            .is_clean()
+    );
+}
+
+/// The scan says which roots an output names, which decides who can reuse it.
+#[test]
+fn output_scan_reports_the_roots_an_object_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let cargo_home = root.join("cargo-home");
+    let workspace = root.join("checkout");
+    let target = workspace.join("target");
+    std::fs::create_dir_all(&cargo_home).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    let mappings = [
+        PathMapping::new(&target, "target"),
+        PathMapping::new(&workspace, "workspace"),
+        PathMapping::new(&cargo_home, "cargo_home"),
+    ];
+    let portable = Portable {
+        arguments: Vec::new(),
+        values: Vec::new(),
+    };
+    let object = root.join("object.o");
+    let roots =
+        |names: &[&str]| Retained::Roots(names.iter().map(|name| (*name).to_owned()).collect());
+
+    // `__FILE__` of a registry source: nothing of the checkout is named.
+    let source = cargo_home.join("registry/src/index/aws-lc-sys-0.47.0/crypto/bcm.c");
+    std::fs::write(&object, source.to_str().unwrap()).unwrap();
+    let retained = portable.retained(&object, &mappings);
+    assert_eq!(retained, roots(&["cargo_home"]));
+    assert!(!retained.is_clean());
+    assert!(!retained.names_the_checkout());
+    assert_eq!(retained.bound_roots(), Some(vec!["cargo_home".to_owned()]));
+
+    // A target directory inside the checkout names both.
+    std::fs::write(&object, target.join("out/generated.c").to_str().unwrap()).unwrap();
+    let retained = portable.retained(&object, &mappings);
+    assert_eq!(retained, roots(&["target", "workspace"]));
+    assert!(retained.names_the_checkout());
+
+    std::fs::write(&object, b"no retained path").unwrap();
+    let retained = portable.retained(&object, &mappings);
+    assert_eq!(retained, roots(&[]));
+    assert!(retained.is_clean());
+    assert_eq!(retained.bound_roots(), None);
+
+    // An output that was not read, or a path under no root, binds everything.
+    let absent = portable.retained(&root.join("absent.o"), &mappings);
+    assert_eq!(absent, Retained::Unknown);
+    assert!(!absent.is_clean());
+    assert!(absent.names_the_checkout());
+    assert_eq!(absent.bound_roots(), None);
+    let elsewhere = root.join("elsewhere");
+    std::fs::write(&object, elsewhere.join("a.c").to_str().unwrap()).unwrap();
+    let unmapped = Portable {
+        arguments: Vec::new(),
+        values: vec![elsewhere.to_str().unwrap().to_owned()],
+    };
+    assert_eq!(unmapped.retained(&object, &mappings), Retained::Unknown);
+}
+
+/// A directory the compiler was given through a link is named by that
+/// spelling, and belongs to the root the link resolves under.
+#[cfg(unix)]
+#[test]
+fn output_scan_ties_an_aliased_directory_to_its_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let workspace = root.join("checkout");
+    std::fs::create_dir_all(workspace.join("out")).unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(workspace.join("out"), &alias).unwrap();
+    let object = root.join("object.o");
+    std::fs::write(&object, alias.join("generated.c").to_str().unwrap()).unwrap();
+    let portable = Portable {
+        arguments: Vec::new(),
+        values: vec![alias.to_str().unwrap().to_owned()],
+    };
+    assert_eq!(
+        portable.retained(&object, &[PathMapping::new(&workspace, "workspace")]),
+        Retained::Roots(BTreeSet::from(["workspace".to_owned()]))
+    );
+}
+
+/// A record an earlier release wrote is read from where that release filed it.
+#[test]
+fn earlier_predictions_are_filed_apart_from_this_release() {
+    let invocation = CacheDigest::blake3(b"invocation");
+    let earlier = versioned_invocation(EARLIER_PREDICTION_ADAPTER, &invocation);
+    assert_ne!(prediction_invocation(&invocation), earlier);
+    assert_eq!(
+        earlier,
+        CacheDigest::blake3(format!("cc-path-binding-v3\0{}", invocation.hash).as_bytes())
+    );
 }
 
 /// Canonical Windows roots must match the non-verbatim strings compilers emit.
@@ -429,12 +531,12 @@ fn output_scan_matches_plain_windows_drive_and_unc_paths() {
         for spelling in [ordinary.to_owned(), ordinary.replace('\\', "/")] {
             std::fs::write(&object, format!("{spelling}/generated.c")).unwrap();
             assert!(
-                !portable.outputs_are_clean(&object, &[]),
+                !portable.retained(&object, &[]).is_clean(),
                 "{root}: {spelling}"
             );
         }
         std::fs::write(&object, b"no retained path").unwrap();
-        assert!(portable.outputs_are_clean(&object, &[]));
+        assert!(portable.retained(&object, &[]).is_clean());
     }
 }
 
@@ -453,7 +555,11 @@ fn output_scan_matches_logical_macos_mapping_roots() {
             arguments: Vec::new(),
             values: Vec::new(),
         };
-        assert!(!portable.outputs_are_clean(&object, &[PathMapping::new(&physical, "target")]));
+        assert!(
+            !portable
+                .retained(&object, &[PathMapping::new(&physical, "target")])
+                .is_clean()
+        );
     }
 }
 

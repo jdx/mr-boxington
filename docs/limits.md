@@ -364,11 +364,14 @@ passes the compiler `-fdebug-prefix-map` for that directory, so the object
 records the same placeholder the key does and two target directories produce
 the same bytes.
 
-An object that still embeds a checkout or target path is stored under a
-checkout-specific key by default. `mbx settings set cc_store_path_specific
-false` (or `MBX_CC_STORE_PATH_SPECIFIC=0`) skips storing those objects; existing
-entries remain readable. Windows debug information can also record the object
-output path.
+An object that still embeds a path is stored under a key tied to the roots it
+names. One that names only a path outside the checkout, such as a registry
+source through `__FILE__`, is shared by every checkout with the same Cargo home.
+One that names the checkout or its target directory is reused only there.
+`mbx settings set cc_store_path_specific false` (or
+`MBX_CC_STORE_PATH_SPECIFIC=0`) skips storing those checkout-specific objects;
+existing entries remain readable. Windows debug information can also record the
+object output path.
 
 These path differences can affect debugging and byte-for-byte comparisons.
 `MBX_VERIFY=1` reports them as divergences, but a divergence alone does not
