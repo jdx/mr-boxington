@@ -93,9 +93,9 @@ With this off, `mbx exec` runs its command uncached. This may also be set in wor
 - **Default:** `true`
 - **Set with:** `MBX_CC_STORE_PATH_SPECIFIC`
 
-Store C objects that embed absolute paths under checkout-specific keys.
+Store C objects that embed a path of the checkout under checkout-specific keys.
 
-Disable for disposable worktrees to avoid storing objects that cannot be reused at another path. Existing entries may still be restored.
+Disable for disposable worktrees to avoid storing objects that cannot be reused at another path. Existing entries may still be restored. Objects that embed only paths outside the checkout, such as a registry source, are stored either way: other checkouts reuse them.
 
 ### `compiler_warm`
 

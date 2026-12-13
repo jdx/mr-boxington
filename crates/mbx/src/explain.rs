@@ -318,13 +318,25 @@ fn display_last(session: &RecordedSession, baselines: &Baselines) {
             found = true;
         }
         crate::session::note(&format!("\n{crate_name}"));
-        if diagnostic.is_some_and(|value| value.components.contains_key("path-specific C object")) {
-            crate::session::note(
-                "  this C object embeds absolute paths and is cached only for the same paths; a new checkout cannot reuse another checkout's entry",
-            );
-            crate::session::note(
-                "  `mbx settings set cc_store_path_specific false` (or MBX_CC_STORE_PATH_SPECIFIC=0) skips storing these objects in disposable worktrees; existing entries remain readable",
-            );
+        if let Some(value) = diagnostic
+            && value.components.contains_key("path-specific C object")
+        {
+            let roots = value
+                .components
+                .keys()
+                .filter_map(|name| name.strip_prefix(RETAINED_ROOT_COMPONENT))
+                .collect::<Vec<_>>();
+            crate::session::note(&path_specific_note(roots.iter().copied()));
+            // The setting skips only objects no other checkout can reuse.
+            if roots.is_empty()
+                || roots
+                    .iter()
+                    .any(|root| crate::cc::CHECKOUT_ROOTS.contains(root))
+            {
+                crate::session::note(
+                    "  `mbx settings set cc_store_path_specific false` (or MBX_CC_STORE_PATH_SPECIFIC=0) skips storing these objects in disposable worktrees; existing entries remain readable",
+                );
+            }
             continue;
         }
         let previous = previous_recording(baselines, crate_name, diagnostic);
@@ -563,6 +575,22 @@ fn checkout_hint(previous: &ActionDiagnostic, current: &ActionDiagnostic) -> Vec
 }
 
 /// Render names as a reader would say them out loud.
+/// Prefix of the diagnostic components that name the roots a path-specific C
+/// object retains, one component per root.
+pub(crate) const RETAINED_ROOT_COMPONENT: &str = "path-specific root: ";
+
+/// Why a C object that embeds absolute paths missed, and where it can hit.
+fn path_specific_note<'a>(roots: impl Iterator<Item = &'a str>) -> String {
+    let roots = roots.map(|root| format!("${{{root}}}")).collect::<Vec<_>>();
+    if roots.is_empty() {
+        return "  this C object embeds absolute paths and is cached only for the same paths; a new checkout cannot reuse another checkout's entry".into();
+    }
+    format!(
+        "  this C object embeds absolute paths under {}; it is reused only where those are the same paths",
+        join_names(&roots)
+    )
+}
+
 pub(crate) fn join_names(names: &[String]) -> String {
     match names {
         [] => String::new(),
@@ -823,6 +851,18 @@ pub(crate) fn guidance(kind: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_specific_miss_names_the_roots_the_object_retains() {
+        let note = path_specific_note(["cargo_home", "home"].into_iter());
+        assert!(
+            note.contains("under ${cargo_home} and ${home}; it is reused only where"),
+            "{note}"
+        );
+        // A record that does not say which roots keeps the earlier wording.
+        let note = path_specific_note(std::iter::empty());
+        assert!(note.contains("a new checkout cannot reuse"), "{note}");
+    }
 
     #[test]
     fn groups_repeated_details_by_stable_kind() {

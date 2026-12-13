@@ -366,10 +366,12 @@ pub(crate) struct RawConfig {
     /// set in workspace `.mbx.toml`; the environment variable wins.
     #[usage(env = "MBX_CC", default = true)]
     cc: bool,
-    /// Store C objects that embed absolute paths under checkout-specific keys.
+    /// Store C objects that embed a path of the checkout under checkout-specific keys.
     ///
     /// Disable for disposable worktrees to avoid storing objects that cannot be
-    /// reused at another path. Existing entries may still be restored.
+    /// reused at another path. Existing entries may still be restored. Objects
+    /// that embed only paths outside the checkout, such as a registry source,
+    /// are stored either way: other checkouts reuse them.
     #[usage(env = "MBX_CC_STORE_PATH_SPECIFIC", default = true)]
     cc_store_path_specific: bool,
     /// Set `ZERO_AR_DATE` for build scripts so native archives omit a timestamp.
