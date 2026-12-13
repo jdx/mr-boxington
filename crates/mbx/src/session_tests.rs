@@ -488,6 +488,47 @@ async fn a_session_with_no_shim_connection_does_not_load_a_manifest() {
     assert_eq!(session.finish().await.unwrap().predictions_loaded, 0);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finishing_waits_for_the_manifest_load_that_is_running() {
+    let cache = tempfile::tempdir().unwrap();
+    let session_dir = tempfile::tempdir().unwrap();
+    let config = test_config(cache.path());
+    let session = CacheSession::start(session_dir.path(), &config)
+        .await
+        .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    session
+        .begin(
+            workspace.path(),
+            &workspace.path().join("target"),
+            &["build".to_string()],
+            &mut BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    // Stand in for the load `begin` started with one that says when it is
+    // running, then stays inside one poll, where cancelling cannot take effect.
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let load = tokio::spawn(async move {
+        started.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    let begun = session.manifest_load.lock().unwrap().replace(load);
+    begun
+        .expect("begin keeps the load it starts")
+        .await
+        .unwrap();
+    running.await.unwrap();
+
+    let mut finish = std::pin::pin!(session.finish());
+    let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut finish).await;
+    assert!(early.is_err(), "the session finished under a running load");
+
+    release.send(()).unwrap();
+    finish.await.unwrap();
+}
+
 #[test]
 fn nested_sessions_unwrap_the_outer_rustdoc_shim() {
     let values = BTreeMap::from([
