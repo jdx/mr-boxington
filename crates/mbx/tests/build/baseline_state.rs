@@ -9,7 +9,21 @@ use super::shared_state::{
 use super::*;
 
 /// What a local build sets when it says nothing about incremental state.
-const LOCAL: [(&str, &str); 1] = [SHAREABLE_PROGRAMS];
+const LOCAL: [(&str, &str); 0] = [];
+
+/// Every build here is of one profile whose programs checkouts can share:
+/// these tests restore a whole workspace into another checkout and count the
+/// units, the binary among them.
+fn build_with(
+    project: &Path,
+    store: &Path,
+    report: &Path,
+    settings: &[(&str, &str)],
+) -> (serde_json::Value, String) {
+    let mut settings = settings.to_vec();
+    settings.push(SHAREABLE_PROGRAMS);
+    super::build_with(project, store, report, &settings)
+}
 
 /// Learned reuse as it was before the baseline: nothing compiled with state
 /// is stored.
