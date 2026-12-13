@@ -1659,13 +1659,12 @@ fn flight_at_inner(
             .limit
             .unwrap_or_else(|| duration_wait_limit(previous_duration));
         drop(previous);
-        warning(&format!(
-            "waiting (0m00s) for another build compiling {label} with the same arguments{}; this build will reuse its result if it matches, or compile when it finishes",
-            flight_owner_status(&path, previous_duration),
+        crate::session::report_shim_flight_join_debug(&format!(
+            "waiting for flight {adapter}-{invocation}"
         ));
         on_wait();
         let mut delay = POLL_INITIAL;
-        let mut last_notice = Duration::ZERO;
+        let mut last_notice: Option<Duration> = None;
         loop {
             let elapsed = started.elapsed();
             if elapsed >= limit {
@@ -1678,13 +1677,18 @@ fn flight_at_inner(
             if lock.try_lock()? {
                 break;
             }
-            if elapsed.saturating_sub(last_notice) >= policy.notice {
+            if elapsed.saturating_sub(last_notice.unwrap_or_default()) >= policy.notice {
                 warning(&format!(
-                    "still waiting ({}) for another build compiling {label} with the same arguments{}; this build will reuse its result if it matches, or compile when it finishes",
+                    "{} ({}) for another build compiling {label} with the same arguments{}; this build will reuse its result if it matches, or compile when it finishes",
+                    if last_notice.is_none() {
+                        "waiting"
+                    } else {
+                        "still waiting"
+                    },
                     wait_time(elapsed),
                     flight_owner_status(&path, previous_duration),
                 ));
-                last_notice = elapsed;
+                last_notice = Some(elapsed);
             }
             std::thread::sleep(
                 jittered(delay)
@@ -2392,8 +2396,12 @@ impl Pool {
             // The gate stops applying at its deadline so a machine that stays
             // short of memory delays this compilation rather than starving it.
             let gate = predicted.filter(|_| started.elapsed() < GATE_DEADLINE);
-            state.feedback_due = last_notice
-                .is_none_or(|last| started.elapsed().saturating_sub(last) >= SLOW_WAIT_NOTICE);
+            // Queueing is routine when a build has more jobs than cores, so
+            // say nothing until the wait is long enough to look like a hang.
+            state.feedback_due = started
+                .elapsed()
+                .saturating_sub(last_notice.unwrap_or_default())
+                >= SLOW_WAIT_NOTICE;
             match self.try_admit_state(resources, weight, gate, &mut state, Some(demand)) {
                 Ok(Some(permit)) => {
                     demand.observation.set(Some(accuracy::Admission {
