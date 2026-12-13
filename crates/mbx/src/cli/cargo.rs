@@ -671,6 +671,12 @@ fn cargo_with_settings_bypass_log_and_roots(
             )
             .await;
         route_primary_fix_units_through_the_shim(&expanded, &mut environment);
+        // The session has recorded a `--config` workspace wrapper. Cargo adds
+        // it from its own arguments, and exporting it here would also wrap the
+        // builds that tests and build scripts start.
+        if wrapper_config.workspace_from_cli {
+            environment.remove("RUSTC_WORKSPACE_WRAPPER");
+        }
         // Clear inherited selections, including when this build uses the system linker.
         environment.insert(session::MANAGED_LINKER_ENV.into(), String::new());
         environment.insert(session::MANAGED_TARGET_LINKERS_ENV.into(), String::new());
