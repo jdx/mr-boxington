@@ -128,9 +128,20 @@ discovery for the package they name. This alias recovery supports:
 Alias expansion follows Cargo's order: mbx expands the first alias from Cargo's
 file and environment configuration before applying command-line `--config`
 overrides. A CLI override cannot supply or replace that first alias. mbx keeps
-those options for Cargo to apply to the expanded command. If a command-line
-wrapper override cannot be resolved safely, mbx runs Cargo with the original
-invocation and caller environment, without an mbx cache session.
+those options for Cargo to apply to the expanded command.
+
+A wrapper named with `--config KEY=VALUE` keeps the build managed, as one from
+a configuration file or `CARGO_BUILD_*` does. For example, this lints and
+builds tests in one cached pass:
+
+```sh
+cargo test --all-targets --config 'build.rustc-workspace-wrapper="clippy-driver"'
+```
+
+If a command-line wrapper override cannot be resolved safely, mbx runs Cargo
+with the original invocation and caller environment, without an mbx cache
+session. That is the case when a file passed to `--config` sets
+`build.rustc-wrapper` or `build.rustc-workspace-wrapper`.
 
 Alias recovery still does not support configuration `include` files, directory
 changes such as `-C`, or unstable Cargo options (`-Z`).

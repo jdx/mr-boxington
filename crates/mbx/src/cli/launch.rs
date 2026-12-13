@@ -230,7 +230,8 @@ pub(super) struct ConfiguredWrappers {
 /// model; the caller should launch Cargo with its original arguments and
 /// environment. Cargo's `--config` overrides are intentionally inspected only
 /// for these keys. Other command-line configuration remains in the cached
-/// path.
+/// path. A wrapper that `--config KEY=VALUE` names is resolved as Cargo
+/// resolves it; one that a `--config` file names is not.
 pub(super) fn configured_wrappers(
     cwd: &Path,
     arguments: &[String],
@@ -245,9 +246,11 @@ pub(super) fn configured_wrappers(
     let rustc_needed = !rustc_masked;
     let workspace_needed = !workspace_masked;
 
-    if cli_config_changes_wrappers(arguments, cwd, rustc_needed, workspace_needed) {
-        return None;
-    }
+    // The command line outranks the files and `CARGO_BUILD_*`, so a wrapper it
+    // settles is not asked of them.
+    let cli = cli_config_wrappers(arguments, cwd, rustc_needed, workspace_needed)?;
+    let rustc_needed = rustc_needed && cli.rustc.is_none();
+    let workspace_needed = workspace_needed && cli.workspace.is_none();
 
     let cargo_home = cargo_home(cwd, &environment);
     let root = config_root(cwd, arguments, cargo_home.as_deref());
@@ -258,7 +261,10 @@ pub(super) fn configured_wrappers(
     }
 
     if !rustc_needed && !workspace_needed {
-        return Some(ConfiguredWrappers::default());
+        return Some(ConfiguredWrappers {
+            rustc: cli.rustc.flatten(),
+            workspace: cli.workspace.flatten(),
+        });
     }
 
     let options = cargo_config2::ResolveOptions::default()
@@ -281,8 +287,16 @@ pub(super) fn configured_wrappers(
         Some(_) => None,
     };
     Some(ConfiguredWrappers {
-        rustc: if rustc_needed { rustc } else { None },
-        workspace: if workspace_needed { workspace } else { None },
+        rustc: if rustc_needed {
+            rustc
+        } else {
+            cli.rustc.flatten()
+        },
+        workspace: if workspace_needed {
+            workspace
+        } else {
+            cli.workspace.flatten()
+        },
     })
 }
 
@@ -417,19 +431,35 @@ fn config_file_is_supported(path: &Path, depth: usize) -> bool {
     })
 }
 
-fn cli_config_changes_wrappers(
+/// The wrappers `--config KEY=VALUE` settles. For each, `None` leaves it to
+/// the files and the environment, and `Some(None)` is Cargo's empty string: no
+/// wrapper, whatever they say.
+#[derive(Debug, Default, PartialEq)]
+struct CliWrappers {
+    rustc: Option<Option<String>>,
+    workspace: Option<Option<String>>,
+}
+
+/// Read the wrappers the command line names, for the keys still `needed`.
+///
+/// Cargo merges `--config` arguments in order, so the last one to name a key
+/// decides it. `None` means one of them changes a needed wrapper in a way this
+/// does not model: through a file, an `include`, or a value Cargo will refuse.
+fn cli_config_wrappers(
     arguments: &[String],
     cwd: &Path,
     rustc_needed: bool,
     workspace_needed: bool,
-) -> bool {
+) -> Option<CliWrappers> {
+    let any_needed = rustc_needed || workspace_needed;
+    let mut wrappers = CliWrappers::default();
     let mut arguments = arguments
         .iter()
         .take_while(|argument| argument.as_str() != "--");
     while let Some(argument) = arguments.next() {
         let value = if argument == "--config" {
             let Some(value) = arguments.next() else {
-                return rustc_needed || workspace_needed;
+                return (!any_needed).then_some(wrappers);
             };
             value.as_str()
         } else if let Some(value) = argument.strip_prefix("--config=") {
@@ -438,18 +468,39 @@ fn cli_config_changes_wrappers(
             continue;
         };
 
-        let affected = if let Some((key, value)) = value.split_once('=') {
+        if let Some((key, value)) = value.split_once('=') {
             let source = format!("{key} = {value}");
-            match toml::from_str::<toml::Value>(&source) {
-                // An included file can set either wrapper, as for a configuration file.
-                Ok(config) if config.get("include").is_some() => {
-                    return rustc_needed || workspace_needed;
+            let config = match toml::from_str::<toml::Value>(&source) {
+                Ok(config) => config,
+                Err(_) => {
+                    if (rustc_needed && key_is_wrapper(key, "rustc-wrapper"))
+                        || (workspace_needed && key_is_wrapper(key, "rustc-workspace-wrapper"))
+                    {
+                        return None;
+                    }
+                    continue;
                 }
-                Ok(config) => config_wrapper_keys(&config),
-                Err(_) => (
-                    rustc_needed && key_is_wrapper(key, "rustc-wrapper"),
-                    workspace_needed && key_is_wrapper(key, "rustc-workspace-wrapper"),
+            };
+            // An included file can set either wrapper, as for a configuration file.
+            if config.get("include").is_some() && any_needed {
+                return None;
+            }
+            // Cargo refuses an inline table here; leave it the refusing.
+            let dotted = !value.trim_start().starts_with('{');
+            let build = config.get("build").and_then(toml::Value::as_table);
+            for (name, needed, wrapper) in [
+                ("rustc-wrapper", rustc_needed, &mut wrappers.rustc),
+                (
+                    "rustc-workspace-wrapper",
+                    workspace_needed,
+                    &mut wrappers.workspace,
                 ),
+            ] {
+                let Some(named) = build.and_then(|build| build.get(name)).filter(|_| needed) else {
+                    continue;
+                };
+                let named = named.as_str().filter(|_| dotted)?;
+                *wrapper = Some(cli_wrapper_program(named, cwd)?);
             }
         } else {
             let path = PathBuf::from(value);
@@ -459,21 +510,35 @@ fn cli_config_changes_wrappers(
                 cwd.join(path)
             };
             let Ok(source) = std::fs::read_to_string(path) else {
-                return rustc_needed || workspace_needed;
+                return (!any_needed).then_some(wrappers);
             };
             let Ok(config) = toml::from_str::<toml::Value>(&source) else {
-                return rustc_needed || workspace_needed;
+                return (!any_needed).then_some(wrappers);
             };
-            if config.get("include").is_some() && (rustc_needed || workspace_needed) {
-                return true;
+            if config.get("include").is_some() && any_needed {
+                return None;
             }
-            config_wrapper_keys(&config)
-        };
-        if (rustc_needed && affected.0) || (workspace_needed && affected.1) {
-            return true;
+            let affected = config_wrapper_keys(&config);
+            if (rustc_needed && affected.0) || (workspace_needed && affected.1) {
+                return None;
+            }
         }
     }
-    false
+    Some(wrappers)
+}
+
+/// The program a command-line wrapper value names, as Cargo resolves it: a
+/// name without a separator is looked up on `PATH`, any other path is taken
+/// from the directory Cargo runs in, and an empty value is no wrapper.
+fn cli_wrapper_program(value: &str, cwd: &Path) -> Option<Option<String>> {
+    if value.is_empty() {
+        return Some(None);
+    }
+    let is_path = value.contains('/') || (cfg!(windows) && value.contains('\\'));
+    if !is_path {
+        return Some(Some(value.to_owned()));
+    }
+    wrapper_path_to_string(cwd.join(value)).map(Some)
 }
 
 fn key_is_wrapper(key: &str, wrapper: &str) -> bool {
@@ -949,6 +1014,235 @@ mod tests {
             );
             println!("configured-wrapper child {mode} output:\n{transcript}");
         }
+    }
+
+    fn cli_wrappers(cwd: &Path, arguments: &[&str]) -> Option<CliWrappers> {
+        let arguments = arguments
+            .iter()
+            .map(|argument| (*argument).to_owned())
+            .collect::<Vec<_>>();
+        cli_config_wrappers(&arguments, cwd, true, true)
+    }
+
+    #[test]
+    fn command_line_values_settle_the_wrappers_they_name() {
+        let cwd = tempfile::tempdir().unwrap();
+        let cwd = cwd.path();
+        let settled = |rustc: Option<Option<&str>>, workspace: Option<Option<&str>>| {
+            Some(CliWrappers {
+                rustc: rustc.map(|wrapper| wrapper.map(str::to_owned)),
+                workspace: workspace.map(|wrapper| wrapper.map(str::to_owned)),
+            })
+        };
+        let under_cwd = |path: &str| cwd.join(path).to_str().unwrap().to_owned();
+
+        assert_eq!(cli_wrappers(cwd, &["check"]), settled(None, None));
+        // A name without a separator is for `PATH`, in either spelling.
+        for arguments in [
+            &[
+                "--config",
+                "build.rustc-workspace-wrapper=\"clippy-driver\"",
+            ][..],
+            &["--config=build.rustc-workspace-wrapper='clippy-driver'"][..],
+            &[
+                "--config",
+                " build . 'rustc-workspace-wrapper' = 'clippy-driver' ",
+            ][..],
+        ] {
+            assert_eq!(
+                cli_wrappers(cwd, arguments),
+                settled(None, Some(Some("clippy-driver"))),
+                "{arguments:?}"
+            );
+        }
+        // Any other path is taken from where Cargo runs.
+        assert_eq!(
+            cli_wrappers(cwd, &["--config", "build.rustc-wrapper='tools/wrap'"]),
+            settled(Some(Some(&under_cwd("tools/wrap"))), None)
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            cli_wrappers(cwd, &["--config", "build.rustc-wrapper='/opt/wrap'"]),
+            settled(Some(Some("/opt/wrap")), None)
+        );
+        // The last argument to name a key decides it, and an empty value is
+        // no wrapper at all rather than a wrapper left to the files.
+        assert_eq!(
+            cli_wrappers(
+                cwd,
+                &[
+                    "--config",
+                    "build.rustc-workspace-wrapper='first'",
+                    "--config",
+                    "build.rustc-wrapper='primary'",
+                    "--config",
+                    "build.rustc-workspace-wrapper=''",
+                ]
+            ),
+            settled(Some(Some("primary")), Some(None))
+        );
+        // Other keys, and anything after `--`, are not this resolver's.
+        assert_eq!(
+            cli_wrappers(
+                cwd,
+                &[
+                    "--config",
+                    "term.quiet=true",
+                    "--",
+                    "--config",
+                    "build.rustc-wrapper='w'"
+                ]
+            ),
+            settled(None, None)
+        );
+    }
+
+    #[test]
+    fn command_line_wrappers_cargo_reads_another_way_are_left_to_cargo() {
+        let cwd = tempfile::tempdir().unwrap();
+        let cwd = cwd.path();
+        std::fs::write(cwd.join("wrapper.toml"), "[build]\nrustc-wrapper = 'w'\n").unwrap();
+        std::fs::write(cwd.join("plain.toml"), "[term]\nquiet = true\n").unwrap();
+        std::fs::write(cwd.join("include.toml"), "include = 'plain.toml'\n").unwrap();
+        for arguments in [
+            // A file is merged in order with the values, and its paths are
+            // resolved from elsewhere.
+            &["--config", "wrapper.toml"][..],
+            &[
+                "--config",
+                "build.rustc-wrapper='w'",
+                "--config",
+                "wrapper.toml",
+            ][..],
+            &["--config", "include.toml"][..],
+            &["--config", "missing.toml"][..],
+            &["--config", "include='plain.toml'"][..],
+            // Cargo refuses these; it should be the one to say so.
+            &["--config", "build.rustc-wrapper=1"][..],
+            &["--config", "build={rustc-wrapper='w'}"][..],
+            &["--config", "build.rustc-wrapper=unquoted"][..],
+            &["--config"][..],
+        ] {
+            assert_eq!(cli_wrappers(cwd, arguments), None, "{arguments:?}");
+        }
+        // A file that leaves the wrappers alone does not hide a value's.
+        assert_eq!(
+            cli_wrappers(
+                cwd,
+                &[
+                    "--config",
+                    "plain.toml",
+                    "--config",
+                    "build.rustc-workspace-wrapper='w'"
+                ]
+            ),
+            Some(CliWrappers {
+                rustc: None,
+                workspace: Some(Some("w".into())),
+            })
+        );
+        // A key the environment already decides is not asked about.
+        let arguments = ["--config".to_owned(), "wrapper.toml".to_owned()];
+        assert_eq!(
+            cli_config_wrappers(&arguments, cwd, false, true),
+            Some(CliWrappers::default())
+        );
+    }
+
+    /// Cargo's order: the command line, then `CARGO_BUILD_*`, then the files.
+    /// The resolver reads the process environment, where a build under mbx
+    /// has wrappers of its own, so the checks run in a child with a clean one.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_line_wrapper_outranks_the_files_and_the_environment() {
+        const CHILD: &str = "MBX_TEST_CLI_WRAPPER_ORDER_CHILD";
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let root = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cli::launch::tests::a_command_line_wrapper_outranks_the_files_and_the_environment",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env(CHILD, root.path())
+                .output()
+                .unwrap();
+            let transcript = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "{transcript}");
+            assert!(transcript.contains("1 passed; 0 failed"), "{transcript}");
+            return;
+        };
+        let project = root.join("project");
+        let home = root.join("home");
+        std::fs::create_dir_all(project.join(".cargo")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            project.join(".cargo/config.toml"),
+            "[build]\nrustc-wrapper = '/file/primary'\nrustc-workspace-wrapper = '/file/workspace'\n",
+        )
+        .unwrap();
+        let resolve = |arguments: &[&str], variables: &[(&str, &str)]| {
+            let arguments = arguments
+                .iter()
+                .map(|argument| (*argument).to_owned())
+                .collect::<Vec<_>>();
+            let mut environment = BTreeMap::from([
+                ("CARGO_HOME".to_owned(), home.to_str().unwrap().to_owned()),
+                ("HOME".to_owned(), home.to_str().unwrap().to_owned()),
+            ]);
+            for (name, value) in variables {
+                environment.insert((*name).to_owned(), (*value).to_owned());
+            }
+            let wrappers = configured_wrappers(&project, &arguments, &environment).unwrap();
+            (wrappers.rustc, wrappers.workspace)
+        };
+        let some = |value: &str| Some(value.to_owned());
+        let cli = ["--config", "build.rustc-workspace-wrapper='clippy-driver'"];
+
+        assert_eq!(
+            resolve(&[], &[]),
+            (some("/file/primary"), some("/file/workspace"))
+        );
+        // The other wrapper still comes from the file.
+        assert_eq!(
+            resolve(&cli, &[]),
+            (some("/file/primary"), some("clippy-driver"))
+        );
+        assert_eq!(
+            resolve(
+                &cli,
+                &[("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "/env/workspace")]
+            ),
+            (some("/file/primary"), some("clippy-driver"))
+        );
+        // The dedicated variable outranks all three, and Cargo applies it.
+        assert_eq!(
+            resolve(&cli, &[("RUSTC_WORKSPACE_WRAPPER", "/raw/workspace")]),
+            (some("/file/primary"), None)
+        );
+        // An empty value cancels the file's wrapper.
+        assert_eq!(
+            resolve(&["--config", "build.rustc-workspace-wrapper=''"], &[]),
+            (some("/file/primary"), None)
+        );
+        assert_eq!(
+            resolve(
+                &[
+                    "--config",
+                    "build.rustc-wrapper=''",
+                    "--config",
+                    "build.rustc-workspace-wrapper='bin/w'"
+                ],
+                &[]
+            ),
+            (None, some(project.join("bin/w").to_str().unwrap()))
+        );
     }
 
     #[test]

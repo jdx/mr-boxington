@@ -1211,3 +1211,159 @@ fn modeled_clippy_driver_from_config_and_environment_keeps_cache_hits() {
         "the env and config forms of the same clippy-driver did not share the cached compile: {env_stats}"
     );
 }
+
+fn workspace_wrapper_config_value(path: &Path) -> OsString {
+    OsString::from(format!(
+        "build.rustc-workspace-wrapper='{}'",
+        path.display()
+    ))
+}
+
+/// `--config build.rustc-workspace-wrapper=...` is the same wrapper as the
+/// file and environment forms, so a build that names clippy-driver that way
+/// runs in a session and shares their cached compile.
+#[test]
+fn modeled_clippy_driver_from_the_command_line_keeps_cache_hits() {
+    let _build_lock = build_lock();
+    let Some(driver) = clippy_driver() else {
+        eprintln!("clippy-driver is unavailable; skipping the wrapper parity check");
+        return;
+    };
+    let fixture = Fixture::new();
+    let shared_cache = fixture.root.join("shared-clippy-cache");
+    let arguments = ["--config".into(), workspace_wrapper_config_value(&driver)];
+    let lints = |output: &Output| {
+        String::from_utf8_lossy(&output.stderr).contains("clippy::bool_comparison")
+    };
+
+    let cargo = fixture.build(false, "clippy-cli-cargo", &arguments, &[], None);
+    assert!(
+        cargo.status.success() && lints(&cargo),
+        "Cargo control did not run clippy-driver: {}",
+        String::from_utf8_lossy(&cargo.stderr)
+    );
+
+    let mut hits = Vec::new();
+    for (name, arguments, environment) in [
+        ("clippy-cli-mbx", &arguments[..], &[][..]),
+        ("clippy-cli-again-mbx", &arguments[..], &[][..]),
+        (
+            "clippy-cli-env-mbx",
+            &[][..],
+            &[("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", driver.as_os_str())][..],
+        ),
+    ] {
+        let target = fixture.root.join(format!("target-{name}"));
+        let mbx = fixture.build_with_cache_at_target(
+            true,
+            name,
+            arguments,
+            environment,
+            BuildPaths {
+                workspace_wrapper: None,
+                shared_cache: Some(&shared_cache),
+                target_dir: &target,
+            },
+        );
+        assert!(
+            mbx.status.success() && lints(&mbx),
+            "{name} did not run or restore clippy-driver output: {}",
+            String::from_utf8_lossy(&mbx.stderr)
+        );
+        let stats: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(fixture.root.join(format!("stats-{name}.json")))
+                .unwrap_or_else(|error| panic!("{name} ran without a cache session: {error}")),
+        )
+        .unwrap();
+        if hits.is_empty() {
+            assert!(
+                stats["stored_bytes"].as_u64().unwrap_or(0) > 0,
+                "the clippy-driver compile was not cached: {stats}"
+            );
+        }
+        hits.push(stats["hits"].as_u64().unwrap_or(0));
+    }
+    assert_eq!(hits[0], 0, "{hits:?}");
+    assert!(
+        hits[1] > 0 && hits[2] > 0,
+        "the command-line and environment forms of one clippy-driver did not share the cached compile: {hits:?}"
+    );
+}
+
+/// A workspace wrapper mbx cannot key still does its work, and the build
+/// around it keeps its session.
+#[test]
+fn cli_workspace_wrapper_keeps_its_effect_and_the_session() {
+    let _build_lock = build_lock();
+    let fixture = Fixture::new();
+    let file = fixture.wrapper("workspace-a", "mbx_workspace_a");
+    let cli = fixture.wrapper("workspace-b", "mbx_workspace_b");
+    // The command line outranks the project's file.
+    fixture.write_project_config(&Fixture::config(None, Some(&file)));
+    let arguments = ["--config".into(), workspace_wrapper_config_value(&cli)];
+
+    let cargo = fixture.build(false, "cli-workspace-cargo", &arguments, &[], None);
+    assert!(
+        cargo.status.success(),
+        "Cargo pure failed: {}",
+        String::from_utf8_lossy(&cargo.stderr)
+    );
+    assert!(
+        fixture.wrapper_compiled("workspace-b"),
+        "{}",
+        fixture.wrapper_log()
+    );
+    assert!(
+        !fixture.wrapper_compiled("workspace-a"),
+        "{}",
+        fixture.wrapper_log()
+    );
+    assert_eq!(fixture.binary_output("cli-workspace-cargo"), "workspace-b");
+
+    fixture.clear_wrapper_log();
+    let mbx = fixture.build(true, "cli-workspace-mbx", &arguments, &[], None);
+    assert!(
+        mbx.status.success(),
+        "mbx failed: {}",
+        String::from_utf8_lossy(&mbx.stderr)
+    );
+    let log = fixture.wrapper_log();
+    assert!(fixture.wrapper_compiled("workspace-b"), "{log}");
+    assert!(!fixture.wrapper_compiled("workspace-a"), "{log}");
+    assert_eq!(fixture.binary_output("cli-workspace-mbx"), "workspace-b");
+    let stats: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture.root.join("stats-cli-workspace-mbx.json"))
+            .expect("the build ran without a cache session"),
+    )
+    .unwrap();
+    assert_eq!(
+        stats["hits"].as_u64(),
+        Some(0),
+        "an external workspace wrapper must not reuse a cached compile: {stats}"
+    );
+
+    // An empty value on the command line cancels the file's wrapper.
+    fixture.clear_wrapper_log();
+    let cancel = [
+        "--config".into(),
+        OsString::from("build.rustc-workspace-wrapper=''"),
+    ];
+    let mbx = fixture.build(true, "cli-workspace-none-mbx", &cancel, &[], None);
+    assert!(
+        mbx.status.success(),
+        "mbx failed: {}",
+        String::from_utf8_lossy(&mbx.stderr)
+    );
+    assert!(
+        !fixture.wrapper_compiled("workspace-a"),
+        "{}",
+        fixture.wrapper_log()
+    );
+    assert!(fixture.binary_output("cli-workspace-none-mbx").is_empty());
+    assert!(
+        fixture
+            .root
+            .join("stats-cli-workspace-none-mbx.json")
+            .exists()
+    );
+}
