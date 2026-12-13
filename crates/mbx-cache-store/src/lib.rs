@@ -2280,6 +2280,10 @@ pub struct FreeSpaceOutcome {
     /// Whether the sweep kept objects because it could not probe the lease,
     /// rather than because another process was known to hold it.
     pub export_lock_probe_failed: bool,
+    /// Whether the sweep kept every object because a result an export group
+    /// recorded within [`PENDING_EXPORT_GRACE`] exists but could not be read,
+    /// so the objects it needs could not be told from the rest.
+    pub export_result_unreadable: bool,
 }
 
 /// Collect to free disk space, not to meet the store's own budget.
@@ -2381,6 +2385,7 @@ fn collect(
     let mut kept_export_bytes = 0;
     let export_run_active = matches!(runs, ExportRuns::Active);
     let export_lock_probe_failed = matches!(runs, ExportRuns::ProbeFailed);
+    let mut export_result_unreadable = false;
 
     // Prune before deciding what is rooted, so a checkout deleted since the
     // last sweep stops protecting its artifacts during this one.
@@ -2428,15 +2433,33 @@ fn collect(
         // more than everything else holds would still take it. The closures
         // a group recorded recently are not candidates at all.
         if !recent.is_empty() {
-            let held = rooted_action_objects(store, recent);
-            objects.retain(|entry| {
-                let keep = held.contains(&entry.path);
-                if keep {
-                    kept_export_objects += 1;
-                    kept_export_bytes += entry.size;
-                }
-                !keep
+            let mut unreadable = None;
+            let held = root_action_objects(store, recent, |action, error| {
+                unreadable.get_or_insert((action.hash.clone(), error));
             });
+            if let Some((action, error)) = unreadable {
+                // The record is there but this read failed: on Windows a
+                // build repairing or republishing it holds a mandatory lock.
+                // Its closure is unknown, so skipping it would leave objects
+                // the export needs among the candidates. Nothing goes in this
+                // pass; the next one reads the record again.
+                log::warn!(
+                    "could not read the result of action {action}, which an export group recorded: {error}; keeping every shared cache object in this sweep"
+                );
+                export_result_unreadable = true;
+                kept_export_objects = objects.len() as u64;
+                kept_export_bytes = objects.iter().map(|entry| entry.size).sum();
+                objects.clear();
+            } else {
+                objects.retain(|entry| {
+                    let keep = held.contains(&entry.path);
+                    if keep {
+                        kept_export_objects += 1;
+                        kept_export_bytes += entry.size;
+                    }
+                    !keep
+                });
+            }
         }
         // `false` sorts first, so unrooted objects go before rooted ones and
         // each class goes oldest-first. A store with no records at all roots
@@ -2576,6 +2599,7 @@ fn collect(
         kept_export_bytes,
         export_run_active: export_run_active && kept_export_objects > 0,
         export_lock_probe_failed: export_lock_probe_failed && kept_export_objects > 0,
+        export_result_unreadable,
     })
 }
 
@@ -3563,12 +3587,33 @@ fn rooted_action_objects(
     store: &Path,
     actions: impl IntoIterator<Item = CacheDigest>,
 ) -> HashSet<PathBuf> {
+    // Rooting only ranks objects, so an action whose record cannot be read
+    // roots nothing, the same as one whose record is gone.
+    root_action_objects(store, actions, |_, _| {})
+}
+
+/// [`rooted_action_objects`], telling `unreadable` of each action whose
+/// record exists but could not be read.
+///
+/// Such an action contributes nothing to the returned set though its objects
+/// may well be in the store, so a caller that must not evict them cannot
+/// treat the set as complete.
+fn root_action_objects(
+    store: &Path,
+    actions: impl IntoIterator<Item = CacheDigest>,
+    mut unreadable: impl FnMut(&CacheDigest, std::io::Error),
+) -> HashSet<PathBuf> {
     let cas = LocalCas::new(store);
     let mut rooted = HashSet::new();
     let mut visited = BTreeSet::new();
     for action in actions {
-        let Some(result) = read_action_result(store, &action) else {
-            continue;
+        let result = match try_read_action_result(store, &action) {
+            Ok(Some(result)) => result,
+            Ok(None) => continue,
+            Err(error) => {
+                unreadable(&action, error);
+                continue;
+            }
         };
         root_digest(&cas, &mut rooted, &result.action);
         if let Some(metadata) = &result.metadata {
@@ -3596,11 +3641,26 @@ fn rooted_action_objects(
 }
 
 fn read_action_result(store: &Path, action: &CacheDigest) -> Option<RemoteActionResult> {
-    let path = mbx_cache_core::LocalActionCache::new(store)
-        .path_for(action)
-        .ok()?;
-    let bytes = mbx_cache_core::read_untouched(&path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    try_read_action_result(store, action).ok().flatten()
+}
+
+/// The stored result of `action`: `None` when the store holds no usable
+/// record for it, and an error when a record is there but reading it failed.
+///
+/// A record that does not parse counts as absent. The cache rejects it on
+/// read, so nothing can restore or export it.
+fn try_read_action_result(
+    store: &Path,
+    action: &CacheDigest,
+) -> std::io::Result<Option<RemoteActionResult>> {
+    let Ok(path) = mbx_cache_core::LocalActionCache::new(store).path_for(action) else {
+        return Ok(None);
+    };
+    match mbx_cache_core::read_untouched(&path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn root_tree(

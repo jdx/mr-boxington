@@ -1911,6 +1911,63 @@ fn a_free_space_sweep_keeps_captured_output_used_by_group_export() {
 }
 
 #[test]
+fn a_free_space_sweep_evicts_nothing_when_a_recorded_result_cannot_be_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let (action, output, spare) = pending_export(store, "github-run-42/locked-record");
+    // A record that is there but cannot be read, as one another process has
+    // locked is on Windows. A directory in its place fails the read the same
+    // way on every platform, whoever runs the tests.
+    let record = LocalActionCache::new(store).path_for(&action).unwrap();
+    let saved = std::fs::read(&record).unwrap();
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    let objects = stats(store).unwrap().objects;
+
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+
+    assert!(swept.export_result_unreadable);
+    assert!(!swept.export_run_active);
+    assert!(!swept.export_lock_probe_failed);
+    assert_eq!(swept.kept_export_objects, objects);
+    assert_eq!(swept.collected.removed_objects, 0);
+    let cas = LocalCas::new(store);
+    assert!(
+        cas.find(&output).unwrap().is_some(),
+        "the unread record's objects cannot be told from the rest, so all stay"
+    );
+    assert!(cas.find(&spare).unwrap().is_some());
+
+    // Once the record reads again, only its closure is held.
+    std::fs::remove_dir(&record).unwrap();
+    std::fs::write(&record, saved).unwrap();
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+
+    assert!(!swept.export_result_unreadable);
+    assert_eq!(swept.collected.removed_objects, 1);
+    assert!(cas.find(&spare).unwrap().is_none());
+    assert!(cas.find(&output).unwrap().is_some());
+}
+
+#[test]
+fn a_recorded_result_that_is_gone_holds_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let (action, output, spare) = pending_export(store, "github-run-42/missing-record");
+    std::fs::remove_file(LocalActionCache::new(store).path_for(&action).unwrap()).unwrap();
+
+    let swept = gc_for_free_space(store, 0, SessionRetention::default()).unwrap();
+
+    assert!(
+        !swept.export_result_unreadable,
+        "a missing record is not a failed read"
+    );
+    let cas = LocalCas::new(store);
+    assert!(cas.find(&output).unwrap().is_none());
+    assert!(cas.find(&spare).unwrap().is_none());
+}
+
+#[test]
 fn a_free_space_sweep_takes_results_left_unexported_too_long() {
     for (case, offset_secs) in [
         ("recorded long ago", 60_i64),
@@ -2058,9 +2115,12 @@ fn a_filesystem_that_rejects_directory_locks_uses_the_regular_lease() {
         |_| Ok(None),
     )
     .unwrap();
-    assert!(matches!(ExportRuns::probe(store), ExportRuns::Active));
+    // Probe as that filesystem would, not through this machine's working
+    // directory locks, so these go through the regular lease alone as well.
+    let probe = || ExportRuns::probe_with_directory(store, |_| Ok(ExportDirectory::Unsupported));
+    assert!(matches!(probe(), ExportRuns::Active));
     drop(grouped);
-    assert!(matches!(ExportRuns::probe(store), ExportRuns::Idle { .. }));
+    assert!(matches!(probe(), ExportRuns::Idle { .. }));
 }
 
 #[cfg(unix)]

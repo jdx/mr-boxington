@@ -656,7 +656,10 @@ mbx[gc]: kept 5120 shared cache objects (3.2 GiB logical) that export groups rec
 ```
 
 If collection cannot check the lease, it keeps the shared objects and reports
-that the lease could not be checked. A build that cannot acquire its lease
+that the lease could not be checked. It also keeps them, and says so, when a
+result a group recorded is present but cannot be read, as can happen on
+Windows while another build is rewriting it; the next sweep tries again.
+A build that cannot acquire its lease
 warns and continues, but its results are not recorded for grouped export.
 On Unix, the filesystem must support locking the export-lock file with the
 store users' permissions. For example, on NFS where exclusive locks need

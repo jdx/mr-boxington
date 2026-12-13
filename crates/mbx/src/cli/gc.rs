@@ -1538,6 +1538,7 @@ fn collect_low_disk_store(
     let kept_export_bytes = swept.kept_export_bytes;
     let export_run_active = swept.export_run_active;
     let export_lock_probe_failed = swept.export_lock_probe_failed;
+    let export_result_unreadable = swept.export_result_unreadable;
     let outcome = swept.collected;
     // Worth a line only when keeping them is why the shortfall was not freed.
     if kept_export_objects > 0
@@ -1549,6 +1550,8 @@ fn collect_low_disk_store(
             "while another process holds the export group lease".to_string()
         } else if export_lock_probe_failed {
             "because the export group lease could not be checked".to_string()
+        } else if export_result_unreadable {
+            "because a result an export group recorded could not be read".to_string()
         } else {
             format!(
                 "that export groups recorded in the last {} hours and have not exported yet",

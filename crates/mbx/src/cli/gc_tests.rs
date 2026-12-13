@@ -570,6 +570,35 @@ fn a_short_disk_reports_a_failed_lease_probe_without_claiming_a_running_build() 
 }
 
 #[test]
+fn a_short_disk_says_when_a_recorded_result_could_not_be_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let store = config.store_dir();
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let action = record_grouped_result(&store, &workspace, "github-run-42/locked-record");
+    let record = mbx_cache_core::LocalActionCache::new(&store)
+        .path_for(&action)
+        .unwrap();
+    // Unreadable but present, as a record another process has locked is on
+    // Windows.
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+
+    let collection = collect_low_disk(&config, &always_short());
+
+    assert_eq!(crate::store::stats(&store).unwrap().objects, 3);
+    assert!(
+        collection.lines.iter().any(|line| {
+            line.starts_with("kept 3 shared cache objects (")
+                && line.ends_with("because a result an export group recorded could not be read")
+        }),
+        "{:?}",
+        collection.lines
+    );
+}
+
+#[test]
 fn a_short_disk_leaves_the_store_to_a_running_grouped_build() {
     let directory = tempfile::tempdir().unwrap();
     let config = super::cargo_tests::managed_target_config(directory.path());
