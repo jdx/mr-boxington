@@ -466,7 +466,7 @@ pub(crate) fn compile(
                             ..Default::default()
                         }),
                     );
-                    install_build_script_shim(&invocation, &outputs, &action);
+                    mark_host_outputs(&invocation, &arguments, &outputs, &action);
                     let _ = replay_bytes(&cached.stdout, &cached.stderr);
                     return Ok(ExitCode::SUCCESS);
                 }
@@ -508,7 +508,7 @@ pub(crate) fn compile(
                 if verify {
                     verification = Some(cached);
                 } else {
-                    install_build_script_shim(&invocation, &outputs, &cached.action);
+                    mark_host_outputs(&invocation, &arguments, &outputs, &cached.action);
                     let _ = replay_bytes(&cached.stdout, &cached.stderr);
                     return Ok(ExitCode::SUCCESS);
                 }
@@ -564,7 +564,7 @@ pub(crate) fn compile(
         ) {
             Ok(Some(cached)) => {
                 flight.flight.finish_restore(true);
-                install_build_script_shim(&invocation, &outputs, &cached.action);
+                mark_host_outputs(&invocation, &arguments, &outputs, &cached.action);
                 let _ = replay_bytes(&cached.stdout, &cached.stderr);
                 return Ok(ExitCode::SUCCESS);
             }
@@ -647,6 +647,7 @@ pub(crate) fn compile(
                             // the remote promise is ephemeral, while this
                             // record survives for the next local flight.
                             flight.flight.leave(&prediction.payload);
+                            mark_host_outputs(&invocation, &arguments, &outputs, &cached.action);
                             let _ = replay_bytes(&cached.stdout, &cached.stderr);
                             return Ok(ExitCode::SUCCESS);
                         }
@@ -1052,6 +1053,24 @@ pub(crate) fn compile(
                 &divergence,
             ));
         }
+        // A verified macro's dependents have to be keyed as a restored one's
+        // are, or they are never looked up, let alone verified.
+        // Named from what was just compiled, not from the lookup: a source
+        // edited between the two would leave the new library under the old
+        // action.
+        if output.status.success() && compiles_a_proc_macro(&arguments, invocation.crate_name()) {
+            match compiled_action(
+                &compilation,
+                &outputs.dep_info,
+                compilation_started,
+                &input_snapshots,
+            ) {
+                Ok(action) => record_proc_macro(&invocation, &arguments, &outputs, &action),
+                Err(error) => {
+                    session::report_shim_warning(&format!("proc macro was not recorded: {error:#}"))
+                }
+            }
+        }
         if let Some(objects) = objects.take() {
             objects.remove_superseded(&output.status);
         }
@@ -1155,7 +1174,11 @@ pub(crate) fn compile(
                         packed_state = packed;
                         action
                     };
-                    install_build_script_shim(&invocation, &outputs, &action.digest);
+                    if private_outputs {
+                        install_build_script_shim(&invocation, &outputs, &action.digest);
+                    } else {
+                        mark_host_outputs(&invocation, &arguments, &outputs, &action.digest);
+                    }
                     // The flight prediction is only left behind a *published* result:
                     // an incremental artifact was withheld from the store, so a
                     // waiter restoring through its key could only miss.
@@ -1911,6 +1934,38 @@ fn cargo_build_script_executable<'a>(
     outputs
         .build_script_executable(invocation.crate_name())
         .filter(|_| session::is_cargo_build_script(invocation.crate_name()))
+}
+
+/// Cargo moves a long command line into a response file, the crate type with it.
+fn compiles_a_proc_macro(arguments: &[OsString], crate_name: &str) -> bool {
+    compiler_unit_kind(&profile_arguments(arguments), crate_name).as_deref() == Some("proc-macro")
+}
+
+/// Leave what later keys need beside a host unit's outputs, once they are in
+/// place: a build script gets its execution shim, and a proc macro the record
+/// its dependents are keyed by.
+fn mark_host_outputs(
+    invocation: &RustcInvocation,
+    arguments: &[OsString],
+    outputs: &RustcOutputs,
+    action: &CacheDigest,
+) {
+    install_build_script_shim(invocation, outputs, action);
+    record_proc_macro(invocation, arguments, outputs, action);
+}
+
+/// Leave a proc macro the record its dependents are keyed by.
+fn record_proc_macro(
+    invocation: &RustcInvocation,
+    arguments: &[OsString],
+    outputs: &RustcOutputs,
+    action: &CacheDigest,
+) {
+    if compiles_a_proc_macro(arguments, invocation.crate_name())
+        && let Err(error) = crate::proc_macro_identity::record(outputs, action)
+    {
+        session::report_shim_warning(&format!("proc macro was not recorded: {error:#}"));
+    }
 }
 
 fn install_build_script_shim(
@@ -3217,6 +3272,7 @@ fn restore_prediction_payload(
         session::file_digest_cache(),
     )?;
     discovered.clone().apply_to(&mut context)?;
+    crate::proc_macro_identity::apply(&mut context.inputs);
     let candidates = ActionCandidates::build(compilation, context)?;
     if let Some(diagnostic) = diagnostic {
         *diagnostic = candidates
@@ -3519,8 +3575,26 @@ fn action_from_parsed_dep_info(
     )?;
     let mut context = base_action_context(compilation.rustc, working_dir, portable, invocation)?;
     discovered.clone().apply_to(&mut context)?;
+    crate::proc_macro_identity::apply(&mut context.inputs);
     let candidates = ActionCandidates::build(compilation, context)?;
     Ok((candidates, discovered))
+}
+
+/// The key of the compilation that just ran, refusing one whose inputs no
+/// longer match what the compiler read.
+fn compiled_action(
+    compilation: &Compilation<'_>,
+    dep_info: &Path,
+    started: SystemTime,
+    snapshots: &std::io::Result<BTreeMap<PathBuf, FileSnapshot>>,
+) -> Result<CacheDigest> {
+    let snapshots = snapshots
+        .as_ref()
+        .map_err(|error| eyre::eyre!(error.to_string()))?;
+    let (candidates, discovered) = action_from_dep_info(compilation, dep_info)?;
+    discovered.verify_not_modified_since_with_snapshots(started, snapshots)?;
+    discovered.verify()?;
+    Ok(candidates.literal.digest)
 }
 
 /// Build the shared key context for dep-info and prediction lookups, including

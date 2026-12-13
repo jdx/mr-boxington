@@ -10936,3 +10936,91 @@ fn damaged_shared_out_dir_falls_back_in_a_second_checkout() {
         }
     }
 }
+
+/// A proc macro linked twice from the same inputs need not have the same bytes,
+/// and a checkout holding the other copy must still hit for what expands it.
+#[test]
+fn a_dependent_hits_across_proc_macro_builds_that_differ_by_bytes() {
+    let project = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let path = project.path();
+    std::fs::create_dir_all(path.join("src")).unwrap();
+    std::fs::create_dir_all(path.join("macros/src")).unwrap();
+    std::fs::write(
+        path.join("Cargo.toml"),
+        "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmacros = { path = \"macros\" }\n",
+    )
+    .unwrap();
+    std::fs::write(path.join("src/lib.rs"), "macros::nothing!();\n").unwrap();
+    std::fs::write(
+        path.join("macros/Cargo.toml"),
+        "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        path.join("macros/src/lib.rs"),
+        "#[proc_macro]\npub fn nothing(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    Default::default()\n}\n",
+    )
+    .unwrap();
+    generate_lockfile(path);
+    // Verification never carries state, so it shares keys only with a build
+    // that carried none either.
+    let without_state = ("MBX_SHARED_INCREMENTAL", "0");
+    build_with(
+        path,
+        store.path(),
+        &reports.path().join("cold.json"),
+        &[without_state],
+    );
+
+    // Verifying the macro has to leave its dependents keyed as a restore
+    // does, or they miss instead of being verified.
+    wipe_target(path);
+    let (stats, _) = build_with(
+        path,
+        store.path(),
+        &reports.path().join("verified.json"),
+        &[without_state, ("MBX_VERIFY", "1")],
+    );
+    assert_eq!(count(&stats, "verifications"), 2, "{stats}");
+
+    // Stand in for another link of the same compilation: other bytes, recorded
+    // as produced by the same action.
+    let records = find_files(&path.join("target"), |path| {
+        file_name_is(path, |name| name.ends_with(".mbx-action"))
+            && path.to_string_lossy().contains("macros")
+    });
+    assert_eq!(records.len(), 1, "{records:?}");
+    let library = records[0].with_extension("");
+    let mut bytes = std::fs::read(&library).unwrap();
+    bytes.extend_from_slice(b"another link");
+    // The restored or stored file may be a read-only link into the store.
+    std::fs::remove_file(&library).unwrap();
+    std::fs::write(&library, &bytes).unwrap();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&records[0]).unwrap()).unwrap();
+    record["artifact"] = serde_json::to_value(mbx_cache_core::CacheDigest::blake3(&bytes)).unwrap();
+    std::fs::write(
+        &records[0],
+        mbx_cache_core::canonical_json(&record).unwrap(),
+    )
+    .unwrap();
+
+    let clean = Command::new(cargo())
+        .current_dir(path)
+        .args(["clean", "--offline", "-p", "consumer"])
+        .env_remove("CARGO_TARGET_DIR")
+        .status()
+        .unwrap();
+    assert!(clean.success());
+    let (stats, _) = build_with(
+        path,
+        store.path(),
+        &reports.path().join("relinked.json"),
+        &[without_state],
+    );
+
+    assert_eq!(count(&stats, "misses"), 0, "{stats}");
+    assert_eq!(count(&stats, "hits"), 1, "{stats}");
+}
