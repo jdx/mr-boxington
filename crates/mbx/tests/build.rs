@@ -10964,7 +10964,26 @@ fn a_dependent_hits_across_proc_macro_builds_that_differ_by_bytes() {
     )
     .unwrap();
     generate_lockfile(path);
-    build(path, store.path(), &reports.path().join("cold.json"));
+    // Verification never carries state, so it shares keys only with a build
+    // that carried none either.
+    let without_state = ("MBX_SHARED_INCREMENTAL", "0");
+    build_with(
+        path,
+        store.path(),
+        &reports.path().join("cold.json"),
+        &[without_state],
+    );
+
+    // Verifying the macro has to leave its dependents keyed as a restore
+    // does, or they miss instead of being verified.
+    wipe_target(path);
+    let (stats, _) = build_with(
+        path,
+        store.path(),
+        &reports.path().join("verified.json"),
+        &[without_state, ("MBX_VERIFY", "1")],
+    );
+    assert_eq!(count(&stats, "verifications"), 2, "{stats}");
 
     // Stand in for another link of the same compilation: other bytes, recorded
     // as produced by the same action.
@@ -10995,7 +11014,12 @@ fn a_dependent_hits_across_proc_macro_builds_that_differ_by_bytes() {
         .status()
         .unwrap();
     assert!(clean.success());
-    let stats = build(path, store.path(), &reports.path().join("relinked.json"));
+    let (stats, _) = build_with(
+        path,
+        store.path(),
+        &reports.path().join("relinked.json"),
+        &[without_state],
+    );
 
     assert_eq!(count(&stats, "misses"), 0, "{stats}");
     assert_eq!(count(&stats, "hits"), 1, "{stats}");

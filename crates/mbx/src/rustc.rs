@@ -1053,6 +1053,11 @@ pub(crate) fn compile(
                 &divergence,
             ));
         }
+        // A verified macro's dependents have to be keyed as a restored one's
+        // are, or they are never looked up, let alone verified.
+        if output.status.success() {
+            record_proc_macro(&invocation, &arguments, &outputs, &cached.action);
+        }
         if let Some(objects) = objects.take() {
             objects.remove_superseded(&output.status);
         }
@@ -1933,6 +1938,16 @@ fn mark_host_outputs(
     action: &CacheDigest,
 ) {
     install_build_script_shim(invocation, outputs, action);
+    record_proc_macro(invocation, arguments, outputs, action);
+}
+
+/// Leave a proc macro the record its dependents are keyed by.
+fn record_proc_macro(
+    invocation: &RustcInvocation,
+    arguments: &[OsString],
+    outputs: &RustcOutputs,
+    action: &CacheDigest,
+) {
     if compiles_a_proc_macro(arguments, invocation.crate_name())
         && let Err(error) = crate::proc_macro_identity::record(outputs, action)
     {
