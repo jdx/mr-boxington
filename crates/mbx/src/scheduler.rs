@@ -779,15 +779,19 @@ fn can_pass_waiters(capacity: u64, live: &[u64], older: &[u64], weight: u64) -> 
 /// Protect every older prefix against every possible completion subset.
 #[cfg(test)]
 fn can_pass_quantized(capacity: u64, live: &[u64], older: &[u64], charge: u64, unit: u64) -> bool {
-    pass_quantized(capacity, live, older, charge, unit, |_, _| {})
+    pass_quantized(capacity, live, older, charge, unit, false, |_, _| {})
 }
 
+/// `may_never_fit` accepts a prefix that no completion of `live` makes room
+/// for, rather than refusing the pass: the caller checks separately the states
+/// in which it can fit.
 fn pass_quantized(
     capacity: u64,
     live: &[u64],
     older: &[u64],
     charge: u64,
     unit: u64,
+    may_never_fit: bool,
     mut record: impl FnMut(usize, u64),
 ) -> bool {
     if older.is_empty() {
@@ -820,6 +824,12 @@ fn pass_quantized(
             return false;
         };
         prefix = next;
+        // With `unit` 1 the sum is exact, so this is precisely the case where
+        // even an empty scope would not admit the prefix.
+        if may_never_fit && prefix > capacity {
+            add_subset_weight(&mut sums, h.div_ceil(unit) as usize);
+            continue;
+        }
         let slack = if prefix <= free {
             free - prefix
         } else {
@@ -954,26 +964,37 @@ fn memory_cgroups() -> &'static [String] {
 /// What the leases of `domain` charge against its ceiling, as seen by a
 /// process whose affinity excludes `outside` of the domain's CPUs.
 ///
-/// A reservation names a number of cores, not which ones, so it is charged to
-/// the process's own CPUs only for what does not fit on the others. Compilers
-/// are always charged in full.
-fn domain_charges(live: &[Lease], domain: &str, mut outside: u64) -> Vec<Resources> {
-    live.iter()
-        .filter(|lease| lease.domain.as_deref().is_none_or(|id| id == domain))
-        .map(|lease| {
-            let mut resources = lease.resources();
-            if lease.reservation {
-                let elsewhere = resources.cpu.min(outside);
-                resources.cpu -= elsewhere;
-                outside -= elsewhere;
-            }
-            resources
-        })
-        .collect()
+/// A reservation names a number of cores, not which ones, so reservations are
+/// charged to the process's own CPUs only for what they do not fit on the
+/// others. The discount belongs to their sum, not to any one of them: when one
+/// exits, it covers more of the rest. Compilers are always charged in full.
+fn domain_used(live: &[Lease], domain: &str, outside: u64) -> Resources {
+    let in_domain = || {
+        live.iter()
+            .filter(|lease| lease.domain.as_deref().is_none_or(|id| id == domain))
+    };
+    let mut used = scope_used(in_domain());
+    let reserved = scope_used(in_domain().filter(|lease| lease.reservation)).cpu;
+    used.cpu -= reserved.min(outside);
+    used
 }
 
-fn domain_used(live: &[Lease], domain: &str, outside: u64) -> Resources {
-    total(domain_charges(live, domain, outside).into_iter())
+/// Every total the reservations among `leases` can fall to as they exit, less
+/// the `outside` cores that do not count.
+fn reserved_charges<'a>(
+    leases: impl Iterator<Item = &'a Lease>,
+    outside: u64,
+) -> std::collections::BTreeSet<u64> {
+    let mut totals = std::collections::BTreeSet::from([0_u64]);
+    for lease in leases.filter(|lease| lease.reservation) {
+        let cpu = lease.resources().cpu;
+        let with: Vec<_> = totals.iter().map(|sum| sum.saturating_add(cpu)).collect();
+        totals.extend(with);
+    }
+    totals
+        .into_iter()
+        .map(|sum| sum.saturating_sub(outside))
+        .collect()
 }
 
 /// What reservations hold of each resource that they keep the request from
@@ -1146,13 +1167,25 @@ fn admission_decision_traced<'a>(
     }
     // `domain` carries the CPUs of it that the scope's owner cannot run on.
     let scope_allows = |budget: Resources, build: Option<&str>, domain: Option<(&str, u64)>| {
-        let live: Vec<_> = match domain {
-            Some((id, outside)) => domain_charges(live, id, outside),
-            None => live
-                .iter()
-                .filter(|lease| build.is_none_or(|id| lease.build_id.as_deref() == Some(id)))
-                .map(Lease::resources)
-                .collect(),
+        let scoped: Vec<_> = live
+            .iter()
+            .filter(|lease| {
+                build.is_none_or(|id| lease.build_id.as_deref() == Some(id))
+                    && domain.is_none_or(|(id, _)| {
+                        lease
+                            .domain
+                            .as_deref()
+                            .is_none_or(|lease_id| lease_id == id)
+                    })
+            })
+            .collect();
+        // In a domain, reservations share one discount, so their cores are not
+        // separate items to the pass arithmetic. Each total they can fall to
+        // is instead taken off the ceiling and checked on its own.
+        let discounted = domain.is_some();
+        let fixed = match domain {
+            Some((_, outside)) => reserved_charges(scoped.iter().copied(), outside),
+            None => std::collections::BTreeSet::from([0]),
         };
         let domain = domain.map(|(id, _)| id);
         let heads: Vec<_> = older
@@ -1181,19 +1214,38 @@ fn admission_decision_traced<'a>(
         } else {
             "global"
         };
-        let cpus: Vec<_> = live.iter().map(|r| r.cpu).collect();
+        let cpus: Vec<_> = scoped
+            .iter()
+            .filter(|lease| !(discounted && lease.reservation))
+            .map(|lease| lease.resources().cpu)
+            .collect();
         let head_cpus: Vec<_> = heads.iter().map(|r| r.cpu).collect();
-        let memory: Vec<_> = live.iter().map(|r| r.memory_bytes).collect();
+        let memory: Vec<_> = scoped
+            .iter()
+            .map(|lease| lease.resources().memory_bytes)
+            .collect();
         let head_memory: Vec<_> = heads.iter().map(|r| r.memory_bytes).collect();
         // Subsets sufficient on both axes are a subset of those sufficient
         // on either one. Independent minima are therefore no larger than
         // the joint minimum; requiring both independent slack bounds is safe.
-        pass_quantized(budget.cpu, &cpus, &head_cpus, charge.cpu, 1, |i, slack| {
-            if let (Some(trace), Some(tickets)) = (trace, tickets.as_ref()) {
-                trace
-                    .borrow_mut()
-                    .slack(tickets[i], scope, budget, "cpu", slack);
-            }
+        fixed.iter().all(|reserved| {
+            let room = budget.cpu.saturating_sub(*reserved);
+            let still_held = *reserved > 0;
+            pass_quantized(
+                room,
+                &cpus,
+                &head_cpus,
+                charge.cpu,
+                1,
+                still_held,
+                |i, slack| {
+                    if let (Some(trace), Some(tickets)) = (trace, tickets.as_ref()) {
+                        trace
+                            .borrow_mut()
+                            .slack(tickets[i], scope, budget, "cpu", slack);
+                    }
+                },
+            )
         }) && (budget.memory_bytes == 0
             || pass_quantized(
                 budget.memory_bytes,
@@ -1201,6 +1253,7 @@ fn admission_decision_traced<'a>(
                 &head_memory,
                 charge.memory_bytes,
                 MEMORY_QUANTUM,
+                false,
                 |i, slack| {
                     if let (Some(trace), Some(tickets)) = (trace, tickets.as_ref()) {
                         trace
@@ -1292,6 +1345,7 @@ fn admission_decision_traced<'a>(
             &heads,
             weight_in_units(request.weight, request.bytes_per_permit, unit),
             1,
+            false,
             |i, slack| {
                 if let (Some(trace), Some(tickets)) = (trace, tickets.as_ref()) {
                     trace.borrow_mut().slack(
@@ -3012,8 +3066,6 @@ impl Pool {
         state: &mut AdmissionState,
         demand: Option<&Demand>,
     ) -> Result<Option<Permit>> {
-        // Set again only if this attempt gets as far as the capacity check.
-        state.held_back_by_reservation = None;
         let mut events = Vec::new();
         let result = self.try_admit_inner(resources, weight, predicted, state, demand, &mut events);
         // The registrar guard belongs to try_admit_inner and has been dropped,
@@ -3052,6 +3104,12 @@ impl Pool {
         }
         let now = (self.clock)();
         let first_arrival_ms = state.first_arrival_ms;
+        // Before the gates, which return early: an attempt they defer must
+        // still say whether a reservation is also in its way.
+        state.held_back_by_reservation = reservation_holding_back(
+            &live,
+            &self.waiting_record(resources, weight, demand, first_arrival_ms, u64::MAX),
+        );
         // Broken sensing disables only this advisory gate, never CPU scheduling.
         let pressure_state = (self.pressure && self.bytes_per_permit > 0)
             .then(|| crate::pressure::domain_state(&self.dir, self.pressure_domain));

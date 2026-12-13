@@ -6715,3 +6715,48 @@ fn domain_budgets_that_differ_only_outside_the_pin_are_each_checked() {
         admission_decision(4, &[], older.iter(), &record(3, 3, 1)) == AdmissionDecision::Waiting
     );
 }
+
+#[test]
+fn a_pass_accounts_for_the_discount_moving_between_reservations() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let _small = pool.reserve(Some(1), None).unwrap();
+    let _large = pool.reserve(Some(3), None).unwrap();
+    let mut live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    // The small one first, so that a per-lease discount would fall on it.
+    live.sort_by_key(|lease| lease.cpu);
+    let record = |ticket, cpu| {
+        let resources = record_resources(Some(cpu), None, cpu, 0);
+        let mut record = pool.waiting_record(resources, cpu, None, 0, ticket);
+        record.domain_cpu_cap = Some(4);
+        record.cpus_outside_affinity = 2;
+        record
+    };
+    // Once the one-core reservation exits, the other charges one core and the
+    // older request fits, unless a newer compilation has taken its room.
+    let older = [record(1, 3)];
+    assert!(
+        admission_decision(8, &live, older.iter(), &record(2, 1)) == AdmissionDecision::Waiting
+    );
+}
+
+#[test]
+fn a_gated_attempt_still_names_the_reservation_holding_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(dir.path(), 4, GIB);
+    pool.domain_memory_capacity = 4 * GIB;
+    let _reservation = pool.reserve(None, Some(4 * GIB)).unwrap();
+    pool.available_memory = || Some(crate::util::Available::host(0));
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(Some(1), Some(GIB), 1, GIB);
+    assert!(
+        pool.try_admit_state(one, 1, Some(GIB), &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.last_gate, Some("available-memory"));
+    assert_eq!(
+        state.held_back_by_reservation.and_then(|held| held.memory),
+        Some((4 * GIB, 4 * GIB))
+    );
+}
