@@ -782,6 +782,31 @@ fn can_pass_quantized(capacity: u64, live: &[u64], older: &[u64], charge: u64, u
     pass_quantized(capacity, live, older, charge, unit, false, |_, _| {})
 }
 
+/// Check a pass against every total in `reserved` that reservations may still
+/// hold, each taken off the ceiling. Only with all of them gone (zero) must
+/// every queued prefix be reachable.
+fn pass_beside_reservations(
+    capacity: u64,
+    reserved: &std::collections::BTreeSet<u64>,
+    live: &[u64],
+    older: &[u64],
+    charge: u64,
+    mut record: impl FnMut(usize, u64),
+) -> bool {
+    let mut slacks = std::collections::BTreeMap::new();
+    let allowed = reserved.iter().all(|held| {
+        let room = capacity.saturating_sub(*held);
+        pass_quantized(room, live, older, charge, 1, *held > 0, |index, slack| {
+            let smallest = slacks.entry(index).or_insert(slack);
+            *smallest = slack.min(*smallest);
+        })
+    });
+    for (index, slack) in slacks {
+        record(index, slack);
+    }
+    allowed
+}
+
 /// `may_never_fit` accepts a prefix that no completion of `live` makes room
 /// for, rather than refusing the pass: the caller checks separately the states
 /// in which it can fit.
@@ -824,12 +849,6 @@ fn pass_quantized(
             return false;
         };
         prefix = next;
-        // With `unit` 1 the sum is exact, so this is precisely the case where
-        // even an empty scope would not admit the prefix.
-        if may_never_fit && prefix > capacity {
-            add_subset_weight(&mut sums, h.div_ceil(unit) as usize);
-            continue;
-        }
         let slack = if prefix <= free {
             free - prefix
         } else {
@@ -844,6 +863,12 @@ fn pass_quantized(
                 };
                 (bits != 0).then(|| index * 64 + bits.trailing_zeros() as usize)
             }) else {
+                // Not even everything finishing, earlier requests included,
+                // makes room for the prefix.
+                if may_never_fit {
+                    add_subset_weight(&mut sums, h.div_ceil(unit) as usize);
+                    continue;
+                }
                 return false;
             };
             // Every eligible exact subset S >= threshold has rounded-up sum
@@ -1228,25 +1253,20 @@ fn admission_decision_traced<'a>(
         // Subsets sufficient on both axes are a subset of those sufficient
         // on either one. Independent minima are therefore no larger than
         // the joint minimum; requiring both independent slack bounds is safe.
-        fixed.iter().all(|reserved| {
-            let room = budget.cpu.saturating_sub(*reserved);
-            let still_held = *reserved > 0;
-            pass_quantized(
-                room,
-                &cpus,
-                &head_cpus,
-                charge.cpu,
-                1,
-                still_held,
-                |i, slack| {
-                    if let (Some(trace), Some(tickets)) = (trace, tickets.as_ref()) {
-                        trace
-                            .borrow_mut()
-                            .slack(tickets[i], scope, budget, "cpu", slack);
-                    }
-                },
-            )
-        }) && (budget.memory_bytes == 0
+        pass_beside_reservations(
+            budget.cpu,
+            &fixed,
+            &cpus,
+            &head_cpus,
+            charge.cpu,
+            |i, slack| {
+                if let (Some(trace), Some(tickets)) = (trace, tickets.as_ref()) {
+                    trace
+                        .borrow_mut()
+                        .slack(tickets[i], scope, budget, "cpu", slack);
+                }
+            },
+        ) && (budget.memory_bytes == 0
             || pass_quantized(
                 budget.memory_bytes,
                 &memory,
@@ -3104,73 +3124,6 @@ impl Pool {
         }
         let now = (self.clock)();
         let first_arrival_ms = state.first_arrival_ms;
-        // Before the gates, which return early: an attempt they defer must
-        // still say whether a reservation is also in its way.
-        state.held_back_by_reservation = reservation_holding_back(
-            &live,
-            &self.waiting_record(resources, weight, demand, first_arrival_ms, u64::MAX),
-        );
-        // Broken sensing disables only this advisory gate, never CPU scheduling.
-        let pressure_state = (self.pressure && self.bytes_per_permit > 0)
-            .then(|| crate::pressure::domain_state(&self.dir, self.pressure_domain));
-        let mut pressure = pressure_state
-            .as_ref()
-            .and_then(|path| crate::pressure::sample(path, now, self.pressure_probe).ok());
-        if self.pressure
-            && self.bytes_per_permit > 0
-            && !live.is_empty()
-            && crate::supervision::resumes_pending(&self.dir, now)
-        {
-            self.gated(state, "resumes-pending", events, || {
-                self.waiting_record(resources, weight, demand, first_arrival_ms, u64::MAX)
-            });
-            return Ok(None);
-        }
-        if let Some(pressure) = &pressure
-            && pressure.valid
-            && (pressure.pressured
-                || (pressure.recovered_ms.is_some()
-                    && pressure.last_admission_ms.is_some_and(|last| {
-                        now.saturating_sub(last) < crate::pressure::INTERVAL_MS
-                    })))
-            && holds_short_memory(
-                &self.dir,
-                &live,
-                pressure.short_scopes().as_deref(),
-                self.cgroup_contains,
-            )
-        {
-            self.gated(state, "pressure", events, || {
-                self.waiting_record(resources, weight, demand, first_arrival_ms, u64::MAX)
-            });
-            return Ok(None);
-        }
-        let budget = self.effective_budget();
-        let capacity = budget.cpu;
-        // The permit arithmetic bounds what history predicted; this bounds it
-        // against the machine as it is right now, catching pressure the
-        // ledger cannot see -- unmeasured crates already running, or memory
-        // that was never the build's to spend.
-        //
-        // Only while another compilation holds the memory that is short,
-        // though. Without one, no compilation's finishing would return it,
-        // so deferring would stall the one thing that could proceed and wait
-        // out the deadline to reach the same answer.
-        if let Some(needed) = predicted
-            && let Some(available) = (self.available_memory)()
-            && available.bytes < needed
-            && holds_short_memory(
-                &self.dir,
-                &live,
-                available.short_of(needed).as_deref(),
-                self.cgroup_contains,
-            )
-        {
-            self.gated(state, "available-memory", events, || {
-                self.waiting_record(resources, weight, demand, first_arrival_ms, u64::MAX)
-            });
-            return Ok(None);
-        }
         let waiters = self.scope_dir().join(WAITERS_DIR);
         std::fs::create_dir_all(&waiters)?;
         let waiting = scan_waiters_logged(&waiters, Some(self), events)?;
@@ -3197,9 +3150,67 @@ impl Pool {
         }
         request.domain_cpu_cap = Some(domain.cpu);
         request.domain_memory_cap = Some(domain.memory_bytes);
+        // Before the gates, which return early: an attempt they defer must
+        // still say whether a reservation is also in its way.
+        state.held_back_by_reservation = reservation_holding_back(&live, &request);
+        // Broken sensing disables only this advisory gate, never CPU scheduling.
+        let pressure_state = (self.pressure && self.bytes_per_permit > 0)
+            .then(|| crate::pressure::domain_state(&self.dir, self.pressure_domain));
+        let mut pressure = pressure_state
+            .as_ref()
+            .and_then(|path| crate::pressure::sample(path, now, self.pressure_probe).ok());
+        if self.pressure
+            && self.bytes_per_permit > 0
+            && !live.is_empty()
+            && crate::supervision::resumes_pending(&self.dir, now)
+        {
+            self.gated(state, "resumes-pending", events, || request.clone());
+            return Ok(None);
+        }
+        if let Some(pressure) = &pressure
+            && pressure.valid
+            && (pressure.pressured
+                || (pressure.recovered_ms.is_some()
+                    && pressure.last_admission_ms.is_some_and(|last| {
+                        now.saturating_sub(last) < crate::pressure::INTERVAL_MS
+                    })))
+            && holds_short_memory(
+                &self.dir,
+                &live,
+                pressure.short_scopes().as_deref(),
+                self.cgroup_contains,
+            )
+        {
+            self.gated(state, "pressure", events, || request.clone());
+            return Ok(None);
+        }
+        let budget = self.effective_budget();
+        let capacity = budget.cpu;
         request.global_capacity = Some(capacity);
         request.cpu_cap = Some(budget.cpu);
         request.mem_cap = Some(budget.memory_bytes);
+        // The permit arithmetic bounds what history predicted; this bounds it
+        // against the machine as it is right now, catching pressure the
+        // ledger cannot see -- unmeasured crates already running, or memory
+        // that was never the build's to spend.
+        //
+        // Only while another compilation holds the memory that is short,
+        // though. Without one, no compilation's finishing would return it,
+        // so deferring would stall the one thing that could proceed and wait
+        // out the deadline to reach the same answer.
+        if let Some(needed) = predicted
+            && let Some(available) = (self.available_memory)()
+            && available.bytes < needed
+            && holds_short_memory(
+                &self.dir,
+                &live,
+                available.short_of(needed).as_deref(),
+                self.cgroup_contains,
+            )
+        {
+            self.gated(state, "available-memory", events, || request.clone());
+            return Ok(None);
+        }
         let trace = self
             .events
             .then(|| std::cell::RefCell::new(decisions::Trace::default()));
@@ -3214,14 +3225,13 @@ impl Pool {
             // Like a memory-gated demand, this cannot run yet. Keeping it as
             // a queue head would prevent smaller background work from using
             // the unreserved part of the container's budget.
+            // It is waiting for the headroom, not for any reservation.
+            state.held_back_by_reservation = None;
             self.gated(state, "priority-headroom", events, || request.clone());
             return Ok(None);
         }
         let decision =
             admission_decision_traced(capacity, &live, waiting.iter(), &request, trace.as_ref());
-        state.held_back_by_reservation = (decision == AdmissionDecision::Waiting)
-            .then(|| reservation_holding_back(&live, &request))
-            .flatten();
         if decision == AdmissionDecision::Waiting {
             if let Some(entry) = &state.queued {
                 let serialized_record = serde_json::to_vec(&request)?;

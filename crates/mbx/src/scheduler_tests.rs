@@ -6760,3 +6760,152 @@ fn a_gated_attempt_still_names_the_reservation_holding_it_back() {
         Some((4 * GIB, 4 * GIB))
     );
 }
+
+/// Whether starting `charge` cores delays no queued prefix, found by trying
+/// every set of running work, reservations and earlier requests that may have
+/// finished.
+fn delays_nobody(
+    capacity: u64,
+    compiles: &[u64],
+    reservations: &[u64],
+    outside: u64,
+    older: &[u64],
+    charge: u64,
+) -> bool {
+    let charged = |finished: u32| {
+        let running = |items: &[u64], offset: usize| -> u64 {
+            items
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| finished & (1 << (offset + index)) == 0)
+                .map(|(_, cpu)| cpu)
+                .sum()
+        };
+        running(compiles, 0) + running(reservations, compiles.len()).saturating_sub(outside)
+    };
+    if charged(0) + charge > capacity {
+        return false;
+    }
+    let leases = compiles.len() + reservations.len();
+    (0..older.len()).all(|last| {
+        let mut ever_fits = false;
+        for finished in 0..1_u32 << (leases + last) {
+            let queued: u64 = older[..=last]
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| finished & (1 << (leases + index)) == 0)
+                .map(|(_, cpu)| cpu)
+                .sum();
+            let used = charged(finished) + queued;
+            if used <= capacity {
+                ever_fits = true;
+                if used + charge > capacity {
+                    return false;
+                }
+            }
+        }
+        ever_fits
+    })
+}
+
+#[test]
+fn passing_beside_reservations_matches_trying_every_completion_order() {
+    const LISTS: [&[u64]; 10] = [
+        &[],
+        &[1],
+        &[2],
+        &[3],
+        &[1, 1],
+        &[1, 3],
+        &[2, 1],
+        &[2, 2],
+        &[2, 3],
+        &[3, 1],
+    ];
+    for capacity in 1..=6 {
+        for (compiles, reservations) in LISTS.iter().flat_map(|a| LISTS.iter().map(move |b| (a, b)))
+        {
+            for older in LISTS.iter().filter(|older| !older.is_empty()) {
+                for (outside, charge) in (0..4).flat_map(|o| (1..4).map(move |c| (o, c))) {
+                    let leases: Vec<_> = reservations
+                        .iter()
+                        .map(|cpu| Lease {
+                            reservation: true,
+                            cpu: Some(*cpu),
+                            ..serde_json::from_str(
+                                r#"{"version":1,"weight":1,"priority":"normal"}"#,
+                            )
+                            .unwrap()
+                        })
+                        .collect();
+                    let held = reserved_charges(leases.iter(), outside);
+                    let allowed = pass_beside_reservations(
+                        capacity,
+                        &held,
+                        compiles,
+                        older,
+                        charge,
+                        |_, _| {},
+                    );
+                    // Unpinned, this is the arithmetic from before the split,
+                    // which took each reservation as one more lease.
+                    if outside == 0 {
+                        let all = [*compiles, *reservations].concat();
+                        assert_eq!(allowed, can_pass_waiters(capacity, &all, older, charge));
+                    }
+                    let safe =
+                        delays_nobody(capacity, compiles, reservations, outside, older, charge);
+                    assert!(
+                        !allowed || safe,
+                        "unsafe pass: {capacity} {compiles:?} {reservations:?} -{outside} {older:?} +{charge}"
+                    );
+                    assert!(
+                        allowed || !safe,
+                        "safe pass refused: {capacity} {compiles:?} {reservations:?} -{outside} {older:?} +{charge}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_gated_low_priority_attempt_is_attributed_within_its_headroom() {
+    let dir = tempfile::tempdir().unwrap();
+    let normal = pool_at(dir.path(), 4, 0);
+    let _reservation = normal.reserve(Some(3), None).unwrap();
+    normal.mark_priority_wait();
+    let mut low = pool_at(dir.path(), 4, 0);
+    low.priority = SchedulerPriority::Low;
+    low.available_memory = || Some(crate::util::Available::host(0));
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(None, None, 1, 0);
+    assert!(
+        low.try_admit_state(one, 1, Some(GIB), &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.last_gate, Some("available-memory"));
+    // One core is left for normal work, so three reserved fill the other three.
+    assert_eq!(
+        state.held_back_by_reservation.and_then(|held| held.cpu),
+        Some((3, 3))
+    );
+}
+
+#[test]
+fn recorded_slack_is_the_smallest_across_reservation_states() {
+    let reserved = std::collections::BTreeSet::from([0, 3]);
+    let mut recorded = Vec::new();
+    // Three cores of room beyond the older request with the reservation held,
+    // two once it has gone.
+    assert!(pass_beside_reservations(
+        9,
+        &reserved,
+        &[4],
+        &[3],
+        1,
+        |index, slack| recorded.push((index, slack)),
+    ));
+    assert_eq!(recorded, [(0, 2)]);
+}
