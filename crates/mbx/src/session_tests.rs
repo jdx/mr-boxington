@@ -497,31 +497,35 @@ async fn finishing_waits_for_the_manifest_load_that_is_running() {
         .await
         .unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let command = ["build".to_string()];
-    // Holding the manifest's lock keeps the load busy inside one poll, where
-    // cancelling it cannot take effect.
-    let locks = config.store_dir().join("task-manifests/v1/locks");
-    std::fs::create_dir_all(&locks).unwrap();
-    let identity = build_identity(workspace.path(), &command);
-    let mut lock = fslock::LockFile::open(&locks.join(format!("{identity}.lock"))).unwrap();
-    lock.lock().unwrap();
     session
         .begin(
             workspace.path(),
             &workspace.path().join("target"),
-            &command,
+            &["build".to_string()],
             &mut BTreeMap::new(),
         )
         .await
         .unwrap();
-    // Give a worker time to pick the load up.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // Stand in for the load `begin` started with one that says when it is
+    // running, then stays inside one poll, where cancelling cannot take effect.
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let load = tokio::spawn(async move {
+        started.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    let begun = session.manifest_load.lock().unwrap().replace(load);
+    begun
+        .expect("begin keeps the load it starts")
+        .await
+        .unwrap();
+    running.await.unwrap();
 
     let mut finish = std::pin::pin!(session.finish());
     let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut finish).await;
     assert!(early.is_err(), "the session finished under a running load");
 
-    lock.unlock().unwrap();
+    release.send(()).unwrap();
     finish.await.unwrap();
 }
 
