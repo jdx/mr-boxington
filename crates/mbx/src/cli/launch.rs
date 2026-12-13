@@ -278,7 +278,7 @@ pub(super) fn configured_wrappers(
         .cargo_home(cargo_home);
     let config = cargo_config2::Config::load_with_options(&root, options).ok()?;
     let config = without_empty_wrappers(config);
-    let workspace_from_cli = matches!(cli.workspace, Some(Some(_)));
+    let workspace_from_cli = cli.names_workspace_wrapper();
     let resolve = |needed: bool, cli: Option<Option<PathBuf>>, file: Option<PathBuf>| match cli
         .unwrap_or(file)
         .filter(|_| needed)
@@ -434,6 +434,14 @@ fn config_file_is_supported(path: &Path, depth: usize) -> bool {
 struct CliWrappers {
     rustc: Option<Option<PathBuf>>,
     workspace: Option<Option<PathBuf>>,
+}
+
+impl CliWrappers {
+    /// Whether Cargo takes a workspace wrapper from `--config` itself. An
+    /// empty value only cancels one, leaving the variable free for mbx.
+    fn names_workspace_wrapper(&self) -> bool {
+        matches!(self.workspace, Some(Some(_)))
+    }
 }
 
 /// Read both wrappers from `--config`, the last occurrence winning as it does
@@ -1025,26 +1033,14 @@ mod tests {
             ]),
             Some(None)
         );
+        for (value, named) in [("''", false), ("'clippy-driver'", true)] {
+            let value = format!("build.rustc-workspace-wrapper={value}");
+            let wrappers = overrides(&[value.as_str()]).unwrap();
+            assert_eq!(wrappers.names_workspace_wrapper(), named, "{value}");
+        }
         assert!(overrides(&["build.rustc-workspace-wrapper=unquoted"]).is_none());
         assert!(overrides(&["build.rustc-workspace-wrapper=1"]).is_none());
         assert!(overrides(&["include=['extra.toml']"]).is_none());
-    }
-
-    #[test]
-    fn an_empty_cli_workspace_wrapper_is_not_one_cargo_applies() {
-        let temp = tempfile::tempdir().unwrap();
-        let environment = BTreeMap::from([(
-            "CARGO_HOME".to_string(),
-            temp.path().to_string_lossy().into_owned(),
-        )]);
-        for (value, from_cli) in [("''", false), ("'clippy-driver'", true)] {
-            let arguments = [
-                "--config".to_string(),
-                format!("build.rustc-workspace-wrapper={value}"),
-            ];
-            let wrappers = configured_wrappers(temp.path(), &arguments, &environment).unwrap();
-            assert_eq!(wrappers.workspace_from_cli, from_cli, "{value}");
-        }
     }
 
     #[test]
