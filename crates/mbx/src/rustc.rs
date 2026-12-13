@@ -219,14 +219,20 @@ pub(crate) fn compile(
         && session::compiles_only_a_binary(scanned)
         && session::crate_name_argument(scanned)
             .is_some_and(|name| session::is_cargo_build_script(&name));
-    let options =
-        ParseOptions::caching_native_links(cache_native_links || execution_only_build_script)
-            .with_custom_target_search(custom_target_may_resolve(rustc, scanned));
     // Appended before anything parses: the debug-map rule inside the parser is
     // exactly what this flag satisfies, so an invocation that would bypass
-    // without it has to carry it going in.
-    let arguments = with_oso_prefix(arguments, cache_native_links || execution_only_build_script);
+    // without it has to carry it going in. A program somebody runs or debugs
+    // keeps its map instead, and is keyed to the directories the map names.
+    let (arguments, bind_debug_map) = with_oso_prefix(
+        arguments,
+        cache_native_links || execution_only_build_script,
+        cache_native_links && keeps_debug_map(scanned),
+    );
     let arguments = arguments.as_ref();
+    let options =
+        ParseOptions::caching_native_links(cache_native_links || execution_only_build_script)
+            .with_custom_target_search(custom_target_may_resolve(rustc, scanned))
+            .with_debug_map_binding(bind_debug_map);
     let initial_invocation = RustcInvocation::parse_with(arguments, options)?;
     // Keep Cargo's original OUT_DIR: stabilization moves generated sources to
     // a content-addressed tree that has no Cargo-recorded build-script stdout.
@@ -3412,6 +3418,14 @@ fn action_diagnostic(action: &RustcAction, source: &str) -> Result<ActionDiagnos
             );
         }
     }
+    if let Some(serde_json::Value::Object(directories)) = descriptor.remove("debug_map") {
+        for (name, value) in directories {
+            components.insert(
+                format!("debug map directory {name}"),
+                CacheDigest::blake3(&canonical_json(&value)?),
+            );
+        }
+    }
     if let Some(serde_json::Value::Object(environment)) = descriptor.remove("environment") {
         for (name, value) in environment {
             components.insert(
@@ -3642,9 +3656,19 @@ fn selected_clippy_config(working_dir: &Path) -> Option<PathBuf> {
 /// Read straight off the argument list, because this runs before anything
 /// parses: the parser's own debug-map rule is exactly what the flag
 /// satisfies, so it has to be present going in.
-fn with_oso_prefix(arguments: &[OsString], cache_links: bool) -> Cow<'_, [OsString]> {
+///
+/// With `keep_map`, a test or a binary is left its debug map as ld64 writes
+/// it, and the second value says so: a symbolizer resolves a relative entry
+/// against its own working directory, so a stripped map gives a panic's
+/// backtrace no source lines unless the program runs from the profile
+/// directory. The caller then keys the link to the directories the map names.
+fn with_oso_prefix(
+    arguments: &[OsString],
+    cache_links: bool,
+    keep_map: bool,
+) -> (Cow<'_, [OsString]>, bool) {
     if !cfg!(target_os = "macos") || !cache_links {
-        return Cow::Borrowed(arguments);
+        return (Cow::Borrowed(arguments), false);
     }
     let mut out_dir = None;
     for (index, argument) in arguments.iter().enumerate() {
@@ -3652,14 +3676,14 @@ fn with_oso_prefix(arguments: &[OsString], cache_links: bool) -> Cow<'_, [OsStri
             continue;
         };
         if argument.contains("-oso_prefix,") {
-            return Cow::Borrowed(arguments);
+            return (Cow::Borrowed(arguments), false);
         }
         // Only a host link is ld64's to read. An explicit `--target` never
         // classifies as one -- wasm links in particular stay cacheable -- and
         // handing those invocations this flag would turn it into the
         // unmodeled link argument that bypasses them.
         if argument == "--target" || argument.starts_with("--target=") {
-            return Cow::Borrowed(arguments);
+            return (Cow::Borrowed(arguments), false);
         }
         if argument == "--out-dir" {
             out_dir = arguments.get(index + 1).map(PathBuf::from);
@@ -3668,7 +3692,7 @@ fn with_oso_prefix(arguments: &[OsString], cache_links: bool) -> Cow<'_, [OsStri
         }
     }
     let Some(out_dir) = out_dir.filter(|out_dir| out_dir.is_absolute()) else {
-        return Cow::Borrowed(arguments);
+        return (Cow::Borrowed(arguments), false);
     };
     // Examples link rlibs from the sibling deps directory, and build scripts
     // can live further below build/. Strip the shared target root rather than
@@ -3717,8 +3741,104 @@ fn with_oso_prefix(arguments: &[OsString], cache_links: bool) -> Cow<'_, [OsStri
             }
         }
     }
+    // The output directory keeps the one spelling either way: it is also what
+    // the map's own entries are compared with when they are stored.
+    if keep_map && native_output {
+        return (Cow::Owned(extended), true);
+    }
     extended.push(format!("-Clink-arg=-Wl,-oso_prefix,{}/", prefix.display()).into());
-    Cow::Owned(extended)
+    (Cow::Owned(extended), false)
+}
+
+/// Whether this compilation links a program whose debug map somebody follows:
+/// a test or a binary with debug info that is not a build script.
+///
+/// Build scripts and proc macros keep the stripped map. Cargo runs them, and
+/// what matters about them is that every checkout builds the same bytes: a
+/// proc macro's are in the key of each crate that uses it.
+fn keeps_debug_map(arguments: &[OsString]) -> bool {
+    let mut test = false;
+    let mut types = Vec::new();
+    let mut debug_info = false;
+    let mut arguments_iter = arguments.iter();
+    while let Some(argument) = arguments_iter.next() {
+        let Some(argument) = argument.to_str() else {
+            continue;
+        };
+        let mut codegen = |option: &str| {
+            if let Some(level) = option.strip_prefix("debuginfo=") {
+                debug_info = !matches!(level, "0" | "none");
+            }
+        };
+        match argument {
+            "--test" => test = true,
+            "-g" => debug_info = true,
+            "--crate-type" | "-C" | "--codegen" => {
+                let Some(value) = arguments_iter.next().and_then(|value| value.to_str()) else {
+                    continue;
+                };
+                if argument == "--crate-type" {
+                    types.extend(value.split(','));
+                } else {
+                    codegen(value);
+                }
+            }
+            _ => {
+                if let Some(value) = argument.strip_prefix("--crate-type=") {
+                    types.extend(value.split(','));
+                } else if let Some(option) = argument
+                    .strip_prefix("--codegen=")
+                    .or_else(|| argument.strip_prefix("-C"))
+                {
+                    codegen(option);
+                }
+            }
+        }
+    }
+    let program = if types.is_empty() {
+        test
+    } else {
+        types.iter().all(|kind| *kind == "bin")
+    };
+    let build_script = !test
+        && session::crate_name_argument(arguments)
+            .is_some_and(|name| session::is_cargo_build_script(&name));
+    program && debug_info && !build_script
+}
+
+/// Whether `action` is keyed to the directories its program's debug map
+/// names. A result under such a key carries the program's debug objects.
+fn action_binds_debug_map(action: &RustcAction) -> bool {
+    serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&action.bytes)
+        .is_ok_and(|descriptor| descriptor.contains_key("debug_map"))
+}
+
+/// The object files the programs in `outputs` name in their debug maps and
+/// keep beside them, which is where their debug information is.
+///
+/// Read from each program rather than listed from the directory: an earlier
+/// compilation's objects can still be there, and they are not this result's.
+fn debug_objects(outputs: &RustcOutputs) -> Result<Vec<PathBuf>> {
+    let mut objects = Vec::new();
+    for program in outputs
+        .files
+        .iter()
+        .filter(|path| outputs.is_executable(path))
+    {
+        let Some(name) = program.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let named = crate::debug_map::objects_beside(program)
+            .wrap_err_with(|| format!("failed to read the debug map of {}", program.display()))?;
+        objects.extend(named.into_iter().filter(|object| {
+            object
+                .file_name()
+                .and_then(|object| object.to_str())
+                .is_some_and(|object| crate::debug_map::is_object_of(object, name))
+                && object.is_file()
+        }));
+    }
+    Ok(objects)
 }
 
 fn linker_for(invocation: &RustcInvocation) -> Result<Option<LinkerIdentity>> {
@@ -4456,14 +4576,38 @@ fn validated_outputs(
             ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    if directory.files.len() != expected.len() {
+    // A linked program can come with the object files its debug map names,
+    // whose names only the compilation that wrote them knew. They are taken
+    // by their shape: a codegen unit's object, named for a program here.
+    let programs = outputs
+        .files
+        .iter()
+        .filter(|path| outputs.is_executable(path))
+        .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
+        .collect::<Vec<_>>();
+    let is_debug_object = |name: &str| {
+        programs
+            .iter()
+            .any(|program| crate::debug_map::is_object_of(name, program))
+    };
+    let objects = directory
+        .files
+        .iter()
+        .filter(|node| !expected.contains_key(&node.name) && is_debug_object(&node.name))
+        .count();
+    if directory.files.len() != expected.len() + objects {
         bail!("cached rustc output set does not match the invocation");
     }
     let mut files = Vec::with_capacity(directory.files.len());
+    let mut restored_objects = BTreeSet::new();
     for node in directory.files {
-        let (destination, executable) = expected
-            .remove(&node.name)
-            .ok_or_else(|| eyre::eyre!("cached rustc output is unexpected: {}", node.name))?;
+        let (destination, executable) = match expected.remove(&node.name) {
+            Some(expected) => expected,
+            None if is_debug_object(&node.name) && restored_objects.insert(node.name.clone()) => {
+                (outputs.directory.join(&node.name), false)
+            }
+            None => bail!("cached rustc output is unexpected: {}", node.name),
+        };
         validate_file_mode(&node, executable)?;
         files.push((node, destination));
     }
@@ -5100,6 +5244,12 @@ fn replay_unforwarded(output: &Output) -> Result<()> {
 /// compiler left it. `unit_kind` is [`compiler_unit_kind`]: anything it does
 /// not recognise, a response file for instance, is copied.
 fn output_may_be_linked(unit_kind: Option<&str>, outputs: &RustcOutputs, path: &Path) -> bool {
+    // A debug object is not in the list of outputs mbx unlinks before a
+    // compiler writes them, so the next compilation of its unit writes
+    // through whatever is there. It has to be a file of its own.
+    if !outputs.files.contains(&path.to_path_buf()) && path != outputs.dep_info {
+        return false;
+    }
     !outputs.is_executable(path)
         || matches!(unit_kind, Some("build-script" | "test" | "proc-macro"))
 }
@@ -5132,11 +5282,21 @@ fn publish_result<'a>(
     )?;
     blobs.extend([stdout.clone(), stderr.clone()]);
 
+    // A program keyed to the directories its debug map names is stored with
+    // the objects the map names beside it. Restored without them, it would
+    // have its line tables nowhere.
+    let action = candidates.publishable();
+    let debug_objects = if action_binds_debug_map(action) {
+        debug_objects(outputs)?
+    } else {
+        Vec::new()
+    };
     let output_paths = outputs
         .files
         .iter()
-        .chain(std::iter::once(&outputs.dep_info));
-    let mut files = Vec::with_capacity(outputs.files.len() + 1);
+        .chain(std::iter::once(&outputs.dep_info))
+        .chain(&debug_objects);
+    let mut files = Vec::with_capacity(outputs.files.len() + 1 + debug_objects.len());
     let mut hashed_outputs = Vec::with_capacity(outputs.files.len());
     // rustc's own outputs that nothing writes again in place: mbx unlinks a
     // read-only output before a compiler replaces it, and none of these is a
@@ -5197,7 +5357,6 @@ fn publish_result<'a>(
     }
     files.sort_by(|left, right| left.name.cmp(&right.name));
 
-    let action = candidates.publishable();
     blobs.push(staged_bytes(staging.path(), "action.json", &action.bytes)?);
 
     let metadata = canonical_json(&RustcMetadata {

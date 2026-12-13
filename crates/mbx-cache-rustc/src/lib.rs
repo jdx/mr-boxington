@@ -463,6 +463,8 @@ pub struct RustcInvocation {
     /// does not describe, and not a built-in target.
     custom_target: bool,
     link_output: LinkOutput,
+    /// See [`RustcInvocation::binds_debug_map`].
+    debug_map_bound: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -495,6 +497,12 @@ pub struct ParseOptions {
     /// chooses its own static-library file names, which the parser cannot
     /// know, so `-l static` bypasses.
     pub custom_target_search: bool,
+    /// The caller links a program with ld64's debug map left as the linker
+    /// writes it: naming this build's objects and archives by absolute path.
+    /// That is what a symbolizer or debugger can follow from any directory,
+    /// and it is specific to the directories named, so the action is keyed to
+    /// them; see [`RustcInvocation::binds_debug_map`].
+    pub bind_debug_map: bool,
 }
 
 impl ParseOptions {
@@ -510,6 +518,13 @@ impl ParseOptions {
     /// to a custom specification.
     pub fn with_custom_target_search(mut self, enabled: bool) -> Self {
         self.custom_target_search = enabled;
+        self
+    }
+
+    /// Options that also say whether a linked program's debug map keeps its
+    /// absolute paths, keying the program to the directories they name.
+    pub fn with_debug_map_binding(mut self, enabled: bool) -> Self {
+        self.bind_debug_map = enabled;
         self
     }
 }
@@ -551,6 +566,16 @@ impl RustcInvocation {
     pub fn parse_with(arguments: &[OsString], options: ParseOptions) -> Result<Self, BypassReason> {
         let expanded = expand_response_files(arguments)?;
         Parser::new(&expanded.arguments, options).parse()
+    }
+
+    /// Whether the program this links carries a debug map naming this build's
+    /// directories by absolute path, which its action key then names too.
+    ///
+    /// Such a program is the same in every build that uses those directories
+    /// and in no other, so it is shared after a clean or between CI runs at
+    /// one path, and not between checkouts.
+    pub fn binds_debug_map(&self) -> bool {
+        self.debug_map_bound
     }
 
     /// Whether this invocation links a native artifact, whose key must
@@ -1415,6 +1440,11 @@ struct ActionDescriptor {
     /// written before this field existed still serializes to the same bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     linker: Option<LinkerIdentity>,
+    /// Where this link's objects and archives are on this host, by the
+    /// placeholder each is keyed under, when the program's debug map names
+    /// them there. Omitted for every other action, which keeps its bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    debug_map: Option<BTreeMap<String, String>>,
     /// The state generation of the incremental session a result under this
     /// key carries. Omitted when the result carries none, which keeps every
     /// other key's bytes as they were before this field existed.
@@ -1588,6 +1618,11 @@ impl<'a> Parser<'a> {
         let source = self.source.clone().ok_or(BypassReason::MissingInput)?;
         let link_output = self.classify()?;
         self.require_native_libraries(link_output)?;
+        // A prefix the caller passed anyway already took the directories out
+        // of the map, so there is nothing left to bind.
+        let debug_map_bound = link_output == LinkOutput::NativeExecutable
+            && self.debug_map_binds_outputs()
+            && !self.oso_prefix_covers_outputs();
         let crate_name = self.crate_name.clone().map_or_else(
             || {
                 source
@@ -1617,6 +1652,7 @@ impl<'a> Parser<'a> {
             target: self.target,
             custom_target,
             link_output,
+            debug_map_bound,
         })
     }
 
@@ -2542,6 +2578,23 @@ impl Parser<'_> {
         })
     }
 
+    /// Whether the caller keys this link to the directories its debug map
+    /// names, which needs an absolute directory to name.
+    fn debug_map_binds_outputs(&self) -> bool {
+        self.options.bind_debug_map
+            && self
+                .out_dir
+                .as_deref()
+                .or_else(|| self.explicit_output.as_deref().and_then(Path::parent))
+                .is_some_and(Path::is_absolute)
+    }
+
+    /// Whether the debug map ld64 records is accounted for: stripped of this
+    /// build's directories, or named in the key along with them.
+    fn debug_map_is_modeled(&self) -> bool {
+        self.debug_map_binds_outputs() || self.oso_prefix_covers_outputs()
+    }
+
     /// Whether this invocation links an artifact for the host.
     ///
     /// An explicit `--target` bypasses even when it spells the host triple:
@@ -2601,12 +2654,11 @@ impl Parser<'_> {
                 // the binary, and mbx stores neither. Unpacked is macOS's
                 // debug-map arrangement -- debug info stays in the objects and
                 // nothing lands beside the binary -- so the same covering
-                // `-oso_prefix` that makes the debug map portable covers it.
+                // `-oso_prefix` that makes the debug map portable covers it,
+                // and so does a key that names the map's directories.
                 "split-debuginfo" => match value {
                     Some("off") => false,
-                    Some("unpacked") if cfg!(target_os = "macos") => {
-                        !self.oso_prefix_covers_outputs()
-                    }
+                    Some("unpacked") if cfg!(target_os = "macos") => !self.debug_map_is_modeled(),
                     _ => true,
                 },
                 // ld64 records absolute object paths and their timestamps in
@@ -2616,9 +2668,11 @@ impl Parser<'_> {
                 // strips those paths down to spellings every checkout
                 // shares, which is the same leniency a Linux link already
                 // gets for the paths rustc itself embeds; what remains
-                // (object timestamps) only shows up under verification.
+                // (object timestamps) only shows up under verification. A
+                // key that names the map's directories keeps the paths and
+                // gives up the sharing instead.
                 "debuginfo" if cfg!(target_os = "macos") => {
-                    !matches!(value, Some("0" | "none")) && !self.oso_prefix_covers_outputs()
+                    !matches!(value, Some("0" | "none")) && !self.debug_map_is_modeled()
                 }
                 // An rpath and a dynamically linked native program embed this
                 // checkout's absolute target directory. Cargo also passes
@@ -2934,12 +2988,69 @@ impl<'a> ActionBuilder<'a> {
             environment,
             inputs,
             linker: self.linker.clone(),
+            debug_map: self.debug_map_roots()?,
             incremental_state: self.incremental_state.clone(),
         };
         let bytes = canonical_json(&descriptor)
             .map_err(|error| BypassReason::Serialization(error.to_string()))?;
         let digest = CacheDigest::blake3(&bytes);
         Ok(RustcAction { digest, bytes })
+    }
+
+    /// The host directories a bound debug map names: the root behind each
+    /// placeholder that this link's output directory, search directories and
+    /// `--extern` files are keyed under.
+    ///
+    /// The map names objects in the output directory and members of the
+    /// archives linked, and ld64 resolves links in an archive's path before
+    /// recording it, so the roots are the resolved ones.
+    fn debug_map_roots(&self) -> Result<Option<BTreeMap<String, String>>, BypassReason> {
+        if !self.invocation.debug_map_bound {
+            return Ok(None);
+        }
+        let invocation = self.invocation;
+        let directory = invocation
+            .out_dir
+            .as_deref()
+            .or_else(|| invocation.explicit_output.as_deref().and_then(Path::parent));
+        let named = invocation
+            .arguments
+            .iter()
+            .filter_map(|argument| match argument {
+                Argument::SearchPath { path, .. } => Some(path.as_path()),
+                Argument::Extern {
+                    path: Some(path), ..
+                } => Some(path.as_path()),
+                _ => None,
+            })
+            .chain(directory);
+        let mut roots = BTreeMap::new();
+        for path in named {
+            let normalized = self.normalize_path(path)?;
+            let Some(placeholder) = normalized
+                .strip_prefix("${")
+                .and_then(|rest| rest.split_once('}'))
+                .map(|(placeholder, _)| placeholder)
+            else {
+                continue;
+            };
+            if roots.contains_key(placeholder) {
+                continue;
+            }
+            let Some(mapping) = self
+                .mappings
+                .iter()
+                .find(|mapping| mapping.placeholder == placeholder)
+            else {
+                continue;
+            };
+            let root = mapping
+                .root
+                .to_str()
+                .ok_or_else(|| BypassReason::NonUtf8Path(mapping.root.clone()))?;
+            roots.insert(placeholder.to_owned(), root.to_owned());
+        }
+        Ok(Some(roots))
     }
 
     fn invocation_descriptor(&self) -> Result<InvocationDescriptor, BypassReason> {

@@ -28,6 +28,7 @@ mod cgroup;
 pub mod cli;
 #[doc(hidden)]
 pub mod config;
+mod debug_map;
 #[doc(hidden)]
 pub mod doctor;
 pub(crate) mod events;

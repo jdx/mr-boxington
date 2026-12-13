@@ -1026,6 +1026,135 @@ fn validates_exact_rustc_output_set() {
     assert!(files.iter().any(|(_, path)| path == &outputs.dep_info));
 }
 
+/// A program stored with the objects its debug map names gets them back
+/// beside it, and nothing else rides in under that allowance.
+#[test]
+fn a_program_is_restored_with_the_debug_objects_stored_beside_it() {
+    let root = tempfile::tempdir().unwrap();
+    let mut outputs = test_outputs(root.path());
+    outputs.files = vec![outputs.directory.join("demo-1a2b")];
+    let program = || {
+        let mut program = test_file("demo-1a2b");
+        program.executable = true;
+        program
+    };
+    let stored = |extra: &[&str]| {
+        let mut files = vec![program(), test_file("demo.d")];
+        files.extend(extra.iter().map(|name| test_file(name)));
+        validated_outputs(test_directory(files), &outputs)
+    };
+
+    let files = stored(&["demo-1a2b.demo.f407-cgu.0.rcgu.o", "demo-1a2b.9xk.rcgu.o"]).unwrap();
+    assert_eq!(files.len(), 4);
+    for name in ["demo-1a2b.demo.f407-cgu.0.rcgu.o", "demo-1a2b.9xk.rcgu.o"] {
+        assert!(
+            files
+                .iter()
+                .any(|(node, path)| node.name == name && path == &outputs.directory.join(name)),
+            "{name}"
+        );
+    }
+    assert_eq!(stored(&[]).unwrap().len(), 2);
+
+    // Another program's object, a file that is not an object, a name that
+    // leaves the directory, and the same object twice.
+    for extra in [
+        &["other-1a2b.cgu.0.rcgu.o"][..],
+        &["demo-1a2b.notes"][..],
+        &["demo-1a2b.a/b.rcgu.o"][..],
+        &["demo-1a2b.a.rcgu.o", "demo-1a2b.a.rcgu.o"][..],
+    ] {
+        assert!(stored(extra).is_err(), "{extra:?}");
+    }
+    // An object is not something to run.
+    let mut object = test_file("demo-1a2b.a.rcgu.o");
+    object.executable = true;
+    assert!(
+        validated_outputs(
+            test_directory(vec![program(), test_file("demo.d"), object]),
+            &outputs
+        )
+        .is_err()
+    );
+    // A library has no debug map, so nothing is taken beside it.
+    let library = test_outputs(root.path());
+    assert!(
+        validated_outputs(
+            test_directory(vec![
+                test_file("libdemo.rlib"),
+                test_file("demo.d"),
+                test_file("libdemo.rlib.a.rcgu.o"),
+            ]),
+            &library
+        )
+        .is_err()
+    );
+
+    // The next compilation writes through an object, so it is never a link
+    // into the store, whatever the unit.
+    let object = outputs.directory.join("demo-1a2b.a.rcgu.o");
+    assert!(output_may_be_linked(
+        Some("test"),
+        &outputs,
+        &outputs.files[0]
+    ));
+    assert!(!output_may_be_linked(Some("test"), &outputs, &object));
+    assert!(output_may_be_linked(None, &library, &library.files[0]));
+}
+
+/// Tests and binaries with debug info keep their debug map. Build scripts and
+/// proc macros do not: every checkout should build the same bytes of those.
+#[test]
+fn programs_with_debug_info_keep_their_debug_map() {
+    let keeps =
+        |values: &[&str]| keeps_debug_map(&values.iter().map(OsString::from).collect::<Vec<_>>());
+    assert!(keeps(&[
+        "--crate-name",
+        "app",
+        "--test",
+        "-C",
+        "debuginfo=2"
+    ]));
+    assert!(keeps(&[
+        "--crate-name=app",
+        "--crate-type",
+        "bin",
+        "-Cdebuginfo=line-tables-only"
+    ]));
+    assert!(keeps(&[
+        "--crate-name=app",
+        "--crate-type=bin",
+        "--codegen=debuginfo=1"
+    ]));
+    assert!(keeps(&["--crate-name=app", "--crate-type=bin", "-g"]));
+    assert!(keeps(&["--crate-name=build_script_build", "--test", "-g"]));
+    // The last level given is the one rustc uses.
+    assert!(!keeps(&[
+        "--crate-name=app",
+        "--test",
+        "-g",
+        "-C",
+        "debuginfo=0"
+    ]));
+    assert!(keeps(&[
+        "--crate-name=app",
+        "--test",
+        "-Cdebuginfo=none",
+        "-Cdebuginfo=2"
+    ]));
+    for arguments in [
+        &["--crate-name=app", "--test"][..],
+        &["--crate-name=app", "--crate-type=bin", "-Cdebuginfo=0"][..],
+        &["--crate-name=app", "--crate-type=lib", "-g"][..],
+        &["--crate-name=app", "--crate-type=proc-macro", "-g"][..],
+        &["--crate-name=app", "--crate-type=bin,lib", "-g"][..],
+        &["--crate-name=app", "-g"][..],
+        &["--crate-name=build_script_build", "--crate-type=bin", "-g"][..],
+    ] {
+        assert!(!keeps(arguments), "{arguments:?}");
+    }
+}
+
 #[test]
 fn rejects_cached_output_path_traversal() {
     let root = tempfile::tempdir().unwrap();
@@ -1596,26 +1725,32 @@ fn the_shim_appends_an_oso_prefix_for_cached_links() {
         "/work/target/debug/deps",
         "src/main.rs",
     ]);
-    let extended = with_oso_prefix(&base, true);
+    let extended = with_oso_prefix(&base, true, false).0;
     assert_eq!(
         extended.last().unwrap(),
         &OsString::from("-Clink-arg=-Wl,-oso_prefix,/work/target/debug/"),
     );
     let example = arguments(&["--out-dir=/work/target/debug/examples", "examples/app.rs"]);
-    assert_eq!(with_oso_prefix(&example, true).last(), extended.last());
+    assert_eq!(
+        with_oso_prefix(&example, true, false).0.last(),
+        extended.last()
+    );
     let build_script = arguments(&[
         "--out-dir=/work/target/debug/build/package-hash",
         "build.rs",
     ]);
-    assert_eq!(with_oso_prefix(&build_script, true).last(), extended.last());
+    assert_eq!(
+        with_oso_prefix(&build_script, true, false).0.last(),
+        extended.last()
+    );
     // Off when links are not cached, when the caller chose a prefix, and when
     // there is no output directory to cover.
-    assert_eq!(with_oso_prefix(&base, false).len(), base.len());
+    assert_eq!(with_oso_prefix(&base, false, false).0.len(), base.len());
     let mut chosen = base.clone();
     chosen.push("-Clink-arg=-Wl,-oso_prefix,/elsewhere/".into());
-    assert_eq!(with_oso_prefix(&chosen, true).len(), chosen.len());
+    assert_eq!(with_oso_prefix(&chosen, true, false).0.len(), chosen.len());
     let query = arguments(&["--print=cfg"]);
-    assert_eq!(with_oso_prefix(&query, true).len(), query.len());
+    assert_eq!(with_oso_prefix(&query, true, false).0.len(), query.len());
     // An explicit `--target` is never a host link, so nothing is appended:
     // handing a wasm link this flag would bypass it as unmodeled.
     let wasm = arguments(&[
@@ -1626,7 +1761,7 @@ fn the_shim_appends_an_oso_prefix_for_cached_links() {
         "/work/target/wasm32-unknown-unknown/debug/deps",
         "src/main.rs",
     ]);
-    assert_eq!(with_oso_prefix(&wasm, true).len(), wasm.len());
+    assert_eq!(with_oso_prefix(&wasm, true, false).0.len(), wasm.len());
     let split_target = arguments(&[
         "--target",
         "wasm32-unknown-unknown",
@@ -1634,16 +1769,34 @@ fn the_shim_appends_an_oso_prefix_for_cached_links() {
         "src/main.rs",
     ]);
     assert_eq!(
-        with_oso_prefix(&split_target, true).len(),
+        with_oso_prefix(&split_target, true, false).0.len(),
         split_target.len()
     );
     let relative = arguments(&["--out-dir", "target/debug/deps", "src/main.rs"]);
-    assert_eq!(with_oso_prefix(&relative, true).len(), relative.len());
+    assert_eq!(
+        with_oso_prefix(&relative, true, false).0.len(),
+        relative.len()
+    );
     let split = arguments(&["--out-dir=/work/target/debug/deps", "src/main.rs"]);
     assert_eq!(
-        with_oso_prefix(&split, true).last().unwrap(),
+        with_oso_prefix(&split, true, false).0.last().unwrap(),
         &OsString::from("-Clink-arg=-Wl,-oso_prefix,/work/target/debug/"),
     );
+    // A program that keeps its debug map gets no prefix and says so. What is
+    // not a program, or has no directory to name, is as it was.
+    let (kept, bound) = with_oso_prefix(&base, true, true);
+    assert!(bound);
+    assert!(
+        !kept
+            .iter()
+            .any(|argument| argument.to_string_lossy().contains("oso_prefix"))
+    );
+    let (stripped, bound) = with_oso_prefix(&split, true, true);
+    assert!(!bound);
+    assert_eq!(stripped.last(), extended.last());
+    assert!(!with_oso_prefix(&relative, true, true).1);
+    assert!(!with_oso_prefix(&base, false, true).1);
+    assert!(!with_oso_prefix(&chosen, true, true).1);
 }
 
 fn in_place_node(bytes: &[u8], executable: bool) -> CacheFileNode {

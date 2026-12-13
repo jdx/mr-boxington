@@ -4040,6 +4040,152 @@ fn a_covering_oso_prefix_makes_a_debug_link_portable() {
     );
 }
 
+fn bound_debug_maps() -> ParseOptions {
+    native_links().with_debug_map_binding(true)
+}
+
+/// A test's link in the checkout at `/work/<checkout>`, and the context that
+/// keys it there.
+fn checkout_link(
+    checkout: &str,
+    options: ParseOptions,
+    extra: &[&str],
+) -> (RustcInvocation, ActionContext) {
+    let root = absolute(&["work", checkout]);
+    let deps = root.join("target/debug/deps");
+    let mut arguments = vec![
+        "--crate-name=widget".to_owned(),
+        "--emit=dep-info,link".to_owned(),
+        format!("--out-dir={}", deps.display()),
+        format!("-Ldependency={}", deps.display()),
+        format!("--extern=serde={}", deps.join("libserde.rlib").display()),
+    ];
+    arguments.extend(extra.iter().map(|argument| (*argument).to_owned()));
+    arguments.push("src/lib.rs".to_owned());
+    let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+    let invocation = RustcInvocation::parse_with(&arguments, options).unwrap();
+    let mut context = context(&[("src/lib.rs", "source")]);
+    context.working_dir = root.clone();
+    context.path_mappings = vec![
+        PathMapping::new(root.join("target"), "target"),
+        PathMapping::new(&root, "workspace"),
+        PathMapping::new(sysroot(), "sysroot"),
+    ];
+    context.inputs.push(ActionInput {
+        path: deps.join("libserde.rlib"),
+        digest: digest("serde"),
+    });
+    (invocation, context)
+}
+
+/// A program whose debug map keeps its absolute paths is the same wherever
+/// those directories are the same and nowhere else, and its key says so.
+#[test]
+fn a_bound_debug_map_keys_a_program_to_its_directories() {
+    let key = |checkout: &str, options: ParseOptions| {
+        let (invocation, context) = checkout_link(checkout, options, &["--test"]);
+        let action = invocation
+            .action_linked_by(context, Some(test_linker()))
+            .unwrap();
+        let descriptor: serde_json::Value = serde_json::from_slice(&action.bytes).unwrap();
+        (invocation.binds_debug_map(), action.digest, descriptor)
+    };
+
+    // Unbound, two checkouts agree, and the key has no trace of the field.
+    let (bound, one, descriptor) = key("one", native_links());
+    assert!(!bound);
+    assert_eq!(one, key("two", native_links()).1);
+    assert!(descriptor.get("debug_map").is_none(), "{descriptor}");
+
+    // Bound, the key names where the target directory is on this host.
+    let (bound, bound_one, descriptor) = key("one", bound_debug_maps());
+    assert!(bound);
+    assert_ne!(bound_one, one);
+    assert_eq!(bound_one, key("one", bound_debug_maps()).1);
+    assert_ne!(bound_one, key("two", bound_debug_maps()).1);
+    let target = absolute(&["work", "one", "target"]);
+    assert_eq!(
+        descriptor["debug_map"],
+        serde_json::json!({ "target": target.to_str().unwrap() }),
+        "{descriptor}"
+    );
+    // The rest of the key is the portable one's.
+    assert_eq!(
+        descriptor["arguments"],
+        key("one", native_links()).2["arguments"]
+    );
+}
+
+/// Only a program somebody runs has a map worth keeping. A proc macro's bytes
+/// are in its dependents' keys, and a library links nothing.
+#[test]
+fn only_programs_bind_their_debug_map() {
+    let binds = |extra: &[&str]| {
+        checkout_link("one", bound_debug_maps(), extra)
+            .0
+            .binds_debug_map()
+    };
+    assert!(binds(&["--test"]));
+    assert!(binds(&["--crate-type=bin"]));
+    assert!(!binds(&["--crate-type=proc-macro"]));
+    assert!(!binds(&["--crate-type=lib"]));
+    assert!(
+        !checkout_link("one", native_links(), &["--crate-type=bin"])
+            .0
+            .binds_debug_map()
+    );
+    // A relative output directory names nothing a key could hold.
+    let relative = RustcInvocation::parse_with(
+        &args(&[
+            "--crate-name=widget",
+            "--test",
+            "--emit=dep-info,link",
+            "--out-dir=target/debug/deps",
+            "src/lib.rs",
+        ]),
+        bound_debug_maps(),
+    )
+    .unwrap();
+    assert!(!relative.binds_debug_map());
+}
+
+/// Binding is the other way a macOS debug link is accounted for: the map
+/// keeps its paths, and the key carries them.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_bound_debug_map_admits_a_macos_debug_link() {
+    for debug in ["-Cdebuginfo=2", "-g", "-Csplit-debuginfo=unpacked"] {
+        let (invocation, _) = checkout_link("one", bound_debug_maps(), &["--test", debug]);
+        assert!(invocation.binds_debug_map(), "{debug}");
+    }
+    // A prefix the caller passed has already taken the directories out.
+    let covering = format!(
+        "-Clink-arg=-Wl,-oso_prefix,{}/",
+        absolute(&["work", "one"]).display()
+    );
+    let (invocation, _) = checkout_link(
+        "one",
+        bound_debug_maps(),
+        &["--test", "-Cdebuginfo=2", &covering],
+    );
+    assert!(!invocation.binds_debug_map());
+    // Packed debug info still leaves a bundle nothing stores.
+    let packed = args(&[
+        "--crate-name=widget",
+        "--test",
+        "--emit=dep-info,link",
+        "--out-dir=/work/one/target/debug/deps",
+        "-Csplit-debuginfo=packed",
+        "src/lib.rs",
+    ]);
+    assert_eq!(
+        RustcInvocation::parse_with(&packed, bound_debug_maps()),
+        Err(BypassReason::UnportableNativeLink(
+            "split-debuginfo=packed".into()
+        ))
+    );
+}
+
 /// Cargo passes `-C linker-plugin-lto` to every dependency of a build whose
 /// profile turns LTO on, so bypassing it left such builds without a cache for
 /// anything but the workspace. The switch is keyed; a plugin path is a host
