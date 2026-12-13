@@ -44,7 +44,7 @@ SEED = "seed"
 ACTION_VERSIONS = {
     "rust-cache": "2.9.3",
     "kache-action": "v1",
-    "mr-boxington-action": "1.8.0",
+    "mr-boxington-action": "1.8.1",
 }
 
 # One compiler for every job of a run. Runner images roll out over days and
