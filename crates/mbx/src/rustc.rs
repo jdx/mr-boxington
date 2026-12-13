@@ -1055,8 +1055,21 @@ pub(crate) fn compile(
         }
         // A verified macro's dependents have to be keyed as a restored one's
         // are, or they are never looked up, let alone verified.
-        if output.status.success() {
-            record_proc_macro(&invocation, &arguments, &outputs, &cached.action);
+        // Named from what was just compiled, not from the lookup: a source
+        // edited between the two would leave the new library under the old
+        // action.
+        if output.status.success() && compiles_a_proc_macro(&arguments, invocation.crate_name()) {
+            match compiled_action(
+                &compilation,
+                &outputs.dep_info,
+                compilation_started,
+                &input_snapshots,
+            ) {
+                Ok(action) => record_proc_macro(&invocation, &arguments, &outputs, &action),
+                Err(error) => {
+                    session::report_shim_warning(&format!("proc macro was not recorded: {error:#}"))
+                }
+            }
         }
         if let Some(objects) = objects.take() {
             objects.remove_superseded(&output.status);
@@ -3565,6 +3578,23 @@ fn action_from_parsed_dep_info(
     crate::proc_macro_identity::apply(&mut context.inputs);
     let candidates = ActionCandidates::build(compilation, context)?;
     Ok((candidates, discovered))
+}
+
+/// The key of the compilation that just ran, refusing one whose inputs no
+/// longer match what the compiler read.
+fn compiled_action(
+    compilation: &Compilation<'_>,
+    dep_info: &Path,
+    started: SystemTime,
+    snapshots: &std::io::Result<BTreeMap<PathBuf, FileSnapshot>>,
+) -> Result<CacheDigest> {
+    let snapshots = snapshots
+        .as_ref()
+        .map_err(|error| eyre::eyre!(error.to_string()))?;
+    let (candidates, discovered) = action_from_dep_info(compilation, dep_info)?;
+    discovered.verify_not_modified_since_with_snapshots(started, snapshots)?;
+    discovered.verify()?;
+    Ok(candidates.literal.digest)
 }
 
 /// Build the shared key context for dep-info and prediction lookups, including
