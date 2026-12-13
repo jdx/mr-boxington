@@ -473,6 +473,9 @@ fn cli_primary_wrapper_without_file_config_is_preserved() {
         String::from_utf8_lossy(&mbx.stderr)
     );
     assert_eq!(fixture.binary_output("cli-only-mbx"), "cli");
+    // A session would export the wrapper to nested builds, which plain Cargo
+    // does not, and would cache nothing while deferring to it.
+    assert!(!fixture.root.join("stats-cli-only-mbx.json").exists());
 }
 
 #[test]

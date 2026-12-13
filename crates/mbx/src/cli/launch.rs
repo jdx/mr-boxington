@@ -250,6 +250,12 @@ pub(super) fn configured_wrappers(
     let workspace_needed = !workspace_masked;
 
     let cli = cli_wrapper_overrides(arguments, cwd, rustc_needed, workspace_needed)?;
+    // A session defers to a primary wrapper, so it would cache nothing, and
+    // it would hand this invocation's wrapper on to the builds that tests and
+    // build scripts start. An empty value only cancels a configured one.
+    if matches!(cli.rustc, Some(Some(_))) {
+        return None;
+    }
 
     let cargo_home = cargo_home(cwd, &environment);
     let root = config_root(cwd, arguments, cargo_home.as_deref());
@@ -272,7 +278,7 @@ pub(super) fn configured_wrappers(
         .cargo_home(cargo_home);
     let config = cargo_config2::Config::load_with_options(&root, options).ok()?;
     let config = without_empty_wrappers(config);
-    let workspace_from_cli = workspace_needed && cli.workspace.is_some();
+    let workspace_from_cli = matches!(cli.workspace, Some(Some(_)));
     let resolve = |needed: bool, cli: Option<Option<PathBuf>>, file: Option<PathBuf>| match cli
         .unwrap_or(file)
         .filter(|_| needed)
@@ -1022,6 +1028,23 @@ mod tests {
         assert!(overrides(&["build.rustc-workspace-wrapper=unquoted"]).is_none());
         assert!(overrides(&["build.rustc-workspace-wrapper=1"]).is_none());
         assert!(overrides(&["include=['extra.toml']"]).is_none());
+    }
+
+    #[test]
+    fn an_empty_cli_workspace_wrapper_is_not_one_cargo_applies() {
+        let temp = tempfile::tempdir().unwrap();
+        let environment = BTreeMap::from([(
+            "CARGO_HOME".to_string(),
+            temp.path().to_string_lossy().into_owned(),
+        )]);
+        for (value, from_cli) in [("''", false), ("'clippy-driver'", true)] {
+            let arguments = [
+                "--config".to_string(),
+                format!("build.rustc-workspace-wrapper={value}"),
+            ];
+            let wrappers = configured_wrappers(temp.path(), &arguments, &environment).unwrap();
+            assert_eq!(wrappers.workspace_from_cli, from_cli, "{value}");
+        }
     }
 
     #[test]
