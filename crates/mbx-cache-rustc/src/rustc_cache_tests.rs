@@ -3661,6 +3661,10 @@ fn a_linker_thread_count_is_keyed_on_a_native_linux_link() {
         "--crate-type=cdylib",
         "--test",
     ] {
+        // Other hosts do not cache a cdylib link at all.
+        if crate_type == "--crate-type=cdylib" && !cfg!(target_os = "linux") {
+            continue;
+        }
         let parsed = link(crate_type, flag);
         if !cfg!(target_os = "linux") {
             assert_eq!(
