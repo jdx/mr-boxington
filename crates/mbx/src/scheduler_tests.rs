@@ -2808,6 +2808,7 @@ fn sim_request(
             mem_cap: None,
             domain_memory_cap: None,
             domain_cpu_cap: None,
+            cpus_outside_affinity: 0,
             priority: "normal".into(),
             domain: domain.0.into(),
             domain_capacity: domain.1,
@@ -6535,4 +6536,83 @@ fn a_charge_goes_with_its_lease() {
     );
     assert!(!dead.exists());
     assert!(!left.exists());
+}
+
+/// A pool of four cores in a four-core cgroup, as a process pinned to
+/// `pinned` of them sees it.
+fn pinned_pool(dir: &Path, pinned: u64) -> Pool {
+    let mut pool = pool_at(dir, 4, 0);
+    pool.set_local_budget(0, true, pinned, None);
+    pool.set_cpus_outside_affinity(4, 0);
+    pool
+}
+
+#[test]
+fn a_pinned_compile_starts_beside_a_reservation_that_fits_on_other_cpus() {
+    let dir = tempfile::tempdir().unwrap();
+    let reserving = pinned_pool(dir.path(), 4);
+    let _reservation = reserving.reserve(Some(3), None).unwrap();
+    let pinned = pinned_pool(dir.path(), 3);
+    assert_eq!(pinned.cpus_outside_affinity, 1);
+    assert!(pinned.try_admit(1, None).unwrap().is_some());
+}
+
+#[test]
+fn a_pinned_compile_waits_for_a_reservation_that_fills_the_cgroup() {
+    let dir = tempfile::tempdir().unwrap();
+    let reserving = pinned_pool(dir.path(), 4);
+    let _reservation = reserving.reserve(Some(4), None).unwrap();
+    let pinned = pinned_pool(dir.path(), 3);
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(None, None, 1, 0);
+    assert!(
+        pinned
+            .try_admit_state(one, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    // Four reserved, one of them assumed to sit outside the pin. The pool is
+    // full too, but the reservation is still what fills this ceiling.
+    assert_eq!(state.held_back_by_reservation, Some((4, 3)));
+}
+
+#[test]
+fn compiles_are_charged_in_full_against_a_pinned_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let pinned = pinned_pool(dir.path(), 3);
+    let demand = Demand::new("compile", false);
+    let one = record_resources(None, None, 1, 0);
+    let held: Vec<_> = (0..3)
+        .map(|_| {
+            pinned
+                .try_admit_named(one, 1, None, &mut None, Some(&demand))
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    let mut state = AdmissionState::new(0);
+    assert!(
+        pinned
+            .try_admit_state(one, 1, None, &mut state, Some(&demand))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.held_back_by_reservation, None);
+    drop(held);
+}
+
+#[test]
+fn an_unpinned_compile_names_the_reservation_that_holds_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pinned_pool(dir.path(), 4);
+    assert_eq!(pool.cpus_outside_affinity, 0);
+    let _reservation = pool.reserve(Some(4), None).unwrap();
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(None, None, 1, 0);
+    assert!(
+        pool.try_admit_state(one, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.held_back_by_reservation, Some((4, 4)));
 }

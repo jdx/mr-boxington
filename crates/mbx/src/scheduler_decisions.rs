@@ -331,7 +331,7 @@ impl Pool {
         event.free.push(FreeScope::new(
             "domain",
             request.domain_budget(),
-            domain_used(live, &request.domain),
+            domain_used(live, &request.domain, request.cpus_outside_affinity),
         ));
         if let Some((id, capacity)) = &request.build {
             event.free.push(FreeScope::new(

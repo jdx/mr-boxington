@@ -287,6 +287,53 @@ fn inherited_limit(domains: &[Domain]) -> Option<u64> {
         .min()
 }
 
+/// The lowest CPU quota or cpuset size on this process's cgroup or a visible
+/// ancestor, in whole CPUs. Unlike `available_parallelism`, process affinity
+/// does not narrow it.
+pub(crate) fn cpu_limit() -> Option<u64> {
+    let (Ok(groups), Ok(mounts)) = (
+        std::fs::read_to_string("/proc/self/cgroup"),
+        std::fs::read_to_string("/proc/self/mountinfo"),
+    ) else {
+        return None;
+    };
+    cpu_limits(&groups, &mounts)
+}
+
+fn cpu_limits(groups: &str, mounts: &str) -> Option<u64> {
+    let quotas = domains_for(groups, mounts, "cpu")
+        .iter()
+        .flat_map(|domain| {
+            domain
+                .current
+                .ancestors()
+                .take_while(|path| path.starts_with(&domain.mount))
+                .filter_map(|directory| read_cpu_quota(directory, domain.v2))
+        })
+        .min();
+    let cpusets = domains_for(groups, mounts, "cpuset")
+        .iter()
+        .filter_map(|domain| {
+            let effective = if domain.v2 {
+                "cpuset.cpus.effective"
+            } else {
+                "cpuset.effective_cpus"
+            };
+            // The nearest effective set already includes inherited limits.
+            domain
+                .current
+                .ancestors()
+                .take_while(|path| path.starts_with(&domain.mount))
+                .find_map(|directory| {
+                    [effective, "cpuset.cpus"].iter().find_map(|name| {
+                        cpuset_size(&std::fs::read_to_string(directory.join(name)).ok()?)
+                    })
+                })
+        })
+        .min();
+    quotas.into_iter().chain(cpusets).min()
+}
+
 /// The lowest CPU quota or cpuset size on a visible ancestor of this process's
 /// cgroup, in whole CPUs, not counting the process's own cgroup.
 ///

@@ -225,6 +225,8 @@ const PRIORITY_WAIT_FRESHNESS: Duration = Duration::from_secs(2);
 const PRIORITY_STAMP_INTERVAL: Duration = Duration::from_millis(500);
 /// How often a blocked compilation reports its wait status.
 const SLOW_WAIT_NOTICE: Duration = Duration::from_secs(60);
+/// How long a compilation waits on a reservation before saying so.
+const RESERVATION_NOTICE: Duration = Duration::from_secs(10);
 /// How long the available-memory gate may defer one compilation.
 ///
 /// The gate exists to avoid piling predicted-heavy work onto a machine that is
@@ -583,6 +585,10 @@ struct Waiting {
     domain_memory_cap: Option<u64>,
     #[serde(default)]
     domain_cpu_cap: Option<u64>,
+    /// The cores of this waiter's domain that its affinity excludes; see
+    /// [`Pool::cpus_outside_affinity`].
+    #[serde(default)]
+    cpus_outside_affinity: u64,
     bytes_per_permit: u64,
     build: Option<(String, u64)>,
 }
@@ -624,6 +630,9 @@ struct AdmissionState {
     last_gate: Option<&'static str>,
     feedback_due: bool,
     feedback: Option<WaitSnapshot>,
+    /// The cores reservations hold in this domain, when they alone keep the
+    /// request from fitting it.
+    held_back_by_reservation: Option<(u64, u64)>,
 }
 
 impl AdmissionState {
@@ -634,6 +643,7 @@ impl AdmissionState {
             last_gate: None,
             feedback_due: false,
             feedback: None,
+            held_back_by_reservation: None,
         }
     }
 }
@@ -697,6 +707,12 @@ fn record_resources(cpu: Option<u64>, memory: Option<u64>, weight: u64, unit: u6
 }
 
 impl Lease {
+    /// Whether `mbx reserve` or a nextest run holds this, rather than a
+    /// compiler or test admitted for its own demand.
+    fn is_reservation(&self) -> bool {
+        self.name.is_none()
+    }
+
     fn resources(&self) -> Resources {
         record_resources(
             self.cpu,
@@ -869,12 +885,13 @@ fn add_subset_weight(sums: &mut [u64], weight: usize) {
 }
 
 fn scope_used<'a>(leases: impl Iterator<Item = &'a Lease>) -> Resources {
-    leases.fold(Resources::default(), |used, lease| {
-        let charge = lease.resources();
-        Resources {
-            cpu: used.cpu.saturating_add(charge.cpu),
-            memory_bytes: used.memory_bytes.saturating_add(charge.memory_bytes),
-        }
+    total(leases.map(Lease::resources))
+}
+
+fn total(charges: impl Iterator<Item = Resources>) -> Resources {
+    charges.fold(Resources::default(), |used, charge| Resources {
+        cpu: used.cpu.saturating_add(charge.cpu),
+        memory_bytes: used.memory_bytes.saturating_add(charge.memory_bytes),
     })
 }
 
@@ -937,11 +954,57 @@ fn memory_cgroups() -> &'static [String] {
     }
 }
 
-fn domain_used(live: &[Lease], domain: &str) -> Resources {
-    scope_used(
-        live.iter()
-            .filter(|lease| lease.domain.as_deref().is_none_or(|id| id == domain)),
-    )
+/// What the leases of `domain` charge against its ceiling, as seen by a
+/// process whose affinity excludes `outside` of the domain's CPUs.
+///
+/// A reservation names a number of cores, not which ones, so it is charged to
+/// the process's own CPUs only for what does not fit on the others. Compilers
+/// are always charged in full.
+fn domain_charges(live: &[Lease], domain: &str, mut outside: u64) -> Vec<Resources> {
+    live.iter()
+        .filter(|lease| lease.domain.as_deref().is_none_or(|id| id == domain))
+        .map(|lease| {
+            let mut resources = lease.resources();
+            if lease.is_reservation() {
+                let elsewhere = resources.cpu.min(outside);
+                resources.cpu -= elsewhere;
+                outside -= elsewhere;
+            }
+            resources
+        })
+        .collect()
+}
+
+fn domain_used(live: &[Lease], domain: &str, outside: u64) -> Resources {
+    total(domain_charges(live, domain, outside).into_iter())
+}
+
+/// The cores reservations hold in the request's domain and that domain's
+/// ceiling, when the request would fit it were they released.
+fn reservation_holding_back(live: &[Lease], request: &Waiting) -> Option<(u64, u64)> {
+    let budget = request.domain_budget();
+    let charge = request.resources();
+    let used = domain_used(live, &request.domain, request.cpus_outside_affinity);
+    if budget.fits(used, charge) {
+        return None;
+    }
+    let others: Vec<_> = live
+        .iter()
+        .filter(|lease| !lease.is_reservation())
+        .cloned()
+        .collect();
+    if !budget.fits(domain_used(&others, &request.domain, 0), charge) {
+        return None;
+    }
+    let reserved = scope_used(live.iter().filter(|lease| {
+        lease.is_reservation()
+            && lease
+                .domain
+                .as_deref()
+                .is_none_or(|id| id == request.domain)
+    }))
+    .cpu;
+    (reserved > 0).then_some((reserved, budget.cpu))
 }
 
 fn build_fits(live: &[Lease], build: &Option<(String, u64)>, cpu: u64) -> bool {
@@ -978,10 +1041,10 @@ fn older_exception(live: &[Lease], older: &Waiting, request: &Waiting) -> Option
             != request.build.as_ref().map(|(id, _)| id))
         .then_some("exception:build");
     }
-    if !older
-        .domain_budget()
-        .fits(domain_used(live, &older.domain), older.resources())
-    {
+    if !older.domain_budget().fits(
+        domain_used(live, &older.domain, older.cpus_outside_affinity),
+        older.resources(),
+    ) {
         return (older.domain != request.domain).then_some("exception:domain");
     }
     None
@@ -1013,9 +1076,10 @@ fn admission_decision_traced<'a>(
     let budget = request.global_budget(fallback);
     let charge = request.resources();
     if !build_fits(live, &request.build, charge.cpu)
-        || !request
-            .domain_budget()
-            .fits(domain_used(live, &request.domain), charge)
+        || !request.domain_budget().fits(
+            domain_used(live, &request.domain, request.cpus_outside_affinity),
+            charge,
+        )
         || !budget.fits(scope_used(live.iter()), charge)
     {
         return AdmissionDecision::Waiting;
@@ -1041,20 +1105,17 @@ fn admission_decision_traced<'a>(
     if !ordered_blocked {
         return AdmissionDecision::Ordered;
     }
-    let scope_allows = |budget: Resources, build: Option<&str>, domain: Option<&str>| {
-        let live: Vec<_> = live
-            .iter()
-            .filter(|lease| {
-                build.is_none_or(|id| lease.build_id.as_deref() == Some(id))
-                    && domain.is_none_or(|id| {
-                        lease
-                            .domain
-                            .as_deref()
-                            .is_none_or(|lease_id| lease_id == id)
-                    })
-            })
-            .map(Lease::resources)
-            .collect();
+    // `domain` carries the CPUs of it that the scope's owner cannot run on.
+    let scope_allows = |budget: Resources, build: Option<&str>, domain: Option<(&str, u64)>| {
+        let live: Vec<_> = match domain {
+            Some((id, outside)) => domain_charges(live, id, outside),
+            None => live
+                .iter()
+                .filter(|lease| build.is_none_or(|id| lease.build_id.as_deref() == Some(id)))
+                .map(Lease::resources)
+                .collect(),
+        };
+        let domain = domain.map(|(id, _)| id);
         let heads: Vec<_> = older
             .iter()
             .filter(|waiter| {
@@ -1125,9 +1186,11 @@ fn admission_decision_traced<'a>(
             return AdmissionDecision::Waiting;
         }
         let domain = waiter.domain_budget();
+        let outside = waiter.cpus_outside_affinity;
         if waiter.domain == request.domain
-            && checked.insert((false, domain.cpu, domain.memory_bytes))
-            && !scope_allows(domain, None, Some(&waiter.domain))
+            && checked.insert((false, domain.cpu + outside, domain.memory_bytes))
+            && checked.insert((false, outside, u64::MAX - domain.cpu))
+            && !scope_allows(domain, None, Some((&waiter.domain, outside)))
         {
             return AdmissionDecision::Waiting;
         }
@@ -1830,6 +1893,9 @@ pub(crate) struct Pool {
     legacy_domain_capacity: u64,
     memory_capacity: u64,
     domain_memory_capacity: u64,
+    /// How many more cores `domain_capacity` would allow without this
+    /// process's CPU affinity, as under `taskset`. Zero when unpinned.
+    cpus_outside_affinity: u64,
     /// A per-Cargo-build ceiling, separate from the machine-wide capacity.
     build: Option<(String, u64)>,
     /// Whether a permit from this pool lets its compiler's children skip
@@ -1891,6 +1957,7 @@ pub(crate) fn reservation_pool(config: &Config, priority: SchedulerPriority) -> 
             local_cpus(scheduler.reserve_cpus),
             crate::util::memory_total_bytes(),
         );
+        pool.set_cpus_outside_affinity(domain_cpus(), scheduler.reserve_cpus);
         pool.events = config.events;
         pool.pressure = scheduler.pressure;
         // A reserved command runs where it is started; supervision moves
@@ -1924,6 +1991,7 @@ fn resolve_pool() -> Option<Pool> {
                 local_cpus(reserve),
                 crate::util::memory_total_bytes(),
             );
+            pool.set_cpus_outside_affinity(domain_cpus(), reserve);
             pool.pressure = env_number(SCHED_PRESSURE_ENV) == Some(1);
             pool.export_permit_marker = true;
             pool.build = std::env::var(SCHED_BUILD_ID_ENV)
@@ -1961,6 +2029,19 @@ fn default_capacity() -> u64 {
 /// the machine.
 fn local_cpus(reserve: u64) -> u64 {
     default_capacity().saturating_sub(reserve).max(1)
+}
+
+/// The CPUs this process's cgroup may use, whatever its own affinity.
+fn domain_cpus() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let cpus = crate::util::machine_cpus();
+        crate::cgroup::cpu_limit().map_or(cpus, |limit| cpus.min(limit))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        default_capacity()
+    }
 }
 
 /// The environment a session hands its shims so they schedule consistently.
@@ -2186,6 +2267,16 @@ impl Pool {
             legacy_local_ceiling(domain.cpu, self.bytes_per_permit, local_cpus, local_memory);
     }
 
+    /// `domain_cpus` is what the cgroup may use and `reserve` what
+    /// `scheduler.reserve_cpus` takes off it. Call after `set_local_budget`.
+    fn set_cpus_outside_affinity(&mut self, domain_cpus: u64, reserve: u64) {
+        let unpinned = domain_cpus
+            .saturating_sub(reserve)
+            .max(1)
+            .min(self.capacity);
+        self.cpus_outside_affinity = unpinned.saturating_sub(self.domain_capacity);
+    }
+
     fn effective_budget(&self) -> Resources {
         self.priority_budget(
             Resources {
@@ -2237,6 +2328,7 @@ impl Pool {
                 capacity.saturating_mul(bytes_per_permit),
                 local_memory,
             ),
+            cpus_outside_affinity: 0,
             build: None,
             export_permit_marker: false,
             bytes_per_permit,
@@ -2341,6 +2433,7 @@ impl Pool {
                 local_cpus(scheduler.reserve_cpus),
                 crate::util::memory_total_bytes(),
             );
+            pool.set_cpus_outside_affinity(domain_cpus(), scheduler.reserve_cpus);
             pool.events = config.events;
             pool.pressure = scheduler.pressure;
             pool
@@ -2379,6 +2472,7 @@ impl Pool {
         let mut stamped: Option<Instant> = None;
         let mut last_notice: Option<Duration> = None;
         let mut ledger_cache = None;
+        let mut warned_of_reservation = false;
         loop {
             // Polls run every 2 to 25 ms. Reuse the plan until history reloads;
             // its calibration features remain paired with the cached charge.
@@ -2440,6 +2534,17 @@ impl Pool {
                     resources.memory_bytes,
                 ));
                 last_notice = Some(elapsed);
+            }
+            if elapsed >= RESERVATION_NOTICE
+                && !warned_of_reservation
+                && let Some((reserved, ceiling)) = state.held_back_by_reservation
+            {
+                // Worded without the compiler's name or the elapsed time, so
+                // that the session shows one line for all of its waiters.
+                crate::session::report_shim_warning(&format!(
+                    "compilation is waiting on a reservation (`mbx reserve` or a nextest run): reservations hold {reserved} cores, leaving it no room under this build's limit of {ceiling} until they exit; to cover a build with a reservation, run it as `mbx reserve -- <command>`"
+                ));
+                warned_of_reservation = true;
             }
             std::thread::sleep(jittered(delay));
             delay = (delay * 2).min(POLL_MAX);
@@ -3018,6 +3123,9 @@ impl Pool {
         }
         let decision =
             admission_decision_traced(capacity, &live, waiting.iter(), &request, trace.as_ref());
+        state.held_back_by_reservation = (decision == AdmissionDecision::Waiting)
+            .then(|| reservation_holding_back(&live, &request))
+            .flatten();
         if decision == AdmissionDecision::Waiting {
             if let Some(entry) = &state.queued {
                 let serialized_record = serde_json::to_vec(&request)?;
@@ -3104,6 +3212,7 @@ impl Pool {
             domain: self.pressure_domain.into(),
             domain_capacity: self.legacy_domain_capacity,
             domain_cpu_cap: Some(self.domain_capacity),
+            cpus_outside_affinity: self.cpus_outside_affinity,
             global_capacity: Some(self.capacity),
             cpu_cap: Some(self.capacity),
             mem_cap: Some(self.memory_capacity),
