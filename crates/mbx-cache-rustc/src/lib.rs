@@ -2501,7 +2501,9 @@ impl Parser<'_> {
             let option = value.strip_prefix("--codegen=")?;
             let (name, value) = option.split_once('=').unwrap_or((option, ""));
             (matches!(name, "link-arg" | "link-args")
-                && !(name == "link-arg" && elf_keyword_is_modeled(link_output, value))
+                && !(name == "link-arg"
+                    && (elf_keyword_is_modeled(link_output, value)
+                        || linker_thread_count_is_modeled(link_output, value)))
                 && !msvc_options_are_modeled(link_output, name, value))
             .then_some(option)
         })
@@ -2748,6 +2750,24 @@ fn elf_keyword_is_modeled(link_output: LinkOutput, value: &str) -> bool {
                     | "relro"
             )
         })
+}
+
+/// Whether this is `-Wl,--threads=N` on a native Linux link.
+///
+/// The option sets how many threads lld, mold, or wild may use. It names no
+/// file and does not change what they write. It stays in the key as text, so a
+/// link a linker would reject is never answered by one that omitted it.
+fn linker_thread_count_is_modeled(link_output: LinkOutput, value: &str) -> bool {
+    cfg!(target_os = "linux")
+        && matches!(
+            link_output,
+            LinkOutput::NativeExecutable
+                | LinkOutput::NativeProcMacro
+                | LinkOutput::NativeSharedLibrary
+        )
+        && value
+            .strip_prefix("-Wl,--threads=")
+            .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// `-C link-arg` / `-C link-args` values that `link.exe` and `lld-link` read

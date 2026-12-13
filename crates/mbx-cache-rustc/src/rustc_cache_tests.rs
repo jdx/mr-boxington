@@ -3637,6 +3637,69 @@ fn link_arguments_bypass_whatever_actually_links() {
     );
 }
 
+/// `-C link-arg=-Wl,--threads=1` only limits the linker's parallelism, and a
+/// shared Cargo config puts it on every link unit.
+#[test]
+fn a_linker_thread_count_is_keyed_on_a_native_linux_link() {
+    let link = |crate_type: &str, flag: &str| {
+        RustcInvocation::parse_with(
+            &args(&[
+                "--crate-name=widget",
+                crate_type,
+                "--emit=dep-info,link",
+                "--out-dir=target/debug/deps",
+                flag,
+                "src/lib.rs",
+            ]),
+            native_links(),
+        )
+    };
+    let flag = "-Clink-arg=-Wl,--threads=1";
+    for crate_type in [
+        "--crate-type=bin",
+        "--crate-type=proc-macro",
+        "--crate-type=cdylib",
+        "--test",
+    ] {
+        let parsed = link(crate_type, flag);
+        if !cfg!(target_os = "linux") {
+            assert_eq!(
+                parsed,
+                Err(BypassReason::UnmodeledLinkArgument(
+                    flag.strip_prefix("-C").unwrap().into()
+                )),
+                "{crate_type}"
+            );
+            continue;
+        }
+        let RustcAction { bytes, .. } = parsed
+            .unwrap()
+            .action_linked_by(context(&[("src/lib.rs", "source")]), Some(test_linker()))
+            .unwrap();
+        let json = String::from_utf8(bytes).unwrap();
+        assert!(
+            json.contains(r#""--codegen=link-arg=-Wl,--threads=1""#),
+            "the count must enter the key as written: {json}"
+        );
+    }
+
+    for flag in [
+        "-Clink-arg=-Wl,--threads=",
+        "-Clink-arg=-Wl,--threads=all",
+        "-Clink-arg=-Wl,--threads=1,-Tlink.x",
+        "-Clink-arg=--threads=1",
+        "-Clink-args=-Wl,--threads=1",
+    ] {
+        assert!(
+            matches!(
+                link("--crate-type=bin", flag),
+                Err(BypassReason::UnmodeledLinkArgument(_))
+            ),
+            "{flag} should bypass"
+        );
+    }
+}
+
 /// A `rustflags` entry of `-C link-arg=/STACK:8000000` reaches every proc
 /// macro, build script, and binary a Windows workspace builds. Treated as
 /// unmodeled it bypassed all of them, and since a MSVC link stamps the PE

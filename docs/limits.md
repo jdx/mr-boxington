@@ -226,6 +226,9 @@ they enter the key as text:
   `noexecstack`, `norelro`, `now`, `origin`, or `relro`. Each sets a flag in
   the output and reads nothing. Node-API addons built with napi-build pass
   `-z nodelete` and cache this way.
+- **Linux:** `-C link-arg=-Wl,--threads=<N>`, which limits how many threads
+  lld, mold, or wild use. It is part of the key, so links with different
+  counts are cached separately.
 - **Windows MSVC:** `-C link-arg=/STACK:<size>` (or `/STACK:<reserve>,<commit>`)
   and `/Brepro`. A `rustflags` entry such as `-C link-arg=/STACK:8000000`
   reaches every proc macro, build script, and binary in a workspace, so
