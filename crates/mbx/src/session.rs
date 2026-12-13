@@ -366,6 +366,10 @@ impl CacheSession {
         let staging = session_dir.join("staging");
         std::fs::create_dir(&staging)?;
         let store = config.store_dir();
+        #[cfg(windows)]
+        if let Err(error) = crate::store::prepare_export_run_lock(&store) {
+            debug!("could not prepare the export lock before starting the build: {error}");
+        }
         let task = Arc::new(SessionTask {
             identity: std::sync::OnceLock::new(),
             initialized: tokio::sync::OnceCell::new(),
@@ -488,12 +492,15 @@ impl CacheSession {
                 server::initialize_task(&agent, &task).await;
             });
         }
+        let (export_group, export_lease) =
+            export_run_lease(&self.store, std::env::var(CACHE_EXPORT_GROUP_ENV).ok());
         let action_run = Some(ActionRun {
             run: identity.clone(),
             receipt: build_receipt_run(&identity),
             identity: identity.clone(),
             workspace_root: workspace_root.to_path_buf(),
-            export_group: std::env::var(CACHE_EXPORT_GROUP_ENV).ok(),
+            _export_lease: export_lease,
+            export_group,
             store: self.store.clone(),
             agent: self.agent.clone(),
             initialized: Some(Arc::clone(&self.task)),
@@ -778,6 +785,8 @@ impl CacheSession {
         {
             warn!("this checkout was not recorded as a cache root: {error}");
         }
+        let (export_group, export_lease) =
+            export_run_lease(&self.store, std::env::var(CACHE_EXPORT_GROUP_ENV).ok());
         let (protocol_build, action_run) =
             match self.agent.begin_task_on_prediction(&identity).await {
                 Ok(run) => (
@@ -787,7 +796,8 @@ impl CacheSession {
                         run,
                         identity: identity.clone(),
                         workspace_root: project_root.to_path_buf(),
-                        export_group: std::env::var(CACHE_EXPORT_GROUP_ENV).ok(),
+                        _export_lease: export_lease,
+                        export_group,
                         store: self.store.clone(),
                         agent: self.agent.clone(),
                         initialized: None,
@@ -1128,9 +1138,32 @@ pub struct ActionRun {
     identity: String,
     workspace_root: PathBuf,
     export_group: Option<String>,
+    /// Keeps a short disk from evicting this build's results before the
+    /// receipt that names them is written. Dropped with the run, after
+    /// `commit` has recorded that receipt.
+    _export_lease: Option<crate::store::ExportRunLease>,
     store: PathBuf,
     agent: CacheAgent,
     initialized: Option<Arc<SessionTask>>,
+}
+
+/// Keep grouped receipts and their leases together. If the build is not
+/// protected from low-disk collection, it can still run and keep its ordinary
+/// receipt, but must not promise its results are available for grouped export.
+fn export_run_lease(
+    store: &Path,
+    export_group: Option<String>,
+) -> (Option<String>, Option<crate::store::ExportRunLease>) {
+    let Some(group) = export_group else {
+        return (None, None);
+    };
+    match crate::store::lease_export_run(store) {
+        Ok(lease) => (Some(group), Some(lease)),
+        Err(error) => {
+            warn!("this build will not be recorded for export group {group:?}: {error:#}");
+            (None, None)
+        }
+    }
 }
 
 impl ActionRun {
