@@ -20,8 +20,6 @@ const N_OSO: u8 = 0x66;
 const NLIST_LEN: usize = 16;
 /// Far more than any header rustc's linker writes; a larger claim is not one.
 const MAX_LOAD_COMMANDS_LEN: u32 = 16 << 20;
-/// Longer than any path a file system here accepts.
-const MAX_NAME_LEN: usize = 16 << 10;
 
 /// The object files `program`'s debug map names beside it, in its own
 /// directory: the ones its compilation wrote and its symbolizer reads.
@@ -114,20 +112,37 @@ fn object_names(file: &mut (impl Read + Seek)) -> Result<Vec<Vec<u8>>> {
         remaining -= entries;
     }
 
+    // One read of the string table, however many names are wanted from it: a
+    // program names every member of every archive it links, which is
+    // thousands of entries for a large one.
+    name_offsets.sort_unstable();
+    name_offsets.dedup();
+    if name_offsets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let length = file.seek(SeekFrom::End(0))?;
+    if strings_at
+        .checked_add(strings_len)
+        .is_none_or(|end| end > length)
+    {
+        bail!("Mach-O string table lies outside the file");
+    }
+    let mut strings = vec![0_u8; usize::try_from(strings_len)?];
+    file.seek(SeekFrom::Start(strings_at))?;
+    file.read_exact(&mut strings)?;
     let mut names = Vec::with_capacity(name_offsets.len());
     for name_offset in name_offsets {
-        if name_offset >= strings_len {
+        let Some(rest) = usize::try_from(name_offset)
+            .ok()
+            .and_then(|offset| strings.get(offset..))
+            .filter(|rest| !rest.is_empty())
+        else {
             bail!("Mach-O symbol name lies outside the string table");
-        }
-        file.seek(SeekFrom::Start(strings_at + name_offset))?;
-        let limit = (strings_len - name_offset).min(MAX_NAME_LEN as u64);
-        let mut name = Vec::new();
-        file.by_ref().take(limit).read_to_end(&mut name)?;
-        let Some(end) = name.iter().position(|byte| *byte == 0) else {
+        };
+        let Some(end) = rest.iter().position(|byte| *byte == 0) else {
             bail!("Mach-O symbol name is not terminated");
         };
-        name.truncate(end);
-        names.push(name);
+        names.push(rest[..end].to_vec());
     }
     Ok(names)
 }

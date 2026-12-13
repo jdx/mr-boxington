@@ -369,6 +369,18 @@ fn generate_lockfile(directory: &Path) {
 /// they are `deps/<name>-<hash>` and `build/<pkg>-<hash>/`, and from 1.100
 /// each unit owns `build/<pkg>/<hash>/`. Searching the whole tree lets a test
 /// name the file it needs rather than the layout that holds it.
+/// A build whose programs every checkout can share.
+///
+/// On macOS a test or binary with debug info is cached for the directory it
+/// was linked in, because its debug map names the objects there. A test that
+/// restores a program into another checkout to look at something else builds
+/// without debug info there, where the link is as shareable as a library.
+/// Elsewhere this is the dev profile's own setting.
+const SHAREABLE_PROGRAMS: (&str, &str) = (
+    "CARGO_PROFILE_DEV_DEBUG",
+    if cfg!(target_os = "macos") { "0" } else { "2" },
+);
+
 fn find_files(root: &Path, matches: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -5267,6 +5279,7 @@ fn a_restored_build_script_stays_in_every_ci_cache_export() {
         let settings = [
             (mbx::session::CACHE_EXPORT_GROUP_ENV, group.as_str()),
             ("MBX_LEARNED_INCREMENTAL", "0"),
+            SHAREABLE_PROGRAMS,
         ];
         let (stats, stderr) = build_with(
             project.path(),
@@ -5645,8 +5658,10 @@ fn build_script_declared_directory_invalidates_macro_compilations() {
                 ("MBX_TEST_EMBEDDED_MODE", ""),
             ],
         );
+        // The program itself links again on macOS, where its debug map names
+        // the checkout it was linked in.
         assert!(
-            count(&warm, "hits") >= 4,
+            count(&warm, "hits") >= if cfg!(target_os = "macos") { 3 } else { 4 },
             "unchanged compilations should restore in a new checkout: {warm}\n{stderr}"
         );
         let output = Command::new(checkout.path().join(format!(

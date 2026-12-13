@@ -6,7 +6,14 @@ use std::os::unix::fs::MetadataExt as _;
 
 /// Restored by link where the filesystem cannot clone, with the workspace root
 /// mapped so a second checkout restores the first one's results.
-const SHARED: [(&str, &str); 2] = [
+const SHARED: [(&str, &str); 3] = [
+    ("MBX_RESTORE_HARDLINK", "1"),
+    ("MBX_SHARE_WORKSPACE_ROOT", "1"),
+    SHAREABLE_PROGRAMS,
+];
+
+/// The same, with the dev profile's debug info left on.
+const SHARED_WITH_DEBUG_INFO: [(&str, &str); 2] = [
     ("MBX_RESTORE_HARDLINK", "1"),
     ("MBX_SHARE_WORKSPACE_ROOT", "1"),
 ];
@@ -96,6 +103,71 @@ fn clones(directory: &Path) -> bool {
     let _ = std::fs::remove_file(directory.join("clone-probe-copy"));
     std::fs::remove_file(probe).unwrap();
     cloned
+}
+
+/// On macOS a program with debug info keeps that information in the object
+/// files it was linked from and names them by absolute path. It comes back
+/// from the store with them into the directory it was linked in, and another
+/// checkout links its own. Elsewhere the program is shared like the rest.
+#[test]
+fn a_program_with_debug_info_is_restored_with_its_debug_objects() {
+    let store = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project_with_binary(first.path());
+    let program_objects = |project: &Path| {
+        target_files(project, |name| {
+            name.starts_with("above") && name.ends_with(".rcgu.o")
+        })
+    };
+
+    build_with(
+        first.path(),
+        store.path(),
+        &reports.path().join("seed.json"),
+        &SHARED_WITH_DEBUG_INFO,
+    );
+    assert_eq!(run_above(first.path()), "42");
+    let compiled = program_objects(first.path());
+
+    // The same checkout with its target gone restores every unit.
+    wipe_target(first.path());
+    let (restored, _) = build_with(
+        first.path(),
+        store.path(),
+        &reports.path().join("restored.json"),
+        &SHARED_WITH_DEBUG_INFO,
+    );
+    assert_eq!(count(&restored, "misses"), 0, "{restored}");
+    assert!(count(&restored, "hits") >= 3, "{restored}");
+    assert_eq!(run_above(first.path()), "42");
+    if cfg!(target_os = "macos") {
+        // What the program's debug map names is back beside it, as files of
+        // their own that the next compilation can write over.
+        let objects = program_objects(first.path());
+        assert!(!objects.is_empty(), "{restored}");
+        assert!(objects.iter().all(|object| compiled.contains(object)));
+        let inodes = store_inodes(store.path());
+        for object in &objects {
+            assert!(!shares_with(object, &inodes), "{}", object.display());
+            let mode = std::fs::metadata(object).unwrap().mode();
+            assert_ne!(mode & 0o200, 0, "{}", object.display());
+        }
+    }
+
+    // Another checkout shares the libraries, and on macOS links the program.
+    copy_sources(first.path(), second.path());
+    let (elsewhere, _) = build_with(
+        second.path(),
+        store.path(),
+        &reports.path().join("second.json"),
+        &SHARED_WITH_DEBUG_INFO,
+    );
+    let linked_here = u64::from(cfg!(target_os = "macos"));
+    assert_eq!(count(&elsewhere, "misses"), linked_here, "{elsewhere}");
+    assert!(count(&elsewhere, "hits") >= 3 - linked_here, "{elsewhere}");
+    assert_eq!(run_above(second.path()), "42");
 }
 
 #[test]

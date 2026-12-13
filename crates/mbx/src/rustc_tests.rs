@@ -1102,6 +1102,72 @@ fn a_program_is_restored_with_the_debug_objects_stored_beside_it() {
     assert!(output_may_be_linked(None, &library, &library.files[0]));
 }
 
+/// A restore that brings a program's debug objects leaves no earlier
+/// program's objects beside it, and a restore that brings none removes none.
+#[test]
+fn a_restore_with_debug_objects_removes_the_ones_left_from_before() {
+    let root = tempfile::tempdir().unwrap();
+    let mut outputs = test_outputs(root.path());
+    outputs.files = vec![outputs.directory.join("demo-1a2b")];
+    std::fs::create_dir(&outputs.directory).unwrap();
+    let names = [
+        "demo-1a2b",
+        "demo.d",
+        "demo-1a2b.kept.rcgu.o",
+        "demo-1a2b.left.rcgu.o",
+        "demo-1a2b.also-left.rcgu.o",
+        "other-9f9f.theirs.rcgu.o",
+        "demo-1a2b.notes",
+    ];
+    let fill = || {
+        for name in names {
+            std::fs::write(outputs.directory.join(name), name).unwrap();
+        }
+    };
+    let cached = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| CachedOutput {
+                path: outputs.directory.join(name),
+                digest: CacheDigest::blake3(name.as_bytes()),
+                executable: *name == "demo-1a2b",
+                mode: 0o644,
+            })
+            .collect::<Vec<_>>()
+    };
+    let present = || {
+        let mut present = std::fs::read_dir(&outputs.directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        present.sort();
+        present
+    };
+
+    fill();
+    let restored = cached(&["demo-1a2b", "demo.d", "demo-1a2b.kept.rcgu.o"]);
+    assert_eq!(remove_unnamed_debug_objects(&outputs, &restored), 2);
+    assert_eq!(
+        present(),
+        [
+            "demo-1a2b",
+            "demo-1a2b.kept.rcgu.o",
+            "demo-1a2b.notes",
+            "demo.d",
+            "other-9f9f.theirs.rcgu.o",
+        ]
+    );
+
+    // A result without objects says nothing about the ones here: they may be
+    // what the program in place was linked from.
+    fill();
+    assert_eq!(
+        remove_unnamed_debug_objects(&outputs, &cached(&["demo-1a2b", "demo.d"])),
+        0
+    );
+    assert_eq!(present().len(), names.len());
+}
+
 /// Tests and binaries with debug info keep their debug map. Build scripts and
 /// proc macros do not: every checkout should build the same bytes of those.
 #[test]

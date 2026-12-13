@@ -8,10 +8,11 @@ use std::os::unix::fs::MetadataExt as _;
 /// first one's results.
 /// Without baseline state: rustc links a unit's `.rmeta` into its incremental
 /// session, and the store copies a file that has a second name.
-const LINKED: [(&str, &str); 3] = [
+const LINKED: [(&str, &str); 4] = [
     ("MBX_STORE_HARDLINK", "1"),
     ("MBX_SHARE_WORKSPACE_ROOT", "1"),
     ("MBX_SHARED_INCREMENTAL", "0"),
+    SHAREABLE_PROGRAMS,
 ];
 const COPIED: [(&str, &str); 1] = [("MBX_STORE_HARDLINK", "0")];
 

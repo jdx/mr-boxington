@@ -9,7 +9,7 @@ use super::shared_state::{
 use super::*;
 
 /// What a local build sets when it says nothing about incremental state.
-const LOCAL: [(&str, &str); 0] = [];
+const LOCAL: [(&str, &str); 1] = [SHAREABLE_PROGRAMS];
 
 /// Learned reuse as it was before the baseline: nothing compiled with state
 /// is stored.

@@ -4339,6 +4339,7 @@ fn restore_result(
     finalize_restored_outputs(staged, restore_outputs)?;
     if restore_outputs {
         record_output_digests(&cached_outputs);
+        remove_unnamed_debug_objects(outputs, &cached_outputs);
     }
     restore.duration_ns = materialization_started
         .elapsed()
@@ -4352,6 +4353,59 @@ fn restore_result(
         outputs: cached_outputs,
         restore,
     }))
+}
+
+/// After a program came back with its debug objects, remove the objects an
+/// earlier program of the unit left beside it.
+///
+/// The restored program's debug map names the restored ones only. A
+/// compilation clears the rest when it next runs, and none does while every
+/// build of the unit is a hit, so switching between cached versions of a
+/// source would keep adding sets. Returns how many went.
+fn remove_unnamed_debug_objects(outputs: &RustcOutputs, restored: &[CachedOutput]) -> u64 {
+    let restored = restored
+        .iter()
+        .map(|output| output.path.as_path())
+        .collect::<BTreeSet<_>>();
+    let brought_objects = restored
+        .iter()
+        .any(|path| !outputs.files.iter().any(|file| file == path) && *path != outputs.dep_info);
+    if !brought_objects {
+        return 0;
+    }
+    let programs = outputs
+        .files
+        .iter()
+        .filter(|path| outputs.is_executable(path))
+        .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
+        .collect::<Vec<_>>();
+    let Ok(listing) = std::fs::read_dir(&outputs.directory) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in listing.flatten() {
+        let path = outputs.directory.join(entry.file_name());
+        let leftover = entry.file_name().to_str().is_some_and(|name| {
+            programs
+                .iter()
+                .any(|program| crate::debug_map::is_object_of(name, program))
+        }) && !restored.contains(path.as_path());
+        if !leftover {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                session::report_shim_warning(&format!(
+                    "could not remove the leftover object file {}: {error}",
+                    path.display()
+                ));
+                break;
+            }
+        }
+    }
+    removed
 }
 
 /// Make an output already holding the cached bytes look freshly produced.

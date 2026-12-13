@@ -4103,10 +4103,15 @@ fn a_bound_debug_map_keys_a_program_to_its_directories() {
     assert_ne!(bound_one, one);
     assert_eq!(bound_one, key("one", bound_debug_maps()).1);
     assert_ne!(bound_one, key("two", bound_debug_maps()).1);
+    // Every spelling this host has for it is there; the one given always is.
     let target = absolute(&["work", "one", "target"]);
-    assert_eq!(
-        descriptor["debug_map"],
-        serde_json::json!({ "roots": { "target": [target.to_str().unwrap()] } }),
+    let roots = descriptor["debug_map"]["roots"].as_object().unwrap();
+    assert_eq!(roots.keys().collect::<Vec<_>>(), ["target"], "{descriptor}");
+    assert!(
+        roots["target"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(target.to_str().unwrap())),
         "{descriptor}"
     );
     // The toolchain's libraries are in the map too, and no argument says
@@ -4121,9 +4126,12 @@ fn a_bound_debug_map_keys_a_program_to_its_directories() {
         (action.digest, descriptor)
     };
     let (here, descriptor) = toolchain(&sysroot(), bound_debug_maps());
-    assert_eq!(
-        descriptor["debug_map"]["toolchain"],
-        serde_json::json!([sysroot().to_str().unwrap()])
+    assert!(
+        descriptor["debug_map"]["toolchain"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(sysroot().to_str().unwrap())),
+        "{descriptor}"
     );
     assert_ne!(here, bound_one);
     assert_ne!(
