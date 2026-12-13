@@ -466,7 +466,7 @@ pub(crate) fn compile(
                             ..Default::default()
                         }),
                     );
-                    install_build_script_shim(&invocation, &outputs, &action);
+                    mark_host_outputs(&invocation, &arguments, &outputs, &action);
                     let _ = replay_bytes(&cached.stdout, &cached.stderr);
                     return Ok(ExitCode::SUCCESS);
                 }
@@ -508,7 +508,7 @@ pub(crate) fn compile(
                 if verify {
                     verification = Some(cached);
                 } else {
-                    install_build_script_shim(&invocation, &outputs, &cached.action);
+                    mark_host_outputs(&invocation, &arguments, &outputs, &cached.action);
                     let _ = replay_bytes(&cached.stdout, &cached.stderr);
                     return Ok(ExitCode::SUCCESS);
                 }
@@ -564,7 +564,7 @@ pub(crate) fn compile(
         ) {
             Ok(Some(cached)) => {
                 flight.flight.finish_restore(true);
-                install_build_script_shim(&invocation, &outputs, &cached.action);
+                mark_host_outputs(&invocation, &arguments, &outputs, &cached.action);
                 let _ = replay_bytes(&cached.stdout, &cached.stderr);
                 return Ok(ExitCode::SUCCESS);
             }
@@ -1155,7 +1155,11 @@ pub(crate) fn compile(
                         packed_state = packed;
                         action
                     };
-                    install_build_script_shim(&invocation, &outputs, &action.digest);
+                    if private_outputs {
+                        install_build_script_shim(&invocation, &outputs, &action.digest);
+                    } else {
+                        mark_host_outputs(&invocation, &arguments, &outputs, &action.digest);
+                    }
                     // The flight prediction is only left behind a *published* result:
                     // an incremental artifact was withheld from the store, so a
                     // waiter restoring through its key could only miss.
@@ -1911,6 +1915,23 @@ fn cargo_build_script_executable<'a>(
     outputs
         .build_script_executable(invocation.crate_name())
         .filter(|_| session::is_cargo_build_script(invocation.crate_name()))
+}
+
+/// Leave what later keys need beside a host unit's outputs, once they are in
+/// place: a build script gets its execution shim, and a proc macro the record
+/// its dependents are keyed by.
+fn mark_host_outputs(
+    invocation: &RustcInvocation,
+    arguments: &[OsString],
+    outputs: &RustcOutputs,
+    action: &CacheDigest,
+) {
+    install_build_script_shim(invocation, outputs, action);
+    if compiler_unit_kind(arguments, invocation.crate_name()).as_deref() == Some("proc-macro")
+        && let Err(error) = crate::proc_macro_identity::record(outputs, action)
+    {
+        session::report_shim_warning(&format!("proc macro was not recorded: {error:#}"));
+    }
 }
 
 fn install_build_script_shim(
@@ -3217,6 +3238,7 @@ fn restore_prediction_payload(
         session::file_digest_cache(),
     )?;
     discovered.clone().apply_to(&mut context)?;
+    crate::proc_macro_identity::apply(&mut context.inputs);
     let candidates = ActionCandidates::build(compilation, context)?;
     if let Some(diagnostic) = diagnostic {
         *diagnostic = candidates
@@ -3519,6 +3541,7 @@ fn action_from_parsed_dep_info(
     )?;
     let mut context = base_action_context(compilation.rustc, working_dir, portable, invocation)?;
     discovered.clone().apply_to(&mut context)?;
+    crate::proc_macro_identity::apply(&mut context.inputs);
     let candidates = ActionCandidates::build(compilation, context)?;
     Ok((candidates, discovered))
 }
