@@ -1915,22 +1915,25 @@ impl<'a> ActionBuilder<'a> {
             .iter()
             .map(String::as_str)
             .collect::<BTreeSet<_>>();
-        // Where the bound roots are, as mapped and as their links resolve.
-        let bound_roots = self
-            .context
-            .path_mappings
-            .iter()
-            .chain(&self.mappings)
-            .filter(|mapping| bound.contains(mapping.placeholder.as_str()))
-            .map(|mapping| mapping.root.as_path())
-            .collect::<Vec<_>>();
+        // The root a spelling lies under, taking roots as mapped and as their
+        // links resolve: the deepest one, as normalization does. A checkout in
+        // the home directory is under its own root, not under home's.
+        let spelled_under = |path: &Path| {
+            self.context
+                .path_mappings
+                .iter()
+                .chain(&self.mappings)
+                .filter(|mapping| path.starts_with(&mapping.root))
+                .max_by_key(|mapping| mapping.root.components().count())
+                .map(|mapping| mapping.placeholder.as_str())
+        };
         // An object names a path as it was spelled, and the spelling can lie
         // under a bound root while the file it resolves to lies under another:
         // a link in the home directory to a registry source. Either one keeps
         // the spelling in the key. A path that does not normalize is kept too:
         // unknown is not evidence that the object left it out.
         let retained = |path: &Path| {
-            bound_roots.iter().any(|root| path.starts_with(root))
+            spelled_under(path).is_some_and(|name| bound.contains(name))
                 || self.normalize_path(path).map_or(true, |normalized| {
                     placeholder_of(&normalized).is_some_and(|name| bound.contains(name))
                 })

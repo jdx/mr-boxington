@@ -727,6 +727,57 @@ fn actions_bound_to_the_roots_an_object_retains_are_shared_by_other_checkouts() 
     );
 }
 
+/// The usual layout: the checkouts and Cargo's home are all in the home
+/// directory. A registry `__FILE__` then names the home directory too, and
+/// binding it must not pull in the checkout paths that also lie under it.
+#[test]
+fn checkouts_in_the_home_directory_share_objects_that_name_the_registry() {
+    let home = absolute(&["home", "u"]);
+    let cargo_home = home.join(".cargo");
+    let package = cargo_home.join("registry/src/index/aws-lc-sys-0.47.0");
+    let build = |checkout_name: &str, bound: &[&str]| {
+        let workspace = home.join(checkout_name);
+        let target = workspace.join("target");
+        let include = text(&package.join("include"));
+        let generated = text(&target.join("debug/build/aws-lc-sys-1/out/include"));
+        let object = text(&target.join("debug/build/aws-lc-sys-1/out/bcm.o"));
+        let arguments = argv(&[
+            "-c",
+            "-I",
+            &include,
+            "-I",
+            &generated,
+            "-o",
+            &object,
+            "crypto/bcm.c",
+        ]);
+        let invocation = CcInvocation::parse(&arguments).unwrap();
+        let mut context = context(&workspace, &target);
+        context.working_dir = package.clone();
+        context
+            .path_mappings
+            .push(PathMapping::new(&cargo_home, "cargo_home"));
+        context.path_mappings.push(PathMapping::new(&home, "home"));
+        context.inputs.push(CcActionInput {
+            path: package.join("crypto/bcm.c"),
+            digest: digest_of("source"),
+        });
+        let bound = bound
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
+        invocation
+            .action_bound_to(context, CcPathBindingScope::Roots(&bound))
+            .unwrap()
+            .digest
+    };
+    let registry = ["cargo_home", "home"];
+    assert_eq!(build("one", &registry), build("two", &registry));
+    // An object that names its checkout is still that checkout's.
+    let checkout = ["cargo_home", "home", "workspace"];
+    assert_ne!(build("one", &checkout), build("two", &checkout));
+}
+
 /// Two links to one registry source are two `__FILE__` strings. The object
 /// names the directory the links are in, not the registry, and the key has to
 /// keep the spelling for that root too.
