@@ -5,6 +5,7 @@
 //! batched-lookup extensions that only a protocol server offers.
 
 use crate::reachability::Reachability;
+use crate::upload_timer::{UploadTimer, diagnostic_chunk};
 use crate::{
     ACTION_PROMISE_MEDIA_TYPE, ACTION_RESULT_BATCH_MEDIA_TYPE, ACTION_RESULT_MEDIA_TYPE,
     ActionPromiseCompletion, ActionPromiseJoin, ActionPromiseState, BLOB_MEDIA_TYPE,
@@ -16,7 +17,8 @@ use crate::{
     MAX_STAGED_BLOB_PACK_BYTES, MAX_STAGED_BLOB_PACK_ITEMS, ManifestPutOutcome, NAMESPACE_HEADER,
     PACK_STREAM_CHUNK_BYTES, PROTOCOL_HEADER, PROTOCOL_VERSION, RemoteActionManifest,
     RemoteActionResult, RemoteBlobPack, RemoteCacheConfig, TASK_ACTION_MANIFEST_MEDIA_TYPE,
-    is_transient, parse_strong_etag, quoted_etag, read_bounded_json, read_json_within, retry_async,
+    is_transient, parse_strong_etag, quoted_etag, read_bounded_json, read_json_idle,
+    read_json_within, retry_async,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use eyre::{Result, bail, eyre};
@@ -178,6 +180,10 @@ pub(crate) struct HttpRemoteCache {
     base_url: Url,
     namespace: String,
     client: reqwest::Client,
+    /// The client for blob uploads, whose bodies may take longer to send than
+    /// the read timeout of `client` allows.
+    upload_client: reqwest::Client,
+    upload_idle_timeout: Duration,
     credential: RemoteCacheCredential,
     download_timeout: Duration,
     retries: i64,
@@ -271,6 +277,14 @@ impl HttpRemoteCache {
             .read_timeout(config.read_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        // Blob uploads are bounded by `UploadTimer` instead of a read timeout.
+        let upload_client = reqwest::Client::builder()
+            .connect_timeout(crate::reachability::connect_timeout(
+                config.connect_timeout,
+                config.read_timeout,
+            ))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         let credential = remote_credential(&config, client.clone())?;
         let base_url = normalized_base_url(config.base_url);
         Ok(Self {
@@ -278,6 +292,8 @@ impl HttpRemoteCache {
             base_url,
             namespace: config.namespace,
             client,
+            upload_client,
+            upload_idle_timeout: config.read_timeout,
             credential,
             download_timeout: config.download_timeout,
             retries: config.retries,
@@ -513,11 +529,21 @@ impl HttpRemoteCache {
         url: Url,
         media_type: &'static str,
     ) -> Result<reqwest::RequestBuilder> {
+        self.request_from(&self.client, method, url, media_type)
+            .await
+    }
+
+    async fn request_from(
+        &self,
+        client: &reqwest::Client,
+        method: reqwest::Method,
+        url: Url,
+        media_type: &'static str,
+    ) -> Result<reqwest::RequestBuilder> {
         // Before the credential: a request that will not be sent has no use
         // for a token, and must not wait for one to be read or renewed.
         self.reachability.check()?;
-        let request = self
-            .client
+        let request = client
             .request(method, url)
             .header(PROTOCOL_HEADER, u16::from(PROTOCOL_VERSION))
             .header(NAMESPACE_HEADER, &self.namespace)
@@ -1166,7 +1192,8 @@ impl HttpRemoteCache {
         retry_async("POST", &url, self.retries, || {
             self.write_attempt(async {
                 let request = self
-                    .request(
+                    .request_from(
+                        &self.upload_client,
                         reqwest::Method::POST,
                         url.clone(),
                         BLOB_PACK_RECEIPT_MEDIA_TYPE,
@@ -1178,21 +1205,20 @@ impl HttpRemoteCache {
                 // Each attempt reads the sources again, so the pack is rebuilt here
                 // rather than buffered once and held in memory.
                 let stream = blob_pack_stream(blob_pack_members(uploads)?);
+                let timer = UploadTimer::new(self.upload_idle_timeout);
                 let request = if compress {
                     let encoder = async_compression::tokio::bufread::ZstdEncoder::new(
                         tokio::io::BufReader::new(tokio_util::io::StreamReader::new(stream)),
                     );
                     request
                         .header(CONTENT_ENCODING, "zstd")
-                        .body(reqwest::Body::wrap_stream(
-                            tokio_util::io::ReaderStream::new(encoder),
-                        ))
+                        .body(timer.stream(tokio_util::io::ReaderStream::new(encoder)))
                 } else {
                     request
                         .header(CONTENT_LENGTH, framed_bytes)
-                        .body(reqwest::Body::wrap_stream(stream))
+                        .body(timer.stream(stream))
                 };
-                let response = self.send(request).await?;
+                let response = timer.bound(self.send(request)).await?;
                 if matches!(
                     response.status(),
                     StatusCode::NOT_FOUND
@@ -1203,9 +1229,13 @@ impl HttpRemoteCache {
                         .store(true, Ordering::Relaxed);
                     return Ok(None);
                 }
-                let bytes = read_bounded_json(
-                    error_for_status_with_body(response).await?,
+                let response =
+                    error_for_status_with_body_within(response, self.upload_idle_timeout).await?;
+                let bytes = read_json_idle(
+                    response,
                     "blob pack receipt",
+                    MAX_REMOTE_JSON_BYTES,
+                    self.upload_idle_timeout,
                 )
                 .await?;
                 Ok(Some(serde_json::from_slice::<BlobPackReceipt>(&bytes)?))
@@ -1225,10 +1255,16 @@ impl HttpRemoteCache {
         retry_async("PUT", &url, self.retries, || {
             self.write_attempt(async {
                 let request = self
-                    .request(reqwest::Method::PUT, url.clone(), BLOB_MEDIA_TYPE)
+                    .request_from(
+                        &self.upload_client,
+                        reqwest::Method::PUT,
+                        url.clone(),
+                        BLOB_MEDIA_TYPE,
+                    )
                     .await?
                     .header(CONTENT_TYPE, BLOB_MEDIA_TYPE)
                     .header(IF_NONE_MATCH, "*");
+                let timer = UploadTimer::new(self.upload_idle_timeout);
                 let request = if compress {
                     // Compressed and therefore chunked: the length of the encoded
                     // stream is not known up front, and the digest already tells
@@ -1247,32 +1283,30 @@ impl HttpRemoteCache {
                     );
                     request
                         .header(CONTENT_ENCODING, "zstd")
-                        .body(reqwest::Body::wrap_stream(
-                            tokio_util::io::ReaderStream::new(encoder),
-                        ))
+                        .body(timer.stream(tokio_util::io::ReaderStream::new(encoder)))
                 } else {
                     let (length, body) = match &upload.source {
                         BlobSource::Bytes(bytes) => {
-                            (bytes.len() as u64, reqwest::Body::from(bytes.clone()))
+                            (bytes.len() as u64, timer.bytes(bytes.clone().into()))
                         }
                         BlobSource::File(file) => {
                             let file = tokio::fs::File::open(file.path()).await?;
                             let length = file.metadata().await?.len();
                             let stream = tokio_util::io::ReaderStream::new(file);
-                            (length, reqwest::Body::wrap_stream(stream))
+                            (length, timer.stream(stream))
                         }
                         BlobSource::Path(path) => {
                             let file = tokio::fs::File::open(path).await?;
                             let length = file.metadata().await?.len();
                             let stream = tokio_util::io::ReaderStream::new(file);
-                            (length, reqwest::Body::wrap_stream(stream))
+                            (length, timer.stream(stream))
                         }
                     };
                     request.header(CONTENT_LENGTH, length).body(body)
                 };
-                let response = self.send(request).await?;
+                let response = timer.bound(self.send(request)).await?;
                 if response.status() != StatusCode::PRECONDITION_FAILED {
-                    error_for_status_with_body(response).await?;
+                    error_for_status_with_body_within(response, self.upload_idle_timeout).await?;
                 }
                 Ok(())
             })
@@ -1283,7 +1317,16 @@ impl HttpRemoteCache {
 
 /// Preserve a failed request's status for retry classification while adding a
 /// bounded, log-safe version of the server's explanation to the error.
-async fn error_for_status_with_body(mut response: reqwest::Response) -> Result<reqwest::Response> {
+async fn error_for_status_with_body(response: reqwest::Response) -> Result<reqwest::Response> {
+    error_for_status_with_body_within(response, Duration::MAX).await
+}
+
+/// [`error_for_status_with_body`] for a client without a read timeout: gives up
+/// on an error body that sends nothing for `idle`.
+async fn error_for_status_with_body_within(
+    mut response: reqwest::Response,
+    idle: Duration,
+) -> Result<reqwest::Response> {
     let Err(status_error) = response.error_for_status_ref() else {
         return Ok(response);
     };
@@ -1292,9 +1335,8 @@ async fn error_for_status_with_body(mut response: reqwest::Response) -> Result<r
     loop {
         // This body is only diagnostic. If reading it fails, keep the HTTP
         // status as the authoritative error and any detail already received.
-        let chunk = match response.chunk().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) | Err(_) => break,
+        let Some(chunk) = diagnostic_chunk(&mut response, idle).await else {
+            break;
         };
         let remaining = MAX_REMOTE_ERROR_BYTES.saturating_sub(body.len());
         if chunk.len() > remaining {

@@ -841,10 +841,12 @@ struct RawGc {
 struct RawHttp {
     /// Connect timeout, and how long a remote cache request may wait for data.
     ///
-    /// A response must begin within this time of its request starting, so an
-    /// upload's whole body has to be sent within it. After that, the clock
-    /// restarts whenever response bytes arrive: a long download keeps going
-    /// while data flows and fails only after this long with none.
+    /// A response must begin within this time of its request starting. After
+    /// that, the clock restarts whenever response bytes arrive: a long
+    /// download keeps going while data flows and fails only after this long
+    /// with none. Blob uploads work the same way in the other direction: they
+    /// may take any length of time while the server keeps accepting data, and
+    /// fail after this long without it accepting more or answering.
     /// `http.download_timeout` caps a whole blob download, retries included.
     /// A connection to a remote cache gets a tenth less than this to open, and
     /// at most one second less, so that one which never opens is reported as a

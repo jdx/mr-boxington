@@ -420,6 +420,10 @@ and object count it asks for, since the configured value describes a single
 blob. Raise it if a slow link makes large artifacts run out of time before
 their retries are spent.
 
+`MBX_HTTP_TIMEOUT` does not limit how long a blob upload takes. An upload over
+a slow link keeps going while the server accepts data, and fails only after that
+long without it accepting more or answering.
+
 The download deadline applies per object. `MBX_HTTP_READ_STALL_BUDGET` limits
 the cumulative time spent on failed reads in a session. Once that budget is
 exhausted, mbx stops remote reads and compiles locally. Successful reads do not

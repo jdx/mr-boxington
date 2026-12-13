@@ -1641,3 +1641,53 @@ async fn a_skipped_request_does_not_renew_its_credentials() {
 
     lookup.assert_async().await;
 }
+
+#[tokio::test]
+async fn a_slow_upload_to_a_bucket_outlasts_the_read_timeout() {
+    let mockito = mockito::Server::new_async().await;
+    let read_timeout = Duration::from_secs(2);
+    let store = S3RemoteCache::new(S3RemoteCacheConfig {
+        endpoint: Some(crate::upload_timer::test_server::upload_server(
+            crate::upload_timer::test_server::OnUpload::Pace(Duration::from_millis(100)),
+        )),
+        read_timeout,
+        ..config(&mockito)
+    })
+    .unwrap();
+    let payload = vec![7; 48 * 1024 * 1024];
+    let started_at = Instant::now();
+
+    store
+        .put_blob(&BlobUpload {
+            digest: CacheDigest::blake3(&payload),
+            source: BlobSource::Bytes(payload),
+        })
+        .await
+        .unwrap();
+
+    assert!(started_at.elapsed() > read_timeout);
+}
+
+#[tokio::test]
+async fn a_bucket_rejection_whose_body_stalls_keeps_its_status() {
+    let mockito = mockito::Server::new_async().await;
+    let store = S3RemoteCache::new(S3RemoteCacheConfig {
+        endpoint: Some(crate::upload_timer::test_server::upload_server(
+            crate::upload_timer::test_server::OnUpload::RejectWithoutBody,
+        )),
+        ..config(&mockito)
+    })
+    .unwrap();
+    let payload = b"refused".to_vec();
+
+    let error = store
+        .put_blob(&BlobUpload {
+            digest: CacheDigest::blake3(&payload),
+            source: BlobSource::Bytes(payload),
+        })
+        .await
+        .unwrap_err();
+
+    assert!(!is_transient(&error), "{error:?}");
+    assert!(error.to_string().contains("403"), "{error:?}");
+}
