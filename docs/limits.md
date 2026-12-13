@@ -245,10 +245,11 @@ it:
 
 - **Tests and binaries** keep the map as the linker writes it, so a panic's
   backtrace has source lines and a debugger finds the objects, from any working
-  directory. The cached link is tied to the target directory the map names: it
-  is reused after `mbx clean` and between CI runs at one path, and not between
-  two checkouts or worktrees. Their libraries are still shared. A restored
-  program comes with the object files its map names beside it.
+  directory. The cached link is tied to the directories the map names, which
+  are the target directory and the toolchain's: it is reused after `mbx clean`
+  and between CI runs at one path, and not between two checkouts or worktrees.
+  Their libraries are still shared. A restored program comes with the object
+  files its map names beside it.
 - **Build scripts and proc macros** get ld64 `-oso_prefix` for the build's
   profile directory (such as `target/debug`), which leaves the map naming
   paths relative to it. Their links are shared between checkouts, which
