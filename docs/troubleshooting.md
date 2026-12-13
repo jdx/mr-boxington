@@ -141,6 +141,12 @@ in full, or the alias itself introduces `--config`, mbx delegates the original
 invocation to Cargo without a cache session. This preserves Cargo's wrapper
 and alias behavior rather than guessing at configuration precedence.
 
+A workspace wrapper set with `--config`, such as
+`--config 'build.rustc-workspace-wrapper="clippy-driver"'`, is resolved like
+one in a configuration file and stays managed. A `--config` value that sets
+`build.rustc-wrapper` to a program, or that uses `include`, delegates to Cargo
+without a cache session.
+
 Wrapper resolution follows configuration `include` files. A build stays managed
 when the included files can be read and leave `build.rustc-wrapper` and
 `build.rustc-workspace-wrapper` unset; otherwise mbx delegates to Cargo without

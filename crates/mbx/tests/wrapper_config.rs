@@ -473,6 +473,9 @@ fn cli_primary_wrapper_without_file_config_is_preserved() {
         String::from_utf8_lossy(&mbx.stderr)
     );
     assert_eq!(fixture.binary_output("cli-only-mbx"), "cli");
+    // A session would export the wrapper to nested builds, which plain Cargo
+    // does not, and would cache nothing while deferring to it.
+    assert!(!fixture.root.join("stats-cli-only-mbx.json").exists());
 }
 
 #[test]
@@ -1209,5 +1212,64 @@ fn modeled_clippy_driver_from_config_and_environment_keeps_cache_hits() {
     assert!(
         env_stats["hits"].as_u64().unwrap_or(0) > 0,
         "the env and config forms of the same clippy-driver did not share the cached compile: {env_stats}"
+    );
+}
+
+#[test]
+fn cli_clippy_driver_is_cached_and_not_exported_to_tests() {
+    let _build_lock = build_lock();
+    if clippy_driver().is_none() {
+        eprintln!("clippy-driver is unavailable; skipping the wrapper parity check");
+        return;
+    }
+    let fixture = Fixture::new();
+    let tests = fixture.project.join("tests");
+    std::fs::create_dir_all(&tests).unwrap();
+    // Cargo gives `--config` to its own compilations only, so neither a test
+    // nor a build it starts may find the wrapper in its environment.
+    std::fs::write(
+        tests.join("environment.rs"),
+        "#[test]\nfn no_exported_wrapper() {\n    assert_eq!(std::env::var_os(\"RUSTC_WORKSPACE_WRAPPER\"), None);\n}\n",
+    )
+    .unwrap();
+    let shared_cache = fixture.root.join("shared-clippy-cache");
+    let arguments = [
+        "--config".into(),
+        OsString::from("build.rustc-workspace-wrapper=\"clippy-driver\""),
+    ];
+
+    for (through_mbx, name) in [
+        (false, "cli-clippy-cargo"),
+        (true, "cli-clippy-cold"),
+        (true, "cli-clippy-warm"),
+    ] {
+        let target_dir = fixture.root.join(format!("target-{name}"));
+        let output = fixture.build_subcommand_with_cache_at_target(
+            through_mbx,
+            name,
+            "test",
+            &arguments,
+            &[],
+            BuildPaths {
+                workspace_wrapper: None,
+                shared_cache: Some(&shared_cache),
+                target_dir: &target_dir,
+            },
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name} failed: {stderr}");
+        assert!(
+            stderr.contains("clippy::bool_comparison"),
+            "{name} did not run clippy-driver: {stderr}"
+        );
+    }
+
+    let stats: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture.root.join("stats-cli-clippy-warm.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        stats["hits"].as_u64().unwrap_or(0) > 0,
+        "the clippy-driver compile was not reused: {stats}"
     );
 }
