@@ -3588,8 +3588,9 @@ fn base_action_context(
     );
     // A macOS link stores the objects its debug map names beside the program.
     // A result stored without them must not answer for one stored with them.
+    // No variable a crate reads has `=` in its name, so this cannot collide.
     if cfg!(target_os = "macos") && invocation.links_natively() {
-        environment.insert("MBX_DEBUG_MAP_OBJECTS".into(), Some("1".into()));
+        environment.insert("mbx=debug-map-objects".into(), Some("1".into()));
     }
     let mut context = ActionContext {
         compiler,
@@ -4143,20 +4144,18 @@ fn restore_result(
     let materialization_started = Instant::now();
     std::fs::create_dir_all(&outputs.directory)?;
     // Objects an earlier build of this program left behind go once the
-    // restored ones are in place, as they do after a compilation.
-    let superseded = outputs
-        .files
-        .iter()
-        .filter(|path| restore_outputs && outputs.is_executable(path))
-        .filter_map(|path| path.file_name()?.to_str())
-        .map(|program| {
-            crate::object_cleanup::ObjectSnapshot::take(
-                &outputs.directory,
-                &format!("{program}."),
-                SystemTime::now(),
+    // restored ones are in place, as they do after a compilation. Only a
+    // result holding objects brings new ones: a build script's stay as linked.
+    let superseded =
+        if restore_outputs && files.iter().any(|(node, _)| node.name.ends_with(".rcgu.o")) {
+            let arguments = std::env::args_os().collect::<Vec<_>>();
+            crate::object_cleanup::ObjectSnapshot::before_compiling(
+                &profile_arguments(&arguments),
+                &std::env::current_dir()?,
             )
-        })
-        .collect::<Vec<_>>();
+        } else {
+            None
+        };
     let staging = tempfile::tempdir_in(&outputs.directory)?;
     let mut staged = Vec::with_capacity(files.len());
     let mut restore = RestoreStats {
@@ -4272,7 +4271,7 @@ fn restore_result(
     if restore_outputs {
         record_output_digests(&cached_outputs);
     }
-    for snapshot in superseded {
+    if let Some(snapshot) = superseded {
         snapshot.remove_superseded(&std::process::ExitStatus::default());
     }
     restore.duration_ns = materialization_started
