@@ -536,9 +536,26 @@ fn reflink_check_with(
 /// dependency republishes the same archive under a new digest and misses every
 /// cached action downstream of it. So the probe's answer is only worth a
 /// warning when the configured policy leaves this build unnormalized.
+///
+/// MSVC hosts are not probed: they archive with `lib.exe`, which the Unix tools
+/// the probe runs say nothing about and `ZERO_AR_DATE` does not reach.
 fn archive_check(config: &Config) -> Check {
+    archive_check_with(config, cfg!(target_env = "msvc"), crate::ar::probe)
+}
+
+fn archive_check_with(
+    config: &Config,
+    msvc: bool,
+    probe: impl FnOnce() -> crate::ar::Probe,
+) -> Check {
+    if msvc {
+        return Check::pass(
+            "archives",
+            "not applicable: MSVC builds archive with lib.exe, which ZERO_AR_DATE does not affect",
+        );
+    }
     let mode = crate::ar::ArDeterminism::parse(&config.ar_determinism);
-    match crate::ar::probe() {
+    match probe() {
         crate::ar::Probe::Deterministic => Check::pass(
             "archives",
             "the archive tools already produce identical bytes for identical input",
@@ -1256,6 +1273,21 @@ mod tests {
         assert!(check.detail.contains(&expected), "{}", check.detail);
         assert!(check.detail.contains("upgrade the cache server"));
         assert!(!check.detail.contains("rustc"));
+    }
+
+    #[test]
+    fn msvc_hosts_are_not_probed_for_unix_archive_tools() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = Config::for_test(directory.path());
+
+        let check = archive_check_with(&config, true, || panic!("MSVC must not probe"));
+        assert_eq!(check.severity, Severity::Pass);
+        assert!(check.detail.starts_with("not applicable"));
+
+        let check = archive_check_with(&config, false, || {
+            crate::ar::Probe::Unavailable("neither ar nor llvm-ar was found".into())
+        });
+        assert_eq!(check.severity, Severity::Warn);
     }
 
     #[test]
