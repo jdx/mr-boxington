@@ -2084,3 +2084,59 @@ async fn a_skipped_request_does_not_wait_for_its_credential() {
     let error = client.get_action_result(&action).await.unwrap_err();
     assert!(is_remote_unreachable(&error), "{error:#}");
 }
+
+fn paced_upload_client(base_url: Url, read_timeout: Duration) -> HttpRemoteCache {
+    HttpRemoteCache::new(RemoteCacheConfig {
+        base_url,
+        namespace: "test".into(),
+        token: None,
+        token_file: None,
+        oidc_audience: None,
+        connect_timeout: read_timeout,
+        read_timeout,
+        download_timeout: read_timeout,
+        retries: 0,
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_upload_may_take_longer_than_the_read_timeout_while_it_progresses() {
+    let read_timeout = Duration::from_secs(2);
+    let client = paced_upload_client(
+        crate::upload_timer::test_server::paced_upload_server(Duration::from_millis(100), false),
+        read_timeout,
+    );
+    let payload = vec![7; 48 * 1024 * 1024];
+    let started_at = Instant::now();
+
+    client
+        .put_blob(&BlobUpload {
+            digest: CacheDigest::blake3(&payload),
+            source: BlobSource::Bytes(payload),
+        })
+        .await
+        .unwrap();
+
+    assert!(started_at.elapsed() > read_timeout);
+}
+
+#[tokio::test]
+async fn an_upload_the_server_stops_reading_fails() {
+    let client = paced_upload_client(
+        crate::upload_timer::test_server::paced_upload_server(Duration::ZERO, true),
+        Duration::from_millis(500),
+    );
+    let payload = vec![7; 48 * 1024 * 1024];
+
+    let error = client
+        .put_blob(&BlobUpload {
+            digest: CacheDigest::blake3(&payload),
+            source: BlobSource::Bytes(payload),
+        })
+        .await
+        .unwrap_err();
+
+    assert!(is_transient(&error), "{error:?}");
+    assert!(error.to_string().contains("no progress"), "{error:?}");
+}

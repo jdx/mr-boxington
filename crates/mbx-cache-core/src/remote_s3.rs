@@ -16,6 +16,7 @@
 use crate::imds::InstanceRoleCredentials;
 use crate::reachability::Reachability;
 use crate::sigv4::{PayloadHash, S3Credentials, SigningContext, sign};
+use crate::upload_timer::UploadTimer;
 use crate::{
     BlobPackReceipt, BlobSource, BlobUpload, CacheDigest, MAX_REMOTE_BLOB_BYTES,
     MAX_REMOTE_JSON_BYTES, ManifestPutOutcome, RemoteActionManifest, RemoteActionResult,
@@ -258,6 +259,10 @@ impl CredentialSource {
 
 pub(crate) struct S3RemoteCache {
     client: reqwest::Client,
+    /// The client for uploads of content-addressed objects, whose bodies may
+    /// take longer to send than the read timeout of `client` allows.
+    upload_client: reqwest::Client,
+    upload_idle_timeout: Duration,
     /// Bucket root, always ending in `/` so keys join onto it.
     base_url: Url,
     /// Key prefix covering the configured prefix, namespace, and layout version.
@@ -293,10 +298,20 @@ impl S3RemoteCache {
             .read_timeout(config.read_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        // Blob uploads are bounded by `UploadTimer` instead of a read timeout.
+        let upload_client = reqwest::Client::builder()
+            .connect_timeout(crate::reachability::connect_timeout(
+                config.connect_timeout,
+                config.read_timeout,
+            ))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         let base_url = base_url(&config)?;
         Ok(Self {
             reachability: Reachability::new(client.clone(), base_url.clone()),
             client,
+            upload_client,
+            upload_idle_timeout: config.read_timeout,
             base_url,
             root: format!("{prefix}{}/v{LAYOUT_VERSION}/", config.namespace.trim()),
             region: config.region.trim().to_string(),
@@ -376,6 +391,16 @@ impl S3RemoteCache {
         url: &Url,
         payload: &PayloadHash,
     ) -> Result<reqwest::RequestBuilder> {
+        self.signed_from(&self.client, method, url, payload).await
+    }
+
+    async fn signed_from(
+        &self,
+        client: &reqwest::Client,
+        method: reqwest::Method,
+        url: &Url,
+        payload: &PayloadHash,
+    ) -> Result<reqwest::RequestBuilder> {
         // Before the credentials: a request that will not be sent has no use
         // for a signature, and must not wait for a renewal.
         self.reachability.check()?;
@@ -385,7 +410,7 @@ impl S3RemoteCache {
             region: &self.region,
             timestamp: SystemTime::now(),
         };
-        let mut request = self.client.request(method.clone(), url.clone());
+        let mut request = client.request(method.clone(), url.clone());
         for (name, value) in sign(method.as_str(), url, &context, payload)? {
             request = request.header(name, value);
         }
@@ -799,18 +824,28 @@ impl S3RemoteCache {
         let mut dropped_condition = false;
         loop {
             let conditional = self.conditionals_enabled() && !dropped_condition;
+            let timer = UploadTimer::new(self.upload_idle_timeout);
             let mut request = self
-                .signed(reqwest::Method::PUT, url, &PayloadHash::of(body))
+                .signed_from(
+                    &self.upload_client,
+                    reqwest::Method::PUT,
+                    url,
+                    &PayloadHash::of(body),
+                )
                 .await?
                 .header(CONTENT_LENGTH, body.len())
-                .body(body.to_vec());
+                .body(timer.bytes(bytes::Bytes::copy_from_slice(body)));
             if conditional {
                 request = request.header(IF_NONE_MATCH, "*");
             }
-            match self
-                .finish_create(url, self.send(request).await?, conditional)
-                .await?
-            {
+            let outcome = timer
+                .bound(async {
+                    let response = self.send(request).await?;
+                    timer.progressed();
+                    self.finish_create(url, response, conditional).await
+                })
+                .await?;
+            match outcome {
                 Some(created) => {
                     if dropped_condition {
                         self.note_conditionals_unsupported();
@@ -834,20 +869,28 @@ impl S3RemoteCache {
             let conditional = self.conditionals_enabled() && !dropped_condition;
             let file = tokio::fs::File::open(path).await?;
             let length = file.metadata().await?.len();
+            let timer = UploadTimer::new(self.upload_idle_timeout);
             let mut request = self
-                .signed(reqwest::Method::PUT, url, &PayloadHash::Unsigned)
+                .signed_from(
+                    &self.upload_client,
+                    reqwest::Method::PUT,
+                    url,
+                    &PayloadHash::Unsigned,
+                )
                 .await?
                 .header(CONTENT_LENGTH, length)
-                .body(reqwest::Body::wrap_stream(
-                    tokio_util::io::ReaderStream::new(file),
-                ));
+                .body(timer.stream(tokio_util::io::ReaderStream::new(file)));
             if conditional {
                 request = request.header(IF_NONE_MATCH, "*");
             }
-            match self
-                .finish_create(url, self.send(request).await?, conditional)
-                .await?
-            {
+            let outcome = timer
+                .bound(async {
+                    let response = self.send(request).await?;
+                    timer.progressed();
+                    self.finish_create(url, response, conditional).await
+                })
+                .await?;
+            match outcome {
                 Some(_) => {
                     if dropped_condition {
                         self.note_conditionals_unsupported();

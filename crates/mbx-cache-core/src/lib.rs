@@ -49,6 +49,7 @@ mod remote_http;
 mod remote_s3;
 mod shared_file;
 mod sigv4;
+mod upload_timer;
 mod uploads;
 
 pub use action_slot::ActionSlot;
@@ -241,7 +242,9 @@ pub struct RemoteCacheConfig {
     pub oidc_audience: Option<String>,
     /// Maximum time allowed to establish a connection.
     pub connect_timeout: Duration,
-    /// Maximum time without response progress for ordinary requests.
+    /// Maximum time without progress: without response data for ordinary
+    /// requests, and without the server taking more of the body or answering
+    /// for blob uploads.
     pub read_timeout: Duration,
     /// Deadline for one blob download, spanning every retry attempt and the
     /// backoff between them rather than bounding a single attempt.

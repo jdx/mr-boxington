@@ -1641,3 +1641,30 @@ async fn a_skipped_request_does_not_renew_its_credentials() {
 
     lookup.assert_async().await;
 }
+
+#[tokio::test]
+async fn a_slow_upload_to_a_bucket_outlasts_the_read_timeout() {
+    let mockito = mockito::Server::new_async().await;
+    let read_timeout = Duration::from_secs(2);
+    let store = S3RemoteCache::new(S3RemoteCacheConfig {
+        endpoint: Some(crate::upload_timer::test_server::paced_upload_server(
+            Duration::from_millis(100),
+            false,
+        )),
+        read_timeout,
+        ..config(&mockito)
+    })
+    .unwrap();
+    let payload = vec![7; 48 * 1024 * 1024];
+    let started_at = Instant::now();
+
+    store
+        .put_blob(&BlobUpload {
+            digest: CacheDigest::blake3(&payload),
+            source: BlobSource::Bytes(payload),
+        })
+        .await
+        .unwrap();
+
+    assert!(started_at.elapsed() > read_timeout);
+}
