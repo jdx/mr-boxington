@@ -199,6 +199,55 @@ pub(crate) fn compile(
     arguments: &[OsString],
     wrapper_argument: Option<&OsStr>,
 ) -> Result<ExitCode> {
+    let exit = compile_cached(rustc, arguments, wrapper_argument)?;
+    // Whether the program was just linked or restored, its debug map names
+    // the objects relative to the profile directory; see `debug_map`.
+    if let Err(error) = locate_debug_objects(arguments) {
+        session::report_shim_warning(&format!(
+            "debug info may not resolve in backtraces: {error:#}"
+        ));
+    }
+    Ok(exit)
+}
+
+/// Point the debug map of a program linked under this shim's `-oso_prefix` at
+/// this checkout's objects. Build scripts and proc macros are left as linked:
+/// their bytes key other compilations, which checkouts share.
+fn locate_debug_objects(arguments: &[OsString]) -> Result<()> {
+    let Cow::Owned(extended) = with_oso_prefix(arguments, true) else {
+        return Ok(());
+    };
+    let Some(prefix) = extended
+        .last()
+        .and_then(|argument| argument.to_str())
+        .and_then(|argument| argument.strip_prefix("-Clink-arg=-Wl,-oso_prefix,"))
+    else {
+        return Ok(());
+    };
+    let invocation =
+        RustcInvocation::parse_with(&extended, ParseOptions::caching_native_links(true))?;
+    if !invocation.links_natively()
+        || matches!(
+            compiler_unit_kind(&extended, invocation.crate_name()).as_deref(),
+            Some("build-script" | "proc-macro")
+        )
+    {
+        return Ok(());
+    }
+    let outputs = invocation.outputs(&std::env::current_dir()?)?;
+    for path in &outputs.files {
+        if outputs.is_executable(path) && path.is_file() {
+            crate::debug_map::make_absolute(path, Path::new(prefix))?;
+        }
+    }
+    Ok(())
+}
+
+fn compile_cached(
+    rustc: &OsStr,
+    arguments: &[OsString],
+    wrapper_argument: Option<&OsStr>,
+) -> Result<ExitCode> {
     let cargo_arguments = arguments;
     let setup = crate::phase_timing::phase("key");
     let working_dir = std::env::current_dir()?;
@@ -3607,10 +3656,16 @@ fn base_action_context(
 ) -> Result<ActionContext> {
     let _phase = crate::phase_timing::phase("key");
     let compiler = compiler_identity(rustc)?;
-    let environment = compiler_environment(
+    let mut environment = compiler_environment(
         invocation.deployment_target_variables(&compiler.host),
         |name| std::env::var(name).ok(),
     );
+    // A macOS link stores the objects its debug map names beside the program.
+    // A result stored without them must not answer for one stored with them.
+    // No variable a crate reads has `=` in its name, so this cannot collide.
+    if cfg!(target_os = "macos") && invocation.links_natively() {
+        environment.insert("mbx=debug-map-objects".into(), Some("1".into()));
+    }
     let mut context = ActionContext {
         compiler,
         working_dir: working_dir.to_path_buf(),
@@ -4162,6 +4217,19 @@ fn restore_result(
 
     let materialization_started = Instant::now();
     std::fs::create_dir_all(&outputs.directory)?;
+    // Objects an earlier build of this program left behind go once the
+    // restored ones are in place, as they do after a compilation. Only a
+    // result holding objects brings new ones: a build script's stay as linked.
+    let superseded =
+        if restore_outputs && files.iter().any(|(node, _)| node.name.ends_with(".rcgu.o")) {
+            let arguments = std::env::args_os().collect::<Vec<_>>();
+            crate::object_cleanup::ObjectSnapshot::before_compiling(
+                &profile_arguments(&arguments),
+                &std::env::current_dir()?,
+            )
+        } else {
+            None
+        };
     let staging = tempfile::tempdir_in(&outputs.directory)?;
     let mut staged = Vec::with_capacity(files.len());
     let mut restore = RestoreStats {
@@ -4276,6 +4344,9 @@ fn restore_result(
     finalize_restored_outputs(staged, restore_outputs)?;
     if restore_outputs {
         record_output_digests(&cached_outputs);
+    }
+    if let Some(snapshot) = superseded {
+        snapshot.remove_superseded(&std::process::ExitStatus::default());
     }
     restore.duration_ns = materialization_started
         .elapsed()
@@ -4440,6 +4511,10 @@ fn verification_divergence(cached: &CachedCompilation, output: &Output) -> Optio
         return Some(difference);
     }
     for expected in &cached.outputs {
+        // rustc names objects differently on every compilation.
+        if expected.path.to_string_lossy().ends_with(".rcgu.o") {
+            continue;
+        }
         let name = expected.path.display();
         let Ok(metadata) = std::fs::metadata(&expected.path) else {
             return Some(format!("{name} is missing"));
@@ -4530,13 +4605,11 @@ fn validated_outputs(
             ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    if directory.files.len() != expected.len() {
-        bail!("cached rustc output set does not match the invocation");
-    }
     let mut files = Vec::with_capacity(directory.files.len());
     for node in directory.files {
         let (destination, executable) = expected
             .remove(&node.name)
+            .or_else(|| debug_object(outputs, &node.name).map(|path| (path, false)))
             .ok_or_else(|| eyre::eyre!("cached rustc output is unexpected: {}", node.name))?;
         validate_file_mode(&node, executable)?;
         files.push((node, destination));
@@ -4545,6 +4618,19 @@ fn validated_outputs(
         bail!("cached rustc output set is incomplete");
     }
     Ok(files)
+}
+
+/// Where the object named `name` goes, if it belongs to a program these
+/// outputs link. Which objects a link leaves behind is only known once it has
+/// run, so they are the one kind of output a result may hold unannounced.
+fn debug_object(outputs: &RustcOutputs, name: &str) -> Option<PathBuf> {
+    outputs
+        .files
+        .iter()
+        .filter(|path| outputs.is_executable(path))
+        .filter_map(|path| path.file_name()?.to_str())
+        .any(|program| crate::debug_map::is_unit_object(program, name))
+        .then(|| outputs.directory.join(name))
 }
 
 fn compiler_identity(rustc: &OsStr) -> Result<CompilerIdentity> {
@@ -5174,8 +5260,10 @@ fn replay_unforwarded(output: &Output) -> Result<()> {
 /// compiler left it. `unit_kind` is [`compiler_unit_kind`]: anything it does
 /// not recognise, a response file for instance, is copied.
 fn output_may_be_linked(unit_kind: Option<&str>, outputs: &RustcOutputs, path: &Path) -> bool {
-    !outputs.is_executable(path)
-        || matches!(unit_kind, Some("build-script" | "test" | "proc-macro"))
+    // Objects are read by path, and rustc may write one of the same name again.
+    path.extension() != Some(OsStr::new("o"))
+        && (!outputs.is_executable(path)
+            || matches!(unit_kind, Some("build-script" | "test" | "proc-macro")))
 }
 
 /// Store a compilation's result, with the incremental state of the unit at
@@ -5206,10 +5294,23 @@ fn publish_result<'a>(
     )?;
     blobs.extend([stdout.clone(), stderr.clone()]);
 
+    // The objects a program's debug map names, so that a restore can put them
+    // back where a backtrace looks for them.
+    let mut objects = Vec::new();
+    if !matches!(unit_kind, Some("build-script" | "proc-macro")) {
+        for path in outputs
+            .files
+            .iter()
+            .filter(|path| outputs.is_executable(path))
+        {
+            objects.extend(crate::debug_map::unit_objects(path)?);
+        }
+    }
     let output_paths = outputs
         .files
         .iter()
-        .chain(std::iter::once(&outputs.dep_info));
+        .chain(std::iter::once(&outputs.dep_info))
+        .chain(&objects);
     let mut files = Vec::with_capacity(outputs.files.len() + 1);
     let mut hashed_outputs = Vec::with_capacity(outputs.files.len());
     // rustc's own outputs that nothing writes again in place: mbx unlinks a

@@ -265,6 +265,52 @@ RUST
   assert_output 'macro works'
 }
 
+# Every object the debug map of the program at $1 names, beyond the toolchain's
+# own, is a file that exists under the profile directory $2.
+assert_debug_map_resolves() {
+  local names name profile
+  profile="$(cd "$2" && pwd -P)"
+  names="$(dsymutil -s "$1" | sed -n "/N_OSO/s/.*'\(.*\)'.*/\1/p" | sed 's/(.*//' | grep -v /rustlib/)"
+  [[ -n "$names" ]] || fail "no debug map in $1"
+  while IFS= read -r name; do
+    [[ "$name" == "$profile"/* && -f "$name" ]] || fail "debug map names $name, outside $profile"
+  done <<<"$names"
+}
+
+@test "macOS unpacked debug info resolves after a restore" {
+  [[ "$(uname -s)" == Darwin ]] || skip "Mach-O debug maps are macOS-specific"
+  without_carried_state
+  local first="$BATS_TEST_TMPDIR/backtrace-a" second="$BATS_TEST_TMPDIR/backtrace-b"
+  mkdir -p "$first/src"
+  cat >"$first/Cargo.toml" <<'TOML'
+[package]
+name = "backtrace"
+version = "0.1.0"
+edition = "2021"
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+TOML
+  printf '#[test]\nfn boom() {\n    panic!("boom");\n}\n' >"$first/src/lib.rs"
+  cp -R "$first" "$second"
+  local directory
+  for directory in "$first" "$second"; do
+    cd "$directory"
+    run env RUST_BACKTRACE=1 MBX_CACHE_LINKS=1 MBX_STATS_REPORT="$directory.json" "$MBX_BIN" test --lib --offline
+    assert_failure
+    # A stack frame's location, which the panic message's own is not.
+    assert_output --regexp $'\n +at [^ \n]*src/lib\\.rs:3'
+  done
+  # The test program, the only unit `--lib` builds here.
+  run grep -E '"hits"[[:space:]]*:[[:space:]]*1' "$second.json"
+  assert_success
+  local program
+  program="$(find -H "$second/target/debug" -type f -perm +111 -name 'backtrace-*' | head -1)"
+  assert_debug_map_resolves "$program" "$second/target/debug"
+  run codesign --verify "$program"
+  assert_success
+}
+
 @test "macOS examples verify debug maps for sibling dependency directories" {
   [[ "$(uname -s)" == Darwin ]] || skip "Mach-O debug maps are macOS-specific"
   without_carried_state
@@ -302,8 +348,9 @@ TOML
     assert_success
     run grep -E '"misses"[[:space:]]*:[[:space:]]*0' "$report"
     assert_success
-    run cmp "$first/target/debug/examples/answer" "$second/target/debug/examples/answer"
-    assert_success
+    # Each program names the objects of its own checkout, all of them present.
+    assert_debug_map_resolves "$first/target/debug/examples/answer" "$first/target/debug"
+    assert_debug_map_resolves "$second/target/debug/examples/answer" "$second/target/debug"
     run codesign --verify "$second/target/debug/examples/answer"
     assert_success
     run "$second/target/debug/examples/answer"

@@ -245,6 +245,13 @@ every profile that shares the link. The same prefix covers
 `-Csplit-debuginfo=unpacked`, which keeps debug information in the objects
 rather than beside the binary.
 
+Those relative names only resolve from the profile directory, so mbx stores the
+objects with the link, restores them on a hit, and rewrites the program in your
+target directory to name them by absolute path, signing it again ad hoc. Panic
+backtraces and debuggers then find source lines from any working directory.
+Build scripts and proc macros keep the relative names, because other
+compilations are keyed by their bytes.
+
 ## Native libraries are inputs where nothing links
 
 A library compilation runs no linker, so a `-l` flag on it is not a linker
