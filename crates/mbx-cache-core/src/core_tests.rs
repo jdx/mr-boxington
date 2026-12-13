@@ -2085,6 +2085,8 @@ async fn a_skipped_request_does_not_wait_for_its_credential() {
     assert!(is_remote_unreachable(&error), "{error:#}");
 }
 
+use crate::upload_timer::test_server::{OnUpload, upload_server};
+
 fn paced_upload_client(base_url: Url, read_timeout: Duration) -> HttpRemoteCache {
     HttpRemoteCache::new(RemoteCacheConfig {
         base_url,
@@ -2100,20 +2102,31 @@ fn paced_upload_client(base_url: Url, read_timeout: Duration) -> HttpRemoteCache
     .unwrap()
 }
 
+/// Bytes that compression cannot shrink into the socket buffers.
+fn incompressible_payload() -> Vec<u8> {
+    let mut payload = vec![0; 48 * 1024 * 1024];
+    rand::fill(&mut payload[..]);
+    payload
+}
+
 #[tokio::test]
 async fn an_upload_may_take_longer_than_the_read_timeout_while_it_progresses() {
     let read_timeout = Duration::from_secs(2);
     let client = paced_upload_client(
-        crate::upload_timer::test_server::paced_upload_server(Duration::from_millis(100), false),
+        upload_server(OnUpload::Pace(Duration::from_millis(100))),
         read_timeout,
     );
-    let payload = vec![7; 48 * 1024 * 1024];
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let payload = incompressible_payload();
+    std::fs::write(file.path(), &payload).unwrap();
+    let digest = CacheDigest::blake3(&payload);
+    // The server advertises zstd, so this is the compressed, chunked path.
     let started_at = Instant::now();
 
     client
         .put_blob(&BlobUpload {
-            digest: CacheDigest::blake3(&payload),
-            source: BlobSource::Bytes(payload),
+            digest,
+            source: BlobSource::Path(file.path().to_path_buf()),
         })
         .await
         .unwrap();
@@ -2122,12 +2135,31 @@ async fn an_upload_may_take_longer_than_the_read_timeout_while_it_progresses() {
 }
 
 #[tokio::test]
-async fn an_upload_the_server_stops_reading_fails() {
+async fn a_blob_pack_upload_may_take_longer_than_the_read_timeout() {
+    let read_timeout = Duration::from_secs(2);
     let client = paced_upload_client(
-        crate::upload_timer::test_server::paced_upload_server(Duration::ZERO, true),
-        Duration::from_millis(500),
+        upload_server(OnUpload::Pace(Duration::from_millis(100))),
+        read_timeout,
     );
-    let payload = vec![7; 48 * 1024 * 1024];
+    let payload = incompressible_payload();
+    let started_at = Instant::now();
+
+    client
+        .put_blob_pack(&[BlobUpload {
+            digest: CacheDigest::blake3(&payload),
+            source: BlobSource::Bytes(payload),
+        }])
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(started_at.elapsed() > read_timeout);
+}
+
+#[tokio::test]
+async fn an_upload_the_server_stops_reading_fails() {
+    let client = paced_upload_client(upload_server(OnUpload::Stall), Duration::from_millis(500));
+    let payload = incompressible_payload();
 
     let error = client
         .put_blob(&BlobUpload {
@@ -2139,4 +2171,24 @@ async fn an_upload_the_server_stops_reading_fails() {
 
     assert!(is_transient(&error), "{error:?}");
     assert!(error.to_string().contains("no progress"), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_rejection_whose_body_stalls_keeps_its_status() {
+    let client = paced_upload_client(
+        upload_server(OnUpload::RejectWithoutBody),
+        Duration::from_millis(500),
+    );
+    let payload = b"refused".to_vec();
+
+    let error = client
+        .put_blob(&BlobUpload {
+            digest: CacheDigest::blake3(&payload),
+            source: BlobSource::Bytes(payload),
+        })
+        .await
+        .unwrap_err();
+
+    assert!(!is_transient(&error), "{error:?}");
+    assert!(error.to_string().contains("403"), "{error:?}");
 }

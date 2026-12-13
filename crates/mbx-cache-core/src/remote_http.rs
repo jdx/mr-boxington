@@ -5,7 +5,7 @@
 //! batched-lookup extensions that only a protocol server offers.
 
 use crate::reachability::Reachability;
-use crate::upload_timer::UploadTimer;
+use crate::upload_timer::{UploadTimer, diagnostic_chunk};
 use crate::{
     ACTION_PROMISE_MEDIA_TYPE, ACTION_RESULT_BATCH_MEDIA_TYPE, ACTION_RESULT_MEDIA_TYPE,
     ActionPromiseCompletion, ActionPromiseJoin, ActionPromiseState, BLOB_MEDIA_TYPE,
@@ -1217,28 +1217,23 @@ impl HttpRemoteCache {
                         .header(CONTENT_LENGTH, framed_bytes)
                         .body(timer.stream(stream))
                 };
-                timer
-                    .bound(async {
-                        let response = self.send(request).await?;
-                        timer.progressed();
-                        if matches!(
-                            response.status(),
-                            StatusCode::NOT_FOUND
-                                | StatusCode::METHOD_NOT_ALLOWED
-                                | StatusCode::NOT_IMPLEMENTED
-                        ) {
-                            self.blob_pack_uploads_disabled
-                                .store(true, Ordering::Relaxed);
-                            return Ok(None);
-                        }
-                        let bytes = read_bounded_json(
-                            error_for_status_with_body(response).await?,
-                            "blob pack receipt",
-                        )
-                        .await?;
-                        Ok(Some(serde_json::from_slice::<BlobPackReceipt>(&bytes)?))
-                    })
-                    .await
+                let response = timer.bound(self.send(request)).await?;
+                if matches!(
+                    response.status(),
+                    StatusCode::NOT_FOUND
+                        | StatusCode::METHOD_NOT_ALLOWED
+                        | StatusCode::NOT_IMPLEMENTED
+                ) {
+                    self.blob_pack_uploads_disabled
+                        .store(true, Ordering::Relaxed);
+                    return Ok(None);
+                }
+                let response =
+                    error_for_status_with_body_within(response, self.upload_idle_timeout).await?;
+                let bytes = timer
+                    .bound(read_bounded_json(response, "blob pack receipt"))
+                    .await?;
+                Ok(Some(serde_json::from_slice::<BlobPackReceipt>(&bytes)?))
             })
         })
         .await
@@ -1304,16 +1299,11 @@ impl HttpRemoteCache {
                     };
                     request.header(CONTENT_LENGTH, length).body(body)
                 };
-                timer
-                    .bound(async {
-                        let response = self.send(request).await?;
-                        timer.progressed();
-                        if response.status() != StatusCode::PRECONDITION_FAILED {
-                            error_for_status_with_body(response).await?;
-                        }
-                        Ok(())
-                    })
-                    .await
+                let response = timer.bound(self.send(request)).await?;
+                if response.status() != StatusCode::PRECONDITION_FAILED {
+                    error_for_status_with_body_within(response, self.upload_idle_timeout).await?;
+                }
+                Ok(())
             })
         })
         .await
@@ -1322,7 +1312,16 @@ impl HttpRemoteCache {
 
 /// Preserve a failed request's status for retry classification while adding a
 /// bounded, log-safe version of the server's explanation to the error.
-async fn error_for_status_with_body(mut response: reqwest::Response) -> Result<reqwest::Response> {
+async fn error_for_status_with_body(response: reqwest::Response) -> Result<reqwest::Response> {
+    error_for_status_with_body_within(response, Duration::MAX).await
+}
+
+/// [`error_for_status_with_body`] for a client without a read timeout: gives up
+/// on an error body that sends nothing for `idle`.
+async fn error_for_status_with_body_within(
+    mut response: reqwest::Response,
+    idle: Duration,
+) -> Result<reqwest::Response> {
     let Err(status_error) = response.error_for_status_ref() else {
         return Ok(response);
     };
@@ -1331,9 +1330,8 @@ async fn error_for_status_with_body(mut response: reqwest::Response) -> Result<r
     loop {
         // This body is only diagnostic. If reading it fails, keep the HTTP
         // status as the authoritative error and any detail already received.
-        let chunk = match response.chunk().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) | Err(_) => break,
+        let Some(chunk) = diagnostic_chunk(&mut response, idle).await else {
+            break;
         };
         let remaining = MAX_REMOTE_ERROR_BYTES.saturating_sub(body.len());
         if chunk.len() > remaining {

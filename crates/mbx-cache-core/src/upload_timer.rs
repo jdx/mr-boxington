@@ -35,7 +35,7 @@ impl UploadTimer {
     }
 
     /// Record that the upload moved.
-    pub(crate) fn progressed(&self) {
+    fn progressed(&self) {
         *self.progressed_at.lock().unwrap() = Instant::now();
     }
 
@@ -59,8 +59,12 @@ impl UploadTimer {
     }
 
     /// Run `attempt`, failing it once nothing has progressed for the idle
-    /// timeout. That covers connecting, each piece of the body, and the wait
-    /// for the response once the body has been handed over.
+    /// timeout. Around a send, that covers connecting, each piece of the body,
+    /// and the wait for the response once the body has been handed over.
+    ///
+    /// The upload client has no read timeout, so reading a response body needs
+    /// a bound too. An error body is read with [`diagnostic_chunk`] instead,
+    /// so that one which stalls does not replace the status it came with.
     pub(crate) async fn bound<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
         self.progressed();
         let mut attempt = std::pin::pin!(attempt);
@@ -79,62 +83,134 @@ impl UploadTimer {
     }
 }
 
+/// The next piece of an error response's body, or `None` once it ends, fails,
+/// or sends nothing for `idle`.
+pub(crate) async fn diagnostic_chunk(
+    response: &mut reqwest::Response,
+    idle: Duration,
+) -> Option<Bytes> {
+    tokio::time::timeout(idle, response.chunk())
+        .await
+        .ok()?
+        .ok()?
+}
+
 #[cfg(test)]
 pub(crate) mod test_server {
+    use std::io::{BufRead, Read, Write};
+    use std::net::TcpStream;
     use std::time::Duration;
     use url::Url;
 
-    /// A server that takes a blob upload a MiB at a time with `pause` between
-    /// reads, then stores it. With `stall`, it stops reading after the headers.
-    pub(crate) fn paced_upload_server(pause: Duration, stall: bool) -> Url {
-        use std::io::{BufRead, Read, Write};
+    /// What the server does with a blob upload.
+    #[derive(Clone, Copy)]
+    pub(crate) enum OnUpload {
+        /// Take it a MiB at a time with this pause between reads, then store it.
+        Pace(Duration),
+        /// Stop reading after the headers.
+        Stall,
+        /// Refuse it with a body that never arrives.
+        RejectWithoutBody,
+    }
 
+    /// A server that advertises zstd and blob pack uploads and treats every
+    /// upload as `on_upload` says.
+    pub(crate) fn upload_server(on_upload: OnUpload) -> Url {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let mut reader = std::io::BufReader::new(stream.unwrap());
-                std::thread::spawn(move || {
-                    let mut request = String::new();
-                    reader.read_line(&mut request).unwrap();
-                    let mut length = 0;
-                    loop {
-                        let mut header = String::new();
-                        reader.read_line(&mut header).unwrap();
-                        if header == "\r\n" {
-                            break;
-                        }
-                        if let Some((name, value)) = header.split_once(':')
-                            && name.eq_ignore_ascii_case("content-length")
-                        {
-                            length = value.trim().parse::<usize>().unwrap();
-                        }
-                    }
-                    let status = if request.starts_with("PUT") {
-                        if stall {
-                            std::thread::sleep(Duration::from_secs(30));
-                            return;
-                        }
-                        let mut chunk = vec![0; 1024 * 1024];
-                        while length > 0 {
-                            std::thread::sleep(pause);
-                            let next = length.min(chunk.len());
-                            if reader.read_exact(&mut chunk[..next]).is_err() {
-                                return;
-                            }
-                            length -= next;
-                        }
-                        "201 Created"
-                    } else {
-                        "404 Not Found"
-                    };
-                    let _ = write!(
-                        reader.get_mut(),
-                        "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                    );
-                });
+                let stream = stream.unwrap();
+                std::thread::spawn(move || serve(stream, on_upload));
             }
         });
         url.parse().unwrap()
+    }
+
+    fn serve(stream: TcpStream, on_upload: OnUpload) {
+        let mut reader = std::io::BufReader::new(stream);
+        let request = line(&mut reader);
+        let mut length = None;
+        loop {
+            let header = line(&mut reader);
+            if header == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let (status, body) = if request.starts_with("GET") {
+            (
+                "200 OK",
+                serde_json::json!({
+                    "protocol": {"major": 1},
+                    "features": {"blob_pack_uploads": true},
+                    "compressors": ["zstd"],
+                    "limits": {"max_batch_items": 100, "max_pack_bytes": 1u64 << 30},
+                })
+                .to_string(),
+            )
+        } else {
+            match on_upload {
+                OnUpload::Pace(pause) => {
+                    if let Some(length) = length {
+                        take(&mut reader, length, pause);
+                    } else {
+                        loop {
+                            let size = usize::from_str_radix(line(&mut reader).trim(), 16).unwrap();
+                            // Each chunk, and the empty last one, ends in CRLF.
+                            take(&mut reader, size, Duration::ZERO);
+                            take(&mut reader, 2, Duration::ZERO);
+                            if size == 0 {
+                                break;
+                            }
+                            // The pause is per MiB, whatever size chunks are.
+                            std::thread::sleep(pause.mul_f64(size as f64 / (1024.0 * 1024.0)));
+                        }
+                    }
+                    if request.starts_with("POST") {
+                        ("200 OK", r#"{"created":1,"existing":0}"#.to_string())
+                    } else {
+                        ("201 Created", String::new())
+                    }
+                }
+                OnUpload::Stall => {
+                    std::thread::sleep(Duration::from_secs(30));
+                    return;
+                }
+                OnUpload::RejectWithoutBody => {
+                    let _ = write!(
+                        reader.get_mut(),
+                        "HTTP/1.1 403 Forbidden\r\ncontent-length: 100\r\n\r\n"
+                    );
+                    std::thread::sleep(Duration::from_secs(30));
+                    return;
+                }
+            }
+        };
+        let _ = write!(
+            reader.get_mut(),
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
+
+    fn line(reader: &mut impl BufRead) -> String {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        line
+    }
+
+    fn take(reader: &mut impl Read, mut length: usize, pause: Duration) {
+        let mut chunk = vec![0; 1024 * 1024];
+        while length > 0 {
+            std::thread::sleep(pause);
+            let next = length.min(chunk.len());
+            reader.read_exact(&mut chunk[..next]).unwrap();
+            length -= next;
+        }
     }
 }

@@ -16,7 +16,7 @@
 use crate::imds::InstanceRoleCredentials;
 use crate::reachability::Reachability;
 use crate::sigv4::{PayloadHash, S3Credentials, SigningContext, sign};
-use crate::upload_timer::UploadTimer;
+use crate::upload_timer::{UploadTimer, diagnostic_chunk};
 use crate::{
     BlobPackReceipt, BlobSource, BlobUpload, CacheDigest, MAX_REMOTE_BLOB_BYTES,
     MAX_REMOTE_JSON_BYTES, ManifestPutOutcome, RemoteActionManifest, RemoteActionResult,
@@ -465,7 +465,7 @@ impl S3RemoteCache {
                 // one key exists is beside the point.
                 StatusCode::OK | StatusCode::NOT_FOUND => Ok(()),
                 StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN => {
-                    let failure = FailedRequest::read(response).await;
+                    let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
                     if failure.is_credentials_rejected() {
                         bail!(
                             "the remote object store rejected these credentials for {url}: {}. \
@@ -502,7 +502,7 @@ impl S3RemoteCache {
                         self.region
                     )
                 }
-                _ => Err(FailedRequest::read(response)
+                _ => Err(FailedRequest::read(response, self.upload_idle_timeout)
                     .await
                     .report("connect to", &url)),
             }
@@ -597,7 +597,9 @@ impl S3RemoteCache {
         if response.status().is_success() {
             Ok(response)
         } else {
-            Err(FailedRequest::read(response).await.report("read", url))
+            Err(FailedRequest::read(response, self.upload_idle_timeout)
+                .await
+                .report("read", url))
         }
     }
 
@@ -640,7 +642,7 @@ impl S3RemoteCache {
                 .await?;
             let response = self.send(request).await?;
             if !response.status().is_success() {
-                let failure = FailedRequest::read(response).await;
+                let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
                 return if self.reads_as_absent(&failure) {
                     Ok(None)
                 } else {
@@ -681,7 +683,7 @@ impl S3RemoteCache {
                 .await?;
             let response = self.send(request).await?;
             if !response.status().is_success() {
-                let failure = FailedRequest::read(response).await;
+                let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
                 return if self.reads_as_absent(&failure) {
                     Ok(None)
                 } else {
@@ -736,7 +738,7 @@ impl S3RemoteCache {
                 // content.
                 return Err(conditional_request_conflict(&url));
             }
-            let failure = FailedRequest::read(response).await;
+            let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
             if failure.is_not_implemented() {
                 if self.may_drop_conditionals() {
                     // Nothing was written. The caller re-reads the manifest
@@ -794,7 +796,9 @@ impl S3RemoteCache {
             if response.status().is_success() {
                 return Ok(Ok(()));
             }
-            Err(FailedRequest::read(response).await.report("update", &url))
+            Err(FailedRequest::read(response, self.upload_idle_timeout)
+                .await
+                .report("update", &url))
         })
         .await??;
         if self.may_drop_conditionals() {
@@ -838,14 +842,8 @@ impl S3RemoteCache {
             if conditional {
                 request = request.header(IF_NONE_MATCH, "*");
             }
-            let outcome = timer
-                .bound(async {
-                    let response = self.send(request).await?;
-                    timer.progressed();
-                    self.finish_create(url, response, conditional).await
-                })
-                .await?;
-            match outcome {
+            let response = timer.bound(self.send(request)).await?;
+            match self.finish_create(url, response, conditional).await? {
                 Some(created) => {
                     if dropped_condition {
                         self.note_conditionals_unsupported();
@@ -883,14 +881,8 @@ impl S3RemoteCache {
             if conditional {
                 request = request.header(IF_NONE_MATCH, "*");
             }
-            let outcome = timer
-                .bound(async {
-                    let response = self.send(request).await?;
-                    timer.progressed();
-                    self.finish_create(url, response, conditional).await
-                })
-                .await?;
-            match outcome {
+            let response = timer.bound(self.send(request)).await?;
+            match self.finish_create(url, response, conditional).await? {
                 Some(_) => {
                     if dropped_condition {
                         self.note_conditionals_unsupported();
@@ -925,7 +917,7 @@ impl S3RemoteCache {
         if status == StatusCode::CONFLICT {
             return Err(conditional_request_conflict(url));
         }
-        let failure = FailedRequest::read(response).await;
+        let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
         if conditional && failure.is_not_implemented() {
             if self.may_drop_conditionals() {
                 return Ok(None);
@@ -1002,7 +994,7 @@ struct FailedRequest {
 }
 
 impl FailedRequest {
-    async fn read(mut response: reqwest::Response) -> Self {
+    async fn read(mut response: reqwest::Response, idle: Duration) -> Self {
         let status = response.status();
         let retry_after = match status {
             StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => response
@@ -1017,10 +1009,10 @@ impl FailedRequest {
         // exhaust this process through one.
         let mut body = Vec::new();
         while body.len() < MAX_ERROR_BODY_BYTES {
-            match response.chunk().await {
-                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
-                Ok(None) | Err(_) => break,
-            }
+            let Some(chunk) = diagnostic_chunk(&mut response, idle).await else {
+                break;
+            };
+            body.extend_from_slice(&chunk);
         }
         body.truncate(MAX_ERROR_BODY_BYTES);
         Self {
