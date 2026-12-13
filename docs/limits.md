@@ -237,13 +237,26 @@ they enter the key as text:
   make every crate that uses it miss. Other options, such as `/DEF:` or
   `/LIBPATH:`, can name a file and still bypass.
 
-macOS needs one adjustment of its own. A debug-info link records absolute
-object paths and their timestamps in the binary's debug map, so mbx passes
-ld64 `-oso_prefix` for the build's profile directory (such as `target/debug`),
-which lets those links cache and leaves the debug map naming `deps/...` in
-every profile that shares the link. The same prefix covers
-`-Csplit-debuginfo=unpacked`, which keeps debug information in the objects
-rather than beside the binary.
+macOS needs one adjustment of its own. A debug-info link records the absolute
+paths of its objects in the binary's debug map, and with
+`-Csplit-debuginfo=unpacked`, which Cargo uses there, those objects are where
+the debug information stays. What mbx does about the map depends on who reads
+it:
+
+- **Tests and binaries** keep the map as the linker writes it, so a panic's
+  backtrace has source lines and a debugger finds the objects, from any working
+  directory. The cached link is tied to the target directory the map names: it
+  is reused after `mbx clean` and between CI runs at one path, and not between
+  two checkouts or worktrees. Their libraries are still shared. A restored
+  program comes with the object files its map names beside it.
+- **Build scripts and proc macros** get ld64 `-oso_prefix` for the build's
+  profile directory (such as `target/debug`), which leaves the map naming
+  paths relative to it. Their links are shared between checkouts, which
+  matters for a proc macro because its bytes are in the key of every crate
+  that uses it.
+
+A test or binary built without debug info has nothing of its own in the map
+and is shared between checkouts as before.
 
 ## Native libraries are inputs where nothing links
 

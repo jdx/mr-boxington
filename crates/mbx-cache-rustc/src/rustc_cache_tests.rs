@@ -4106,9 +4106,32 @@ fn a_bound_debug_map_keys_a_program_to_its_directories() {
     let target = absolute(&["work", "one", "target"]);
     assert_eq!(
         descriptor["debug_map"],
-        serde_json::json!({ "target": target.to_str().unwrap() }),
+        serde_json::json!({ "roots": { "target": [target.to_str().unwrap()] } }),
         "{descriptor}"
     );
+    // The toolchain's libraries are in the map too, and no argument says
+    // where they are, so the caller does.
+    let toolchain = |sysroot: &Path, options: ParseOptions| {
+        let (invocation, context) = checkout_link("one", options, &["--test"]);
+        let action = invocation
+            .with_debug_map_toolchain(sysroot)
+            .action_linked_by(context, Some(test_linker()))
+            .unwrap();
+        let descriptor: serde_json::Value = serde_json::from_slice(&action.bytes).unwrap();
+        (action.digest, descriptor)
+    };
+    let (here, descriptor) = toolchain(&sysroot(), bound_debug_maps());
+    assert_eq!(
+        descriptor["debug_map"]["toolchain"],
+        serde_json::json!([sysroot().to_str().unwrap()])
+    );
+    assert_ne!(here, bound_one);
+    assert_ne!(
+        here,
+        toolchain(&absolute(&["elsewhere", "1.97.1"]), bound_debug_maps()).0
+    );
+    // A map that is not bound names no toolchain either.
+    assert_eq!(toolchain(&sysroot(), native_links()).0, one);
     // The rest of the key is the portable one's.
     assert_eq!(
         descriptor["arguments"],

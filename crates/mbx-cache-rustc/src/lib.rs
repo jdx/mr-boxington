@@ -465,6 +465,8 @@ pub struct RustcInvocation {
     link_output: LinkOutput,
     /// See [`RustcInvocation::binds_debug_map`].
     debug_map_bound: bool,
+    /// See [`RustcInvocation::with_debug_map_toolchain`].
+    debug_map_toolchain: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -576,6 +578,20 @@ impl RustcInvocation {
     /// one path, and not between checkouts.
     pub fn binds_debug_map(&self) -> bool {
         self.debug_map_bound
+    }
+
+    /// Also key a bound debug map to `sysroot`, the directory the compiler's
+    /// libraries are in.
+    ///
+    /// The map names the standard library's archives there, and nothing in
+    /// the arguments says where that is. Without it, a program restored where
+    /// the toolchain is installed elsewhere has no lines for frames in `std`.
+    /// Does nothing unless [`Self::binds_debug_map`].
+    pub fn with_debug_map_toolchain(mut self, sysroot: impl Into<PathBuf>) -> Self {
+        if self.debug_map_bound {
+            self.debug_map_toolchain = Some(sysroot.into());
+        }
+        self
     }
 
     /// Whether this invocation links a native artifact, whose key must
@@ -1152,6 +1168,18 @@ pub struct CompilerIdentity {
     pub driver: Option<String>,
 }
 
+/// Where a bound debug map points on this host; see
+/// [`RustcInvocation::binds_debug_map`].
+#[derive(Debug, Serialize)]
+struct DebugMapDirectories {
+    /// The directories behind each placeholder the link's paths are keyed
+    /// under, in every spelling this build has for them.
+    roots: BTreeMap<String, BTreeSet<String>>,
+    /// The compiler's own directory, when the caller gave it.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    toolchain: BTreeSet<String>,
+}
+
 /// One file input paired with the digest used in the action key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionInput {
@@ -1444,7 +1472,7 @@ struct ActionDescriptor {
     /// placeholder each is keyed under, when the program's debug map names
     /// them there. Omitted for every other action, which keeps its bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
-    debug_map: Option<BTreeMap<String, String>>,
+    debug_map: Option<DebugMapDirectories>,
     /// The state generation of the incremental session a result under this
     /// key carries. Omitted when the result carries none, which keeps every
     /// other key's bytes as they were before this field existed.
@@ -1653,6 +1681,7 @@ impl<'a> Parser<'a> {
             custom_target,
             link_output,
             debug_map_bound,
+            debug_map_toolchain: None,
         })
     }
 
@@ -2997,14 +3026,14 @@ impl<'a> ActionBuilder<'a> {
         Ok(RustcAction { digest, bytes })
     }
 
-    /// The host directories a bound debug map names: the root behind each
+    /// The host directories a bound debug map names: the roots behind each
     /// placeholder that this link's output directory, search directories and
-    /// `--extern` files are keyed under.
+    /// `--extern` files are keyed under, and the toolchain's.
     ///
     /// The map names objects in the output directory and members of the
-    /// archives linked, and ld64 resolves links in an archive's path before
-    /// recording it, so the roots are the resolved ones.
-    fn debug_map_roots(&self) -> Result<Option<BTreeMap<String, String>>, BypassReason> {
+    /// archives linked. A root reached through a link is named by whichever
+    /// spelling the linker was handed, so both are in the key.
+    fn debug_map_roots(&self) -> Result<Option<DebugMapDirectories>, BypassReason> {
         if !self.invocation.debug_map_bound {
             return Ok(None);
         }
@@ -3024,7 +3053,12 @@ impl<'a> ActionBuilder<'a> {
                 _ => None,
             })
             .chain(directory);
-        let mut roots = BTreeMap::new();
+        let text = |path: &Path| {
+            path.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| BypassReason::NonUtf8Path(path.to_path_buf()))
+        };
+        let mut roots = BTreeMap::<String, BTreeSet<String>>::new();
         for path in named {
             let normalized = self.normalize_path(path)?;
             let Some(placeholder) = normalized
@@ -3037,20 +3071,27 @@ impl<'a> ActionBuilder<'a> {
             if roots.contains_key(placeholder) {
                 continue;
             }
-            let Some(mapping) = self
-                .mappings
-                .iter()
-                .find(|mapping| mapping.placeholder == placeholder)
-            else {
-                continue;
-            };
-            let root = mapping
-                .root
-                .to_str()
-                .ok_or_else(|| BypassReason::NonUtf8Path(mapping.root.clone()))?;
-            roots.insert(placeholder.to_owned(), root.to_owned());
+            let spellings = roots.entry(placeholder.to_owned()).or_default();
+            for mapping in &self.context.path_mappings {
+                if mapping.placeholder == placeholder {
+                    spellings.insert(text(&mapping.root)?);
+                }
+            }
+            for mapping in &self.mappings {
+                if mapping.placeholder == placeholder {
+                    spellings.insert(text(&mapping.root)?);
+                }
+            }
         }
-        Ok(Some(roots))
+        let mut toolchain = BTreeSet::new();
+        if let Some(sysroot) = &invocation.debug_map_toolchain {
+            let sysroot = self.context.working_dir.join(sysroot);
+            if let Ok(resolved) = std::fs::canonicalize(&sysroot) {
+                toolchain.insert(text(&resolved)?);
+            }
+            toolchain.insert(text(&sysroot)?);
+        }
+        Ok(Some(DebugMapDirectories { roots, toolchain }))
     }
 
     fn invocation_descriptor(&self) -> Result<InvocationDescriptor, BypassReason> {

@@ -106,7 +106,7 @@ fn object_names(file: &mut (impl Read + Seek)) -> Result<Vec<Vec<u8>>> {
         let entries = remaining.min(4096);
         let chunk = &mut buffer[..entries * NLIST_LEN];
         file.read_exact(chunk)?;
-        for entry in chunk.chunks_exact(NLIST_LEN) {
+        for entry in chunk.as_chunks::<NLIST_LEN>().0 {
             if entry[4] == N_OSO {
                 name_offsets.push(u64::from(u32_at(entry, 0)));
             }

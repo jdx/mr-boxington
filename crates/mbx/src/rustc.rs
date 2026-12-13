@@ -284,7 +284,16 @@ pub(crate) fn compile(
     if let Some(argument) = initial_invocation.portable_install_name(&initial_outputs) {
         arguments.push(argument.into());
     }
-    let invocation = RustcInvocation::parse_with(&arguments, options)?;
+    let mut invocation = RustcInvocation::parse_with(&arguments, options)?;
+    // A kept debug map also names the standard library where this toolchain
+    // is installed, which nothing in the arguments says.
+    if invocation.binds_debug_map()
+        && let Some(sysroot) = flag_value(&arguments, "--sysroot")
+            .map(PathBuf::from)
+            .or_else(|| compiler_sysroot(rustc))
+    {
+        invocation = invocation.with_debug_map_toolchain(sysroot);
+    }
     let outputs = invocation.outputs(&working_dir)?;
 
     drop(setup);
@@ -3418,11 +3427,19 @@ fn action_diagnostic(action: &RustcAction, source: &str) -> Result<ActionDiagnos
             );
         }
     }
-    if let Some(serde_json::Value::Object(directories)) = descriptor.remove("debug_map") {
-        for (name, value) in directories {
+    if let Some(serde_json::Value::Object(mut directories)) = descriptor.remove("debug_map") {
+        if let Some(serde_json::Value::Object(roots)) = directories.remove("roots") {
+            for (name, value) in roots {
+                components.insert(
+                    format!("debug map directory {name}"),
+                    CacheDigest::blake3(&canonical_json(&value)?),
+                );
+            }
+        }
+        if let Some(toolchain) = directories.remove("toolchain") {
             components.insert(
-                format!("debug map directory {name}"),
-                CacheDigest::blake3(&canonical_json(&value)?),
+                "debug map toolchain directory".into(),
+                CacheDigest::blake3(&canonical_json(&toolchain)?),
             );
         }
     }

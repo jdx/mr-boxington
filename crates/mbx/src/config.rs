@@ -436,10 +436,12 @@ pub(crate) struct RawConfig {
     /// binary, test, or `cdylib` built with an explicit `--target`, including
     /// one set by `build.target`, still links normally even when it names the
     /// host triple. The built-in WebAssembly targets are cached regardless of
-    /// this setting. On macOS this also passes ld64 `-oso_prefix` so a
-    /// debug-info link's debug map stops naming this checkout, which is what
-    /// lets the link cache. Supported on Linux, macOS, and Windows; a link mbx
-    /// cannot describe exactly still links normally.
+    /// this setting. On macOS a test or binary with debug info is cached for
+    /// the target directory it was linked in, because its debug map names the
+    /// objects there; build scripts and proc macros are passed ld64
+    /// `-oso_prefix` instead, so their debug maps stop naming this checkout
+    /// and their links are shared. Supported on Linux, macOS, and Windows; a
+    /// link mbx cannot describe exactly still links normally.
     #[usage(
         key = "cache_links",
         env = "MBX_CACHE_LINKS",
