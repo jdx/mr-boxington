@@ -2192,3 +2192,21 @@ async fn a_rejection_whose_body_stalls_keeps_its_status() {
     assert!(!is_transient(&error), "{error:?}");
     assert!(error.to_string().contains("403"), "{error:?}");
 }
+
+#[tokio::test]
+async fn a_receipt_that_keeps_arriving_may_outlast_the_read_timeout() {
+    let client = paced_upload_client(
+        upload_server(OnUpload::DribbleReceipt(Duration::from_millis(400))),
+        Duration::from_secs(1),
+    );
+    let payload = b"packed".to_vec();
+
+    client
+        .put_blob_pack(&[BlobUpload {
+            digest: CacheDigest::blake3(&payload),
+            source: BlobSource::Bytes(payload),
+        }])
+        .await
+        .unwrap()
+        .unwrap();
+}

@@ -58,13 +58,12 @@ impl UploadTimer {
         })))
     }
 
-    /// Run `attempt`, failing it once nothing has progressed for the idle
-    /// timeout. Around a send, that covers connecting, each piece of the body,
-    /// and the wait for the response once the body has been handed over.
+    /// Run `send`, failing it once nothing has progressed for the idle
+    /// timeout. That covers connecting, each piece of the request body, and the
+    /// wait for the response head once the body has been handed over.
     ///
-    /// The upload client has no read timeout, so reading a response body needs
-    /// a bound too. An error body is read with [`diagnostic_chunk`] instead,
-    /// so that one which stalls does not replace the status it came with.
+    /// It does not cover the response body. The upload client has no read
+    /// timeout, so whoever reads one has to bound each piece of it.
     pub(crate) async fn bound<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
         self.progressed();
         let mut attempt = std::pin::pin!(attempt);
@@ -111,6 +110,9 @@ pub(crate) mod test_server {
         Stall,
         /// Refuse it with a body that never arrives.
         RejectWithoutBody,
+        /// Store it, then send a pack receipt in pieces with this pause before
+        /// each.
+        DribbleReceipt(Duration),
     }
 
     /// A server that advertises zstd and blob pack uploads and treats every
@@ -156,26 +158,26 @@ pub(crate) mod test_server {
         } else {
             match on_upload {
                 OnUpload::Pace(pause) => {
-                    if let Some(length) = length {
-                        take(&mut reader, length, pause);
-                    } else {
-                        loop {
-                            let size = usize::from_str_radix(line(&mut reader).trim(), 16).unwrap();
-                            // Each chunk, and the empty last one, ends in CRLF.
-                            take(&mut reader, size, Duration::ZERO);
-                            take(&mut reader, 2, Duration::ZERO);
-                            if size == 0 {
-                                break;
-                            }
-                            // The pause is per MiB, whatever size chunks are.
-                            std::thread::sleep(pause.mul_f64(size as f64 / (1024.0 * 1024.0)));
-                        }
-                    }
+                    take_body(&mut reader, length, pause);
                     if request.starts_with("POST") {
                         ("200 OK", r#"{"created":1,"existing":0}"#.to_string())
                     } else {
                         ("201 Created", String::new())
                     }
+                }
+                OnUpload::DribbleReceipt(pause) => {
+                    take_body(&mut reader, length, Duration::ZERO);
+                    let receipt = r#"{"created":1,"existing":0}"#;
+                    let _ = write!(
+                        reader.get_mut(),
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        receipt.len()
+                    );
+                    for piece in receipt.as_bytes().chunks(receipt.len().div_ceil(4)) {
+                        std::thread::sleep(pause);
+                        let _ = reader.get_mut().write_all(piece);
+                    }
+                    return;
                 }
                 OnUpload::Stall => {
                     std::thread::sleep(Duration::from_secs(30));
@@ -202,6 +204,25 @@ pub(crate) mod test_server {
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         line
+    }
+
+    /// Read a request body, chunked when it declared no length, pausing for
+    /// each MiB of it.
+    fn take_body(reader: &mut impl BufRead, length: Option<usize>, pause: Duration) {
+        if let Some(length) = length {
+            return take(reader, length, pause);
+        }
+        loop {
+            let size = usize::from_str_radix(line(reader).trim(), 16).unwrap();
+            // Each chunk, and the empty last one, ends in CRLF.
+            take(reader, size, Duration::ZERO);
+            take(reader, 2, Duration::ZERO);
+            if size == 0 {
+                break;
+            }
+            // Whatever size chunks are, the pause is per MiB.
+            std::thread::sleep(pause.mul_f64(size as f64 / (1024.0 * 1024.0)));
+        }
     }
 
     fn take(reader: &mut impl Read, mut length: usize, pause: Duration) {

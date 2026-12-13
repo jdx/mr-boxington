@@ -732,6 +732,17 @@ async fn read_bounded_json(response: reqwest::Response, what: &str) -> Result<Ve
 }
 
 async fn read_json_within(response: reqwest::Response, what: &str, limit: u64) -> Result<Vec<u8>> {
+    read_json_idle(response, what, limit, Duration::MAX).await
+}
+
+/// [`read_json_within`] that also fails once the body sends nothing for `idle`,
+/// for a response from a client without a read timeout.
+async fn read_json_idle(
+    response: reqwest::Response,
+    what: &str,
+    limit: u64,
+    idle: Duration,
+) -> Result<Vec<u8>> {
     if let Some(length) = response.content_length()
         && length > limit
     {
@@ -739,7 +750,13 @@ async fn read_json_within(response: reqwest::Response, what: &str, limit: u64) -
     }
     let mut response = response;
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = tokio::time::timeout(idle, response.chunk())
+        .await
+        .map_err(|_| {
+            eyre::Report::new(TransientRequest::Other("the response stopped arriving"))
+                .wrap_err(format!("remote cache {what} sent nothing for {idle:?}"))
+        })??
+    {
         if bytes.len() as u64 + chunk.len() as u64 > limit {
             bail!("remote cache {what} exceeded the {limit} byte limit");
         }

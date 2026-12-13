@@ -17,7 +17,8 @@ use crate::{
     MAX_STAGED_BLOB_PACK_BYTES, MAX_STAGED_BLOB_PACK_ITEMS, ManifestPutOutcome, NAMESPACE_HEADER,
     PACK_STREAM_CHUNK_BYTES, PROTOCOL_HEADER, PROTOCOL_VERSION, RemoteActionManifest,
     RemoteActionResult, RemoteBlobPack, RemoteCacheConfig, TASK_ACTION_MANIFEST_MEDIA_TYPE,
-    is_transient, parse_strong_etag, quoted_etag, read_bounded_json, read_json_within, retry_async,
+    is_transient, parse_strong_etag, quoted_etag, read_bounded_json, read_json_idle,
+    read_json_within, retry_async,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use eyre::{Result, bail, eyre};
@@ -1230,9 +1231,13 @@ impl HttpRemoteCache {
                 }
                 let response =
                     error_for_status_with_body_within(response, self.upload_idle_timeout).await?;
-                let bytes = timer
-                    .bound(read_bounded_json(response, "blob pack receipt"))
-                    .await?;
+                let bytes = read_json_idle(
+                    response,
+                    "blob pack receipt",
+                    MAX_REMOTE_JSON_BYTES,
+                    self.upload_idle_timeout,
+                )
+                .await?;
                 Ok(Some(serde_json::from_slice::<BlobPackReceipt>(&bytes)?))
             })
         })
