@@ -286,6 +286,8 @@ pub struct CacheSession {
     started: Instant,
     shutdown: Mutex<Option<oneshot::Sender<()>>>,
     server: Mutex<Option<JoinHandle<Result<()>>>>,
+    /// The manifest load `begin` started ahead of the first shim.
+    manifest_load: Mutex<Option<JoinHandle<()>>>,
     task: Arc<SessionTask>,
 }
 
@@ -445,6 +447,7 @@ impl CacheSession {
             started: Instant::now(),
             shutdown: Mutex::new(Some(shutdown_tx)),
             server: Mutex::new(Some(server)),
+            manifest_load: Mutex::new(None),
             task,
         })
     }
@@ -488,9 +491,10 @@ impl CacheSession {
         {
             let agent = self.agent.clone();
             let task = Arc::clone(&self.task);
-            tokio::spawn(async move {
+            let load = tokio::spawn(async move {
                 server::initialize_task(&agent, &task).await;
             });
+            *self.manifest_load.lock().unwrap() = Some(load);
         }
         let (export_group, export_lease) =
             export_run_lease(&self.store, std::env::var(CACHE_EXPORT_GROUP_ENV).ok());
@@ -912,6 +916,19 @@ impl CacheSession {
                 .and_then(|served| served),
             None => Ok(()),
         };
+        // With the shims gone, nothing is waiting for the predictions. The load
+        // still has to be stopped and joined here: left to outlive the runtime,
+        // its remote lookup cannot read files and reports the token file as
+        // unreadable.
+        let load = self.manifest_load.lock().unwrap().take();
+        if let Some(load) = load {
+            load.abort();
+            if let Err(error) = load.await
+                && !error.is_cancelled()
+            {
+                warn!("the build action manifest load failed: {error}");
+            }
+        }
         self.agent.cancel_prefetches().await;
         // Cancelling first hands the queue the transfer budget the abandoned
         // downloads were holding.
