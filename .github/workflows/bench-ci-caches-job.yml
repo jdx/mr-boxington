@@ -97,7 +97,7 @@ jobs:
           save-cache: ${{ inputs.save }}
           pr-comment: "false"
       - if: inputs.row == 'mbx'
-        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
           cache-generation: ${{ inputs.key }}
           save-on-pull-request: ${{ inputs.save }}
