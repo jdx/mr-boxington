@@ -5311,6 +5311,20 @@ fn a_hit_refreshes_a_concurrent_replacement_without_clobbering_it() {
 }
 
 #[test]
+fn only_predictions_this_run_changed_or_failed_to_upload_are_reported_withheld() {
+    let mut predictions = seeded_predictions(&["changed", "failed", "evicted"]);
+    let withheld = predictions
+        .iter()
+        .map(|prediction| prediction.invocation.clone())
+        .collect();
+    let failed = BTreeSet::from([predictions[1].invocation.clone()]);
+    let changed = predictions.remove(0);
+    let changed = BTreeMap::from([(changed.invocation.clone(), changed)]);
+
+    assert_eq!(newly_withheld(&withheld, &changed, &failed), 2);
+}
+
+#[test]
 fn a_withheld_concurrent_replacement_restores_only_its_remote_value() {
     let previous = seeded_predictions(&["same invocation"]).remove(0);
     let concurrent = ActionPrediction {
