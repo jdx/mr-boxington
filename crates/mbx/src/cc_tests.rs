@@ -503,6 +503,53 @@ fn output_scan_ties_an_aliased_directory_to_its_root() {
     );
 }
 
+/// Outside a build, a record lives in the shard of its own identity. Looking
+/// for the earlier one in this release's shard would miss it.
+#[test]
+fn an_earlier_prediction_is_looked_up_in_the_task_it_was_filed_under() {
+    // An invocation whose two identities fall in different shards, as nearly
+    // all do.
+    let (invocation, earlier) = (0u32..)
+        .map(|seed| {
+            let unversioned = CacheDigest::blake3(&seed.to_le_bytes());
+            (
+                prediction_invocation(&unversioned),
+                versioned_invocation(EARLIER_PREDICTION_ADAPTER, &unversioned),
+            )
+        })
+        .find(|(invocation, earlier)| invocation.hash[..2] != earlier.hash[..2])
+        .unwrap();
+
+    let [current, previous] = prediction_lookups(None, &invocation, &earlier);
+    assert_eq!(
+        current,
+        (
+            standalone_prediction_task(&invocation),
+            invocation.clone(),
+            PREDICTION_ADAPTER
+        )
+    );
+    assert_eq!(
+        previous,
+        (
+            standalone_prediction_task(&earlier),
+            earlier.clone(),
+            EARLIER_PREDICTION_ADAPTER
+        )
+    );
+    assert_ne!(current.0, previous.0);
+    // What the earlier release itself computed for this compile.
+    assert_eq!(previous.0, task_in(None, &earlier));
+
+    // Inside a build every record is in the build's task.
+    let [current, previous] = prediction_lookups(Some("build".into()), &invocation, &earlier);
+    assert_eq!(
+        (current.0.as_str(), previous.0.as_str()),
+        ("build", "build")
+    );
+    assert_eq!((current.1, previous.1), (invocation, earlier));
+}
+
 /// A record an earlier release wrote is read from where that release filed it.
 #[test]
 fn earlier_predictions_are_filed_apart_from_this_release() {

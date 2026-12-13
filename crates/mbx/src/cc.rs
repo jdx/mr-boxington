@@ -114,7 +114,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // key, so bypassing here would leave the compilation permanently uncached,
     // with the same stale prediction failing the same way on every later build.
     // Falling through compiles and republishes, which replaces it.
-    let found = find_prediction(&task, &invocation_digest, &earlier_digest)?;
+    let found = find_prediction(&invocation_digest, &earlier_digest)?;
     let usable = found.and_then(|prediction| {
         let _phase = crate::phase_timing::phase("key");
         let discovered = prediction
@@ -1287,21 +1287,16 @@ fn versioned_invocation(adapter: &str, invocation: &CacheDigest) -> CacheDigest 
 /// release recorded. Both are asked for at once, so a build with nothing
 /// recorded pays for one exchange with the agent, as it did before.
 fn find_prediction(
-    task: &str,
     invocation: &CacheDigest,
     earlier: &CacheDigest,
 ) -> Result<Option<CcInputPrediction>> {
-    let recorded = [
-        (invocation, PREDICTION_ADAPTER),
-        (earlier, EARLIER_PREDICTION_ADAPTER),
-    ];
-    let responses = session::request_agent(&recorded.map(|(invocation, _)| {
-        AgentRequest::FindActionPrediction {
-            task: task.to_string(),
-            invocation: invocation.clone(),
-        }
-    }))?;
-    for (response, (_, adapter)) in responses.into_iter().zip(recorded) {
+    let recorded = prediction_lookups(std::env::var(session::BUILD_ENV).ok(), invocation, earlier);
+    let responses = session::request_agent(
+        &recorded
+            .clone()
+            .map(|(task, invocation, _)| AgentRequest::FindActionPrediction { task, invocation }),
+    )?;
+    for (response, (_, _, adapter)) in responses.into_iter().zip(recorded) {
         let AgentResponse::ActionPrediction {
             prediction: Some(prediction),
         } = response
@@ -1375,7 +1370,37 @@ fn record_prediction(
 /// found by the next. A shim running outside a session falls back to sharding
 /// by the invocation fingerprint, which keeps each manifest bounded.
 fn prediction_task(invocation: &CacheDigest) -> String {
-    std::env::var(session::BUILD_ENV).unwrap_or_else(|_| standalone_prediction_task(invocation))
+    task_in(std::env::var(session::BUILD_ENV).ok(), invocation)
+}
+
+/// The task of the build with this identity, or of a shim outside any build.
+fn task_in(build: Option<String>, invocation: &CacheDigest) -> String {
+    build.unwrap_or_else(|| standalone_prediction_task(invocation))
+}
+
+/// Where this release's record of one compile is filed, then where an earlier
+/// release filed its own: the task, the identity within it, and the adapter
+/// that wrote it.
+///
+/// Inside a build both are in the build's task. Outside one a task is a shard
+/// of the identity, so the earlier record is in the shard of the earlier
+/// identity, which is rarely the shard of this release's.
+fn prediction_lookups(
+    build: Option<String>,
+    invocation: &CacheDigest,
+    earlier: &CacheDigest,
+) -> [(String, CacheDigest, &'static str); 2] {
+    [
+        (invocation, PREDICTION_ADAPTER),
+        (earlier, EARLIER_PREDICTION_ADAPTER),
+    ]
+    .map(|(invocation, adapter)| {
+        (
+            task_in(build.clone(), invocation),
+            invocation.clone(),
+            adapter,
+        )
+    })
 }
 
 /// Shard predictions by invocation fingerprint, which is what a shim outside a
