@@ -380,6 +380,14 @@ pub(super) fn strip_ansi(text: &str) -> String {
                         }
                     }
                 }
+                // A string such as the window title, up to BEL or `ESC \`.
+                Some(']') => {
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' || (next == '\x1b' && chars.next() == Some('\\')) {
+                            break;
+                        }
+                    }
+                }
                 // Intermediates from ' ' to '/', then one final character.
                 // libtest resets its colours on xterm with `ESC ( B ESC [ m`.
                 Some(' '..='/') => {
