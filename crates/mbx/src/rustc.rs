@@ -4439,7 +4439,7 @@ fn verification_divergence(cached: &CachedCompilation, output: &Output) -> Optio
     }
     for expected in &cached.outputs {
         // rustc names objects differently on every compilation.
-        if expected.path.extension() == Some(OsStr::new("o")) {
+        if expected.path.to_string_lossy().ends_with(".rcgu.o") {
             continue;
         }
         let name = expected.path.display();
@@ -5188,8 +5188,9 @@ fn replay_unforwarded(output: &Output) -> Result<()> {
 /// not recognise, a response file for instance, is copied.
 fn output_may_be_linked(unit_kind: Option<&str>, outputs: &RustcOutputs, path: &Path) -> bool {
     // Objects are read by path, and rustc may write one of the same name again.
-    (!outputs.is_executable(path) && path.extension() != Some(OsStr::new("o")))
-        || matches!(unit_kind, Some("build-script" | "test" | "proc-macro"))
+    path.extension() != Some(OsStr::new("o"))
+        && (!outputs.is_executable(path)
+            || matches!(unit_kind, Some("build-script" | "test" | "proc-macro")))
 }
 
 /// Store a compilation's result, with the incremental state of the unit at

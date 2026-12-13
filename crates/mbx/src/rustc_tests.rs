@@ -2542,6 +2542,11 @@ fn only_outputs_nobody_addresses_may_be_restored_by_link() {
     for kind in [None, Some("bin"), Some("lib")] {
         assert!(!output_may_be_linked(kind, &outputs, program), "{kind:?}");
     }
+    // An object is read by path, and rustc may write one of its name again.
+    let object = Path::new("/target/debug/deps/demo.1.rcgu.o");
+    for kind in [Some("test"), Some("build-script"), Some("lib"), None] {
+        assert!(!output_may_be_linked(kind, &outputs, object), "{kind:?}");
+    }
 }
 
 #[test]

@@ -12,6 +12,7 @@
 //! Apple targets. Anything else has no debug map as far as this is concerned.
 
 use eyre::{Context as _, Result, bail};
+use std::io::Read as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -132,6 +133,11 @@ pub(crate) fn unit_objects(program: &Path) -> Result<Vec<PathBuf>> {
     ) else {
         return Ok(Vec::new());
     };
+    // Asked of every program published, on every platform, so only a Mach-O
+    // one is read in full.
+    if !is_mach_o(program)? {
+        return Ok(Vec::new());
+    }
     let bytes =
         std::fs::read(program).wrap_err_with(|| format!("failed to read {}", program.display()))?;
     let Some(layout) = layout(&bytes) else {
@@ -146,6 +152,14 @@ pub(crate) fn unit_objects(program: &Path) -> Result<Vec<PathBuf>> {
     objects.sort();
     objects.dedup();
     Ok(objects)
+}
+
+fn is_mach_o(program: &Path) -> Result<bool> {
+    let mut magic = Vec::with_capacity(4);
+    std::fs::File::open(program)
+        .and_then(|file| file.take(4).read_to_end(&mut magic))
+        .wrap_err_with(|| format!("failed to read {}", program.display()))?;
+    Ok(magic == MAGIC_64.to_le_bytes())
 }
 
 /// Whether `object` is a file name rustc gives an object of the program named
