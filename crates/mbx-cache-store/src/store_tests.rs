@@ -2274,6 +2274,56 @@ fn a_checkout_without_a_readable_lockfile_keeps_its_whole_manifest() {
     }
 }
 
+/// Make `path` a file whose open never returns: a FIFO nobody writes to. It
+/// stands in for a lockfile in a folder macOS guards with a prompt that
+/// nobody is there to answer, or on a mount that has stopped responding.
+#[cfg(unix)]
+fn write_lockfile_that_never_opens(workspace_root: &Path) {
+    std::fs::create_dir_all(workspace_root).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(workspace_root.join("Cargo.lock"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lockfile_that_never_opens_does_not_stop_collection() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let stuck = directory.path().join("guarded").join("checkout");
+    let readable = directory.path().join("readable");
+    write_lockfile_that_never_opens(&stuck);
+    write_lockfile(&readable, &[("dep", "2.0.0")]);
+    let [kept] = record_packages(
+        &store,
+        &"a".repeat(64),
+        &stuck,
+        "rustc",
+        [("stuck", &registry_inputs("dep-1.0.0"))],
+    );
+    let [replaced] = record_packages(
+        &store,
+        &"b".repeat(64),
+        &readable,
+        "rustc",
+        [("replaced", &registry_inputs("dep-1.0.0"))],
+    );
+
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        CHECKOUT_READ_LIMIT.set(Some(Duration::from_secs(1)));
+        // Nothing is known about what the stuck checkout still wants, so its
+        // manifest stays whole; the readable one is judged as usual.
+        assert_survivors(&store, &[(&kept, true), (&replaced, false)]);
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(Duration::from_secs(60))
+        .expect("collection finishes without the lockfile");
+}
+
 #[test]
 fn keeps_rooting_when_a_sibling_worktree_survives() {
     let directory = tempfile::tempdir().unwrap();

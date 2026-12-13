@@ -168,3 +168,27 @@ fn judges_only_the_lockfile_a_build_succeeded_with() {
     .unwrap();
     assert!(LockedPackages::built(&view, &workspace, later).is_none());
 }
+
+/// A FIFO nobody writes to never opens, as a lockfile does in a folder macOS
+/// guards with a prompt nobody is there to answer.
+#[cfg(unix)]
+#[test]
+fn a_lockfile_that_never_opens_is_one_that_cannot_be_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("guarded").join("workspace");
+    let view = directory.path().join("view");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&view).unwrap();
+    std::fs::write(workspace.join("Cargo.lock"), LOCKFILE).unwrap();
+    record_build(&view, &lockfile_digest(&workspace).unwrap()).unwrap();
+    std::fs::remove_file(workspace.join("Cargo.lock")).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(workspace.join("Cargo.lock"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    let later = SystemTime::now() + DAY;
+    let limit = Duration::from_millis(100);
+    assert!(LockedPackages::built_within(&view, &workspace, later, limit).is_none());
+}

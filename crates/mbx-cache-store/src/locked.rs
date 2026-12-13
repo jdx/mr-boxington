@@ -40,8 +40,8 @@ const MAX_DECODED_INPUT_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) struct LockedPackages {
     /// `<name>-<version>`, as the registry names a package's source directory.
     directories: HashSet<String>,
-    /// Identities claimed by a checkout whose lockfile could not be read, so
-    /// nothing is known about what it still wants.
+    /// Identities claimed by a checkout whose lockfile could not be read, or
+    /// took too long to, so nothing is known about what it still wants.
     unknown: BTreeSet<String>,
 }
 
@@ -134,8 +134,8 @@ fn registry_directories(workspace_root: &Path) -> Option<Vec<String>> {
         version: String,
         source: Option<String>,
     }
-    let text = std::fs::read_to_string(workspace_root.join("Cargo.lock")).ok()?;
-    let lockfile = toml::from_str::<Lockfile>(&text).ok()?;
+    let bytes = crate::checkout_reads::read(&workspace_root.join("Cargo.lock")).ok()?;
+    let lockfile = toml::from_str::<Lockfile>(std::str::from_utf8(&bytes).ok()?).ok()?;
     Some(
         lockfile
             .package

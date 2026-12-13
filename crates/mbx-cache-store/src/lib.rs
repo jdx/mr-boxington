@@ -10,6 +10,7 @@
 //! session streams are bounded by age and count because they are history
 //! rather than cache content.
 
+pub mod checkout_reads;
 mod events;
 #[cfg(test)]
 mod filetime_compat;
@@ -2098,6 +2099,9 @@ thread_local! {
     /// Runs after collection finds a record dangling and before it claims it.
     static AFTER_DANGLING_READ: std::cell::RefCell<Option<DanglingReadHook>> =
         const { std::cell::RefCell::new(None) };
+    /// Replaces [`checkout_reads::LIMIT`] for the thread's collections.
+    static CHECKOUT_READ_LIMIT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// `already_removed` names paths an earlier dry-run pass planned to delete;
