@@ -290,6 +290,7 @@ fn a_dead_holders_lease_is_reclaimed() {
     std::fs::write(
         &stale,
         serde_json::to_vec(&Lease {
+            reservation: false,
             name: None,
             mode_key: None,
             version: LEASE_VERSION,
@@ -2821,6 +2822,7 @@ fn sim_request(
 
 fn sim_lease(record: &Waiting) -> Lease {
     Lease {
+        reservation: false,
         version: LEASE_VERSION,
         name: None,
         mode_key: None,
@@ -6573,7 +6575,13 @@ fn a_pinned_compile_waits_for_a_reservation_that_fills_the_cgroup() {
     );
     // Four reserved, one of them assumed to sit outside the pin. The pool is
     // full too, but the reservation is still what fills this ceiling.
-    assert_eq!(state.held_back_by_reservation, Some((4, 3)));
+    assert_eq!(
+        state.held_back_by_reservation,
+        Some(HeldBack {
+            cpu: Some((4, 3)),
+            memory: None
+        })
+    );
 }
 
 #[test]
@@ -6614,5 +6622,96 @@ fn an_unpinned_compile_names_the_reservation_that_holds_it_back() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(state.held_back_by_reservation, Some((4, 4)));
+    assert_eq!(
+        state.held_back_by_reservation,
+        Some(HeldBack {
+            cpu: Some((4, 4)),
+            memory: None
+        })
+    );
+}
+
+#[test]
+fn only_marked_reservations_are_discounted_outside_the_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pinned_pool(dir.path(), 3);
+    let demand = Demand::new("compile", false);
+    let one = record_resources(None, None, 1, 0);
+    let compiler = pool
+        .try_admit_named(one, 1, None, &mut None, Some(&demand))
+        .unwrap()
+        .unwrap();
+    let reservation = pool.reserve(Some(1), None).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    // The reservation sits outside the pin; the compiler does not.
+    assert_eq!(domain_used(&live, pool.pressure_domain, 1).cpu, 1);
+    drop((compiler, reservation));
+
+    let unreadable: Lease =
+        serde_json::from_str(r#"{"version":1,"weight":1,"priority":"normal"}"#).unwrap();
+    assert_eq!(domain_used(&[unreadable], "any", 1).cpu, 1);
+}
+
+#[test]
+fn a_memory_reservation_is_named_as_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(dir.path(), 4, GIB);
+    pool.domain_memory_capacity = 4 * GIB;
+    let _reservation = pool.reserve(None, Some(4 * GIB)).unwrap();
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(Some(1), Some(GIB), 1, GIB);
+    assert!(
+        pool.try_admit_state(one, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    let held = state.held_back_by_reservation.take().unwrap();
+    assert_eq!(held.cpu, None);
+    assert_eq!(held.memory, Some((4 * GIB, 4 * GIB)));
+    assert!(held.warning().contains("4.0 GiB of memory"));
+    assert!(!held.warning().contains("cores"));
+}
+
+#[test]
+fn a_gated_attempt_forgets_the_reservation_it_saw_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pinned_pool(dir.path(), 4);
+    let reservation = pool.reserve(Some(4), None).unwrap();
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(None, None, 1, 0);
+    assert!(
+        pool.try_admit_state(one, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(state.held_back_by_reservation.is_some());
+    drop(reservation);
+
+    let _running = pool.reserve(Some(1), None).unwrap();
+    pool.available_memory = || Some(crate::util::Available::host(0));
+    assert!(
+        pool.try_admit_state(one, 1, Some(GIB), &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.last_gate, Some("available-memory"));
+    assert_eq!(state.held_back_by_reservation, None);
+}
+
+#[test]
+fn domain_budgets_that_differ_only_outside_the_pin_are_each_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 4, 0);
+    let one = record_resources(None, None, 1, 0);
+    let record = |ticket, cpus, outside| {
+        let mut record = pool.waiting_record(one, 1, None, 0, ticket);
+        record.domain_cpu_cap = Some(cpus);
+        record.cpus_outside_affinity = outside;
+        record
+    };
+    // Both ceilings and their excluded CPUs add up to four.
+    let older = [record(1, 3, 1), record(2, 1, 3)];
+    assert!(
+        admission_decision(4, &[], older.iter(), &record(3, 3, 1)) == AdmissionDecision::Waiting
+    );
 }

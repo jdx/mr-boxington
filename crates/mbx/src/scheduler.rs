@@ -529,6 +529,10 @@ impl Drop for Permit {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Lease {
     version: u8,
+    /// Set for `mbx reserve` and nextest run reservations. Unset in leases
+    /// from older versions and unreadable ones, which are charged in full.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reservation: bool,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -630,9 +634,8 @@ struct AdmissionState {
     last_gate: Option<&'static str>,
     feedback_due: bool,
     feedback: Option<WaitSnapshot>,
-    /// The cores reservations hold in this domain, when they alone keep the
-    /// request from fitting it.
-    held_back_by_reservation: Option<(u64, u64)>,
+    /// Set when reservations alone keep the request from fitting its domain.
+    held_back_by_reservation: Option<HeldBack>,
 }
 
 impl AdmissionState {
@@ -707,12 +710,6 @@ fn record_resources(cpu: Option<u64>, memory: Option<u64>, weight: u64, unit: u6
 }
 
 impl Lease {
-    /// Whether `mbx reserve` or a nextest run holds this, rather than a
-    /// compiler or test admitted for its own demand.
-    fn is_reservation(&self) -> bool {
-        self.name.is_none()
-    }
-
     fn resources(&self) -> Resources {
         record_resources(
             self.cpu,
@@ -965,7 +962,7 @@ fn domain_charges(live: &[Lease], domain: &str, mut outside: u64) -> Vec<Resourc
         .filter(|lease| lease.domain.as_deref().is_none_or(|id| id == domain))
         .map(|lease| {
             let mut resources = lease.resources();
-            if lease.is_reservation() {
+            if lease.reservation {
                 let elsewhere = resources.cpu.min(outside);
                 resources.cpu -= elsewhere;
                 outside -= elsewhere;
@@ -979,9 +976,44 @@ fn domain_used(live: &[Lease], domain: &str, outside: u64) -> Resources {
     total(domain_charges(live, domain, outside).into_iter())
 }
 
-/// The cores reservations hold in the request's domain and that domain's
-/// ceiling, when the request would fit it were they released.
-fn reservation_holding_back(live: &[Lease], request: &Waiting) -> Option<(u64, u64)> {
+/// What reservations hold of each resource that they keep the request from
+/// fitting in its domain.
+#[derive(Debug, PartialEq, Eq)]
+struct HeldBack {
+    /// Reserved cores and the domain's core ceiling.
+    cpu: Option<(u64, u64)>,
+    /// Reserved bytes and the domain's memory ceiling.
+    memory: Option<(u64, u64)>,
+}
+
+impl HeldBack {
+    fn warning(&self) -> String {
+        let size = |bytes| bytesize::ByteSize::b(bytes).display().iec().to_string();
+        let held = [
+            self.cpu.map(|(reserved, ceiling)| {
+                format!("{reserved} cores, with a limit of {ceiling} for this build")
+            }),
+            self.memory.map(|(reserved, ceiling)| {
+                format!(
+                    "{} of memory, with a limit of {} for this build",
+                    size(reserved),
+                    size(ceiling)
+                )
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; and ");
+        format!(
+            "compilation is waiting on a reservation (`mbx reserve` or a nextest run): reservations hold {held}, so it cannot start until they exit; to cover a build with a reservation, run it as `mbx reserve -- <command>`"
+        )
+    }
+}
+
+/// Why the request does not fit its domain, when it would were the
+/// reservations there released.
+fn reservation_holding_back(live: &[Lease], request: &Waiting) -> Option<HeldBack> {
     let budget = request.domain_budget();
     let charge = request.resources();
     let used = domain_used(live, &request.domain, request.cpus_outside_affinity);
@@ -990,21 +1022,28 @@ fn reservation_holding_back(live: &[Lease], request: &Waiting) -> Option<(u64, u
     }
     let others: Vec<_> = live
         .iter()
-        .filter(|lease| !lease.is_reservation())
+        .filter(|lease| !lease.reservation)
         .cloned()
         .collect();
     if !budget.fits(domain_used(&others, &request.domain, 0), charge) {
         return None;
     }
     let reserved = scope_used(live.iter().filter(|lease| {
-        lease.is_reservation()
+        lease.reservation
             && lease
                 .domain
                 .as_deref()
                 .is_none_or(|id| id == request.domain)
-    }))
-    .cpu;
-    (reserved > 0).then_some((reserved, budget.cpu))
+    }));
+    let cpu_short = !fits(used.cpu, charge.cpu, budget.cpu);
+    let memory_short = budget.memory_bytes > 0
+        && !fits(used.memory_bytes, charge.memory_bytes, budget.memory_bytes);
+    let held = HeldBack {
+        cpu: (cpu_short && reserved.cpu > 0).then_some((reserved.cpu, budget.cpu)),
+        memory: (memory_short && reserved.memory_bytes > 0)
+            .then_some((reserved.memory_bytes, budget.memory_bytes)),
+    };
+    (held.cpu.is_some() || held.memory.is_some()).then_some(held)
 }
 
 fn build_fits(live: &[Lease], build: &Option<(String, u64)>, cpu: u64) -> bool {
@@ -1188,15 +1227,14 @@ fn admission_decision_traced<'a>(
         let domain = waiter.domain_budget();
         let outside = waiter.cpus_outside_affinity;
         if waiter.domain == request.domain
-            && checked.insert((false, domain.cpu + outside, domain.memory_bytes))
-            && checked.insert((false, outside, u64::MAX - domain.cpu))
+            && checked.insert((false, domain.cpu, domain.memory_bytes, outside))
             && !scope_allows(domain, None, Some((&waiter.domain, outside)))
         {
             return AdmissionDecision::Waiting;
         }
         if let (Some((id, ceiling)), Some((request_id, _))) = (&waiter.build, &request.build)
             && id == request_id
-            && checked.insert((true, *ceiling, 0))
+            && checked.insert((true, *ceiling, 0, 0))
             && !scope_allows(
                 Resources {
                     cpu: *ceiling,
@@ -2537,13 +2575,11 @@ impl Pool {
             }
             if elapsed >= RESERVATION_NOTICE
                 && !warned_of_reservation
-                && let Some((reserved, ceiling)) = state.held_back_by_reservation
+                && let Some(held) = &state.held_back_by_reservation
             {
                 // Worded without the compiler's name or the elapsed time, so
                 // that the session shows one line for all of its waiters.
-                crate::session::report_shim_warning(&format!(
-                    "compilation is waiting on a reservation (`mbx reserve` or a nextest run): reservations hold {reserved} cores, leaving it no room under this build's limit of {ceiling} until they exit; to cover a build with a reservation, run it as `mbx reserve -- <command>`"
-                ));
+                crate::session::report_shim_warning(&held.warning());
                 warned_of_reservation = true;
             }
             std::thread::sleep(jittered(delay));
@@ -2976,6 +3012,8 @@ impl Pool {
         state: &mut AdmissionState,
         demand: Option<&Demand>,
     ) -> Result<Option<Permit>> {
+        // Set again only if this attempt gets as far as the capacity check.
+        state.held_back_by_reservation = None;
         let mut events = Vec::new();
         let result = self.try_admit_inner(resources, weight, predicted, state, demand, &mut events);
         // The registrar guard belongs to try_admit_inner and has been dropped,
@@ -3250,6 +3288,7 @@ impl Pool {
                     .unwrap_or_else(|| ledger_key(&d.name, d.links))
             }),
             version: LEASE_VERSION,
+            reservation: demand.is_none(),
             cpu: Some(resources.cpu),
             memory_bytes: Some(resources.memory_bytes),
             weight,
@@ -4764,6 +4803,7 @@ fn scan_leases(leases: &Path) -> Result<Vec<Lease>> {
                     name: None,
                     mode_key: None,
                     version: LEASE_VERSION,
+                    reservation: false,
                     weight: 1,
                     cpu: None,
                     memory_bytes: None,
