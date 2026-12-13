@@ -238,6 +238,22 @@ fn rebased(bytes: &[u8], prefix: &Path) -> Option<(Vec<u8>, bool)> {
     Some((output, signed))
 }
 
+/// `permissions` with the owner's write bit, which a program restored as a
+/// hard link lacks along with the rest of the store's read-only copy, so that
+/// `codesign` can write the staged one.
+#[cfg(unix)]
+fn writable(mut permissions: std::fs::Permissions) -> std::fs::Permissions {
+    use std::os::unix::fs::PermissionsExt as _;
+    permissions.set_mode(permissions.mode() | 0o200);
+    permissions
+}
+
+/// Nothing signs a program where permissions have no write bit to add.
+#[cfg(not(unix))]
+fn writable(permissions: std::fs::Permissions) -> std::fs::Permissions {
+    permissions
+}
+
 /// Make the debug map of `program` name its objects under `prefix` by absolute
 /// path, signing it again if it was signed. The new program is renamed into
 /// place, so a copy the store shares through a hard link is left alone.
@@ -253,14 +269,7 @@ pub(crate) fn make_absolute(program: &Path, prefix: &Path) -> Result<()> {
     let staging = tempfile::tempdir_in(directory)?;
     let staged = staging.path().join(name);
     std::fs::write(&staged, rebased)?;
-    let mut permissions = std::fs::metadata(program)?.permissions();
-    // A program restored as a hard link carries the store's read-only mode.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        permissions.set_mode(permissions.mode() | 0o200);
-    }
-    std::fs::set_permissions(&staged, permissions)?;
+    std::fs::set_permissions(&staged, writable(std::fs::metadata(program)?.permissions()))?;
     if signed {
         let output = std::process::Command::new("/usr/bin/codesign")
             .args(["--force", "--sign", "-", "--identifier"])
