@@ -647,6 +647,7 @@ pub(crate) fn compile(
                             // the remote promise is ephemeral, while this
                             // record survives for the next local flight.
                             flight.flight.leave(&prediction.payload);
+                            mark_host_outputs(&invocation, &arguments, &outputs, &cached.action);
                             let _ = replay_bytes(&cached.stdout, &cached.stderr);
                             return Ok(ExitCode::SUCCESS);
                         }
@@ -1917,6 +1918,11 @@ fn cargo_build_script_executable<'a>(
         .filter(|_| session::is_cargo_build_script(invocation.crate_name()))
 }
 
+/// Cargo moves a long command line into a response file, the crate type with it.
+fn compiles_a_proc_macro(arguments: &[OsString], crate_name: &str) -> bool {
+    compiler_unit_kind(&profile_arguments(arguments), crate_name).as_deref() == Some("proc-macro")
+}
+
 /// Leave what later keys need beside a host unit's outputs, once they are in
 /// place: a build script gets its execution shim, and a proc macro the record
 /// its dependents are keyed by.
@@ -1927,7 +1933,7 @@ fn mark_host_outputs(
     action: &CacheDigest,
 ) {
     install_build_script_shim(invocation, outputs, action);
-    if compiler_unit_kind(arguments, invocation.crate_name()).as_deref() == Some("proc-macro")
+    if compiles_a_proc_macro(arguments, invocation.crate_name())
         && let Err(error) = crate::proc_macro_identity::record(outputs, action)
     {
         session::report_shim_warning(&format!("proc macro was not recorded: {error:#}"));

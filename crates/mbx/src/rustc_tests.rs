@@ -2063,6 +2063,16 @@ fn object_cleanup_reads_the_unit_from_a_response_file() {
 }
 
 #[test]
+fn a_proc_macro_is_recognized_through_a_response_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let argfile = directory.path().join("rustc.args");
+    std::fs::write(&argfile, "--crate-type\nproc-macro\n").unwrap();
+    let arguments: Vec<OsString> = vec![format!("@{}", argfile.display()).into()];
+
+    assert!(compiles_a_proc_macro(&arguments, "macros"));
+}
+
+#[test]
 fn only_a_vanished_compiler_input_is_a_quiet_prediction_miss() {
     let directory = tempfile::tempdir().unwrap();
     let present = directory.path().join("present.rs");
