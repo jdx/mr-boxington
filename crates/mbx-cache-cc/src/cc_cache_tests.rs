@@ -727,6 +727,54 @@ fn actions_bound_to_the_roots_an_object_retains_are_shared_by_other_checkouts() 
     );
 }
 
+/// Two links to one registry source are two `__FILE__` strings. The object
+/// names the directory the links are in, not the registry, and the key has to
+/// keep the spelling for that root too.
+#[cfg(unix)]
+#[test]
+fn a_source_spelled_under_a_bound_root_keeps_its_spelling() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(directory.path()).unwrap();
+    let registry = home.join(".cargo/registry");
+    let package = registry.join("src/index/widget-1.0");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("widget.c"), "int widget;").unwrap();
+    let links = home.join("links");
+    std::fs::create_dir(&links).unwrap();
+    for name in ["one.c", "two.c"] {
+        std::os::unix::fs::symlink(package.join("widget.c"), links.join(name)).unwrap();
+    }
+    let build = |source: &Path, scope: CcPathBindingScope<'_>| {
+        let invocation = CcInvocation::parse(&argv(&["-c", "-o", "out.o", &text(source)])).unwrap();
+        let mut context = context(&home.join("checkout"), &home.join("checkout/target"));
+        context.working_dir = package.clone();
+        context
+            .path_mappings
+            .push(PathMapping::new(&registry, "cargo_registry"));
+        context.path_mappings.push(PathMapping::new(&home, "home"));
+        context.inputs.push(CcActionInput {
+            path: package.join("widget.c"),
+            digest: digest_of("int widget;"),
+        });
+        invocation.action_bound_to(context, scope).unwrap().digest
+    };
+    // Both links are the same input, so an object that names no path is one.
+    assert_eq!(
+        build(&links.join("one.c"), CcPathBindingScope::Portable),
+        build(&links.join("two.c"), CcPathBindingScope::Portable)
+    );
+    let bound = ["home".to_owned()];
+    let scope = CcPathBindingScope::Roots(&bound);
+    assert_ne!(
+        build(&links.join("one.c"), scope),
+        build(&links.join("two.c"), scope)
+    );
+    assert_eq!(
+        build(&links.join("one.c"), scope),
+        build(&links.join("one.c"), scope)
+    );
+}
+
 /// Narrowing the binding must not move the keys of objects already stored.
 #[test]
 fn portable_and_fully_bound_actions_keep_their_descriptors() {

@@ -760,8 +760,8 @@ impl Portable {
         let mut spellings = self
             .values
             .iter()
-            .map(|value| (value.clone(), None))
-            .collect::<BTreeMap<String, Option<&str>>>();
+            .map(|value| (value.clone(), BTreeSet::new()))
+            .collect::<BTreeMap<String, BTreeSet<&str>>>();
         for mapping in mappings {
             for spelling in [
                 Some(mapping.root.clone()),
@@ -771,7 +771,12 @@ impl Portable {
             .flatten()
             .flat_map(mapping_root_spellings)
             {
-                spellings.insert(spelling, Some(&mapping.placeholder));
+                // Two roots can share a spelling, when one is a link to the
+                // other. An output that names it names both.
+                spellings
+                    .entry(spelling)
+                    .or_default()
+                    .insert(&mapping.placeholder);
             }
         }
         if spellings.is_empty() {
@@ -782,7 +787,7 @@ impl Portable {
             return Retained::Unknown;
         };
         let mut roots = BTreeSet::new();
-        for (value, placeholder) in &spellings {
+        for (value, placeholders) in &spellings {
             let slashes = value.replace('\\', "/");
             // Windows canonicalization returns verbatim paths, while compiler
             // strings usually use ordinary drive or UNC spellings.
@@ -797,11 +802,11 @@ impl Portable {
             {
                 continue;
             }
-            let placeholder = match placeholder {
-                Some(placeholder) => Some((*placeholder).to_owned()),
-                None => root_placeholder(value, mappings),
-            };
-            match placeholder {
+            if !placeholders.is_empty() {
+                roots.extend(placeholders.iter().map(|name| (*name).to_owned()));
+                continue;
+            }
+            match root_placeholder(value, mappings) {
                 Some(placeholder) => roots.insert(placeholder),
                 // Named, and under no root that could be bound for it.
                 None => return Retained::Unknown,

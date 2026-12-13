@@ -1915,12 +1915,25 @@ impl<'a> ActionBuilder<'a> {
             .iter()
             .map(String::as_str)
             .collect::<BTreeSet<_>>();
-        // A path that does not normalize is kept as spelled: unknown is not
-        // evidence that the object left it out.
+        // Where the bound roots are, as mapped and as their links resolve.
+        let bound_roots = self
+            .context
+            .path_mappings
+            .iter()
+            .chain(&self.mappings)
+            .filter(|mapping| bound.contains(mapping.placeholder.as_str()))
+            .map(|mapping| mapping.root.as_path())
+            .collect::<Vec<_>>();
+        // An object names a path as it was spelled, and the spelling can lie
+        // under a bound root while the file it resolves to lies under another:
+        // a link in the home directory to a registry source. Either one keeps
+        // the spelling in the key. A path that does not normalize is kept too:
+        // unknown is not evidence that the object left it out.
         let retained = |path: &Path| {
-            self.normalize_path(path).map_or(true, |normalized| {
-                placeholder_of(&normalized).is_some_and(|name| bound.contains(name))
-            })
+            bound_roots.iter().any(|root| path.starts_with(root))
+                || self.normalize_path(path).map_or(true, |normalized| {
+                    placeholder_of(&normalized).is_some_and(|name| bound.contains(name))
+                })
         };
         CcBoundPaths {
             roots: bound

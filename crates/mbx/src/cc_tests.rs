@@ -480,6 +480,41 @@ fn output_scan_reports_the_roots_an_object_names() {
     assert_eq!(unmapped.retained(&object, &mappings), Retained::Unknown);
 }
 
+/// Two roots can be one directory, when one is a link to the other. An output
+/// that names it is tied to both, whichever is listed first.
+#[cfg(unix)]
+#[test]
+fn output_scan_reports_every_root_that_shares_a_spelling() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let workspace = root.join("checkout");
+    std::fs::create_dir_all(workspace.join("src")).unwrap();
+    let package = root.join("link");
+    std::os::unix::fs::symlink(&workspace, &package).unwrap();
+    let object = root.join("object.o");
+    std::fs::write(&object, workspace.join("src/a.c").to_str().unwrap()).unwrap();
+    let portable = Portable {
+        arguments: Vec::new(),
+        values: Vec::new(),
+    };
+    let both = Retained::Roots(BTreeSet::from([
+        "package".to_owned(),
+        "workspace".to_owned(),
+    ]));
+    for mappings in [
+        [
+            PathMapping::new(&workspace, "workspace"),
+            PathMapping::new(&package, "package"),
+        ],
+        [
+            PathMapping::new(&package, "package"),
+            PathMapping::new(&workspace, "workspace"),
+        ],
+    ] {
+        assert_eq!(portable.retained(&object, &mappings), both);
+    }
+}
+
 /// A directory the compiler was given through a link is named by that
 /// spelling, and belongs to the root the link resolves under.
 #[cfg(unix)]
