@@ -826,6 +826,46 @@ fn a_source_spelled_under_a_bound_root_keeps_its_spelling() {
     );
 }
 
+/// A link from outside every root into a checkout is a spelling the output
+/// scan cannot find by any root, so the key keeps it whatever is bound.
+#[cfg(unix)]
+#[test]
+fn a_source_spelled_under_no_root_keeps_its_spelling() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let home = root.join("home");
+    let workspace = home.join("checkout");
+    std::fs::create_dir_all(workspace.join("src")).unwrap();
+    std::fs::write(workspace.join("src/a.c"), "int a;").unwrap();
+    let outside = root.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    for name in ["one", "two"] {
+        std::os::unix::fs::symlink(workspace.join("src"), outside.join(name)).unwrap();
+    }
+    let build = |source: &Path, scope: CcPathBindingScope<'_>| {
+        let invocation = CcInvocation::parse(&argv(&["-c", "-o", "out.o", &text(source)])).unwrap();
+        let mut context = context(&workspace, &workspace.join("target"));
+        context.path_mappings.push(PathMapping::new(&home, "home"));
+        context.inputs.push(CcActionInput {
+            path: workspace.join("src/a.c"),
+            digest: digest_of("int a;"),
+        });
+        invocation.action_bound_to(context, scope).unwrap().digest
+    };
+    let (one, two) = (outside.join("one/a.c"), outside.join("two/a.c"));
+    let direct = workspace.join("src/a.c");
+    // All three are the same input.
+    assert_eq!(
+        build(&one, CcPathBindingScope::Portable),
+        build(&direct, CcPathBindingScope::Portable)
+    );
+    let bound = ["home".to_owned()];
+    let scope = CcPathBindingScope::Roots(&bound);
+    assert_ne!(build(&one, scope), build(&two, scope));
+    assert_ne!(build(&one, scope), build(&direct, scope));
+    assert_eq!(build(&one, scope), build(&one, scope));
+}
+
 /// Narrowing the binding must not move the keys of objects already stored.
 #[test]
 fn portable_and_fully_bound_actions_keep_their_descriptors() {

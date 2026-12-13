@@ -1930,10 +1930,12 @@ impl<'a> ActionBuilder<'a> {
         // An object names a path as it was spelled, and the spelling can lie
         // under a bound root while the file it resolves to lies under another:
         // a link in the home directory to a registry source. Either one keeps
-        // the spelling in the key. A path that does not normalize is kept too:
-        // unknown is not evidence that the object left it out.
+        // the spelling in the key. So does a spelling under no root at all, a
+        // link from elsewhere into a checkout: the scan has no root to find
+        // it by, so it cannot say the object left that spelling out. A path
+        // that does not normalize is kept for the same reason.
         let retained = |path: &Path| {
-            spelled_under(path).is_some_and(|name| bound.contains(name))
+            spelled_under(path).is_none_or(|name| bound.contains(name))
                 || self.normalize_path(path).map_or(true, |normalized| {
                     placeholder_of(&normalized).is_some_and(|name| bound.contains(name))
                 })
