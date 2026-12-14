@@ -76,8 +76,8 @@ steps:
     id: baseline
     with:
       path: ${{ runner.temp }}/mbx-sessions
-      key: mbx-sessions/${{ github.workflow }}/${{ runner.os }}/${{ github.job }}/${{ github.run_id }}
-      restore-keys: mbx-sessions/${{ github.workflow }}/${{ runner.os }}/${{ github.job }}/
+      key: mbx-sessions/ci/${{ runner.os }}/${{ github.job }}/${{ github.run_id }}
+      restore-keys: mbx-sessions/ci/${{ runner.os }}/${{ github.job }}/
   - run: mbx test --workspace
   - run: mbx explain --last --against "$RUNNER_TEMP/mbx-sessions"
     continue-on-error: true
@@ -103,7 +103,7 @@ steps:
     continue-on-error: true
     with:
       path: ${{ runner.temp }}/mbx-sessions
-      key: mbx-sessions/${{ github.workflow }}/${{ runner.os }}/${{ github.job }}/${{ github.sha }}
+      key: mbx-sessions/ci/${{ runner.os }}/${{ github.job }}/${{ github.sha }}
 ```
 
 Pull requests can restore cache entries saved on the default branch. A cache
@@ -135,13 +135,16 @@ newer one queues, so a push can go untested.
 
 The key names the workflow, the OS, and the job, separated by `/`, which a job
 ID cannot contain, so the prefix for a job named `test` does not also match the
-entries of `test-msrv`. In a matrix whose variants share all three, such as
+entries of `test-msrv`. Replace `ci` with a label of your own for each workflow
+file that uses the recipe, such as the file's name without `.yml`. Use letters,
+digits, `-`, or `_`: cache keys cannot contain a comma and ignore case. A
+workflow's display name is neither unique nor safe in a key. In a matrix whose variants share all three, such as
 two toolchains on one OS, add the matrix values to the `key` and
 `restore-keys` of both cache steps. Otherwise the variants share one baseline,
 and a pull request is compared with another variant's build:
 
 ```yaml
-restore-keys: mbx-sessions/${{ github.workflow }}/${{ runner.os }}/${{ github.job }}/${{ matrix.toolchain }}/
+restore-keys: mbx-sessions/ci/${{ runner.os }}/${{ github.job }}/${{ matrix.toolchain }}/
 ```
 
 ## GitHub Actions cache
