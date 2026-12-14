@@ -438,20 +438,49 @@ impl<T: Read + Stream> Read for Watched<T> {
 impl<T: Write + Stream> Write for Watched<T> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         // No more than a pipe that reports room promises to take at once,
-        // so the write that follows the wait does not wait itself.
+        // so the write that follows the wait does not wait itself. A stream
+        // from [`never_waiting`] does not rely on that promise: it says
+        // there was no room after all, and the wait is asked again.
         #[cfg(unix)]
-        let bytes = {
+        let bytes = &bytes[..bytes.len().min(libc::PIPE_BUF)];
+        loop {
+            #[cfg(unix)]
             self.watch.wait(self.inner.as_raw_fd(), libc::POLLOUT)?;
-            &bytes[..bytes.len().min(libc::PIPE_BUF)]
-        };
-        let count = self.inner.write(bytes)?;
-        self.watch.heard();
-        Ok(count)
+            match self.inner.write(bytes) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => return Err(error),
+                Ok(count) => {
+                    self.watch.heard();
+                    return Ok(count);
+                }
+            }
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
     }
+}
+
+/// Make writes to `stream` fail when there is no room instead of waiting for
+/// some, so that only [`Watch::wait`] ever waits and its limit always holds.
+/// This end of a pipe only: the process reading the other is not affected.
+pub(crate) fn never_waiting<T: Stream>(stream: T) -> std::io::Result<T> {
+    #[cfg(unix)]
+    {
+        let descriptor = stream.as_raw_fd();
+        // SAFETY: the descriptor is open, since `stream` owns it, and these
+        // calls only read and set its status flags.
+        let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(stream)
 }
 
 /// Run `work`, and meanwhile tell the other side every [`HEARTBEAT`] that

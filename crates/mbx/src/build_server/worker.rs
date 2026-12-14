@@ -263,10 +263,19 @@ fn sandbox_available(state: &Path) -> Result<(), String> {
     if age_of(&stamp).is_some_and(|age| age < SANDBOX_PROBE_TTL) {
         return Ok(());
     }
+    // By its full path: inside the sandbox there is no `PATH` to find it
+    // with, as there is none for the compiler, which is run by path too.
+    let nothing = std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|directory| directory.join("true"))
+                .find(|program| program.is_absolute() && program.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/true"));
     let probe = Command::new("bwrap")
         .args(["--unshare-pid", "--die-with-parent", "--clearenv"])
         .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
-        .arg("true")
+        .arg(nothing)
         .stdin(Stdio::null())
         .output()
         .map_err(|error| format!("bubblewrap (`bwrap`) could not be run there: {error}"))?;
@@ -301,25 +310,6 @@ impl Job<'_> {
             root: self.state.join("inputs"),
         };
 
-        let receiving = Instant::now();
-        let mut asked = HashSet::new();
-        let mut missing = Vec::new();
-        for file in &execute.files {
-            ensure!(
-                file.digest.validate().is_ok() && file.digest.algorithm == "blake3",
-                "an input has a malformed digest"
-            );
-            if asked.insert(&file.digest.hash) && !store.holds(&file.digest) {
-                missing.push(file.digest.clone());
-            }
-        }
-        write_message(
-            writer,
-            &Message::Missing {
-                digests: missing.clone(),
-            },
-            &[],
-        )?;
         let work_root = self.state.join("work");
         std::fs::create_dir_all(&work_root)?;
         let work = tempfile::Builder::new()
@@ -340,10 +330,32 @@ impl Job<'_> {
         let outputs: HashSet<&Path> = execute.outputs.iter().map(PathBuf::as_path).collect();
         let mut sent = HashSet::new();
 
-        // From here until the compiler exits the client hears from this
-        // process every few seconds, whatever it is busy with: taking in
-        // inputs, laying out the sandbox, or waiting for the compiler.
+        // From here until everything is sent the client hears from this
+        // process every few seconds, whatever it is busy with: looking up
+        // and taking in inputs, laying out the sandbox, waiting for the
+        // compiler, or reading what it wrote. The lock is held only while a
+        // message is being written, when the client is hearing that.
         let ran = with_heartbeat(writer, |writer| -> Result<_> {
+            let lock = || writer.lock().unwrap_or_else(|poison| poison.into_inner());
+            let receiving = Instant::now();
+            let mut asked = HashSet::new();
+            let mut missing = Vec::new();
+            for file in &execute.files {
+                ensure!(
+                    file.digest.validate().is_ok() && file.digest.algorithm == "blake3",
+                    "an input has a malformed digest"
+                );
+                if asked.insert(&file.digest.hash) && !store.holds(&file.digest) {
+                    missing.push(file.digest.clone());
+                }
+            }
+            write_message(
+                &mut **lock(),
+                &Message::Missing {
+                    digests: missing.clone(),
+                },
+                &[],
+            )?;
             for expected in &missing {
                 let (Message::Blob { digest }, length) = read_message(reader)? else {
                     bail!("the client sent something other than a requested input");
@@ -396,7 +408,7 @@ impl Job<'_> {
                 if errors.read_until(b'\n', &mut line)? == 0 {
                     break;
                 }
-                let mut writer = writer.lock().unwrap_or_else(|poison| poison.into_inner());
+                let mut ready = Vec::new();
                 if let Some(artifact) = artifact_path(line.trim_ascii_end())
                     && let Some(expected) = outputs.get(artifact.as_path())
                 {
@@ -410,18 +422,37 @@ impl Job<'_> {
                             continue;
                         }
                         sent.insert(path);
-                        self.send_output(&mut **writer, &sandbox, &store, path)?;
+                        ready.push(Output::read(&sandbox, path)?);
                     }
                 }
-                write_message(&mut **writer, &Message::Stderr, &line)?;
+                {
+                    let mut writer = lock();
+                    for output in &mut ready {
+                        output.send(&mut **writer)?;
+                    }
+                    write_message(&mut **writer, &Message::Stderr, &line)?;
+                }
+                for output in &mut ready {
+                    output.keep(&store);
+                }
             }
             let status = child.finish()?;
             let stdout = captured.join().unwrap_or_default();
+            let compile_ns = elapsed_ns(compiling);
             let cpu_ns = crate::scheduler::child_cpu_time()
                 .zip(cpu_before)
                 .map_or(0, |(after, before)| {
                     after.saturating_sub(before).as_nanos() as u64
                 });
+            if status.success() {
+                for expected in &execute.outputs {
+                    if !sent.contains(expected.as_path()) && sandbox.holds(expected) {
+                        let mut output = Output::read(&sandbox, expected)?;
+                        output.send(&mut **lock())?;
+                        output.keep(&store);
+                    }
+                }
+            }
             Ok((
                 status,
                 stdout,
@@ -430,62 +461,71 @@ impl Job<'_> {
                     cpu_ns,
                     receive_ns,
                     prepare_ns,
-                    compile_ns: elapsed_ns(compiling),
+                    compile_ns,
                 },
             ))
         });
         let (status, stdout, finished) = ran?;
-        if status.success() {
-            for expected in &execute.outputs {
-                if !sent.contains(expected.as_path()) && sandbox.holds(expected) {
-                    self.send_output(writer, &sandbox, &store, expected)?;
-                }
-            }
-        }
         write_message(writer, &Message::Exit(finished), &stdout)?;
         Ok(status)
     }
+}
 
-    fn send_output(
-        &self,
-        writer: &mut impl Write,
-        sandbox: &Sandbox<'_>,
-        store: &InputStore,
-        path: &Path,
-    ) -> Result<()> {
-        // One handle for everything: what is hashed is what is sent and what
-        // is kept, whatever the compiler does to the name meanwhile.
+/// A file the compiler wrote, opened and hashed.
+///
+/// One handle for everything: what is hashed is what is sent and what is
+/// kept, whatever the compiler does to the name meanwhile.
+struct Output<'a> {
+    path: &'a Path,
+    file: std::fs::File,
+    digest: CacheDigest,
+    mode: u32,
+}
+
+impl<'a> Output<'a> {
+    fn read(sandbox: &Sandbox<'_>, path: &'a Path) -> Result<Self> {
         let mut file = sandbox.open_output(path)?;
-        let metadata = file.metadata()?;
-        let mode = metadata.permissions().mode() & 0o777;
+        let mode = file.metadata()?.permissions().mode() & 0o777;
         let mut hasher = blake3::Hasher::new();
         let size = std::io::copy(&mut file, &mut hasher)?;
-        let digest = CacheDigest {
-            algorithm: "blake3".into(),
-            hash: hasher.finalize().to_hex().to_string(),
-            size,
-        };
-        file.rewind()?;
+        Ok(Self {
+            path,
+            file,
+            digest: CacheDigest {
+                algorithm: "blake3".into(),
+                hash: hasher.finalize().to_hex().to_string(),
+                size,
+            },
+            mode,
+        })
+    }
+
+    fn send(&mut self, writer: &mut impl Write) -> Result<()> {
+        self.file.rewind()?;
         write_message_from(
             writer,
             &Message::File {
-                path: path.to_path_buf(),
-                digest: digest.clone(),
-                mode,
+                path: self.path.to_path_buf(),
+                digest: self.digest.clone(),
+                mode: self.mode,
             },
-            &mut file,
-            digest.size,
+            &mut self.file,
+            self.digest.size,
         )?;
-        // Crates compiled here later read this metadata; keeping it saves
-        // the client sending back what this machine just produced.
-        if path
+        Ok(())
+    }
+
+    /// Crates compiled here later read this metadata; keeping it saves the
+    /// client sending back what this machine just produced.
+    fn keep(&mut self, store: &InputStore) {
+        if self
+            .path
             .extension()
             .is_some_and(|extension| extension == "rmeta")
+            && self.file.rewind().is_ok()
         {
-            file.rewind()?;
-            store.adopt(&digest, &mut file);
+            store.adopt(&self.digest, &mut self.file);
         }
-        Ok(())
     }
 }
 

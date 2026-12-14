@@ -393,7 +393,9 @@ fn a_server_that_never_answers_is_given_up_on_and_the_build_succeeds() {
         "{stderr}"
     );
     assert_eq!(
-        stderr.matches("it did not answer within").count(),
+        stderr
+            .matches("it did not answer within 10 seconds")
+            .count(),
         1,
         "{stderr}"
     );

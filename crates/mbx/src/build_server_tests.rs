@@ -277,6 +277,31 @@ fn a_read_waits_no_longer_than_its_stream_is_allowed() {
     assert_eq!(&byte, b"y");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_write_to_a_reader_that_takes_nothing_fails_when_its_time_is_up() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let watch = super::Watch::new();
+    let mut writer = super::Watched {
+        inner: super::never_waiting(writer).unwrap(),
+        watch: watch.clone(),
+    };
+    // Far more than a pipe holds, to a reader that is open and not reading.
+    watch.within(Duration::from_millis(300));
+    let started = Instant::now();
+    let error = writer.write_all(&vec![0u8; 8 << 20]).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // Once the reader takes some, there is room again.
+    let mut taken = vec![0u8; 1 << 16];
+    reader.read_exact(&mut taken).unwrap();
+    watch.within(Duration::from_secs(5));
+    writer.write_all(b"more").unwrap();
+}
+
 #[test]
 fn work_that_ends_at_once_is_not_held_up_by_its_heartbeat() {
     let started = std::time::Instant::now();

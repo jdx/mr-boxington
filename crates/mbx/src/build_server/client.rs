@@ -3,8 +3,9 @@
 
 use super::{
     COMMAND_ENV, Execute, Finished, InputFile, Message, Offer, PROTOCOL, RUST_SRC, SERVERS_ENV,
-    SSH_ENV, Watch, Watched, artifact_path, millis, read_message, read_payload, read_payload_into,
-    server_slug, servers_from, with_heartbeat, write_message, write_message_from,
+    SSH_ENV, Watch, Watched, artifact_path, millis, never_waiting, read_message, read_payload,
+    read_payload_into, server_slug, servers_from, with_heartbeat, write_message,
+    write_message_from,
 };
 use eyre::{Result, WrapErr, bail, ensure, eyre};
 use mbx_cache_core::{
@@ -339,7 +340,7 @@ impl Connection {
             watch: watch.clone(),
         });
         let writer = BufWriter::new(Watched {
-            inner: child.stdin.take().expect("stdin is piped"),
+            inner: never_waiting(child.stdin.take().expect("stdin is piped"))?,
             watch: watch.clone(),
         });
         Ok(Self {
@@ -353,9 +354,10 @@ impl Connection {
     fn propose(&mut self, offer: &Offer) -> Result<Answer> {
         self.watch.within(ANSWER_WITHIN);
         let answer = self.handshake(offer);
-        let late = self.watch.expired();
-        self.watch.unlimited();
-        if late && answer.is_err() {
+        // The limit stays as it is: an accepted offer is given another when
+        // its work starts, and anything else is dropped, which must not wait
+        // either.
+        if self.watch.expired() && answer.is_err() {
             bail!(
                 "it did not answer within {} seconds",
                 ANSWER_WITHIN.as_secs()
@@ -396,6 +398,9 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        // Whatever is still buffered for the server is not worth a wait: the
+        // writer's own drop would try to send it.
+        self.watch.within(Duration::ZERO);
         let child = &mut self.child;
         // Finished servers have already exited. Anything else is abandoned,
         // and closing its input is what tells the server so.
@@ -494,7 +499,9 @@ impl Accepted {
     ) -> Result<Completed> {
         // The server is holding a slot for this, and gives it up if it
         // hears nothing for a while. Listing and hashing inputs is quick,
-        // but not on every machine every time, so say so meanwhile.
+        // but not on every machine every time, so say so meanwhile. Saying
+        // so is itself held to the limit for a server that takes nothing.
+        self.connection.watch.quiet_for(QUIET_FOR);
         let planning = Instant::now();
         let plan = with_heartbeat(&mut self.connection.writer, |_| plan(request, &self.offer))?;
         record.plan_ms = millis(planning.elapsed());
@@ -515,8 +522,13 @@ impl Accepted {
             &Message::Execute(Box::new(plan.execute.clone())),
             &[],
         )?;
-        let (Message::Missing { digests }, _) = read_message(reader)? else {
-            bail!("the server did not say which inputs it lacks");
+        let digests = loop {
+            match read_message(reader)? {
+                // Still looking through what it holds.
+                (Message::Alive, _) => {}
+                (Message::Missing { digests }, _) => break digests,
+                _ => bail!("the server did not say which inputs it lacks"),
+            }
         };
         for digest in digests {
             let path = by_digest
@@ -1282,6 +1294,9 @@ fn environment() -> (Vec<(String, String)>, BTreeSet<String>) {
             sent.push((name.to_owned(), value.to_owned()));
         }
     }
+    // The sandbox sets this one itself, to the directory the compiler runs
+    // in, whether or not it is set here.
+    withheld.insert("PWD".to_owned());
     (sent, withheld)
 }
 
