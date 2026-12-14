@@ -59,6 +59,12 @@ fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
 }
 
 fn layout(bytes: &[u8]) -> Option<Layout> {
+    layout_within(bytes, bytes.len())
+}
+
+/// [`layout`] from the header and load commands alone, for a file of
+/// `length` bytes: everything it locates lies within that length.
+fn layout_within(bytes: &[u8], length: usize) -> Option<Layout> {
     if u32_at(bytes, 0)? != MAGIC_64 {
         return None;
     }
@@ -93,7 +99,7 @@ fn layout(bytes: &[u8]) -> Option<Layout> {
             .checked_add((u32_at(bytes, symtab + 12)? as usize).checked_mul(NLIST_SIZE)?)?;
     let strings_at = u32_at(bytes, symtab + 16)? as usize;
     let strings = strings_at..strings_at.checked_add(u32_at(bytes, symtab + 20)? as usize)?;
-    if symbols.end > bytes.len() || strings.end > bytes.len() {
+    if symbols.end > length || strings.end > length {
         return None;
     }
     Some(Layout {
@@ -238,6 +244,370 @@ fn rebased(bytes: &[u8], prefix: &Path) -> Option<(Vec<u8>, bool)> {
     Some((output, signed))
 }
 
+#[cfg(unix)]
+const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
+#[cfg(unix)]
+const CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02;
+#[cfg(unix)]
+const CSSLOT_CODEDIRECTORY: u32 = 0;
+/// `CS_LINKER_SIGNED`: the ad hoc signature ld64 writes itself.
+#[cfg(unix)]
+const CS_LINKER_SIGNED: u32 = 0x2_0000;
+#[cfg(unix)]
+const CS_HASHTYPE_SHA256: u8 = 2;
+/// The CodeDirectory versions whose header ends at the execute-segment
+/// fields at the latest, which is what ld64 writes.
+#[cfg(unix)]
+const CODE_DIRECTORY_VERSIONS: std::ops::RangeInclusive<u32> = 0x2_0100..=0x2_0400;
+/// Where a CodeDirectory's version 0x20300 `codeLimit64` field sits.
+#[cfg(unix)]
+const CODE_LIMIT_64: usize = 56;
+/// Bytes of the symbol table read at a time while looking for `N_OSO`.
+#[cfg(unix)]
+const SYMBOL_CHUNK: usize = NLIST_SIZE * 64 * 1024;
+/// The longest debug map name read; a longer one is not a path rustc wrote.
+#[cfg(unix)]
+const MAX_NAME: usize = 64 * 1024;
+
+#[cfg(unix)]
+fn be_u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(
+        bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+#[cfg(unix)]
+fn put_be_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+}
+
+/// The one CodeDirectory of an ld64 ad hoc signature, as much of it as a
+/// rewrite keeps: everything before the page hashes, and the hashes.
+#[cfg(unix)]
+struct LinkerSignature {
+    /// The CodeDirectory up to its first page hash, identifier included.
+    header: Vec<u8>,
+    hashes: Vec<[u8; 32]>,
+    page_size: u64,
+}
+
+#[cfg(unix)]
+impl LinkerSignature {
+    /// Read the signature ld64 left on a program whose signed bytes end at
+    /// `code_limit`. Anything but a lone SHA-256 CodeDirectory flagged as
+    /// linker-signed is somebody else's signature, which this does not
+    /// reproduce.
+    fn parse(blob: &[u8], code_limit: usize) -> Option<Self> {
+        if be_u32_at(blob, 0)? != CSMAGIC_EMBEDDED_SIGNATURE
+            || be_u32_at(blob, 8)? != 1
+            || be_u32_at(blob, 12)? != CSSLOT_CODEDIRECTORY
+        {
+            return None;
+        }
+        let at = be_u32_at(blob, 16)? as usize;
+        let directory = blob.get(at..at.checked_add(be_u32_at(blob, at + 4)? as usize)?)?;
+        let version = be_u32_at(directory, 8)?;
+        let flags = be_u32_at(directory, 12)?;
+        let hash_offset = be_u32_at(directory, 16)? as usize;
+        let special_slots = be_u32_at(directory, 24)?;
+        let code_slots = be_u32_at(directory, 28)? as usize;
+        let page_shift = *directory.get(39)?;
+        if be_u32_at(directory, 0)? != CSMAGIC_CODEDIRECTORY
+            || !CODE_DIRECTORY_VERSIONS.contains(&version)
+            || flags & CS_LINKER_SIGNED == 0
+            || special_slots != 0
+            || be_u32_at(directory, 32)? as usize != code_limit
+            || *directory.get(36)? != 32
+            || *directory.get(37)? != CS_HASHTYPE_SHA256
+            || !(12..=16).contains(&page_shift)
+            // No scatter vector, and no 64-bit code limit.
+            || be_u32_at(directory, 44)? != 0
+            || (version >= 0x2_0300
+                && directory.get(CODE_LIMIT_64..CODE_LIMIT_64 + 8)? != [0; 8])
+        {
+            return None;
+        }
+        let page_size = 1_u64 << page_shift;
+        if code_slots as u64 != (code_limit as u64).div_ceil(page_size) {
+            return None;
+        }
+        let hashes = directory
+            .get(hash_offset..hash_offset.checked_add(code_slots.checked_mul(32)?)?)?
+            .as_chunks::<32>()
+            .0
+            .to_vec();
+        Some(Self {
+            header: directory.get(..hash_offset)?.to_vec(),
+            hashes,
+            page_size,
+        })
+    }
+
+    /// The size [`Self::encode`] gives a signature over `pages` pages.
+    fn encoded_size(&self, pages: u64) -> Option<usize> {
+        let hashes = usize::try_from(pages).ok()?.checked_mul(32)?;
+        Some((20 + self.header.len() + hashes).next_multiple_of(16))
+    }
+
+    /// The signature again, for signed bytes now ending at `code_limit` and
+    /// hashing to `hashes`.
+    fn encode(&self, code_limit: u32, hashes: &[[u8; 32]]) -> Option<Vec<u8>> {
+        let mut directory = self.header.clone();
+        for hash in hashes {
+            directory.extend_from_slice(hash);
+        }
+        let length = u32::try_from(directory.len()).ok()?;
+        put_be_u32(&mut directory, 4, length);
+        put_be_u32(&mut directory, 28, u32::try_from(hashes.len()).ok()?);
+        put_be_u32(&mut directory, 32, code_limit);
+        let mut blob = Vec::with_capacity(20 + directory.len());
+        blob.extend_from_slice(&CSMAGIC_EMBEDDED_SIGNATURE.to_be_bytes());
+        blob.extend_from_slice(&length.checked_add(20)?.to_be_bytes());
+        blob.extend_from_slice(&1_u32.to_be_bytes());
+        blob.extend_from_slice(&CSSLOT_CODEDIRECTORY.to_be_bytes());
+        blob.extend_from_slice(&20_u32.to_be_bytes());
+        blob.extend_from_slice(&directory);
+        blob.resize(blob.len().next_multiple_of(16), 0);
+        Some(blob)
+    }
+}
+
+/// What [`patch`] did with a program.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum Patched {
+    /// Rewritten and renamed into place.
+    Rewritten,
+    /// Nothing in its debug map needed rewriting.
+    Unchanged,
+    /// Not a layout or a signature this reproduces; rewrite it the long way.
+    Unsupported,
+}
+
+/// [`make_absolute`] without reading or writing the whole program.
+///
+/// A debug build's program is mostly code and symbols the debug map does not
+/// touch: mise's is 745 MB, of which the names this rewrites are a few
+/// kilobytes. So the staged program is a clone of the original, patched where
+/// the names change -- the load commands, the `N_OSO` symbols, and the end of
+/// the string table -- and its ld64 signature is sealed again by rehashing
+/// only the pages those patches touched. The other page hashes are the
+/// linker's, over bytes the clone shares with the original. Running `codesign`
+/// instead read and hashed every page again, which took most of a second per
+/// link of a large program.
+#[cfg(unix)]
+fn patch(program: &Path, prefix: &Path) -> Result<Patched> {
+    use std::os::unix::fs::FileExt as _;
+
+    let source = std::fs::File::open(program)
+        .wrap_err_with(|| format!("failed to open {}", program.display()))?;
+    let length = usize::try_from(source.metadata()?.len())?;
+    let mut header = [0_u8; HEADER_SIZE];
+    if source.read_exact_at(&mut header, 0).is_err() || u32_at(&header, 0) != Some(MAGIC_64) {
+        return Ok(Patched::Unchanged);
+    }
+    let Some(commands_end) = u32_at(&header, 20)
+        .and_then(|size| HEADER_SIZE.checked_add(size as usize))
+        .filter(|end| *end <= length)
+    else {
+        return Ok(Patched::Unchanged);
+    };
+    let mut commands = vec![0_u8; commands_end];
+    source.read_exact_at(&mut commands, 0)?;
+    let Some(layout) = layout_within(&commands, length) else {
+        return Ok(Patched::Unchanged);
+    };
+    let Some(prefix) = prefix.to_str().map(|prefix| prefix.trim_end_matches('/')) else {
+        return Ok(Patched::Unchanged);
+    };
+
+    // Each `N_OSO` symbol the long way would rename, and its new name.
+    let mut renamed = Vec::new();
+    let mut chunk = Vec::new();
+    let mut at = layout.symbols.start;
+    while at < layout.symbols.end {
+        let size = SYMBOL_CHUNK.min(layout.symbols.end - at);
+        chunk.resize(size, 0);
+        source.read_exact_at(&mut chunk, at as u64)?;
+        for (index, symbol) in chunk.as_chunks::<NLIST_SIZE>().0.iter().enumerate() {
+            if symbol[4] != N_OSO {
+                continue;
+            }
+            let Some(name) = u32_at(symbol, 0)
+                .and_then(|index| read_name(&source, &layout.strings, index as usize))
+            else {
+                continue;
+            };
+            let file = name
+                .split_once('(')
+                .map_or(name.as_str(), |(archive, _)| archive);
+            if !name.starts_with('/')
+                && !Path::new(file).is_absolute()
+                && Path::new(prefix).join(file).is_file()
+            {
+                renamed.push((at + index * NLIST_SIZE, format!("{prefix}/{name}")));
+            }
+        }
+        at += size;
+    }
+    if renamed.is_empty() {
+        return Ok(Patched::Unchanged);
+    }
+    let Some((command, signature_at)) = layout.signature.clone() else {
+        // Nothing to seal again; the long way is no slower here.
+        return Ok(Patched::Unsupported);
+    };
+    if signature_at > length
+        || signature_at < layout.strings.end
+        || signature_at - layout.strings.end >= 16
+    {
+        return Ok(Patched::Unsupported);
+    }
+    let Some(signature_size) = u32_at(&commands, command.start + 12) else {
+        return Ok(Patched::Unsupported);
+    };
+    let Some(signature_end) = signature_at
+        .checked_add(signature_size as usize)
+        .filter(|end| *end <= length)
+    else {
+        return Ok(Patched::Unsupported);
+    };
+    let mut blob = vec![0_u8; signature_end - signature_at];
+    source.read_exact_at(&mut blob, signature_at as u64)?;
+    let Some(signature) = LinkerSignature::parse(&blob, signature_at) else {
+        return Ok(Patched::Unsupported);
+    };
+
+    // The new end of the string table, as the long way lays it out.
+    let mut tail = Vec::new();
+    let mut symbols = Vec::with_capacity(renamed.len());
+    for (symbol, name) in &renamed {
+        let Ok(index) = u32::try_from(layout.strings.end + tail.len() - layout.strings.start)
+        else {
+            return Ok(Patched::Unsupported);
+        };
+        symbols.push((*symbol, index));
+        tail.extend_from_slice(name.as_bytes());
+        tail.push(0);
+    }
+    let code_limit = (layout.strings.end + tail.len()).next_multiple_of(16);
+    tail.resize(code_limit - layout.strings.end, 0);
+    let (Ok(strings_size), Ok(code_limit_32)) = (
+        u32::try_from(code_limit - layout.strings.start),
+        u32::try_from(code_limit),
+    ) else {
+        return Ok(Patched::Unsupported);
+    };
+    let pages = (code_limit as u64).div_ceil(signature.page_size);
+    let Some(sealed_size) = signature.encoded_size(pages) else {
+        return Ok(Patched::Unsupported);
+    };
+    let Some(file_size) = u64_at(&commands, layout.linkedit + 40)
+        .and_then(|offset| ((code_limit + sealed_size) as u64).checked_sub(offset))
+    else {
+        return Ok(Patched::Unsupported);
+    };
+    // Every signed byte is final before any page is hashed, and the load
+    // commands are signed: the signature's own size and place are in them.
+    put_u32(&mut commands, layout.symtab + 20, strings_size);
+    put_u32(&mut commands, command.start + 8, code_limit_32);
+    put_u32(
+        &mut commands,
+        command.start + 12,
+        u32::try_from(sealed_size)?,
+    );
+    put_u64(&mut commands, layout.linkedit + 48, file_size);
+    put_u64(
+        &mut commands,
+        layout.linkedit + 32,
+        file_size.next_multiple_of(PAGE_SIZE),
+    );
+
+    // Pages the patches touch get new hashes; the rest keep the linker's.
+    let page = signature.page_size;
+    let mut dirty = std::collections::BTreeSet::new();
+    dirty.extend(0..(commands_end as u64).div_ceil(page));
+    for (symbol, _) in &symbols {
+        dirty.insert(*symbol as u64 / page);
+        dirty.insert((*symbol as u64 + 3) / page);
+    }
+    dirty.extend(layout.strings.end as u64 / page..pages);
+
+    let (Some(directory), Some(name)) = (program.parent(), program.file_name()) else {
+        return Ok(Patched::Unsupported);
+    };
+    let staging = tempfile::tempdir_in(directory)?;
+    let staged = staging.path().join(name);
+    reflink_copy::reflink_or_copy(program, &staged)
+        .wrap_err_with(|| format!("failed to clone {}", program.display()))?;
+    std::fs::set_permissions(&staged, writable(std::fs::metadata(program)?.permissions()))?;
+    let output = std::fs::OpenOptions::new()
+        .write(true)
+        .read(true)
+        .open(&staged)?;
+    output.set_len(code_limit as u64)?;
+    output.write_all_at(&commands, 0)?;
+    for (symbol, index) in &symbols {
+        output.write_all_at(&index.to_le_bytes(), *symbol as u64)?;
+    }
+    output.write_all_at(&tail, layout.strings.end as u64)?;
+
+    let mut hashes = Vec::with_capacity(usize::try_from(pages)?);
+    let mut buffer = vec![0_u8; usize::try_from(page)?];
+    for index in 0..pages {
+        if !dirty.contains(&index)
+            && let Some(hash) = signature.hashes.get(usize::try_from(index)?)
+        {
+            hashes.push(*hash);
+            continue;
+        }
+        let start = index * page;
+        let end = (start + page).min(code_limit as u64);
+        let bytes = &mut buffer[..usize::try_from(end - start)?];
+        output.read_exact_at(bytes, start)?;
+        hashes.push(<sha2::Sha256 as sha2::Digest>::digest(&*bytes).into());
+    }
+    let Some(sealed) = signature.encode(code_limit_32, &hashes) else {
+        return Ok(Patched::Unsupported);
+    };
+    if sealed.len() != sealed_size {
+        return Ok(Patched::Unsupported);
+    }
+    output.write_all_at(&sealed, code_limit as u64)?;
+    drop(output);
+    std::fs::rename(&staged, program)
+        .wrap_err_with(|| format!("failed to replace {}", program.display()))?;
+    Ok(Patched::Rewritten)
+}
+
+/// The string at `index` in the string table at `strings`.
+#[cfg(unix)]
+fn read_name(file: &std::fs::File, strings: &Range<usize>, index: usize) -> Option<String> {
+    use std::os::unix::fs::FileExt as _;
+
+    let start = strings.start.checked_add(index)?;
+    if start >= strings.end {
+        return None;
+    }
+    let mut name = Vec::new();
+    let mut buffer = [0_u8; 512];
+    let mut at = start;
+    while at < strings.end && name.len() < MAX_NAME {
+        let size = buffer.len().min(strings.end - at);
+        let read = file.read_at(&mut buffer[..size], at as u64).ok()?;
+        if read == 0 {
+            return None;
+        }
+        if let Some(end) = buffer[..read].iter().position(|&byte| byte == 0) {
+            name.extend_from_slice(&buffer[..end]);
+            return String::from_utf8(name).ok();
+        }
+        name.extend_from_slice(&buffer[..read]);
+        at += read;
+    }
+    None
+}
+
 /// `permissions` with the owner's write bit, which a program restored as a
 /// hard link lacks along with the rest of the store's read-only copy, so that
 /// `codesign` can write the staged one.
@@ -258,6 +628,11 @@ fn writable(permissions: std::fs::Permissions) -> std::fs::Permissions {
 /// path, signing it again if it was signed. The new program is renamed into
 /// place, so a copy the store shares through a hard link is left alone.
 pub(crate) fn make_absolute(program: &Path, prefix: &Path) -> Result<()> {
+    #[cfg(unix)]
+    match patch(program, prefix)? {
+        Patched::Rewritten | Patched::Unchanged => return Ok(()),
+        Patched::Unsupported => {}
+    }
     let bytes =
         std::fs::read(program).wrap_err_with(|| format!("failed to read {}", program.display()))?;
     let Some((rebased, signed)) = rebased(&bytes, prefix) else {
