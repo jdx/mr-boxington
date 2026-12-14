@@ -74,8 +74,8 @@ steps:
     id: baseline
     with:
       path: ${{ runner.temp }}/mbx-sessions
-      key: mbx-sessions-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
-      restore-keys: mbx-sessions-${{ runner.os }}-${{ github.job }}-
+      key: mbx-sessions/${{ runner.os }}/${{ github.job }}/${{ github.run_id }}
+      restore-keys: mbx-sessions/${{ runner.os }}/${{ github.job }}/
   - run: mbx test --workspace
   - run: mbx explain --last --against "$RUNNER_TEMP/mbx-sessions"
     if: >-
@@ -85,17 +85,20 @@ steps:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     shell: bash
     run: |
+      shopt -s nullglob
       mkdir -p "$RUNNER_TEMP/mbx-sessions"
-      cp "$(mbx cache dir)"/sessions/v1/*.jsonl "$RUNNER_TEMP/mbx-sessions/"
+      for file in "$(mbx cache dir)"/sessions/v1/*.jsonl; do
+        cp "$file" "$RUNNER_TEMP/mbx-sessions/"
+      done
       # Keep the newest 64 builds; session IDs sort in the order builds ran.
-      ls "$RUNNER_TEMP/mbx-sessions"/*.jsonl | sort -r | tail -n +65 |
-        while read -r file; do rm -f "$file"; done
+      files=("$RUNNER_TEMP/mbx-sessions"/*.jsonl)
+      for ((i = 0; i < ${#files[@]} - 64; i++)); do rm -f "${files[i]}"; done
   - uses: actions/cache/save@v6
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     continue-on-error: true
     with:
       path: ${{ runner.temp }}/mbx-sessions
-      key: mbx-sessions-${{ runner.os }}-${{ github.job }}-${{ github.sha }}
+      key: mbx-sessions/${{ runner.os }}/${{ github.job }}/${{ github.sha }}
 ```
 
 Pull requests can restore cache entries saved on the default branch. A cache
@@ -112,20 +115,23 @@ report.
 On the default branch, the job restores the previous entry and adds its own
 builds before saving. A crate that Cargo reused from a restored target
 directory has no compilation in the new build, and the older builds still
-record it. The last command keeps the newest 64 builds.
+record it. If the job left no session file, the step saves the restored
+builds as they were. It keeps the newest 64 builds.
 
 Each commit saves under its own key. Rerunning a job for a commit that already
 saved leaves that entry alone, and `continue-on-error` keeps the refused save
 from failing the rerun. An older commit's rerun saves only when its first run
 did not, which is the one way it can become the newest entry.
 
-The key names the OS and the job. In a matrix whose variants share both, such
+The key names the OS and the job, separated by `/`, which a job ID cannot
+contain, so the prefix for a job named `test` does not also match the entries
+of `test-msrv`. In a matrix whose variants share both, such
 as two toolchains on one OS, add the matrix values to the `key` and
 `restore-keys` of both cache steps. Otherwise the variants share one baseline,
 and a pull request is compared with another variant's build:
 
 ```yaml
-restore-keys: mbx-sessions-${{ runner.os }}-${{ github.job }}-${{ matrix.toolchain }}-
+restore-keys: mbx-sessions/${{ runner.os }}/${{ github.job }}/${{ matrix.toolchain }}/
 ```
 
 ## GitHub Actions cache
