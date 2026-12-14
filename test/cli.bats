@@ -255,6 +255,25 @@ global_config_file() {
   assert_output 'savings = "plain"'
 }
 
+@test "settings set refuses a linker selector no build could use" {
+  config="$(global_config_file)"
+
+  run "$MBX_BIN" settings set savings plain
+  assert_success
+  for selector in __invalid__ mold mold@latest; do
+    run "$MBX_BIN" settings set linker.default "$selector"
+    assert_failure
+    assert_output --partial "was not changed: invalid linker.default"
+  done
+  run cat "$config"
+  assert_output 'savings = "plain"'
+
+  run "$MBX_BIN" settings set linker.default mold@2.42.0
+  assert_success
+  run "$MBX_BIN" settings get linker.default
+  assert_output "mold@2.42.0"
+}
+
 @test "settings set repairs one setting while another is still invalid" {
   config="$(global_config_file)"
   mkdir -p "$(dirname "$config")"
