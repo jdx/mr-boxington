@@ -1,0 +1,780 @@
+//! The server side of a build server: one offered compilation per process.
+//!
+//! `mbx build-server` is started by a client over SSH and speaks the protocol
+//! on its standard streams. Standard output carries nothing but protocol
+//! messages; anything for a person goes to standard error.
+
+use super::{
+    Execute, Finished, Message, Offer, PROTOCOL, RUST_SRC, artifact_path, compiler_version,
+    read_message, write_message, write_message_from,
+};
+use crate::config::Config;
+use crate::scheduler::{Admission, Demand};
+use eyre::{Result, WrapErr, bail, ensure, eyre};
+use mbx_cache_core::CacheDigest;
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Where a server keeps received inputs and sandboxes, under the cache
+/// directory.
+const STATE_DIR: &str = "build-server";
+/// How long a successful sandbox probe is trusted.
+const SANDBOX_PROBE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a received input may go unused before it is removed.
+const INPUT_RETENTION: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// How often one of the server processes looks for inputs to remove.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// A sandbox directory older than this belongs to a process that died.
+const ABANDONED_SANDBOX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// System directories a compiler and the proc macros it loads may need. The
+/// rest of the server's filesystem is not visible in the sandbox.
+const SYSTEM_DIRECTORIES: [&str; 7] = ["usr", "bin", "sbin", "lib", "lib64", "lib32", "etc"];
+
+/// Serve one compilation on standard input and output.
+pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
+    let state = config.cache_dir.join(STATE_DIR);
+    // A private handle, so the thread that later watches for the client going
+    // away shares no buffer with the reader below.
+    let input = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    let mut reader = BufReader::new(input.try_clone()?);
+    let mut writer = BufWriter::new(std::io::stdout().lock());
+
+    let (Message::Hello { protocol, .. }, _) = read_message(&mut reader)? else {
+        bail!("the client did not start with a hello");
+    };
+    write_message(
+        &mut writer,
+        &Message::Hello {
+            protocol: PROTOCOL,
+            version: env!("CARGO_PKG_VERSION").into(),
+        },
+        &[],
+    )?;
+    if protocol != PROTOCOL {
+        // The client reads the hello above and reports the mismatch itself.
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (Message::Offer(offer), _) = read_message(&mut reader)? else {
+        bail!("the client did not send an offer");
+    };
+    let refusal = match toolchain_for(&offer, &state) {
+        Ok(toolchain) => sandbox_available(&state).err().map_or(Ok(toolchain), Err),
+        Err(reason) => Err(reason),
+    };
+    let toolchain = match refusal {
+        Ok(toolchain) => toolchain,
+        Err(reason) => {
+            write_message(&mut writer, &Message::Refused { reason }, &[])?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
+
+    let arguments: Vec<OsString> = offer.arguments.iter().map(OsString::from).collect();
+    let demand = Demand::new(&offer.crate_name, false)
+        .with_compiler_execution(&arguments, None, false, false);
+    // Asked once and never queued: a client that is told "busy" keeps its
+    // place in its own machine's queue, which is where waiting belongs.
+    let permit = match crate::scheduler::pool() {
+        Some(pool) => match pool.admit_or_spill(&demand, &mut |_| Some(())) {
+            Admission::Local(permit) => permit,
+            Admission::Spilled(()) => {
+                write_message(&mut writer, &Message::Busy, &[])?;
+                return Ok(ExitCode::SUCCESS);
+            }
+        },
+        None => None,
+    };
+    write_message(&mut writer, &Message::Accepted, &[])?;
+
+    let (Message::Execute(execute), _) = read_message(&mut reader)? else {
+        bail!("the client did not send the compilation it offered");
+    };
+    let job = Job {
+        offer: &offer,
+        execute: &execute,
+        toolchain: &toolchain,
+        state: &state,
+    };
+    let outcome = job.run(&mut reader, &mut writer, input);
+    drop(permit);
+    match outcome {
+        Ok(status) => {
+            crate::scheduler::record_compiler_memory(&demand, &status);
+            prune(&state);
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error) => {
+            // Best effort: the usual cause is that the client has gone.
+            let reason = format!("{error:#}");
+            let _ = write_message(&mut writer, &Message::Failed { reason }, &[]);
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// A toolchain on this machine that is the client's compiler.
+struct Toolchain {
+    /// Where it is here.
+    server: PathBuf,
+    /// Where the client's command line expects it.
+    client: PathBuf,
+    /// It has the standard library's sources and the client's does not.
+    hide_rust_src: bool,
+}
+
+/// Find the client's compiler here: at the same path, or as any installed
+/// rustup toolchain that reports the same version, commit and host.
+fn toolchain_for(offer: &Offer, state: &Path) -> Result<Toolchain, String> {
+    let client = offer
+        .rustc
+        .parent()
+        .and_then(Path::parent)
+        .filter(|root| root.is_absolute() && root.parent().is_some())
+        .ok_or_else(|| format!("{} is not inside a toolchain", offer.rustc.display()))?;
+    let program = offer
+        .rustc
+        .strip_prefix(client)
+        .map_err(|_| "the compiler path is malformed".to_string())?;
+    let mut candidates = vec![client.to_path_buf()];
+    let rustup = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".rustup")));
+    if let Some(rustup) = rustup
+        && let Ok(entries) = std::fs::read_dir(rustup.join("toolchains"))
+    {
+        let mut installed: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        installed.sort();
+        candidates.extend(installed);
+    }
+    let mut lacks_sources = false;
+    for candidate in candidates {
+        let Some(verbose) = verbose_version(&candidate.join(program), state) else {
+            continue;
+        };
+        let host = verbose
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+            .map(str::trim);
+        if compiler_version(&verbose) != offer.compiler || host != Some(offer.host.as_str()) {
+            continue;
+        }
+        let has_sources = candidate.join(RUST_SRC).is_dir();
+        if offer.rust_src && !has_sources {
+            lacks_sources = true;
+            continue;
+        }
+        return Ok(Toolchain {
+            server: candidate,
+            client: client.to_path_buf(),
+            hide_rust_src: has_sources && !offer.rust_src,
+        });
+    }
+    Err(if lacks_sources {
+        format!(
+            "the toolchain for `{}` there has no `rust-src` component and this machine's has; run `rustup component add rust-src` for it there",
+            offer.compiler
+        )
+    } else {
+        format!(
+            "no Rust toolchain installed there is `{}` for {}",
+            offer.compiler, offer.host
+        )
+    })
+}
+
+/// `rustc -vV` for a compiler here, remembered for as long as its file is
+/// unchanged, since every offer asks.
+fn verbose_version(rustc: &Path, state: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(rustc).ok()?;
+    let key = blake3::hash(
+        format!(
+            "{}\0{}\0{}\0{}",
+            rustc.display(),
+            metadata.len(),
+            metadata.mtime(),
+            metadata.mtime_nsec()
+        )
+        .as_bytes(),
+    )
+    .to_hex();
+    let cached = state.join("toolchains").join(key.as_str());
+    if let Ok(verbose) = std::fs::read_to_string(&cached) {
+        return Some(verbose);
+    }
+    let output = Command::new(rustc)
+        .arg("-vV")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let verbose = String::from_utf8(output.stdout).ok()?;
+    let _ = write_atomically(&cached, verbose.as_bytes());
+    Some(verbose)
+}
+
+/// Whether bubblewrap can build a sandbox here, probed at most once a day.
+fn sandbox_available(state: &Path) -> Result<(), String> {
+    let stamp = state.join("sandbox-ok");
+    if age_of(&stamp).is_some_and(|age| age < SANDBOX_PROBE_TTL) {
+        return Ok(());
+    }
+    let probe = Command::new("bwrap")
+        .args(["--unshare-pid", "--die-with-parent", "--ro-bind", "/", "/"])
+        .args(["--dev", "/dev", "--proc", "/proc", "true"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("bubblewrap (`bwrap`) could not be run there: {error}"))?;
+    if !probe.status.success() {
+        return Err(format!(
+            "bubblewrap cannot create a sandbox there: {}",
+            String::from_utf8_lossy(&probe.stderr).trim()
+        ));
+    }
+    let _ = write_atomically(&stamp, b"");
+    Ok(())
+}
+
+struct Job<'a> {
+    offer: &'a Offer,
+    execute: &'a Execute,
+    toolchain: &'a Toolchain,
+    state: &'a Path,
+}
+
+impl Job<'_> {
+    fn run(
+        &self,
+        reader: &mut impl Read,
+        writer: &mut impl Write,
+        input: std::fs::File,
+    ) -> Result<std::process::ExitStatus> {
+        let execute = self.execute;
+        validate(execute)?;
+        let store = InputStore {
+            root: self.state.join("inputs"),
+        };
+
+        let receiving = Instant::now();
+        let mut asked = HashSet::new();
+        let mut missing = Vec::new();
+        for file in &execute.files {
+            ensure!(
+                file.digest.validate().is_ok() && file.digest.algorithm == "blake3",
+                "an input has a malformed digest"
+            );
+            if asked.insert(&file.digest.hash) && !store.holds(&file.digest) {
+                missing.push(file.digest.clone());
+            }
+        }
+        write_message(
+            writer,
+            &Message::Missing {
+                digests: missing.clone(),
+            },
+            &[],
+        )?;
+        for expected in &missing {
+            let (Message::Blob { digest }, length) = read_message(reader)? else {
+                bail!("the client sent something other than a requested input");
+            };
+            ensure!(
+                &digest == expected && length == digest.size,
+                "the client sent an input that was not requested"
+            );
+            store.receive(&digest, &mut reader.take(length))?;
+        }
+        let receive_ns = elapsed_ns(receiving);
+
+        let preparing = Instant::now();
+        let work_root = self.state.join("work");
+        std::fs::create_dir_all(&work_root)?;
+        let work = tempfile::Builder::new()
+            .prefix("job-")
+            .tempdir_in(&work_root)?;
+        let sandbox = Sandbox {
+            roots: &execute.roots,
+            work: work.path(),
+        };
+        sandbox.populate(execute, &store)?;
+        let prepare_ns = elapsed_ns(preparing);
+
+        let compiling = Instant::now();
+        let cpu_before = crate::scheduler::child_cpu_time();
+        let mut command = sandbox.command(self.toolchain, &execute.read_only)?;
+        command
+            .arg("--chdir")
+            .arg(&execute.working_dir)
+            .arg("--")
+            .arg(&self.offer.rustc)
+            .args(&self.offer.arguments)
+            .env_clear()
+            .envs(
+                execute
+                    .environment
+                    .iter()
+                    .map(|(name, value)| (name, value)),
+            )
+            .env("TMPDIR", "/tmp")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = Running::start(&mut command).wrap_err("failed to start bubblewrap")?;
+        child.kill_when_closed(input);
+        let mut output = child.0.stdout.take().expect("stdout is piped");
+        let captured = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = output.read_to_end(&mut bytes);
+            bytes
+        });
+
+        // An announced artifact must be on the client before the client's
+        // Cargo hears of it, because Cargo starts the crates that read it at
+        // once. So the file goes first and the announcement after.
+        let outputs: HashSet<&Path> = execute.outputs.iter().map(PathBuf::as_path).collect();
+        let mut sent = HashSet::new();
+        let mut errors = BufReader::new(child.0.stderr.take().expect("stderr is piped"));
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if errors.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            if let Some(artifact) = artifact_path(line.trim_ascii_end())
+                && let Some(expected) = outputs.get(artifact.as_path())
+                && sent.insert(*expected)
+            {
+                self.send_output(writer, &sandbox, &store, expected)?;
+            }
+            write_message(writer, &Message::Stderr, &line)?;
+        }
+        let status = child.finish()?;
+        let stdout = captured.join().unwrap_or_default();
+        let compile_ns = elapsed_ns(compiling);
+        let cpu_ns = crate::scheduler::child_cpu_time()
+            .zip(cpu_before)
+            .map_or(0, |(after, before)| {
+                after.saturating_sub(before).as_nanos() as u64
+            });
+        if status.success() {
+            for expected in &execute.outputs {
+                if sent.insert(expected.as_path()) && sandbox.locate(expected)?.is_file() {
+                    self.send_output(writer, &sandbox, &store, expected)?;
+                }
+            }
+        }
+        write_message(
+            writer,
+            &Message::Exit(Finished {
+                code: status.code(),
+                cpu_ns,
+                receive_ns,
+                prepare_ns,
+                compile_ns,
+            }),
+            &stdout,
+        )?;
+        Ok(status)
+    }
+
+    fn send_output(
+        &self,
+        writer: &mut impl Write,
+        sandbox: &Sandbox<'_>,
+        store: &InputStore,
+        path: &Path,
+    ) -> Result<()> {
+        let real = sandbox.locate(path)?;
+        let digest = CacheDigest::blake3_file(&real)?;
+        let mut file = std::fs::File::open(&real)?;
+        let mode = file.metadata()?.permissions().mode() & 0o777;
+        write_message_from(
+            writer,
+            &Message::File {
+                path: path.to_path_buf(),
+                digest: digest.clone(),
+                mode,
+            },
+            &mut file,
+            digest.size,
+        )?;
+        // Crates compiled here later read this metadata; keeping it saves
+        // the client sending back what this machine just produced.
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "rmeta")
+        {
+            store.adopt(&digest, &real);
+        }
+        Ok(())
+    }
+}
+
+/// Reject a request that could make the sandbox touch anything but itself.
+fn validate(execute: &Execute) -> Result<()> {
+    fn plain(path: &Path) -> bool {
+        path.is_absolute()
+            && path
+                .components()
+                .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+    }
+    ensure!(
+        !execute.roots.is_empty() && execute.roots.len() <= 16_384,
+        "the request names no directories, or too many"
+    );
+    for (index, root) in execute.roots.iter().enumerate() {
+        ensure!(
+            plain(root) && root.parent().is_some(),
+            "a directory in the request is not a plain absolute path"
+        );
+        ensure!(
+            execute
+                .roots
+                .iter()
+                .enumerate()
+                .all(|(other, path)| other == index || !root.starts_with(path)),
+            "directories in the request overlap"
+        );
+    }
+    let inside =
+        |path: &Path| plain(path) && execute.roots.iter().any(|root| path.starts_with(root));
+    ensure!(
+        inside(&execute.working_dir)
+            && execute.directories.iter().all(|path| inside(path))
+            && execute.read_only.iter().all(|path| inside(path))
+            && execute.outputs.iter().all(|path| inside(path))
+            && execute.files.iter().all(|file| inside(&file.path))
+            && execute.symlinks.iter().all(|(path, _)| inside(path)),
+        "the request names a path outside its directories"
+    );
+    Ok(())
+}
+
+/// The directory tree a compilation sees in place of the client's own.
+struct Sandbox<'a> {
+    roots: &'a [PathBuf],
+    work: &'a Path,
+}
+
+impl Sandbox<'_> {
+    fn root(&self, index: usize) -> PathBuf {
+        self.work.join(format!("r{index}"))
+    }
+
+    /// Where a client path really is on this machine.
+    fn locate(&self, path: &Path) -> Result<PathBuf> {
+        self.roots
+            .iter()
+            .enumerate()
+            .find_map(|(index, root)| {
+                path.strip_prefix(root)
+                    .ok()
+                    .map(|rest| self.root(index).join(rest))
+            })
+            .ok_or_else(|| eyre!("{} is outside the request's directories", path.display()))
+    }
+
+    fn populate(&self, execute: &Execute, store: &InputStore) -> Result<()> {
+        let mut made = HashSet::new();
+        let mut directory = |path: &Path| -> Result<()> {
+            if made.insert(path.to_path_buf()) {
+                std::fs::create_dir_all(path)?;
+            }
+            Ok(())
+        };
+        for index in 0..self.roots.len() {
+            directory(&self.root(index))?;
+        }
+        for path in execute.directories.iter().chain([&execute.working_dir]) {
+            directory(&self.locate(path)?)?;
+        }
+        for path in &execute.outputs {
+            let real = self.locate(path)?;
+            directory(real.parent().expect("a located path has a parent"))?;
+        }
+        for file in &execute.files {
+            let real = self.locate(&file.path)?;
+            directory(real.parent().expect("a located path has a parent"))?;
+            let stored = store.path_for(&file.digest, file.executable)?;
+            // A link costs nothing and the stored file is read-only. A copy
+            // is for the rare filesystem limit on links to one file.
+            if std::fs::hard_link(&stored, &real).is_err() {
+                std::fs::copy(&stored, &real).wrap_err_with(|| {
+                    format!("failed to place {} in the sandbox", file.path.display())
+                })?;
+            }
+        }
+        for (path, target) in &execute.symlinks {
+            let real = self.locate(path)?;
+            directory(real.parent().expect("a located path has a parent"))?;
+            std::os::unix::fs::symlink(target, &real)?;
+        }
+        Ok(())
+    }
+
+    /// bubblewrap, set up to show the system, the toolchain at the client's
+    /// path, and this sandbox in place of each of the client's directories.
+    fn command(&self, toolchain: &Toolchain, read_only: &[PathBuf]) -> Result<Command> {
+        let mut command = Command::new("bwrap");
+        command.args(["--unshare-pid", "--die-with-parent"]);
+        for name in SYSTEM_DIRECTORIES {
+            let path = Path::new("/").join(name);
+            if let Ok(target) = std::fs::read_link(&path) {
+                command.arg("--symlink").arg(target).arg(&path);
+            } else if path.is_dir() {
+                command.arg("--ro-bind").arg(&path).arg(&path);
+            }
+        }
+        command.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
+        // Outer directories first, so one bound inside another is not hidden
+        // by it.
+        let mut binds: Vec<(PathBuf, PathBuf, bool)> = self
+            .roots
+            .iter()
+            .enumerate()
+            .map(|(index, root)| (root.clone(), self.root(index), false))
+            .collect();
+        binds.push((toolchain.client.clone(), toolchain.server.clone(), true));
+        for path in read_only {
+            binds.push((path.clone(), self.locate(path)?, true));
+        }
+        // Stable, so a read-only view of a whole root follows that root.
+        binds.sort_by_key(|(destination, ..)| destination.components().count());
+        for (destination, source, read_only) in binds {
+            command
+                .arg(if read_only { "--ro-bind" } else { "--bind" })
+                .arg(source)
+                .arg(destination);
+        }
+        if toolchain.hide_rust_src {
+            command.arg("--tmpfs").arg(
+                toolchain
+                    .client
+                    .join(RUST_SRC)
+                    .parent()
+                    .expect("has a parent"),
+            );
+        }
+        Ok(command)
+    }
+}
+
+/// Inputs clients have sent, named by content.
+///
+/// Its own directory rather than the build cache's store: these are sources
+/// and dependency metadata no cached result refers to, and they are linked
+/// into sandboxes, so they must be on the sandboxes' filesystem and stay
+/// read-only.
+struct InputStore {
+    root: PathBuf,
+}
+
+impl InputStore {
+    fn plain_path(&self, digest: &CacheDigest) -> PathBuf {
+        self.root
+            .join(&digest.hash[..2])
+            .join(format!("{}-{}", digest.hash, digest.size))
+    }
+
+    /// Whether the input is here. Using it counts as a use, recorded at most
+    /// once a day so that pruning can tell what is no longer needed.
+    fn holds(&self, digest: &CacheDigest) -> bool {
+        let path = self.plain_path(digest);
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            return false;
+        };
+        if metadata.len() != digest.size {
+            return false;
+        }
+        let used = metadata.accessed().ok().and_then(|at| at.elapsed().ok());
+        if used.is_none_or(|age| age > PRUNE_INTERVAL) {
+            touch(&path);
+        }
+        true
+    }
+
+    fn receive(&self, digest: &CacheDigest, source: &mut impl Read) -> Result<()> {
+        let destination = self.plain_path(digest);
+        let directory = destination.parent().expect("a stored path has a parent");
+        std::fs::create_dir_all(directory)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0; 1 << 16];
+        let mut length = 0u64;
+        loop {
+            let read = source.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            temporary.write_all(&buffer[..read])?;
+            length += read as u64;
+        }
+        ensure!(
+            length == digest.size && hasher.finalize().to_hex().as_str() == digest.hash,
+            "a received input does not match its digest"
+        );
+        temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o444))?;
+        temporary.persist(&destination)?;
+        Ok(())
+    }
+
+    /// The stored file to link for an input. An executable input has its own
+    /// copy, because the mode belongs to the file and not to the link.
+    fn path_for(&self, digest: &CacheDigest, executable: bool) -> Result<PathBuf> {
+        let plain = self.plain_path(digest);
+        if !executable {
+            return Ok(plain);
+        }
+        let path = plain.with_extension("x");
+        if !path.exists() {
+            let directory = path.parent().expect("a stored path has a parent");
+            let temporary = tempfile::NamedTempFile::new_in(directory)?;
+            std::fs::copy(&plain, temporary.path())?;
+            temporary
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o555))?;
+            temporary.persist(&path)?;
+        }
+        Ok(path)
+    }
+
+    /// Keep a file this machine just produced, best effort.
+    fn adopt(&self, digest: &CacheDigest, file: &Path) {
+        let destination = self.plain_path(digest);
+        if destination.exists() {
+            return;
+        }
+        let stored = (|| -> Result<()> {
+            let directory = destination.parent().expect("a stored path has a parent");
+            std::fs::create_dir_all(directory)?;
+            let temporary = tempfile::NamedTempFile::new_in(directory)?;
+            std::fs::copy(file, temporary.path())?;
+            temporary
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o444))?;
+            temporary.persist(&destination)?;
+            Ok(())
+        })();
+        if let Err(error) = stored {
+            log::debug!("an output was not kept for later compilations: {error:#}");
+        }
+    }
+}
+
+/// A sandboxed compiler that is killed when this is dropped early, or when the
+/// client goes away.
+struct Running(Child, Arc<Mutex<bool>>);
+
+impl Running {
+    fn start(command: &mut Command) -> std::io::Result<Self> {
+        Ok(Self(command.spawn()?, Arc::new(Mutex::new(false))))
+    }
+
+    /// Kill the compiler if `input` closes. After its request the client
+    /// sends nothing more, so the stream ending means it is gone and the
+    /// result has nowhere to go.
+    fn kill_when_closed(&self, mut input: std::fs::File) {
+        let finished = Arc::clone(&self.1);
+        let process = self.0.id() as libc::pid_t;
+        std::thread::spawn(move || {
+            let mut byte = [0];
+            if matches!(input.read(&mut byte), Ok(0) | Err(_)) {
+                // Held across the kill: once `finish` has marked the
+                // compiler finished its process id may belong to another.
+                let finished = finished.lock().unwrap_or_else(|poison| poison.into_inner());
+                if !*finished {
+                    // SAFETY: `kill` takes no pointers; the process is this
+                    // one's own unreaped child.
+                    unsafe { libc::kill(process, libc::SIGKILL) };
+                }
+            }
+        });
+    }
+
+    fn finish(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        *self.1.lock().unwrap_or_else(|poison| poison.into_inner()) = true;
+        self.0.wait()
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut finished = self.1.lock().unwrap_or_else(|poison| poison.into_inner());
+        if !*finished {
+            *finished = true;
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+/// Remove inputs nothing has used for [`INPUT_RETENTION`] and sandboxes left
+/// by processes that died, at most once per [`PRUNE_INTERVAL`].
+fn prune(state: &Path) {
+    let stamp = state.join("pruned");
+    if age_of(&stamp).is_some_and(|age| age < PRUNE_INTERVAL) {
+        return;
+    }
+    // Written first, so servers finishing together do not all walk the store.
+    let _ = write_atomically(&stamp, b"");
+    let entries = |directory: &Path| {
+        std::fs::read_dir(directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+    };
+    for shard in entries(&state.join("inputs")) {
+        for file in entries(&shard) {
+            let unused = std::fs::metadata(&file)
+                .and_then(|metadata| metadata.accessed())
+                .ok()
+                .and_then(|at| at.elapsed().ok());
+            if unused.is_some_and(|age| age > INPUT_RETENTION) {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+    }
+    for sandbox in entries(&state.join("work")) {
+        if age_of(&sandbox).is_some_and(|age| age > ABANDONED_SANDBOX_AGE) {
+            let _ = std::fs::remove_dir_all(&sandbox);
+        }
+    }
+}
+
+fn age_of(path: &Path) -> Option<Duration> {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|at| SystemTime::now().duration_since(at).ok())
+}
+
+/// Set a file's access time to now and leave its modification time alone.
+fn touch(path: &Path) {
+    if let Ok(file) = std::fs::File::open(path) {
+        let _ = file.set_times(std::fs::FileTimes::new().set_accessed(SystemTime::now()));
+    }
+}
+
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    let directory = path.parent().ok_or_else(|| eyre!("path has no parent"))?;
+    std::fs::create_dir_all(directory)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    temporary.write_all(bytes)?;
+    temporary.persist(path)?;
+    Ok(())
+}
+
+fn elapsed_ns(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}

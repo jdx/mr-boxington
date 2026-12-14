@@ -1,0 +1,1208 @@
+//! The client side of a build server: offer a compilation that would wait
+//! here, send what it reads, and bring its outputs back.
+
+use super::{
+    COMMAND_ENV, Execute, Finished, InputFile, Message, Offer, PROTOCOL, RUST_SRC, SERVERS_ENV,
+    SSH_ENV, artifact_path, read_message, read_payload, read_payload_into, server_slug,
+    servers_from, write_message, write_message_from,
+};
+use eyre::{Result, WrapErr, bail, ensure, eyre};
+use mbx_cache_core::{
+    CacheDigest, FileDigestResolution, FileDigestScope, FileIdentity, RecordedFileDigest,
+    digest_file,
+};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Where this machine keeps what it knows about its servers, under the cache
+/// directory.
+const STATE_DIR: &str = "build-server/client";
+/// How long a server that answered "busy" is left alone by every build here.
+/// Without it each waiting compilation would ask on its own schedule.
+const BUSY_FOR: Duration = Duration::from_millis(500);
+/// How long a server that could not be reached is left alone.
+const DOWN_FOR: Duration = Duration::from_secs(60);
+/// How long a server that refused a compiler is not asked about it again.
+const REFUSED_FOR: Duration = Duration::from_secs(10 * 60);
+/// How often one unreachable server is reported.
+const WARNING_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// Compilations one client keeps on one server at a time.
+const SLOTS: usize = 64;
+/// sshd allows ten sessions on a connection by default; stay under it.
+const SESSIONS_PER_CONNECTION: usize = 8;
+/// A compilation that reads more than this is compiled here.
+const MAX_INPUT_FILES: usize = 20_000;
+const MAX_INPUT_BYTES: u64 = 4 << 30;
+/// Directories under a source tree that hold nothing a compiler reads.
+const SKIPPED_DIRECTORIES: [&str; 5] = [".git", ".jj", ".hg", ".svn", "node_modules"];
+/// The client's log of what was sent where, rotated at this size.
+const LOG_BYTES: u64 = 8 << 20;
+
+/// Variables that describe this machine or this process, not the compilation.
+const LOCAL_VARIABLES: [&str; 24] = [
+    "CARGO_MAKEFLAGS",
+    "MAKEFLAGS",
+    "MFLAGS",
+    "MAKELEVEL",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "SSH_CONNECTION",
+    "SSH_CLIENT",
+    "SSH_TTY",
+    "TMUX",
+    "TMUX_PANE",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+];
+
+/// A compilation that may run on a build server, and the servers to ask.
+pub(crate) struct Candidate {
+    servers: Vec<String>,
+    state: PathBuf,
+    offer: Offer,
+}
+
+impl Candidate {
+    /// `None` when no server is configured or this compilation cannot be
+    /// described to one. The first check is the cheap one: with no servers
+    /// configured this reads one environment variable.
+    pub(crate) fn new(
+        rustc: &OsStr,
+        compiler: impl FnOnce() -> Option<(String, String)>,
+        crate_name: &str,
+        arguments: &[OsString],
+        cache_dir: &Path,
+    ) -> Option<Self> {
+        let servers = servers_from(std::env::var(SERVERS_ENV).ok().as_deref());
+        if servers.is_empty() {
+            return None;
+        }
+        // Only packages Cargo downloaded: their sources are one directory
+        // that never changes. A workspace's own crates read from anywhere in
+        // the checkout, through whatever links it has, and stay here for now.
+        if !is_downloaded_package() {
+            return None;
+        }
+        let rustc = PathBuf::from(rustc);
+        // The server looks for the toolchain this path is inside. A bare
+        // `rustc` or a rustup proxy names none.
+        let toolchain = rustc
+            .parent()
+            .and_then(Path::parent)
+            .filter(|root| rustc.is_absolute() && root.join("lib/rustlib").is_dir())?;
+        let rust_src = toolchain.join(RUST_SRC).is_dir();
+        let arguments = arguments
+            .iter()
+            .map(|argument| argument.to_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()?;
+        // A response file is a path on this machine, and a sysroot one the
+        // server's toolchain does not have.
+        if arguments
+            .iter()
+            .any(|argument| argument.starts_with('@') || argument.starts_with("--sysroot"))
+        {
+            return None;
+        }
+        let (compiler, host) = compiler()?;
+        Some(Self {
+            servers,
+            state: cache_dir.join(STATE_DIR),
+            offer: Offer {
+                crate_name: crate_name.to_owned(),
+                rustc,
+                compiler,
+                host,
+                rust_src,
+                arguments,
+            },
+        })
+    }
+
+    /// Ask each server in turn whether it will take this compilation now.
+    ///
+    /// Called while the compilation keeps its place in the local queue, so
+    /// this only asks; the work is done by [`Accepted::run`].
+    pub(crate) fn offer(&self, waited: Duration) -> Option<Accepted> {
+        for server in &self.servers {
+            let slug = server_slug(server);
+            let general = self.state.join("hints").join(&slug);
+            let compiler = self.state.join("hints").join(format!(
+                "{slug}-{}",
+                &blake3::hash(self.offer.compiler.as_bytes()).to_hex()[..8]
+            ));
+            if hint_active(&general) || hint_active(&compiler) {
+                continue;
+            }
+            let Some((slot, lock)) = self.take_slot(&slug) else {
+                continue;
+            };
+            let asked = Instant::now();
+            let answer = Connection::open(server, &slug, slot, &self.state)
+                .and_then(|mut connection| Ok((connection.propose(&self.offer)?, connection)));
+            match answer {
+                Ok((Answer::Accepted, connection)) => {
+                    return Some(Accepted {
+                        server: server.clone(),
+                        connection,
+                        _slot: lock,
+                        offer: self.offer.clone(),
+                        state: self.state.clone(),
+                        waited,
+                        asking: asked.elapsed(),
+                    });
+                }
+                Ok((Answer::Busy, _)) => {
+                    set_hint(&general, BUSY_FOR, "busy");
+                }
+                Ok((Answer::Refused(reason), _)) => {
+                    if set_hint(&compiler, REFUSED_FOR, &reason) {
+                        crate::session::report_shim_warning(&format!(
+                            "build server {server} cannot compile for this build: {reason}"
+                        ));
+                    }
+                }
+                Err(error) => {
+                    set_hint(&general, DOWN_FOR, "unreachable");
+                    let warned = self.state.join("hints").join(format!("{slug}-warned"));
+                    if set_hint(&warned, WARNING_INTERVAL, "") {
+                        crate::session::report_shim_warning(&format!(
+                            "build server {server} could not be used; compiling here instead: {error:#}{}",
+                            transport_said(&self.state, &slug)
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// One of this client's places on a server. A place also names the SSH
+    /// connection its session shares.
+    fn take_slot(&self, slug: &str) -> Option<(usize, fslock::LockFile)> {
+        let directory = self.state.join("slots").join(slug);
+        std::fs::create_dir_all(&directory).ok()?;
+        (0..SLOTS).find_map(|slot| {
+            let mut lock = fslock::LockFile::open(&directory.join(slot.to_string())).ok()?;
+            lock.try_lock().ok()?.then_some((slot, lock))
+        })
+    }
+}
+
+/// Where ssh keeps the socket its sessions to one server share.
+///
+/// A Unix socket path is limited to about a hundred bytes and ssh adds a
+/// suffix of its own while connecting, so a cache directory with a long path
+/// cannot hold it. The user's runtime directory is short, and private.
+fn control_socket(state: &Path, name: &str) -> PathBuf {
+    const LONGEST: usize = 80;
+    let preferred = state.join(name);
+    if preferred.as_os_str().len() <= LONGEST {
+        return preferred;
+    }
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|directory| directory.is_absolute() && directory.is_dir())
+        .map(|directory| directory.join("mbx-build-server"))
+        .filter(|directory| directory.as_os_str().len() + name.len() < LONGEST);
+    match runtime {
+        Some(directory) if std::fs::create_dir_all(&directory).is_ok() => directory.join(name),
+        // Too long for ssh, which then says so in the transport log and the
+        // compilation runs here.
+        _ => preferred,
+    }
+}
+
+/// The last thing the transport said, for a message about why it failed.
+fn transport_said(state: &Path, slug: &str) -> String {
+    let said = std::fs::read(state.join("log").join(format!("{slug}.stderr"))).unwrap_or_default();
+    let tail = &said[said.len().saturating_sub(2048)..];
+    String::from_utf8_lossy(tail)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| format!(" (it said: {})", line.chars().take(200).collect::<String>()))
+        .unwrap_or_default()
+}
+
+enum Answer {
+    Accepted,
+    Busy,
+    Refused(String),
+}
+
+/// A running `mbx build-server` and the streams to it.
+struct Connection {
+    child: Child,
+    reader: BufReader<ChildStdout>,
+    writer: BufWriter<ChildStdin>,
+}
+
+impl Connection {
+    fn open(server: &str, slug: &str, slot: usize, state: &Path) -> Result<Self> {
+        std::fs::create_dir_all(state.join("log"))?;
+        let mut command = match std::env::var_os(COMMAND_ENV) {
+            Some(custom) => {
+                let mut command = Command::new("sh");
+                command
+                    .arg("-c")
+                    .arg(custom)
+                    .env("MBX_BUILD_SERVER_NAME", server);
+                command
+            }
+            None => {
+                let socket = control_socket(
+                    state,
+                    &format!(
+                        "s-{}-{}",
+                        &slug[slug.len() - 8..],
+                        slot / SESSIONS_PER_CONNECTION
+                    ),
+                );
+                let ssh = std::env::var(SSH_ENV).unwrap_or_default();
+                let mut ssh = ssh.split_whitespace();
+                let mut command = Command::new(ssh.next().unwrap_or("ssh"));
+                command
+                    .args(ssh)
+                    .args(["-T", "-o", "BatchMode=yes", "-o", "ControlMaster=auto"])
+                    .arg("-o")
+                    .arg(format!("ControlPath={}", socket.display()))
+                    .args(["-o", "ControlPersist=600", "-o", "ConnectTimeout=5"])
+                    .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"])
+                    .arg("--")
+                    .arg(server)
+                    // A command run over SSH gets a login-less PATH, which
+                    // rarely holds a user's own tools.
+                    .arg(
+                        "PATH=\"$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.cargo/bin:$PATH\" \
+                         exec mbx build-server",
+                    );
+                command
+            }
+        };
+        // Whatever the transport says goes to a file. Cargo reads this
+        // process's standard error as compiler output, and a connection that
+        // outlives this process must not hold that stream open.
+        let errors = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(state.join("log").join(format!("{slug}.stderr")))
+            .map_or_else(|_| Stdio::null(), Stdio::from);
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(errors)
+            .spawn()
+            .wrap_err("failed to start the connection")?;
+        let reader = BufReader::new(child.stdout.take().expect("stdout is piped"));
+        let writer = BufWriter::new(child.stdin.take().expect("stdin is piped"));
+        Ok(Self {
+            child,
+            reader,
+            writer,
+        })
+    }
+
+    fn propose(&mut self, offer: &Offer) -> Result<Answer> {
+        // Both at once: the answer to the offer is the only thing waited for.
+        write_message(
+            &mut self.writer,
+            &Message::Hello {
+                protocol: PROTOCOL,
+                version: env!("CARGO_PKG_VERSION").into(),
+            },
+            &[],
+        )?;
+        write_message(&mut self.writer, &Message::Offer(offer.clone()), &[])?;
+        let (Message::Hello { protocol, version }, _) = read_message(&mut self.reader)
+            .wrap_err("no answer; is mbx installed there and on the PATH of an SSH command?")?
+        else {
+            bail!("the server did not answer with a hello");
+        };
+        if protocol != PROTOCOL {
+            return Ok(Answer::Refused(format!(
+                "mbx {version} there speaks build-server protocol {protocol} and this mbx speaks {PROTOCOL}; install the same mbx on both"
+            )));
+        }
+        match read_message(&mut self.reader)?.0 {
+            Message::Accepted => Ok(Answer::Accepted),
+            Message::Busy => Ok(Answer::Busy),
+            Message::Refused { reason } => Ok(Answer::Refused(reason)),
+            _ => bail!("the server answered an offer with something else"),
+        }
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // Finished servers have already exited. Anything else is abandoned,
+        // and closing its input is what tells the server so.
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// What a compilation reads and writes, as the wrapper knows it.
+pub(crate) struct Request<'a> {
+    pub(crate) working_dir: &'a Path,
+    /// The files named on the command line.
+    pub(crate) required_inputs: &'a [PathBuf],
+    /// Every file the compiler is expected to write, dep-info included.
+    pub(crate) outputs: Vec<PathBuf>,
+    pub(crate) dep_info: &'a Path,
+    /// `OUT_DIR` is a snapshot the compiler must not write into.
+    pub(crate) read_only_out_dir: bool,
+    /// Whether artifact notifications may go to Cargo as they arrive.
+    pub(crate) forward: bool,
+}
+
+/// A compilation that ran on a server and whose outputs are now in place.
+pub(crate) struct Completed {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    /// CPU time of the compiler on the server.
+    pub(crate) cpu_ns: u64,
+}
+
+/// A compilation the server did not finish. It must now run here.
+pub(crate) struct Failure {
+    /// Cargo has been told this unit's metadata exists, and must not be told
+    /// a second time.
+    pub(crate) announced: bool,
+    pub(crate) error: eyre::Report,
+}
+
+/// A server holding capacity for one compilation.
+pub(crate) struct Accepted {
+    server: String,
+    connection: Connection,
+    _slot: fslock::LockFile,
+    offer: Offer,
+    state: PathBuf,
+    waited: Duration,
+    asking: Duration,
+}
+
+impl Accepted {
+    /// Send the compilation's inputs, run it, and put its outputs in place.
+    ///
+    /// `capture` is given the compiler's standard error as it arrives and
+    /// returns what it read; it decides what Cargo sees meanwhile.
+    pub(crate) fn run(
+        mut self,
+        request: &Request<'_>,
+        capture: &mut dyn FnMut(&mut dyn Read) -> std::io::Result<Vec<u8>>,
+    ) -> Result<Completed, Failure> {
+        let started = Instant::now();
+        let mut record = Record {
+            server: self.server.clone(),
+            crate_name: self.offer.crate_name.clone(),
+            waited_ms: millis(self.waited),
+            asking_ms: millis(self.asking),
+            ..Record::default()
+        };
+        let mut announced = false;
+        let outcome = self.exchange(request, capture, &mut announced, &mut record);
+        record.total_ms = millis(started.elapsed());
+        record.outcome = match &outcome {
+            Ok(_) => "remote".into(),
+            Err(error) => format!("{error:#}"),
+        };
+        record.append(&self.state);
+        outcome.map_err(|error| Failure { announced, error })
+    }
+
+    fn exchange(
+        &mut self,
+        request: &Request<'_>,
+        capture: &mut dyn FnMut(&mut dyn Read) -> std::io::Result<Vec<u8>>,
+        announced: &mut bool,
+        record: &mut Record,
+    ) -> Result<Completed> {
+        let planning = Instant::now();
+        let plan = plan(request, &self.offer)?;
+        record.plan_ms = millis(planning.elapsed());
+        record.inputs = plan.execute.files.len() as u64;
+        let Connection { reader, writer, .. } = &mut self.connection;
+
+        let sending = Instant::now();
+        let by_digest: HashMap<&str, &Path> = plan
+            .execute
+            .files
+            .iter()
+            .map(|file| (file.digest.hash.as_str(), file.path.as_path()))
+            .collect();
+        write_message(
+            writer,
+            &Message::Execute(Box::new(plan.execute.clone())),
+            &[],
+        )?;
+        let (Message::Missing { digests }, _) = read_message(reader)? else {
+            bail!("the server did not say which inputs it lacks");
+        };
+        for digest in digests {
+            let path = by_digest
+                .get(digest.hash.as_str())
+                .ok_or_else(|| eyre!("the server asked for an input that was not offered"))?;
+            let mut file = std::fs::File::open(path)?;
+            ensure!(
+                file.metadata()?.len() == digest.size,
+                "{} changed while it was being sent",
+                path.display()
+            );
+            record.sent += 1;
+            record.sent_bytes += digest.size;
+            write_message_from(
+                writer,
+                &Message::Blob {
+                    digest: digest.clone(),
+                },
+                &mut file,
+                digest.size,
+            )?;
+        }
+        record.send_ms = millis(sending.elapsed());
+
+        let outputs: HashSet<&Path> = request.outputs.iter().map(PathBuf::as_path).collect();
+        let mut diagnostics = Diagnostics {
+            reader,
+            outputs: &outputs,
+            pending: Vec::new(),
+            position: 0,
+            finished: None,
+            announced: false,
+            received_bytes: 0,
+        };
+        let stderr = capture(&mut diagnostics);
+        *announced = request.forward && diagnostics.announced;
+        record.received_bytes = diagnostics.received_bytes;
+        let stderr = stderr?;
+        let (finished, stdout) = diagnostics
+            .finished
+            .take()
+            .ok_or_else(|| eyre!("the connection closed before the compiler finished"))?;
+        record.server_receive_ms = finished.receive_ns / 1_000_000;
+        record.server_prepare_ms = finished.prepare_ns / 1_000_000;
+        record.compile_ms = finished.compile_ns / 1_000_000;
+        // A compiler error and a file this client failed to send look the
+        // same from here, so neither is reported: the compilation runs again
+        // locally and that run's diagnostics are the ones shown.
+        ensure!(
+            finished.code == Some(0),
+            "the compiler failed on the server ({})",
+            finished
+                .code
+                .map_or("killed by a signal".into(), |code| format!(
+                    "exit code {code}"
+                ))
+        );
+        reads_nothing_withheld(request.dep_info, &plan.withheld)?;
+        Ok(Completed {
+            stdout,
+            stderr,
+            cpu_ns: finished.cpu_ns,
+        })
+    }
+}
+
+/// The server's messages after the inputs are sent, read as the compiler's
+/// standard error. Output files are put in place as they arrive, which is
+/// before the announcement that follows each of them.
+struct Diagnostics<'a, R> {
+    reader: &'a mut R,
+    outputs: &'a HashSet<&'a Path>,
+    pending: Vec<u8>,
+    position: usize,
+    finished: Option<(Finished, Vec<u8>)>,
+    announced: bool,
+    received_bytes: u64,
+}
+
+impl<R: Read> Read for Diagnostics<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        while self.position == self.pending.len() {
+            if self.finished.is_some() {
+                return Ok(0);
+            }
+            let (message, length) = read_message(self.reader)?;
+            match message {
+                Message::Stderr => {
+                    self.pending = read_payload(self.reader, length)?;
+                    self.position = 0;
+                    if artifact_path(self.pending.trim_ascii_end()).is_some() {
+                        self.announced = true;
+                    }
+                }
+                Message::File { path, digest, mode } => {
+                    if !self.outputs.contains(path.as_path()) {
+                        return Err(std::io::Error::other(
+                            "the server sent a file this compilation does not write",
+                        ));
+                    }
+                    receive_output(self.reader, length, &path, &digest, mode)
+                        .map_err(std::io::Error::other)?;
+                    self.received_bytes += length;
+                }
+                Message::Exit(finished) => {
+                    let stdout = read_payload(self.reader, length)?;
+                    self.finished = Some((finished, stdout));
+                }
+                Message::Failed { reason } => {
+                    return Err(std::io::Error::other(format!(
+                        "the server reported: {reason}"
+                    )));
+                }
+                _ => return Err(std::io::Error::other("unexpected message from the server")),
+            }
+        }
+        let available = &self.pending[self.position..];
+        let count = available.len().min(buffer.len());
+        buffer[..count].copy_from_slice(&available[..count]);
+        self.position += count;
+        Ok(count)
+    }
+}
+
+/// Write an output beside its destination and move it into place, so a crate
+/// that Cargo starts on its announcement never reads part of it.
+fn receive_output(
+    reader: &mut impl Read,
+    length: u64,
+    path: &Path,
+    digest: &CacheDigest,
+    mode: u32,
+) -> Result<()> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| eyre!("output has no directory"))?;
+    std::fs::create_dir_all(directory)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    let mut hashing = Hashing {
+        sink: temporary.as_file_mut(),
+        hasher: blake3::Hasher::new(),
+    };
+    read_payload_into(reader, length, &mut hashing)?;
+    ensure!(
+        length == digest.size && hashing.hasher.finalize().to_hex().as_str() == digest.hash,
+        "{} arrived damaged",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    temporary.persist(path)?;
+    Ok(())
+}
+
+struct Hashing<'a> {
+    sink: &'a mut std::fs::File,
+    hasher: blake3::Hasher,
+}
+
+impl Write for Hashing<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.sink.write(bytes)?;
+        self.hasher.update(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sink.flush()
+    }
+}
+
+struct Plan {
+    execute: Execute,
+    /// Variables set here that the server's compiler does not see.
+    withheld: BTreeSet<String>,
+}
+
+/// Decide what a server needs to run this compilation as it would run here.
+fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
+    let working_dir = request.working_dir;
+    let absolute = |path: &Path| working_dir.join(path);
+    let toolchain = offer
+        .rustc
+        .parent()
+        .and_then(Path::parent)
+        .expect("a candidate's compiler is inside a toolchain");
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| eyre!("Cargo did not say where the package is"))?;
+    let source_root = source_root(&manifest_dir);
+    let out_dir = std::env::var_os("OUT_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_dir());
+    let searched = search_directories(&offer.arguments);
+    let outputs: HashSet<&Path> = request.outputs.iter().map(PathBuf::as_path).collect();
+
+    let mut inputs = Inputs::default();
+    inputs.tree(&source_root, true)?;
+    if let Some(out_dir) = &out_dir {
+        inputs.tree(out_dir, true)?;
+    }
+    let library = std::env::consts::DLL_EXTENSION;
+    for directory in &searched.dependencies {
+        // Every crate this build has compiled into the directory. A
+        // compilation reads those it depends on, directly or not, and the
+        // command line names only the direct ones.
+        inputs.listing(&absolute(directory), |path| {
+            path.extension()
+                .is_some_and(|extension| extension == "rmeta" || extension == library)
+        })?;
+    }
+    // A compiler reads the sources of the crates it depends on, to resolve
+    // code that their macros expand to, and what it writes differs when they
+    // are missing. Each dependency's dep-info, beside its metadata, lists them.
+    let mut beside: BTreeSet<PathBuf> = searched
+        .dependencies
+        .iter()
+        .map(|path| absolute(path))
+        .collect();
+    beside.extend(
+        request
+            .required_inputs
+            .iter()
+            .filter_map(|path| absolute(path).parent().map(Path::to_path_buf)),
+    );
+    for directory in &beside {
+        for source in dependency_sources(directory) {
+            if !source.starts_with(toolchain)
+                && !is_system(&source)
+                && let Ok(metadata) = std::fs::metadata(&source)
+                && metadata.is_file()
+            {
+                inputs.file(source, &metadata)?;
+            }
+        }
+    }
+    for directory in &searched.native {
+        let directory = absolute(directory);
+        // A system directory is the server's own. One of the build's holds
+        // libraries a build script made, which an rlib may bundle.
+        if !is_system(&directory) {
+            inputs.listing(&directory, |_| true)?;
+        }
+    }
+    for path in request.required_inputs {
+        let path = absolute(path);
+        if !path.starts_with(toolchain) {
+            let metadata = std::fs::metadata(&path)?;
+            inputs.file(path, &metadata)?;
+        }
+    }
+    for output in &outputs {
+        inputs.files.remove(*output);
+    }
+
+    let mut directories = BTreeSet::from([working_dir.to_path_buf()]);
+    directories.extend(searched.dependencies.iter().map(|path| absolute(path)));
+    directories.extend(searched.out_dir.iter().map(|path| absolute(path)));
+    directories.extend(out_dir.iter().cloned());
+    directories.extend(
+        request
+            .outputs
+            .iter()
+            .filter_map(|path| path.parent().map(Path::to_path_buf)),
+    );
+
+    // The sandbox replaces whole directories. Each is as narrow as what the
+    // compilation names: the source tree, and the directory of anything else.
+    let mut roots = BTreeSet::from([source_root.clone()]);
+    roots.extend(directories.iter().cloned());
+    roots.extend(
+        inputs
+            .files
+            .keys()
+            .filter_map(|path| path.parent().map(Path::to_path_buf)),
+    );
+    let all = roots.clone();
+    roots.retain(|root| {
+        !all.iter()
+            .any(|other| other != root && root.starts_with(other))
+    });
+    ensure!(
+        roots
+            .iter()
+            .all(|root| is_plain(root) && root.parent().is_some()),
+        "the compilation names a directory that cannot be recreated elsewhere"
+    );
+
+    let digests = digests(&inputs.files)?;
+    let files = inputs
+        .files
+        .iter()
+        .zip(digests)
+        .map(|((path, (_, executable)), digest)| InputFile {
+            path: path.clone(),
+            digest,
+            executable: *executable,
+        })
+        .collect();
+    let (environment, withheld) = environment();
+    let read_only = match &out_dir {
+        Some(out_dir) if request.read_only_out_dir => vec![out_dir.clone()],
+        _ => Vec::new(),
+    };
+    Ok(Plan {
+        execute: Execute {
+            working_dir: working_dir.to_path_buf(),
+            environment,
+            roots: roots.into_iter().collect(),
+            directories: directories.into_iter().collect(),
+            read_only,
+            files,
+            symlinks: inputs.symlinks.into_iter().collect(),
+            outputs: request.outputs.clone(),
+        },
+        withheld,
+    })
+}
+
+/// Whether the package being compiled is one Cargo downloaded: from a
+/// registry or a git repository.
+fn is_downloaded_package() -> bool {
+    let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from) else {
+        return false;
+    };
+    cargo_home().is_some_and(|home| {
+        manifest_dir.starts_with(home.join("registry/src"))
+            || manifest_dir.starts_with(home.join("git/checkouts"))
+    })
+}
+
+fn cargo_home() -> Option<PathBuf> {
+    std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".cargo")))
+}
+
+/// The source files named by the dep-info files directly in `directory`.
+fn dependency_sources(directory: &Path) -> BTreeSet<PathBuf> {
+    let mut sources = BTreeSet::new();
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return sources;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|extension| extension == "d")
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            sources.extend(dep_info_sources(&text));
+        }
+    }
+    sources
+}
+
+/// The prerequisites in a Makefile-style dep-info file. A space inside a
+/// path is written `\ `.
+pub(super) fn dep_info_sources(text: &str) -> BTreeSet<PathBuf> {
+    let mut sources = BTreeSet::new();
+    for line in text.lines().filter(|line| !line.starts_with('#')) {
+        let Some((_, prerequisites)) = line.split_once(": ") else {
+            continue;
+        };
+        let mut current = String::new();
+        let mut characters = prerequisites.chars().peekable();
+        while let Some(character) = characters.next() {
+            match character {
+                '\\' if characters.peek() == Some(&' ') => {
+                    current.push(' ');
+                    characters.next();
+                }
+                ' ' => {
+                    if !current.is_empty() {
+                        sources.insert(PathBuf::from(std::mem::take(&mut current)));
+                    }
+                }
+                other => current.push(other),
+            }
+        }
+        if !current.is_empty() {
+            sources.insert(PathBuf::from(current));
+        }
+    }
+    sources
+}
+
+/// The tree a package's sources may be read from: its repository when it is
+/// a git dependency, since crates there include files from beside
+/// themselves, and otherwise its own directory.
+fn source_root(manifest_dir: &Path) -> PathBuf {
+    if let Some(checkouts) = cargo_home().map(|home| home.join("git/checkouts"))
+        && let Ok(inside) = manifest_dir.strip_prefix(&checkouts)
+    {
+        // `<repository>-<hash>/<revision>/...`
+        let repository: PathBuf = inside.components().take(2).collect();
+        if repository.components().count() == 2 {
+            return checkouts.join(repository);
+        }
+    }
+    manifest_dir.to_path_buf()
+}
+
+#[derive(Default)]
+struct Searched {
+    dependencies: Vec<PathBuf>,
+    native: Vec<PathBuf>,
+    out_dir: Option<PathBuf>,
+}
+
+/// The directories a rustc command line searches and writes.
+fn search_directories(arguments: &[String]) -> Searched {
+    let mut searched = Searched::default();
+    let mut arguments = arguments.iter().map(String::as_str);
+    while let Some(argument) = arguments.next() {
+        let search = if argument == "-L" {
+            arguments.next()
+        } else if let Some(value) = argument.strip_prefix("-L") {
+            Some(value)
+        } else if argument == "--out-dir" {
+            searched.out_dir = arguments.next().map(PathBuf::from);
+            None
+        } else if let Some(value) = argument.strip_prefix("--out-dir=") {
+            searched.out_dir = Some(PathBuf::from(value));
+            None
+        } else {
+            None
+        };
+        match search.map(|value| value.split_once('=').unwrap_or(("all", value))) {
+            Some(("dependency" | "crate", path)) => searched.dependencies.push(path.into()),
+            Some(("all", path)) => {
+                searched.dependencies.push(path.into());
+                searched.native.push(path.into());
+            }
+            Some((_, path)) => searched.native.push(path.into()),
+            None => {}
+        }
+    }
+    searched
+}
+
+fn is_system(path: &Path) -> bool {
+    [
+        "/usr", "/lib", "/lib64", "/lib32", "/bin", "/sbin", "/etc", "/opt", "/nix",
+    ]
+    .iter()
+    .any(|system| path.starts_with(system))
+}
+
+/// `path` without `.` and `..`, resolved by name alone. Right wherever no
+/// directory on the way is a symbolic link, as in a package Cargo unpacked.
+pub(super) fn normalized(path: &Path) -> PathBuf {
+    let mut result = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                result.pop();
+            }
+            other => result.push(other),
+        }
+    }
+    result
+}
+
+fn is_plain(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+}
+
+/// The files and links a compilation may read, by path.
+#[derive(Default)]
+struct Inputs {
+    /// Size and whether the file is executable.
+    files: BTreeMap<PathBuf, (u64, bool)>,
+    symlinks: BTreeMap<PathBuf, PathBuf>,
+    bytes: u64,
+}
+
+impl Inputs {
+    fn file(&mut self, path: PathBuf, metadata: &std::fs::Metadata) -> Result<()> {
+        // `src/../README.md` is how rustc records an `include_str!` of a
+        // file beside `src`. The sandbox holds it where that leads.
+        let path = normalized(&path);
+        ensure!(is_plain(&path), "{} is not a plain path", path.display());
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let executable = false;
+        if self
+            .files
+            .insert(path, (metadata.len(), executable))
+            .is_none()
+        {
+            self.bytes += metadata.len();
+        }
+        ensure!(
+            self.files.len() <= MAX_INPUT_FILES && self.bytes <= MAX_INPUT_BYTES,
+            "the compilation may read too much to send"
+        );
+        Ok(())
+    }
+
+    /// Everything under `directory`, except version-control data, other
+    /// checkouts nested in it, and build output.
+    fn tree(&mut self, directory: &Path, top: bool) -> Result<()> {
+        if !top && (directory.join("CACHEDIR.TAG").exists() || directory.join(".git").exists()) {
+            return Ok(());
+        }
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                let skipped = entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| SKIPPED_DIRECTORIES.contains(&name));
+                if !skipped {
+                    self.tree(&path, false)?;
+                }
+            } else if kind.is_symlink() {
+                self.symlinks
+                    .insert(path.clone(), std::fs::read_link(&path)?);
+            } else if kind.is_file() {
+                self.file(path, &entry.metadata()?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The files directly in `directory` that `keep` accepts.
+    fn listing(&mut self, directory: &Path, keep: impl Fn(&Path) -> bool) -> Result<()> {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return Ok(());
+        };
+        for entry in entries {
+            let path = entry?.path();
+            // Followed: a search directory may hold links to the real files.
+            if keep(&path)
+                && let Ok(metadata) = std::fs::metadata(&path)
+                && metadata.is_file()
+            {
+                self.file(path, &metadata)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Content digests for these files, from the session's ledger where it has
+/// them, so a file is hashed once per build and not once per compilation.
+fn digests(files: &BTreeMap<PathBuf, (u64, bool)>) -> Result<Vec<CacheDigest>> {
+    let cache = crate::session::file_digest_cache();
+    let scope = FileDigestScope::Content;
+    let identities: Vec<Option<FileIdentity>> = files
+        .keys()
+        .map(|path| {
+            let metadata = std::fs::metadata(path).ok()?;
+            FileIdentity::for_digest_cache(path, &metadata)
+                .ok()
+                .flatten()
+        })
+        .collect();
+    let known: Vec<FileIdentity> = identities.iter().flatten().cloned().collect();
+    let mut resolved = cache.resolve(scope, &known).into_iter();
+    let mut learned = Vec::new();
+    let mut digests = Vec::with_capacity(files.len());
+    for (path, identity) in files.keys().zip(identities) {
+        let resolution = identity.as_ref().and_then(|_| resolved.next());
+        let digest = match resolution {
+            Some(FileDigestResolution::Digest(digest)) => digest,
+            _ => {
+                let FileDigestResolution::Digest(digest) = digest_file(scope, path)
+                    .wrap_err_with(|| format!("failed to read {}", path.display()))?
+                else {
+                    bail!("{} has no content digest", path.display());
+                };
+                if let Some(file) = identity {
+                    learned.push(RecordedFileDigest {
+                        file,
+                        digest: digest.clone(),
+                    });
+                }
+                digest
+            }
+        };
+        ensure!(
+            digest.algorithm == "blake3",
+            "{} was hashed with something other than BLAKE3",
+            path.display()
+        );
+        digests.push(digest);
+    }
+    cache.record(scope, learned);
+    Ok(digests)
+}
+
+/// The environment for the server's compiler, and the names left out of it.
+///
+/// Left out are variables about this machine and process, and ones that look
+/// like credentials. Leaving one out is safe because of
+/// [`reads_nothing_withheld`]: rustc records every variable a crate reads.
+fn environment() -> (Vec<(String, String)>, BTreeSet<String>) {
+    let mut sent = Vec::new();
+    let mut withheld = BTreeSet::new();
+    for (name, value) in std::env::vars_os() {
+        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
+            withheld.extend(name.to_str().map(str::to_owned));
+            continue;
+        };
+        if is_withheld(name) {
+            withheld.insert(name.to_owned());
+        } else {
+            sent.push((name.to_owned(), value.to_owned()));
+        }
+    }
+    (sent, withheld)
+}
+
+fn is_withheld(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    LOCAL_VARIABLES.contains(&name)
+        || name.starts_with("MBX_")
+        || [
+            "TOKEN",
+            "SECRET",
+            "PASSWORD",
+            "PASSWD",
+            "CREDENTIAL",
+            "API_KEY",
+            "PRIVATE_KEY",
+        ]
+        .iter()
+        .any(|mark| upper.contains(mark))
+        || upper.ends_with("_KEY")
+}
+
+/// Fail if the crate read a variable the server's compiler was not given.
+/// What it compiled then is not what this machine would have.
+fn reads_nothing_withheld(dep_info: &Path, withheld: &BTreeSet<String>) -> Result<()> {
+    let Ok(text) = std::fs::read_to_string(dep_info) else {
+        return Ok(());
+    };
+    for line in text.lines() {
+        if let Some(variable) = line.strip_prefix("# env-dep:") {
+            let name = variable.split_once('=').map_or(variable, |(name, _)| name);
+            ensure!(
+                !withheld.contains(name),
+                "the crate reads {name}, which is not sent to build servers"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether a note left at `path` still applies.
+fn hint_active(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.split_whitespace().next()?.parse::<u128>().ok())
+        .is_some_and(|until| now_ms() < until)
+}
+
+/// Leave a note at `path` for every build on this machine. Returns whether
+/// it was not already in force, which is when to say something about it.
+fn set_hint(path: &Path, lasts: Duration, reason: &str) -> bool {
+    let fresh = !hint_active(path);
+    let written = (|| -> std::io::Result<()> {
+        let directory = path.parent().expect("a hint has a directory");
+        std::fs::create_dir_all(directory)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        write!(temporary, "{} {reason}", now_ms() + lasts.as_millis())?;
+        temporary.persist(path)?;
+        Ok(())
+    })();
+    fresh && written.is_ok()
+}
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis())
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// One line of `build-server/client/log/compilations.jsonl`.
+#[derive(Serialize, Default)]
+struct Record {
+    time_ms: u64,
+    server: String,
+    crate_name: String,
+    /// `remote`, or why the compilation ran here after all.
+    outcome: String,
+    /// Waiting in the local queue before a server accepted.
+    waited_ms: u64,
+    asking_ms: u64,
+    plan_ms: u64,
+    send_ms: u64,
+    inputs: u64,
+    sent: u64,
+    sent_bytes: u64,
+    server_receive_ms: u64,
+    server_prepare_ms: u64,
+    compile_ms: u64,
+    received_bytes: u64,
+    total_ms: u64,
+}
+
+impl Record {
+    fn append(mut self, state: &Path) {
+        self.time_ms = u64::try_from(now_ms()).unwrap_or(u64::MAX);
+        let path = state.join("log").join("compilations.jsonl");
+        if std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > LOG_BYTES) {
+            let _ = std::fs::rename(&path, path.with_extension("jsonl.1"));
+        }
+        let Ok(mut line) = serde_json::to_vec(&self) else {
+            return;
+        };
+        line.push(b'\n');
+        // One write of one line, so concurrent compilations do not interleave.
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = file.write_all(&line);
+        }
+    }
+}

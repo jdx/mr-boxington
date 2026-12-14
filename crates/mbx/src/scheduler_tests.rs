@@ -5789,6 +5789,50 @@ fn a_compiler_beneath_a_permit_holder_does_not_ask_for_a_second_permit() {
 }
 
 #[test]
+fn a_request_that_would_wait_is_offered_elsewhere_and_leaves_the_queue_when_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    // With room here nothing is offered.
+    let mut offers = 0;
+    let admission = pool.admit_or_spill(&Demand::new("first", false), &mut |_| {
+        offers += 1;
+        Some(())
+    });
+    let Admission::Local(Some(held)) = admission else {
+        panic!("a request with room must run locally");
+    };
+    assert_eq!(offers, 0);
+    // With the only slot held, the next request is offered at once, and one
+    // that is taken holds nothing here.
+    let admission = pool.admit_or_spill(&Demand::new("second", false), &mut |_| Some("taken"));
+    assert!(matches!(admission, Admission::Spilled("taken")));
+    drop(held);
+    // It left no place in the queue behind: the slot it did not take is free
+    // for the next request immediately.
+    let admission = pool.admit_or_spill(&Demand::new("third", false), &mut |_| Some(()));
+    assert!(matches!(admission, Admission::Local(Some(_))));
+}
+
+#[test]
+fn a_request_nobody_takes_waits_for_a_local_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.admit(&Demand::new("first", false)).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+    });
+    let mut offers = 0;
+    let admission = pool.admit_or_spill(&Demand::new("second", false), &mut |_| {
+        offers += 1;
+        None::<()>
+    });
+    release.join().unwrap();
+    assert!(matches!(admission, Admission::Local(Some(_))));
+    assert!(offers >= 1, "a waiting request must be offered");
+}
+
+#[test]
 fn eight_machine_cpus_allow_two_four_cpu_domains() {
     let directory = tempfile::tempdir().unwrap();
     let mut a = pool_at(directory.path(), 8, 0);

@@ -258,6 +258,7 @@ pub struct CacheSession {
     incremental: bool,
     share_out_dir: bool,
     restore_hardlink: bool,
+    build_servers: Vec<String>,
     store_hardlink: bool,
     share_workspace_root: bool,
     cc_store_path_specific: bool,
@@ -429,6 +430,7 @@ impl CacheSession {
             incremental: config.incremental,
             share_out_dir: config.share_out_dir,
             restore_hardlink: config.restore_hardlink,
+            build_servers: config.build_servers.clone(),
             store_hardlink: config.store_hardlink_enabled(),
             share_workspace_root: config.share_workspace_root,
             cc_store_path_specific: config.cc_store_path_specific,
@@ -600,6 +602,12 @@ impl CacheSession {
         environment.insert(
             RESTORE_HARDLINK_ENV.into(),
             if self.restore_hardlink { "1" } else { "0" }.into(),
+        );
+        // Always stated, like the rest: a value removed here would still be
+        // inherited from the environment the build was started in.
+        environment.insert(
+            crate::build_server::SERVERS_ENV.into(),
+            self.build_servers.join(","),
         );
         environment.insert(
             STORE_HARDLINK_ENV.into(),

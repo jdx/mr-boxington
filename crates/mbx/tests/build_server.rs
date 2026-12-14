@@ -1,0 +1,215 @@
+//! A compilation offered to a build server runs there, and a server that
+//! cannot be used never fails a build.
+//!
+//! The "server" is this same mbx started as a local process with a cache
+//! directory of its own, which is everything a second machine would be except
+//! the network. The real transport is `ssh`, which these tests do not run.
+#![cfg(target_os = "linux")]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+mod support;
+
+/// bubblewrap needs unprivileged user namespaces, which some CI runners and
+/// containers do not allow. A server there declines every compilation, so
+/// there is nothing remote to test.
+fn sandbox_works() -> bool {
+    Command::new("bwrap")
+        .args(["--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev"])
+        .args(["--proc", "/proc", "true"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// An application with one dependency that sits where Cargo unpacks registry
+/// packages, because only downloaded packages are sent to a server. The
+/// dependency includes a file from beside `src`, as real crates do.
+fn fixture(root: &Path) -> PathBuf {
+    let dependency = root.join("cargo-home/registry/src/test-index/served-0.1.0");
+    std::fs::create_dir_all(dependency.join("src")).unwrap();
+    std::fs::write(
+        dependency.join("Cargo.toml"),
+        "[package]\nname='served'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    std::fs::write(dependency.join("README.md"), "from the server\n").unwrap();
+    std::fs::write(
+        dependency.join("src/lib.rs"),
+        "pub const README: &str = include_str!(\"../README.md\");\n\
+         pub fn answer() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    let application = root.join("app");
+    std::fs::create_dir_all(application.join("src")).unwrap();
+    std::fs::write(
+        application.join("Cargo.toml"),
+        format!(
+            "[package]\nname='app'\nversion='0.0.0'\nedition='2021'\n\n\
+             [dependencies]\nserved = {{ path = {:?} }}\n",
+            dependency
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        application.join("src/main.rs"),
+        "fn main() { print!(\"{} {}\", served::answer(), served::README); }\n",
+    )
+    .unwrap();
+    application
+}
+
+fn mbx(root: &Path, application: &Path, server_command: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mbx"));
+    command.env_clear();
+    for name in ["PATH", "HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "TMPDIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    support::isolate_host(&mut command);
+    command
+        .current_dir(application)
+        // After `isolate_host`, which points this at the real one.
+        .env("CARGO_HOME", root.join("cargo-home"))
+        .env("MBX_CACHE_DIR", root.join("cache"))
+        .env("MBX_LINKER", "system")
+        .env("MBX_SUMMARY", "off")
+        .env("MBX_BUILD_SERVERS", "test-server")
+        .env("MBX_BUILD_SERVER_COMMAND", server_command)
+        // Deterministic: the dependency is offered whether or not this
+        // machine happens to have a free slot.
+        .env("MBX_BUILD_SERVER_OFFER", "first");
+    command
+}
+
+/// What the client recorded about compilations it sent to a server.
+fn sent(root: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(root.join("cache/build-server/client/log/compilations.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_dependency_compiles_on_a_build_server_and_the_build_uses_its_output() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let application = fixture(&root);
+    // A machine of its own as far as mbx can tell: nothing of the client's
+    // environment, and its own cache directory.
+    let server = format!(
+        "env -i HOME='{}' PATH='{}' MBX_CACHE_DIR='{}' '{}' build-server",
+        root.join("server-home").display(),
+        std::env::var("PATH").unwrap(),
+        root.join("server-cache").display(),
+        env!("CARGO_BIN_EXE_mbx"),
+    );
+    // Release, because a path dependency is compiled incrementally in the
+    // development profile and incremental compilations stay local.
+    let build = mbx(&root, &application, &server)
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let records = sent(&root);
+    let served: Vec<_> = records
+        .iter()
+        .filter(|record| record["crate_name"] == "served")
+        .collect();
+    assert_eq!(served.len(), 1, "{records:?}");
+    assert_eq!(served[0]["outcome"], "remote", "{records:?}");
+    assert!(served[0]["sent"].as_u64().unwrap() >= 3, "{records:?}");
+    // The binary was linked here against what the server compiled, including
+    // the file the dependency includes from outside `src`.
+    let run = mbx(&root, &application, &server)
+        .args(["run", "--release", "--quiet"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "42 from the server\n",
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    // Nothing of the compilation is left on the server but the inputs it
+    // keeps for the next one.
+    let sandboxes = std::fs::read_dir(root.join("server-cache/build-server/work"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(sandboxes, 0);
+}
+
+#[test]
+fn a_server_that_cannot_be_reached_is_reported_once_and_the_build_succeeds() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let application = fixture(&root);
+    let build = mbx(&root, &application, "exit 7")
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert!(build.status.success(), "{stderr}");
+    assert_eq!(
+        stderr
+            .matches("build server test-server could not be used")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(sent(&root).is_empty());
+    let run = mbx(&root, &application, "exit 7")
+        .args(["run", "--release", "--quiet"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "42 from the server\n");
+}
+
+#[test]
+fn a_server_that_fails_after_accepting_leaves_the_compilation_to_this_machine() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let application = fixture(&root);
+    // The server accepts and then cannot receive anything: the directory it
+    // keeps received inputs in is a file.
+    std::fs::create_dir_all(root.join("server-cache/build-server")).unwrap();
+    std::fs::write(root.join("server-cache/build-server/inputs"), "").unwrap();
+    let server = format!(
+        "env -i HOME='{}' PATH='{}' MBX_CACHE_DIR='{}' '{}' build-server",
+        root.join("server-home").display(),
+        std::env::var("PATH").unwrap(),
+        root.join("server-cache").display(),
+        env!("CARGO_BIN_EXE_mbx"),
+    );
+    let build = mbx(&root, &application, &server)
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let records = sent(&root);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_ne!(records[0]["outcome"], "remote", "{records:?}");
+    let run = mbx(&root, &application, &server)
+        .args(["run", "--release", "--quiet"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "42 from the server\n");
+}

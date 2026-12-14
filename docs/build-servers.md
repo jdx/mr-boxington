@@ -1,0 +1,82 @@
+# Build servers
+
+A build server is another machine of yours that compiles for this one when
+this one is full. It is for a machine that runs many builds at once, such as
+several agent sessions or worktrees building at the same time, with a second
+machine on the same network that has cores to spare.
+
+A compilation is sent only when it would otherwise wait for a
+[scheduler](/scheduling) slot here, and only if the server has a slot free at
+that moment. A build on a machine with room never uses a server, and a single
+build does not get faster: Cargo starts no more compilations than before. What
+changes is that compilations queued behind other builds stop waiting.
+
+```toml
+# ~/.config/mbx/config.toml on the machine you build on
+build_servers = ["buildbox"]
+```
+
+Each entry is an SSH destination. Servers are asked in the order listed.
+
+## Setting up a server
+
+The server needs no configuration and runs no daemon. mbx on the building
+machine runs `ssh <server> mbx build-server` for each compilation it sends.
+The server must:
+
+- run Linux on the same CPU architecture as the building machine;
+- accept the building machine's SSH key without a prompt
+  (`ssh -o BatchMode=yes <server> true` must succeed);
+- have the same version of `mbx` on the `PATH` of an SSH command. mbx looks
+  in `~/.local/share/mise/shims`, `~/.local/bin` and `~/.cargo/bin` as well;
+- have [bubblewrap](https://github.com/containers/bubblewrap) installed
+  (`bwrap`), and allow it to create unprivileged user namespaces;
+- have the same Rust toolchain installed with rustup: the same release and
+  commit, with the `rust-src` component if the building machine's toolchain
+  has it. The toolchain's name and location on the server do not matter.
+
+The server may run builds of its own. Each compilation it accepts takes a slot
+from its own scheduler, exactly like a compilation started there.
+
+## What is sent
+
+Library crates Cargo downloaded, from a registry or a git repository, that
+compile without incremental state. In practice that is a project's
+dependencies, in every profile. A workspace's own crates, binaries, tests,
+proc macros, build scripts and Clippy runs compile on the building machine.
+
+For each compilation mbx sends the package's sources, the metadata of the
+crates it depends on and their sources, and the output of its build script.
+Files are sent by content, each of them once, and the server keeps them for
+fourteen days after their last use in `build-server/inputs` under its cache
+directory. The compiler runs in a sandbox that holds only those files, at the
+same paths they have on the building machine, so it writes what a local
+compilation would have written and the result is cached as usual.
+
+Environment variables are sent, except ones that describe the building
+machine or its session and ones whose names look like credentials (`TOKEN`,
+`SECRET`, `PASSWORD`, `_KEY`, …). A crate that reads one of those at compile
+time is compiled on the building machine instead.
+
+## When a server cannot be used
+
+A server can never fail a build. If it is unreachable, has no free slot, lacks
+the toolchain, or the compilation fails there for any reason, the compilation
+runs on the building machine as if no server were configured. mbx warns once
+when a server cannot be reached or refuses a toolchain, and then leaves it
+alone for a while: a minute when unreachable, ten minutes for a toolchain it
+does not have.
+
+`build-server/client/log/` under the cache directory of the building machine
+records what happened: `compilations.jsonl` has one line per compilation a
+server accepted, with where the time went or why it ran locally after all,
+and `<server>.stderr` has whatever `ssh` printed.
+
+## Limits
+
+- The scheduler must be enabled on the building machine, which it is by
+  default.
+- Linux servers only. The building machine must also be Linux for now, since
+  proc macros a compilation loads must run on the server.
+- With Cargo older than 1.100 every compilation lists the sources of every
+  crate the build has compiled so far, and large builds may send little.

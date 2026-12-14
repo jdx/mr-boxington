@@ -219,6 +219,11 @@ const POLL_INITIAL: Duration = Duration::from_millis(2);
 /// What that aggregate wait is, then, is capacity that genuinely was not
 /// free. No mechanism for noticing sooner can return it.
 const POLL_MAX: Duration = Duration::from_millis(25);
+/// First delay before a queued request is offered to its spill target again.
+const SPILL_RETRY_INITIAL: Duration = Duration::from_millis(250);
+/// Longest delay between such offers. An offer costs a round trip to another
+/// machine, so a request that keeps being declined asks less and less often.
+const SPILL_RETRY_MAX: Duration = Duration::from_secs(2);
 /// How recently the stamp must have been touched to hold low priority back.
 const PRIORITY_WAIT_FRESHNESS: Duration = Duration::from_secs(2);
 /// How often one waiter refreshes that stamp, well inside its freshness.
@@ -508,6 +513,14 @@ impl Permit {
             command.env(SCHED_PERMIT_HELD_ENV, build);
         }
     }
+}
+
+/// Where a request that could also run elsewhere ended up.
+pub(crate) enum Admission<S> {
+    /// It runs here. `None` is the unscheduled case of [`Pool::admit`].
+    Local(Option<Permit>),
+    /// The caller's spill target took it, and it holds no local capacity.
+    Spilled(S),
 }
 
 impl Drop for Permit {
@@ -2555,8 +2568,46 @@ impl Pool {
         Some(permit)
     }
 
+    /// [`Pool::admit`] for work that another machine could run instead.
+    ///
+    /// `spill` is asked only once the request would have to wait here: first
+    /// at that moment, then at growing intervals while it stays queued. It is
+    /// given how long the request has waited. Returning a value takes the
+    /// request out of the local queue, so the work it stands for must then run
+    /// without a permit from this pool. The request keeps its place in the
+    /// queue while `spill` is asked, which is why `spill` should answer
+    /// quickly and do the work itself only after this returns.
+    pub(crate) fn admit_or_spill<S>(
+        &self,
+        demand: &Demand,
+        spill: &mut dyn FnMut(Duration) -> Option<S>,
+    ) -> Admission<S> {
+        let held = std::env::var(SCHED_PERMIT_HELD_ENV).ok();
+        match self.admit_spilling(demand, held.as_deref(), Some(spill)) {
+            Admission::Local(Some(mut permit)) => {
+                if self.export_permit_marker {
+                    permit.held_for_build = self.build.as_ref().map(|(build, _)| build.clone());
+                }
+                Admission::Local(Some(permit))
+            }
+            other => other,
+        }
+    }
+
     /// `held` is the build an enclosing compiler says it holds a permit for.
     fn admit_unless_held(&self, demand: &Demand, held: Option<&str>) -> Option<Permit> {
+        match self.admit_spilling::<std::convert::Infallible>(demand, held, None) {
+            Admission::Local(permit) => permit,
+            Admission::Spilled(never) => match never {},
+        }
+    }
+
+    fn admit_spilling<S>(
+        &self,
+        demand: &Demand,
+        held: Option<&str>,
+        mut spill: Option<&mut dyn FnMut(Duration) -> Option<S>>,
+    ) -> Admission<S> {
         if let Some((build, _)) = &self.build
             && held == Some(build.as_str())
         {
@@ -2564,7 +2615,7 @@ impl Pool {
                 "an enclosing compiler already holds this build's permit; not asking for another ({})",
                 demand.name
             );
-            return None;
+            return Admission::Local(None);
         }
         let _phase = crate::phase_timing::phase("permit_wait");
         demand.observation.set(None);
@@ -2576,6 +2627,8 @@ impl Pool {
         let mut ledger_cache = None;
         let mut warned_of_reservation = false;
         let mut held_since: Option<Instant> = None;
+        let mut spill_delay = SPILL_RETRY_INITIAL;
+        let mut next_spill: Option<Instant> = None;
         loop {
             // Polls run every 2 to 25 ms. Reuse the plan until history reloads;
             // its calibration features remain paired with the cached charge.
@@ -2605,12 +2658,28 @@ impl Pool {
                         wait_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
                         started: Instant::now(),
                     }));
-                    return Some(permit);
+                    return Admission::Local(Some(permit));
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if let Some(spill) = spill.as_mut()
+                        && next_spill.is_none_or(|at| Instant::now() >= at)
+                    {
+                        if let Some(spilled) = spill(started.elapsed()) {
+                            // Out of the queue before the work starts
+                            // elsewhere: a waiter that will never take a slot
+                            // here must not keep younger requests behind it.
+                            let mut events = Vec::new();
+                            self.dequeue(&mut state.queued, "spilled", &mut events);
+                            self.write_decisions(events);
+                            return Admission::Spilled(spilled);
+                        }
+                        next_spill = Some(Instant::now() + spill_delay);
+                        spill_delay = (spill_delay * 2).min(SPILL_RETRY_MAX);
+                    }
+                }
                 Err(error) => {
                     debug!("compiling without a machine-wide permit: {error:#}");
-                    return None;
+                    return Admission::Local(None);
                 }
             }
             // Refreshed well inside the freshness window rather than on every

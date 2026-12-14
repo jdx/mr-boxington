@@ -46,6 +46,20 @@ Cache executions of build scripts using Cargo's freshness inputs.
 
 This may also be set in workspace `.mbx.toml`; the environment variable wins.
 
+### `build_servers`
+
+- **Type:** `option<list<string>>`
+- **Optional:** true
+- **Set with:** `MBX_BUILD_SERVERS`
+
+Machines that compile for this one when all of its own slots are taken.
+
+Each entry is an SSH destination, as in `["buildbox", "me@10.0.0.2"]`. None by default. A compilation that would have to wait for a scheduler slot here is offered to each server in order, and runs on the first with a slot free there; otherwise it waits here as before. A build on a machine with free slots never uses a server.
+
+mbx runs `ssh <server> mbx build-server` and sends the files the compilation reads, each of them once. The server must accept this machine's SSH key without a prompt, have `mbx` on the `PATH` of an SSH command, have `bwrap` (bubblewrap) installed, run Linux on the same CPU architecture, and have the same Rust toolchain installed with rustup. This machine must run Linux too. A server that is unreachable, busy, or lacks the toolchain is skipped and the compilation runs here, so a server can never fail a build.
+
+Only library crates that Cargo downloaded, from a registry or a git repository, are sent: a project's dependencies, in any profile. The workspace's own crates, binaries, tests, proc macros, build scripts, and Clippy runs compile here. The scheduler must be enabled (`scheduler.enabled`).
+
 ### `bypass_log`
 
 - **Type:** `option<path>`

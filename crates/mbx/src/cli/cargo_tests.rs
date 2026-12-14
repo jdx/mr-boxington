@@ -489,6 +489,7 @@ pub(super) fn managed_target_config(root: &Path) -> Config {
         compiler_warm: None,
         share_out_dir: false,
         restore_hardlink: true,
+        build_servers: Vec::new(),
         store_hardlink: None,
         share_workspace_root: false,
         build_script_execution: false,
