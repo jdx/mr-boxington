@@ -72,38 +72,61 @@ steps:
   - uses: jdx/mr-boxington-action@v1
   - uses: actions/cache/restore@v6
     id: baseline
-    if: github.event_name == 'pull_request'
     with:
       path: ${{ runner.temp }}/mbx-sessions
-      key: mbx-sessions-${{ runner.os }}-${{ github.run_id }}
-      restore-keys: mbx-sessions-${{ runner.os }}-
+      key: mbx-sessions-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
+      restore-keys: mbx-sessions-${{ runner.os }}-${{ github.job }}-
   - run: mbx test --workspace
   - run: mbx explain --last --against "$RUNNER_TEMP/mbx-sessions"
-    if: always() && steps.baseline.outputs.cache-matched-key != ''
-  - run: cp -R "$(mbx cache dir)/sessions/v1" "$RUNNER_TEMP/mbx-sessions"
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      always() && github.event_name == 'pull_request' &&
+      steps.baseline.outputs.cache-matched-key != ''
+  - name: Add this build's sessions to the baseline
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    shell: bash
+    run: |
+      mkdir -p "$RUNNER_TEMP/mbx-sessions"
+      cp "$(mbx cache dir)"/sessions/v1/*.jsonl "$RUNNER_TEMP/mbx-sessions/"
+      # Keep the newest 64 builds; session IDs sort in the order builds ran.
+      ls "$RUNNER_TEMP/mbx-sessions"/*.jsonl | sort -r | tail -n +65 |
+        while read -r file; do rm -f "$file"; done
   - uses: actions/cache/save@v6
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     continue-on-error: true
     with:
       path: ${{ runner.temp }}/mbx-sessions
-      key: mbx-sessions-${{ runner.os }}-${{ github.sha }}
+      key: mbx-sessions-${{ runner.os }}-${{ github.job }}-${{ github.sha }}
 ```
 
 Pull requests can restore cache entries saved on the default branch. A cache
-entry matches only a step that lists the same path, so both steps use
+entry matches only a step that lists the same path, so every step uses
 `mbx-sessions`. The restore key matches no saved entry, so the prefix picks the
-newest one, and the
-explain step compares each crate with what the newest saved push to `main`
-recorded for it: a changed toolchain, flag, feature, environment variable,
-source file, or dependency artifact. Workspace crates that CI compiles with
-[shared incremental state](/incremental) skip the lookup by design and are not
-listed. The step only reads; it never fails the job for a miss. Each commit saves under its own key. Rerunning a job for a
-commit that already saved leaves that entry alone, and `continue-on-error`
-keeps the refused save from failing the rerun. An older commit's rerun saves
-only when its first run did not, which is the one way it can become the newest
-entry. See [Compare with another build](/cache-results#compare-builds)
-for the report.
+newest one, and the explain step compares each crate with the newest recording
+of it in the default branch's saved builds: a changed toolchain, flag, feature,
+environment variable, source file, or dependency artifact. Workspace crates
+that CI compiles with [shared incremental state](/incremental) skip the lookup
+by design and are not listed. The step only reads; it never fails the job for a
+miss. See [Compare with another build](/cache-results#compare-builds) for the
+report.
+
+On the default branch, the job restores the previous entry and adds its own
+builds before saving. A crate that Cargo reused from a restored target
+directory has no compilation in the new build, and the older builds still
+record it. The last command keeps the newest 64 builds.
+
+Each commit saves under its own key. Rerunning a job for a commit that already
+saved leaves that entry alone, and `continue-on-error` keeps the refused save
+from failing the rerun. An older commit's rerun saves only when its first run
+did not, which is the one way it can become the newest entry.
+
+The key names the OS and the job. In a matrix whose variants share both, such
+as two toolchains on one OS, add the matrix values to the `key` and
+`restore-keys` of both cache steps. Otherwise the variants share one baseline,
+and a pull request is compared with another variant's build:
+
+```yaml
+restore-keys: mbx-sessions-${{ runner.os }}-${{ github.job }}-${{ matrix.toolchain }}-
+```
 
 ## GitHub Actions cache
 
