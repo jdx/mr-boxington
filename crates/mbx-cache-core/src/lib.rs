@@ -880,6 +880,19 @@ impl std::fmt::Display for TransientRequest {
 
 impl std::error::Error for TransientRequest {}
 
+/// How long the remote asked to be left alone before a failed request is
+/// tried again, from a `Retry-After` header on a throttled or unavailable S3
+/// response.
+pub(crate) fn requested_retry_wait(error: &eyre::Report) -> Option<Duration> {
+    match error.downcast_ref::<TransientRequest>() {
+        Some(TransientRequest::S3 {
+            retry_after: Some(retry_after),
+            ..
+        }) => Some(*retry_after),
+        _ => None,
+    }
+}
+
 /// Whether a remote write failed because a concurrent conditional write to the
 /// same key won the race. It is retried like any transient failure, but says
 /// nothing about the remote's health.
@@ -933,12 +946,9 @@ where
                 let Some(delay) = delays.next() else {
                     return Err(error);
                 };
-                let delay = match error.downcast_ref::<TransientRequest>() {
-                    Some(TransientRequest::S3 {
-                        retry_after: Some(retry_after),
-                        ..
-                    }) => delay.max(*retry_after),
-                    _ => delay,
+                let delay = match requested_retry_wait(&error) {
+                    Some(retry_after) => delay.max(retry_after),
+                    None => delay,
                 };
                 warn!(
                     "HTTP {verb} {url} attempt {attempt} failed after {:?} (transient): {error}; retrying in {delay:?}",

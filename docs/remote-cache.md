@@ -425,23 +425,27 @@ a slow link keeps going while the server accepts data, and fails only after that
 long without it accepting more or answering.
 
 The download deadline applies per object. `MBX_HTTP_READ_STALL_BUDGET` limits
-the cumulative time spent on failed reads in a session. Once that budget is
-exhausted, mbx stops remote reads and compiles locally. Successful reads do not
-count against the budget, even when slow. Set it to `0` to disable this
-session-wide limit while retaining the per-download deadline. The budget
-applies to cache servers and `s3://` remotes alike.
+the cumulative time spent on failed blob downloads in a session, whatever made
+them fail. Once that budget is exhausted, mbx stops downloading blobs and
+compiles locally. Lookups of action results and task manifests are small and
+are not covered: they go on until the remote is found unreachable. Successful
+downloads do not count against the budget, even when slow. Set it to `0` to
+disable this session-wide limit while retaining the per-download deadline. The
+budget applies to cache servers and `s3://` remotes alike.
 
 Uploads have a matching limit, `MBX_HTTP_WRITE_STALL_BUDGET` (30 seconds by
-default). Each failed transient attempt (a timeout, a refused connection, or a
-5xx response) counts against it, including the attempts of uploads already in
-flight. Once it is spent, mbx stops uploading and finishes the build without the
-remote, so a server that is down costs about one timeout instead of one per
-uploaded object. Rejections such as a 4xx response do not count. Set it to `0`
-to keep uploading however long failures take. Like the read budget, it applies
-to cache servers and `s3://` remotes alike. With an `s3://` remote, a `503
-SlowDown` answer counts too, so a bucket that throttles every upload for long
-enough stops them for the rest of the build. Raise the budget or set it to `0`
-if a throttled bucket should keep getting retries.
+default). Each failed transient attempt (a timeout, a refused connection, a 5xx
+response, or a `408` or `429`) counts against it, including the attempts of
+uploads already in flight. Once it is spent, mbx stops uploading and finishes
+the build without the remote, so a server that is down costs about one timeout
+instead of one per uploaded object. Other 4xx rejections do not count, and
+neither does an `s3://` remote's `409` for two writers racing on one key. Set it
+to `0` to keep uploading however long failures take. Like the read budget, it
+applies to cache servers and `s3://` remotes alike. With an `s3://` remote, a
+`503 SlowDown` answer counts too, and so does any wait the store asks for in
+`Retry-After` before the next attempt, so a bucket that throttles every upload
+for long enough stops them for the rest of the build. Raise the budget or set
+it to `0` if a throttled bucket should keep getting retries.
 
 ### An unreachable remote
 

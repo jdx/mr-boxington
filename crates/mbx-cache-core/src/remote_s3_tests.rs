@@ -1844,3 +1844,40 @@ async fn conflicting_writes_do_not_spend_the_upload_stall_budget() {
     conflict.assert_async().await;
     stored.assert_async().await;
 }
+
+#[tokio::test]
+async fn a_requested_wait_longer_than_the_upload_budget_spends_it_at_once() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"throttled upload");
+    // The retry loop honours `Retry-After`, so without charging the wait a
+    // store asking for an hour would hold the build open for that hour on
+    // every upload, however little the failed attempts themselves took.
+    let request = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(503)
+        .with_header("retry-after", "3600")
+        .with_body(s3_error_body("SlowDown"))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store_with(&server, Duration::from_secs(1), 3);
+    store.set_write_stall_budget(Duration::from_secs(30));
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        store.put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(b"throttled upload".to_vec()),
+        }),
+    )
+    .await
+    .expect("the upload gives up instead of sleeping out the requested wait")
+    .expect_err("the upload is abandoned");
+
+    assert!(
+        error.to_string().contains("uploads were abandoned"),
+        "{error}"
+    );
+    assert!(store.writes_abandoned());
+    request.assert_async().await;
+}
