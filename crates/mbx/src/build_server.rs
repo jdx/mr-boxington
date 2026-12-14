@@ -20,7 +20,7 @@ use mbx_cache_core::CacheDigest;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -313,6 +313,13 @@ struct WatchState {
     /// How far each sign of life moves the deadline on. Zero when the
     /// deadline is for something as a whole and does not move.
     sliding_ms: AtomicU64,
+    /// Whether starting to wait counts as a sign of life, so that the limit
+    /// is on each wait and not on the time between them.
+    each_wait: AtomicBool,
+    /// A wait ran out. The connection is given up, and nothing waits on it
+    /// again: not another thread with something to write, and not a buffer
+    /// being flushed as it is dropped.
+    gave_up: AtomicBool,
 }
 
 impl Watch {
@@ -321,6 +328,8 @@ impl Watch {
             opened: Instant::now(),
             deadline_ms: AtomicU64::new(u64::MAX),
             sliding_ms: AtomicU64::new(0),
+            each_wait: AtomicBool::new(false),
+            gave_up: AtomicBool::new(false),
         }))
     }
 
@@ -331,6 +340,7 @@ impl Watch {
     fn set(&self, deadline_ms: u64, sliding_ms: u64) {
         self.0.deadline_ms.store(deadline_ms, Ordering::Relaxed);
         self.0.sliding_ms.store(sliding_ms, Ordering::Relaxed);
+        self.0.each_wait.store(false, Ordering::Relaxed);
     }
 
     /// Everything from now must be done within `total`.
@@ -344,7 +354,17 @@ impl Watch {
         self.set(self.now_ms().saturating_add(millis(limit)), millis(limit));
     }
 
+    /// From now, each wait may take `limit`, however long it has been since
+    /// the last one. For a stream this side writes when it has something to
+    /// say: the limit is on the other side taking it, not on how often that is.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn each_wait_within(&self, limit: Duration) {
+        self.set(u64::MAX, millis(limit));
+        self.0.each_wait.store(true, Ordering::Relaxed);
+    }
+
     /// This side is the one taking its time.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn unlimited(&self) {
         self.set(u64::MAX, 0);
     }
@@ -366,21 +386,32 @@ impl Watch {
     }
 
     pub(crate) fn expired(&self) -> bool {
-        self.remaining().is_some_and(|left| left.is_zero())
+        self.0.gave_up.load(Ordering::Relaxed)
+            || self.remaining().is_some_and(|left| left.is_zero())
     }
 
     /// Wait until `stream` can be read or written, or fail once the limit
     /// has passed.
     #[cfg(unix)]
     fn wait(&self, stream: std::os::fd::RawFd, events: libc::c_short) -> std::io::Result<()> {
+        let late = || {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the other side did not answer in the time allowed",
+            )
+        };
+        if self.0.gave_up.load(Ordering::Relaxed) {
+            return Err(late());
+        }
+        if self.0.each_wait.load(Ordering::Relaxed) {
+            self.heard();
+        }
         loop {
             let timeout = match self.remaining() {
                 None => -1,
                 Some(left) if left.is_zero() => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "nothing arrived in the time allowed",
-                    ));
+                    self.0.gave_up.store(true, Ordering::Relaxed);
+                    return Err(late());
                 }
                 Some(left) => i32::try_from(left.as_millis()).unwrap_or(i32::MAX).max(1),
             };

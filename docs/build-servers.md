@@ -52,7 +52,8 @@ depends on, directly or through another crate, is not a downloaded crate
 itself: one replaced with a local path by `[patch]`, for example. The
 compiler reads the sources of the crates it depends on, and mbx sends source
 files only from packages Cargo downloaded and from what their build scripts
-generated.
+generated. A source file that is a symbolic link out of those keeps the
+compilation on the building machine too.
 
 For each compilation mbx sends the package's sources, the metadata of the
 crates it depends on and their sources, and the output of its build script.
@@ -88,7 +89,8 @@ files, setting up or compiling says so every few seconds.
 
 The same holds the other way. A server gives up the slot it holds for a
 building machine that sends nothing for a minute before the compiler starts,
-and removes what it had half received. A building machine that is still
+or that takes nothing the server sends for a minute at any time, and removes
+what it had half received. A building machine that is still
 listing a compilation's inputs says so every few seconds.
 
 `build-server/client/log/` under the cache directory of the building machine

@@ -367,6 +367,8 @@ fn a_crate_that_depends_on_one_cargo_did_not_download_compiles_here() {
         .arg(root.join("server-cache"))
         .output()
         .unwrap();
+    // 1 is "searched and found nothing"; anything else did not search.
+    assert_eq!(held.status.code(), Some(1), "{held:?}");
     assert!(held.stdout.is_empty(), "{held:?}");
 }
 

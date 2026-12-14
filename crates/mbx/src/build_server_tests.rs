@@ -185,6 +185,8 @@ fn described(lines: &str) -> client::Described {
         .unwrap()
 }
 
+// Paths as a build server's client has them.
+#[cfg(unix)]
 #[test]
 fn a_crate_counts_as_downloaded_only_when_all_it_was_compiled_from_is() {
     let downloaded = [
@@ -236,6 +238,96 @@ fn a_crate_counts_as_downloaded_only_when_all_it_was_compiled_from_is() {
     assert!(!described("").is_downloaded(&downloaded));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_source_that_a_link_leads_out_of_its_package_is_not_inside_it() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let package = root.join("registry/src/index/served-1.0.0");
+    std::fs::create_dir_all(package.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("project/private")).unwrap();
+    std::fs::write(package.join("src/lib.rs"), "").unwrap();
+    std::fs::write(package.join("README.md"), "").unwrap();
+    std::fs::write(root.join("project/secret.rs"), "").unwrap();
+    std::fs::write(root.join("project/private/part.rs"), "").unwrap();
+    // A link that stays in the package, as a crate in a git repository has
+    // to a file its workspace shares.
+    symlink("../README.md", package.join("src/README.md")).unwrap();
+    // A file that is a link out, and a directory that is one.
+    symlink(
+        root.join("project/secret.rs"),
+        package.join("src/secret.rs"),
+    )
+    .unwrap();
+    symlink(root.join("project/private"), package.join("src/private")).unwrap();
+    // The registry itself reached through a link, as a relocated Cargo home is.
+    symlink(root.join("registry"), root.join("linked-registry")).unwrap();
+
+    let roots = [root.join("registry/src")];
+    let mut resolved = client::Resolved::default();
+    assert!(resolved.is_inside(&package.join("src/lib.rs"), &roots));
+    assert!(resolved.is_inside(&package.join("src/README.md"), &roots));
+    assert!(!resolved.is_inside(&package.join("src/secret.rs"), &roots));
+    assert!(!resolved.is_inside(&package.join("src/private/part.rs"), &roots));
+    assert!(!resolved.is_inside(&package.join("src/missing.rs"), &roots));
+    let linked = [root.join("linked-registry/src")];
+    assert!(resolved.is_inside(
+        &root.join("linked-registry/src/index/served-1.0.0/src/lib.rs"),
+        &linked
+    ));
+}
+
+#[test]
+fn a_search_directory_with_no_kind_holds_native_libraries() {
+    let arguments: Vec<String> = [
+        "-L",
+        "dependency=/t/deps",
+        "-L/t/plain",
+        "-L",
+        "all=/t/all",
+        "-Lnative=/t/native",
+        "--out-dir",
+        "/t/out",
+    ]
+    .iter()
+    .map(|argument| argument.to_string())
+    .collect();
+    let (dependencies, native) = client::searched(&arguments);
+    assert_eq!(dependencies, [Path::new("/t/deps")]);
+    assert_eq!(
+        native,
+        [
+            Path::new("/t/plain"),
+            Path::new("/t/all"),
+            Path::new("/t/native")
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn each_wait_of_a_writer_has_its_own_limit_however_long_ago_the_last_was() {
+    use std::io::Write;
+    use std::time::Duration;
+    let (_reader, writer) = std::io::pipe().unwrap();
+    let watch = super::Watch::new();
+    watch.each_wait_within(Duration::from_millis(200));
+    let mut writer = super::Watched {
+        inner: writer,
+        watch: watch.clone(),
+    };
+    // Longer than the limit with nothing to say is not a wait.
+    std::thread::sleep(Duration::from_millis(300));
+    writer.write_all(b"after a pause").unwrap();
+    assert!(!watch.expired());
+    // A reader that takes nothing is: the pipe fills and the next write
+    // gives up.
+    let error = writer.write_all(&vec![0u8; 8 << 20]).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(watch.expired());
+}
+
 #[test]
 fn dep_info_that_cannot_be_read_is_an_error() {
     let directory = tempfile::tempdir().unwrap();
@@ -269,12 +361,40 @@ fn a_read_waits_no_longer_than_its_stream_is_allowed() {
     assert!(watch.expired());
     assert!(started.elapsed() < Duration::from_secs(5));
 
-    // And no limit once the other side is not the one being waited for.
-    watch.unlimited();
-    assert!(!watch.expired());
+    // A connection that ran out stays given up, whatever arrives later:
+    // nothing else waits on it again.
     writer.write_all(b"y").unwrap();
+    let again = Instant::now();
+    assert_eq!(
+        reader.read_exact(&mut byte).unwrap_err().kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    assert!(again.elapsed() < Duration::from_millis(100));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stream_with_no_limit_waits_for_what_arrives() {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let watch = super::Watch::new();
+    let mut reader = super::Watched {
+        inner: reader,
+        watch: watch.clone(),
+    };
+    watch.quiet_for(Duration::from_millis(50));
+    // The other side is not the one being waited for any more.
+    watch.unlimited();
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        writer.write_all(b"y").unwrap();
+    });
+    let mut byte = [0u8];
     reader.read_exact(&mut byte).unwrap();
     assert_eq!(&byte, b"y");
+    assert!(!watch.expired());
+    late.join().unwrap();
 }
 
 #[cfg(unix)]
@@ -295,11 +415,13 @@ fn a_write_to_a_reader_that_takes_nothing_fails_when_its_time_is_up() {
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(5));
 
-    // Once the reader takes some, there is room again.
+    // Room later does not bring it back: half a message was lost.
     let mut taken = vec![0u8; 1 << 16];
     reader.read_exact(&mut taken).unwrap();
-    watch.within(Duration::from_secs(5));
-    writer.write_all(b"more").unwrap();
+    assert_eq!(
+        writer.write_all(b"more").unwrap_err().kind(),
+        std::io::ErrorKind::TimedOut
+    );
 }
 
 #[test]

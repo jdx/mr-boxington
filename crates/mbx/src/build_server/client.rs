@@ -504,6 +504,10 @@ impl Accepted {
         self.connection.watch.quiet_for(QUIET_FOR);
         let planning = Instant::now();
         let plan = with_heartbeat(&mut self.connection.writer, |_| plan(request, &self.offer))?;
+        ensure!(
+            !self.connection.watch.expired(),
+            "the server stopped taking what it was sent"
+        );
         record.plan_ms = millis(planning.elapsed());
         record.inputs = plan.execute.files.len() as u64;
         // From here every wait is for the server.
@@ -645,7 +649,7 @@ impl<R: Read> Read for Diagnostics<'_, R> {
                 Message::Stderr => {
                     self.pending = read_payload(self.reader, length)?;
                     self.position = 0;
-                    if artifact_path(self.pending.trim_ascii_end()).is_some() {
+                    if let Some(artifact) = artifact_path(self.pending.trim_ascii_end()) {
                         if !self.checked {
                             if !self.received.contains(&self.dep_info) {
                                 return Err(std::io::Error::other(
@@ -656,7 +660,12 @@ impl<R: Read> Read for Diagnostics<'_, R> {
                                 .map_err(std::io::Error::other)?;
                             self.checked = true;
                         }
-                        self.announced = true;
+                        // Metadata is the announcement Cargo acts on and
+                        // must not hear twice. Any other may be repeated by
+                        // a compilation that starts over here.
+                        if artifact.extension().is_some_and(|kind| kind == "rmeta") {
+                            self.announced = true;
+                        }
                     }
                 }
                 Message::File { path, digest, mode } => {
@@ -812,6 +821,7 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
             .filter_map(|path| absolute(path).parent().map(Path::to_path_buf)),
     );
     let mut described = BTreeSet::new();
+    let mut resolved = Resolved::default();
     for directory in &beside {
         for dependency in dependency_sources(directory, working_dir)? {
             ensure!(
@@ -819,16 +829,30 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
                 "it depends on a crate Cargo did not download ({})",
                 dependency.dep_info.display()
             );
-            for source in dependency.sources {
+            let Described {
+                dep_info,
+                sources,
+                out_dir,
+            } = dependency;
+            for source in sources {
                 if !source.starts_with(toolchain)
                     && !is_system(&source)
                     && let Ok(metadata) = std::fs::metadata(&source)
                     && metadata.is_file()
                 {
+                    // Its name is in a downloaded package. What is sent is
+                    // the file the name leads to, which a link can put
+                    // anywhere.
+                    ensure!(
+                        resolved.is_inside(&source, downloaded.iter().chain(&out_dir)),
+                        "a crate it depends on reads a file through a link out of what Cargo \
+                         downloaded ({})",
+                        source.display()
+                    );
                     inputs.file(source, &metadata)?;
                 }
             }
-            described.insert(dependency.dep_info);
+            described.insert(dep_info);
         }
     }
     for directory in &searched.native {
@@ -939,6 +963,44 @@ fn cargo_home() -> Option<PathBuf> {
     std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|home| home.join(".cargo")))
+}
+
+/// Where paths really are, remembered by directory: the sources of a crate
+/// are many files in few directories.
+#[derive(Default)]
+pub(super) struct Resolved(HashMap<PathBuf, Option<PathBuf>>);
+
+impl Resolved {
+    fn directory(&mut self, directory: &Path) -> Option<PathBuf> {
+        self.0
+            .entry(directory.to_path_buf())
+            .or_insert_with(|| std::fs::canonicalize(directory).ok())
+            .clone()
+    }
+
+    /// Whether the file `path` names is really inside one of `roots`, with
+    /// every symbolic link on the way followed.
+    pub(super) fn is_inside<'a>(
+        &mut self,
+        path: &Path,
+        roots: impl IntoIterator<Item = &'a PathBuf>,
+    ) -> bool {
+        let real = match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => std::fs::canonicalize(path).ok(),
+            Ok(_) => path
+                .parent()
+                .and_then(|parent| self.directory(parent))
+                .zip(path.file_name())
+                .map(|(parent, name)| parent.join(name)),
+            Err(_) => None,
+        };
+        real.is_some_and(|real| {
+            roots.into_iter().any(|root| {
+                self.directory(root)
+                    .is_some_and(|root| real.starts_with(root))
+            })
+        })
+    }
 }
 
 /// Where Cargo writes the dep-info of the crate in `library`: beside it,
@@ -1077,6 +1139,14 @@ struct Searched {
     out_dir: Option<PathBuf>,
 }
 
+/// The directories a command line searches for crates and for native
+/// libraries, for tests.
+#[cfg(test)]
+pub(super) fn searched(arguments: &[String]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let searched = search_directories(arguments);
+    (searched.dependencies, searched.native)
+}
+
 /// The directories a rustc command line searches and writes.
 fn search_directories(arguments: &[String]) -> Searched {
     let mut searched = Searched::default();
@@ -1097,10 +1167,10 @@ fn search_directories(arguments: &[String]) -> Searched {
         };
         match search.map(|value| value.split_once('=').unwrap_or(("all", value))) {
             Some(("dependency" | "crate", path)) => searched.dependencies.push(path.into()),
-            Some(("all", path)) => {
-                searched.dependencies.push(path.into());
-                searched.native.push(path.into());
-            }
+            // `-L` with no kind, or `all`, is what a build script's bare
+            // `rustc-link-search` becomes. Cargo names the directories of
+            // crates with `dependency`, so this one holds native libraries,
+            // and everything in it is sent without being taken for a crate.
             Some((_, path)) => searched.native.push(path.into()),
             None => {}
         }

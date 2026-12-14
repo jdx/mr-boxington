@@ -58,7 +58,14 @@ pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
     // A handle of its own here too: a second thread writes to it while a
     // compiler runs, which a lock on standard output could not be sent to.
     let output = std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
-    let mut writer = BufWriter::new(output);
+    // A client that has stopped takes nothing either, and a write to it
+    // would wait for as long as it stays that way, slot and all.
+    let taking = Watch::new();
+    taking.each_wait_within(CLIENT_QUIET_FOR);
+    let mut writer = BufWriter::new(Watched {
+        inner: output,
+        watch: taking.clone(),
+    });
 
     let (Message::Hello { protocol, .. }, _) = read_message(&mut reader)? else {
         bail!("the client did not start with a hello");
@@ -132,14 +139,17 @@ pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
     })();
     drop(permit);
     let outcome = outcome.map_err(|error| {
-        if patience.expired() {
-            eyre!(
-                "the client sent nothing for {} seconds",
-                CLIENT_QUIET_FOR.as_secs()
-            )
+        let stopped = if taking.expired() {
+            "took"
+        } else if patience.expired() {
+            "sent"
         } else {
-            error
-        }
+            return error;
+        };
+        eyre!(
+            "the client {stopped} nothing for {} seconds",
+            CLIENT_QUIET_FOR.as_secs()
+        )
     });
     match outcome {
         Ok(status) => {
@@ -148,7 +158,12 @@ pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Err(error) => {
-            // Best effort: the usual cause is that the client has gone.
+            // Best effort: the usual cause is that the client has gone. One
+            // that takes nothing is not waited for again, here or when the
+            // writer is dropped with what it still holds.
+            if taking.expired() {
+                eprintln!("mbx build-server: {error:#}");
+            }
             let reason = format!("{error:#}");
             let _ = write_message(&mut writer, &Message::Failed { reason }, &[]);
             Ok(ExitCode::FAILURE)
