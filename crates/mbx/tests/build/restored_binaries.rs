@@ -13,9 +13,11 @@ const SHARED: [(&str, &str); 3] = [
 ];
 
 /// The same, with the dev profile's debug info left on.
-const SHARED_WITH_DEBUG_INFO: [(&str, &str); 2] = [
+const SHARED_WITH_DEBUG_INFO: [(&str, &str); 3] = [
     ("MBX_RESTORE_HARDLINK", "1"),
     ("MBX_SHARE_WORKSPACE_ROOT", "1"),
+    // Set rather than inherited, so an ambient level of 0 cannot turn it off.
+    ("CARGO_PROFILE_DEV_DEBUG", "2"),
 ];
 
 /// A library, a library above it, and a binary printing `above::doubled()`.
