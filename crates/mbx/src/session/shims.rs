@@ -210,7 +210,19 @@ impl NativeShims {
             return Ok(linked);
         };
         write_forwarder(forwarders, installations, &file)?;
-        Ok(forwarders.join(file))
+        let forwarder = forwarders.join(file);
+        // A symlink runs from wherever its target lives, but a script runs
+        // from here, so a shim directory on a `noexec` mount keeps the
+        // per-installation path it always had.
+        if !runnable(&forwarder) {
+            debug!(
+                "{} cannot be executed where it is; build scripts get {} instead",
+                forwarder.display(),
+                linked.display()
+            );
+            return Ok(linked);
+        }
+        Ok(forwarder)
     }
 
     /// The variable a build needs for its forwarders to reach this
@@ -266,7 +278,25 @@ fn write_forwarder(_forwarders: &Path, _installations: &Path, _file: &str) -> Re
     Ok(())
 }
 
+/// Whether this process may execute `path`, which a `noexec` mount forbids
+/// whatever the file's mode says.
+#[cfg(unix)]
+pub(super) fn runnable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn runnable(_path: &Path) -> bool {
+    true
+}
+
 /// The forwarder for the shim named `file`. See [`write_forwarder`].
+#[cfg(unix)]
 pub(super) fn forwarder_script(installations: &Path, file: &str) -> String {
     let name = shell_quote(file);
     let installations = shell_quote(&installations.to_string_lossy());
@@ -289,6 +319,7 @@ pub(super) fn forwarder_script(installations: &Path, file: &str) -> String {
 }
 
 /// `value` as one single-quoted word of POSIX shell.
+#[cfg(unix)]
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }

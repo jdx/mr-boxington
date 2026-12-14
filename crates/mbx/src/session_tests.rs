@@ -2738,3 +2738,32 @@ fn every_installation_hands_a_build_the_same_native_shim_path() {
     assert_eq!(output.status.code(), Some(127));
     assert!(String::from_utf8_lossy(&output.stderr).contains("no installed mbx provides mbx-c"));
 }
+
+/// A shim directory on a `noexec` mount cannot run a script, though the
+/// symlinks build scripts were given before forwarders existed ran fine there
+/// because they execute from the mbx binary's own mount. Such a build keeps
+/// the per-installation path. A forwarder that cannot be executed stands in
+/// for that mount here.
+#[cfg(unix)]
+#[test]
+fn a_forwarder_that_cannot_run_hands_out_the_installation_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let shims = directory.path().join("shims");
+    let executable = directory.path().join("mbx");
+    std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let installation = shims.join("native").join("one");
+    std::fs::create_dir_all(&installation).unwrap();
+    let native = NativeShims::new(&shims, installation.clone());
+    let forwarder = native.install(&executable, CC_SHIM_STEM).unwrap();
+    assert!(shims::runnable(&forwarder));
+    assert_ne!(forwarder, installation.join(CC_SHIM_STEM));
+
+    std::fs::set_permissions(&forwarder, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!shims::runnable(&forwarder));
+    assert_eq!(
+        native.install(&executable, CC_SHIM_STEM).unwrap(),
+        installation.join(CC_SHIM_STEM)
+    );
+}
