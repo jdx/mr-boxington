@@ -1807,3 +1807,40 @@ async fn rejected_uploads_do_not_spend_the_upload_stall_budget() {
     assert!(!store.writes_abandoned());
     request.assert_async().await;
 }
+
+#[tokio::test]
+async fn conflicting_writes_do_not_spend_the_upload_stall_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"contended object";
+    let digest = CacheDigest::blake3(contents);
+    // Another writer winning the race on a shared bucket says nothing about the
+    // store's health, so the retry must still be sent under a spent-at-once
+    // budget.
+    let conflict = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(409)
+        .with_body(s3_error_body("ConditionalRequestConflict"))
+        .expect(1)
+        .create_async()
+        .await;
+    let stored = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store_with(&server, Duration::from_secs(1), 1);
+    store.set_write_stall_budget(Duration::from_nanos(1));
+
+    store
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+
+    assert!(!store.writes_abandoned());
+    conflict.assert_async().await;
+    stored.assert_async().await;
+}

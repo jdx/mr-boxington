@@ -1023,7 +1023,7 @@ impl S3RemoteCache {
 
 /// A concurrent conditional write, which S3 asks callers to retry.
 fn conditional_request_conflict(url: &Url) -> eyre::Report {
-    eyre::Report::new(TransientRequest::Other("conditional request conflict")).wrap_err(format!(
+    eyre::Report::new(TransientRequest::Conflict).wrap_err(format!(
         "a concurrent conditional write to {url} conflicted"
     ))
 }

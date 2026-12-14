@@ -6,7 +6,7 @@
 //! budget the session stops making that kind of request and builds locally.
 //! Both remote backends, the cache server and an S3 bucket, share this.
 
-use crate::is_transient;
+use crate::{is_transient, is_write_conflict};
 use eyre::{Result, bail};
 use log::warn;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -78,16 +78,19 @@ impl StallBudget {
     ///
     /// Only transient failures (timeouts, refused connections, 5xx) are
     /// charged: a 4xx says the request was wrong, not that the remote is
-    /// unhealthy. Charging each attempt, instead of each finished operation,
-    /// lets every in-flight request stop at its next retry once the budget is
-    /// spent, so a down remote costs about one timeout rather than one per
-    /// object.
+    /// unhealthy. A conflicting conditional write is retried but not charged
+    /// either: it is another writer winning a race on a shared bucket.
+    ///
+    /// Charging each attempt, instead of each finished operation, lets every
+    /// in-flight request stop at its next retry once the budget is spent, so a
+    /// down remote costs about one timeout rather than one per object.
     pub(crate) async fn attempt<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
         self.check()?;
         let started_at = Instant::now();
         let result = attempt.await;
         if let Err(error) = &result
             && is_transient(error)
+            && !is_write_conflict(error)
         {
             self.charge(started_at.elapsed());
             // The charge that spends the budget ends the retries too, rather

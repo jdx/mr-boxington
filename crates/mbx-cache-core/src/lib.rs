@@ -841,6 +841,9 @@ fn is_dns_error(error: &(dyn std::error::Error + 'static)) -> bool {
 #[derive(Debug)]
 pub(crate) enum TransientRequest {
     Other(&'static str),
+    /// A concurrent conditional write to the same key, which says another
+    /// writer got there first, not that the remote is unhealthy.
+    Conflict,
     S3 {
         throttled: bool,
         retry_after: Option<Duration>,
@@ -869,12 +872,22 @@ impl std::fmt::Display for TransientRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Other(message) => message,
+            Self::Conflict => "conditional request conflict",
             Self::S3 { .. } => "the store asked to be retried",
         })
     }
 }
 
 impl std::error::Error for TransientRequest {}
+
+/// Whether a remote write failed because a concurrent conditional write to the
+/// same key won the race. It is retried like any transient failure, but says
+/// nothing about the remote's health.
+pub(crate) fn is_write_conflict(error: &eyre::Report) -> bool {
+    error
+        .chain()
+        .any(|source| matches!(source.downcast_ref(), Some(TransientRequest::Conflict)))
+}
 
 pub(crate) fn is_transient(error: &eyre::Report) -> bool {
     // The connection failure underneath is transient, but the remote has been
