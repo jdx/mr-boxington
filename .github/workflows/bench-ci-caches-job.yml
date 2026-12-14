@@ -97,7 +97,7 @@ jobs:
           save-cache: ${{ inputs.save }}
           pr-comment: "false"
       - if: inputs.row == 'mbx'
-        uses: jdx/mr-boxington-action@c91c32b6b2c96a5e9bb5c8ec9db49735679b5d19 # main (#141)
+        uses: jdx/mr-boxington-action@b1209daa1e032d9e625995654f248e9b0c61b3ad # claude/state-download-after-target
         with:
           cache-generation: ${{ inputs.key }}
           save-on-pull-request: ${{ inputs.save }}
