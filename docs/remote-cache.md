@@ -439,8 +439,9 @@ remote, so a server that is down costs about one timeout instead of one per
 uploaded object. Rejections such as a 4xx response do not count. Set it to `0`
 to keep uploading however long failures take. Like the read budget, it applies
 to cache servers and `s3://` remotes alike. With an `s3://` remote, a `503
-SlowDown` answer counts too, but such answers come back quickly, so it takes
-sustained throttling to spend the budget.
+SlowDown` answer counts too, so a bucket that throttles every upload for long
+enough stops them for the rest of the build. Raise the budget or set it to `0`
+if a throttled bucket should keep getting retries.
 
 ### An unreachable remote
 
