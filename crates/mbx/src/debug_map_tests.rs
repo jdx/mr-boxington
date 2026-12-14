@@ -296,7 +296,15 @@ fn a_rewritten_program_runs_and_verifies() {
     assert!(compiled.success());
     let linked = std::process::Command::new("cc")
         .current_dir(&root)
-        .args(["-g", "deps/app.main.rcgu.o", "-o", "deps/app"])
+        // ld64 signs on Apple silicon by default but not on Intel; ask, so
+        // every Mac exercises the signed path.
+        .args([
+            "-g",
+            "deps/app.main.rcgu.o",
+            "-o",
+            "deps/app",
+            "-Wl,-adhoc_codesign",
+        ])
         .arg(format!("-Wl,-oso_prefix,{}/", root.display()))
         .status()
         .unwrap();
