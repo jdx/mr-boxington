@@ -131,8 +131,9 @@ commit changes one file in that crate.
 - mbx pays for its restores elsewhere. Its entry is 3.1 GB, against 1.3 GB
   for rust-cache and 1.6 GB for kache, and its first build, with nothing to
   restore, took 507 s against 428 s and 407 s. Those are one job each on
-  different hardware, where the uncached Cargo builds alone ranged from 384
-  to 579 s.
+  different hardware, timed like every row (restore, `cargo fetch`, and
+  build), and plain Cargo's ten jobs with no cache, timed the same way,
+  ranged from 384 to 579 s.
 
 ### kache's low-hit jobs {#kache-low-hit-jobs}
 
@@ -152,8 +153,10 @@ found the same C compiler binary, packages, preprocessed system headers, and
 resolved compiler flags on both clouds, so which part of kache's key differs
 is unknown. rust-cache and mbx jobs that changed cloud behaved as elsewhere.
 
-The ten jobs are counted, and they were slower than the rest. Each affected
-card says what kache's median is without them: 35.8 s over three jobs against
+The ten jobs are counted. Nine of them took longer than every job that hit
+normally on the same card; the tenth, on aube's next commit, took 79.5 s
+against 67.9 to 90.6 s for the other four. Each affected card says what
+kache's median is without them: 35.8 s over three jobs against
 49.4 s on hk with no change, 74.4 s against 77.3 s on aube's next commit, and
 on mise 240.2 s over one job against 287.2 s with no change and 233.9 s over
 two jobs against 294.1 s after the commit.
