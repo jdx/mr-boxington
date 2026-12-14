@@ -15,9 +15,8 @@ pub(super) fn eligible(arguments: &[String], progress: Option<&str>) -> bool {
             super::launch::cargo_subcommand(arguments),
             Some("build" | "b" | "check" | "c" | "clippy" | "run" | "r" | "test" | "t")
         )
-        && !arguments
+        && !mbx_cache_cargo::cargo_arguments(arguments)
             .iter()
-            .take_while(|arg| arg.as_str() != "--")
             .any(|arg| {
                 matches!(
                     arg.as_str(),

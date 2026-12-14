@@ -642,11 +642,71 @@ pub fn cache_root() -> Option<PathBuf> {
     dirs::cache_dir().map(|root| root.join("mbx"))
 }
 
-fn cargo_arguments(arguments: &[String]) -> &[String] {
-    &arguments[..arguments
+/// `cargo run` options that take no value. Every other option is taken to
+/// have one, so an option this list does not know leaves more of the command
+/// line to Cargo, never less.
+const RUN_SWITCHES: [&str; 13] = [
+    "all-features",
+    "frozen",
+    "help",
+    "ignore-rust-version",
+    "keep-going",
+    "locked",
+    "no-default-features",
+    "offline",
+    "quiet",
+    "release",
+    "timings",
+    "unit-graph",
+    "verbose",
+];
+
+/// The leading arguments Cargo reads as its own: those before `--`, and for
+/// `cargo run` those before the first argument it gives the program.
+///
+/// `cargo run` hands the program everything from its first argument on,
+/// options included. In `cargo run generate --config app.toml` the `--config`
+/// is the program's, and reading it as Cargo's would name a configuration file
+/// Cargo never opens.
+pub fn cargo_arguments<T: AsRef<OsStr>>(arguments: &[T]) -> &[T] {
+    let separator = arguments
         .iter()
-        .position(|argument| argument == "--")
-        .unwrap_or(arguments.len())]
+        .position(|argument| argument.as_ref() == "--");
+    let arguments = &arguments[..separator.unwrap_or(arguments.len())];
+    let Some((command, "run" | "r")) = subcommand(arguments) else {
+        return arguments;
+    };
+    // A lone `-` is a value, as it is for clap.
+    let is_option = |argument: &T| {
+        let argument = argument.as_ref().to_string_lossy();
+        argument.len() > 1 && argument.starts_with('-')
+    };
+    let mut index = command + 1;
+    while let Some(argument) = arguments.get(index) {
+        if !is_option(argument) {
+            return &arguments[..index];
+        }
+        let argument = argument.as_ref().to_string_lossy();
+        let takes_value = match argument.strip_prefix("--") {
+            Some(long) => !long.contains('=') && !RUN_SWITCHES.contains(&long),
+            // Switches can share a dash with one option that takes a value,
+            // which is the rest of the argument or else the next one.
+            None => {
+                argument[1..]
+                    .trim_start_matches(['v', 'q', 'h', 'r'])
+                    .chars()
+                    .count()
+                    == 1
+            }
+        };
+        index += 1;
+        // An option whose value is optional, such as `--bin`, leaves a
+        // following option alone.
+        if takes_value && arguments.get(index).is_some_and(|value| !is_option(value)) {
+            index += 1;
+        }
+    }
+    arguments
 }
 
 fn absolute(working_dir: &Path, value: &str) -> PathBuf {
@@ -741,10 +801,10 @@ fn path_install_dir(arguments: &[String], working_dir: &Path) -> Option<PathBuf>
 }
 
 // The first word that is neither a toolchain nor the value of a global option.
-fn subcommand(arguments: &[String]) -> Option<(usize, &str)> {
+fn subcommand<T: AsRef<OsStr>>(arguments: &[T]) -> Option<(usize, &str)> {
     let mut remaining = arguments.iter().enumerate();
     while let Some((index, argument)) = remaining.next() {
-        match argument.as_str() {
+        match argument.as_ref().to_str()? {
             "--color" | "--config" | "-Z" | "-C" | "--directory" => {
                 remaining.next()?;
             }
@@ -1686,6 +1746,43 @@ mod tests {
             invocation_dir(cargo_arguments(&args), Path::new("/work")),
             PathBuf::from("/work")
         );
+    }
+
+    #[test]
+    fn a_run_programs_arguments_are_not_cargo_arguments() {
+        let own = |line: &str| {
+            let arguments: Vec<String> = line.split(' ').map(str::to_owned).collect();
+            cargo_arguments(&arguments).join(" ")
+        };
+        // Everything from the program's first argument on is the program's.
+        assert_eq!(
+            own("run --bin tool --features cli generate --config app.toml"),
+            "run --bin tool --features cli"
+        );
+        assert_eq!(
+            own("r -rp tool -j4 generate -C elsewhere"),
+            "r -rp tool -j4"
+        );
+        assert_eq!(
+            own("+nightly --color always run --release - --help"),
+            "+nightly --color always run --release"
+        );
+        // Cargo's own options come before it, whether or not they have a value.
+        assert_eq!(
+            own("run --config app.toml --bin --offline generate"),
+            "run --config app.toml --bin --offline"
+        );
+        assert_eq!(
+            own("run --target=wasm32-wasip1 -- --config app.toml"),
+            "run --target=wasm32-wasip1"
+        );
+        // An option not known to stand alone keeps what follows it with Cargo.
+        let unknown = "run --new-switch generate --config app.toml";
+        assert_eq!(own(unknown), unknown);
+        // Other commands read options after their positional arguments.
+        let test = "test filter --config app.toml";
+        assert_eq!(own(test), test);
+        assert_eq!(own("build -- run generate"), "build");
     }
 
     #[test]

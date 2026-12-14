@@ -106,10 +106,10 @@ fn returning_cargo_from(
 
 /// Whether blaze's client serves this command line: a dev-profile build, run,
 /// test, or check named first. A release or named profile, a `+toolchain`, and
-/// flags ahead of the subcommand are left to Cargo, as is everything after
-/// `--`, which belongs to the program or the test harness.
+/// flags ahead of the subcommand are left to Cargo, as is everything that
+/// belongs to the program or the test harness.
 fn serves(arguments: &[String]) -> bool {
-    let Some((command, rest)) = arguments.split_first() else {
+    let Some(command) = arguments.first() else {
         return false;
     };
     if !matches!(
@@ -118,9 +118,9 @@ fn serves(arguments: &[String]) -> bool {
     ) {
         return false;
     }
-    !rest
+    !mbx_cache_cargo::cargo_arguments(arguments)
         .iter()
-        .take_while(|argument| argument.as_str() != "--")
+        .skip(1)
         .any(|argument| {
             matches!(argument.as_str(), "--release" | "-r" | "--profile")
                 || argument.starts_with("--profile=")

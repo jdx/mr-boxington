@@ -240,6 +240,31 @@ fn inherited_toolchain_cargo_uses_its_absolute_rustc() {
     );
 }
 
+/// `cargo run` gives the program every argument from its first one on, so an
+/// option there that Cargo also has is the program's. The build keeps its
+/// cache session, which writes the report a plain launch does not, and Cargo
+/// is never asked to read the file the program's option names.
+#[test]
+fn a_run_programs_own_config_option_keeps_the_cache_session() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    std::fs::write(
+        project.path().join("src/main.rs"),
+        "fn main() {\n    let arguments: Vec<_> = std::env::args().skip(1).collect();\n    \
+         assert_eq!(arguments, [\"generate\", \"--config\", \"bindings.toml\"]);\n}\n",
+    )
+    .unwrap();
+    cargo_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("report.json"),
+        &["run", "--offline", "generate", "--config", "bindings.toml"],
+        &[],
+    );
+}
+
 fn write_project(directory: &Path) {
     write_named_project(directory, "fixture");
 }

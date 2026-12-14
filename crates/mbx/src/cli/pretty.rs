@@ -51,9 +51,8 @@ fn eligible(arguments: &[String]) -> bool {
     matches!(
         cargo_verb(arguments),
         Some("build" | "b" | "check" | "c" | "clippy" | "run" | "r" | "test" | "t")
-    ) && !arguments
+    ) && !mbx_cache_cargo::cargo_arguments(arguments)
         .iter()
-        .take_while(|a| a.as_str() != "--")
         .any(|arg| {
             matches!(
                 arg.as_str(),
