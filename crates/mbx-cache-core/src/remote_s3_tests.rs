@@ -1691,3 +1691,119 @@ async fn a_bucket_rejection_whose_body_stalls_keeps_its_status() {
     assert!(!is_transient(&error), "{error:?}");
     assert!(error.to_string().contains("403"), "{error:?}");
 }
+
+#[tokio::test]
+async fn stops_reading_once_failed_reads_exhaust_the_stall_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"unavailable blob");
+    // `expect(1)` is the assertion: the second read must not reach the store.
+    // Without a stall budget every object pays the download deadline again, so
+    // a store that keeps failing can outlast the build it is meant to speed up.
+    let request = server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(503)
+        .with_body(s3_error_body("ServiceUnavailable"))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store(&server);
+    store.set_read_stall_budget(Duration::from_nanos(1));
+    let staging = tempfile::tempdir().unwrap();
+
+    let _ = store
+        .get_blob_file(&digest, staging.path())
+        .await
+        .expect_err("the first read fails against a 503");
+    let error = store
+        .get_blob_file(&digest, staging.path())
+        .await
+        .expect_err("the second read is abandoned rather than attempted");
+
+    assert!(
+        error.to_string().contains("reads were abandoned"),
+        "{error}"
+    );
+    request.assert_async().await;
+}
+
+#[tokio::test]
+async fn stops_uploading_once_failed_uploads_exhaust_the_stall_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let first = CacheDigest::blake3(b"first upload");
+    let second = CacheDigest::blake3(b"second upload");
+    // `expect(1)` is the assertion: once the first upload has spent the budget
+    // the second must not reach the store.
+    let request = server
+        .mock("PUT", blob_path(&first).as_str())
+        .with_status(503)
+        .with_body(s3_error_body("ServiceUnavailable"))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store(&server);
+    store.set_write_stall_budget(Duration::from_nanos(1));
+    let upload = |digest: &CacheDigest, bytes: &[u8]| BlobUpload {
+        digest: digest.clone(),
+        source: BlobSource::Bytes(bytes.to_vec()),
+    };
+
+    let _ = store
+        .put_blob(&upload(&first, b"first upload"))
+        .await
+        .expect_err("the first upload fails against a 503");
+    assert!(store.writes_abandoned());
+    let error = store
+        .put_blob(&upload(&second, b"second upload"))
+        .await
+        .expect_err("the second upload is abandoned rather than attempted");
+
+    assert!(
+        error.to_string().contains("uploads were abandoned"),
+        "{error}"
+    );
+    // Action results and manifests are uploads too, and stop with the blobs.
+    let action = RemoteActionResult {
+        action: CacheDigest::blake3(b"action"),
+        metadata: None,
+        output_root: None,
+        version: 1,
+    };
+    let error = store
+        .put_action_result(&action)
+        .await
+        .expect_err("the action result is abandoned rather than attempted");
+    assert!(
+        error.to_string().contains("uploads were abandoned"),
+        "{error}"
+    );
+    request.assert_async().await;
+}
+
+#[tokio::test]
+async fn rejected_uploads_do_not_spend_the_upload_stall_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"rejected upload");
+    let request = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(403)
+        .with_body(s3_error_body("AccessDenied"))
+        .expect(2)
+        .create_async()
+        .await;
+    let mut store = test_store(&server);
+    store.set_write_stall_budget(Duration::from_nanos(1));
+    let upload = BlobUpload {
+        digest: digest.clone(),
+        source: BlobSource::Bytes(b"rejected upload".to_vec()),
+    };
+
+    for _ in 0..2 {
+        let _ = store
+            .put_blob(&upload)
+            .await
+            .expect_err("a 403 fails the upload");
+    }
+
+    assert!(!store.writes_abandoned());
+    request.assert_async().await;
+}

@@ -49,6 +49,7 @@ mod remote_http;
 mod remote_s3;
 mod shared_file;
 mod sigv4;
+mod stall;
 mod upload_timer;
 mod uploads;
 
@@ -368,10 +369,10 @@ impl RemoteCacheClient {
     /// them for the rest of the session rather than failing the build.
     ///
     /// `Duration::ZERO` keeps reading however long the remote takes to fail.
-    /// Has no effect on an S3 backend, which has no such deadline to repeat.
     pub fn with_read_stall_budget(mut self, budget: Duration) -> Self {
-        if let Backend::Http(client) = &mut self.backend {
-            client.set_read_stall_budget(budget);
+        match &mut self.backend {
+            Backend::Http(client) => client.set_read_stall_budget(budget),
+            Backend::S3(store) => store.set_read_stall_budget(budget),
         }
         self
     }
@@ -385,10 +386,10 @@ impl RemoteCacheClient {
     /// Uploads are best effort, so abandoning them never fails the build.
     ///
     /// `Duration::ZERO` keeps uploading however long the remote takes to fail.
-    /// Has no effect on an S3 backend.
     pub fn with_write_stall_budget(mut self, budget: Duration) -> Self {
-        if let Backend::Http(client) = &mut self.backend {
-            client.set_write_stall_budget(budget);
+        match &mut self.backend {
+            Backend::Http(client) => client.set_write_stall_budget(budget),
+            Backend::S3(store) => store.set_write_stall_budget(budget),
         }
         self
     }
@@ -398,7 +399,7 @@ impl RemoteCacheClient {
     pub fn writes_abandoned(&self) -> bool {
         match &self.backend {
             Backend::Http(client) => client.writes_abandoned(),
-            Backend::S3(_) => false,
+            Backend::S3(store) => store.writes_abandoned(),
         }
     }
 

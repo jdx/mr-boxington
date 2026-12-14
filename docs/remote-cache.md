@@ -429,8 +429,7 @@ the cumulative time spent on failed reads in a session. Once that budget is
 exhausted, mbx stops remote reads and compiles locally. Successful reads do not
 count against the budget, even when slow. Set it to `0` to disable this
 session-wide limit while retaining the per-download deadline. The budget
-applies to cache servers. An `s3://` remote keeps the per-download deadline but
-has no session-wide limit.
+applies to cache servers and `s3://` remotes alike.
 
 Uploads have a matching limit, `MBX_HTTP_WRITE_STALL_BUDGET` (30 seconds by
 default). Each failed transient attempt (a timeout, a refused connection, or a
@@ -438,8 +437,10 @@ default). Each failed transient attempt (a timeout, a refused connection, or a
 flight. Once it is spent, mbx stops uploading and finishes the build without the
 remote, so a server that is down costs about one timeout instead of one per
 uploaded object. Rejections such as a 4xx response do not count. Set it to `0`
-to keep uploading however long failures take. It applies to cache servers, not
-`s3://` remotes.
+to keep uploading however long failures take. Like the read budget, it applies
+to cache servers and `s3://` remotes alike. With an `s3://` remote, a `503
+SlowDown` answer counts too, but such answers come back quickly, so it takes
+sustained throttling to spend the budget.
 
 ### An unreachable remote
 
