@@ -374,6 +374,14 @@ scheduling is disabled. Use `--priority low` for background work that
 should yield at admission time to waiting normal-priority builds; an admitted
 reservation, like an admitted compiler, is never preempted.
 
+A build *beside* a reservation in the same container or cgroup shares that
+container's CPU ceiling with it. When the build is pinned to some CPUs, as
+under `taskset`, a reservation counts against it only for the cores that do not
+fit on the others, because a reservation names a number of cores and not which
+ones. A compilation that reservations in its cgroup have kept out of that
+ceiling for 10 seconds prints a warning. To cover a build with a reservation instead, run it as
+the reservation's command.
+
 ## Schedule test binaries
 
 By default, permits cover compilers only. When several test commands reach

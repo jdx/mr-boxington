@@ -290,6 +290,7 @@ fn a_dead_holders_lease_is_reclaimed() {
     std::fs::write(
         &stale,
         serde_json::to_vec(&Lease {
+            reservation: false,
             name: None,
             mode_key: None,
             version: LEASE_VERSION,
@@ -2808,6 +2809,7 @@ fn sim_request(
             mem_cap: None,
             domain_memory_cap: None,
             domain_cpu_cap: None,
+            cpus_outside_affinity: 0,
             priority: "normal".into(),
             domain: domain.0.into(),
             domain_capacity: domain.1,
@@ -2820,6 +2822,7 @@ fn sim_request(
 
 fn sim_lease(record: &Waiting) -> Lease {
     Lease {
+        reservation: false,
         version: LEASE_VERSION,
         name: None,
         mode_key: None,
@@ -6516,4 +6519,403 @@ fn a_charge_goes_with_its_lease() {
     );
     assert!(!dead.exists());
     assert!(!left.exists());
+}
+
+/// A pool of four cores in a four-core cgroup, as a process pinned to
+/// `pinned` of them sees it.
+fn pinned_pool(dir: &Path, pinned: u64) -> Pool {
+    let mut pool = pool_at(dir, 4, 0);
+    pool.set_local_budget(0, true, pinned, None);
+    pool.set_cpus_outside_affinity(4, 0);
+    pool
+}
+
+#[test]
+fn a_pinned_compile_starts_beside_a_reservation_that_fits_on_other_cpus() {
+    let dir = tempfile::tempdir().unwrap();
+    let reserving = pinned_pool(dir.path(), 4);
+    let _reservation = reserving.reserve(Some(3), None).unwrap();
+    let pinned = pinned_pool(dir.path(), 3);
+    assert_eq!(pinned.cpus_outside_affinity, 1);
+    assert!(pinned.try_admit(1, None).unwrap().is_some());
+}
+
+#[test]
+fn a_pinned_compile_waits_for_a_reservation_that_fills_the_cgroup() {
+    let dir = tempfile::tempdir().unwrap();
+    let reserving = pinned_pool(dir.path(), 4);
+    let _reservation = reserving.reserve(Some(4), None).unwrap();
+    let pinned = pinned_pool(dir.path(), 3);
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(None, None, 1, 0);
+    assert!(
+        pinned
+            .try_admit_state(one, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    // Four reserved, one of them assumed to sit outside the pin. The pool is
+    // full too, but the reservation is still what fills this ceiling.
+    assert_eq!(
+        state.held_back_by_reservation,
+        Some(HeldBack {
+            cpu: Some((4, 3)),
+            memory: None
+        })
+    );
+}
+
+#[test]
+fn compiles_are_charged_in_full_against_a_pinned_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let pinned = pinned_pool(dir.path(), 3);
+    let demand = Demand::new("compile", false);
+    let one = record_resources(None, None, 1, 0);
+    let held: Vec<_> = (0..3)
+        .map(|_| {
+            pinned
+                .try_admit_named(one, 1, None, &mut None, Some(&demand))
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    let mut state = AdmissionState::new(0);
+    assert!(
+        pinned
+            .try_admit_state(one, 1, None, &mut state, Some(&demand))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.held_back_by_reservation, None);
+    drop(held);
+}
+
+#[test]
+fn an_unpinned_compile_names_the_reservation_that_holds_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pinned_pool(dir.path(), 4);
+    assert_eq!(pool.cpus_outside_affinity, 0);
+    let _reservation = pool.reserve(Some(4), None).unwrap();
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(None, None, 1, 0);
+    assert!(
+        pool.try_admit_state(one, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        state.held_back_by_reservation,
+        Some(HeldBack {
+            cpu: Some((4, 4)),
+            memory: None
+        })
+    );
+}
+
+#[test]
+fn only_marked_reservations_are_discounted_outside_the_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pinned_pool(dir.path(), 3);
+    let demand = Demand::new("compile", false);
+    let one = record_resources(None, None, 1, 0);
+    let compiler = pool
+        .try_admit_named(one, 1, None, &mut None, Some(&demand))
+        .unwrap()
+        .unwrap();
+    let reservation = pool.reserve(Some(1), None).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    // The reservation sits outside the pin; the compiler does not.
+    assert_eq!(domain_used(&live, pool.pressure_domain, 1).cpu, 1);
+    drop((compiler, reservation));
+
+    let unreadable: Lease =
+        serde_json::from_str(r#"{"version":1,"weight":1,"priority":"normal"}"#).unwrap();
+    assert_eq!(domain_used(&[unreadable], "any", 1).cpu, 1);
+}
+
+#[test]
+fn a_memory_reservation_is_named_as_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(dir.path(), 4, GIB);
+    pool.domain_memory_capacity = 4 * GIB;
+    let _reservation = pool.reserve(None, Some(4 * GIB)).unwrap();
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(Some(1), Some(GIB), 1, GIB);
+    assert!(
+        pool.try_admit_state(one, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    let held = state.held_back_by_reservation.take().unwrap();
+    assert_eq!(held.cpu, None);
+    assert_eq!(held.memory, Some((4 * GIB, 4 * GIB)));
+    assert!(held.warning().contains("4.0 GiB of memory"));
+    assert!(!held.warning().contains("cores"));
+}
+
+#[test]
+fn a_gated_attempt_forgets_the_reservation_it_saw_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pinned_pool(dir.path(), 4);
+    let reservation = pool.reserve(Some(4), None).unwrap();
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(None, None, 1, 0);
+    assert!(
+        pool.try_admit_state(one, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(state.held_back_by_reservation.is_some());
+    drop(reservation);
+
+    let _running = pool.reserve(Some(1), None).unwrap();
+    pool.available_memory = || Some(crate::util::Available::host(0));
+    assert!(
+        pool.try_admit_state(one, 1, Some(GIB), &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.last_gate, Some("available-memory"));
+    assert_eq!(state.held_back_by_reservation, None);
+}
+
+#[test]
+fn domain_budgets_that_differ_only_outside_the_pin_are_each_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let _reservation = pool.reserve(Some(2), None).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    let one = record_resources(None, None, 1, 0);
+    let record = |ticket, outside| {
+        let mut record = pool.waiting_record(one, 1, None, 0, ticket);
+        record.domain_cpu_cap = Some(4);
+        record.cpus_outside_affinity = outside;
+        record
+    };
+    // The same ceiling: only the excluded CPUs tell the two checks apart, and
+    // the second waiter, which the reservation counts against, refuses.
+    let older = [record(1, 2), record(2, 0)];
+    assert!(
+        admission_decision(8, &live, older.iter(), &record(3, 2)) == AdmissionDecision::Waiting
+    );
+}
+
+#[test]
+fn a_pass_accounts_for_the_discount_moving_between_reservations() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let _small = pool.reserve(Some(1), None).unwrap();
+    let _large = pool.reserve(Some(3), None).unwrap();
+    let mut live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    // The small one first, so that a per-lease discount would fall on it.
+    live.sort_by_key(|lease| lease.cpu);
+    let record = |ticket, cpu| {
+        let resources = record_resources(Some(cpu), None, cpu, 0);
+        let mut record = pool.waiting_record(resources, cpu, None, 0, ticket);
+        record.domain_cpu_cap = Some(4);
+        record.cpus_outside_affinity = 2;
+        record
+    };
+    // Once the one-core reservation exits, the other charges one core and the
+    // older request fits, unless a newer compilation has taken its room.
+    let older = [record(1, 3)];
+    assert!(
+        admission_decision(8, &live, older.iter(), &record(2, 1)) == AdmissionDecision::Waiting
+    );
+}
+
+#[test]
+fn a_gated_attempt_still_names_the_reservation_holding_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(dir.path(), 4, GIB);
+    pool.domain_memory_capacity = 4 * GIB;
+    let _reservation = pool.reserve(None, Some(4 * GIB)).unwrap();
+    pool.available_memory = || Some(crate::util::Available::host(0));
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(Some(1), Some(GIB), 1, GIB);
+    assert!(
+        pool.try_admit_state(one, 1, Some(GIB), &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.last_gate, Some("available-memory"));
+    assert_eq!(
+        state.held_back_by_reservation.and_then(|held| held.memory),
+        Some((4 * GIB, 4 * GIB))
+    );
+}
+
+/// Whether starting `charge` cores delays no queued prefix, found by trying
+/// every set of running work, reservations and earlier requests that may have
+/// finished.
+fn delays_nobody(
+    capacity: u64,
+    compiles: &[u64],
+    reservations: &[u64],
+    outside: u64,
+    older: &[u64],
+    charge: u64,
+) -> bool {
+    let charged = |finished: u32| {
+        let running = |items: &[u64], offset: usize| -> u64 {
+            items
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| finished & (1 << (offset + index)) == 0)
+                .map(|(_, cpu)| cpu)
+                .sum()
+        };
+        running(compiles, 0) + running(reservations, compiles.len()).saturating_sub(outside)
+    };
+    if charged(0) + charge > capacity {
+        return false;
+    }
+    let leases = compiles.len() + reservations.len();
+    (0..older.len()).all(|last| {
+        let mut ever_fits = false;
+        for finished in 0..1_u32 << (leases + last) {
+            let queued: u64 = older[..=last]
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| finished & (1 << (leases + index)) == 0)
+                .map(|(_, cpu)| cpu)
+                .sum();
+            let used = charged(finished) + queued;
+            if used <= capacity {
+                ever_fits = true;
+                if used + charge > capacity {
+                    return false;
+                }
+            }
+        }
+        ever_fits
+    })
+}
+
+#[test]
+fn passing_beside_reservations_matches_trying_every_completion_order() {
+    const LISTS: [&[u64]; 10] = [
+        &[],
+        &[1],
+        &[2],
+        &[3],
+        &[1, 1],
+        &[1, 3],
+        &[2, 1],
+        &[2, 2],
+        &[2, 3],
+        &[3, 1],
+    ];
+    for capacity in 1..=6 {
+        for (compiles, reservations) in LISTS.iter().flat_map(|a| LISTS.iter().map(move |b| (a, b)))
+        {
+            for older in LISTS.iter().filter(|older| !older.is_empty()) {
+                for (outside, charge) in (1..4).flat_map(|o| (1..4).map(move |c| (o, c))) {
+                    let held: u64 = reservations.iter().sum();
+                    let allowed = pass_beside_reservations(
+                        capacity,
+                        held.saturating_sub(outside),
+                        compiles,
+                        older,
+                        charge,
+                        |_, _| {},
+                    );
+                    // A nextest run gives its cores back one at a time.
+                    let cores = vec![1; held as usize];
+                    let safe = delays_nobody(capacity, compiles, &cores, outside, older, charge);
+                    assert!(
+                        !allowed || safe,
+                        "unsafe pass: {capacity} {compiles:?} {reservations:?} -{outside} {older:?} +{charge}"
+                    );
+                    assert!(
+                        allowed || !safe,
+                        "safe pass refused: {capacity} {compiles:?} {reservations:?} -{outside} {older:?} +{charge}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_gated_low_priority_attempt_is_attributed_within_its_headroom() {
+    let dir = tempfile::tempdir().unwrap();
+    let normal = pool_at(dir.path(), 4, 0);
+    let _reservation = normal.reserve(Some(3), None).unwrap();
+    normal.mark_priority_wait();
+    let mut low = pool_at(dir.path(), 4, 0);
+    low.priority = SchedulerPriority::Low;
+    low.available_memory = || Some(crate::util::Available::host(0));
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(None, None, 1, 0);
+    assert!(
+        low.try_admit_state(one, 1, Some(GIB), &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.last_gate, Some("available-memory"));
+    // One core is left for normal work, so three reserved fill the other three.
+    assert_eq!(
+        state.held_back_by_reservation.and_then(|held| held.cpu),
+        Some((3, 3))
+    );
+}
+
+#[test]
+fn an_unreadable_queue_does_not_get_an_attempt_past_the_memory_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(dir.path(), 4, 0);
+    let _running = pool.reserve(Some(1), None).unwrap();
+    let waiters = dir.path().join(WAITERS_DIR);
+    let _ = std::fs::remove_dir_all(&waiters);
+    std::fs::write(&waiters, b"not a directory").unwrap();
+    pool.available_memory = || Some(crate::util::Available::host(0));
+    let mut state = AdmissionState::new(0);
+    let one = record_resources(None, None, 1, 0);
+    assert!(
+        pool.try_admit_state(one, 1, Some(GIB), &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.last_gate, Some("available-memory"));
+}
+
+#[test]
+fn a_reservation_that_shrinks_without_exiting_does_not_open_a_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let _reservation = pool.reserve(Some(4), None).unwrap();
+    let live = scan_leases(&dir.path().join(LEASES_DIR)).unwrap();
+    let record = |ticket, cpu| {
+        let resources = record_resources(Some(cpu), None, cpu, 0);
+        let mut record = pool.waiting_record(resources, cpu, None, 0, ticket);
+        record.domain_cpu_cap = Some(4);
+        record.cpus_outside_affinity = 2;
+        record
+    };
+    // A nextest run can give back one core: the older request then fits,
+    // unless a newer compilation has taken its room.
+    let older = [record(1, 3)];
+    assert!(
+        admission_decision(8, &live, older.iter(), &record(2, 1)) == AdmissionDecision::Waiting
+    );
+}
+
+#[test]
+fn a_request_too_large_for_its_headroom_blames_no_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let normal = pool_at(dir.path(), 8, 0);
+    let _reservation = normal.reserve(Some(1), None).unwrap();
+    normal.mark_priority_wait();
+    let mut low = pool_at(dir.path(), 8, 0);
+    low.priority = SchedulerPriority::Low;
+    low.available_memory = || Some(crate::util::Available::host(0));
+    let mut state = AdmissionState::new(0);
+    let seven = record_resources(None, None, 7, 0);
+    assert!(
+        low.try_admit_state(seven, 7, Some(GIB), &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.held_back_by_reservation, None);
 }
