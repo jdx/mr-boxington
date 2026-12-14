@@ -5818,13 +5818,18 @@ fn a_request_nobody_takes_waits_for_a_local_slot() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool_at(dir.path(), 1, 0);
     let held = pool.admit(&Demand::new("first", false)).unwrap();
+    // The slot is released once the request has been offered, and no
+    // sooner, so the offer cannot be missed on a slow machine. If it is
+    // never offered the slot is released anyway and the count below fails.
+    let (offered, seen) = std::sync::mpsc::channel();
     let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
+        let _ = seen.recv_timeout(Duration::from_secs(30));
         drop(held);
     });
     let mut offers = 0;
     let admission = pool.admit_or_spill(&Demand::new("second", false), &mut |_| {
         offers += 1;
+        let _ = offered.send(());
         None::<()>
     });
     release.join().unwrap();

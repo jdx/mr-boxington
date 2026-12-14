@@ -222,9 +222,12 @@ enum Commands {
     ///
     /// Each compilation takes a slot from this machine's scheduler, like a
     /// build started here, and is declined when none is free. It runs in a
-    /// bubblewrap sandbox that holds only the files the other machine sent.
-    /// Linux only; needs `bwrap` and the same Rust toolchain as the machine
-    /// that sends the work.
+    /// bubblewrap sandbox that puts the files the other machine sent at the
+    /// paths they have there. Of this machine the compiler sees the system
+    /// directories (`/usr`, `/etc` and the like) and the Rust toolchain, all
+    /// read-only, and nothing else: no home directory and none of this
+    /// machine's own builds. Linux only; needs `bwrap` and the same Rust
+    /// toolchain as the machine that sends the work.
     BuildServer,
     #[usage(external_subcommand)]
     Cargo(Vec<String>),

@@ -51,11 +51,15 @@ For each compilation mbx sends the package's sources, the metadata of the
 crates it depends on and their sources, and the output of its build script.
 Files are sent by content, each of them once, and the server keeps them for
 fourteen days after their last use in `build-server/inputs` under its cache
-directory. The compiler runs in a sandbox that holds only those files, at the
-same paths they have on the building machine, so it writes what a local
-compilation would have written and the result is cached as usual. It can
-write only into the directory its outputs go to; everything else it sees is
-read-only.
+directory. The compiler runs in a sandbox that puts those files at the paths
+they have on the building machine, so it writes what a local compilation
+would have written and the result is cached as usual. It can write only into
+the directory its outputs go to; everything else it sees is read-only.
+
+Of the server itself the compiler, and any proc macro it loads, sees the
+system directories (`/usr`, `/bin`, `/lib`, `/etc` and the like) and the Rust
+toolchain. It does not see the server's home directories, its own builds, or
+the files other compilations sent.
 
 Environment variables are sent, except ones that describe the building
 machine or its session and ones whose names look like credentials (`TOKEN`,

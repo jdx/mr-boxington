@@ -681,6 +681,16 @@ impl Accepted {
                 ))
         );
         reads_nothing_withheld(request.dep_info, &plan.withheld)?;
+        // A server that could not find an output leaves it out, and says the
+        // compiler succeeded all the same. What is at that path here is then
+        // whatever an earlier build left, or nothing.
+        if let Some(absent) = request
+            .outputs
+            .iter()
+            .find(|output| !diagnostics.received.contains(*output))
+        {
+            bail!("the server did not send {}", absent.display());
+        }
         Ok(Completed {
             stdout,
             stderr,
@@ -869,6 +879,25 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
     // A compiler reads the sources of the crates it depends on, to resolve
     // code that their macros expand to, and what it writes differs when they
     // are missing. Each dependency's dep-info, beside its metadata, lists them.
+    //
+    // Only crates Cargo downloaded count. A directory the whole build shares
+    // also holds the dep-info of the workspace's own crates, which a
+    // downloaded package cannot depend on, and whose sources are not this
+    // compilation's to send anywhere.
+    let downloaded: Vec<PathBuf> = cargo_home()
+        .map(|home| vec![home.join("registry/src"), home.join("git/checkouts")])
+        .unwrap_or_default();
+    // The dep-info of the crates named on the command line. One of those
+    // that Cargo did not download is a dependency this cannot describe.
+    let direct: BTreeSet<PathBuf> = request
+        .required_inputs
+        .iter()
+        .filter_map(|path| {
+            let path = absolute(path);
+            let stem = path.file_stem()?.to_str()?;
+            Some(path.with_file_name(format!("{}.d", stem.strip_prefix("lib").unwrap_or(stem))))
+        })
+        .collect();
     let mut beside: BTreeSet<PathBuf> = searched
         .dependencies
         .iter()
@@ -881,13 +910,26 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
             .filter_map(|path| absolute(path).parent().map(Path::to_path_buf)),
     );
     for directory in &beside {
-        for source in dependency_sources(directory) {
-            if !source.starts_with(toolchain)
-                && !is_system(&source)
-                && let Ok(metadata) = std::fs::metadata(&source)
-                && metadata.is_file()
-            {
-                inputs.file(source, &metadata)?;
+        for (dep_info, sources) in dependency_sources(directory, working_dir) {
+            let is_downloaded = sources
+                .iter()
+                .any(|source| downloaded.iter().any(|root| source.starts_with(root)));
+            if !is_downloaded {
+                ensure!(
+                    !direct.contains(&dep_info),
+                    "it depends on a crate Cargo did not download ({})",
+                    dep_info.display()
+                );
+                continue;
+            }
+            for source in sources {
+                if !source.starts_with(toolchain)
+                    && !is_system(&source)
+                    && let Ok(metadata) = std::fs::metadata(&source)
+                    && metadata.is_file()
+                {
+                    inputs.file(source, &metadata)?;
+                }
             }
         }
     }
@@ -987,21 +1029,29 @@ fn cargo_home() -> Option<PathBuf> {
         .or_else(|| dirs::home_dir().map(|home| home.join(".cargo")))
 }
 
-/// The source files named by the dep-info files directly in `directory`.
-fn dependency_sources(directory: &Path) -> BTreeSet<PathBuf> {
-    let mut sources = BTreeSet::new();
+/// Each dep-info file directly in `directory`, with the source files it
+/// names. Cargo writes a workspace member's sources relative to the
+/// directory it runs the compiler in, which is `working_dir`.
+pub(super) fn dependency_sources(
+    directory: &Path,
+    working_dir: &Path,
+) -> Vec<(PathBuf, BTreeSet<PathBuf>)> {
     let Ok(entries) = std::fs::read_dir(directory) else {
-        return sources;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|extension| extension == "d")
-            && let Ok(text) = std::fs::read_to_string(&path)
-        {
-            sources.extend(dep_info_sources(&text));
-        }
-    }
-    sources
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "d"))
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(&path).ok()?;
+            let sources = dep_info_sources(&text)
+                .into_iter()
+                .map(|source| working_dir.join(source))
+                .collect();
+            Some((path, sources))
+        })
+        .collect()
 }
 
 /// The prerequisites in a Makefile-style dep-info file. A space inside a

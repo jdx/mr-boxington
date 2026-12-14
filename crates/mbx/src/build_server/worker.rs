@@ -19,6 +19,7 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -36,6 +37,11 @@ const ABANDONED_SANDBOX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often the client is told a compiler is still running. The client gives
 /// up on a server it has heard nothing from for several of these.
 const HEARTBEAT: Duration = Duration::from_secs(5);
+/// How long a client that holds a slot here may send nothing before its
+/// compiler starts. Listing a compilation's inputs takes a client
+/// milliseconds; one that takes this long has stopped, and the slot is worth
+/// more to the next compilation.
+const CLIENT_QUIET_FOR: Duration = Duration::from_secs(60);
 /// System directories a compiler and the proc macros it loads may need. The
 /// rest of the server's filesystem is not visible in the sandbox.
 const SYSTEM_DIRECTORIES: [&str; 7] = ["usr", "bin", "sbin", "lib", "lib64", "lib32", "etc"];
@@ -46,7 +52,15 @@ pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
     // A private handle, so the thread that later watches for the client going
     // away shares no buffer with the reader below.
     let input = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
-    let mut reader = BufReader::new(input.try_clone()?);
+    let patience = Arc::new(Patience {
+        since: Instant::now(),
+        heard_ms: AtomicU64::new(0),
+        waiting: AtomicBool::new(false),
+    });
+    let mut reader = BufReader::new(Heard {
+        inner: input.try_clone()?,
+        patience: Arc::clone(&patience),
+    });
     // A handle of its own here too: a second thread writes to it while a
     // compiler runs, which a lock on standard output could not be sent to.
     let output = std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
@@ -98,6 +112,7 @@ pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
         None => None,
     };
     write_message(&mut writer, &Message::Accepted, &[])?;
+    Patience::begin(&patience);
 
     let (Message::Execute(execute), _) = read_message(&mut reader)? else {
         bail!("the client did not send the compilation it offered");
@@ -107,6 +122,7 @@ pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
         execute: &execute,
         toolchain: &toolchain,
         state: &state,
+        patience: &patience,
     };
     let outcome = job.run(&mut reader, &mut writer, input);
     drop(permit);
@@ -122,6 +138,72 @@ pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
             let _ = write_message(&mut writer, &Message::Failed { reason }, &[]);
             Ok(ExitCode::FAILURE)
         }
+    }
+}
+
+/// How long ago the client last sent anything, while this process holds a
+/// slot for it and has not started its compiler.
+///
+/// A client that dies closes the connection, and the read that is waiting
+/// for it fails. A client that is alive and has stopped does not, and would
+/// keep the slot for as long as it stays that way.
+struct Patience {
+    since: Instant,
+    heard_ms: AtomicU64,
+    waiting: AtomicBool,
+}
+
+impl Patience {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Start counting. Ends this process, and with it the slot it holds, if
+    /// the client then sends nothing for [`CLIENT_QUIET_FOR`].
+    fn begin(patience: &Arc<Self>) {
+        patience
+            .heard_ms
+            .store(patience.now_ms(), Ordering::Relaxed);
+        patience.waiting.store(true, Ordering::Relaxed);
+        let patience = Arc::clone(patience);
+        std::thread::spawn(move || {
+            while patience.waiting.load(Ordering::Relaxed) {
+                let quiet = patience
+                    .now_ms()
+                    .saturating_sub(patience.heard_ms.load(Ordering::Relaxed));
+                if quiet > CLIENT_QUIET_FOR.as_millis() as u64 {
+                    eprintln!(
+                        "mbx build-server: the client sent nothing for {} seconds; giving up its slot",
+                        CLIENT_QUIET_FOR.as_secs()
+                    );
+                    // The slot is a lock this process holds, so it goes
+                    // with the process.
+                    std::process::exit(1);
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+    }
+
+    /// Everything the compilation needs has arrived.
+    fn end(&self) {
+        self.waiting.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The client's stream, noting each time something arrives on it.
+struct Heard<R> {
+    inner: R,
+    patience: Arc<Patience>,
+}
+
+impl<R: Read> Read for Heard<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        self.patience
+            .heard_ms
+            .store(self.patience.now_ms(), Ordering::Relaxed);
+        Ok(count)
     }
 }
 
@@ -253,6 +335,7 @@ struct Job<'a> {
     execute: &'a Execute,
     toolchain: &'a Toolchain,
     state: &'a Path,
+    patience: &'a Patience,
 }
 
 impl Job<'_> {
@@ -298,6 +381,7 @@ impl Job<'_> {
             store.receive(&digest, &mut reader.take(length))?;
         }
         let receive_ns = elapsed_ns(receiving);
+        self.patience.end();
 
         let preparing = Instant::now();
         let work_root = self.state.join("work");
@@ -336,7 +420,6 @@ impl Job<'_> {
                     .iter()
                     .map(|(name, value)| (name, value)),
             )
-            .env("TMPDIR", "/tmp")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

@@ -7,7 +7,7 @@ Compile for another machine's builds. Started by that machine over SSH.
 
 A machine whose `build_servers` setting names this one runs `ssh <this machine> mbx build-server` for each compilation it sends here, and speaks a binary protocol on the command's standard input and output. There is nothing to start or keep running on this machine, and running the command by hand does nothing useful.
 
-Each compilation takes a slot from this machine's scheduler, like a build started here, and is declined when none is free. It runs in a bubblewrap sandbox that holds only the files the other machine sent. Linux only; needs `bwrap` and the same Rust toolchain as the machine that sends the work.
+Each compilation takes a slot from this machine's scheduler, like a build started here, and is declined when none is free. It runs in a bubblewrap sandbox that puts the files the other machine sent at the paths they have there. Of this machine the compiler sees the system directories (`/usr`, `/etc` and the like) and the Rust toolchain, all read-only, and nothing else: no home directory and none of this machine's own builds. Linux only; needs `bwrap` and the same Rust toolchain as the machine that sends the work.
 
 ## Flags
 - **`-h --help`** — Print help

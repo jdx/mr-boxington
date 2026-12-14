@@ -286,7 +286,7 @@ pub(crate) fn serve(config: &crate::config::Config) -> eyre::Result<std::process
     #[cfg(not(target_os = "linux"))]
     {
         let _ = config;
-        eyre::bail!("a build server must run Linux; this machine can still send work to one")
+        eyre::bail!("a build server must run Linux")
     }
 }
 

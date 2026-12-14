@@ -83,6 +83,26 @@ fn mbx(root: &Path, application: &Path, server_command: &str) -> Command {
     command
 }
 
+/// A server that is a machine of its own as far as mbx can tell: nothing of
+/// the client's environment, and its own cache directory under `root`.
+fn server_command(root: &Path) -> String {
+    // For `sh -c`, so a path with a space or an apostrophe in it survives.
+    let quoted =
+        |value: &std::ffi::OsStr| format!("'{}'", value.to_str().unwrap().replace('\'', "'\\''"));
+    let assignment = |name: &str, value: &std::ffi::OsStr| {
+        let mut pair = std::ffi::OsString::from(format!("{name}="));
+        pair.push(value);
+        quoted(&pair)
+    };
+    format!(
+        "env -i {} {} {} {} build-server",
+        assignment("HOME", root.join("server-home").as_os_str()),
+        assignment("PATH", &std::env::var_os("PATH").unwrap()),
+        assignment("MBX_CACHE_DIR", root.join("server-cache").as_os_str()),
+        quoted(std::ffi::OsStr::new(env!("CARGO_BIN_EXE_mbx"))),
+    )
+}
+
 /// What the client recorded about compilations it sent to a server.
 fn sent(root: &Path) -> Vec<serde_json::Value> {
     std::fs::read_to_string(root.join("cache/build-server/client/log/compilations.jsonl"))
@@ -101,15 +121,7 @@ fn a_dependency_compiles_on_a_build_server_and_the_build_uses_its_output() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path().canonicalize().unwrap();
     let application = fixture(&root);
-    // A machine of its own as far as mbx can tell: nothing of the client's
-    // environment, and its own cache directory.
-    let server = format!(
-        "env -i HOME='{}' PATH='{}' MBX_CACHE_DIR='{}' '{}' build-server",
-        root.join("server-home").display(),
-        std::env::var("PATH").unwrap(),
-        root.join("server-cache").display(),
-        env!("CARGO_BIN_EXE_mbx"),
-    );
+    let server = server_command(&root);
     // Release, because a path dependency is compiled incrementally in the
     // development profile and incremental compilations stay local.
     let build = mbx(&root, &application, &server)
@@ -188,13 +200,7 @@ fn a_server_that_fails_after_accepting_leaves_the_compilation_to_this_machine() 
     // keeps received inputs in is a file.
     std::fs::create_dir_all(root.join("server-cache/build-server")).unwrap();
     std::fs::write(root.join("server-cache/build-server/inputs"), "").unwrap();
-    let server = format!(
-        "env -i HOME='{}' PATH='{}' MBX_CACHE_DIR='{}' '{}' build-server",
-        root.join("server-home").display(),
-        std::env::var("PATH").unwrap(),
-        root.join("server-cache").display(),
-        env!("CARGO_BIN_EXE_mbx"),
-    );
+    let server = server_command(&root);
     let build = mbx(&root, &application, &server)
         .args(["build", "--release"])
         .output()
@@ -231,13 +237,7 @@ fn a_crate_that_reads_a_variable_the_server_is_not_given_compiles_here() {
          }\n",
     )
     .unwrap();
-    let server = format!(
-        "env -i HOME='{}' PATH='{}' MBX_CACHE_DIR='{}' '{}' build-server",
-        root.join("server-home").display(),
-        std::env::var("PATH").unwrap(),
-        root.join("server-cache").display(),
-        env!("CARGO_BIN_EXE_mbx"),
-    );
+    let server = server_command(&root);
     // The name looks like a credential, so it is not sent.
     let build = mbx(&root, &application, &server)
         .env("SERVED_API_TOKEN", "kept")

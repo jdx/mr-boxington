@@ -130,3 +130,39 @@ fn a_command_line_that_names_this_machine_is_not_sent() {
     assert!(!client::is_portable(&arguments(&["@/tmp/arguments"])));
     assert!(!client::is_portable(&arguments(&["--sysroot=/opt/rust"])));
 }
+
+#[test]
+fn dep_info_in_a_directory_is_read_per_crate_with_relative_sources_resolved() {
+    let directory = tempfile::tempdir().unwrap();
+    // A workspace member: Cargo writes its sources relative to where it ran
+    // the compiler.
+    std::fs::write(
+        directory.path().join("member-0123.d"),
+        "target/debug/deps/libmember-0123.rmeta: src/lib.rs src/part.rs\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.path().join("served-4567.d"),
+        "/t/libserved-4567.rmeta: /home/u/.cargo/registry/src/index/served-1.0.0/src/lib.rs\n",
+    )
+    .unwrap();
+    std::fs::write(directory.path().join("libserved-4567.rmeta"), "").unwrap();
+    let mut read = client::dependency_sources(directory.path(), Path::new("/work/space"));
+    read.sort();
+    let sources = |index: usize| read[index].1.iter().cloned().collect::<Vec<_>>();
+    assert_eq!(read.len(), 2);
+    assert_eq!(read[0].0, directory.path().join("member-0123.d"));
+    assert_eq!(
+        sources(0),
+        [
+            Path::new("/work/space/src/lib.rs"),
+            Path::new("/work/space/src/part.rs")
+        ]
+    );
+    assert_eq!(
+        sources(1),
+        [Path::new(
+            "/home/u/.cargo/registry/src/index/served-1.0.0/src/lib.rs"
+        )]
+    );
+}
