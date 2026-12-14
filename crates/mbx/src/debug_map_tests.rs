@@ -162,6 +162,17 @@ fn linker_signed(mut bytes: Vec<u8>, page_shift: u8) -> Vec<u8> {
     directory[37] = CS_HASHTYPE_SHA256;
     directory[39] = page_shift;
     directory.extend_from_slice(identifier);
+    // The load commands are signed, so the signature's size and the end of
+    // `__LINKEDIT` are set before anything is hashed. ld64 leaves room after
+    // the blob.
+    let blob_size = 20 + hash_offset + code_limit.div_ceil(page) * 32 + 40;
+    put_u32(&mut bytes, command.start + 12, blob_size as u32);
+    let file_offset = u64_at(&bytes, parsed.linkedit + 40).unwrap();
+    put_u64(
+        &mut bytes,
+        parsed.linkedit + 48,
+        (code_limit + blob_size) as u64 - file_offset,
+    );
     for chunk in bytes.chunks(page) {
         directory.extend_from_slice(&<sha2::Sha256 as sha2::Digest>::digest(chunk));
     }
@@ -178,9 +189,7 @@ fn linker_signed(mut bytes: Vec<u8>, page_shift: u8) -> Vec<u8> {
         blob.extend_from_slice(&word.to_be_bytes());
     }
     blob.extend(directory);
-    // ld64 leaves room after the blob.
-    blob.resize(blob.len() + 40, 0);
-    put_u32(&mut bytes, command.start + 12, blob.len() as u32);
+    blob.resize(blob_size, 0);
     bytes.extend(blob);
     bytes
 }
@@ -222,6 +231,7 @@ fn a_linker_signed_program_is_patched_and_sealed_again() {
     for page_shift in [12, 14] {
         // Several pages of code the rewrite must leave as they are.
         let original = linker_signed(program_with(&listed, true, 5 * 4096 + 7), page_shift);
+        assert_sealed(&original);
         let path = profile.path().join("app");
         std::fs::write(&path, &original).unwrap();
         assert_eq!(patch(&path, profile.path()).unwrap(), Patched::Rewritten);
