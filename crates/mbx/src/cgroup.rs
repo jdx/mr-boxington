@@ -291,17 +291,30 @@ fn inherited_limit(domains: &[Domain]) -> Option<u64> {
 /// ancestor, in whole CPUs. Unlike `available_parallelism`, process affinity
 /// does not narrow it.
 pub(crate) fn cpu_limit() -> Option<u64> {
-    let (Ok(groups), Ok(mounts)) = (
-        std::fs::read_to_string("/proc/self/cgroup"),
-        std::fs::read_to_string("/proc/self/mountinfo"),
-    ) else {
-        return None;
-    };
-    cpu_limits(&groups, &mounts)
+    let proc = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .zip(std::fs::read_to_string("/proc/self/mountinfo").ok());
+    let (groups, mounts) = proc.unwrap_or_default();
+    cpu_limits(&groups, &mounts, Path::new("/sys/fs/cgroup"))
 }
 
-fn cpu_limits(groups: &str, mounts: &str) -> Option<u64> {
-    let quotas = domains_for(groups, mounts, "cpu")
+/// `root` is where to look when proc names no cgroup, as in containers that
+/// hide membership or mounts.
+fn cpu_limits(groups: &str, mounts: &str, root: &Path) -> Option<u64> {
+    let visible = |controller: &str| {
+        let domains = domains_for(groups, mounts, controller);
+        if !domains.is_empty() {
+            return domains;
+        }
+        [(root.to_path_buf(), true), (root.join(controller), false)]
+            .map(|(path, v2)| Domain {
+                mount: path.clone(),
+                current: path,
+                v2,
+            })
+            .into()
+    };
+    let quotas = visible("cpu")
         .iter()
         .flat_map(|domain| {
             domain
@@ -311,7 +324,7 @@ fn cpu_limits(groups: &str, mounts: &str) -> Option<u64> {
                 .filter_map(|directory| read_cpu_quota(directory, domain.v2))
         })
         .min();
-    let cpusets = domains_for(groups, mounts, "cpuset")
+    let cpusets = visible("cpuset")
         .iter()
         .filter_map(|domain| {
             let effective = if domain.v2 {
@@ -1289,5 +1302,13 @@ mod tests {
         assert!(domains("0::relative", mounts).is_empty());
         assert_eq!(mount_path("/a\\040b\\134c"), Some("/a b\\c".into()));
         assert!(mount_path("/bad\\999").is_none());
+    }
+
+    #[test]
+    fn a_hidden_proc_still_finds_the_containers_own_cpu_limit() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(cpu_limits("", "", root.path()), None);
+        std::fs::write(root.path().join("cpu.max"), "400000 100000\n").unwrap();
+        assert_eq!(cpu_limits("", "", root.path()), Some(4));
     }
 }

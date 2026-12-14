@@ -225,7 +225,7 @@ const PRIORITY_WAIT_FRESHNESS: Duration = Duration::from_secs(2);
 const PRIORITY_STAMP_INTERVAL: Duration = Duration::from_millis(500);
 /// How often a blocked compilation reports its wait status.
 const SLOW_WAIT_NOTICE: Duration = Duration::from_secs(60);
-/// How long a compilation waits on a reservation before saying so.
+/// How long a reservation holds a compilation back before it says so.
 const RESERVATION_NOTICE: Duration = Duration::from_secs(10);
 /// How long the available-memory gate may defer one compilation.
 ///
@@ -782,29 +782,28 @@ fn can_pass_quantized(capacity: u64, live: &[u64], older: &[u64], charge: u64, u
     pass_quantized(capacity, live, older, charge, unit, false, |_, _| {})
 }
 
-/// Check a pass against every total in `reserved` that reservations may still
-/// hold, each taken off the ceiling. Only with all of them gone (zero) must
-/// every queued prefix be reachable.
+/// Check a pass against every total from `held_max` down that reservations may
+/// still charge, each taken off the ceiling. Only with all of them gone (zero)
+/// must every queued prefix be reachable.
 fn pass_beside_reservations(
     capacity: u64,
-    reserved: &std::collections::BTreeSet<u64>,
+    held_max: u64,
     live: &[u64],
     older: &[u64],
     charge: u64,
     mut record: impl FnMut(usize, u64),
 ) -> bool {
-    let mut slacks = std::collections::BTreeMap::new();
-    let allowed = reserved.iter().all(|held| {
-        let room = capacity.saturating_sub(*held);
-        pass_quantized(room, live, older, charge, 1, *held > 0, |index, slack| {
-            let smallest = slacks.entry(index).or_insert(slack);
-            *smallest = slack.min(*smallest);
-        })
-    });
-    for (index, slack) in slacks {
-        record(index, slack);
-    }
-    allowed
+    (0..=held_max.min(capacity)).all(|held| {
+        pass_quantized(
+            capacity - held,
+            live,
+            older,
+            charge,
+            1,
+            held > 0,
+            &mut record,
+        )
+    })
 }
 
 /// `may_never_fit` accepts a prefix that no completion of `live` makes room
@@ -1004,24 +1003,6 @@ fn domain_used(live: &[Lease], domain: &str, outside: u64) -> Resources {
     used
 }
 
-/// Every total the reservations among `leases` can fall to as they exit, less
-/// the `outside` cores that do not count.
-fn reserved_charges<'a>(
-    leases: impl Iterator<Item = &'a Lease>,
-    outside: u64,
-) -> std::collections::BTreeSet<u64> {
-    let mut totals = std::collections::BTreeSet::from([0_u64]);
-    for lease in leases.filter(|lease| lease.reservation) {
-        let cpu = lease.resources().cpu;
-        let with: Vec<_> = totals.iter().map(|sum| sum.saturating_add(cpu)).collect();
-        totals.extend(with);
-    }
-    totals
-        .into_iter()
-        .map(|sum| sum.saturating_sub(outside))
-        .collect()
-}
-
 /// What reservations hold of each resource that they keep the request from
 /// fitting in its domain.
 #[derive(Debug, PartialEq, Eq)]
@@ -1204,13 +1185,18 @@ fn admission_decision_traced<'a>(
                     })
             })
             .collect();
-        // In a domain, reservations share one discount, so their cores are not
-        // separate items to the pass arithmetic. Each total they can fall to
+        // Where this scope discounts reservations, their cores are not separate
+        // items to the pass arithmetic: they share the discount, and a nextest
+        // run gives cores back one at a time. Every total they can still charge
         // is instead taken off the ceiling and checked on its own.
-        let discounted = domain.is_some();
-        let fixed = match domain {
-            Some((_, outside)) => reserved_charges(scoped.iter().copied(), outside),
-            None => std::collections::BTreeSet::from([0]),
+        let outside = domain.map_or(0, |(_, outside)| outside);
+        let discounted = outside > 0;
+        let held_max = if discounted {
+            scope_used(scoped.iter().copied().filter(|lease| lease.reservation))
+                .cpu
+                .saturating_sub(outside)
+        } else {
+            0
         };
         let domain = domain.map(|(id, _)| id);
         let heads: Vec<_> = older
@@ -1255,7 +1241,7 @@ fn admission_decision_traced<'a>(
         // the joint minimum; requiring both independent slack bounds is safe.
         pass_beside_reservations(
             budget.cpu,
-            &fixed,
+            held_max,
             &cpus,
             &head_cpus,
             charge.cpu,
@@ -2585,6 +2571,7 @@ impl Pool {
         let mut last_notice: Option<Duration> = None;
         let mut ledger_cache = None;
         let mut warned_of_reservation = false;
+        let mut held_since: Option<Instant> = None;
         loop {
             // Polls run every 2 to 25 ms. Reuse the plan until history reloads;
             // its calibration features remain paired with the cached charge.
@@ -2647,13 +2634,20 @@ impl Pool {
                 ));
                 last_notice = Some(elapsed);
             }
-            if elapsed >= RESERVATION_NOTICE
-                && !warned_of_reservation
+            held_since = state
+                .held_back_by_reservation
+                .is_some()
+                .then(|| held_since.unwrap_or_else(Instant::now));
+            if !warned_of_reservation
+                && held_since.is_some_and(|since| since.elapsed() >= RESERVATION_NOTICE)
                 && let Some(held) = &state.held_back_by_reservation
             {
                 // Worded without the compiler's name or the elapsed time, so
-                // that the session shows one line for all of its waiters.
-                crate::session::report_shim_warning(&held.warning());
+                // that the session shows one line for all of its waiters. Sent
+                // from its own thread: a warning waits for the agent's reply,
+                // and admission must keep polling.
+                let warning = held.warning();
+                std::thread::spawn(move || crate::session::report_shim_warning(&warning));
                 warned_of_reservation = true;
             }
             std::thread::sleep(jittered(delay));
@@ -3125,8 +3119,12 @@ impl Pool {
         let now = (self.clock)();
         let first_arrival_ms = state.first_arrival_ms;
         let waiters = self.scope_dir().join(WAITERS_DIR);
-        std::fs::create_dir_all(&waiters)?;
-        let waiting = scan_waiters_logged(&waiters, Some(self), events)?;
+        // A failure to read the queue is raised only after the gates: an
+        // error sends a compiler ahead unscheduled, and a deferred attempt
+        // must not get past its gate that way.
+        let waiting = std::fs::create_dir_all(&waiters)
+            .map_err(eyre::Report::from)
+            .and_then(|()| scan_waiters_logged(&waiters, Some(self), events));
         let ticket = state.queued.as_ref().map_or(u64::MAX, |entry| entry.ticket);
         let mut request = self.waiting_record(resources, weight, demand, first_arrival_ms, ticket);
         // A waiter in another container cannot use this container's spare
@@ -3135,7 +3133,7 @@ impl Pool {
         let local_waiting = self.priority == SchedulerPriority::Low
             && self.scope.is_none()
             && (self.domain_priority_wait_is_fresh()
-                || waiting.iter().any(|entry| {
+                || waiting.iter().flatten().any(|entry| {
                     entry.priority == "normal" && entry.domain == self.pressure_domain
                 }));
         let domain = self.priority_budget(
@@ -3150,9 +3148,19 @@ impl Pool {
         }
         request.domain_cpu_cap = Some(domain.cpu);
         request.domain_memory_cap = Some(domain.memory_bytes);
+        // The usual idle-scope escape admits oversized work. While local
+        // normal work waits, that escape must not consume its reserved room.
+        let exceeds_local_headroom = self.priority == SchedulerPriority::Low
+            && local_waiting
+            && ((domain.cpu < self.domain_capacity && resources.cpu > domain.cpu)
+                || (domain.memory_bytes < self.domain_memory_capacity
+                    && resources.memory_bytes > domain.memory_bytes));
         // Before the gates, which return early: an attempt they defer must
-        // still say whether a reservation is also in its way.
-        state.held_back_by_reservation = reservation_holding_back(&live, &request);
+        // still say whether a reservation is also in its way. A request that
+        // waits for priority headroom is not waiting for one.
+        state.held_back_by_reservation = (!exceeds_local_headroom)
+            .then(|| reservation_holding_back(&live, &request))
+            .flatten();
         // Broken sensing disables only this advisory gate, never CPU scheduling.
         let pressure_state = (self.pressure && self.bytes_per_permit > 0)
             .then(|| crate::pressure::domain_state(&self.dir, self.pressure_domain));
@@ -3211,22 +3219,14 @@ impl Pool {
             self.gated(state, "available-memory", events, || request.clone());
             return Ok(None);
         }
+        let waiting = waiting?;
         let trace = self
             .events
             .then(|| std::cell::RefCell::new(decisions::Trace::default()));
-        // The usual idle-scope escape admits oversized work. While local
-        // normal work waits, that escape must not consume its reserved room.
-        let exceeds_local_headroom = self.priority == SchedulerPriority::Low
-            && local_waiting
-            && ((domain.cpu < self.domain_capacity && resources.cpu > domain.cpu)
-                || (domain.memory_bytes < self.domain_memory_capacity
-                    && resources.memory_bytes > domain.memory_bytes));
         if exceeds_local_headroom {
             // Like a memory-gated demand, this cannot run yet. Keeping it as
             // a queue head would prevent smaller background work from using
             // the unreserved part of the container's budget.
-            // It is waiting for the headroom, not for any reservation.
-            state.held_back_by_reservation = None;
             self.gated(state, "priority-headroom", events, || request.clone());
             return Ok(None);
         }
