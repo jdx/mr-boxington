@@ -176,6 +176,8 @@ fn dep_info_in_a_directory_is_read_per_crate_with_relative_sources_resolved() {
 }
 
 /// One crate's dep-info with these lines, as `dependency_sources` reads it.
+/// Only the test below uses it, and that one's paths are Unix paths.
+#[cfg(unix)]
 fn described(lines: &str) -> client::Described {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("some-0123.d"), lines).unwrap();
