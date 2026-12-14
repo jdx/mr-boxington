@@ -20,6 +20,8 @@ const N_OSO: u8 = 0x66;
 const NLIST_LEN: usize = 16;
 /// Far more than any header rustc's linker writes; a larger claim is not one.
 const MAX_LOAD_COMMANDS_LEN: u32 = 16 << 20;
+/// Longer than any path a file system here accepts, terminator included.
+const MAX_NAME_LEN: usize = 16 << 10;
 
 /// The object files `program`'s debug map names beside it, in its own
 /// directory: the ones its compilation wrote and its symbolizer reads.
@@ -139,8 +141,10 @@ fn object_names(file: &mut (impl Read + Seek)) -> Result<Vec<Vec<u8>>> {
         else {
             bail!("Mach-O symbol name lies outside the string table");
         };
-        let Some(end) = rest.iter().position(|byte| *byte == 0) else {
-            bail!("Mach-O symbol name is not terminated");
+        // Bounded, so many offsets into one unterminated run cannot each scan
+        // the rest of the table.
+        let Some(end) = rest.iter().take(MAX_NAME_LEN).position(|byte| *byte == 0) else {
+            bail!("Mach-O symbol name is not terminated within {MAX_NAME_LEN} bytes");
         };
         names.push(rest[..end].to_vec());
     }
@@ -262,6 +266,12 @@ mod tests {
         let entry = HEADER_LEN as usize + 48;
         wild[entry..entry + 4].copy_from_slice(&10_000_u32.to_le_bytes());
         assert!(object_names(&mut Cursor::new(wild)).is_err());
+        // A name is bounded even when the table terminates it further on.
+        let longest = "a".repeat(MAX_NAME_LEN - 1);
+        let names = object_names(&mut Cursor::new(macho(&[(N_OSO, &longest)]))).unwrap();
+        assert_eq!(names, [longest.as_bytes()]);
+        let overlong = "a".repeat(MAX_NAME_LEN);
+        assert!(object_names(&mut Cursor::new(macho(&[(N_OSO, &overlong)]))).is_err());
         // Without a symbol table there is no map, which is not an error.
         let mut stripped = macho(&[]);
         let symtab = HEADER_LEN as usize + 24;
