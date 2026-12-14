@@ -54,6 +54,7 @@ fn action(
 
 fn session(events: Vec<SessionEvent>) -> RecordedSession {
     RecordedSession {
+        id: "1".into(),
         workspace: "/work".into(),
         identity: Some("project".into()),
         command: vec!["build".into()],

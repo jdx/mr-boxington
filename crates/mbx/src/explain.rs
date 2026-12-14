@@ -6,6 +6,7 @@ use eyre::{Context, Result};
 use mbx_cache_core::ActionDiagnostic;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -29,11 +30,52 @@ pub(crate) fn run_with_settings(
     finish(&log, status)
 }
 
-/// Replay the newest recorded build for this workspace and explain its misses
-/// against the most recent earlier recording of each compilation unit.
-pub(crate) fn last(config: &Config) -> Result<ExitCode> {
-    let (target, baselines) = last_recorded(config)?;
-    display_last(&target, &baselines);
+/// Replay a recorded build and explain its misses against earlier
+/// recordings of each compilation unit.
+///
+/// `build` names the recorded build to explain instead of this workspace's
+/// newest one, and `against` names the builds to compare it with instead of
+/// this store's earlier recordings. Either may be a session ID, a session
+/// file, or a directory of session files, such as one copied from CI.
+pub(crate) fn last(
+    config: &Config,
+    build: Option<&Path>,
+    against: Option<&Path>,
+) -> Result<ExitCode> {
+    let store = config.store_dir();
+    let (target, baselines) = match build {
+        Some(build) => {
+            let mut sessions = load_sessions(&store, build)?;
+            let target = sessions
+                .pop()
+                .expect("load_sessions never returns an empty list");
+            let baselines = match against {
+                Some(_) => Baselines::default(),
+                None => {
+                    let mut earlier = recorded_sessions(&store)?;
+                    earlier.retain(|session| session.id < target.id);
+                    Baselines::collect(&earlier, &target)
+                }
+            };
+            (target, baselines)
+        }
+        None => last_recorded(config)?,
+    };
+    let baselines = match against {
+        Some(against) => {
+            let mut sessions = load_sessions(&store, against)?;
+            sessions.retain(|session| session.id != target.id);
+            if sessions.is_empty() {
+                eyre::bail!(
+                    "{} holds no recorded build other than the one being explained",
+                    against.display()
+                );
+            }
+            Baselines::explicit(&sessions, &target)
+        }
+        None => baselines,
+    };
+    display_last(&target, &baselines, build.is_some(), against);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -95,6 +137,9 @@ fn select_recorded_session(sessions: &[RecordedSession], cwd: &Path) -> Option<u
 }
 
 pub(crate) struct RecordedSession {
+    /// The session's ID: its file name without `.jsonl`, which sorts in the
+    /// order the builds started.
+    pub(crate) id: String,
     pub(crate) workspace: std::path::PathBuf,
     /// What that build called the project, when it recorded one.
     pub(crate) identity: Option<String>,
@@ -102,7 +147,22 @@ pub(crate) struct RecordedSession {
     pub(crate) events: Vec<SessionEvent>,
 }
 
-type RecordedKeys = BTreeMap<(String, String), ActionDiagnostic>;
+type RecordedKeys = BTreeMap<(String, String), Recording>;
+
+/// One earlier recording of a compilation unit, and the build it came from.
+pub(crate) struct Recording {
+    diagnostic: ActionDiagnostic,
+    /// Index into [`Baselines::sources`].
+    source: usize,
+}
+
+/// A build that recorded at least one baseline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BaselineSource {
+    pub(crate) id: String,
+    pub(crate) workspace: std::path::PathBuf,
+    pub(crate) command: Vec<String>,
+}
 
 /// What an earlier build recorded for the same compilation unit.
 ///
@@ -122,28 +182,51 @@ type RecordedKeys = BTreeMap<(String, String), ActionDiagnostic>;
 /// `${workspace}/build.rs` answers to -- so without this, an unrelated
 /// repository could be offered as the explanation for a miss. Recordings from
 /// before the identity was written carry none, and a missing identity is not a
-/// match.
+/// match. Builds named with `--against` are exempt: the reader chose them.
 #[derive(Default)]
 pub(crate) struct Baselines {
     here: RecordedKeys,
     elsewhere: RecordedKeys,
+    sources: Vec<BaselineSource>,
+    /// How many builds were named with `--against`, whether or not they
+    /// recorded anything this build can be compared with.
+    named: usize,
+    /// Whether the newest recording wins whichever checkout made it, as it
+    /// does for builds the reader named.
+    newest_wins: bool,
     /// Whether a session this drew on stopped recording before it finished.
     pub(crate) truncated: bool,
 }
 
 impl Baselines {
     pub(crate) fn collect(sessions: &[RecordedSession], target: &RecordedSession) -> Self {
+        Self::collect_matching(sessions, target, |session| {
+            session.identity.is_some() && session.identity == target.identity
+        })
+    }
+
+    /// Baselines from builds the reader named, whatever project they record.
+    fn explicit(sessions: &[RecordedSession], target: &RecordedSession) -> Self {
+        let mut baselines = Self::collect_matching(sessions, target, |_| true);
+        baselines.named = sessions.len();
+        baselines.newest_wins = true;
+        baselines
+    }
+
+    fn collect_matching(
+        sessions: &[RecordedSession],
+        target: &RecordedSession,
+        same_project: impl Fn(&RecordedSession) -> bool,
+    ) -> Self {
         let mut baselines = Self::default();
         let mut truncated = false;
         for session in sessions {
-            let recorded = if session.workspace == target.workspace {
-                &mut baselines.here
-            } else if session.identity.is_some() && session.identity == target.identity {
-                &mut baselines.elsewhere
-            } else {
+            let here = session.workspace == target.workspace;
+            if !here && !same_project(session) {
                 continue;
-            };
-            truncated |= is_truncated(session);
+            }
+            let source = baselines.sources.len();
+            let mut recorded_any = false;
             for event in &session.events {
                 if let SessionEvent::Action {
                     outcome,
@@ -157,56 +240,173 @@ impl Baselines {
                     )
                     && let Some(unit) = compilation_unit(diagnostic)
                 {
-                    recorded.insert((crate_name.clone(), unit), diagnostic.clone());
+                    let recorded = if here {
+                        &mut baselines.here
+                    } else {
+                        &mut baselines.elsewhere
+                    };
+                    recorded.insert(
+                        (crate_name.clone(), unit),
+                        Recording {
+                            diagnostic: diagnostic.clone(),
+                            source,
+                        },
+                    );
+                    recorded_any = true;
                 }
+            }
+            truncated |= is_truncated(session);
+            if recorded_any {
+                baselines.sources.push(BaselineSource {
+                    id: session.id.clone(),
+                    workspace: session.workspace.clone(),
+                    command: session.command.clone(),
+                });
             }
         }
         baselines.truncated = truncated;
         baselines
     }
 
+    /// This unit's baseline, and whether it comes from another checkout.
+    ///
+    /// Sources are numbered in build order, so with `newest_wins` the higher
+    /// source is the newer recording.
+    fn chosen(&self, key: &(String, String)) -> Option<(&Recording, bool)> {
+        match (self.here.get(key), self.elsewhere.get(key)) {
+            (Some(here), Some(elsewhere)) if self.newest_wins && elsewhere.source > here.source => {
+                Some((elsewhere, true))
+            }
+            (Some(here), _) => Some((here, false)),
+            (None, Some(elsewhere)) => Some((elsewhere, true)),
+            (None, None) => None,
+        }
+    }
+
+    fn recording(&self, key: &(String, String)) -> Option<&Recording> {
+        self.chosen(key).map(|(recording, _)| recording)
+    }
+
     fn get(&self, key: &(String, String)) -> Option<&ActionDiagnostic> {
-        self.here.get(key).or_else(|| self.elsewhere.get(key))
+        self.recording(key).map(|recording| &recording.diagnostic)
+    }
+
+    /// The build that recorded this unit's baseline.
+    fn source(&self, key: &(String, String)) -> Option<&BaselineSource> {
+        self.recording(key)
+            .and_then(|recording| self.sources.get(recording.source))
     }
 
     /// Whether the baseline for this unit comes from another checkout rather
     /// than from this workspace.
     fn is_other_checkout(&self, key: &(String, String)) -> bool {
-        !self.here.contains_key(key) && self.elsewhere.contains_key(key)
+        self.chosen(key).is_some_and(|(_, elsewhere)| elsewhere)
     }
+}
+
+/// Recorded builds named by a session ID, a session file, or a directory of
+/// session files, oldest first.
+fn load_sessions(store: &Path, spec: &Path) -> Result<Vec<RecordedSession>> {
+    let mut files = Vec::new();
+    if spec.is_dir() {
+        for entry in std::fs::read_dir(spec)
+            .wrap_err_with(|| format!("failed to read {}", spec.display()))?
+        {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
+                files.push(path);
+            }
+        }
+        files.sort();
+    } else if spec.is_file() {
+        files.push(spec.to_path_buf());
+    } else if let Some(id) = spec
+        .to_str()
+        .filter(|id| !id.is_empty() && !id.contains(['/', '\\']) && !id.starts_with('.'))
+    {
+        let path = crate::events::session_paths(store, id).events;
+        if !path.is_file() {
+            eyre::bail!(
+                "no recorded build {id} was found in {}; name a session ID, a session file, or a directory of session files",
+                store.join(crate::events::SESSIONS_DIR).display()
+            );
+        }
+        files.push(path);
+    } else {
+        eyre::bail!("{} does not exist", spec.display());
+    }
+    let mut sessions = Vec::new();
+    for file in &files {
+        if let Some(session) = read_session(file)? {
+            sessions.push(session);
+        }
+    }
+    if sessions.is_empty() {
+        eyre::bail!("{} holds no recorded build", spec.display());
+    }
+    // File names may have changed in transit; the recorded IDs order the
+    // builds as they ran.
+    sessions.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(sessions)
+}
+
+/// One recorded build, or `None` when the file holds no session start.
+fn read_session(path: &Path) -> Result<Option<RecordedSession>> {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).wrap_err_with(|| format!("failed to read {}", path.display()));
+        }
+    };
+    let events = crate::events::parse_events(&contents);
+    let Some((recorded_id, workspace, command, identity)) =
+        events.iter().find_map(|event| match event {
+            SessionEvent::SessionStarted {
+                session,
+                workspace_root,
+                command,
+                identity,
+                ..
+            } => Some((
+                session.clone(),
+                workspace_root.clone(),
+                command.clone(),
+                identity.clone(),
+            )),
+            _ => None,
+        })
+    else {
+        return Ok(None);
+    };
+    // The recorded ID survives a copy under another name, which a CI artifact
+    // often is; the file name stands in only for a stream that lacks one.
+    let id = if recorded_id.is_empty() {
+        path.file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        recorded_id
+    };
+    Ok(Some(RecordedSession {
+        id,
+        workspace,
+        identity,
+        command,
+        events,
+    }))
 }
 
 fn recorded_sessions(store: &Path) -> Result<Vec<RecordedSession>> {
     let mut sessions = Vec::new();
     for id in crate::events::session_ids(store) {
         let path = crate::events::session_paths(store, &id).events;
-        let contents = match std::fs::read_to_string(&path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).wrap_err_with(|| format!("failed to read {}", path.display()));
-            }
-        };
-        let events = crate::events::parse_events(&contents);
-        let Some((recorded_workspace, command, identity)) =
-            events.iter().find_map(|event| match event {
-                SessionEvent::SessionStarted {
-                    workspace_root,
-                    command,
-                    identity,
-                    ..
-                } => Some((workspace_root, command, identity)),
-                _ => None,
-            })
-        else {
-            continue;
-        };
-        sessions.push(RecordedSession {
-            workspace: recorded_workspace.clone(),
-            identity: identity.clone(),
-            command: command.clone(),
-            events,
-        });
+        if let Some(session) = read_session(&path)? {
+            sessions.push(session);
+        }
     }
     Ok(sessions)
 }
@@ -239,20 +439,29 @@ fn shell_word(argument: &str, windows: bool) -> Cow<'_, str> {
     }
 }
 
-fn display_last(session: &RecordedSession, baselines: &Baselines) {
-    let command = if session.command.is_empty() {
+/// A recorded Cargo command as it would be typed.
+fn command_line(command: &[String]) -> String {
+    if command.is_empty() {
         "cargo".to_string()
     } else {
         format!(
             "cargo {}",
-            session
-                .command
+            command
                 .iter()
                 .map(|argument| shell_word(argument, cfg!(windows)))
                 .collect::<Vec<_>>()
                 .join(" ")
         )
-    };
+    }
+}
+
+fn display_last(
+    session: &RecordedSession,
+    baselines: &Baselines,
+    named: bool,
+    against: Option<&Path>,
+) {
+    let command = command_line(&session.command);
     let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
     for event in &session.events {
         if let SessionEvent::Action { outcome, .. } = event {
@@ -264,10 +473,26 @@ fn display_last(session: &RecordedSession, baselines: &Baselines) {
         .map(|(outcome, count)| format!("{count} {outcome}"))
         .collect::<Vec<_>>()
         .join(", ");
-    crate::session::note(&format!(
-        "cache explanation: last recorded build\n  workspace: {}\n  command: {command}\n  results: {summary}",
+    let mut header = format!(
+        "cache explanation: {} recorded build\n  build: {}\n  workspace: {}\n  command: {command}\n  results: {summary}",
+        if named { "a" } else { "last" },
+        session.id,
         session.workspace.display()
-    ));
+    );
+    if let Some(against) = against {
+        let _ = write!(
+            header,
+            "\n  against: {} ({} recorded {})",
+            against.display(),
+            baselines.named,
+            if baselines.named == 1 {
+                "build"
+            } else {
+                "builds"
+            },
+        );
+    }
+    crate::session::note(&header);
     // A large workspace reaches the per-session cap partway through a build,
     // and the counts above then describe the rows that fit rather than the
     // build. Saying so is the difference between a partial answer and a wrong
@@ -299,70 +524,242 @@ fn display_last(session: &RecordedSession, baselines: &Baselines) {
         crate::session::note(&line);
     }
 
-    let misses = session.events.iter().filter_map(|event| match event {
-        SessionEvent::Action {
-            outcome: ActionOutcome::Miss,
-            crate_name,
-            diagnostic,
-            ..
-        } => Some((
-            crate_name.as_deref().unwrap_or("<unknown crate>"),
-            diagnostic.as_ref(),
-        )),
-        _ => None,
-    });
+    let explained = explained_compilations(session, baselines);
+    // Name the build each comparison is against. One line serves when every
+    // crate shares a baseline; otherwise each crate names its own.
+    let sources: BTreeSet<&str> = explained
+        .iter()
+        .filter_map(|compilation| compilation.source.map(|source| source.id.as_str()))
+        .collect();
+    let shared_source = sources.len() == 1;
+    if shared_source
+        && let Some(source) = explained.iter().find_map(|compilation| compilation.source)
+    {
+        crate::session::note(&format!(
+            "\ncompared with build {}",
+            source_line(source, session)
+        ));
+    }
+
     let mut found = false;
-    for (crate_name, diagnostic) in misses {
+    for compilation in explained.iter().filter(|compilation| compilation.looked_up) {
         if !found {
             crate::session::note("\nmissed crates");
             found = true;
         }
-        crate::session::note(&format!("\n{crate_name}"));
-        if let Some(value) = diagnostic
-            && value.components.contains_key("path-specific C object")
-        {
-            let roots = value
-                .components
-                .keys()
-                .filter_map(|name| name.strip_prefix(RETAINED_ROOT_COMPONENT))
-                .collect::<Vec<_>>();
-            crate::session::note(&path_specific_note(roots.iter().copied()));
-            // The setting skips only objects no other checkout can reuse.
-            if roots.is_empty()
-                || roots
-                    .iter()
-                    .any(|root| crate::cc::CHECKOUT_ROOTS.contains(root))
-            {
-                crate::session::note(
-                    "  `mbx settings set cc_store_path_specific false` (or MBX_CC_STORE_PATH_SPECIFIC=0) skips storing these objects in disposable worktrees; existing entries remain readable",
-                );
-            }
-            continue;
+        explain_compilation(compilation, baselines, session, shared_source);
+    }
+
+    // A compilation runs without a lookup when no earlier build predicted its
+    // key, which is how a new set of features, flags, environment values, or a
+    // new toolchain first appears. It missed the cache all the same, and it is
+    // the shape the most common surprise takes, so it is explained like a miss
+    // whenever an earlier recording of the unit exists to compare with.
+    let mut unlooked = false;
+    for compilation in explained
+        .iter()
+        .filter(|compilation| !compilation.looked_up)
+    {
+        if !unlooked {
+            crate::session::note(
+                "\ncrates compiled without a cache lookup\n  mbx had no key to look up for these, usually because no earlier build predicted one for these arguments; each is compared with the last recording of the same compilation",
+            );
+            unlooked = true;
         }
-        let previous = previous_recording(baselines, crate_name, diagnostic);
-        match (previous, diagnostic) {
-            (Some(previous), Some(current)) => {
-                display_diff(previous, current);
-                if compilation_unit(current).is_some_and(|unit| {
-                    baselines.is_other_checkout(&(crate_name.to_string(), unit))
-                }) {
-                    for line in checkout_hint(previous, current) {
-                        crate::session::note(&line);
-                    }
+        explain_compilation(compilation, baselines, session, shared_source);
+    }
+    if !found && !unlooked {
+        crate::session::note("\nno cache misses were recorded");
+    }
+    let unmatched = unmatched_compilations(session, baselines);
+    if unmatched > 0 {
+        let (count, verb) = if unmatched == 1 {
+            ("1 compilation".to_string(), "has")
+        } else {
+            (format!("{unmatched} compilations"), "have")
+        };
+        crate::session::note(&if against.is_some() {
+            format!(
+                "\n{count} ran without a cache lookup and {verb} no recording in the builds named with --against"
+            )
+        } else {
+            format!(
+                "\n{count} ran without a cache lookup and {verb} no earlier recording to compare with; to compare with a build recorded elsewhere, such as a CI run, pass its session files with --against"
+            )
+        });
+    }
+}
+
+/// Compilations that ran without a lookup, recorded their key, and have no
+/// baseline: a first build, or a build whose baseline is somewhere else.
+fn unmatched_compilations(session: &RecordedSession, baselines: &Baselines) -> usize {
+    session
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                SessionEvent::Action {
+                    outcome: ActionOutcome::Unconsulted,
+                    crate_name: Some(crate_name),
+                    diagnostic: Some(diagnostic),
+                    metadata,
+                    ..
+                } if lacked_a_prediction(metadata) && compilation_unit(diagnostic).is_some_and(|unit| {
+                    baselines.source(&(crate_name.clone(), unit)).is_none()
+                })
+            )
+        })
+        .count()
+}
+
+/// One compilation `mbx explain --last` explains.
+struct ExplainedCompilation<'a> {
+    crate_name: &'a str,
+    diagnostic: Option<&'a ActionDiagnostic>,
+    /// Whether mbx looked this compilation's key up: a miss, rather than a
+    /// compilation that ran with no key to look up.
+    looked_up: bool,
+    /// The build that recorded this compilation's baseline.
+    source: Option<&'a BaselineSource>,
+}
+
+/// Every miss, then every compilation that ran without a lookup and has an
+/// earlier recording to compare with, in recorded order.
+///
+/// A compilation without a lookup and without an earlier recording is a
+/// first build, which needs no explanation.
+fn explained_compilations<'a>(
+    session: &'a RecordedSession,
+    baselines: &'a Baselines,
+) -> Vec<ExplainedCompilation<'a>> {
+    session
+        .events
+        .iter()
+        .filter_map(|event| {
+            let SessionEvent::Action {
+                outcome,
+                crate_name,
+                diagnostic,
+                metadata,
+                ..
+            } = event
+            else {
+                return None;
+            };
+            let crate_name = crate_name.as_deref().unwrap_or("<unknown crate>");
+            let key = diagnostic
+                .as_ref()
+                .and_then(compilation_unit)
+                .map(|unit| (crate_name.to_string(), unit));
+            let source = key.as_ref().and_then(|key| baselines.source(key));
+            match outcome {
+                ActionOutcome::Miss => Some(ExplainedCompilation {
+                    crate_name,
+                    diagnostic: diagnostic.as_ref(),
+                    looked_up: true,
+                    source,
+                }),
+                ActionOutcome::Unconsulted if source.is_some() && lacked_a_prediction(metadata) => {
+                    Some(ExplainedCompilation {
+                        crate_name,
+                        diagnostic: diagnostic.as_ref(),
+                        looked_up: false,
+                        source,
+                    })
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Whether a compilation skipped the lookup because no prediction named its
+/// key, the case the comparison explains.
+///
+/// The other reasons are not a changed key: private incremental state, an
+/// eager rebuild, a key mbx would not share, or a prediction that failed.
+/// `mbx analyze` accounts for those. Recordings from before mbx kept a reason
+/// carry none, and that was the common case then.
+fn lacked_a_prediction(metadata: &mbx_cache_core::CompileMetadata) -> bool {
+    matches!(
+        metadata.skip_reason.as_deref(),
+        None | Some("no-prediction")
+    )
+}
+
+/// A baseline build as a reader can find it again: its ID, its command, and
+/// its workspace when that is not the explained build's.
+fn source_line(source: &BaselineSource, session: &RecordedSession) -> String {
+    let mut line = format!("{}: {}", source.id, command_line(&source.command));
+    if source.workspace != session.workspace {
+        let _ = write!(line, "\n  in {}", source.workspace.display());
+    }
+    line
+}
+
+fn explain_compilation(
+    compilation: &ExplainedCompilation<'_>,
+    baselines: &Baselines,
+    session: &RecordedSession,
+    shared_source: bool,
+) {
+    let crate_name = compilation.crate_name;
+    let diagnostic = compilation.diagnostic;
+    crate::session::note(&format!("\n{crate_name}"));
+    if let Some(value) = diagnostic
+        && value.components.contains_key("path-specific C object")
+    {
+        let roots = value
+            .components
+            .keys()
+            .filter_map(|name| name.strip_prefix(RETAINED_ROOT_COMPONENT))
+            .collect::<Vec<_>>();
+        crate::session::note(&path_specific_note(roots.iter().copied()));
+        // The setting skips only objects no other checkout can reuse.
+        if roots.is_empty()
+            || roots
+                .iter()
+                .any(|root| crate::cc::CHECKOUT_ROOTS.contains(root))
+        {
+            crate::session::note(
+                "  `mbx settings set cc_store_path_specific false` (or MBX_CC_STORE_PATH_SPECIFIC=0) skips storing these objects in disposable worktrees; existing entries remain readable",
+            );
+        }
+        return;
+    }
+    if !shared_source && let Some(source) = compilation.source {
+        crate::session::note(&format!(
+            "  compared with build {}",
+            source_line(source, session).replace("\n", "\n  ")
+        ));
+    }
+    let previous = previous_recording(baselines, crate_name, diagnostic);
+    match (previous, diagnostic) {
+        (Some(previous), Some(current)) => {
+            if !compilation.looked_up && previous.action == current.action {
+                crate::session::note(
+                    "  an earlier build produced this same key, but no prediction named it, so it was not looked up",
+                );
+                return;
+            }
+            display_diff(previous, current);
+            if compilation_unit(current)
+                .is_some_and(|unit| baselines.is_other_checkout(&(crate_name.to_string(), unit)))
+            {
+                for line in checkout_hint(previous, current) {
+                    crate::session::note(&line);
                 }
             }
-            (None, _) => crate::session::note(if baselines.truncated {
-                "  no earlier build recorded key details for this crate; an earlier build stopped recording at the per-session size limit, so its details may be among the rows that were dropped"
-            } else {
-                "  no earlier build recorded key details for this crate; the cache may be cold, this action may use another adapter, or its history may have expired"
-            }),
-            (Some(_), None) => crate::session::note(
-                "  key details were not recorded for this action; run another rustc compilation before comparing inputs",
-            ),
         }
-    }
-    if !found {
-        crate::session::note("\nno cache misses were recorded");
+        (None, _) => crate::session::note(if baselines.truncated {
+            "  no earlier build recorded key details for this crate; an earlier build stopped recording at the per-session size limit, so its details may be among the rows that were dropped"
+        } else {
+            "  no earlier build recorded key details for this crate; the cache may be cold, this action may use another adapter, or its history may have expired"
+        }),
+        (Some(_), None) => crate::session::note(
+            "  key details were not recorded for this action; run another rustc compilation before comparing inputs",
+        ),
     }
 }
 
@@ -481,6 +878,13 @@ fn diff_lines(previous: &ActionDiagnostic, current: &ActionDiagnostic) -> Vec<St
     }
     let components = changed_keys(&previous.components, &current.components);
     let inputs = changed_keys(&previous.inputs, &current.inputs);
+    // Cargo's hash for a unit names its files and directories, so it moves
+    // these arguments whenever anything it hashes changes. Listing them as
+    // causes sent readers after paths; they are reported as the consequence
+    // they are, and as the only clue when nothing else changed.
+    let (components, unit_hash): (Vec<_>, Vec<_>) = components
+        .into_iter()
+        .partition(|name| !follows_unit_hash(name));
     let mut lines = Vec::new();
     // A compilation whose own key material is identical did not change; one of
     // the artifacts it consumes did, and the crate that produced that artifact
@@ -500,7 +904,32 @@ fn diff_lines(previous: &ActionDiagnostic, current: &ActionDiagnostic) -> Vec<St
     }
     if !components.is_empty() {
         lines.push("  key details changed since the last recording:".into());
-        lines.extend(components.into_iter().map(|name| format!("    - {name}")));
+        lines.extend(components.iter().map(|name| {
+            if name.starts_with("argument --cfg") {
+                format!("    - {name} (a Cargo feature or a --cfg flag)")
+            } else {
+                format!("    - {name}")
+            }
+        }));
+    }
+    if !unit_hash.is_empty() {
+        let names = unit_hash
+            .iter()
+            .map(|name| flag_name(name))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if components.is_empty() && inputs.is_empty() {
+            lines.push(format!(
+                "  only Cargo's hash for this unit changed ({}); Cargo derives it from the profile, features, RUSTFLAGS, toolchain, and dependencies, so one of those differs from the earlier build even where mbx leaves it out of the key",
+                join_names(&names),
+            ));
+        } else {
+            lines.push(format!(
+                "  Cargo's hash for this unit moved as a result: {}",
+                join_names(&names),
+            ));
+        }
     }
     if !inputs.is_empty() {
         lines.push("  inputs changed since the last recording:".into());
@@ -518,6 +947,42 @@ fn diff_lines(previous: &ActionDiagnostic, current: &ActionDiagnostic) -> Vec<St
         );
     }
     lines
+}
+
+/// A component that names a flag, spelled as it is passed to rustc.
+fn flag_name(component: &str) -> String {
+    let flag = component.strip_prefix("argument ").unwrap_or(component);
+    for (long, short) in [
+        ("--codegen ", "-C "),
+        ("--C ", "-C "),
+        ("--Z ", "-Z "),
+        ("--L", "-L "),
+    ] {
+        if let Some(rest) = flag.strip_prefix(long) {
+            return format!("{short}{rest}");
+        }
+    }
+    flag.to_string()
+}
+
+/// Whether a key component moves only because Cargo's hash for the unit did.
+///
+/// Cargo derives a unit's `-C metadata`, its file-name suffix, its output
+/// directory, and the paths of the artifacts it reads from the hashes of the
+/// unit and its dependencies. Only the `dependency` search path is Cargo's; a
+/// `native` one comes from a build script and is a change of its own.
+pub(crate) fn follows_unit_hash(component: &str) -> bool {
+    [
+        "argument --extern",
+        "argument --Ldependency",
+        "argument --C metadata",
+        "argument --C extra-filename",
+        "argument --codegen metadata",
+        "argument --codegen extra-filename",
+        "argument --out-dir",
+    ]
+    .iter()
+    .any(|prefix| component.starts_with(prefix))
 }
 
 /// What to set when a miss is compared with another checkout's build and the
@@ -851,6 +1316,23 @@ pub(crate) fn guidance(kind: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recorded_keys<const N: usize>(
+        entries: [((String, String), ActionDiagnostic); N],
+    ) -> RecordedKeys {
+        entries
+            .into_iter()
+            .map(|(key, diagnostic)| {
+                (
+                    key,
+                    Recording {
+                        diagnostic,
+                        source: 0,
+                    },
+                )
+            })
+            .collect()
+    }
 
     #[test]
     fn a_path_specific_miss_names_the_roots_the_object_retains() {
@@ -1276,6 +1758,7 @@ mod tests {
             inputs: BTreeMap::new(),
         };
         RecordedSession {
+            id: action.into(),
             workspace: workspace.into(),
             identity: identity.map(str::to_string),
             command: vec!["build".into()],
@@ -1426,8 +1909,8 @@ mod tests {
         );
         let baselines = Baselines {
             here: RecordedKeys::new(),
-            elsewhere: RecordedKeys::from([(key, elsewhere)]),
-            truncated: false,
+            elsewhere: recorded_keys([(key, elsewhere)]),
+            ..Default::default()
         };
 
         let matched = previous_recording(&baselines, "shared_name", Some(&current)).unwrap();
@@ -1453,9 +1936,9 @@ mod tests {
             compilation_unit(&current).unwrap(),
         );
         let baselines = Baselines {
-            here: RecordedKeys::from([(key.clone(), diagnostic("here"))]),
-            elsewhere: RecordedKeys::from([(key, diagnostic("elsewhere"))]),
-            truncated: false,
+            here: recorded_keys([(key.clone(), diagnostic("here"))]),
+            elsewhere: recorded_keys([(key, diagnostic("elsewhere"))]),
+            ..Default::default()
         };
 
         let matched = previous_recording(&baselines, "shared_name", Some(&current)).unwrap();
@@ -1476,7 +1959,7 @@ mod tests {
         let test = diagnostic("test-unit", "test-hit");
         let current = diagnostic("lib-unit", "lib-miss");
         let baselines = Baselines {
-            here: RecordedKeys::from([
+            here: recorded_keys([
                 (("shared_name".into(), compilation_unit(&lib).unwrap()), lib),
                 (
                     ("shared_name".into(), compilation_unit(&test).unwrap()),
@@ -1484,13 +1967,464 @@ mod tests {
                 ),
             ]),
             elsewhere: RecordedKeys::new(),
-            truncated: false,
+            ..Default::default()
         };
 
         let matched = previous_recording(&baselines, "shared_name", Some(&current)).unwrap();
         assert_eq!(
             matched.action,
             mbx_cache_core::CacheDigest::blake3(b"lib-hit")
+        );
+    }
+
+    fn unit_diagnostic(unit: &str, action: &str, components: &[(&str, &str)]) -> ActionDiagnostic {
+        let digest = |value: &str| mbx_cache_core::CacheDigest::blake3(value.as_bytes());
+        let mut recorded: BTreeMap<String, mbx_cache_core::CacheDigest> = components
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), digest(value)))
+            .collect();
+        recorded.insert("compilation unit".into(), digest(unit));
+        ActionDiagnostic {
+            action: digest(action),
+            components: recorded,
+            inputs: BTreeMap::new(),
+        }
+    }
+
+    fn action_event(
+        outcome: ActionOutcome,
+        crate_name: &str,
+        diagnostic: ActionDiagnostic,
+        skip_reason: Option<&str>,
+    ) -> SessionEvent {
+        SessionEvent::Action {
+            v: 1,
+            ts_ms: 0,
+            outcome,
+            crate_name: Some(crate_name.into()),
+            duration_ns: 0,
+            detail: Default::default(),
+            diagnostic: Some(diagnostic),
+            metadata: Box::new(mbx_cache_core::CompileMetadata {
+                skip_reason: skip_reason.map(str::to_string),
+                ..Default::default()
+            }),
+            incremental: None,
+        }
+    }
+
+    fn build(
+        id: &str,
+        workspace: &str,
+        identity: Option<&str>,
+        events: Vec<SessionEvent>,
+    ) -> RecordedSession {
+        RecordedSession {
+            id: id.into(),
+            workspace: workspace.into(),
+            identity: identity.map(str::to_string),
+            command: vec!["build".into(), id.into()],
+            events,
+        }
+    }
+
+    #[test]
+    fn compilations_without_a_lookup_are_explained_when_an_earlier_recording_exists() {
+        let earlier = build(
+            "1",
+            "/work",
+            Some("project"),
+            vec![
+                action_event(
+                    ActionOutcome::Hit,
+                    "featured",
+                    unit_diagnostic("featured", "a", &[("argument --cfg", "x")]),
+                    None,
+                ),
+                action_event(
+                    ActionOutcome::Hit,
+                    "private",
+                    unit_diagnostic("private", "b", &[]),
+                    None,
+                ),
+            ],
+        );
+        let target = build(
+            "2",
+            "/work",
+            Some("project"),
+            vec![
+                // A new feature set: no prediction, so no lookup.
+                action_event(
+                    ActionOutcome::Unconsulted,
+                    "featured",
+                    unit_diagnostic("featured", "c", &[("argument --cfg", "y")]),
+                    Some("no-prediction"),
+                ),
+                // Private incremental state is mbx analyze's to explain.
+                action_event(
+                    ActionOutcome::Unconsulted,
+                    "private",
+                    unit_diagnostic("private", "d", &[]),
+                    Some("hot-reuse"),
+                ),
+                // A first build has nothing to compare with.
+                action_event(
+                    ActionOutcome::Unconsulted,
+                    "fresh",
+                    unit_diagnostic("fresh", "e", &[]),
+                    Some("no-prediction"),
+                ),
+            ],
+        );
+        let baselines = Baselines::collect(&[earlier], &target);
+
+        let explained = explained_compilations(&target, &baselines);
+        assert_eq!(explained.len(), 1);
+        assert_eq!(explained[0].crate_name, "featured");
+        assert!(!explained[0].looked_up);
+        assert_eq!(explained[0].source.unwrap().id, "1");
+        assert_eq!(unmatched_compilations(&target, &baselines), 1);
+
+        let previous = previous_recording(&baselines, "featured", explained[0].diagnostic).unwrap();
+        assert_eq!(
+            diff_lines(previous, explained[0].diagnostic.unwrap()),
+            [
+                "  key details changed since the last recording:",
+                "    - argument --cfg (a Cargo feature or a --cfg flag)",
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_named_with_against_count_whatever_project_recorded_them() {
+        let other = build(
+            "1",
+            "/home/runner/work/repo/repo",
+            Some("main-branch-lockfile"),
+            vec![action_event(
+                ActionOutcome::Hit,
+                "engine",
+                unit_diagnostic("engine", "a", &[]),
+                None,
+            )],
+        );
+        let target = build(
+            "2",
+            "/home/me/repo",
+            Some("changed-lockfile"),
+            vec![action_event(
+                ActionOutcome::Miss,
+                "engine",
+                unit_diagnostic("engine", "b", &[]),
+                None,
+            )],
+        );
+
+        // Another checkout with another lockfile is not offered on its own.
+        let implicit = Baselines::collect(std::slice::from_ref(&other), &target);
+        assert!(
+            explained_compilations(&target, &implicit)[0]
+                .source
+                .is_none()
+        );
+
+        // Named explicitly, it is the baseline, and it is another checkout.
+        let explicit = Baselines::explicit(&[other], &target);
+        let explained = explained_compilations(&target, &explicit);
+        let source = explained[0].source.unwrap();
+        assert_eq!(source.id, "1");
+        assert_eq!(
+            source_line(source, &target),
+            "1: cargo build 1\n  in /home/runner/work/repo/repo"
+        );
+        let key = (
+            "engine".to_string(),
+            compilation_unit(explained[0].diagnostic.unwrap()).unwrap(),
+        );
+        assert!(explicit.is_other_checkout(&key));
+    }
+
+    #[test]
+    fn the_newest_named_build_is_the_baseline_for_a_unit() {
+        let older = build(
+            "1",
+            "/work",
+            None,
+            vec![action_event(
+                ActionOutcome::Hit,
+                "engine",
+                unit_diagnostic("engine", "old", &[]),
+                None,
+            )],
+        );
+        let newer = build(
+            "2",
+            "/work",
+            None,
+            vec![action_event(
+                ActionOutcome::Hit,
+                "engine",
+                unit_diagnostic("engine", "new", &[]),
+                None,
+            )],
+        );
+        let target = build(
+            "3",
+            "/work",
+            None,
+            vec![action_event(
+                ActionOutcome::Miss,
+                "engine",
+                unit_diagnostic("engine", "now", &[]),
+                None,
+            )],
+        );
+
+        let baselines = Baselines::explicit(&[older, newer], &target);
+        let explained = explained_compilations(&target, &baselines);
+        assert_eq!(explained[0].source.unwrap().id, "2");
+    }
+
+    #[test]
+    fn a_change_only_to_cargos_unit_hash_says_where_that_hash_comes_from() {
+        let previous = unit_diagnostic(
+            "u",
+            "a",
+            &[
+                ("argument --codegen extra-filename", "1"),
+                ("argument --out-dir", "1"),
+            ],
+        );
+        let current = unit_diagnostic(
+            "u",
+            "b",
+            &[
+                ("argument --codegen extra-filename", "2"),
+                ("argument --out-dir", "2"),
+            ],
+        );
+        let lines = diff_lines(&previous, &current);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with(
+                "  only Cargo's hash for this unit changed (--out-dir and -C extra-filename);"
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn cargo_hash_arguments_are_listed_as_a_consequence_not_a_cause() {
+        let previous = unit_diagnostic(
+            "u",
+            "a",
+            &[
+                ("environment FOO", "1"),
+                ("argument --codegen metadata", "1"),
+                ("argument --extern", "1"),
+            ],
+        );
+        let current = unit_diagnostic(
+            "u",
+            "b",
+            &[
+                ("environment FOO", "2"),
+                ("argument --codegen metadata", "2"),
+                ("argument --extern", "2"),
+            ],
+        );
+        assert_eq!(
+            diff_lines(&previous, &current),
+            [
+                "  key details changed since the last recording:",
+                "    - environment FOO",
+                "  Cargo's hash for this unit moved as a result: --extern and -C metadata",
+            ]
+        );
+    }
+
+    #[test]
+    fn sessions_load_from_an_id_a_file_or_a_directory_in_build_order() {
+        let store = tempfile::tempdir().unwrap();
+        let sessions = store.path().join(crate::events::SESSIONS_DIR);
+        std::fs::create_dir_all(&sessions).unwrap();
+        let start = |workspace: &str| {
+            format!(
+                "{}\n",
+                serde_json::to_string(&SessionEvent::SessionStarted {
+                    v: 1,
+                    ts_ms: 0,
+                    session: String::new(),
+                    pid: 1,
+                    mbx_version: String::new(),
+                    workspace_root: workspace.into(),
+                    command: vec!["build".into()],
+                    identity: None,
+                })
+                .unwrap()
+            )
+        };
+        std::fs::write(sessions.join("200-1-b.jsonl"), start("/b")).unwrap();
+        std::fs::write(sessions.join("100-1-a.jsonl"), start("/a")).unwrap();
+        std::fs::write(sessions.join("100-1-a.lock"), "").unwrap();
+
+        let by_id = load_sessions(store.path(), Path::new("200-1-b")).unwrap();
+        assert_eq!(by_id.len(), 1);
+        assert_eq!(by_id[0].workspace, Path::new("/b"));
+
+        let by_file = load_sessions(store.path(), &sessions.join("100-1-a.jsonl")).unwrap();
+        assert_eq!(by_file[0].id, "100-1-a");
+
+        let by_directory = load_sessions(store.path(), &sessions).unwrap();
+        let ids: Vec<_> = by_directory
+            .iter()
+            .map(|session| session.id.as_str())
+            .collect();
+        assert_eq!(ids, ["100-1-a", "200-1-b"]);
+
+        assert!(load_sessions(store.path(), Path::new("300-1-c")).is_err());
+        assert!(load_sessions(store.path(), &store.path().join("missing/dir")).is_err());
+    }
+
+    #[test]
+    fn a_named_build_from_another_checkout_wins_when_it_is_newer() {
+        let event = |action: &str| {
+            action_event(
+                ActionOutcome::Hit,
+                "engine",
+                unit_diagnostic("engine", action, &[]),
+                None,
+            )
+        };
+        let older_here = build("1", "/work", None, vec![event("old")]);
+        let newer_elsewhere = build("2", "/runner/work", None, vec![event("new")]);
+        let target = build(
+            "3",
+            "/work",
+            None,
+            vec![action_event(
+                ActionOutcome::Miss,
+                "engine",
+                unit_diagnostic("engine", "now", &[]),
+                None,
+            )],
+        );
+        let key = (
+            "engine".to_string(),
+            compilation_unit(&unit_diagnostic("engine", "now", &[])).unwrap(),
+        );
+
+        // Named builds: the newest recording, whichever checkout made it.
+        let explicit = Baselines::explicit(&[older_here, newer_elsewhere], &target);
+        assert_eq!(explicit.source(&key).unwrap().id, "2");
+        assert!(explicit.is_other_checkout(&key));
+
+        // Implicit baselines still prefer this checkout's own recording.
+        let older_here = build("1", "/work", Some("p"), vec![event("old")]);
+        let newer_elsewhere = build("2", "/runner/work", Some("p"), vec![event("new")]);
+        let target = build("3", "/work", Some("p"), Vec::new());
+        let implicit = Baselines::collect(&[older_here, newer_elsewhere], &target);
+        assert_eq!(implicit.source(&key).unwrap().id, "1");
+        assert!(!implicit.is_other_checkout(&key));
+    }
+
+    #[test]
+    fn only_a_missing_prediction_is_explained_as_a_changed_key() {
+        let earlier = build(
+            "1",
+            "/work",
+            Some("p"),
+            vec![
+                action_event(
+                    ActionOutcome::Hit,
+                    "eager",
+                    unit_diagnostic("eager", "a", &[]),
+                    None,
+                ),
+                action_event(
+                    ActionOutcome::Hit,
+                    "older",
+                    unit_diagnostic("older", "b", &[]),
+                    None,
+                ),
+            ],
+        );
+        let target = build(
+            "2",
+            "/work",
+            Some("p"),
+            vec![
+                action_event(
+                    ActionOutcome::Unconsulted,
+                    "eager",
+                    unit_diagnostic("eager", "c", &[]),
+                    Some("eager"),
+                ),
+                // Recordings from before skip reasons were kept have none.
+                action_event(
+                    ActionOutcome::Unconsulted,
+                    "older",
+                    unit_diagnostic("older", "d", &[]),
+                    None,
+                ),
+            ],
+        );
+        let baselines = Baselines::collect(&[earlier], &target);
+        let names: Vec<_> = explained_compilations(&target, &baselines)
+            .iter()
+            .map(|compilation| compilation.crate_name)
+            .collect();
+        assert_eq!(names, ["older"]);
+    }
+
+    #[test]
+    fn a_copied_session_keeps_the_id_it_recorded() {
+        let directory = tempfile::tempdir().unwrap();
+        let write = |name: &str, session: &str| {
+            let path = directory.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                format!(
+                    "{}\n",
+                    serde_json::to_string(&SessionEvent::SessionStarted {
+                        v: 1,
+                        ts_ms: 0,
+                        session: session.into(),
+                        pid: 1,
+                        mbx_version: String::new(),
+                        workspace_root: "/work".into(),
+                        command: Vec::new(),
+                        identity: None,
+                    })
+                    .unwrap()
+                ),
+            )
+            .unwrap();
+            path
+        };
+        let main = write("main/session.jsonl", "100-1-a");
+        let pr = write("pr/session.jsonl", "200-1-b");
+
+        let main = load_sessions(directory.path(), &main).unwrap();
+        let pr = load_sessions(directory.path(), &pr).unwrap();
+        assert_eq!(main[0].id, "100-1-a");
+        assert_eq!(pr[0].id, "200-1-b");
+    }
+
+    #[test]
+    fn a_native_search_path_is_a_change_of_its_own() {
+        assert!(follows_unit_hash("argument --Ldependency"));
+        assert!(!follows_unit_hash("argument --Lnative"));
+        let previous = unit_diagnostic("u", "a", &[("argument --Lnative", "vendor/a")]);
+        let current = unit_diagnostic("u", "b", &[("argument --Lnative", "vendor/b")]);
+        assert_eq!(
+            diff_lines(&previous, &current),
+            [
+                "  key details changed since the last recording:",
+                "    - argument --Lnative",
+            ]
         );
     }
 }

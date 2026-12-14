@@ -58,6 +58,95 @@ action reports its restore and save results separately. Set `MBX_SUMMARY` to
 `short`, `full`, or `off` to override the default. See
 [Build summaries](/configuration#build-summaries).
 
+## Explain misses against the default branch {#explain-misses}
+
+`mbx explain --last` compares a build with earlier recordings of the same
+compilations, and a fresh runner has none. To compare a pull request's build
+with the one your default branch recorded, keep the default branch's
+[session history](/tui#recording) in a cache entry of its own and pass it to
+`--against`. Pull requests can read that entry, and session files record each
+Cargo command as it ran, so keep secrets out of Cargo command lines; see
+[Compare with another build](/cache-results#compare-builds).
+
+```yaml
+steps:
+  - uses: actions/checkout@v7
+  - uses: jdx/mr-boxington-action@v1
+  - uses: actions/cache/restore@v6
+    id: baseline
+    with:
+      path: ${{ runner.temp }}/mbx-sessions
+      key: mbx-sessions/ci/${{ runner.os }}/${{ github.job }}/${{ github.run_id }}
+      restore-keys: mbx-sessions/ci/${{ runner.os }}/${{ github.job }}/
+  - run: mbx test --workspace
+  - run: mbx explain --last --against "$RUNNER_TEMP/mbx-sessions"
+    continue-on-error: true
+    if: >-
+      always() && github.event_name == 'pull_request' &&
+      steps.baseline.outputs.cache-matched-key != ''
+  - name: Add this build's sessions to the baseline
+    id: sessions
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    shell: bash
+    run: |
+      shopt -s nullglob
+      mkdir -p "$RUNNER_TEMP/mbx-sessions"
+      for file in "$(mbx cache dir)"/sessions/v1/*.jsonl; do
+        cp "$file" "$RUNNER_TEMP/mbx-sessions/"
+      done
+      # Keep the newest 64 builds; session IDs sort in the order builds ran.
+      files=("$RUNNER_TEMP/mbx-sessions"/*.jsonl)
+      for ((i = 0; i < ${#files[@]} - 64; i++)); do rm -f "${files[i]}"; done
+      echo "count=${#files[@]}" >> "$GITHUB_OUTPUT"
+  - uses: actions/cache/save@v6
+    if: steps.sessions.outputs.count > 0
+    continue-on-error: true
+    with:
+      path: ${{ runner.temp }}/mbx-sessions
+      key: mbx-sessions/ci/${{ runner.os }}/${{ github.job }}/${{ github.sha }}
+```
+
+Pull requests can restore cache entries saved on the default branch. A cache
+entry matches only a step that lists the same path, so every step uses
+`mbx-sessions`. The restore key matches no saved entry, so the prefix picks the
+newest one, and the explain step compares each crate with the newest recording
+of it in the default branch's saved builds: a changed toolchain, flag, feature,
+environment variable, source file, or dependency artifact. Workspace crates
+that CI compiles with [shared incremental state](/incremental) skip the lookup
+by design and are not listed. The step only reads, and `continue-on-error`
+keeps it from failing the job, whatever the baseline holds. See [Compare with another build](/cache-results#compare-builds) for the
+report.
+
+On the default branch, the job restores the previous entry and adds its own
+builds before saving. A crate that Cargo reused from a restored target
+directory has no compilation in the new build, and the older builds still
+record it. The step keeps the newest 64 builds, and if neither the restored
+entry nor this job holds a session file, nothing is saved.
+
+Each commit saves under its own key. Rerunning a job for a commit that already
+saved leaves that entry alone, and `continue-on-error` keeps the refused save
+from failing the rerun. An older commit's rerun saves only when its first run
+did not, which is the one way it can become the newest entry. Two runs on the
+default branch that overlap restore the same entry, and the one that saves
+last drops the builds only the other recorded; the next run records them
+again for whatever it compiles. A job-level `concurrency` group on the default
+branch would serialize the runs, but GitHub then cancels a waiting run when a
+newer one queues, so a push can go untested.
+
+The key names the workflow, the OS, and the job, separated by `/`, which a job
+ID cannot contain, so the prefix for a job named `test` does not also match the
+entries of `test-msrv`. Replace `ci` with a label of your own for each workflow
+file that uses the recipe, such as the file's name without `.yml`. Use letters,
+digits, `-`, or `_`: cache keys cannot contain a comma and ignore case. A
+workflow's display name is neither unique nor safe in a key. In a matrix whose variants share all three, such as
+two toolchains on one OS, add the matrix values to the `key` and
+`restore-keys` of both cache steps. Otherwise the variants share one baseline,
+and a pull request is compared with another variant's build:
+
+```yaml
+restore-keys: mbx-sessions/ci/${{ runner.os }}/${{ github.job }}/${{ matrix.toolchain }}/
+```
+
 ## GitHub Actions cache
 
 The default `github` backend keeps its entries in GitHub Actions cache. Its
