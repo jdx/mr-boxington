@@ -415,9 +415,10 @@ fn a_write_to_a_reader_that_takes_nothing_fails_when_its_time_is_up() {
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(5));
 
-    // Room later does not bring it back: half a message was lost.
+    // Room later does not bring it back: half a message was lost. One read
+    // of whatever is there, since how much a pipe holds differs by system.
     let mut taken = vec![0u8; 1 << 16];
-    reader.read_exact(&mut taken).unwrap();
+    assert!(reader.read(&mut taken).unwrap() > 0);
     assert_eq!(
         writer.write_all(b"more").unwrap_err().kind(),
         std::io::ErrorKind::TimedOut
