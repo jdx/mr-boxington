@@ -191,6 +191,9 @@ pub(crate) struct Baselines {
     /// How many builds were named with `--against`, whether or not they
     /// recorded anything this build can be compared with.
     named: usize,
+    /// Whether the newest recording wins whichever checkout made it, as it
+    /// does for builds the reader named.
+    newest_wins: bool,
     /// Whether a session this drew on stopped recording before it finished.
     pub(crate) truncated: bool,
 }
@@ -206,6 +209,7 @@ impl Baselines {
     fn explicit(sessions: &[RecordedSession], target: &RecordedSession) -> Self {
         let mut baselines = Self::collect_matching(sessions, target, |_| true);
         baselines.named = sessions.len();
+        baselines.newest_wins = true;
         baselines
     }
 
@@ -264,8 +268,23 @@ impl Baselines {
         baselines
     }
 
+    /// This unit's baseline, and whether it comes from another checkout.
+    ///
+    /// Sources are numbered in build order, so with `newest_wins` the higher
+    /// source is the newer recording.
+    fn chosen(&self, key: &(String, String)) -> Option<(&Recording, bool)> {
+        match (self.here.get(key), self.elsewhere.get(key)) {
+            (Some(here), Some(elsewhere)) if self.newest_wins && elsewhere.source > here.source => {
+                Some((elsewhere, true))
+            }
+            (Some(here), _) => Some((here, false)),
+            (None, Some(elsewhere)) => Some((elsewhere, true)),
+            (None, None) => None,
+        }
+    }
+
     fn recording(&self, key: &(String, String)) -> Option<&Recording> {
-        self.here.get(key).or_else(|| self.elsewhere.get(key))
+        self.chosen(key).map(|(recording, _)| recording)
     }
 
     fn get(&self, key: &(String, String)) -> Option<&ActionDiagnostic> {
@@ -281,7 +300,7 @@ impl Baselines {
     /// Whether the baseline for this unit comes from another checkout rather
     /// than from this workspace.
     fn is_other_checkout(&self, key: &(String, String)) -> bool {
-        !self.here.contains_key(key) && self.elsewhere.contains_key(key)
+        self.chosen(key).is_some_and(|(_, elsewhere)| elsewhere)
     }
 }
 
@@ -328,7 +347,7 @@ fn load_sessions(store: &Path, spec: &Path) -> Result<Vec<RecordedSession>> {
     if sessions.is_empty() {
         eyre::bail!("{} holds no recorded build", spec.display());
     }
-    // File names may have been changed in transit; the recorded IDs order the
+    // File names may have changed in transit; the recorded IDs order the
     // builds as they ran.
     sessions.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(sessions)
@@ -344,21 +363,34 @@ fn read_session(path: &Path) -> Result<Option<RecordedSession>> {
         }
     };
     let events = crate::events::parse_events(&contents);
-    let Some((workspace, command, identity)) = events.iter().find_map(|event| match event {
-        SessionEvent::SessionStarted {
-            workspace_root,
-            command,
-            identity,
-            ..
-        } => Some((workspace_root.clone(), command.clone(), identity.clone())),
-        _ => None,
-    }) else {
+    let Some((recorded_id, workspace, command, identity)) =
+        events.iter().find_map(|event| match event {
+            SessionEvent::SessionStarted {
+                session,
+                workspace_root,
+                command,
+                identity,
+                ..
+            } => Some((
+                session.clone(),
+                workspace_root.clone(),
+                command.clone(),
+                identity.clone(),
+            )),
+            _ => None,
+        })
+    else {
         return Ok(None);
     };
-    let id = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    // The recorded ID survives a copy under another name, which a CI artifact
+    // often is; the file name stands in only for a stream that lacks one.
+    let id = if recorded_id.is_empty() {
+        path.file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        recorded_id
+    };
     Ok(Some(RecordedSession {
         id,
         workspace,
@@ -573,10 +605,7 @@ fn unmatched_compilations(session: &RecordedSession, baselines: &Baselines) -> u
                     diagnostic: Some(diagnostic),
                     metadata,
                     ..
-                } if !matches!(
-                    metadata.skip_reason.as_deref(),
-                    Some("private-dependency" | "hot-reuse")
-                ) && compilation_unit(diagnostic).is_some_and(|unit| {
+                } if lacked_a_prediction(metadata) && compilation_unit(diagnostic).is_some_and(|unit| {
                     baselines.source(&(crate_name.clone(), unit)).is_none()
                 })
             )
@@ -631,15 +660,7 @@ fn explained_compilations<'a>(
                     looked_up: true,
                     source,
                 }),
-                // Private incremental state is explained by `mbx analyze`,
-                // which charges it to the crate that changed.
-                ActionOutcome::Unconsulted
-                    if source.is_some()
-                        && !matches!(
-                            metadata.skip_reason.as_deref(),
-                            Some("private-dependency" | "hot-reuse")
-                        ) =>
-                {
+                ActionOutcome::Unconsulted if source.is_some() && lacked_a_prediction(metadata) => {
                     Some(ExplainedCompilation {
                         crate_name,
                         diagnostic: diagnostic.as_ref(),
@@ -651,6 +672,20 @@ fn explained_compilations<'a>(
             }
         })
         .collect()
+}
+
+/// Whether a compilation skipped the lookup because no prediction named its
+/// key, the case the comparison explains.
+///
+/// The other reasons are not a changed key: private incremental state, an
+/// eager rebuild, a key mbx would not share, or a prediction that failed.
+/// `mbx analyze` accounts for those. Recordings from before mbx kept a reason
+/// carry none, and that was the common case then.
+fn lacked_a_prediction(metadata: &mbx_cache_core::CompileMetadata) -> bool {
+    matches!(
+        metadata.skip_reason.as_deref(),
+        None | Some("no-prediction")
+    )
 }
 
 /// A baseline build as a reader can find it again: its ID, its command, and
@@ -2249,5 +2284,131 @@ mod tests {
 
         assert!(load_sessions(store.path(), Path::new("300-1-c")).is_err());
         assert!(load_sessions(store.path(), &store.path().join("missing/dir")).is_err());
+    }
+
+    #[test]
+    fn a_named_build_from_another_checkout_wins_when_it_is_newer() {
+        let event = |action: &str| {
+            action_event(
+                ActionOutcome::Hit,
+                "engine",
+                unit_diagnostic("engine", action, &[]),
+                None,
+            )
+        };
+        let older_here = build("1", "/work", None, vec![event("old")]);
+        let newer_elsewhere = build("2", "/runner/work", None, vec![event("new")]);
+        let target = build(
+            "3",
+            "/work",
+            None,
+            vec![action_event(
+                ActionOutcome::Miss,
+                "engine",
+                unit_diagnostic("engine", "now", &[]),
+                None,
+            )],
+        );
+        let key = (
+            "engine".to_string(),
+            compilation_unit(&unit_diagnostic("engine", "now", &[])).unwrap(),
+        );
+
+        // Named builds: the newest recording, whichever checkout made it.
+        let explicit = Baselines::explicit(&[older_here, newer_elsewhere], &target);
+        assert_eq!(explicit.source(&key).unwrap().id, "2");
+        assert!(explicit.is_other_checkout(&key));
+
+        // Implicit baselines still prefer this checkout's own recording.
+        let older_here = build("1", "/work", Some("p"), vec![event("old")]);
+        let newer_elsewhere = build("2", "/runner/work", Some("p"), vec![event("new")]);
+        let target = build("3", "/work", Some("p"), Vec::new());
+        let implicit = Baselines::collect(&[older_here, newer_elsewhere], &target);
+        assert_eq!(implicit.source(&key).unwrap().id, "1");
+        assert!(!implicit.is_other_checkout(&key));
+    }
+
+    #[test]
+    fn only_a_missing_prediction_is_explained_as_a_changed_key() {
+        let earlier = build(
+            "1",
+            "/work",
+            Some("p"),
+            vec![
+                action_event(
+                    ActionOutcome::Hit,
+                    "eager",
+                    unit_diagnostic("eager", "a", &[]),
+                    None,
+                ),
+                action_event(
+                    ActionOutcome::Hit,
+                    "older",
+                    unit_diagnostic("older", "b", &[]),
+                    None,
+                ),
+            ],
+        );
+        let target = build(
+            "2",
+            "/work",
+            Some("p"),
+            vec![
+                action_event(
+                    ActionOutcome::Unconsulted,
+                    "eager",
+                    unit_diagnostic("eager", "c", &[]),
+                    Some("eager"),
+                ),
+                // Recordings from before skip reasons were kept have none.
+                action_event(
+                    ActionOutcome::Unconsulted,
+                    "older",
+                    unit_diagnostic("older", "d", &[]),
+                    None,
+                ),
+            ],
+        );
+        let baselines = Baselines::collect(&[earlier], &target);
+        let names: Vec<_> = explained_compilations(&target, &baselines)
+            .iter()
+            .map(|compilation| compilation.crate_name)
+            .collect();
+        assert_eq!(names, ["older"]);
+    }
+
+    #[test]
+    fn a_copied_session_keeps_the_id_it_recorded() {
+        let directory = tempfile::tempdir().unwrap();
+        let write = |name: &str, session: &str| {
+            let path = directory.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                format!(
+                    "{}\n",
+                    serde_json::to_string(&SessionEvent::SessionStarted {
+                        v: 1,
+                        ts_ms: 0,
+                        session: session.into(),
+                        pid: 1,
+                        mbx_version: String::new(),
+                        workspace_root: "/work".into(),
+                        command: Vec::new(),
+                        identity: None,
+                    })
+                    .unwrap()
+                ),
+            )
+            .unwrap();
+            path
+        };
+        let main = write("main/session.jsonl", "100-1-a");
+        let pr = write("pr/session.jsonl", "200-1-b");
+
+        let main = load_sessions(directory.path(), &main).unwrap();
+        let pr = load_sessions(directory.path(), &pr).unwrap();
+        assert_eq!(main[0].id, "100-1-a");
+        assert_eq!(pr[0].id, "200-1-b");
     }
 }

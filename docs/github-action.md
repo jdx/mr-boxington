@@ -75,7 +75,7 @@ steps:
     if: github.event_name == 'pull_request'
     with:
       path: ${{ runner.temp }}/mbx-baseline
-      key: mbx-sessions-${{ runner.os }}-${{ github.sha }}
+      key: mbx-sessions-${{ runner.os }}-${{ github.run_id }}
       restore-keys: mbx-sessions-${{ runner.os }}-
   - run: mbx test --workspace
   - run: mbx explain --last --against "$RUNNER_TEMP/mbx-baseline"
@@ -86,14 +86,16 @@ steps:
     if: github.ref == 'refs/heads/main'
     with:
       path: ${{ runner.temp }}/mbx-sessions
-      key: mbx-sessions-${{ runner.os }}-${{ github.sha }}
+      key: mbx-sessions-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
 ```
 
-Pull requests can restore cache entries saved on the default branch, so the
+Pull requests can restore cache entries saved on the default branch. The
+restore key matches no saved entry, so the prefix picks the newest one, and the
 explain step compares each crate with what the newest saved push to `main`
 recorded for it: a changed toolchain, flag, feature, environment variable,
 source file, or dependency artifact. The step only reads; it never fails the
-job for a miss. See [Compare with another build](/cache-results#compare-builds)
+job for a miss. Each run attempt saves under its own key, so rerunning a job
+does not collide with the entry its first attempt saved. See [Compare with another build](/cache-results#compare-builds)
 for the report.
 
 ## GitHub Actions cache
