@@ -2647,7 +2647,10 @@ impl Pool {
                 // from its own thread: a warning waits for the agent's reply,
                 // and admission must keep polling.
                 let warning = held.warning();
-                std::thread::spawn(move || crate::session::report_shim_warning(&warning));
+                // A warning is not worth failing a compilation over, so one that
+                // gets no thread is dropped.
+                let _ = std::thread::Builder::new()
+                    .spawn(move || crate::session::report_shim_warning(&warning));
                 warned_of_reservation = true;
             }
             std::thread::sleep(jittered(delay));
