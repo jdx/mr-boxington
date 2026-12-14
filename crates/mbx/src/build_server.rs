@@ -135,8 +135,6 @@ pub(crate) struct Execute {
     pub(crate) roots: Vec<PathBuf>,
     /// Directories that must exist even when no input is inside them.
     pub(crate) directories: Vec<PathBuf>,
-    /// Directories the compiler must find read-only, as it would locally.
-    pub(crate) read_only: Vec<PathBuf>,
     pub(crate) files: Vec<InputFile>,
     /// Symbolic links inside the roots, as (path, target).
     pub(crate) symlinks: Vec<(PathBuf, PathBuf)>,
@@ -186,6 +184,9 @@ pub(crate) enum Message {
     },
     /// Server: one line of the compiler's standard error, as the payload.
     Stderr,
+    /// Server: the compiler is still running. Sent every few seconds while
+    /// there is nothing else to say, so that silence means something is wrong.
+    Alive,
     /// Server: the compiler exited. The payload is its standard output.
     Exit(Finished),
     /// Server: the compilation could not be run.

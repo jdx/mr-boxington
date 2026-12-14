@@ -14,12 +14,12 @@ use eyre::{Result, WrapErr, bail, ensure, eyre};
 use mbx_cache_core::CacheDigest;
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Where a server keeps received inputs and sandboxes, under the cache
@@ -33,6 +33,9 @@ const INPUT_RETENTION: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// A sandbox directory older than this belongs to a process that died.
 const ABANDONED_SANDBOX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often the client is told a compiler is still running. The client gives
+/// up on a server it has heard nothing from for several of these.
+const HEARTBEAT: Duration = Duration::from_secs(5);
 /// System directories a compiler and the proc macros it loads may need. The
 /// rest of the server's filesystem is not visible in the sandbox.
 const SYSTEM_DIRECTORIES: [&str; 7] = ["usr", "bin", "sbin", "lib", "lib64", "lib32", "etc"];
@@ -44,7 +47,10 @@ pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
     // away shares no buffer with the reader below.
     let input = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     let mut reader = BufReader::new(input.try_clone()?);
-    let mut writer = BufWriter::new(std::io::stdout().lock());
+    // A handle of its own here too: a second thread writes to it while a
+    // compiler runs, which a lock on standard output could not be sent to.
+    let output = std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
+    let mut writer = BufWriter::new(output);
 
     let (Message::Hello { protocol, .. }, _) = read_message(&mut reader)? else {
         bail!("the client did not start with a hello");
@@ -253,7 +259,7 @@ impl Job<'_> {
     fn run(
         &self,
         reader: &mut impl Read,
-        writer: &mut impl Write,
+        writer: &mut (impl Write + Send),
         input: std::fs::File,
     ) -> Result<std::process::ExitStatus> {
         let execute = self.execute;
@@ -299,16 +305,24 @@ impl Job<'_> {
         let work = tempfile::Builder::new()
             .prefix("job-")
             .tempdir_in(&work_root)?;
+        // Resolved, so that a path under it that resolves to anything but
+        // itself has a link in it the compiler made.
+        let work_path = work.path().canonicalize()?;
         let sandbox = Sandbox {
             roots: &execute.roots,
-            work: work.path(),
+            work: &work_path,
+            writable: execute
+                .outputs
+                .iter()
+                .filter_map(|path| path.parent())
+                .collect(),
         };
         sandbox.populate(execute, &store)?;
         let prepare_ns = elapsed_ns(preparing);
 
         let compiling = Instant::now();
         let cpu_before = crate::scheduler::child_cpu_time();
-        let mut command = sandbox.command(self.toolchain, &execute.read_only)?;
+        let mut command = sandbox.command(self.toolchain)?;
         command
             .arg("--chdir")
             .arg(&execute.working_dir)
@@ -337,24 +351,65 @@ impl Job<'_> {
 
         // An announced artifact must be on the client before the client's
         // Cargo hears of it, because Cargo starts the crates that read it at
-        // once. So the file goes first and the announcement after.
+        // once. So the file goes first and the announcement after. Before
+        // the first of them goes the dependency information, which rustc has
+        // written by then: it says which environment variables the crate
+        // read, and the client checks that before it lets Cargo use anything.
         let outputs: HashSet<&Path> = execute.outputs.iter().map(PathBuf::as_path).collect();
         let mut sent = HashSet::new();
         let mut errors = BufReader::new(child.0.stderr.take().expect("stderr is piped"));
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            if errors.read_until(b'\n', &mut line)? == 0 {
-                break;
-            }
-            if let Some(artifact) = artifact_path(line.trim_ascii_end())
-                && let Some(expected) = outputs.get(artifact.as_path())
-                && sent.insert(*expected)
-            {
-                self.send_output(writer, &sandbox, &store, expected)?;
-            }
-            write_message(writer, &Message::Stderr, &line)?;
-        }
+        let shared = Mutex::new(&mut *writer);
+        let done = (Mutex::new(false), Condvar::new());
+        let relayed = std::thread::scope(|scope| -> Result<()> {
+            scope.spawn(|| {
+                loop {
+                    let finished = done.0.lock().unwrap_or_else(|poison| poison.into_inner());
+                    let (finished, waited) = done
+                        .1
+                        .wait_timeout(finished, HEARTBEAT)
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    if *finished {
+                        return;
+                    }
+                    drop(finished);
+                    if waited.timed_out() {
+                        let mut writer = shared.lock().unwrap_or_else(|poison| poison.into_inner());
+                        let _ = write_message(&mut **writer, &Message::Alive, &[]);
+                    }
+                }
+            });
+            let relayed = (|| -> Result<()> {
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    if errors.read_until(b'\n', &mut line)? == 0 {
+                        return Ok(());
+                    }
+                    let mut writer = shared.lock().unwrap_or_else(|poison| poison.into_inner());
+                    if let Some(artifact) = artifact_path(line.trim_ascii_end())
+                        && let Some(expected) = outputs.get(artifact.as_path())
+                    {
+                        let dependency_info = execute
+                            .outputs
+                            .iter()
+                            .map(PathBuf::as_path)
+                            .filter(|path| path.extension().is_some_and(|kind| kind == "d"));
+                        for path in dependency_info.chain([*expected]) {
+                            if sent.contains(path) || (path != *expected && !sandbox.holds(path)) {
+                                continue;
+                            }
+                            sent.insert(path);
+                            self.send_output(&mut **writer, &sandbox, &store, path)?;
+                        }
+                    }
+                    write_message(&mut **writer, &Message::Stderr, &line)?;
+                }
+            })();
+            *done.0.lock().unwrap_or_else(|poison| poison.into_inner()) = true;
+            done.1.notify_all();
+            relayed
+        });
+        relayed?;
         let status = child.finish()?;
         let stdout = captured.join().unwrap_or_default();
         let compile_ns = elapsed_ns(compiling);
@@ -365,7 +420,7 @@ impl Job<'_> {
             });
         if status.success() {
             for expected in &execute.outputs {
-                if sent.insert(expected.as_path()) && sandbox.locate(expected)?.is_file() {
+                if !sent.contains(expected.as_path()) && sandbox.holds(expected) {
                     self.send_output(writer, &sandbox, &store, expected)?;
                 }
             }
@@ -391,10 +446,19 @@ impl Job<'_> {
         store: &InputStore,
         path: &Path,
     ) -> Result<()> {
-        let real = sandbox.locate(path)?;
-        let digest = CacheDigest::blake3_file(&real)?;
-        let mut file = std::fs::File::open(&real)?;
-        let mode = file.metadata()?.permissions().mode() & 0o777;
+        // One handle for everything: what is hashed is what is sent and what
+        // is kept, whatever the compiler does to the name meanwhile.
+        let mut file = sandbox.open_output(path)?;
+        let metadata = file.metadata()?;
+        let mode = metadata.permissions().mode() & 0o777;
+        let mut hasher = blake3::Hasher::new();
+        let size = std::io::copy(&mut file, &mut hasher)?;
+        let digest = CacheDigest {
+            algorithm: "blake3".into(),
+            hash: hasher.finalize().to_hex().to_string(),
+            size,
+        };
+        file.rewind()?;
         write_message_from(
             writer,
             &Message::File {
@@ -411,7 +475,8 @@ impl Job<'_> {
             .extension()
             .is_some_and(|extension| extension == "rmeta")
         {
-            store.adopt(&digest, &real);
+            file.rewind()?;
+            store.adopt(&digest, &mut file);
         }
         Ok(())
     }
@@ -448,7 +513,6 @@ fn validate(execute: &Execute) -> Result<()> {
     ensure!(
         inside(&execute.working_dir)
             && execute.directories.iter().all(|path| inside(path))
-            && execute.read_only.iter().all(|path| inside(path))
             && execute.outputs.iter().all(|path| inside(path))
             && execute.files.iter().all(|file| inside(&file.path))
             && execute.symlinks.iter().all(|(path, _)| inside(path)),
@@ -458,9 +522,16 @@ fn validate(execute: &Execute) -> Result<()> {
 }
 
 /// The directory tree a compilation sees in place of the client's own.
+///
+/// The compiler can write only where its outputs go. Everything else is
+/// mounted read-only, because the files there are links to the input store
+/// and belong to every later compilation that reads the same content.
 struct Sandbox<'a> {
     roots: &'a [PathBuf],
+    /// Resolved: no part of it is a link.
     work: &'a Path,
+    /// The client directories the compiler writes its outputs into.
+    writable: HashSet<&'a Path>,
 }
 
 impl Sandbox<'_> {
@@ -479,6 +550,49 @@ impl Sandbox<'_> {
                     .map(|rest| self.root(index).join(rest))
             })
             .ok_or_else(|| eyre!("{} is outside the request's directories", path.display()))
+    }
+
+    fn is_writable(&self, path: &Path) -> bool {
+        self.writable
+            .iter()
+            .any(|directory| path.starts_with(directory))
+    }
+
+    /// Whether the compiler left a file at an output's path.
+    fn holds(&self, path: &Path) -> bool {
+        self.locate(path)
+            .and_then(|real| Ok(std::fs::symlink_metadata(real)?))
+            .is_ok_and(|metadata| metadata.is_file())
+    }
+
+    /// Open an output the compiler wrote, and nothing else.
+    ///
+    /// The compiler and the proc macros it loads control the directory this
+    /// is in. A link there, to a file of this machine's that the sandbox
+    /// never showed them, would otherwise be read here and sent to the
+    /// client. So no part of the path may be a link, and the thing opened
+    /// must be an ordinary file.
+    fn open_output(&self, path: &Path) -> Result<std::fs::File> {
+        let real = self.locate(path)?;
+        let directory = real.parent().expect("a located path has a parent");
+        ensure!(
+            std::fs::canonicalize(directory)? == directory,
+            "the directory of {} was replaced by a link",
+            path.display()
+        );
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            // Not blocking either, so a pipe left in an output's place
+            // cannot hold this process up.
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&real)
+            .wrap_err_with(|| format!("{} could not be opened as a file", path.display()))?;
+        ensure!(
+            file.metadata()?.is_file(),
+            "{} is not an ordinary file",
+            path.display()
+        );
+        Ok(file)
     }
 
     fn populate(&self, execute: &Execute, store: &InputStore) -> Result<()> {
@@ -503,9 +617,11 @@ impl Sandbox<'_> {
             let real = self.locate(&file.path)?;
             directory(real.parent().expect("a located path has a parent"))?;
             let stored = store.path_for(&file.digest, file.executable)?;
-            // A link costs nothing and the stored file is read-only. A copy
-            // is for the rare filesystem limit on links to one file.
-            if std::fs::hard_link(&stored, &real).is_err() {
+            // A link costs nothing, and where the compiler cannot write it
+            // cannot change the stored file through one. Where it can write
+            // it gets a copy of its own. A copy also covers the rare
+            // filesystem limit on links to one file.
+            if self.is_writable(&file.path) || std::fs::hard_link(&stored, &real).is_err() {
                 std::fs::copy(&stored, &real).wrap_err_with(|| {
                     format!("failed to place {} in the sandbox", file.path.display())
                 })?;
@@ -521,7 +637,7 @@ impl Sandbox<'_> {
 
     /// bubblewrap, set up to show the system, the toolchain at the client's
     /// path, and this sandbox in place of each of the client's directories.
-    fn command(&self, toolchain: &Toolchain, read_only: &[PathBuf]) -> Result<Command> {
+    fn command(&self, toolchain: &Toolchain) -> Result<Command> {
         let mut command = Command::new("bwrap");
         command.args(["--unshare-pid", "--die-with-parent"]);
         for name in SYSTEM_DIRECTORIES {
@@ -539,13 +655,13 @@ impl Sandbox<'_> {
             .roots
             .iter()
             .enumerate()
-            .map(|(index, root)| (root.clone(), self.root(index), false))
+            .map(|(index, root)| (root.clone(), self.root(index), true))
             .collect();
         binds.push((toolchain.client.clone(), toolchain.server.clone(), true));
-        for path in read_only {
-            binds.push((path.clone(), self.locate(path)?, true));
+        for path in &self.writable {
+            binds.push((path.to_path_buf(), self.locate(path)?, false));
         }
-        // Stable, so a read-only view of a whole root follows that root.
+        // Stable, so the writable view of a whole root follows that root.
         binds.sort_by_key(|(destination, ..)| destination.components().count());
         for (destination, source, read_only) in binds {
             command
@@ -648,24 +764,15 @@ impl InputStore {
         Ok(path)
     }
 
-    /// Keep a file this machine just produced, best effort.
-    fn adopt(&self, digest: &CacheDigest, file: &Path) {
+    /// Keep a file this machine just produced, best effort. It is copied and
+    /// checked against its digest on the way: the compiler may still be
+    /// running and able to write to the original.
+    fn adopt(&self, digest: &CacheDigest, file: &mut impl Read) {
         let destination = self.plain_path(digest);
         if destination.exists() {
             return;
         }
-        let stored = (|| -> Result<()> {
-            let directory = destination.parent().expect("a stored path has a parent");
-            std::fs::create_dir_all(directory)?;
-            let temporary = tempfile::NamedTempFile::new_in(directory)?;
-            std::fs::copy(file, temporary.path())?;
-            temporary
-                .as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o444))?;
-            temporary.persist(&destination)?;
-            Ok(())
-        })();
-        if let Err(error) = stored {
+        if let Err(error) = self.receive(digest, file) {
             log::debug!("an output was not kept for later compilations: {error:#}");
         }
     }
@@ -778,3 +885,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
 fn elapsed_ns(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
+
+#[cfg(test)]
+#[path = "worker_tests.rs"]
+mod tests;

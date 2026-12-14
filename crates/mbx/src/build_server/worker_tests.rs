@@ -1,0 +1,128 @@
+use super::*;
+use crate::build_server::InputFile;
+
+fn sandbox<'a>(roots: &'a [PathBuf], work: &'a Path, outputs: &'a [PathBuf]) -> Sandbox<'a> {
+    Sandbox {
+        roots,
+        work,
+        writable: outputs.iter().filter_map(|path| path.parent()).collect(),
+    }
+}
+
+fn bubblewrap_works() -> bool {
+    Command::new("bwrap")
+        .args(["--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev"])
+        .args(["--proc", "/proc", "true"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+#[test]
+fn an_output_the_compiler_replaced_with_a_link_is_not_read() {
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    // Files of this machine's own, which no sandbox showed the compiler.
+    std::fs::create_dir_all(scratch.join("private")).unwrap();
+    std::fs::write(scratch.join("private/key"), "this machine's own").unwrap();
+    std::fs::write(scratch.join("private/libdemo.d"), "this machine's own").unwrap();
+    let work = scratch.join("work");
+    let roots = [PathBuf::from("/client/target")];
+    let rlib = PathBuf::from("/client/target/out/libdemo.rlib");
+    let metadata = PathBuf::from("/client/target/out/libdemo.rmeta");
+    let dep_info = PathBuf::from("/client/target/linked/libdemo.d");
+    let outputs = [rlib.clone(), metadata.clone(), dep_info.clone()];
+    let sandbox = sandbox(&roots, &work, &outputs);
+    std::fs::create_dir_all(work.join("r0/out")).unwrap();
+    std::fs::write(work.join("r0/out/libdemo.rlib"), "built").unwrap();
+    std::os::unix::fs::symlink(
+        scratch.join("private/key"),
+        work.join("r0/out/libdemo.rmeta"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(scratch.join("private"), work.join("r0/linked")).unwrap();
+
+    assert!(sandbox.holds(&rlib));
+    let mut built = String::new();
+    sandbox
+        .open_output(&rlib)
+        .unwrap()
+        .read_to_string(&mut built)
+        .unwrap();
+    assert_eq!(built, "built");
+
+    // A link where the file should be.
+    assert!(!sandbox.holds(&metadata));
+    assert!(sandbox.open_output(&metadata).is_err());
+    // A link where its directory should be.
+    assert!(sandbox.open_output(&dep_info).is_err());
+}
+
+#[test]
+fn the_compiler_can_write_its_outputs_and_cannot_change_a_stored_input() {
+    if !bubblewrap_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let store = InputStore {
+        root: scratch.join("inputs"),
+    };
+    let content = b"what the client sent\n";
+    let digest = CacheDigest::blake3(content);
+    store.receive(&digest, &mut &content[..]).unwrap();
+
+    let source = PathBuf::from("/client/package/src/lib.rs");
+    let dependency = PathBuf::from("/client/target/out/libdependency.rmeta");
+    let output = PathBuf::from("/client/target/out/libdemo.rmeta");
+    let input = |path: &Path| InputFile {
+        path: path.to_path_buf(),
+        digest: digest.clone(),
+        executable: false,
+    };
+    let execute = Execute {
+        working_dir: PathBuf::from("/client/package"),
+        roots: vec![
+            PathBuf::from("/client/package"),
+            PathBuf::from("/client/target"),
+        ],
+        // One input where the compiler only reads, and one in the directory
+        // it writes its outputs into.
+        files: vec![input(&source), input(&dependency)],
+        outputs: vec![output.clone()],
+        ..Execute::default()
+    };
+    let work = scratch.join("work");
+    let sandbox = sandbox(&execute.roots, &work, &execute.outputs);
+    sandbox.populate(&execute, &store).unwrap();
+    let toolchain = Toolchain {
+        server: PathBuf::from("/usr"),
+        client: PathBuf::from("/client/toolchain"),
+        hide_rust_src: false,
+    };
+    // What a hostile proc macro would try: make each input writable and
+    // overwrite it. Only the last command decides the exit status.
+    let script = "chmod u+w /client/package/src/lib.rs; \
+                  echo changed > /client/package/src/lib.rs; \
+                  chmod u+w /client/target/out/libdependency.rmeta; \
+                  echo changed > /client/target/out/libdependency.rmeta; \
+                  echo built > /client/target/out/libdemo.rmeta";
+    let ran = sandbox
+        .command(&toolchain)
+        .unwrap()
+        .args(["--", "sh", "-c", script])
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+
+    let read = |path: PathBuf| std::fs::read(path).unwrap();
+    assert_eq!(read(store.plain_path(&digest)), content);
+    assert_eq!(read(sandbox.locate(&source).unwrap()), content);
+    // Its own copy, which it may do what it likes with.
+    assert_eq!(read(sandbox.locate(&dependency).unwrap()), b"changed\n");
+    assert_eq!(read(sandbox.locate(&output).unwrap()), b"built\n");
+}

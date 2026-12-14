@@ -109,3 +109,24 @@ fn a_parent_step_in_a_path_is_resolved_by_name() {
         Path::new("/pkg/src/lib.rs")
     );
 }
+
+#[test]
+fn a_command_line_that_names_this_machine_is_not_sent() {
+    let arguments = |list: &[&str]| list.iter().map(|one| one.to_string()).collect::<Vec<_>>();
+    assert!(client::is_portable(&arguments(&[
+        "--crate-name",
+        "demo",
+        "-C",
+        "target-cpu=x86-64-v3",
+        "-Copt-level=3",
+    ])));
+    // `native` is the CPU of whichever machine runs the compiler.
+    assert!(!client::is_portable(&arguments(&[
+        "-C",
+        "target-cpu=native"
+    ])));
+    assert!(!client::is_portable(&arguments(&["-Ctarget-cpu=native"])));
+    assert!(!client::is_portable(&arguments(&["-Ztune-cpu=native"])));
+    assert!(!client::is_portable(&arguments(&["@/tmp/arguments"])));
+    assert!(!client::is_portable(&arguments(&["--sysroot=/opt/rust"])));
+}

@@ -213,3 +213,93 @@ fn a_server_that_fails_after_accepting_leaves_the_compilation_to_this_machine() 
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&run.stdout), "42 from the server\n");
 }
+
+#[test]
+fn a_crate_that_reads_a_variable_the_server_is_not_given_compiles_here() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let application = fixture(&root);
+    std::fs::write(
+        root.join("cargo-home/registry/src/test-index/served-0.1.0/src/lib.rs"),
+        "pub const README: &str = include_str!(\"../README.md\");\n\
+         pub fn answer() -> &'static str {\n\
+             option_env!(\"SERVED_API_TOKEN\").unwrap_or(\"absent\")\n\
+         }\n",
+    )
+    .unwrap();
+    let server = format!(
+        "env -i HOME='{}' PATH='{}' MBX_CACHE_DIR='{}' '{}' build-server",
+        root.join("server-home").display(),
+        std::env::var("PATH").unwrap(),
+        root.join("server-cache").display(),
+        env!("CARGO_BIN_EXE_mbx"),
+    );
+    // The name looks like a credential, so it is not sent.
+    let build = mbx(&root, &application, &server)
+        .env("SERVED_API_TOKEN", "kept")
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let records = sent(&root);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert!(
+        records[0]["outcome"]
+            .as_str()
+            .unwrap()
+            .contains("reads SERVED_API_TOKEN"),
+        "{records:?}"
+    );
+    // What was linked is the crate as this machine compiles it, not the
+    // server's version without the variable.
+    let run = mbx(&root, &application, &server)
+        .env("SERVED_API_TOKEN", "kept")
+        .args(["run", "--release", "--quiet"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "kept from the server\n",
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn a_server_that_never_answers_is_given_up_on_and_the_build_succeeds() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let application = fixture(&root);
+    // Connected and silent, which is what a stopped `mbx build-server`
+    // behind a working sshd looks like.
+    let started = std::time::Instant::now();
+    let build = mbx(&root, &application, "exec sleep 600")
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert!(build.status.success(), "{stderr}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(120),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("it did not answer within").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(sent(&root).is_empty());
+    let run = mbx(&root, &application, "exec sleep 600")
+        .args(["run", "--release", "--quiet"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "42 from the server\n");
+}

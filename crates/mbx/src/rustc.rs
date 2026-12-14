@@ -896,7 +896,6 @@ fn compile_cached(
                 .map(|path| working_dir.join(path))
                 .collect(),
             dep_info: &outputs.dep_info,
-            read_only_out_dir: retry_out_dir.is_some(),
             forward: forwarded,
         };
         match crate::phase_timing::measure("compiler", || {

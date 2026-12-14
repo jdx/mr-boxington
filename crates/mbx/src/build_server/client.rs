@@ -17,6 +17,8 @@ use std::ffi::{OsStr, OsString};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Where this machine keeps what it knows about its servers, under the cache
@@ -35,6 +37,12 @@ const WARNING_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const SLOTS: usize = 64;
 /// sshd allows ten sessions on a connection by default; stay under it.
 const SESSIONS_PER_CONNECTION: usize = 8;
+/// How long a server may take to answer an offer. The compilation is not
+/// asking for a local slot meanwhile, so this is short.
+const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+/// How long an accepted compilation's server may say nothing at all. A server
+/// whose compiler is running says so every few seconds.
+const QUIET_FOR: Duration = Duration::from_secs(30);
 /// A compilation that reads more than this is compiled here.
 const MAX_INPUT_FILES: usize = 20_000;
 const MAX_INPUT_BYTES: u64 = 4 << 30;
@@ -111,12 +119,7 @@ impl Candidate {
             .iter()
             .map(|argument| argument.to_str().map(str::to_owned))
             .collect::<Option<Vec<_>>>()?;
-        // A response file is a path on this machine, and a sysroot one the
-        // server's toolchain does not have.
-        if arguments
-            .iter()
-            .any(|argument| argument.starts_with('@') || argument.starts_with("--sysroot"))
-        {
+        if !is_portable(&arguments) {
             return None;
         }
         let (compiler, host) = compiler()?;
@@ -241,6 +244,19 @@ fn transport_said(state: &Path, slug: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Whether a command line means on another machine what it means here.
+///
+/// A response file is a path on this machine, and a sysroot one the server's
+/// toolchain does not have. `native` as the CPU to compile or tune for is
+/// whichever CPU the compiler runs on, which on a server is the wrong one.
+pub(super) fn is_portable(arguments: &[String]) -> bool {
+    !arguments.iter().any(|argument| {
+        argument.starts_with('@')
+            || argument.starts_with("--sysroot")
+            || argument.ends_with("-cpu=native")
+    })
+}
+
 enum Answer {
     Accepted,
     Busy,
@@ -249,9 +265,83 @@ enum Answer {
 
 /// A running `mbx build-server` and the streams to it.
 struct Connection {
-    child: Child,
-    reader: BufReader<ChildStdout>,
-    writer: BufWriter<ChildStdin>,
+    child: Arc<Mutex<Child>>,
+    reader: BufReader<Watched<ChildStdout>>,
+    writer: BufWriter<Watched<ChildStdin>>,
+    watch: Watch,
+    watcher: std::thread::Thread,
+}
+
+/// When a connection last carried anything, and how long it may carry
+/// nothing.
+///
+/// ssh notices a machine or a network that has gone, and ends. It does not
+/// notice a server that is up and has stopped: its keepalives are answered
+/// by sshd whatever `mbx build-server` is doing. A thread ends the connection
+/// in that case, and the compilation then runs here like any other the
+/// server did not finish.
+#[derive(Clone)]
+struct Watch(Arc<WatchState>);
+
+struct WatchState {
+    opened: Instant,
+    heard_ms: AtomicU64,
+    /// `u64::MAX` while this side is the one taking its time.
+    limit_ms: AtomicU64,
+    expired: AtomicBool,
+    closed: AtomicBool,
+}
+
+impl Watch {
+    fn heard(&self) {
+        self.0
+            .heard_ms
+            .store(millis(self.0.opened.elapsed()), Ordering::Relaxed);
+    }
+
+    /// From now, end the connection if it carries nothing for `quiet`.
+    fn allow(&self, quiet: Option<Duration>) {
+        self.heard();
+        self.0
+            .limit_ms
+            .store(quiet.map_or(u64::MAX, millis), Ordering::Relaxed);
+    }
+
+    fn expired(&self) -> bool {
+        self.0.expired.load(Ordering::Relaxed)
+    }
+
+    fn overdue(&self) -> bool {
+        let quiet =
+            millis(self.0.opened.elapsed()).saturating_sub(self.0.heard_ms.load(Ordering::Relaxed));
+        quiet > self.0.limit_ms.load(Ordering::Relaxed)
+    }
+}
+
+/// A stream that records each time anything passes through it.
+struct Watched<T> {
+    inner: T,
+    watch: Watch,
+}
+
+impl<T: Read> Read for Watched<T> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        self.watch.heard();
+        Ok(count)
+    }
+}
+
+impl<T: Write> Write for Watched<T> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let count = self.inner.write(bytes)?;
+        self.watch.heard();
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 impl Connection {
@@ -288,10 +378,13 @@ impl Connection {
                     .arg("--")
                     .arg(server)
                     // A command run over SSH gets a login-less PATH, which
-                    // rarely holds a user's own tools.
+                    // rarely holds a user's own tools. sshd hands the command
+                    // to the account's login shell, which need not be a
+                    // POSIX one, so all that shell is asked to do is start
+                    // `sh` with one quoted argument.
                     .arg(
-                        "PATH=\"$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.cargo/bin:$PATH\" \
-                         exec mbx build-server",
+                        "sh -c 'PATH=\"$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.cargo/bin:$PATH\" \
+                         exec mbx build-server'",
                     );
                 command
             }
@@ -310,16 +403,68 @@ impl Connection {
             .stderr(errors)
             .spawn()
             .wrap_err("failed to start the connection")?;
-        let reader = BufReader::new(child.stdout.take().expect("stdout is piped"));
-        let writer = BufWriter::new(child.stdin.take().expect("stdin is piped"));
+        let watch = Watch(Arc::new(WatchState {
+            opened: Instant::now(),
+            heard_ms: AtomicU64::new(0),
+            limit_ms: AtomicU64::new(u64::MAX),
+            expired: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        }));
+        let reader = BufReader::new(Watched {
+            inner: child.stdout.take().expect("stdout is piped"),
+            watch: watch.clone(),
+        });
+        let writer = BufWriter::new(Watched {
+            inner: child.stdin.take().expect("stdin is piped"),
+            watch: watch.clone(),
+        });
+        let child = Arc::new(Mutex::new(child));
+        let watcher = {
+            let watch = watch.clone();
+            let child = Arc::clone(&child);
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::park_timeout(Duration::from_millis(250));
+                    if watch.0.closed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if watch.overdue() {
+                        watch.0.expired.store(true, Ordering::Relaxed);
+                        // Ends the read or write the other thread is in.
+                        let _ = child
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .kill();
+                        return;
+                    }
+                }
+            })
+            .thread()
+            .clone()
+        };
         Ok(Self {
             child,
             reader,
             writer,
+            watch,
+            watcher,
         })
     }
 
     fn propose(&mut self, offer: &Offer) -> Result<Answer> {
+        self.watch.allow(Some(ANSWER_WITHIN));
+        let answer = self.handshake(offer);
+        self.watch.allow(None);
+        if self.watch.expired() {
+            bail!(
+                "it did not answer within {} seconds",
+                ANSWER_WITHIN.as_secs()
+            );
+        }
+        answer
+    }
+
+    fn handshake(&mut self, offer: &Offer) -> Result<Answer> {
         // Both at once: the answer to the offer is the only thing waited for.
         write_message(
             &mut self.writer,
@@ -351,11 +496,17 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.watch.0.closed.store(true, Ordering::Relaxed);
+        self.watcher.unpark();
+        let mut child = self
+            .child
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         // Finished servers have already exited. Anything else is abandoned,
         // and closing its input is what tells the server so.
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -368,8 +519,6 @@ pub(crate) struct Request<'a> {
     /// Every file the compiler is expected to write, dep-info included.
     pub(crate) outputs: Vec<PathBuf>,
     pub(crate) dep_info: &'a Path,
-    /// `OUT_DIR` is a snapshot the compiler must not write into.
-    pub(crate) read_only_out_dir: bool,
     /// Whether artifact notifications may go to Cargo as they arrive.
     pub(crate) forward: bool,
 }
@@ -420,7 +569,18 @@ impl Accepted {
             ..Record::default()
         };
         let mut announced = false;
-        let outcome = self.exchange(request, capture, &mut announced, &mut record);
+        let outcome = self
+            .exchange(request, capture, &mut announced, &mut record)
+            .map_err(|error| {
+                if self.connection.watch.expired() {
+                    eyre!(
+                        "the server said nothing for {} seconds",
+                        QUIET_FOR.as_secs()
+                    )
+                } else {
+                    error
+                }
+            });
         record.total_ms = millis(started.elapsed());
         record.outcome = match &outcome {
             Ok(_) => "remote".into(),
@@ -441,6 +601,8 @@ impl Accepted {
         let plan = plan(request, &self.offer)?;
         record.plan_ms = millis(planning.elapsed());
         record.inputs = plan.execute.files.len() as u64;
+        // From here every wait is for the server.
+        self.connection.watch.allow(Some(QUIET_FOR));
         let Connection { reader, writer, .. } = &mut self.connection;
 
         let sending = Instant::now();
@@ -485,6 +647,10 @@ impl Accepted {
         let mut diagnostics = Diagnostics {
             reader,
             outputs: &outputs,
+            dep_info: request.working_dir.join(request.dep_info),
+            withheld: &plan.withheld,
+            received: HashSet::new(),
+            checked: false,
             pending: Vec::new(),
             position: 0,
             finished: None,
@@ -526,9 +692,21 @@ impl Accepted {
 /// The server's messages after the inputs are sent, read as the compiler's
 /// standard error. Output files are put in place as they arrive, which is
 /// before the announcement that follows each of them.
+///
+/// Nothing the compiler announces is passed on until the crate is known to
+/// have read no variable the server was not given. Cargo starts the crates
+/// that depend on this one the moment it hears of the metadata, and what they
+/// take from metadata compiled without such a variable cannot be taken back
+/// by compiling this crate again here. The compiler writes the dependency
+/// information that says what was read before it writes metadata, and the
+/// server sends it first.
 struct Diagnostics<'a, R> {
     reader: &'a mut R,
     outputs: &'a HashSet<&'a Path>,
+    dep_info: PathBuf,
+    withheld: &'a BTreeSet<String>,
+    received: HashSet<PathBuf>,
+    checked: bool,
     pending: Vec<u8>,
     position: usize,
     finished: Option<(Finished, Vec<u8>)>,
@@ -548,6 +726,16 @@ impl<R: Read> Read for Diagnostics<'_, R> {
                     self.pending = read_payload(self.reader, length)?;
                     self.position = 0;
                     if artifact_path(self.pending.trim_ascii_end()).is_some() {
+                        if !self.checked {
+                            if !self.received.contains(&self.dep_info) {
+                                return Err(std::io::Error::other(
+                                    "the server announced an output before sending what the crate read",
+                                ));
+                            }
+                            reads_nothing_withheld(&self.dep_info, self.withheld)
+                                .map_err(std::io::Error::other)?;
+                            self.checked = true;
+                        }
                         self.announced = true;
                     }
                 }
@@ -560,7 +748,9 @@ impl<R: Read> Read for Diagnostics<'_, R> {
                     receive_output(self.reader, length, &path, &digest, mode)
                         .map_err(std::io::Error::other)?;
                     self.received_bytes += length;
+                    self.received.insert(path);
                 }
+                Message::Alive => {}
                 Message::Exit(finished) => {
                     let stdout = read_payload(self.reader, length)?;
                     self.finished = Some((finished, stdout));
@@ -765,17 +955,12 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
         })
         .collect();
     let (environment, withheld) = environment();
-    let read_only = match &out_dir {
-        Some(out_dir) if request.read_only_out_dir => vec![out_dir.clone()],
-        _ => Vec::new(),
-    };
     Ok(Plan {
         execute: Execute {
             working_dir: working_dir.to_path_buf(),
             environment,
             roots: roots.into_iter().collect(),
             directories: directories.into_iter().collect(),
-            read_only,
             files,
             symlinks: inputs.symlinks.into_iter().collect(),
             outputs: request.outputs.clone(),

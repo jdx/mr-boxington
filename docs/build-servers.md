@@ -44,6 +44,8 @@ Library crates Cargo downloaded, from a registry or a git repository, that
 compile without incremental state. In practice that is a project's
 dependencies, in every profile. A workspace's own crates, binaries, tests,
 proc macros, build scripts and Clippy runs compile on the building machine.
+So does anything compiled for the building machine's own CPU with
+`-C target-cpu=native`, which on a server would mean the server's CPU.
 
 For each compilation mbx sends the package's sources, the metadata of the
 crates it depends on and their sources, and the output of its build script.
@@ -51,12 +53,15 @@ Files are sent by content, each of them once, and the server keeps them for
 fourteen days after their last use in `build-server/inputs` under its cache
 directory. The compiler runs in a sandbox that holds only those files, at the
 same paths they have on the building machine, so it writes what a local
-compilation would have written and the result is cached as usual.
+compilation would have written and the result is cached as usual. It can
+write only into the directory its outputs go to; everything else it sees is
+read-only.
 
 Environment variables are sent, except ones that describe the building
 machine or its session and ones whose names look like credentials (`TOKEN`,
 `SECRET`, `PASSWORD`, `_KEY`, …). A crate that reads one of those at compile
-time is compiled on the building machine instead.
+time with `env!` or `option_env!` is compiled on the building machine
+instead, before Cargo is told anything about the server's attempt.
 
 ## When a server cannot be used
 
@@ -65,7 +70,10 @@ the toolchain, or the compilation fails there for any reason, the compilation
 runs on the building machine as if no server were configured. mbx warns once
 when a server cannot be reached or refuses a toolchain, and then leaves it
 alone for a while: a minute when unreachable, ten minutes for a toolchain it
-does not have.
+does not have. A server that is connected and silent counts as unreachable:
+it has ten seconds to answer an offer, and after accepting one it may go
+thirty seconds without sending anything. A server whose compiler is still
+running says so every few seconds.
 
 `build-server/client/log/` under the cache directory of the building machine
 records what happened: `compilations.jsonl` has one line per compilation a
@@ -80,3 +88,6 @@ and `<server>.stderr` has whatever `ssh` printed.
   proc macros a compilation loads must run on the server.
 - With Cargo older than 1.100 every compilation lists the sources of every
   crate the build has compiled so far, and large builds may send little.
+- A proc macro that reads an environment variable itself, without telling the
+  compiler, is not noticed. If the variable is one that is not sent, the
+  macro runs on the server as if it were unset.
