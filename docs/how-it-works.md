@@ -54,6 +54,14 @@ compilers can be wrapped; see the
 [C and C++ limits](/limits#c-and-c-caching-covers-the-host-compiles-mbx-drives).
 `MBX_CC=0` turns this caching off.
 
+Cargo reruns a build script when a variable it watches changes, and the `cc`
+and `cmake` crates watch these. On Linux and macOS the paths mbx puts in them
+are therefore the same for every mbx installation sharing a shim directory: a
+small script under `<shims_dir>/stable` runs the shim of the mbx running the
+build. Updating mbx, which a version manager or the GitHub Action installs at a
+new path, does not rerun those build scripts. On Windows the paths still
+change with each mbx binary.
+
 The C shim requests a private dependency list and keys the compilation on the
 files it names. A cold call may need to compile before that list is known; the
 stored result and [prediction](#prediction-and-dep-info) can serve later builds.

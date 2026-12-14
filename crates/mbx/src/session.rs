@@ -50,7 +50,7 @@ pub(crate) use server::{SOCKET_FILE, create_fifo, socket_bind_unavailable};
 pub(crate) use shims::CC_CRATE_ENV;
 #[cfg(all(test, windows))]
 use shims::link_path_shim;
-use shims::{CcShims, install_cc_shims, install_session_shims, is_shim_directory};
+use shims::{CcShims, NativeShims, install_cc_shims, install_session_shims, is_shim_directory};
 pub use shims::{
     PathShims, ShimLink, install_path_shims, install_shim, install_shim_named, shim_file_name,
 };
@@ -251,7 +251,7 @@ pub struct CacheSession {
     _rustc_shim_lease: shims::ShimLease,
     rustdoc_shim: PathBuf,
     cc_shims: Option<CcShims>,
-    cmake_shims_dir: PathBuf,
+    native_shims: NativeShims,
     staging: PathBuf,
     verify: bool,
     verify_sample_rate: u8,
@@ -422,7 +422,7 @@ impl CacheSession {
             _rustc_shim_lease: rustc_shim_lease,
             rustdoc_shim,
             cc_shims,
-            cmake_shims_dir: session_shims.native,
+            native_shims: session_shims.native,
             staging,
             verify: config.verify,
             verify_sample_rate: config.verify_sample_rate,
@@ -680,10 +680,11 @@ impl CacheSession {
             // do for compilers. Do this before injecting compiler shims: if
             // installing the CMake adapter fails, leave native builds plain
             // rather than exposing an unstable compiler identity to CMake.
-            match cmake::environment(&self.cmake_shims_dir, shims, environment) {
+            match cmake::environment(&self.native_shims, shims, environment) {
                 Ok(cmake_environment) => {
                     self.begin_cc(environment);
                     environment.extend(cmake_environment);
+                    environment.extend(self.native_shims.environment());
                 }
                 Err(error) => warn!("native compiler caching is unavailable: {error:#}"),
             }
@@ -874,9 +875,12 @@ impl CacheSession {
         arguments: &mut Vec<OsString>,
         environment: &mut BTreeMap<String, String>,
     ) {
-        if let Err(error) =
-            cmake::exec_arguments(&self.cmake_shims_dir, program, arguments, environment)
-        {
+        if let Err(error) = cmake::exec_arguments(
+            &self.native_shims.installation,
+            program,
+            arguments,
+            environment,
+        ) {
             warn!("CMake compiler launchers are unavailable: {error:#}");
         }
     }

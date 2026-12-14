@@ -162,6 +162,137 @@ pub(crate) fn is_shim_directory(directory: &Path) -> bool {
     directory.join(SHIM_DIR_MARKER).is_file()
 }
 
+/// Names the running installation's native shim directory to the forwarders a
+/// build was handed. See [`NativeShims`].
+pub(crate) const NATIVE_SHIMS_ENV: &str = "MBX_NATIVE_SHIMS_DIR";
+
+/// Where a session installs the native shims, and which path of each it hands
+/// to the build.
+///
+/// Each installation links its own directory, so one installation going away
+/// cannot strand a build another one is running. But Cargo reruns a build
+/// script when a variable it watches changes, and the `cc` and `cmake` crates
+/// watch the very variables these paths go into. Handing out the
+/// per-installation path would therefore rerun every C-building build script,
+/// and rebuild everything depending on them, whenever mbx is installed at a new
+/// path -- which a version manager or the GitHub action does on every update.
+///
+/// So on Unix the build is handed a forwarder instead: a small script at a path
+/// that is the same for every installation sharing `shims_dir`, which runs the
+/// shim of whichever installation is running the build, named by
+/// [`NATIVE_SHIMS_ENV`]. Windows keeps handing out the per-installation path,
+/// because a build script cannot run a script as its compiler there.
+pub(super) struct NativeShims {
+    /// This installation's directory: links to the running binary.
+    pub(super) installation: PathBuf,
+    /// The directory of forwarders, when the platform has them.
+    forwarders: Option<PathBuf>,
+}
+
+impl NativeShims {
+    pub(super) fn new(persistent_shims: &Path, installation: PathBuf) -> Self {
+        Self {
+            installation,
+            forwarders: cfg!(unix).then(|| persistent_shims.join(FORWARDERS_DIR)),
+        }
+    }
+
+    /// Install the shim `stem` for `executable` and return the path to hand to
+    /// a build.
+    pub(super) fn install(&self, executable: &Path, stem: &str) -> Result<PathBuf> {
+        let file = shim_file_name(stem);
+        let linked = self.installation.join(&file);
+        link_path_shim(executable, &linked)?;
+        let Some(forwarders) = &self.forwarders else {
+            return Ok(linked);
+        };
+        let Some(installations) = self.installation.parent() else {
+            return Ok(linked);
+        };
+        write_forwarder(forwarders, installations, &file)?;
+        Ok(forwarders.join(file))
+    }
+
+    /// The variable a build needs for its forwarders to reach this
+    /// installation, when it was handed any.
+    pub(super) fn environment(&self) -> Option<(String, String)> {
+        self.forwarders.as_ref().map(|_| {
+            (
+                NATIVE_SHIMS_ENV.into(),
+                self.installation.to_string_lossy().into_owned(),
+            )
+        })
+    }
+}
+
+/// Directory under `shims_dir` holding the forwarders [`NativeShims`] hands out.
+const FORWARDERS_DIR: &str = "stable";
+
+/// Write the forwarder for the native shim `file`, unless it is already there.
+///
+/// Its content depends only on the name and on where installations keep their
+/// shims, so every installation writes the same bytes and a written forwarder
+/// is never touched again.
+///
+/// Within a build it runs the shim [`NATIVE_SHIMS_ENV`] names. A build system
+/// can record the path and invoke it later outside any build, which the
+/// per-installation shim supports by standing aside for the real compiler, so
+/// there the forwarder runs the first installation that still has the shim.
+#[cfg(unix)]
+fn write_forwarder(forwarders: &Path, installations: &Path, file: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let script = forwarder_script(installations, file);
+    let destination = forwarders.join(file);
+    if std::fs::read(&destination).is_ok_and(|existing| existing == script.as_bytes()) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(forwarders)?;
+    mark_shim_directory(forwarders).wrap_err("failed to mark the shim directory")?;
+    // Staged and renamed: a build may be running the forwarder right now.
+    let staging = forwarders.join(format!(
+        ".{file}.{}.{}",
+        std::process::id(),
+        SHIM_STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&staging, script)?;
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::rename(&staging, &destination)
+        .wrap_err_with(|| format!("failed to install the shim {}", destination.display()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_forwarder(_forwarders: &Path, _installations: &Path, _file: &str) -> Result<()> {
+    Ok(())
+}
+
+/// The forwarder for the shim named `file`. See [`write_forwarder`].
+pub(super) fn forwarder_script(installations: &Path, file: &str) -> String {
+    let name = shell_quote(file);
+    let installations = shell_quote(&installations.to_string_lossy());
+    format!(
+        "#!/bin/sh\n\
+         # Written by mbx. Build scripts record this path, so it stays the same when\n\
+         # mbx is updated; it runs the shim of the mbx installation running the build.\n\
+         name={name}\n\
+         if [ -n \"${{{NATIVE_SHIMS_ENV}-}}\" ] && [ -x \"${NATIVE_SHIMS_ENV}/$name\" ]; then\n  \
+         exec \"${NATIVE_SHIMS_ENV}/$name\" \"$@\"\n\
+         fi\n\
+         for shim in {installations}/*/\"$name\"; do\n  \
+         if [ -x \"$shim\" ]; then\n    \
+         exec \"$shim\" \"$@\"\n  \
+         fi\n\
+         done\n\
+         echo \"mbx: no installed mbx provides $name; run the build under mbx again\" >&2\n\
+         exit 127\n"
+    )
+}
+
+/// `value` as one single-quoted word of POSIX shell.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
 /// The binary the native shims link to: the running executable with symlinks
 /// resolved. The native directory is keyed by this path, so its links must
 /// point there too; a link to a launch alias would be written over the real
@@ -176,10 +307,11 @@ pub(super) fn native_shim_target() -> Result<PathBuf> {
 /// Resolution happens here rather than in the shim so the whole build agrees on
 /// one compiler, and so a machine with no C compiler simply gets no shims
 /// instead of a build script that fails differently than it would have.
-pub(super) fn install_cc_shims(shims_dir: &Path) -> Result<Option<CcShims>> {
+pub(super) fn install_cc_shims(native: &NativeShims) -> Result<Option<CcShims>> {
     if !cfg!(any(unix, windows)) {
         return Ok(None);
     }
+    let shims_dir = native.installation.as_path();
     let executable = native_shim_target()?;
     // Before anything resolves a compiler: the lookups below skip directories
     // mbx owns, and this one qualifies as soon as a shim lands in it.
@@ -198,16 +330,12 @@ pub(super) fn install_cc_shims(shims_dir: &Path) -> Result<Option<CcShims>> {
     // Wrapped first, because a cross image is entitled to ship the driver it
     // cross-compiles with and no host `cc` at all. Deciding there is nothing to
     // do before looking would leave exactly that build uncached.
-    let targeted = wrap_targeted_compilers(&executable, shims_dir)?;
+    let targeted = wrap_targeted_compilers(&executable, native)?;
     if real_cc.is_none() && real_cxx.is_none() && targeted.is_empty() {
         debug!("no C or C++ compiler was found on PATH; build script compiles are not cached");
         return Ok(None);
     }
-    let shim = |language: CcLanguage| -> Result<PathBuf> {
-        let destination = shims_dir.join(shim_file_name(language.shim_stem()));
-        link_path_shim(&executable, &destination)?;
-        Ok(destination)
-    };
+    let shim = |language: CcLanguage| native.install(&executable, language.shim_stem());
     let mut installed = CcShims {
         cc: None,
         cxx: None,
@@ -230,7 +358,11 @@ pub(super) fn install_cc_shims(shims_dir: &Path) -> Result<Option<CcShims>> {
 /// asked for by name is wrapped, and only when the name resolves to a single
 /// executable -- a value like `ccache gcc` is a command, not a path, and is
 /// left alone.
-fn wrap_targeted_compilers(executable: &Path, shims_dir: &Path) -> Result<Vec<TargetedCompiler>> {
+fn wrap_targeted_compilers(
+    executable: &Path,
+    native: &NativeShims,
+) -> Result<Vec<TargetedCompiler>> {
+    let shims_dir = native.installation.as_path();
     let mut wrapped = Vec::new();
     for (variable, value) in std::env::vars() {
         let Some(language) = targeted_compiler_language(&variable) else {
@@ -247,8 +379,7 @@ fn wrap_targeted_compilers(executable: &Path, shims_dir: &Path) -> Result<Vec<Ta
             language.shim_stem(),
             variable.to_ascii_lowercase().replace(['.', '/'], "_")
         );
-        let shim = shims_dir.join(shim_file_name(&shim_name));
-        link_path_shim(executable, &shim)?;
+        let shim = native.install(executable, &shim_name)?;
         wrapped.push(TargetedCompiler {
             variable,
             shim_name,
@@ -469,8 +600,8 @@ pub(super) struct SessionShims {
     pub(super) rustc: PathBuf,
     /// The session-local `RUSTDOC`.
     pub(super) rustdoc: PathBuf,
-    /// Directory for the C, C++ and CMake shims build scripts are pointed at.
-    pub(super) native: PathBuf,
+    /// Where the C, C++ and CMake shims build scripts are pointed at live.
+    pub(super) native: NativeShims,
     /// Keeps the `RUSTC_WRAPPER` directory from being collected while this
     /// session can still hand it to a build.
     pub(super) lease: ShimLease,
@@ -517,6 +648,7 @@ pub(super) fn install_session_shims(
     );
     let rustc = binary_shims.join(shim_file_name(RUSTC_SHIM_STEM));
     link_path_shim(&executable, &rustc)?;
+    let native = NativeShims::new(persistent_shims, native);
     let rustdoc = install_shim_named(
         &executable,
         session_dir,

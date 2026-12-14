@@ -2662,3 +2662,79 @@ fn a_build_without_a_lease_does_not_record_for_grouped_export() {
     assert!(group.is_none());
     assert!(lease.is_none());
 }
+
+/// Two installations sharing a shim directory, as two mbx versions installed
+/// side by side by a version manager are, hand a build the same compiler path,
+/// so updating mbx does not change `HOST_CC` and rerun every C build script.
+/// Each build still reaches its own installation through the variable the
+/// session sets, and a recorded path keeps working outside any build as long
+/// as one installation does.
+#[cfg(unix)]
+#[test]
+fn every_installation_hands_a_build_the_same_native_shim_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let shims = directory.path().join("shim's dir");
+    let mut installations = Vec::new();
+    let mut handed = Vec::new();
+    for name in ["old", "new"] {
+        // Stands in for the mbx binary: says which installation ran.
+        let executable = directory.path().join(format!("{name} install/mbx"));
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, format!("#!/bin/sh\necho {name} \"$@\"\n")).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let installation = shims.join("native").join(name);
+        std::fs::create_dir_all(&installation).unwrap();
+        let native = NativeShims::new(&shims, installation.clone());
+        handed.push(native.install(&executable, CC_SHIM_STEM).unwrap());
+        assert_eq!(
+            native.environment(),
+            Some((
+                shims::NATIVE_SHIMS_ENV.to_string(),
+                installation.to_string_lossy().into_owned()
+            ))
+        );
+        installations.push((installation, executable));
+    }
+    assert_eq!(handed[0], handed[1], "the path a build sees must not move");
+    assert!(handed[0].starts_with(&shims));
+    assert!(is_shim_directory(handed[0].parent().unwrap()));
+    assert!(
+        installations[0].0.join(CC_SHIM_STEM).is_symlink(),
+        "each installation keeps its own link"
+    );
+
+    let run = |native_dir: Option<&Path>| {
+        let mut command = std::process::Command::new(&handed[0]);
+        command
+            .args(["-c", "it's.c"])
+            .env_remove(shims::NATIVE_SHIMS_ENV);
+        if let Some(native_dir) = native_dir {
+            command.env(shims::NATIVE_SHIMS_ENV, native_dir);
+        }
+        command.output().unwrap()
+    };
+    for (expected, (installation, _)) in ["old", "new"].iter().zip(&installations) {
+        let output = run(Some(installation));
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{expected} -c it's.c\n"),
+            "a build reaches the installation running it"
+        );
+    }
+    // Outside a build, and once the installation that wrote it is gone.
+    std::fs::remove_file(&installations[1].1).unwrap();
+    let output = run(None);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "old -c it's.c\n");
+    let output = run(Some(&installations[1].0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "old -c it's.c\n",
+        "a build whose installation lost the shim still compiles"
+    );
+    std::fs::remove_file(&installations[0].1).unwrap();
+    let output = run(None);
+    assert_eq!(output.status.code(), Some(127));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no installed mbx provides mbx-c"));
+}
