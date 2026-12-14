@@ -930,7 +930,28 @@ pub(crate) fn is_transient(error: &eyre::Report) -> bool {
     })
 }
 
-async fn retry_async<F, Fut, T>(verb: &str, url: &Url, retries: i64, mut operation: F) -> Result<T>
+async fn retry_async<F, Fut, T>(verb: &str, url: &Url, retries: i64, operation: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    retry_async_within(None, verb, url, retries, operation).await
+}
+
+/// [`retry_async`], charging any wait the remote asks for before a retry
+/// (`Retry-After`) against `budget`.
+///
+/// The wait is charged only when a retry follows, since only then is it slept
+/// out. A store that asks for longer than the budget has left thereby spends
+/// it at once, and the operation is abandoned instead of holding the build
+/// open for the wait. A conflicting conditional write is not charged.
+async fn retry_async_within<F, Fut, T>(
+    budget: Option<&stall::StallBudget>,
+    verb: &str,
+    url: &Url,
+    retries: i64,
+    mut operation: F,
+) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
@@ -946,7 +967,14 @@ where
                 let Some(delay) = delays.next() else {
                     return Err(error);
                 };
-                let delay = match requested_retry_wait(&error) {
+                let requested = requested_retry_wait(&error);
+                if let (Some(budget), Some(wait)) = (budget, requested)
+                    && !is_write_conflict(&error)
+                {
+                    budget.charge(wait);
+                    budget.check()?;
+                }
+                let delay = match requested {
                     Some(retry_after) => delay.max(retry_after),
                     None => delay,
                 };

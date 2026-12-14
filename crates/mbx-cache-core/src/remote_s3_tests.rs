@@ -1881,3 +1881,33 @@ async fn a_requested_wait_longer_than_the_upload_budget_spends_it_at_once() {
     assert!(store.writes_abandoned());
     request.assert_async().await;
 }
+
+#[tokio::test]
+async fn a_requested_wait_with_no_retry_left_does_not_spend_the_upload_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"last attempt");
+    // With no retry left the wait is never slept out, so one quick refusal
+    // must not stop every later upload in the build.
+    let request = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(503)
+        .with_header("retry-after", "3600")
+        .with_body(s3_error_body("SlowDown"))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store_with(&server, Duration::from_secs(1), 0);
+    store.set_write_stall_budget(Duration::from_secs(30));
+
+    let error = store
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(b"last attempt".to_vec()),
+        })
+        .await
+        .expect_err("the upload fails against a 503");
+
+    assert!(!error.to_string().contains("abandoned"), "{error}");
+    assert!(!store.writes_abandoned());
+    request.assert_async().await;
+}

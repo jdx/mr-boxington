@@ -6,7 +6,7 @@
 //! budget the session stops making that kind of request and builds locally.
 //! Both remote backends, the cache server and an S3 bucket, share this.
 
-use crate::{is_transient, is_write_conflict, requested_retry_wait};
+use crate::{is_transient, is_write_conflict};
 use eyre::{Result, bail};
 use log::warn;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -85,10 +85,8 @@ impl StallBudget {
     /// in-flight request stop at its next retry once the budget is spent, so a
     /// down remote costs about one timeout rather than one per object.
     ///
-    /// A failure that asks for a wait before the retry (`Retry-After`) is
-    /// charged that wait as well, since the retry loop will sleep it out. A
-    /// store that asks for longer than the budget has left thereby spends it
-    /// at once, instead of holding the build open for the wait.
+    /// A wait the store asks for before the retry (`Retry-After`) is charged by
+    /// [`crate::retry_async_within`], which knows whether a retry follows.
     pub(crate) async fn attempt<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
         self.check()?;
         let started_at = Instant::now();
@@ -97,8 +95,7 @@ impl StallBudget {
             && is_transient(error)
             && !is_write_conflict(error)
         {
-            let wait = requested_retry_wait(error).unwrap_or_default();
-            self.charge(started_at.elapsed().saturating_add(wait));
+            self.charge(started_at.elapsed());
             // The charge that spends the budget ends the retries too, rather
             // than leaving `retry_async` to back off and find out next attempt.
             self.check()?;

@@ -22,7 +22,7 @@ use crate::{
     BlobPackReceipt, BlobSource, BlobUpload, CacheDigest, MAX_REMOTE_BLOB_BYTES,
     MAX_REMOTE_JSON_BYTES, ManifestPutOutcome, RemoteActionManifest, RemoteActionResult,
     RemoteBlobPack, TransientRequest, parse_strong_etag, quoted_etag, read_bounded_json,
-    retry_async,
+    retry_async, retry_async_within,
 };
 use eyre::{Result, bail, eyre};
 use log::warn;
@@ -703,7 +703,7 @@ impl S3RemoteCache {
     pub(crate) async fn put_action_result(&self, result: &RemoteActionResult) -> Result<()> {
         let url = self.object_url(ObjectKind::ActionResult, &result.action)?;
         let body = serde_json::to_vec(result)?;
-        retry_async("PUT", &url, self.retries, || {
+        retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
             // Storing the same record twice is not an error: the key is its
             // content address, so an existing object already holds these bytes.
             self.write_attempt(async { self.put_create(&url, &body).await.map(drop) })
@@ -745,7 +745,7 @@ impl S3RemoteCache {
         let url = self.object_url(ObjectKind::ActionManifest, key)?;
         let body = bytes.to_vec();
         let expected_etag = expected_etag.map(quoted_etag).transpose()?;
-        retry_async("PUT", &url, self.retries, || {
+        retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
             self.write_attempt(async {
                 if !self.conditionals_enabled() {
                     // Checked on every attempt: another write on this client may
@@ -820,7 +820,7 @@ impl S3RemoteCache {
     {
         let url = self.object_url(ObjectKind::ActionManifest, key)?;
         let manifest = &manifest;
-        retry_async("PUT", &url, self.retries, || {
+        retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
             self.write_attempt(async {
                 // Only a failed PUT is retried here. The refresh does its own
                 // retrying, so an error from it has already used up that budget
@@ -853,7 +853,7 @@ impl S3RemoteCache {
     pub(crate) async fn put_blob(&self, upload: &BlobUpload) -> Result<()> {
         upload.digest.validate()?;
         let url = self.object_url(ObjectKind::Blob, &upload.digest)?;
-        retry_async("PUT", &url, self.retries, || {
+        retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
             self.write_attempt(async {
                 match &upload.source {
                     BlobSource::Bytes(bytes) => self.put_create(&url, bytes).await.map(drop),
