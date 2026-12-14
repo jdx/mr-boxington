@@ -1666,11 +1666,34 @@ fn the_incremental_state_line_appears_only_when_state_moved() {
     });
     let line = shared_state_summary(&stats).unwrap();
     assert!(
-        line.starts_with("mbx[cache]: incremental state: 2 compilations started from fetched state (2.0 KiB fetched"),
+        line.starts_with("mbx[cache]: incremental state: 0 compilations started from this checkout's earlier state, 2 from fetched state (2.0 KiB fetched"),
         "{line}"
     );
-    assert!(line.contains("; 1 units packed"), "{line}");
+    assert!(line.contains(", 0 started empty; 1 units packed"), "{line}");
     assert!(ci_summary(&stats).contains(&line));
+}
+
+/// On a persistent CI volume a crate starts from the state the checkout kept,
+/// nothing is fetched, and with shared incremental state off nothing is packed
+/// either. The line used to be left out then, and when something was packed it
+/// read "0 compilations started from fetched state", as though no compilation
+/// had reused any state.
+#[test]
+fn the_incremental_state_line_counts_the_checkouts_own_state() {
+    let stats = agent_stats(|stats| {
+        stats.private_state_existing_compilations = 9;
+        stats.private_state_cold_compilations = 2;
+    });
+    let line = shared_state_summary(&stats).unwrap();
+    assert!(
+        line.starts_with("mbx[cache]: incremental state: 9 compilations started from this checkout's earlier state, 0 from fetched state ("),
+        "{line}"
+    );
+    assert!(line.contains(", 2 started empty; 0 units packed"), "{line}");
+    assert!(ci_summary(&stats).contains(&line));
+    let report = serde_json::to_value(StatsReport::from(&stats)).unwrap();
+    assert_eq!(report["private_state_existing_compilations"], 9);
+    assert_eq!(report["private_state_cold_compilations"], 2);
 }
 
 #[test]

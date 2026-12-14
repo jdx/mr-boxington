@@ -785,7 +785,13 @@ fn shared_incremental_is_on_in_ci_unless_turned_off() {
     );
     assert_eq!(state_records(on.path()).len(), 3);
     assert!(
-        stderr.contains("mbx[cache]: incremental state: 0 compilations started from fetched state"),
+        stderr.contains(
+            "mbx[cache]: incremental state: 0 compilations started from this checkout's earlier state, 0 from fetched state"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(", 3 started empty; 3 units packed"),
         "{stderr}"
     );
 
@@ -1060,7 +1066,41 @@ fn ci_with_shared_incremental_off_and_eager_on_keeps_released_eager_reuse() {
     );
     assert!(state_records(store.path()).is_empty());
     assert!(private_state_files(store.path()) > 0);
-    assert!(!stderr.contains("incremental state:"), "{stderr}");
+    assert!(
+        stderr.contains(", 0 from fetched state (0 B fetched"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(", 3 started empty; 0 units packed"),
+        "{stderr}"
+    );
+
+    // A runner that kept the cache directory, as a persistent CI volume does,
+    // starts the edited crates from the state this checkout kept. Nothing is
+    // fetched or packed, and the summary still says the state was used.
+    wipe_target(project.path());
+    edit_base(project.path(), 7);
+    let (kept, stderr) = build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("kept.json"),
+        &settings,
+    );
+    let existing = kept["private_state_existing_compilations"]
+        .as_u64()
+        .unwrap();
+    assert!(existing > 0, "{kept}");
+    assert_eq!(
+        kept["shared_state_restored_compilations"].as_u64(),
+        Some(0),
+        "{kept}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "mbx[cache]: incremental state: {existing} compilations started from this checkout's earlier state, 0 from fetched state"
+        )),
+        "{stderr}"
+    );
 
     // Nothing was stored, so a fresh runner compiles everything again.
     fresh_runner(project.path(), store.path());

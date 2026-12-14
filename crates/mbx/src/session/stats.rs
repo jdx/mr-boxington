@@ -61,6 +61,8 @@ pub(super) struct StatsReport {
     prefetch_duration_ns: u64,
     materialization_duration_ns: u64,
     shared_state_restored_compilations: u64,
+    private_state_existing_compilations: u64,
+    private_state_cold_compilations: u64,
     shared_state_fetched_bytes: u64,
     shared_state_fetch_duration_ns: u64,
     shared_state_unpacked_bytes: u64,
@@ -153,6 +155,8 @@ impl From<&AgentStats> for StatsReport {
             prefetch_duration_ns: stats.prefetch_duration_ns,
             materialization_duration_ns: stats.materialization_duration_ns,
             shared_state_restored_compilations: stats.shared_state_restored_compilations,
+            private_state_existing_compilations: stats.private_state_existing_compilations,
+            private_state_cold_compilations: stats.private_state_cold_compilations,
             shared_state_fetched_bytes: stats.shared_state_fetched_bytes,
             shared_state_fetch_duration_ns: stats.shared_state_fetch_duration_ns,
             shared_state_unpacked_bytes: stats.shared_state_unpacked_bytes,
@@ -354,15 +358,25 @@ pub(crate) fn display_stats(stats: &AgentStats, config: &Config, style: SummaryS
     }
 }
 
-/// What incremental state carried in the cache did for this build: the
-/// compilations that started from state an earlier result carried, and the
-/// units whose state was packed with their results.
+/// Where this build's incremental state came from and what it stored: the
+/// compilations that started from state this checkout kept, from state an
+/// earlier result carried, or from nothing, and the units whose state was
+/// packed with their results.
+///
+/// The checkout's own state is counted too. On a persistent CI volume it is
+/// how most compilations start, and a line that named only fetched state read
+/// as though incremental reuse never happened there.
 pub(super) fn shared_state_summary(stats: &AgentStats) -> Option<String> {
-    if stats.shared_state_restored_compilations == 0 && stats.shared_state_packed_units == 0 {
+    if stats.shared_state_restored_compilations == 0
+        && stats.private_state_existing_compilations == 0
+        && stats.private_state_cold_compilations == 0
+        && stats.shared_state_packed_units == 0
+    {
         return None;
     }
     Some(format!(
-        "mbx[cache]: incremental state: {} compilations started from fetched state ({} fetched in {}, {} unpacked in {}); {} units packed ({} in {})",
+        "mbx[cache]: incremental state: {} compilations started from this checkout's earlier state, {} from fetched state ({} fetched in {}, {} unpacked in {}), {} started empty; {} units packed ({} in {})",
+        stats.private_state_existing_compilations,
         stats.shared_state_restored_compilations,
         ByteSize::b(stats.shared_state_fetched_bytes)
             .display()
@@ -372,6 +386,7 @@ pub(super) fn shared_state_summary(stats: &AgentStats) -> Option<String> {
             .display()
             .iec(),
         format_nanos(stats.shared_state_unpack_duration_ns),
+        stats.private_state_cold_compilations,
         stats.shared_state_packed_units,
         ByteSize::b(stats.shared_state_packed_bytes).display().iec(),
         format_nanos(stats.shared_state_pack_duration_ns),

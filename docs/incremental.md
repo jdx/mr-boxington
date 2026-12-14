@@ -423,16 +423,25 @@ records the count as `incremental_compilations`.
 Under the `shared_incremental` setting, mbx stores the results of these
 compilations, and the summary counts them as misses rather than as
 `incremental`. A local build's first compilation of a workspace crate is
-stored and counted the same way. The CI and full summaries add a line about the state they
-carried when a build fetched or packed any. This one is from an edit to a
-small package on a runner whose own state was removed:
+stored and counted the same way. When a build compiled any crate with
+incremental state, the CI and full summaries add a line saying where that
+state came from: the state this checkout kept from an earlier build, state
+fetched with a cached result, or none. It also says how many units' state was
+packed. This one is from a CI job on a runner that kept its cache directory,
+as a persistent volume does, after an edit to the lower of two workspace
+crates:
 
 ```text
-mbx[cache]: incremental state: 2 compilations started from fetched state (68.2 KiB fetched in 185µs, 163.3 KiB unpacked in 2.5ms); 2 units packed (80.1 KiB in 6.1ms)
+mbx[cache]: incremental state: 2 compilations started from this checkout's earlier state, 0 from fetched state (0 B fetched in 0s, 0 B unpacked in 0s), 0 started empty; 2 units packed (83.8 KiB in 93.4ms)
 ```
 
+On a runner that kept nothing, the same crates start from fetched state
+instead, or start empty when nothing was carried.
+
 The [JSON build report](/cache-results#json-build-report) records the same
-figures: `shared_state_restored_compilations`, `shared_state_fetched_bytes`,
+figures: `private_state_existing_compilations`,
+`shared_state_restored_compilations`, `private_state_cold_compilations`,
+`shared_state_fetched_bytes`,
 `shared_state_fetch_duration_ns`, `shared_state_unpacked_bytes`,
 `shared_state_unpack_duration_ns`, `shared_state_packed_units`,
 `shared_state_packed_bytes`, and `shared_state_pack_duration_ns`. Each
