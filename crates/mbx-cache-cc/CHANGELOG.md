@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.24.1...mbx-cache-cc-v0.25.0) - 2026-12-14
+
+### Added
+
+- *(cache)* cache the compilations of cargo fuzz builds ([#1112](https://github.com/jdx/mr-boxington/pull/1112))
+
+### Fixed
+
+- *(cc)* reuse C objects that name only registry paths across checkouts ([#1151](https://github.com/jdx/mr-boxington/pull/1151))
+
 ## [0.24.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.24.0...mbx-cache-cc-v0.24.1) - 2026-12-06
 
 ### Fixed
