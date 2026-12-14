@@ -97,7 +97,7 @@ jobs:
           save-cache: ${{ inputs.save }}
           pr-comment: "false"
       - if: inputs.row == 'mbx'
-        uses: jdx/mr-boxington-action@7d90d8a80414a0de3307d97a8693c7be19907276 # claude/overlap-incremental-restore
+        uses: jdx/mr-boxington-action@98c32b388e6bf6a82302724e226f22f5dadd7857 # claude/overlap-incremental-restore
         with:
           cache-generation: ${{ inputs.key }}
           save-on-pull-request: ${{ inputs.save }}
