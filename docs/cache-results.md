@@ -313,10 +313,14 @@ The usual causes, roughly in the order they show up:
 
   Run [`mbx analyze`](/analyze) to group either outcome by cause, such as a
   changed toolchain or changed compiler arguments. Run `mbx explain --last` to
-  replay the most recent recorded build. For each missed crate, it lists the
-  key details and inputs that changed since this checkout's most recent earlier
-  recording of that compilation. When this checkout has none, it compares with
-  the most recent recording from another checkout of the same project.
+  replay the most recent recorded build. For each crate that missed, and each
+  crate that was not looked up but has an earlier recording, it names the
+  build it compares with and lists the key details and inputs that changed
+  since that build's recording of the same compilation. It uses this
+  checkout's most recent earlier recording, or, when this checkout has none,
+  the most recent one from another checkout of the same project. To choose the
+  build yourself, such as the one CI recorded for your default branch, see
+  [Compare with another build](#compare-builds).
   [Session history](/tui#recording) stores hashes, not source contents or
   environment values.
 - Build-script output differs. mbx can share Rust compilations that read
@@ -337,6 +341,56 @@ The usual causes, roughly in the order they show up:
   With a remote cache configured, check the [remote failure](#remote-failure)
   count too: a remote that is failing every request reports the same zeros as
   one that is empty.
+
+## Compare with another build {#compare-builds}
+
+`mbx explain --last` picks the build it compares with. Name one instead with
+`--against`, which takes a session ID, a session file, or a directory of
+session files. Each crate is compared with the newest recording of the same
+compilation among them, whichever checkout or machine recorded it:
+
+```sh
+mbx explain --last --against 1797263701679-4035775-uqeh   # a build in this store
+mbx explain --last --against ./main-sessions              # files copied from CI
+```
+
+Session files live in `$(mbx cache dir)/sessions/v1`, one `<id>.jsonl` per
+build. `mbx explain --last` prints the ID of the build it explains and of each
+build it compares with. `--build` explains a recorded build other than this
+workspace's newest, so two copied builds can be compared from any directory:
+
+```sh
+mbx explain --build ./pr/1797264304842-464220-sk6c.jsonl --against ./main-sessions
+```
+
+After a build with features that no earlier build used, the crates it
+compiled were not looked up, and the report compares them with the last
+build:
+
+```text
+compared with build 1797264661879-753431-eg9i: cargo build --release
+
+crates compiled without a cache lookup
+  mbx had no key to look up for these, usually because no earlier build predicted one for these arguments; each is compared with the last recording of the same compilation
+
+engine
+  key details changed since the last recording:
+    - argument --cfg (a Cargo feature or a --cfg flag)
+  Cargo's hash for this unit moved as a result: --out-dir, -C extra-filename and -C metadata
+```
+
+Cargo derives a unit's `-C metadata`, its file names, its output directory, and
+the paths of the artifacts it reads from the hashes of the unit and its
+dependencies. The report lists those arguments as a consequence. When nothing
+else changed, it says only Cargo's hash moved: the profile, features,
+`RUSTFLAGS`, toolchain, or dependencies differ, even where mbx leaves the
+value itself out of the key.
+
+Session files name the workspace path, the Cargo commands, and the crates,
+with hashes of their key details and inputs. They hold no source contents or
+environment values. To compare a pull request with your default branch in
+GitHub Actions, see
+[Explain misses against the default branch](/github-action#explain-misses).
 
 ## Watch a build live {#watching-a-build-instead}
 

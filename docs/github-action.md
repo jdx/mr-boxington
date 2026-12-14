@@ -58,6 +58,44 @@ action reports its restore and save results separately. Set `MBX_SUMMARY` to
 `short`, `full`, or `off` to override the default. See
 [Build summaries](/configuration#build-summaries).
 
+## Explain misses against the default branch {#explain-misses}
+
+`mbx explain --last` compares a build with earlier recordings of the same
+compilations, and a fresh runner has none. To compare a pull request's build
+with the one your default branch recorded, keep the default branch's
+[session history](/tui#recording) in a cache entry of its own and pass it to
+`--against`:
+
+```yaml
+steps:
+  - uses: actions/checkout@v7
+  - uses: jdx/mr-boxington-action@v1
+  - uses: actions/cache/restore@v6
+    id: baseline
+    if: github.event_name == 'pull_request'
+    with:
+      path: ${{ runner.temp }}/mbx-baseline
+      key: mbx-sessions-${{ runner.os }}-${{ github.sha }}
+      restore-keys: mbx-sessions-${{ runner.os }}-
+  - run: mbx test --workspace
+  - run: mbx explain --last --against "$RUNNER_TEMP/mbx-baseline"
+    if: always() && steps.baseline.outputs.cache-matched-key != ''
+  - run: cp -R "$(mbx cache dir)/sessions/v1" "$RUNNER_TEMP/mbx-sessions"
+    if: github.ref == 'refs/heads/main'
+  - uses: actions/cache/save@v6
+    if: github.ref == 'refs/heads/main'
+    with:
+      path: ${{ runner.temp }}/mbx-sessions
+      key: mbx-sessions-${{ runner.os }}-${{ github.sha }}
+```
+
+Pull requests can restore cache entries saved on the default branch, so the
+explain step compares each crate with what the newest saved push to `main`
+recorded for it: a changed toolchain, flag, feature, environment variable,
+source file, or dependency artifact. The step only reads; it never fails the
+job for a miss. See [Compare with another build](/cache-results#compare-builds)
+for the report.
+
 ## GitHub Actions cache
 
 The default `github` backend keeps its entries in GitHub Actions cache. Its

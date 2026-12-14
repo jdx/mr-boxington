@@ -16,6 +16,21 @@ pub(super) struct ExplainArgs {
     /// `Cargo.lock` is identical).
     #[usage(long)]
     last: bool,
+    /// Compare with these recorded builds instead of this store's earlier ones.
+    ///
+    /// BUILD is a session ID, a session file, or a directory of session files,
+    /// such as a copy of `$(mbx cache dir)/sessions/v1` saved by a CI job. Each
+    /// miss is compared with the newest recording of the same compilation unit
+    /// among them, whichever project or checkout recorded it. Implies `--last`.
+    #[usage(long, value_name = "BUILD")]
+    against: Option<std::path::PathBuf>,
+    /// Explain this recorded build instead of this workspace's newest one.
+    ///
+    /// BUILD is a session ID or a session file. Without `--against`, misses
+    /// are compared with this store's builds recorded before it. Implies
+    /// `--last`.
+    #[usage(long, value_name = "BUILD")]
+    build: Option<std::path::PathBuf>,
     /// Cargo subcommand, such as `build`, to run and check for cache bypasses.
     #[usage(value_name = "CARGO_COMMAND")]
     cargo_command: Option<String>,
@@ -26,7 +41,7 @@ pub(super) struct ExplainArgs {
 
 impl ExplainArgs {
     pub(super) fn is_last(&self) -> bool {
-        self.last
+        self.last || self.against.is_some() || self.build.is_some()
     }
 
     pub(super) fn arguments(self) -> Result<Vec<String>> {
@@ -43,14 +58,14 @@ pub(super) fn run(
     args: ExplainArgs,
     toolchain: Option<&str>,
 ) -> Result<ExitCode> {
-    if args.last {
+    if args.is_last() {
         if args.cargo_command.is_some() || !args.cargo_args.is_empty() {
             eyre::bail!("`--last` replays a recorded build and does not accept a Cargo command");
         }
         if let Some(toolchain) = toolchain {
             eyre::bail!("+{toolchain} cannot select a toolchain for `mbx explain --last`");
         }
-        return crate::explain::last(config);
+        return crate::explain::last(config, args.build.as_deref(), args.against.as_deref());
     }
     let arguments = args.arguments()?;
     crate::explain::run_with_settings(config, settings, &with_toolchain(toolchain, arguments))

@@ -360,6 +360,53 @@ global_config_file() {
   assert_output --partial "src/lib.rs"
 }
 
+@test "explain --last explains a feature change that skipped the lookup" {
+  export MBX_LEARNED_INCREMENTAL=0
+  cargo init --lib --vcs none featured-project
+  cd featured-project
+  printf '\n[features]\nextra = []\n' >>Cargo.toml
+
+  run "$MBX_BIN" check
+  assert_success
+  run "$MBX_BIN" check --features extra
+  assert_success
+
+  run "$MBX_BIN" explain --last
+  assert_success
+  refute_output --partial "no cache misses were recorded"
+  assert_output --partial "compared with build"
+  assert_output --partial "crates compiled without a cache lookup"
+  assert_output --partial "argument --cfg (a Cargo feature or a --cfg flag)"
+}
+
+@test "explain --against compares with session files copied from another store" {
+  export MBX_LEARNED_INCREMENTAL=0
+  cargo init --lib --vcs none ci-project
+  cd ci-project
+
+  MBX_CACHE_DIR="$BATS_TEST_TMPDIR/main-store" run "$MBX_BIN" check
+  assert_success
+  baseline="$BATS_TEST_TMPDIR/baseline"
+  cp -R "$BATS_TEST_TMPDIR/main-store/actions/sessions/v1" "$baseline"
+
+  MBX_CACHE_DIR="$BATS_TEST_TMPDIR/pr-store" run "$MBX_BIN" check --release
+  assert_success
+
+  MBX_CACHE_DIR="$BATS_TEST_TMPDIR/pr-store" run "$MBX_BIN" explain --last
+  assert_success
+  assert_output --partial "pass its session files with --against"
+
+  MBX_CACHE_DIR="$BATS_TEST_TMPDIR/pr-store" run "$MBX_BIN" explain --last --against "$baseline"
+  assert_success
+  assert_output --partial "against: $baseline (1 recorded build)"
+  assert_output --partial "crates compiled without a cache lookup"
+  assert_output --partial "key details changed since the last recording"
+
+  MBX_CACHE_DIR="$BATS_TEST_TMPDIR/pr-store" run "$MBX_BIN" explain --against does-not-exist
+  assert_failure
+  assert_output --partial "no recorded build does-not-exist was found"
+}
+
 @test "explain --last and analyze read a checkout nested inside another project" {
   # The enclosing project has its own lockfile, as a repository does when
   # agent checkouts live in a directory inside it.

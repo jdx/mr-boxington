@@ -164,10 +164,13 @@ keep passing through. mbx never reconstructs alias arguments from
 
 ```sh
 mbx explain --last                 # explain the last recorded build
+mbx explain --last --against DIR   # compare it with builds copied from CI
 mbx explain build --workspace      # run a build with diagnostics
 ```
 
-The first command does not run Cargo. The second preserves Cargo's exit status.
+The first two commands do not run Cargo; see
+[Compare with another build](/cache-results#compare-builds). The last preserves
+Cargo's exit status.
 If Cargo considers every output fresh, there may be no compiler invocations to
 explain. See [Measure cache reuse](/cache-results#measure-cache-reuse) for a
 controlled comparison with fresh targets.

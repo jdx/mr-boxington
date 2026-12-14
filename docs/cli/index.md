@@ -18,7 +18,7 @@
 
 - [`mbx completion <SHELL>`](/cli/completion.md)
 - [`mbx doctor [--json]`](/cli/doctor.md)
-- [`mbx explain [--last] [CARGO_COMMAND] [CARGO_ARGS]…`](/cli/explain.md)
+- [`mbx explain [FLAGS] [CARGO_COMMAND] [CARGO_ARGS]…`](/cli/explain.md)
 - [`mbx analyze`](/cli/analyze.md)
 - [`mbx edit`](/cli/edit.md)
 - [`mbx setup [FLAGS]`](/cli/setup.md)
