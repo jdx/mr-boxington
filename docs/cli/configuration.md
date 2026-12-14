@@ -287,9 +287,9 @@ It also caps each whole request mbx makes to download a managed linker.
 - **Default:** `90s`
 - **Set with:** `MBX_HTTP_READ_STALL_BUDGET`
 
-Wall-clock time a build may lose to failed reads from a cache server.
+Wall-clock time a build may lose to failed reads from the remote cache.
 
-Once it is spent, the build stops reading from the remote and compiles instead. `0` keeps reading however long it takes. Has no effect on an `s3://` remote.
+Once it is spent, the build stops reading from the remote and compiles instead. `0` keeps reading however long it takes. Applies to cache servers and `s3://` remotes alike.
 
 ### `http.retries`
 
@@ -315,9 +315,9 @@ A response must begin within this time of its request starting. After that, the 
 - **Default:** `30s`
 - **Set with:** `MBX_HTTP_WRITE_STALL_BUDGET`
 
-Wall-clock time a build may lose to failed uploads to a cache server.
+Wall-clock time a build may lose to failed uploads to the remote cache.
 
-Each failed attempt (a timeout, a refused connection, a 5xx) counts against it, including the attempts of uploads already in flight. Once it is spent, the build stops uploading and finishes without the remote, so a server that is down costs about one timeout instead of one per uploaded object. `0` keeps uploading however long it takes. Has no effect on an `s3://` remote.
+Each failed attempt (a timeout, a refused connection, a 5xx) counts against it, including the attempts of uploads already in flight. Once it is spent, the build stops uploading and finishes without the remote, so a remote that is down costs about one timeout instead of one per uploaded object. `0` keeps uploading however long it takes. Applies to cache servers and `s3://` remotes alike.
 
 ### `incremental`
 

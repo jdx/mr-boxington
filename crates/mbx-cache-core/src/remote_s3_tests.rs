@@ -1691,3 +1691,253 @@ async fn a_bucket_rejection_whose_body_stalls_keeps_its_status() {
     assert!(!is_transient(&error), "{error:?}");
     assert!(error.to_string().contains("403"), "{error:?}");
 }
+
+#[tokio::test]
+async fn stops_reading_once_failed_reads_exhaust_the_stall_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"unavailable blob");
+    // `expect(1)` is the assertion: the second read must not reach the store.
+    // Without a stall budget every object pays the download deadline again, so
+    // a store that keeps failing can outlast the build it is meant to speed up.
+    let request = server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(503)
+        .with_body(s3_error_body("ServiceUnavailable"))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store(&server);
+    store.set_read_stall_budget(Duration::from_nanos(1));
+    let staging = tempfile::tempdir().unwrap();
+
+    let _ = store
+        .get_blob_file(&digest, staging.path())
+        .await
+        .expect_err("the first read fails against a 503");
+    let error = store
+        .get_blob_file(&digest, staging.path())
+        .await
+        .expect_err("the second read is abandoned rather than attempted");
+
+    assert!(
+        error.to_string().contains("reads were abandoned"),
+        "{error}"
+    );
+    request.assert_async().await;
+}
+
+#[tokio::test]
+async fn stops_uploading_once_failed_uploads_exhaust_the_stall_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let first = CacheDigest::blake3(b"first upload");
+    let second = CacheDigest::blake3(b"second upload");
+    // `expect(1)` is the assertion: once the first upload has spent the budget
+    // the second must not reach the store.
+    let request = server
+        .mock("PUT", blob_path(&first).as_str())
+        .with_status(503)
+        .with_body(s3_error_body("ServiceUnavailable"))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store(&server);
+    store.set_write_stall_budget(Duration::from_nanos(1));
+    let upload = |digest: &CacheDigest, bytes: &[u8]| BlobUpload {
+        digest: digest.clone(),
+        source: BlobSource::Bytes(bytes.to_vec()),
+    };
+
+    let _ = store
+        .put_blob(&upload(&first, b"first upload"))
+        .await
+        .expect_err("the first upload fails against a 503");
+    assert!(store.writes_abandoned());
+    let error = store
+        .put_blob(&upload(&second, b"second upload"))
+        .await
+        .expect_err("the second upload is abandoned rather than attempted");
+
+    assert!(
+        error.to_string().contains("uploads were abandoned"),
+        "{error}"
+    );
+    // Action results and manifests are uploads too, and stop with the blobs.
+    let action = RemoteActionResult {
+        action: CacheDigest::blake3(b"action"),
+        metadata: None,
+        output_root: None,
+        version: 1,
+    };
+    let error = store
+        .put_action_result(&action)
+        .await
+        .expect_err("the action result is abandoned rather than attempted");
+    assert!(
+        error.to_string().contains("uploads were abandoned"),
+        "{error}"
+    );
+    request.assert_async().await;
+}
+
+#[tokio::test]
+async fn rejected_uploads_do_not_spend_the_upload_stall_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"rejected upload");
+    let request = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(403)
+        .with_body(s3_error_body("AccessDenied"))
+        .expect(2)
+        .create_async()
+        .await;
+    let mut store = test_store(&server);
+    store.set_write_stall_budget(Duration::from_nanos(1));
+    let upload = BlobUpload {
+        digest: digest.clone(),
+        source: BlobSource::Bytes(b"rejected upload".to_vec()),
+    };
+
+    for _ in 0..2 {
+        let _ = store
+            .put_blob(&upload)
+            .await
+            .expect_err("a 403 fails the upload");
+    }
+
+    assert!(!store.writes_abandoned());
+    request.assert_async().await;
+}
+
+#[tokio::test]
+async fn conflicting_writes_do_not_spend_the_upload_stall_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"contended object";
+    let digest = CacheDigest::blake3(contents);
+    // Another writer winning the race on a shared bucket says nothing about the
+    // store's health, so the retry must still be sent under a spent-at-once
+    // budget.
+    let conflict = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(409)
+        .with_body(s3_error_body("ConditionalRequestConflict"))
+        .expect(1)
+        .create_async()
+        .await;
+    let stored = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store_with(&server, Duration::from_secs(1), 1);
+    store.set_write_stall_budget(Duration::from_nanos(1));
+
+    store
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+
+    assert!(!store.writes_abandoned());
+    conflict.assert_async().await;
+    stored.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_requested_wait_longer_than_the_upload_budget_spends_it_at_once() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"throttled upload");
+    // The retry loop honours `Retry-After`, so without charging the wait a
+    // store asking for an hour would hold the build open for that hour on
+    // every upload, however little the failed attempts themselves took.
+    let request = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(503)
+        .with_header("retry-after", "3600")
+        .with_body(s3_error_body("SlowDown"))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store_with(&server, Duration::from_secs(1), 3);
+    store.set_write_stall_budget(Duration::from_secs(30));
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        store.put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(b"throttled upload".to_vec()),
+        }),
+    )
+    .await
+    .expect("the upload gives up instead of sleeping out the requested wait")
+    .expect_err("the upload is abandoned");
+
+    assert!(
+        error.to_string().contains("uploads were abandoned"),
+        "{error}"
+    );
+    assert!(store.writes_abandoned());
+    request.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_requested_wait_with_no_retry_left_does_not_spend_the_upload_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"last attempt");
+    // With no retry left the wait is never slept out, so one quick refusal
+    // must not stop every later upload in the build.
+    let request = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(503)
+        .with_header("retry-after", "3600")
+        .with_body(s3_error_body("SlowDown"))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store_with(&server, Duration::from_secs(1), 0);
+    store.set_write_stall_budget(Duration::from_secs(30));
+
+    let error = store
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(b"last attempt".to_vec()),
+        })
+        .await
+        .expect_err("the upload fails against a 503");
+
+    assert!(!error.to_string().contains("abandoned"), "{error}");
+    assert!(!store.writes_abandoned());
+    request.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_manifest_refresh_is_not_charged_to_the_upload_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let key = CacheDigest::blake3(b"refreshed manifest");
+    let request = server
+        .mock("PUT", manifest_path(&key).as_str())
+        .with_status(503)
+        .with_body(s3_error_body("ServiceUnavailable"))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store(&server);
+    store.set_write_stall_budget(Duration::from_millis(200));
+
+    // The refresh is a read that may itself wait on retries. Only the PUT
+    // after it is an upload, so a slow refresh followed by a quick failure
+    // must leave the budget unspent.
+    let error = store
+        .put_action_manifest_unconditionally(&key, || async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Ok(b"{}".to_vec())
+        })
+        .await
+        .expect_err("the PUT fails against a 503");
+
+    assert!(!error.to_string().contains("abandoned"), "{error}");
+    assert!(!store.writes_abandoned());
+    request.assert_async().await;
+}

@@ -16,12 +16,13 @@
 use crate::imds::InstanceRoleCredentials;
 use crate::reachability::Reachability;
 use crate::sigv4::{PayloadHash, S3Credentials, SigningContext, sign};
+use crate::stall::StallBudget;
 use crate::upload_timer::{UploadTimer, diagnostic_chunk};
 use crate::{
     BlobPackReceipt, BlobSource, BlobUpload, CacheDigest, MAX_REMOTE_BLOB_BYTES,
     MAX_REMOTE_JSON_BYTES, ManifestPutOutcome, RemoteActionManifest, RemoteActionResult,
     RemoteBlobPack, TransientRequest, parse_strong_etag, quoted_etag, read_bounded_json,
-    retry_async,
+    retry_async, retry_async_within,
 };
 use eyre::{Result, bail, eyre};
 use log::warn;
@@ -278,6 +279,12 @@ pub(crate) struct S3RemoteCache {
     absence_is_ambiguous: AtomicBool,
     download_timeout: Duration,
     retries: i64,
+    /// Wall clock this session may lose to blob downloads that fail before
+    /// it stops reading. `download_timeout` bounds one download, not their sum.
+    read_stall: StallBudget,
+    /// The same bound for uploads, charged per failed attempt rather than per
+    /// object so concurrent uploads stop retrying together.
+    write_stall: StallBudget,
     /// Whether the store has been accepting connections.
     reachability: Reachability,
 }
@@ -321,7 +328,30 @@ impl S3RemoteCache {
             absence_is_ambiguous: AtomicBool::new(false),
             download_timeout: config.download_timeout,
             retries: config.retries,
+            read_stall: StallBudget::new("reads"),
+            write_stall: StallBudget::new("uploads"),
         })
+    }
+
+    /// Set the budget from [`crate::RemoteCacheClient::with_read_stall_budget`].
+    pub(crate) fn set_read_stall_budget(&mut self, budget: Duration) {
+        self.read_stall.set_budget(budget);
+    }
+
+    /// Set the budget from [`crate::RemoteCacheClient::with_write_stall_budget`].
+    pub(crate) fn set_write_stall_budget(&mut self, budget: Duration) {
+        self.write_stall.set_budget(budget);
+    }
+
+    /// Whether this session has given up on uploading to the store.
+    pub(crate) fn writes_abandoned(&self) -> bool {
+        self.write_stall.abandoned()
+    }
+
+    /// Run one upload attempt against the write budget. See
+    /// [`StallBudget::attempt`].
+    async fn write_attempt<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
+        self.write_stall.attempt(attempt).await
     }
 
     /// Hand credentials to `provider` for renewal before they expire.
@@ -547,6 +577,7 @@ impl S3RemoteCache {
         digest: &CacheDigest,
         staging_dir: &Path,
     ) -> Result<tempfile::NamedTempFile> {
+        self.read_stall.check()?;
         if digest.size > MAX_REMOTE_BLOB_BYTES {
             bail!(
                 "remote cache blob declared {} bytes, over the {} byte limit",
@@ -579,13 +610,21 @@ impl S3RemoteCache {
         // Deliberately outside `retry_async`: `download_timeout` is a deadline
         // for the whole download, not a per-attempt bound. A stalled attempt is
         // already caught by the client's connect and read timeouts.
-        tokio::time::timeout(download_timeout, download)
+        let started_at = Instant::now();
+        let result = tokio::time::timeout(download_timeout, download)
             .await
             .map_err(|_| {
                 eyre!(
                     "remote cache blob download for {url} exceeded its {download_timeout:?} budget across all attempts"
                 )
-            })?
+            })
+            .and_then(|result| result);
+        if result.is_err() {
+            // Only failures are charged: a slow read that returns an object
+            // paid for itself, while one that returns nothing is pure loss.
+            self.read_stall.charge(started_at.elapsed());
+        }
+        result
     }
 
     /// Fetch an object that must exist, turning any other status into an error.
@@ -664,10 +703,10 @@ impl S3RemoteCache {
     pub(crate) async fn put_action_result(&self, result: &RemoteActionResult) -> Result<()> {
         let url = self.object_url(ObjectKind::ActionResult, &result.action)?;
         let body = serde_json::to_vec(result)?;
-        retry_async("PUT", &url, self.retries, || async {
+        retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
             // Storing the same record twice is not an error: the key is its
             // content address, so an existing object already holds these bytes.
-            self.put_create(&url, &body).await.map(drop)
+            self.write_attempt(async { self.put_create(&url, &body).await.map(drop) })
         })
         .await
     }
@@ -706,51 +745,53 @@ impl S3RemoteCache {
         let url = self.object_url(ObjectKind::ActionManifest, key)?;
         let body = bytes.to_vec();
         let expected_etag = expected_etag.map(quoted_etag).transpose()?;
-        retry_async("PUT", &url, self.retries, || async {
-            if !self.conditionals_enabled() {
-                // Checked on every attempt: another write on this client may
-                // have found the store lacks conditions while this one waited.
-                // Writing these bytes now would skip the caller's re-read.
-                return Ok(ManifestPutOutcome::ConditionsUnsupported);
-            }
-            let request = self
-                .signed(reqwest::Method::PUT, &url, &PayloadHash::of(&body))
-                .await?
-                .header(CONTENT_LENGTH, body.len())
-                .body(body.clone());
-            let request = match &expected_etag {
-                Some(etag) => request.header(IF_MATCH, etag),
-                None => request.header(IF_NONE_MATCH, "*"),
-            };
-            let response = self.send(request).await?;
-            let status = response.status();
-            if status.is_success() {
-                return Ok(ManifestPutOutcome::Stored);
-            }
-            if status == StatusCode::PRECONDITION_FAILED {
-                // Either the manifest moved under us or, for a create, one
-                // already exists. Both mean re-reading and merging.
-                return Ok(ManifestPutOutcome::PreconditionFailed);
-            }
-            if status == StatusCode::CONFLICT {
-                // A concurrent conditional write on the same key. S3 asks
-                // that this be retried rather than treated as a conflict of
-                // content.
-                return Err(conditional_request_conflict(&url));
-            }
-            let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
-            if failure.is_not_implemented() {
-                if self.may_drop_conditionals() {
-                    // Nothing was written. The caller re-reads the manifest
-                    // right before writing it without a condition, rather
-                    // than overwriting whatever it read when its build began.
+        retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
+            self.write_attempt(async {
+                if !self.conditionals_enabled() {
+                    // Checked on every attempt: another write on this client may
+                    // have found the store lacks conditions while this one waited.
+                    // Writing these bytes now would skip the caller's re-read.
                     return Ok(ManifestPutOutcome::ConditionsUnsupported);
                 }
-                return Err(failure.report("update", &url).wrap_err(
-                    "conditional writes are required but this store does not implement them",
-                ));
-            }
-            Err(failure.report("update", &url))
+                let request = self
+                    .signed(reqwest::Method::PUT, &url, &PayloadHash::of(&body))
+                    .await?
+                    .header(CONTENT_LENGTH, body.len())
+                    .body(body.clone());
+                let request = match &expected_etag {
+                    Some(etag) => request.header(IF_MATCH, etag),
+                    None => request.header(IF_NONE_MATCH, "*"),
+                };
+                let response = self.send(request).await?;
+                let status = response.status();
+                if status.is_success() {
+                    return Ok(ManifestPutOutcome::Stored);
+                }
+                if status == StatusCode::PRECONDITION_FAILED {
+                    // Either the manifest moved under us or, for a create, one
+                    // already exists. Both mean re-reading and merging.
+                    return Ok(ManifestPutOutcome::PreconditionFailed);
+                }
+                if status == StatusCode::CONFLICT {
+                    // A concurrent conditional write on the same key. S3 asks
+                    // that this be retried rather than treated as a conflict of
+                    // content.
+                    return Err(conditional_request_conflict(&url));
+                }
+                let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
+                if failure.is_not_implemented() {
+                    if self.may_drop_conditionals() {
+                        // Nothing was written. The caller re-reads the manifest
+                        // right before writing it without a condition, rather
+                        // than overwriting whatever it read when its build began.
+                        return Ok(ManifestPutOutcome::ConditionsUnsupported);
+                    }
+                    return Err(failure.report("update", &url).wrap_err(
+                        "conditional writes are required but this store does not implement them",
+                    ));
+                }
+                Err(failure.report("update", &url))
+            })
         })
         .await
     }
@@ -779,27 +820,40 @@ impl S3RemoteCache {
     {
         let url = self.object_url(ObjectKind::ActionManifest, key)?;
         let manifest = &manifest;
-        retry_async("PUT", &url, self.retries, || async {
-            // Only a failed PUT is retried here. The refresh does its own
-            // retrying, so an error from it has already used up that budget
-            // and goes straight back to the caller.
-            let body = match manifest().await {
-                Ok(body) => body,
-                Err(error) => return Ok(Err(error)),
-            };
-            let request = self
-                .signed(reqwest::Method::PUT, &url, &PayloadHash::of(&body))
-                .await?
-                .header(CONTENT_LENGTH, body.len())
-                .body(body);
-            let response = self.send(request).await?;
-            if response.status().is_success() {
-                return Ok(Ok(()));
-            }
-            Err(FailedRequest::read(response, self.upload_idle_timeout)
+        retry_async_within(
+            Some(&self.write_stall),
+            "PUT",
+            &url,
+            self.retries,
+            || async {
+                // Checked before the refresh, so an abandoned session does not
+                // read a manifest it will not write.
+                self.write_stall.check()?;
+                // Only a failed PUT is retried here. The refresh does its own
+                // retrying, so an error from it has already used up that budget
+                // and goes straight back to the caller. It is a read, so the time
+                // it takes is not charged to the upload budget either.
+                let body = match manifest().await {
+                    Ok(body) => body,
+                    Err(error) => return Ok(Err(error)),
+                };
+                self.write_attempt(async {
+                    let request = self
+                        .signed(reqwest::Method::PUT, &url, &PayloadHash::of(&body))
+                        .await?
+                        .header(CONTENT_LENGTH, body.len())
+                        .body(body);
+                    let response = self.send(request).await?;
+                    if response.status().is_success() {
+                        return Ok(Ok(()));
+                    }
+                    Err(FailedRequest::read(response, self.upload_idle_timeout)
+                        .await
+                        .report("update", &url))
+                })
                 .await
-                .report("update", &url))
-        })
+            },
+        )
         .await??;
         if self.may_drop_conditionals() {
             self.note_conditionals_unsupported();
@@ -810,12 +864,14 @@ impl S3RemoteCache {
     pub(crate) async fn put_blob(&self, upload: &BlobUpload) -> Result<()> {
         upload.digest.validate()?;
         let url = self.object_url(ObjectKind::Blob, &upload.digest)?;
-        retry_async("PUT", &url, self.retries, || async {
-            match &upload.source {
-                BlobSource::Bytes(bytes) => self.put_create(&url, bytes).await.map(drop),
-                BlobSource::File(file) => self.put_create_file(&url, file.path()).await,
-                BlobSource::Path(path) => self.put_create_file(&url, path).await,
-            }
+        retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
+            self.write_attempt(async {
+                match &upload.source {
+                    BlobSource::Bytes(bytes) => self.put_create(&url, bytes).await.map(drop),
+                    BlobSource::File(file) => self.put_create_file(&url, file.path()).await,
+                    BlobSource::Path(path) => self.put_create_file(&url, path).await,
+                }
+            })
         })
         .await
     }
@@ -978,7 +1034,7 @@ impl S3RemoteCache {
 
 /// A concurrent conditional write, which S3 asks callers to retry.
 fn conditional_request_conflict(url: &Url) -> eyre::Report {
-    eyre::Report::new(TransientRequest::Other("conditional request conflict")).wrap_err(format!(
+    eyre::Report::new(TransientRequest::Conflict).wrap_err(format!(
         "a concurrent conditional write to {url} conflicted"
     ))
 }

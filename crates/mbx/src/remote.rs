@@ -428,6 +428,8 @@ fn s3_client(
              assumption"
         );
     };
+    let read_stall_budget = config.http.read_stall_budget;
+    let write_stall_budget = config.http.write_stall_budget;
     let config = S3RemoteCacheConfig {
         bucket,
         prefix: url.path().to_string(),
@@ -447,12 +449,15 @@ fn s3_client(
         download_timeout: config.http.download_timeout,
         retries: config.http.retries,
     };
-    match aws.instance_role {
+    let client = match aws.instance_role {
         Some((provider, expires_at)) => {
-            RemoteCacheClient::new_s3_with_instance_role(config, provider, expires_at)
+            RemoteCacheClient::new_s3_with_instance_role(config, provider, expires_at)?
         }
-        None => RemoteCacheClient::new_s3(config),
-    }
+        None => RemoteCacheClient::new_s3(config)?,
+    };
+    Ok(client
+        .with_read_stall_budget(read_stall_budget)
+        .with_write_stall_budget(write_stall_budget))
 }
 
 /// The region requests are signed for.

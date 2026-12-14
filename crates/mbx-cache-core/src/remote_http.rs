@@ -5,6 +5,7 @@
 //! batched-lookup extensions that only a protocol server offers.
 
 use crate::reachability::Reachability;
+use crate::stall::StallBudget;
 use crate::upload_timer::{UploadTimer, diagnostic_chunk};
 use crate::{
     ACTION_PROMISE_MEDIA_TYPE, ACTION_RESULT_BATCH_MEDIA_TYPE, ACTION_RESULT_MEDIA_TYPE,
@@ -17,8 +18,8 @@ use crate::{
     MAX_STAGED_BLOB_PACK_BYTES, MAX_STAGED_BLOB_PACK_ITEMS, ManifestPutOutcome, NAMESPACE_HEADER,
     PACK_STREAM_CHUNK_BYTES, PROTOCOL_HEADER, PROTOCOL_VERSION, RemoteActionManifest,
     RemoteActionResult, RemoteBlobPack, RemoteCacheConfig, TASK_ACTION_MANIFEST_MEDIA_TYPE,
-    is_transient, parse_strong_etag, quoted_etag, read_bounded_json, read_json_idle,
-    read_json_within, retry_async,
+    parse_strong_etag, quoted_etag, read_bounded_json, read_json_idle, read_json_within,
+    retry_async,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use eyre::{Result, bail, eyre};
@@ -34,7 +35,7 @@ use sha2::Digest as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -211,52 +212,6 @@ pub(crate) struct HttpRemoteCache {
     reachability: Reachability,
 }
 
-/// Wall clock a session may lose to failed requests of one kind before it
-/// stops making them.
-struct StallBudget {
-    budget: Duration,
-    lost_nanos: AtomicU64,
-    abandoned: AtomicBool,
-}
-
-impl StallBudget {
-    fn new() -> Self {
-        Self {
-            // Zero keeps asking no matter how long the remote takes to fail.
-            budget: Duration::ZERO,
-            lost_nanos: AtomicU64::new(0),
-            abandoned: AtomicBool::new(false),
-        }
-    }
-
-    fn abandoned(&self) -> bool {
-        self.abandoned.load(Ordering::Relaxed)
-    }
-
-    /// Charge a failure's elapsed time. Crossing the budget abandons the kind
-    /// of request for the rest of the session and says so once.
-    fn charge(&self, elapsed: Duration, what: &str) {
-        if self.budget.is_zero() {
-            return;
-        }
-        let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-        let total = self
-            .lost_nanos
-            .fetch_add(nanos, Ordering::Relaxed)
-            .saturating_add(nanos);
-        if Duration::from_nanos(total) < self.budget {
-            return;
-        }
-        if !self.abandoned.swap(true, Ordering::Relaxed) {
-            warn!(
-                "remote cache {what} gave up after losing {:?} to failed requests, over the {:?} budget; skipping them for the rest of this session",
-                Duration::from_nanos(total),
-                self.budget
-            );
-        }
-    }
-}
-
 impl HttpRemoteCache {
     pub(crate) fn new(config: RemoteCacheConfig) -> Result<Self> {
         let authenticated = config
@@ -303,19 +258,19 @@ impl HttpRemoteCache {
             action_batches_disabled: AtomicBool::new(false),
             action_promises_disabled: AtomicBool::new(false),
             outdated_action_kinds: Mutex::new(BTreeSet::new()),
-            read_stall: StallBudget::new(),
-            write_stall: StallBudget::new(),
+            read_stall: StallBudget::new("reads"),
+            write_stall: StallBudget::new("uploads"),
         })
     }
 
     /// Set the budget from [`RemoteCacheClient::with_read_stall_budget`].
     pub(crate) fn set_read_stall_budget(&mut self, budget: Duration) {
-        self.read_stall.budget = budget;
+        self.read_stall.set_budget(budget);
     }
 
     /// Set the budget from [`RemoteCacheClient::with_write_stall_budget`].
     pub(crate) fn set_write_stall_budget(&mut self, budget: Duration) {
-        self.write_stall.budget = budget;
+        self.write_stall.set_budget(budget);
     }
 
     /// Whether this session has given up on reading from the remote.
@@ -343,7 +298,7 @@ impl HttpRemoteCache {
     /// Only failures are charged: a slow read that returns an object paid for
     /// itself, while a slow read that returns nothing is pure loss.
     fn charge_read_stall(&self, elapsed: Duration) {
-        self.read_stall.charge(elapsed, "reads");
+        self.read_stall.charge(elapsed);
     }
 
     /// Negotiated capabilities, asked for on behalf of an upload.
@@ -381,30 +336,10 @@ impl HttpRemoteCache {
         }
     }
 
-    /// Run one upload attempt against the write budget.
-    ///
-    /// Only transient failures (timeouts, refused connections, 5xx) are
-    /// charged: a 4xx says the request was wrong, not that the server is
-    /// unhealthy. Charging each attempt, instead of each finished upload, lets
-    /// every in-flight upload stop at its next retry once the budget is spent,
-    /// so a down server costs about one timeout rather than one per upload.
+    /// Run one upload attempt against the write budget. See
+    /// [`StallBudget::attempt`].
     async fn write_attempt<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
-        if self.writes_abandoned() {
-            bail!("remote cache uploads were abandoned for this session");
-        }
-        let started_at = Instant::now();
-        let result = attempt.await;
-        if let Err(error) = &result
-            && is_transient(error)
-        {
-            self.write_stall.charge(started_at.elapsed(), "uploads");
-            // The charge that spends the budget ends the retries too, rather
-            // than leaving `retry_async` to back off and find out next attempt.
-            if self.writes_abandoned() {
-                bail!("remote cache uploads were abandoned for this session");
-            }
-        }
-        result
+        self.write_stall.attempt(attempt).await
     }
 
     pub(crate) async fn check_connection(&self) -> Result<()> {
@@ -1085,9 +1020,7 @@ impl HttpRemoteCache {
         staging_dir: &Path,
     ) -> Result<tempfile::NamedTempFile> {
         digest.validate()?;
-        if self.reads_abandoned() {
-            bail!("remote cache reads were abandoned for this session");
-        }
+        self.read_stall.check()?;
         if digest.size > MAX_REMOTE_BLOB_BYTES {
             bail!(
                 "remote cache blob declared {} bytes, over the {} byte limit",
