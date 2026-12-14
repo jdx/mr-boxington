@@ -185,6 +185,12 @@ fn resolve_target(
     }
 }
 
+/// Validate a selector's syntax without finding or installing its linker, so
+/// a configuration can be refused before a build depends on it.
+pub(crate) fn validate_selector(value: &str) -> Result<()> {
+    Spec::parse(value).map(|_| ())
+}
+
 /// Validate a selector supplied by repository-owned workspace policy.
 pub(crate) fn validate_workspace_selector(value: &str) -> Result<()> {
     match Spec::parse(value)? {

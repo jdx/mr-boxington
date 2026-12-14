@@ -70,6 +70,13 @@ aarch64-unknown-linux-gnu = "wild@0.10.0"
 default = "rust-lld"
 ```
 
+mbx checks every selector in the global configuration each time it loads it,
+including those for profiles and targets the current build does not use.
+`mbx settings set linker.default <selector>` refuses a selector that fails this
+check and leaves the file unchanged. Workspace policy selectors get the same
+check, except while `MBX_LINKER` is set: mbx then ignores the workspace `linker`
+table, so its selectors are not checked.
+
 Within a profile table, an exact target triple wins over `default`. The
 top-level `linker.default` applies when the active profile has no matching
 entry. mbx reads the active profile from the Cargo command:

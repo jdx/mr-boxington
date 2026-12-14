@@ -1730,6 +1730,17 @@ impl Config {
             suspend: raw.scheduler.suspend,
             cgroup_root: raw.scheduler.cgroup_root,
         };
+        // Checked here rather than when a build picks its linker, so
+        // `mbx settings set` refuses a selector no build could use.
+        crate::managed_linker::validate_selector(&raw.linker.default)
+            .wrap_err(Invalid("linker.default"))?;
+        let linker_profiles = raw.linker.profiles.unwrap_or_default();
+        for (profile, selections) in &linker_profiles {
+            for (target, selection) in selections {
+                crate::managed_linker::validate_selector(selection)
+                    .wrap_err_with(|| format!("invalid linker.profiles.{profile}.{target}"))?;
+            }
+        }
         let config = Self {
             cache_dir,
             shims_dir,
@@ -1738,7 +1749,7 @@ impl Config {
             scheduler,
             linker: LinkerSettings {
                 default: raw.linker.default,
-                profiles: raw.linker.profiles.unwrap_or_default(),
+                profiles: linker_profiles,
             },
             stats_report: raw.stats_report,
             verify: raw.verify,
@@ -3623,6 +3634,26 @@ default = "rust-lld"
             Some("wild@0.10.0".into()),
             "Cargo's debug profile inherits dev"
         );
+    }
+
+    #[test]
+    fn linker_selectors_are_checked_when_the_configuration_loads() {
+        let refused = |file| format!("{:#}", configured(Some(file), &[]).unwrap_err());
+        assert_eq!(
+            refused("[linker]\ndefault = \"__invalid__\""),
+            "invalid linker.default: unknown linker selector `__invalid__`; use system, rust-lld, path:<executable>, or mold|wild@<version>"
+        );
+        assert_eq!(
+            refused("[linker]\ndefault = \"mold@latest\""),
+            "invalid linker.default: managed linker `mold` must name an exact version"
+        );
+        assert_eq!(
+            refused("[linker.profiles.release]\nx86_64-unknown-linux-gnu = \"mold\""),
+            "invalid linker.profiles.release.x86_64-unknown-linux-gnu: unknown linker selector `mold`; use system, rust-lld, path:<executable>, or mold|wild@<version>"
+        );
+        // The global file belongs to the user, so it may name an executable.
+        let config = configured(Some("[linker]\ndefault = \"path:/opt/bin/ld\""), &[]).unwrap();
+        assert_eq!(config.linker.default, "path:/opt/bin/ld");
     }
 
     #[test]
