@@ -335,6 +335,13 @@ impl Job<'_> {
     ) -> Result<std::process::ExitStatus> {
         let execute = self.execute;
         validate(execute)?;
+        // A client that takes nothing is not listened to either: one that
+        // went on sending inputs would otherwise keep the slot for as long
+        // as it had any to send.
+        let reader = &mut WhileTaking {
+            inner: reader,
+            taking: self.taking,
+        };
         let store = InputStore {
             root: self.state.join("inputs"),
         };
@@ -918,6 +925,26 @@ impl InputStore {
         if let Err(error) = self.receive(digest, file) {
             log::debug!("an output was not kept for later compilations: {error:#}");
         }
+    }
+}
+
+/// What the client sends, for as long as it takes what it is sent. Once a
+/// write to it has run out of time, a heartbeat included, the next read
+/// fails rather than going on receiving from a client that hears nothing.
+struct WhileTaking<'a, R> {
+    inner: R,
+    taking: &'a Watch,
+}
+
+impl<R: Read> Read for WhileTaking<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.taking.expired() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the client stopped taking what it is sent",
+            ));
+        }
+        self.inner.read(buffer)
     }
 }
 

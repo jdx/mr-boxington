@@ -207,3 +207,26 @@ fn a_compiler_is_left_running_while_the_client_is_there() {
     std::thread::sleep(Duration::from_millis(1500));
     assert!(compiler.0.try_wait().unwrap().is_none());
 }
+
+#[test]
+fn inputs_are_not_received_from_a_client_that_stopped_taking_output() {
+    let taking = Watch::new();
+    taking.each_wait_within(Duration::from_millis(100));
+    let mut input = WhileTaking {
+        inner: &b"an input"[..],
+        taking: &taking,
+    };
+    let mut first = [0u8; 2];
+    input.read_exact(&mut first).unwrap();
+
+    // A write to the client, such as a heartbeat, runs out of time.
+    let (_taken, given) = std::io::pipe().unwrap();
+    let mut writer = crate::build_server::Watched {
+        inner: never_waiting(given).unwrap(),
+        watch: taking.clone(),
+    };
+    writer.write_all(&vec![0u8; 8 << 20]).unwrap_err();
+
+    let error = input.read_exact(&mut first).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
