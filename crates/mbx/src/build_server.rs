@@ -20,6 +20,9 @@ use mbx_cache_core::CacheDigest;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 pub(crate) mod client;
 #[cfg(target_os = "linux")]
@@ -184,8 +187,9 @@ pub(crate) enum Message {
     },
     /// Server: one line of the compiler's standard error, as the payload.
     Stderr,
-    /// Server: the compiler is still running. Sent every few seconds while
-    /// there is nothing else to say, so that silence means something is wrong.
+    /// Either side: still at work. A client sends it while it lists what a
+    /// compilation reads, and a server from then until the compiler exits,
+    /// every few seconds, so that silence means something is wrong.
     Alive,
     /// Server: the compiler exited. The payload is its standard output.
     Exit(Finished),
@@ -275,6 +279,215 @@ pub(crate) fn read_payload_into(
         return Err(std::io::ErrorKind::UnexpectedEof.into());
     }
     Ok(())
+}
+
+/// How often a side that is busy says so. The other gives up on one it has
+/// heard nothing from for several of these.
+pub(crate) const HEARTBEAT: Duration = Duration::from_secs(5);
+
+pub(crate) fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// How much longer the other side of a connection may make this process
+/// wait.
+///
+/// ssh notices a machine or a network that has gone, and ends. It does not
+/// notice a process that is up and has stopped: its keepalives are answered
+/// by sshd whatever `mbx build-server` is doing, and a stopped client's ssh
+/// goes on running. So every read and write first waits for the stream to be
+/// ready, and for no longer than this allows. Nothing depends on a blocked
+/// call being woken from outside, which a transport whose own child still
+/// holds the pipe would not do, and a wait that runs out is an ordinary
+/// error, so whatever was half done is cleaned up on the way out.
+///
+/// The limit is read by the thread that is waiting. The atomics are only how
+/// a connection's streams and its owner share it.
+#[derive(Clone)]
+pub(crate) struct Watch(Arc<WatchState>);
+
+struct WatchState {
+    opened: Instant,
+    /// Milliseconds after `opened`; `u64::MAX` for no limit.
+    deadline_ms: AtomicU64,
+    /// How far each sign of life moves the deadline on. Zero when the
+    /// deadline is for something as a whole and does not move.
+    sliding_ms: AtomicU64,
+}
+
+impl Watch {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(WatchState {
+            opened: Instant::now(),
+            deadline_ms: AtomicU64::new(u64::MAX),
+            sliding_ms: AtomicU64::new(0),
+        }))
+    }
+
+    fn now_ms(&self) -> u64 {
+        millis(self.0.opened.elapsed())
+    }
+
+    fn set(&self, deadline_ms: u64, sliding_ms: u64) {
+        self.0.deadline_ms.store(deadline_ms, Ordering::Relaxed);
+        self.0.sliding_ms.store(sliding_ms, Ordering::Relaxed);
+    }
+
+    /// Everything from now must be done within `total`.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn within(&self, total: Duration) {
+        self.set(self.now_ms().saturating_add(millis(total)), 0);
+    }
+
+    /// From now, the connection may carry nothing for `limit` at a time.
+    pub(crate) fn quiet_for(&self, limit: Duration) {
+        self.set(self.now_ms().saturating_add(millis(limit)), millis(limit));
+    }
+
+    /// This side is the one taking its time.
+    pub(crate) fn unlimited(&self) {
+        self.set(u64::MAX, 0);
+    }
+
+    fn heard(&self) {
+        let sliding = self.0.sliding_ms.load(Ordering::Relaxed);
+        if sliding != 0 {
+            self.0
+                .deadline_ms
+                .store(self.now_ms().saturating_add(sliding), Ordering::Relaxed);
+        }
+    }
+
+    /// `None` without a limit, and zero once it has passed.
+    fn remaining(&self) -> Option<Duration> {
+        let deadline = self.0.deadline_ms.load(Ordering::Relaxed);
+        (deadline != u64::MAX)
+            .then(|| Duration::from_millis(deadline.saturating_sub(self.now_ms())))
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        self.remaining().is_some_and(|left| left.is_zero())
+    }
+
+    /// Wait until `stream` can be read or written, or fail once the limit
+    /// has passed.
+    #[cfg(unix)]
+    fn wait(&self, stream: std::os::fd::RawFd, events: libc::c_short) -> std::io::Result<()> {
+        loop {
+            let timeout = match self.remaining() {
+                None => -1,
+                Some(left) if left.is_zero() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "nothing arrived in the time allowed",
+                    ));
+                }
+                Some(left) => i32::try_from(left.as_millis()).unwrap_or(i32::MAX).max(1),
+            };
+            let mut poll = libc::pollfd {
+                fd: stream,
+                events,
+                revents: 0,
+            };
+            // SAFETY: `poll` is given one initialized entry that lives for
+            // the call.
+            let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
+            if ready > 0 {
+                return Ok(());
+            }
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+/// A stream [`Watch`] can wait on.
+#[cfg(unix)]
+pub(crate) trait Stream: std::os::fd::AsRawFd {}
+#[cfg(unix)]
+impl<T: std::os::fd::AsRawFd> Stream for T {}
+#[cfg(not(unix))]
+pub(crate) trait Stream {}
+#[cfg(not(unix))]
+impl<T> Stream for T {}
+
+/// One of a connection's streams, held to the connection's [`Watch`].
+///
+/// Only where streams can be waited on with `poll`. Elsewhere a read or a
+/// write waits as long as the transport lets it; build servers and their
+/// clients are Linux machines today.
+pub(crate) struct Watched<T> {
+    pub(crate) inner: T,
+    pub(crate) watch: Watch,
+}
+
+impl<T: Read + Stream> Read for Watched<T> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(unix)]
+        self.watch.wait(self.inner.as_raw_fd(), libc::POLLIN)?;
+        let count = self.inner.read(buffer)?;
+        self.watch.heard();
+        Ok(count)
+    }
+}
+
+impl<T: Write + Stream> Write for Watched<T> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        // No more than a pipe that reports room promises to take at once,
+        // so the write that follows the wait does not wait itself.
+        #[cfg(unix)]
+        let bytes = {
+            self.watch.wait(self.inner.as_raw_fd(), libc::POLLOUT)?;
+            &bytes[..bytes.len().min(libc::PIPE_BUF)]
+        };
+        let count = self.inner.write(bytes)?;
+        self.watch.heard();
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Run `work`, and meanwhile tell the other side every [`HEARTBEAT`] that
+/// this process is still at it. `work` writes through the lock it is given.
+pub(crate) fn with_heartbeat<W: Write + Send, T>(
+    writer: &mut W,
+    work: impl FnOnce(&Mutex<&mut W>) -> T,
+) -> T {
+    let writer = Mutex::new(writer);
+    let done = (Mutex::new(false), Condvar::new());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut finished = done.0.lock().unwrap_or_else(|poison| poison.into_inner());
+            // The flag is looked at before each wait, so work that ended
+            // while this thread was starting or writing is not waited for.
+            while !*finished {
+                let (guard, waited) = done
+                    .1
+                    .wait_timeout_while(finished, HEARTBEAT, |finished| !*finished)
+                    .unwrap_or_else(|poison| poison.into_inner());
+                finished = guard;
+                if waited.timed_out() && !*finished {
+                    drop(finished);
+                    {
+                        let mut writer = writer.lock().unwrap_or_else(|poison| poison.into_inner());
+                        let _ = write_message(&mut **writer, &Message::Alive, &[]);
+                    }
+                    finished = done.0.lock().unwrap_or_else(|poison| poison.into_inner());
+                }
+            }
+        });
+        let result = work(&writer);
+        *done.0.lock().unwrap_or_else(|poison| poison.into_inner()) = true;
+        done.1.notify_all();
+        result
+    })
 }
 
 /// Run `mbx build-server`: serve one compilation on standard input and output.

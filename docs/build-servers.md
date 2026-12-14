@@ -47,6 +47,13 @@ proc macros, build scripts and Clippy runs compile on the building machine.
 So does anything compiled for the building machine's own CPU with
 `-C target-cpu=native`, which on a server would mean the server's CPU.
 
+A downloaded crate also stays on the building machine when anything it
+depends on, directly or through another crate, is not a downloaded crate
+itself: one replaced with a local path by `[patch]`, for example. The
+compiler reads the sources of the crates it depends on, and mbx sends source
+files only from packages Cargo downloaded and from what their build scripts
+generated.
+
 For each compilation mbx sends the package's sources, the metadata of the
 crates it depends on and their sources, and the output of its build script.
 Files are sent by content, each of them once, and the server keeps them for
@@ -76,8 +83,13 @@ when a server cannot be reached or refuses a toolchain, and then leaves it
 alone for a while: a minute when unreachable, ten minutes for a toolchain it
 does not have. A server that is connected and silent counts as unreachable:
 it has ten seconds to answer an offer, and after accepting one it may go
-thirty seconds without sending anything. A server whose compiler is still
-running says so every few seconds.
+thirty seconds without sending anything. A server that is still receiving
+files, setting up or compiling says so every few seconds.
+
+The same holds the other way. A server gives up the slot it holds for a
+building machine that sends nothing for a minute before the compiler starts,
+and removes what it had half received. A building machine that is still
+listing a compilation's inputs says so every few seconds.
 
 `build-server/client/log/` under the cache directory of the building machine
 records what happened: `compilations.jsonl` has one line per compilation a
@@ -90,8 +102,11 @@ and `<server>.stderr` has whatever `ssh` printed.
   default.
 - Linux servers only. The building machine must also be Linux for now, since
   proc macros a compilation loads must run on the server.
-- With Cargo older than 1.100 every compilation lists the sources of every
-  crate the build has compiled so far, and large builds may send little.
+- Cargo older than 1.100 keeps every crate of a build in one directory, where
+  mbx cannot tell which of them a compilation depends on. Once that directory
+  holds one of the workspace's own crates, later compilations stay on the
+  building machine. A build into an empty target directory still sends its
+  dependencies until the first workspace crate is compiled.
 - A proc macro that reads an environment variable itself, without telling the
   compiler, is not noticed. If the variable is one that is not sent, the
   macro runs on the server as if it were unset.

@@ -3,8 +3,8 @@
 
 use super::{
     COMMAND_ENV, Execute, Finished, InputFile, Message, Offer, PROTOCOL, RUST_SRC, SERVERS_ENV,
-    SSH_ENV, artifact_path, read_message, read_payload, read_payload_into, server_slug,
-    servers_from, write_message, write_message_from,
+    SSH_ENV, Watch, Watched, artifact_path, millis, read_message, read_payload, read_payload_into,
+    server_slug, servers_from, with_heartbeat, write_message, write_message_from,
 };
 use eyre::{Result, WrapErr, bail, ensure, eyre};
 use mbx_cache_core::{
@@ -17,8 +17,6 @@ use std::ffi::{OsStr, OsString};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Where this machine keeps what it knows about its servers, under the cache
@@ -276,160 +274,6 @@ struct Connection {
     watch: Watch,
 }
 
-/// How much longer a connection may make this process wait.
-///
-/// ssh notices a machine or a network that has gone, and ends. It does not
-/// notice a server that is up and has stopped: its keepalives are answered
-/// by sshd whatever `mbx build-server` is doing. So every read and write
-/// first waits for the stream to be ready, and for no longer than this
-/// allows. Nothing depends on a blocked call being woken by ending the
-/// transport, which a transport whose own child still holds the pipe would
-/// not do.
-///
-/// Used from one thread. The atomics are only how the two streams and the
-/// connection share it.
-#[derive(Clone)]
-struct Watch(Arc<WatchState>);
-
-struct WatchState {
-    opened: Instant,
-    /// Milliseconds after `opened`; `u64::MAX` for no limit.
-    deadline_ms: AtomicU64,
-    /// How far each sign of life moves the deadline on. Zero when the
-    /// deadline is for something as a whole and does not move.
-    sliding_ms: AtomicU64,
-}
-
-impl Watch {
-    fn new() -> Self {
-        Self(Arc::new(WatchState {
-            opened: Instant::now(),
-            deadline_ms: AtomicU64::new(u64::MAX),
-            sliding_ms: AtomicU64::new(0),
-        }))
-    }
-
-    fn now_ms(&self) -> u64 {
-        millis(self.0.opened.elapsed())
-    }
-
-    fn set(&self, deadline_ms: u64, sliding_ms: u64) {
-        self.0.deadline_ms.store(deadline_ms, Ordering::Relaxed);
-        self.0.sliding_ms.store(sliding_ms, Ordering::Relaxed);
-    }
-
-    /// Everything from now must be done within `total`.
-    fn within(&self, total: Duration) {
-        self.set(self.now_ms().saturating_add(millis(total)), 0);
-    }
-
-    /// From now, the connection may carry nothing for `limit` at a time.
-    fn quiet_for(&self, limit: Duration) {
-        self.set(self.now_ms().saturating_add(millis(limit)), millis(limit));
-    }
-
-    /// This side is the one taking its time.
-    fn unlimited(&self) {
-        self.set(u64::MAX, 0);
-    }
-
-    fn heard(&self) {
-        let sliding = self.0.sliding_ms.load(Ordering::Relaxed);
-        if sliding != 0 {
-            self.0
-                .deadline_ms
-                .store(self.now_ms().saturating_add(sliding), Ordering::Relaxed);
-        }
-    }
-
-    /// `None` without a limit, and zero once it has passed.
-    fn remaining(&self) -> Option<Duration> {
-        let deadline = self.0.deadline_ms.load(Ordering::Relaxed);
-        (deadline != u64::MAX)
-            .then(|| Duration::from_millis(deadline.saturating_sub(self.now_ms())))
-    }
-
-    fn expired(&self) -> bool {
-        self.remaining().is_some_and(|left| left.is_zero())
-    }
-
-    /// Wait until `stream` can be read or written, or fail once the limit
-    /// has passed.
-    #[cfg(unix)]
-    fn wait(&self, stream: std::os::fd::RawFd, events: libc::c_short) -> std::io::Result<()> {
-        loop {
-            let timeout = match self.remaining() {
-                None => -1,
-                Some(left) if left.is_zero() => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "the server took too long",
-                    ));
-                }
-                Some(left) => i32::try_from(left.as_millis()).unwrap_or(i32::MAX).max(1),
-            };
-            let mut poll = libc::pollfd {
-                fd: stream,
-                events,
-                revents: 0,
-            };
-            // SAFETY: `poll` is given one initialized entry that lives for
-            // the call.
-            let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
-            if ready > 0 {
-                return Ok(());
-            }
-            if ready < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(error);
-                }
-            }
-        }
-    }
-}
-
-/// One of a connection's streams, held to the connection's [`Watch`].
-///
-/// Only where streams can be waited on with `poll`. Elsewhere a read or a
-/// write waits as long as the transport lets it; a build server's clients
-/// are Linux machines today.
-struct Watched<T> {
-    inner: T,
-    watch: Watch,
-}
-
-impl Read for Watched<ChildStdout> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        #[cfg(unix)]
-        self.watch
-            .wait(std::os::fd::AsRawFd::as_raw_fd(&self.inner), libc::POLLIN)?;
-        let count = self.inner.read(buffer)?;
-        self.watch.heard();
-        Ok(count)
-    }
-}
-
-impl Write for Watched<ChildStdin> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        // No more than a pipe that reports room promises to take at once,
-        // so the write that follows the wait does not wait itself.
-        #[cfg(unix)]
-        let bytes = {
-            self.watch
-                .wait(std::os::fd::AsRawFd::as_raw_fd(&self.inner), libc::POLLOUT)?;
-            &bytes[..bytes.len().min(libc::PIPE_BUF)]
-        };
-        let count = self.inner.write(bytes)?;
-        self.watch.heard();
-        Ok(count)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 impl Connection {
     fn open(server: &str, slug: &str, slot: usize, state: &Path) -> Result<Self> {
         std::fs::create_dir_all(state.join("log"))?;
@@ -648,8 +492,11 @@ impl Accepted {
         announced: &mut bool,
         record: &mut Record,
     ) -> Result<Completed> {
+        // The server is holding a slot for this, and gives it up if it
+        // hears nothing for a while. Listing and hashing inputs is quick,
+        // but not on every machine every time, so say so meanwhile.
         let planning = Instant::now();
-        let plan = plan(request, &self.offer)?;
+        let plan = with_heartbeat(&mut self.connection.writer, |_| plan(request, &self.offer))?;
         record.plan_ms = millis(planning.elapsed());
         record.inputs = plan.execute.files.len() as u64;
         // From here every wait is for the server.
@@ -931,24 +778,16 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
     // code that their macros expand to, and what it writes differs when they
     // are missing. Each dependency's dep-info, beside its metadata, lists them.
     //
-    // Only crates Cargo downloaded count. A directory the whole build shares
-    // also holds the dep-info of the workspace's own crates, which a
-    // downloaded package cannot depend on, and whose sources are not this
-    // compilation's to send anywhere.
+    // Cargo gives every crate a directory of its own and names the ones a
+    // compilation depends on, directly or not. So each dep-info found there
+    // is a dependency's, and all of them must be crates Cargo downloaded:
+    // one that is not has sources that are not this compilation's to send
+    // anywhere, and without them the output could differ. Cargo before 1.100
+    // puts every crate in one directory, where the dep-info of a workspace's
+    // own crates cannot be told from a dependency's and has the same effect.
     let downloaded: Vec<PathBuf> = cargo_home()
         .map(|home| vec![home.join("registry/src"), home.join("git/checkouts")])
         .unwrap_or_default();
-    // The dep-info of the crates named on the command line. One of those
-    // that Cargo did not download is a dependency this cannot describe.
-    let direct: BTreeSet<PathBuf> = request
-        .required_inputs
-        .iter()
-        .filter_map(|path| {
-            let path = absolute(path);
-            let stem = path.file_stem()?.to_str()?;
-            Some(path.with_file_name(format!("{}.d", stem.strip_prefix("lib").unwrap_or(stem))))
-        })
-        .collect();
     let mut beside: BTreeSet<PathBuf> = searched
         .dependencies
         .iter()
@@ -960,20 +799,15 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
             .iter()
             .filter_map(|path| absolute(path).parent().map(Path::to_path_buf)),
     );
+    let mut described = BTreeSet::new();
     for directory in &beside {
-        for (dep_info, sources) in dependency_sources(directory, working_dir) {
-            let is_downloaded = sources
-                .iter()
-                .any(|source| downloaded.iter().any(|root| source.starts_with(root)));
-            if !is_downloaded {
-                ensure!(
-                    !direct.contains(&dep_info),
-                    "it depends on a crate Cargo did not download ({})",
-                    dep_info.display()
-                );
-                continue;
-            }
-            for source in sources {
+        for dependency in dependency_sources(directory, working_dir)? {
+            ensure!(
+                dependency.is_downloaded(&downloaded),
+                "it depends on a crate Cargo did not download ({})",
+                dependency.dep_info.display()
+            );
+            for source in dependency.sources {
                 if !source.starts_with(toolchain)
                     && !is_system(&source)
                     && let Ok(metadata) = std::fs::metadata(&source)
@@ -982,6 +816,7 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
                     inputs.file(source, &metadata)?;
                 }
             }
+            described.insert(dependency.dep_info);
         }
     }
     for directory in &searched.native {
@@ -1001,6 +836,20 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
     }
     for output in &outputs {
         inputs.files.remove(*output);
+    }
+    // A library with no dep-info beside it is a crate nothing above could
+    // vouch for, whose sources were not sent.
+    for path in inputs.files.keys() {
+        let is_library = path.extension().is_some_and(|extension| {
+            extension == "rmeta" || extension == "rlib" || extension == library
+        });
+        if is_library && path.parent().is_some_and(|parent| beside.contains(parent)) {
+            ensure!(
+                dep_info_beside(path).is_some_and(|dep_info| described.contains(&dep_info)),
+                "it depends on a crate with no dependency information ({})",
+                path.display()
+            );
+        }
     }
 
     let mut directories = BTreeSet::from([working_dir.to_path_buf()]);
@@ -1080,29 +929,86 @@ fn cargo_home() -> Option<PathBuf> {
         .or_else(|| dirs::home_dir().map(|home| home.join(".cargo")))
 }
 
-/// Each dep-info file directly in `directory`, with the source files it
-/// names. Cargo writes a workspace member's sources relative to the
-/// directory it runs the compiler in, which is `working_dir`.
-pub(super) fn dependency_sources(
-    directory: &Path,
-    working_dir: &Path,
-) -> Vec<(PathBuf, BTreeSet<PathBuf>)> {
+/// Where Cargo writes the dep-info of the crate in `library`: beside it,
+/// under the same name without the `lib`.
+fn dep_info_beside(library: &Path) -> Option<PathBuf> {
+    let stem = library.file_stem()?.to_str()?;
+    Some(library.with_file_name(format!("{}.d", stem.strip_prefix("lib").unwrap_or(stem))))
+}
+
+/// What a crate's dep-info says it was compiled from.
+pub(super) struct Described {
+    pub(super) dep_info: PathBuf,
+    /// The files its compilation read.
+    pub(super) sources: BTreeSet<PathBuf>,
+    /// The directory its build script wrote to, when the crate read
+    /// anything from there.
+    pub(super) out_dir: Option<PathBuf>,
+}
+
+impl Described {
+    /// Whether this is a crate Cargo downloaded: it has sources under one of
+    /// the `downloaded` directories, and the only others are files its own
+    /// build script generated. A crate that mixes in anything else, as one
+    /// patched to a local path can, is not, and none of its files are sent.
+    pub(super) fn is_downloaded(&self, downloaded: &[PathBuf]) -> bool {
+        let fetched = |source: &Path| downloaded.iter().any(|root| source.starts_with(root));
+        let generated = |source: &Path| {
+            self.out_dir
+                .as_deref()
+                .is_some_and(|out_dir| source.starts_with(out_dir))
+        };
+        self.sources.iter().any(|source| fetched(source))
+            && self
+                .sources
+                .iter()
+                .all(|source| fetched(source) || generated(source))
+    }
+}
+
+/// Each dep-info file directly in `directory`. Cargo writes a workspace
+/// member's sources relative to the directory it runs the compiler in, which
+/// is `working_dir`. One that cannot be read is an error: it would have said
+/// whether its crate may be sent.
+pub(super) fn dependency_sources(directory: &Path, working_dir: &Path) -> Result<Vec<Described>> {
     let Ok(entries) = std::fs::read_dir(directory) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "d"))
-        .filter_map(|path| {
-            let text = std::fs::read_to_string(&path).ok()?;
-            let sources = dep_info_sources(&text)
+    let mut described = Vec::new();
+    for entry in entries {
+        let dep_info = entry?.path();
+        if dep_info
+            .extension()
+            .is_none_or(|extension| extension != "d")
+        {
+            continue;
+        }
+        let text = std::fs::read(&dep_info)
+            .wrap_err_with(|| format!("{} could not be read", dep_info.display()))?;
+        let text = String::from_utf8_lossy(&text);
+        described.push(Described {
+            // `src/../README.md` is under `src` only by its spelling.
+            sources: dep_info_sources(&text)
                 .into_iter()
-                .map(|source| working_dir.join(source))
-                .collect();
-            Some((path, sources))
-        })
-        .collect()
+                .map(|source| normalized(&working_dir.join(source)))
+                .collect(),
+            out_dir: dep_info_out_dir(&text),
+            dep_info,
+        });
+    }
+    Ok(described)
+}
+
+/// The `OUT_DIR` a crate was compiled with, which its dep-info records when
+/// the crate read it, as `include!(concat!(env!("OUT_DIR"), ...))` does.
+fn dep_info_out_dir(text: &str) -> Option<PathBuf> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("# env-dep:OUT_DIR="))
+        // rustc escapes a backslash or a line break, which no path Cargo
+        // makes has.
+        .filter(|value| !value.contains('\\'))
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
 }
 
 /// The prerequisites in a Makefile-style dep-info file. A space inside a
@@ -1446,10 +1352,6 @@ fn now_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis())
-}
-
-fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// One line of `build-server/client/log/compilations.jsonl`.

@@ -152,11 +152,11 @@ fn dep_info_in_a_directory_is_read_per_crate_with_relative_sources_resolved() {
     )
     .unwrap();
     std::fs::write(directory.path().join("libserved-4567.rmeta"), "").unwrap();
-    let mut read = client::dependency_sources(directory.path(), Path::new("/work/space"));
-    read.sort();
-    let sources = |index: usize| read[index].1.iter().cloned().collect::<Vec<_>>();
+    let mut read = client::dependency_sources(directory.path(), Path::new("/work/space")).unwrap();
+    read.sort_by(|a, b| a.dep_info.cmp(&b.dep_info));
+    let sources = |index: usize| read[index].sources.iter().cloned().collect::<Vec<_>>();
     assert_eq!(read.len(), 2);
-    assert_eq!(read[0].0, directory.path().join("member-0123.d"));
+    assert_eq!(read[0].dep_info, directory.path().join("member-0123.d"));
     assert_eq!(
         sources(0),
         [
@@ -170,4 +170,120 @@ fn dep_info_in_a_directory_is_read_per_crate_with_relative_sources_resolved() {
             "/home/u/.cargo/registry/src/index/served-1.0.0/src/lib.rs"
         )]
     );
+    let downloaded = [PathBuf::from("/home/u/.cargo/registry/src")];
+    assert!(!read[0].is_downloaded(&downloaded));
+    assert!(read[1].is_downloaded(&downloaded));
+}
+
+/// One crate's dep-info with these lines, as `dependency_sources` reads it.
+fn described(lines: &str) -> client::Described {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("some-0123.d"), lines).unwrap();
+    client::dependency_sources(directory.path(), Path::new("/work/space"))
+        .unwrap()
+        .pop()
+        .unwrap()
+}
+
+#[test]
+fn a_crate_counts_as_downloaded_only_when_all_it_was_compiled_from_is() {
+    let downloaded = [
+        PathBuf::from("/home/u/.cargo/registry/src"),
+        PathBuf::from("/home/u/.cargo/git/checkouts"),
+    ];
+    let registry = "/home/u/.cargo/registry/src/index/served-1.0.0";
+
+    // Its own files, one of them from beside `src`.
+    assert!(
+        described(&format!(
+            "/t/x.rmeta: {registry}/src/lib.rs {registry}/src/../README.md\n"
+        ))
+        .is_downloaded(&downloaded)
+    );
+    // With what its build script generated, which the dep-info names.
+    let generated = "/cache/out-dirs/v1/abcd";
+    assert!(
+        described(&format!(
+            "/t/x.rmeta: {registry}/src/lib.rs {generated}/bindings.rs\n\n\
+             # env-dep:OUT_DIR={generated}\n"
+        ))
+        .is_downloaded(&downloaded)
+    );
+    // A generated file from somewhere the crate was not told to read.
+    assert!(
+        !described(&format!(
+            "/t/x.rmeta: {registry}/src/lib.rs /cache/out-dirs/v1/other/bindings.rs\n\n\
+             # env-dep:OUT_DIR={generated}\n"
+        ))
+        .is_downloaded(&downloaded)
+    );
+    // A crate patched to a local path that also reads a downloaded file:
+    // none of it is sent.
+    assert!(
+        !described(&format!(
+            "/t/x.rmeta: /home/u/project/patched/src/lib.rs {registry}/src/shared.rs\n"
+        ))
+        .is_downloaded(&downloaded)
+    );
+    // A path that only starts in the registry.
+    assert!(
+        !described(&format!(
+            "/t/x.rmeta: {registry}/src/lib.rs {registry}/../../../../../project/secret.rs\n"
+        ))
+        .is_downloaded(&downloaded)
+    );
+    // Nothing that says what it was compiled from.
+    assert!(!described("").is_downloaded(&downloaded));
+}
+
+#[test]
+fn dep_info_that_cannot_be_read_is_an_error() {
+    let directory = tempfile::tempdir().unwrap();
+    // A directory where the file should be reads as nothing else does.
+    std::fs::create_dir(directory.path().join("broken-0123.d")).unwrap();
+    assert!(client::dependency_sources(directory.path(), Path::new("/work/space")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_waits_no_longer_than_its_stream_is_allowed() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let watch = super::Watch::new();
+    let mut reader = super::Watched {
+        inner: reader,
+        watch: watch.clone(),
+    };
+    // Something to read is read, limit or not.
+    writer.write_all(b"x").unwrap();
+    let mut byte = [0u8];
+    watch.quiet_for(Duration::from_millis(200));
+    reader.read_exact(&mut byte).unwrap();
+    assert!(!watch.expired());
+
+    // The writer is still open and says nothing: an error, not a wait.
+    let started = Instant::now();
+    let error = reader.read_exact(&mut byte).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(watch.expired());
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // And no limit once the other side is not the one being waited for.
+    watch.unlimited();
+    assert!(!watch.expired());
+    writer.write_all(b"y").unwrap();
+    reader.read_exact(&mut byte).unwrap();
+    assert_eq!(&byte, b"y");
+}
+
+#[test]
+fn work_that_ends_at_once_is_not_held_up_by_its_heartbeat() {
+    let started = std::time::Instant::now();
+    let mut sent = Vec::new();
+    for _ in 0..20 {
+        assert_eq!(super::with_heartbeat(&mut sent, |_| 7), 7);
+    }
+    assert!(started.elapsed() < super::HEARTBEAT);
+    assert!(sent.is_empty());
 }

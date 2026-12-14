@@ -273,6 +273,103 @@ fn a_crate_that_reads_a_variable_the_server_is_not_given_compiles_here() {
     );
 }
 
+/// `outer` and `inner` sit where Cargo unpacks registry packages; `local` is
+/// a crate of the user's own that `inner` was pointed at, as a `[patch]` to
+/// a path does.
+#[test]
+fn a_crate_that_depends_on_one_cargo_did_not_download_compiles_here() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let package = |directory: &Path, name: &str, dependency: Option<(&str, &Path)>, body: &str| {
+        std::fs::create_dir_all(directory.join("src")).unwrap();
+        let dependencies = dependency.map_or(String::new(), |(name, path)| {
+            format!("\n[dependencies]\n{name} = {{ path = {path:?} }}\n")
+        });
+        std::fs::write(
+            directory.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{dependencies}"),
+        )
+        .unwrap();
+        std::fs::write(directory.join("src/lib.rs"), body).unwrap();
+    };
+    let registry = root.join("cargo-home/registry/src/test-index");
+    let local = root.join("local");
+    let inner = registry.join("inner-0.1.0");
+    let outer = registry.join("outer-0.1.0");
+    package(
+        &local,
+        "local",
+        None,
+        "#[macro_export]\nmacro_rules! seven { () => { 7u32 } }\n",
+    );
+    package(
+        &inner,
+        "inner",
+        Some(("local", &local)),
+        "pub use local::seven;\n",
+    );
+    package(
+        &outer,
+        "outer",
+        Some(("inner", &inner)),
+        "pub fn answer() -> u32 { inner::seven!() * 6 }\n",
+    );
+    let application = root.join("app");
+    std::fs::create_dir_all(application.join("src")).unwrap();
+    std::fs::write(
+        application.join("Cargo.toml"),
+        format!(
+            "[package]\nname='app'\nversion='0.0.0'\nedition='2021'\n\n\
+             [dependencies]\nouter = {{ path = {outer:?} }}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        application.join("src/main.rs"),
+        "fn main() { print!(\"{}\", outer::answer()); }\n",
+    )
+    .unwrap();
+
+    let server = server_command(&root);
+    let run = mbx(&root, &application, &server)
+        .args(["run", "--release", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "42");
+    // `inner` names `local` on its command line; `outer` reaches it only
+    // through `inner`. Neither is compiled anywhere `local` is not.
+    let records = sent(&root);
+    for name in ["inner", "outer"] {
+        let record = records
+            .iter()
+            .find(|record| record["crate_name"] == name)
+            .unwrap_or_else(|| panic!("{name} was not offered: {records:?}"));
+        assert!(
+            record["outcome"]
+                .as_str()
+                .unwrap()
+                .contains("a crate Cargo did not download"),
+            "{record}"
+        );
+    }
+    // Nothing of `local` went to the server.
+    let held = Command::new("grep")
+        .args(["-rl", "macro_rules! seven"])
+        .arg(root.join("server-cache"))
+        .output()
+        .unwrap();
+    assert!(held.stdout.is_empty(), "{held:?}");
+}
+
 #[test]
 fn a_server_that_never_answers_is_given_up_on_and_the_build_succeeds() {
     let root = tempfile::tempdir().unwrap();
