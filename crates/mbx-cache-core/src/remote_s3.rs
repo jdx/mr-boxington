@@ -820,29 +820,40 @@ impl S3RemoteCache {
     {
         let url = self.object_url(ObjectKind::ActionManifest, key)?;
         let manifest = &manifest;
-        retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
-            self.write_attempt(async {
+        retry_async_within(
+            Some(&self.write_stall),
+            "PUT",
+            &url,
+            self.retries,
+            || async {
+                // Checked before the refresh, so an abandoned session does not
+                // read a manifest it will not write.
+                self.write_stall.check()?;
                 // Only a failed PUT is retried here. The refresh does its own
                 // retrying, so an error from it has already used up that budget
-                // and goes straight back to the caller.
+                // and goes straight back to the caller. It is a read, so the time
+                // it takes is not charged to the upload budget either.
                 let body = match manifest().await {
                     Ok(body) => body,
                     Err(error) => return Ok(Err(error)),
                 };
-                let request = self
-                    .signed(reqwest::Method::PUT, &url, &PayloadHash::of(&body))
-                    .await?
-                    .header(CONTENT_LENGTH, body.len())
-                    .body(body);
-                let response = self.send(request).await?;
-                if response.status().is_success() {
-                    return Ok(Ok(()));
-                }
-                Err(FailedRequest::read(response, self.upload_idle_timeout)
-                    .await
-                    .report("update", &url))
-            })
-        })
+                self.write_attempt(async {
+                    let request = self
+                        .signed(reqwest::Method::PUT, &url, &PayloadHash::of(&body))
+                        .await?
+                        .header(CONTENT_LENGTH, body.len())
+                        .body(body);
+                    let response = self.send(request).await?;
+                    if response.status().is_success() {
+                        return Ok(Ok(()));
+                    }
+                    Err(FailedRequest::read(response, self.upload_idle_timeout)
+                        .await
+                        .report("update", &url))
+                })
+                .await
+            },
+        )
         .await??;
         if self.may_drop_conditionals() {
             self.note_conditionals_unsupported();

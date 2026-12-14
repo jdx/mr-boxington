@@ -1911,3 +1911,33 @@ async fn a_requested_wait_with_no_retry_left_does_not_spend_the_upload_budget() 
     assert!(!store.writes_abandoned());
     request.assert_async().await;
 }
+
+#[tokio::test]
+async fn a_manifest_refresh_is_not_charged_to_the_upload_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let key = CacheDigest::blake3(b"refreshed manifest");
+    let request = server
+        .mock("PUT", manifest_path(&key).as_str())
+        .with_status(503)
+        .with_body(s3_error_body("ServiceUnavailable"))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut store = test_store(&server);
+    store.set_write_stall_budget(Duration::from_millis(200));
+
+    // The refresh is a read that may itself wait on retries. Only the PUT
+    // after it is an upload, so a slow refresh followed by a quick failure
+    // must leave the budget unspent.
+    let error = store
+        .put_action_manifest_unconditionally(&key, || async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Ok(b"{}".to_vec())
+        })
+        .await
+        .expect_err("the PUT fails against a 503");
+
+    assert!(!error.to_string().contains("abandoned"), "{error}");
+    assert!(!store.writes_abandoned());
+    request.assert_async().await;
+}
