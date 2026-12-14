@@ -471,6 +471,10 @@ fn publish(
     {
         return Err(CcBypassReason::PathSpecificStorageDisabled.into());
     }
+    // The prediction has just read every header for the search-order answer.
+    // Building the key without it reads them all again, which on a C-heavy
+    // build script cost about as much as everything else mbx does per object.
+    prediction.lend_search_order_to(context);
     let action = invocation.action_bound_to(context.clone(), prediction.path_binding())?;
     if let Err(error) = publish_result(&action, &object, output, &context.path_mappings) {
         // GCC can name a random assembler tempfile in stderr. An immutable

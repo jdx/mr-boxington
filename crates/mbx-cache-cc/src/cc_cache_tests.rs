@@ -2424,6 +2424,51 @@ fn a_prediction_records_whether_headers_read_the_search_order() {
 }
 
 #[test]
+fn a_fresh_predictions_search_order_answer_keys_the_action_as_a_scan_would() {
+    // Publishing lends the prediction's answer to the action so the headers
+    // are read once. The key must be the one a second scan would have built,
+    // whatever the headers say and whichever order the directories come in.
+    for (headers, source) in [
+        (&[("a", "one.h"), ("b", "two.h")][..], "int x;\n"),
+        (
+            &[("a", "one.h"), ("b", "two.h")][..],
+            "#include_next <two.h>\n",
+        ),
+        (
+            &[("a", "shared.h"), ("b", "shared.h")][..],
+            "#include <shared.h>\n",
+        ),
+        (
+            &[("a", "shared.h"), ("b", "shared.h")][..],
+            "#include <one.h>\n",
+        ),
+    ] {
+        let root = include_checkout(headers);
+        std::fs::write(root.path().join("src/a.c"), source).unwrap();
+        for order in [["a", "b"], ["b", "a"]] {
+            let mut arguments = vec!["-c", "-o", "out.o"];
+            arguments.extend(order.iter().flat_map(|directory| ["-I", *directory]));
+            arguments.push("src/a.c");
+            let invocation = CcInvocation::parse(&argv(&arguments)).expect("admitted");
+            let mut context = context(root.path(), &root.path().join("target"));
+            context.inputs.push(CcActionInput {
+                path: root.path().join("src/a.c"),
+                digest: digest_of(source),
+            });
+            let scanned = invocation.action(context.clone()).unwrap().digest;
+            let prediction = invocation.prediction(&context, 0).unwrap();
+            assert!(prediction.search_order_dependent.is_some(), "{source}");
+            prediction.lend_search_order_to(&mut context);
+            assert_eq!(
+                invocation.action(context).unwrap().digest,
+                scanned,
+                "{source} with {order:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_recorded_answer_is_dropped_when_the_scanned_files_change() {
     let root = include_checkout(&[("a", "one.h"), ("b", "two.h")]);
     let header = root.path().join("a/one.h");

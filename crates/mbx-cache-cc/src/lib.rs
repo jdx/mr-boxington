@@ -1347,6 +1347,15 @@ impl CcInvocation {
 }
 
 impl CcInputPrediction {
+    /// Give `context` the search-order answer this prediction read, so the
+    /// action built from it next does not scan every header again for the
+    /// same answer. Only for a prediction just made from `context`: its
+    /// answer describes the contents of exactly those inputs.
+    pub fn lend_search_order_to(&self, context: &mut CcActionContext) {
+        context.search_order_dependent = self.search_order_dependent;
+        context.search_order_operands = self.search_order_operands.clone();
+    }
+
     /// What the action of this compilation is tied to.
     pub fn path_binding(&self) -> CcPathBindingScope<'_> {
         match (&self.bound_roots, self.path_specific) {
