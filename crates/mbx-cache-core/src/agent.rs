@@ -179,6 +179,8 @@ struct AtomicAgentStats {
     unconsulted: AtomicU64,
     incremental_compilations: AtomicU64,
     shared_state_restored_compilations: AtomicU64,
+    private_state_existing_compilations: AtomicU64,
+    private_state_cold_compilations: AtomicU64,
     shared_state_fetched_bytes: AtomicU64,
     shared_state_fetch_duration_ns: AtomicU64,
     shared_state_unpacked_bytes: AtomicU64,
@@ -2298,6 +2300,14 @@ impl CacheAgent {
                 .stats
                 .shared_state_restored_compilations
                 .load(Ordering::Relaxed),
+            private_state_existing_compilations: self
+                .stats
+                .private_state_existing_compilations
+                .load(Ordering::Relaxed),
+            private_state_cold_compilations: self
+                .stats
+                .private_state_cold_compilations
+                .load(Ordering::Relaxed),
             shared_state_fetched_bytes: self
                 .stats
                 .shared_state_fetched_bytes
@@ -3278,6 +3288,20 @@ impl CacheAgent {
             .and_then(|metadata| metadata.shared_state.as_ref())
         {
             self.record_shared_state(shared);
+        }
+        // Fetched state is counted above; this is the rest of where a
+        // compilation's state came from.
+        let source = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.incremental_state.as_ref())
+            .map(|state| state.source.as_str());
+        let counter = match source {
+            Some("existing") => Some(&self.stats.private_state_existing_compilations),
+            Some("cold") => Some(&self.stats.private_state_cold_compilations),
+            _ => None,
+        };
+        if let Some(counter) = counter {
+            counter.fetch_add(1, Ordering::Relaxed);
         }
         let mut compiler = self.stats.compiler.lock().unwrap();
         let stats = compiler.entry(outcome.to_string()).or_default();

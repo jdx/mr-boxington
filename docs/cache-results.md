@@ -172,8 +172,9 @@ Under the [`shared_incremental` setting](/incremental#carry-state-in-the-cache),
 which is on by default in CI, mbx stores these results with the state they
 were compiled with, under keys of their own, and counts them as misses rather
 than as `incremental`. The CI and full summaries add an
-`incremental state:` line saying how many compilations started from fetched
-state and how many units were packed.
+`incremental state:` line saying how many compilations started from the state
+this checkout kept, how many from fetched state, how many started empty, and
+how many units were packed.
 
 Whether these compilations also appear in another count depends on whether
 mbx looked them up:
@@ -278,6 +279,9 @@ page describes, such as `hits`, `misses`, `unconsulted`,
 `remote_skipped`. The `shared_state_*` fields record what
 [carrying incremental state in the cache](/incremental#incremental-counts-in-the-build-summary)
 fetched, unpacked, and packed, and are zero for a build that did none of it.
+`private_state_existing_compilations` and `private_state_cold_compilations`
+count the compilations that started from the state this checkout kept and
+those that started with none.
 Check its `version` field before parsing it; see
 [JSON output is versioned](/stability#json-output-is-versioned).
 

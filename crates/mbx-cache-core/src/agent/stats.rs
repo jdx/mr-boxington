@@ -45,6 +45,12 @@ pub struct AgentStats {
     /// Compilations that started from incremental state fetched with an
     /// earlier cached result.
     pub shared_state_restored_compilations: u64,
+    /// Compilations that started from incremental state this checkout kept
+    /// from an earlier build, as on a persistent CI volume or a developer's
+    /// machine.
+    pub private_state_existing_compilations: u64,
+    /// Compilations that kept incremental state but had none to start from.
+    pub private_state_cold_compilations: u64,
     /// Packed incremental state read from the local store or downloaded.
     pub shared_state_fetched_bytes: u64,
     /// Cumulative time spent fetching packed incremental state.
