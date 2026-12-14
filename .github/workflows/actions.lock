@@ -12,7 +12,7 @@ workflows:
     '.github/workflows/bench-ci-caches-job.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-        - 'jdx/mr-boxington-action@27a5f0ab40515195609f31d270a6b734c608ca3c'
+        - 'jdx/mr-boxington-action@c91c32b6b2c96a5e9bb5c8ec9db49735679b5d19'
         - 'kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/bench-ci-caches-row.yml':
@@ -158,9 +158,9 @@ dependencies:
         commit: 'sha1-3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6'
         owner_id: 216188
         repo_id: 1345301886
-    'jdx/mr-boxington-action@27a5f0ab40515195609f31d270a6b734c608ca3c':
-        ref: 'claude/overlap-incremental-restore'
-        commit: 'sha1-27a5f0ab40515195609f31d270a6b734c608ca3c'
+    'jdx/mr-boxington-action@c91c32b6b2c96a5e9bb5c8ec9db49735679b5d19':
+        ref: 'main'
+        commit: 'sha1-c91c32b6b2c96a5e9bb5c8ec9db49735679b5d19'
         owner_id: 216188
         repo_id: 1345301886
     'jdx/packslip@85105b1b987eb6f1e7c90e8a7bb84ac204370749':
