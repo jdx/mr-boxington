@@ -3,9 +3,9 @@
 
 use super::{
     COMMAND_ENV, Execute, Finished, InputFile, Message, Offer, PROTOCOL, RUST_SRC, SERVERS_ENV,
-    SSH_ENV, Watch, Watched, artifact_path, millis, never_waiting, read_message, read_payload,
-    read_payload_into, server_slug, servers_from, with_heartbeat, write_message,
-    write_message_from,
+    SSH_ENV, Watch, Watched, artifact_path, is_toolchain_compiler, millis, never_waiting,
+    read_message, read_payload, read_payload_into, server_slug, servers_from, with_heartbeat,
+    write_message, write_message_from,
 };
 use eyre::{Result, WrapErr, bail, ensure, eyre};
 use mbx_cache_core::{
@@ -108,11 +108,12 @@ impl Candidate {
         }
         let rustc = PathBuf::from(rustc);
         // The server looks for the toolchain this path is inside. A bare
-        // `rustc` or a rustup proxy names none.
+        // `rustc` or a rustup proxy names none, and a compiler under another
+        // name is one no server would run.
         let toolchain = rustc
             .parent()
             .and_then(Path::parent)
-            .filter(|root| rustc.is_absolute() && root.join("lib/rustlib").is_dir())?;
+            .filter(|root| is_toolchain_compiler(&rustc) && root.join("lib/rustlib").is_dir())?;
         let rust_src = toolchain.join(RUST_SRC).is_dir();
         let arguments = arguments
             .iter()
@@ -700,6 +701,38 @@ impl<R: Read> Read for Diagnostics<'_, R> {
     }
 }
 
+/// What the wrapper's capture is handed of a server's `answer` before the
+/// answer ends or is rejected, the rejection if there was one, and whether
+/// Cargo would by then have heard of metadata. For tests.
+#[cfg(test)]
+pub(super) fn captured(
+    mut answer: &[u8],
+    outputs: &[PathBuf],
+    dep_info: &Path,
+    withheld: &BTreeSet<String>,
+) -> (Vec<u8>, Option<String>, bool) {
+    let outputs: HashSet<&Path> = outputs.iter().map(PathBuf::as_path).collect();
+    let mut diagnostics = Diagnostics {
+        reader: &mut answer,
+        outputs: &outputs,
+        dep_info: dep_info.to_path_buf(),
+        withheld,
+        received: HashSet::new(),
+        checked: false,
+        pending: Vec::new(),
+        position: 0,
+        finished: None,
+        announced: false,
+        received_bytes: 0,
+    };
+    let mut handed = Vec::new();
+    let rejection = diagnostics
+        .read_to_end(&mut handed)
+        .err()
+        .map(|error| error.to_string());
+    (handed, rejection, diagnostics.announced)
+}
+
 /// Write an output beside its destination and move it into place, so a crate
 /// that Cargo starts on its announcement never reads part of it.
 fn receive_output(
@@ -854,6 +887,18 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
             }
             described.insert(dep_info);
         }
+    }
+    for directory in &searched.any_kind {
+        // A crate found here would be read with nothing known about where
+        // its sources came from, and without them. Nothing Cargo builds is
+        // put in such a directory, so one that holds a crate is unusual
+        // enough to compile here.
+        let directory = absolute(directory);
+        ensure!(
+            !holds_a_crate(&directory),
+            "it searches a directory of crates Cargo did not lay out ({})",
+            directory.display()
+        );
     }
     for directory in &searched.native {
         let directory = absolute(directory);
@@ -1136,15 +1181,17 @@ fn source_root(manifest_dir: &Path) -> PathBuf {
 struct Searched {
     dependencies: Vec<PathBuf>,
     native: Vec<PathBuf>,
+    /// Those of `native` the compiler also searches for crates.
+    any_kind: Vec<PathBuf>,
     out_dir: Option<PathBuf>,
 }
 
-/// The directories a command line searches for crates and for native
-/// libraries, for tests.
+/// The directories a command line searches for crates, for native
+/// libraries, and (among the second) for both, for tests.
 #[cfg(test)]
-pub(super) fn searched(arguments: &[String]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+pub(super) fn searched(arguments: &[String]) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
     let searched = search_directories(arguments);
-    (searched.dependencies, searched.native)
+    (searched.dependencies, searched.native, searched.any_kind)
 }
 
 /// The directories a rustc command line searches and writes.
@@ -1171,11 +1218,33 @@ fn search_directories(arguments: &[String]) -> Searched {
             // `rustc-link-search` becomes. Cargo names the directories of
             // crates with `dependency`, so this one holds native libraries,
             // and everything in it is sent without being taken for a crate.
+            // The compiler looks there for crates all the same, which
+            // `plan` therefore makes sure it has none of.
+            Some(("all", path)) => {
+                searched.native.push(path.into());
+                searched.any_kind.push(path.into());
+            }
             Some((_, path)) => searched.native.push(path.into()),
             None => {}
         }
     }
     searched
+}
+
+/// Whether `directory` holds a file only a Rust crate is compiled to. A
+/// dynamic library is not one: a crate's and a C library's look alike, and
+/// a compilation that names one has its dependency information checked.
+pub(super) fn holds_a_crate(directory: &Path) -> bool {
+    std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|kind| kind == "rmeta" || kind == "rlib")
+        })
 }
 
 fn is_system(path: &Path) -> bool {

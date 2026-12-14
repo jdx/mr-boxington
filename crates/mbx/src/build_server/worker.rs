@@ -6,7 +6,8 @@
 
 use super::{
     Execute, Finished, Message, Offer, PROTOCOL, RUST_SRC, Watch, Watched, artifact_path,
-    compiler_version, read_message, with_heartbeat, write_message, write_message_from,
+    compiler_version, is_toolchain_compiler, never_waiting, read_message, with_heartbeat,
+    write_message, write_message_from,
 };
 use crate::config::Config;
 use crate::scheduler::{Admission, Demand};
@@ -15,7 +16,7 @@ use mbx_cache_core::CacheDigest;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -57,9 +58,13 @@ pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
     });
     // A handle of its own here too: a second thread writes to it while a
     // compiler runs, which a lock on standard output could not be sent to.
-    let output = std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
+    //
     // A client that has stopped takes nothing either, and a write to it
-    // would wait for as long as it stays that way, slot and all.
+    // would wait for as long as it stays that way, slot and all. So a write
+    // never waits: only the limit below does.
+    let output = never_waiting(std::fs::File::from(
+        std::io::stdout().as_fd().try_clone_to_owned()?,
+    ))?;
     let taking = Watch::new();
     taking.each_wait_within(CLIENT_QUIET_FOR);
     let mut writer = BufWriter::new(Watched {
@@ -134,6 +139,7 @@ pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
             toolchain: &toolchain,
             state: &state,
             patience: &patience,
+            taking: &taking,
         }
         .run(&mut reader, &mut writer, input)
     })();
@@ -190,10 +196,16 @@ fn toolchain_for(offer: &Offer, state: &Path) -> Result<Toolchain, String> {
         .and_then(Path::parent)
         .filter(|root| root.is_absolute() && root.parent().is_some())
         .ok_or_else(|| format!("{} is not inside a toolchain", offer.rustc.display()))?;
-    let program = offer
-        .rustc
-        .strip_prefix(client)
-        .map_err(|_| "the compiler path is malformed".to_string())?;
+    // What is run to ask a version is the same two names under each
+    // toolchain here, and this runs outside the sandbox. So they are exactly
+    // these, and nothing in the path climbs out of where it says it is.
+    let program = Path::new("bin/rustc");
+    if !is_toolchain_compiler(&offer.rustc) {
+        return Err(format!(
+            "{} is not the `bin/rustc` of a toolchain",
+            offer.rustc.display()
+        ));
+    }
     let mut candidates = vec![client.to_path_buf()];
     let rustup = std::env::var_os("RUSTUP_HOME")
         .map(PathBuf::from)
@@ -310,6 +322,8 @@ struct Job<'a> {
     toolchain: &'a Toolchain,
     state: &'a Path,
     patience: &'a Watch,
+    /// The limit on the client taking what is written to it.
+    taking: &'a Watch,
 }
 
 impl Job<'_> {
@@ -401,7 +415,7 @@ impl Job<'_> {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             let mut child = Running::start(&mut command).wrap_err("failed to start bubblewrap")?;
-            child.kill_when_closed(input);
+            child.kill_when_gone(input, self.taking.clone());
             let mut output = child.0.stdout.take().expect("stdout is piped");
             let captured = std::thread::spawn(move || {
                 let mut bytes = Vec::new();
@@ -547,7 +561,7 @@ impl<'a> Output<'a> {
 /// Open `path` under `root` for reading in one system call that refuses a
 /// symbolic link anywhere on the way and anything that leads out of `root`.
 fn open_beneath(root: &Path, path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
     /// `struct open_how`, as `openat2(2)` defines it.
     #[repr(C)]
@@ -916,22 +930,44 @@ impl Running {
         Ok(Self(command.spawn()?, Arc::new(Mutex::new(false))))
     }
 
-    /// Kill the compiler if `input` closes. After its request the client
-    /// sends nothing more, so the stream ending means it is gone and the
-    /// result has nowhere to go.
-    fn kill_when_closed(&self, mut input: std::fs::File) {
+    /// Kill the compiler once the client is gone: `input` closes, or
+    /// `taking` says a write to it ran out of time. After its request the
+    /// client sends nothing more, so the stream ending means it has exited
+    /// and the result has nowhere to go. One that is alive and has stopped
+    /// reading closes nothing; the write that gave up on it, a heartbeat
+    /// while the compiler is quiet, is then the only sign there is.
+    fn kill_when_gone(&self, mut input: std::fs::File, taking: Watch) {
         let finished = Arc::clone(&self.1);
         let process = self.0.id() as libc::pid_t;
         std::thread::spawn(move || {
-            let mut byte = [0];
-            if matches!(input.read(&mut byte), Ok(0) | Err(_)) {
+            loop {
+                let mut poll = libc::pollfd {
+                    fd: input.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `poll` is given one initialized entry that lives
+                // for the call.
+                let ready = unsafe { libc::poll(&mut poll, 1, 1000) };
+                let mut byte = [0];
+                let gone = taking.expired()
+                    || (ready > 0 && matches!(input.read(&mut byte), Ok(0) | Err(_)));
                 // Held across the kill: once `finish` has marked the
                 // compiler finished its process id may belong to another.
                 let finished = finished.lock().unwrap_or_else(|poison| poison.into_inner());
-                if !*finished {
+                if *finished {
+                    return;
+                }
+                if gone {
                     // SAFETY: `kill` takes no pointers; the process is this
                     // one's own unreaped child.
                     unsafe { libc::kill(process, libc::SIGKILL) };
+                    return;
+                }
+                // Something other than the end: not a thing a client
+                // sends, and not a reason to stop.
+                if ready > 0 {
+                    return;
                 }
             }
         });

@@ -293,7 +293,7 @@ fn a_search_directory_with_no_kind_holds_native_libraries() {
     .iter()
     .map(|argument| argument.to_string())
     .collect();
-    let (dependencies, native) = client::searched(&arguments);
+    let (dependencies, native, any_kind) = client::searched(&arguments);
     assert_eq!(dependencies, [Path::new("/t/deps")]);
     assert_eq!(
         native,
@@ -303,6 +303,113 @@ fn a_search_directory_with_no_kind_holds_native_libraries() {
             Path::new("/t/native")
         ]
     );
+    // The compiler looks for crates in the first two as well.
+    assert_eq!(any_kind, [Path::new("/t/plain"), Path::new("/t/all")]);
+}
+
+#[test]
+fn a_directory_of_native_libraries_holds_no_crate_and_one_with_an_rlib_does() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("libz.a"), "").unwrap();
+    std::fs::write(directory.path().join("libz.so"), "").unwrap();
+    assert!(!client::holds_a_crate(directory.path()));
+    std::fs::write(directory.path().join("libcustom-0123.rlib"), "").unwrap();
+    assert!(client::holds_a_crate(directory.path()));
+    std::fs::remove_file(directory.path().join("libcustom-0123.rlib")).unwrap();
+    std::fs::write(directory.path().join("libcustom-0123.rmeta"), "").unwrap();
+    assert!(client::holds_a_crate(directory.path()));
+    // One that is not there is searched in vain.
+    assert!(!client::holds_a_crate(&directory.path().join("absent")));
+}
+
+/// A server's answer for a crate whose dependency information is `dep_info`:
+/// that file, the metadata, its announcement, and a clean exit.
+fn answer(directory: &Path, dep_info: &str) -> (Vec<u8>, Vec<std::path::PathBuf>, Vec<u8>) {
+    use mbx_cache_core::CacheDigest;
+    let outputs = vec![directory.join("libdemo.d"), directory.join("libdemo.rmeta")];
+    let announcement = format!(
+        "{}\n",
+        serde_json::json!({
+            "$message_type": "artifact",
+            "artifact": outputs[1],
+            "emit": "metadata",
+        })
+    )
+    .into_bytes();
+    let mut stream = Vec::new();
+    for (path, content) in [(&outputs[0], dep_info), (&outputs[1], "metadata")] {
+        write_message(
+            &mut stream,
+            &Message::File {
+                path: path.clone(),
+                digest: CacheDigest::blake3(content.as_bytes()),
+                mode: 0o644,
+            },
+            content.as_bytes(),
+        )
+        .unwrap();
+    }
+    write_message(&mut stream, &Message::Stderr, &announcement).unwrap();
+    let finished = Finished {
+        code: Some(0),
+        cpu_ns: 0,
+        receive_ns: 0,
+        prepare_ns: 0,
+        compile_ns: 0,
+    };
+    write_message(&mut stream, &Message::Exit(finished), &[]).unwrap();
+    (stream, outputs, announcement)
+}
+
+#[test]
+fn metadata_of_a_crate_that_read_a_withheld_variable_is_never_announced() {
+    let withheld = std::collections::BTreeSet::from(["HOME".to_string()]);
+    let directory = tempfile::tempdir().unwrap();
+    let (stream, outputs, announcement) = answer(
+        directory.path(),
+        "libdemo.rmeta: src/lib.rs\n# env-dep:HOME=/home/someone\n",
+    );
+    let (handed, rejection, announced) =
+        client::captured(&stream, &outputs, &outputs[0], &withheld);
+    // Cargo acts on the announcement the moment it is handed over, so the
+    // rejection has to come first and nothing of the line with it.
+    assert!(handed.is_empty(), "{}", String::from_utf8_lossy(&handed));
+    assert!(rejection.unwrap().contains("the crate reads HOME"));
+    assert!(!announced);
+
+    let directory = tempfile::tempdir().unwrap();
+    let (stream, outputs, announcement_read) = answer(
+        directory.path(),
+        "libdemo.rmeta: src/lib.rs\n# env-dep:CARGO_PKG_NAME=demo\n",
+    );
+    let (handed, rejection, announced) =
+        client::captured(&stream, &outputs, &outputs[0], &withheld);
+    assert_eq!(rejection, None);
+    assert_eq!(handed, announcement_read);
+    assert!(announced);
+    let _ = announcement;
+}
+
+#[test]
+fn metadata_announced_before_what_the_crate_read_arrived_is_rejected() {
+    let directory = tempfile::tempdir().unwrap();
+    let (stream, outputs, _) = answer(directory.path(), "libdemo.rmeta: src/lib.rs\n");
+    // The same answer, to a client that expects the dependency information
+    // at another path: it never arrived as far as the check is concerned.
+    let elsewhere = directory.path().join("other.d");
+    let (handed, rejection, announced) = client::captured(
+        &stream,
+        &outputs,
+        &elsewhere,
+        &std::collections::BTreeSet::new(),
+    );
+    assert!(handed.is_empty());
+    assert!(
+        rejection
+            .unwrap()
+            .contains("before sending what the crate read")
+    );
+    assert!(!announced);
 }
 
 #[cfg(unix)]
@@ -313,8 +420,10 @@ fn each_wait_of_a_writer_has_its_own_limit_however_long_ago_the_last_was() {
     let (_reader, writer) = std::io::pipe().unwrap();
     let watch = super::Watch::new();
     watch.each_wait_within(Duration::from_millis(200));
+    // As both ends of a connection make theirs: a write that finds no room
+    // says so, and only the limit waits.
     let mut writer = super::Watched {
-        inner: writer,
+        inner: super::never_waiting(writer).unwrap(),
         watch: watch.clone(),
     };
     // Longer than the limit with nothing to say is not a wait.
@@ -326,6 +435,51 @@ fn each_wait_of_a_writer_has_its_own_limit_however_long_ago_the_last_was() {
     let error = writer.write_all(&vec![0u8; 8 << 20]).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     assert!(watch.expired());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stream_that_says_it_has_room_and_takes_nothing_runs_out_of_time() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    /// An empty pipe, which always reports room, behind a write that never
+    /// finds any.
+    struct Full(std::io::PipeWriter);
+    impl std::os::fd::AsRawFd for Full {
+        fn as_raw_fd(&self) -> std::os::fd::RawFd {
+            self.0.as_raw_fd()
+        }
+    }
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::WouldBlock.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (_reader, writer) = std::io::pipe().unwrap();
+    let watch = super::Watch::new();
+    watch.each_wait_within(Duration::from_millis(200));
+    let mut writer = super::Watched {
+        inner: Full(writer),
+        watch: watch.clone(),
+    };
+    let started = Instant::now();
+    let error = writer.write_all(b"never taken").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(watch.expired());
+}
+
+#[cfg(unix)]
+#[test]
+fn time_between_two_writes_does_not_count_against_a_writer() {
+    use std::time::Duration;
+    let watch = super::Watch::new();
+    watch.each_wait_within(Duration::from_millis(50));
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(!watch.expired());
 }
 
 #[test]

@@ -34,6 +34,8 @@ The server must:
 - have the same Rust toolchain installed with rustup: the same release and
   commit, with the `rust-src` component if the building machine's toolchain
   has it. The toolchain's name and location on the server do not matter.
+  The compiler has to be a toolchain's own `bin/rustc`, as rustup installs
+  it: a compiler under another name compiles on the building machine.
 
 The server may run builds of its own. Each compilation it accepts takes a slot
 from its own scheduler, exactly like a compilation started there.
@@ -53,7 +55,10 @@ itself: one replaced with a local path by `[patch]`, for example. The
 compiler reads the sources of the crates it depends on, and mbx sends source
 files only from packages Cargo downloaded and from what their build scripts
 generated. A source file that is a symbolic link out of those keeps the
-compilation on the building machine too.
+compilation on the building machine too. So does a build script that adds a
+library search directory of no particular kind (`cargo::rustc-link-search`
+without `native=`) holding Rust libraries, since the compiler would read
+crates there that mbx knows nothing about.
 
 For each compilation mbx sends the package's sources, the metadata of the
 crates it depends on and their sources, and the output of its build script.
@@ -89,8 +94,8 @@ files, setting up or compiling says so every few seconds.
 
 The same holds the other way. A server gives up the slot it holds for a
 building machine that sends nothing for a minute before the compiler starts,
-or that takes nothing the server sends for a minute at any time, and removes
-what it had half received. A building machine that is still
+or that takes nothing the server sends for a minute at any time. It stops the
+compiler if one is running and removes what it had half received. A building machine that is still
 listing a compilation's inputs says so every few seconds.
 
 `build-server/client/log/` under the cache directory of the building machine

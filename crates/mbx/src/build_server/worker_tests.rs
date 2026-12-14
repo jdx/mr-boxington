@@ -126,3 +126,84 @@ fn the_compiler_can_write_its_outputs_and_cannot_change_a_stored_input() {
     assert_eq!(read(sandbox.locate(&dependency).unwrap()), b"changed\n");
     assert_eq!(read(sandbox.locate(&output).unwrap()), b"built\n");
 }
+
+fn offer(rustc: &str) -> Offer {
+    Offer {
+        crate_name: "demo".into(),
+        rustc: rustc.into(),
+        compiler: "rustc 0.0.0 (no such compiler)".into(),
+        host: "x86_64-unknown-linux-gnu".into(),
+        rust_src: false,
+        arguments: Vec::new(),
+    }
+}
+
+#[test]
+fn only_the_rustc_of_a_toolchain_is_asked_its_version() {
+    let state = tempfile::tempdir().unwrap();
+    // Each of these would otherwise be run, outside any sandbox, to ask what
+    // compiler it is.
+    for rustc in [
+        "/usr/bin/env",
+        "/home/someone/.rustup/toolchains/stable/bin/../../../../.cargo/bin/rustc",
+        "/home/someone/toolchain/sbin/rustc",
+        "/home/someone/toolchain/bin/./rustc/../sh",
+        "bin/rustc",
+    ] {
+        let reason = toolchain_for(&offer(rustc), state.path())
+            .err()
+            .unwrap_or_else(|| panic!("{rustc} was taken for a compiler"));
+        assert!(
+            reason.contains("is not the `bin/rustc` of a toolchain")
+                || reason.contains("is not inside a toolchain"),
+            "{rustc}: {reason}"
+        );
+    }
+    // A well-formed path gets as far as looking for the compiler it names.
+    let reason = toolchain_for(&offer("/no/such/toolchain/bin/rustc"), state.path())
+        .err()
+        .unwrap();
+    assert!(
+        reason.contains("no Rust toolchain installed there"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_compiler_is_killed_once_a_write_to_the_client_runs_out_of_time() {
+    use std::os::unix::process::ExitStatusExt;
+    // A client that is alive and reads nothing: its end stays open.
+    let (taken, given) = std::io::pipe().unwrap();
+    let taking = Watch::new();
+    taking.each_wait_within(Duration::from_millis(100));
+    let mut writer = crate::build_server::Watched {
+        inner: never_waiting(given).unwrap(),
+        watch: taking.clone(),
+    };
+    writer.write_all(&vec![0u8; 8 << 20]).unwrap_err();
+    assert!(taking.expired());
+
+    // Its request stream is open too, with nothing more on it.
+    let (input, _client) = std::io::pipe().unwrap();
+    let input = std::fs::File::from(std::os::fd::OwnedFd::from(input));
+    let mut compiler = Running::start(Command::new("sleep").arg("60")).unwrap();
+    let started = Instant::now();
+    compiler.kill_when_gone(input, taking);
+    let status = compiler.0.wait().unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    assert!(started.elapsed() < Duration::from_secs(30));
+    drop(taken);
+}
+
+#[test]
+fn a_compiler_is_left_running_while_the_client_is_there() {
+    let (input, _client) = std::io::pipe().unwrap();
+    let input = std::fs::File::from(std::os::fd::OwnedFd::from(input));
+    let taking = Watch::new();
+    taking.each_wait_within(Duration::from_millis(50));
+    let mut compiler = Running::start(Command::new("sleep").arg("60")).unwrap();
+    compiler.kill_when_gone(input, taking);
+    // Longer than both the limit and one look by the watcher.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(compiler.0.try_wait().unwrap().is_none());
+}

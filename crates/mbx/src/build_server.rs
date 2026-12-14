@@ -19,7 +19,7 @@
 use mbx_cache_core::CacheDigest;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -70,6 +70,19 @@ pub(crate) struct Offer {
     /// the server's compiler must find them exactly when the client's would.
     pub(crate) rust_src: bool,
     pub(crate) arguments: Vec<String>,
+}
+
+/// Whether `rustc` is spelled as the compiler of a toolchain: an absolute
+/// `<toolchain>/bin/rustc` with nothing in it that climbs out of where it
+/// says it is. A server runs that program of each toolchain it has, outside
+/// its sandbox, to find the one a client means, so it runs no other name.
+pub(crate) fn is_toolchain_compiler(rustc: &Path) -> bool {
+    use std::path::Component;
+    rustc.is_absolute()
+        && rustc.ends_with("bin/rustc")
+        && rustc
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
 }
 
 /// Where a toolchain keeps the standard library's sources, when it has them.
@@ -386,8 +399,21 @@ impl Watch {
     }
 
     pub(crate) fn expired(&self) -> bool {
+        // Under [`Watch::each_wait_within`] the time between two waits is
+        // nobody's to count: only a wait that ran out says so.
         self.0.gave_up.load(Ordering::Relaxed)
-            || self.remaining().is_some_and(|left| left.is_zero())
+            || (!self.0.each_wait.load(Ordering::Relaxed)
+                && self.remaining().is_some_and(|left| left.is_zero()))
+    }
+
+    /// A read or a write is starting. Under [`Watch::each_wait_within`] its
+    /// limit starts here, once, however many times the stream is then asked
+    /// whether it is ready: one that says it is and then takes nothing must
+    /// not have the limit start over each time it is asked.
+    fn starting(&self) {
+        if self.0.each_wait.load(Ordering::Relaxed) {
+            self.heard();
+        }
     }
 
     /// Wait until `stream` can be read or written, or fail once the limit
@@ -402,9 +428,6 @@ impl Watch {
         };
         if self.0.gave_up.load(Ordering::Relaxed) {
             return Err(late());
-        }
-        if self.0.each_wait.load(Ordering::Relaxed) {
-            self.heard();
         }
         loop {
             let timeout = match self.remaining() {
@@ -458,6 +481,7 @@ pub(crate) struct Watched<T> {
 
 impl<T: Read + Stream> Read for Watched<T> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.watch.starting();
         #[cfg(unix)]
         self.watch.wait(self.inner.as_raw_fd(), libc::POLLIN)?;
         let count = self.inner.read(buffer)?;
@@ -468,12 +492,13 @@ impl<T: Read + Stream> Read for Watched<T> {
 
 impl<T: Write + Stream> Write for Watched<T> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        // No more than a pipe that reports room promises to take at once,
-        // so the write that follows the wait does not wait itself. A stream
-        // from [`never_waiting`] does not rely on that promise: it says
-        // there was no room after all, and the wait is asked again.
+        // Both ends of a connection make their stream [`never_waiting`], so
+        // a write that finds no room says so and the wait is asked again,
+        // within the same limit. The size is no more than a pipe takes whole
+        // or not at all.
         #[cfg(unix)]
         let bytes = &bytes[..bytes.len().min(libc::PIPE_BUF)];
+        self.watch.starting();
         loop {
             #[cfg(unix)]
             self.watch.wait(self.inner.as_raw_fd(), libc::POLLOUT)?;
