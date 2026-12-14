@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.1...mbx-cache-store-v0.3.2) - 2026-12-14
+
+### Fixed
+
+- *(gc)* keep a CI job's unexported results when the disk runs low ([#1121](https://github.com/jdx/mr-boxington/pull/1121))
+- *(gc)* stop a checkout whose Cargo.lock never opens from blocking collection ([#1130](https://github.com/jdx/mr-boxington/pull/1130))
+- *(deps)* update rust crates ([#1138](https://github.com/jdx/mr-boxington/pull/1138))
+
 ## [0.3.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.0...mbx-cache-store-v0.3.1) - 2026-12-06
 
 ### Other

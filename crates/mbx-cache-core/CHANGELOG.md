@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.24.1...mbx-cache-core-v0.25.0) - 2026-12-14
+
+### Fixed
+
+- *(cache)* let slow blob uploads finish instead of timing out ([#1160](https://github.com/jdx/mr-boxington/pull/1160))
+- *(cache)* stop warning about predictions a cache server dropped ([#1161](https://github.com/jdx/mr-boxington/pull/1161))
+- *(deps)* update rust crates ([#1138](https://github.com/jdx/mr-boxington/pull/1138))
+- *(scheduler)* show progress and queue positions during build waits ([#1125](https://github.com/jdx/mr-boxington/pull/1125))
+
 ## [0.24.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.23.0...mbx-cache-core-v0.24.0) - 2026-12-04
 
 ### Added

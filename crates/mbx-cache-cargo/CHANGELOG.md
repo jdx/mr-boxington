@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.27](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.26...mbx-cache-cargo-v0.3.27) - 2026-12-14
+
+### Fixed
+
+- *(cargo)* keep the cache when a cargo run program has its own --config ([#1168](https://github.com/jdx/mr-boxington/pull/1168))
+
 ## [0.3.26](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.25...mbx-cache-cargo-v0.3.26) - 2026-12-06
 
 ### Other

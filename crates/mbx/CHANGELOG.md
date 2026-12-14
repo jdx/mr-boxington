@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0](https://github.com/jdx/mr-boxington/compare/v2.0.1...v2.1.0) - 2026-12-14
+
+### Added
+
+- *(incremental)* make the first edit after a local build as fast as later edits ([#1116](https://github.com/jdx/mr-boxington/pull/1116))
+
+### Fixed
+
+- *(settings)* refuse an invalid linker selector instead of writing it ([#1167](https://github.com/jdx/mr-boxington/pull/1167))
+- *(cargo)* keep the cache when a cargo run program has its own --config ([#1168](https://github.com/jdx/mr-boxington/pull/1168))
+- *(scheduler)* let a pinned build run beside a reservation that fits elsewhere ([#1159](https://github.com/jdx/mr-boxington/pull/1159))
+- *(cache)* keep source lines in macOS backtraces for cached links ([#1162](https://github.com/jdx/mr-boxington/pull/1162))
+- *(scheduler)* stop warning about compiler queueing shorter than 60 seconds ([#1158](https://github.com/jdx/mr-boxington/pull/1158))
+- *(remote)* stop a readable token file being reported unreadable as a build ends ([#1156](https://github.com/jdx/mr-boxington/pull/1156))
+- *(cargo)* keep the cache when --config sets a compiler wrapper ([#1163](https://github.com/jdx/mr-boxington/pull/1163))
+- *(cache)* let slow blob uploads finish instead of timing out ([#1160](https://github.com/jdx/mr-boxington/pull/1160))
+- *(cache)* reuse dependents when a proc macro's bytes differ between builds ([#1157](https://github.com/jdx/mr-boxington/pull/1157))
+- *(doctor)* stop warning about missing ar/ranlib on Windows MSVC ([#1155](https://github.com/jdx/mr-boxington/pull/1155))
+- *(cc)* reuse C objects that name only registry paths across checkouts ([#1151](https://github.com/jdx/mr-boxington/pull/1151))
+- *(gc)* keep a CI job's unexported results when the disk runs low ([#1121](https://github.com/jdx/mr-boxington/pull/1121))
+- *(gc)* stop a checkout whose Cargo.lock never opens from blocking collection ([#1130](https://github.com/jdx/mr-boxington/pull/1130))
+- *(pretty)* stop blank lines and raw JSON in Windows interactive builds ([#1133](https://github.com/jdx/mr-boxington/pull/1133))
+- *(deps)* update rust crates ([#1138](https://github.com/jdx/mr-boxington/pull/1138))
+- *(scheduler)* show progress and queue positions during build waits ([#1125](https://github.com/jdx/mr-boxington/pull/1125))
+- *(gc)* stop evicting the whole cache on disks smaller than 5 GiB ([#1120](https://github.com/jdx/mr-boxington/pull/1120))
+- *(scheduler)* let tests waiting on a lock give back all their cores ([#1113](https://github.com/jdx/mr-boxington/pull/1113))
+
 ## [2.0.1](https://github.com/jdx/mr-boxington/compare/v2.0.0...v2.0.1) - 2026-12-06
 
 ### Fixed
