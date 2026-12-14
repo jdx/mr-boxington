@@ -11,7 +11,7 @@
 //! directory recorded without mbx, or one the build named itself.
 
 use super::shims::{
-    CcShims, is_target_triple, link_path_shim, native_shim_target, resolve_on_path,
+    CcShims, NativeShims, is_target_triple, link_path_shim, native_shim_target, resolve_on_path,
 };
 use super::{
     pin_names_a_compiler, record_cc_bypass, reserve_stderr_for_compiler, run_transparent_cc,
@@ -35,7 +35,7 @@ const LAUNCHERS: [(&str, &str); 2] = [
 ];
 
 pub(super) fn environment(
-    directory: &Path,
+    native: &NativeShims,
     compilers: &CcShims,
     build_environment: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>> {
@@ -60,7 +60,6 @@ pub(super) fn environment(
     }
     for (variable, program) in choices {
         let name = format!("{SHIM}-{}", variable.to_ascii_lowercase().replace('.', "_"));
-        let shim = directory.join(super::shim_file_name(&name));
         // Nested sessions must keep the outer shim's original program.
         let program = build_environment
             .get(PROGRAMS)
@@ -73,7 +72,7 @@ pub(super) fn environment(
                     .unwrap_or_default(),
             )
             .unwrap_or_else(|| PathBuf::from(program));
-        link_path_shim(&executable, &shim)?;
+        let shim = native.install(&executable, &name)?;
         programs.insert(name, program);
         environment.insert(variable, shim.to_string_lossy().into_owned());
     }
@@ -87,7 +86,7 @@ pub(super) fn environment(
     for compiler in &compilers.targeted {
         pins.insert(cmake_path(&compiler.shim), compiler.real.clone());
     }
-    install_launchers(directory, &executable)?;
+    install_launchers(&native.installation, &executable)?;
     environment.insert(PROGRAMS.into(), serde_json::to_string(&programs)?);
     environment.insert(COMPILERS.into(), serde_json::to_string(&pins)?);
     Ok(environment)

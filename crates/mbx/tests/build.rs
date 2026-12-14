@@ -9948,6 +9948,10 @@ fn native_shim(shims: &Path, stem: &str) -> PathBuf {
 /// repointed at whichever binary started a session last. A job whose binary
 /// was then cleaned up left every other job's `HOST_CC` dangling, and their
 /// next C compile failed with `ToolNotFound`.
+///
+/// `HOST_CC` is now one path for every installation, so an update does not
+/// rerun the build scripts watching it, and each build reaches its own
+/// installation through `MBX_NATIVE_SHIMS_DIR`.
 #[cfg(unix)]
 #[test]
 fn another_installation_leaving_does_not_strand_the_c_shim() {
@@ -9974,7 +9978,8 @@ fn another_installation_leaving_does_not_strand_the_c_shim() {
             project.join("build.rs"),
             r#"fn main() {
     let compiler = std::env::var("HOST_CC").unwrap_or_default();
-    std::fs::write(std::env::var("HOST_CC_RECORD").unwrap(), compiler).unwrap();
+    let native = std::env::var("MBX_NATIVE_SHIMS_DIR").unwrap_or_default();
+    std::fs::write(std::env::var("HOST_CC_RECORD").unwrap(), format!("{compiler}\n{native}")).unwrap();
 }
 "#,
         )
@@ -9993,26 +9998,117 @@ fn another_installation_leaving_does_not_strand_the_c_shim() {
                 ("HOST_CC_RECORD", record.to_str().unwrap()),
             ],
         );
-        let host_cc = PathBuf::from(std::fs::read_to_string(&record).unwrap());
+        let recorded_text = std::fs::read_to_string(&record).unwrap();
+        let (host_cc, native) = recorded_text.split_once('\n').unwrap();
+        let (host_cc, native) = (PathBuf::from(host_cc), PathBuf::from(native));
         assert!(
             host_cc.starts_with(cache.join("shims")),
             "{name} should build through a C shim: {}",
             host_cc.display()
         );
-        recorded.push(host_cc);
+        assert!(
+            native.join(mbx::session::CC_SHIM_STEM).is_symlink(),
+            "{name} should name its own shim directory: {}",
+            native.display()
+        );
+        recorded.push((host_cc, native));
     }
-    assert_ne!(recorded[0], recorded[1], "each installation owns its shim");
+    assert_eq!(
+        recorded[0].0, recorded[1].0,
+        "every installation hands build scripts the same HOST_CC"
+    );
+    assert_ne!(
+        recorded[0].1, recorded[1].1,
+        "each installation owns its shim"
+    );
     std::fs::remove_dir_all(directory.path().join("leaving install")).unwrap();
 
-    // The staying job's build is still running with the path it was handed.
-    let probe = isolated_command(&recorded[0])
-        .arg("--version")
-        .output()
+    // The staying job's build is still running with the environment it was
+    // handed, and a build system that recorded the path may run it later
+    // outside any build.
+    for native in [Some(&recorded[0].1), None] {
+        let mut probe = isolated_command(&recorded[0].0);
+        probe.arg("--version").env_remove("MBX_NATIVE_SHIMS_DIR");
+        if let Some(native) = native {
+            probe.env("MBX_NATIVE_SHIMS_DIR", native);
+        }
+        let probe = probe.output().unwrap();
+        assert!(
+            probe.status.success(),
+            "the shim a build was handed must survive another install leaving: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+    }
+}
+
+/// A version manager or the GitHub action installs each mbx version at a
+/// new path. The C shim handed to build scripts used to be named after that
+/// path, so the first build after every update saw `HOST_CC` change and
+/// reran every build script that watches it -- the `cc` crate's -- and
+/// rebuilt everything that depends on those crates.
+#[cfg(unix)]
+#[test]
+fn updating_mbx_does_not_rerun_build_scripts_that_watch_host_cc() {
+    if !has_c_compiler() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("src/lib.rs"), "").unwrap();
+    // Declares what the `cc` crate declares, and counts its runs.
+    std::fs::write(
+        project.join("build.rs"),
+        r#"use std::io::Write;
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=HOST_CC");
+    let mut runs = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::var("BUILD_SCRIPT_RUNS").unwrap())
         .unwrap();
+    writeln!(runs, "{}", std::env::var("HOST_CC").unwrap_or_default()).unwrap();
+}
+"#,
+    )
+    .unwrap();
+    generate_lockfile(&project);
+    let runs = directory.path().join("runs");
+    for version in ["old", "new"] {
+        let install = directory.path().join(format!("{version} install"));
+        std::fs::create_dir(&install).unwrap();
+        let executable = install.join("mbx");
+        std::fs::copy(env!("CARGO_BIN_EXE_mbx"), &executable).unwrap();
+        cargo_with_command(
+            isolated_command(&executable),
+            &project,
+            &cache,
+            &directory.path().join(format!("{version}.json")),
+            &["build", "--offline"],
+            &[
+                ("MBX_GC_AUTO", "0"),
+                ("MBX_BUILD_SCRIPT_EXECUTION", "0"),
+                ("BUILD_SCRIPT_RUNS", runs.to_str().unwrap()),
+            ],
+        );
+    }
+    let recorded = std::fs::read_to_string(&runs).unwrap();
+    let recorded: Vec<_> = recorded.lines().collect();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "the build script should run once, not again after the update: {recorded:?}"
+    );
     assert!(
-        probe.status.success(),
-        "the shim a running build was handed must survive another install leaving: {}",
-        String::from_utf8_lossy(&probe.stderr)
+        recorded[0].starts_with(cache.join("shims").to_str().unwrap()),
+        "the build should have gone through a C shim: {recorded:?}"
     );
 }
 
