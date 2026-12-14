@@ -17,8 +17,8 @@ use std::ffi::{OsStr, OsString};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Where this machine keeps what it knows about its servers, under the cache
@@ -37,8 +37,8 @@ const WARNING_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const SLOTS: usize = 64;
 /// sshd allows ten sessions on a connection by default; stay under it.
 const SESSIONS_PER_CONNECTION: usize = 8;
-/// How long a server may take to answer an offer. The compilation is not
-/// asking for a local slot meanwhile, so this is short.
+/// How long a server may take to answer an offer, in all. The compilation is
+/// not asking for a local slot meanwhile, so this is short.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 /// How long an accepted compilation's server may say nothing at all. A server
 /// whose compiler is running says so every few seconds.
@@ -250,10 +250,15 @@ fn transport_said(state: &Path, slug: &str) -> String {
 /// toolchain does not have. `native` as the CPU to compile or tune for is
 /// whichever CPU the compiler runs on, which on a server is the wrong one.
 pub(super) fn is_portable(arguments: &[String]) -> bool {
+    // `-C target-cpu=native`, `-Ctarget_cpu=native`, `-Ztune-cpu=native`:
+    // rustc takes a codegen option's name with either separator.
+    let native_cpu = |argument: &str| {
+        argument
+            .strip_suffix("=native")
+            .is_some_and(|name| name.ends_with("-cpu") || name.ends_with("_cpu"))
+    };
     !arguments.iter().any(|argument| {
-        argument.starts_with('@')
-            || argument.starts_with("--sysroot")
-            || argument.ends_with("-cpu=native")
+        argument.starts_with('@') || argument.starts_with("--sysroot") || native_cpu(argument)
     })
 }
 
@@ -265,75 +270,156 @@ enum Answer {
 
 /// A running `mbx build-server` and the streams to it.
 struct Connection {
-    child: Arc<Mutex<Child>>,
+    child: Child,
     reader: BufReader<Watched<ChildStdout>>,
     writer: BufWriter<Watched<ChildStdin>>,
     watch: Watch,
-    watcher: std::thread::Thread,
 }
 
-/// When a connection last carried anything, and how long it may carry
-/// nothing.
+/// How much longer a connection may make this process wait.
 ///
 /// ssh notices a machine or a network that has gone, and ends. It does not
 /// notice a server that is up and has stopped: its keepalives are answered
-/// by sshd whatever `mbx build-server` is doing. A thread ends the connection
-/// in that case, and the compilation then runs here like any other the
-/// server did not finish.
+/// by sshd whatever `mbx build-server` is doing. So every read and write
+/// first waits for the stream to be ready, and for no longer than this
+/// allows. Nothing depends on a blocked call being woken by ending the
+/// transport, which a transport whose own child still holds the pipe would
+/// not do.
+///
+/// Used from one thread. The atomics are only how the two streams and the
+/// connection share it.
 #[derive(Clone)]
 struct Watch(Arc<WatchState>);
 
 struct WatchState {
     opened: Instant,
-    heard_ms: AtomicU64,
-    /// `u64::MAX` while this side is the one taking its time.
-    limit_ms: AtomicU64,
-    expired: AtomicBool,
-    closed: AtomicBool,
+    /// Milliseconds after `opened`; `u64::MAX` for no limit.
+    deadline_ms: AtomicU64,
+    /// How far each sign of life moves the deadline on. Zero when the
+    /// deadline is for something as a whole and does not move.
+    sliding_ms: AtomicU64,
 }
 
 impl Watch {
-    fn heard(&self) {
-        self.0
-            .heard_ms
-            .store(millis(self.0.opened.elapsed()), Ordering::Relaxed);
+    fn new() -> Self {
+        Self(Arc::new(WatchState {
+            opened: Instant::now(),
+            deadline_ms: AtomicU64::new(u64::MAX),
+            sliding_ms: AtomicU64::new(0),
+        }))
     }
 
-    /// From now, end the connection if it carries nothing for `quiet`.
-    fn allow(&self, quiet: Option<Duration>) {
-        self.heard();
-        self.0
-            .limit_ms
-            .store(quiet.map_or(u64::MAX, millis), Ordering::Relaxed);
+    fn now_ms(&self) -> u64 {
+        millis(self.0.opened.elapsed())
+    }
+
+    fn set(&self, deadline_ms: u64, sliding_ms: u64) {
+        self.0.deadline_ms.store(deadline_ms, Ordering::Relaxed);
+        self.0.sliding_ms.store(sliding_ms, Ordering::Relaxed);
+    }
+
+    /// Everything from now must be done within `total`.
+    fn within(&self, total: Duration) {
+        self.set(self.now_ms().saturating_add(millis(total)), 0);
+    }
+
+    /// From now, the connection may carry nothing for `limit` at a time.
+    fn quiet_for(&self, limit: Duration) {
+        self.set(self.now_ms().saturating_add(millis(limit)), millis(limit));
+    }
+
+    /// This side is the one taking its time.
+    fn unlimited(&self) {
+        self.set(u64::MAX, 0);
+    }
+
+    fn heard(&self) {
+        let sliding = self.0.sliding_ms.load(Ordering::Relaxed);
+        if sliding != 0 {
+            self.0
+                .deadline_ms
+                .store(self.now_ms().saturating_add(sliding), Ordering::Relaxed);
+        }
+    }
+
+    /// `None` without a limit, and zero once it has passed.
+    fn remaining(&self) -> Option<Duration> {
+        let deadline = self.0.deadline_ms.load(Ordering::Relaxed);
+        (deadline != u64::MAX)
+            .then(|| Duration::from_millis(deadline.saturating_sub(self.now_ms())))
     }
 
     fn expired(&self) -> bool {
-        self.0.expired.load(Ordering::Relaxed)
+        self.remaining().is_some_and(|left| left.is_zero())
     }
 
-    fn overdue(&self) -> bool {
-        let quiet =
-            millis(self.0.opened.elapsed()).saturating_sub(self.0.heard_ms.load(Ordering::Relaxed));
-        quiet > self.0.limit_ms.load(Ordering::Relaxed)
+    /// Wait until `stream` can be read or written, or fail once the limit
+    /// has passed.
+    #[cfg(unix)]
+    fn wait(&self, stream: std::os::fd::RawFd, events: libc::c_short) -> std::io::Result<()> {
+        loop {
+            let timeout = match self.remaining() {
+                None => -1,
+                Some(left) if left.is_zero() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "the server took too long",
+                    ));
+                }
+                Some(left) => i32::try_from(left.as_millis()).unwrap_or(i32::MAX).max(1),
+            };
+            let mut poll = libc::pollfd {
+                fd: stream,
+                events,
+                revents: 0,
+            };
+            // SAFETY: `poll` is given one initialized entry that lives for
+            // the call.
+            let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
+            if ready > 0 {
+                return Ok(());
+            }
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
     }
 }
 
-/// A stream that records each time anything passes through it.
+/// One of a connection's streams, held to the connection's [`Watch`].
+///
+/// Only where streams can be waited on with `poll`. Elsewhere a read or a
+/// write waits as long as the transport lets it; a build server's clients
+/// are Linux machines today.
 struct Watched<T> {
     inner: T,
     watch: Watch,
 }
 
-impl<T: Read> Read for Watched<T> {
+impl Read for Watched<ChildStdout> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(unix)]
+        self.watch
+            .wait(std::os::fd::AsRawFd::as_raw_fd(&self.inner), libc::POLLIN)?;
         let count = self.inner.read(buffer)?;
         self.watch.heard();
         Ok(count)
     }
 }
 
-impl<T: Write> Write for Watched<T> {
+impl Write for Watched<ChildStdin> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        // No more than a pipe that reports room promises to take at once,
+        // so the write that follows the wait does not wait itself.
+        #[cfg(unix)]
+        let bytes = {
+            self.watch
+                .wait(std::os::fd::AsRawFd::as_raw_fd(&self.inner), libc::POLLOUT)?;
+            &bytes[..bytes.len().min(libc::PIPE_BUF)]
+        };
         let count = self.inner.write(bytes)?;
         self.watch.heard();
         Ok(count)
@@ -403,13 +489,7 @@ impl Connection {
             .stderr(errors)
             .spawn()
             .wrap_err("failed to start the connection")?;
-        let watch = Watch(Arc::new(WatchState {
-            opened: Instant::now(),
-            heard_ms: AtomicU64::new(0),
-            limit_ms: AtomicU64::new(u64::MAX),
-            expired: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-        }));
+        let watch = Watch::new();
         let reader = BufReader::new(Watched {
             inner: child.stdout.take().expect("stdout is piped"),
             watch: watch.clone(),
@@ -418,44 +498,20 @@ impl Connection {
             inner: child.stdin.take().expect("stdin is piped"),
             watch: watch.clone(),
         });
-        let child = Arc::new(Mutex::new(child));
-        let watcher = {
-            let watch = watch.clone();
-            let child = Arc::clone(&child);
-            std::thread::spawn(move || {
-                loop {
-                    std::thread::park_timeout(Duration::from_millis(250));
-                    if watch.0.closed.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if watch.overdue() {
-                        watch.0.expired.store(true, Ordering::Relaxed);
-                        // Ends the read or write the other thread is in.
-                        let _ = child
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner())
-                            .kill();
-                        return;
-                    }
-                }
-            })
-            .thread()
-            .clone()
-        };
         Ok(Self {
             child,
             reader,
             writer,
             watch,
-            watcher,
         })
     }
 
     fn propose(&mut self, offer: &Offer) -> Result<Answer> {
-        self.watch.allow(Some(ANSWER_WITHIN));
+        self.watch.within(ANSWER_WITHIN);
         let answer = self.handshake(offer);
-        self.watch.allow(None);
-        if self.watch.expired() {
+        let late = self.watch.expired();
+        self.watch.unlimited();
+        if late && answer.is_err() {
             bail!(
                 "it did not answer within {} seconds",
                 ANSWER_WITHIN.as_secs()
@@ -496,12 +552,7 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.watch.0.closed.store(true, Ordering::Relaxed);
-        self.watcher.unpark();
-        let mut child = self
-            .child
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let child = &mut self.child;
         // Finished servers have already exited. Anything else is abandoned,
         // and closing its input is what tells the server so.
         if !matches!(child.try_wait(), Ok(Some(_))) {
@@ -602,7 +653,7 @@ impl Accepted {
         record.plan_ms = millis(planning.elapsed());
         record.inputs = plan.execute.files.len() as u64;
         // From here every wait is for the server.
-        self.connection.watch.allow(Some(QUIET_FOR));
+        self.connection.watch.quiet_for(QUIET_FOR);
         let Connection { reader, writer, .. } = &mut self.connection;
 
         let sending = Instant::now();
@@ -1348,10 +1399,14 @@ fn is_withheld(name: &str) -> bool {
 
 /// Fail if the crate read a variable the server's compiler was not given.
 /// What it compiled then is not what this machine would have.
+///
+/// A file that cannot be read says nothing about what the crate read, and
+/// that is a failure too.
 fn reads_nothing_withheld(dep_info: &Path, withheld: &BTreeSet<String>) -> Result<()> {
-    let Ok(text) = std::fs::read_to_string(dep_info) else {
-        return Ok(());
-    };
+    let text = std::fs::read(dep_info)
+        .wrap_err_with(|| format!("{} could not be read", dep_info.display()))?;
+    // A path in it need not be UTF-8. A variable's name is kept as it is.
+    let text = String::from_utf8_lossy(&text);
     for line in text.lines() {
         if let Some(variable) = line.strip_prefix("# env-dep:") {
             let name = variable.split_once('=').map_or(variable, |(name, _)| name);

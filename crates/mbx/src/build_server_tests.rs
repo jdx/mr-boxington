@@ -126,6 +126,11 @@ fn a_command_line_that_names_this_machine_is_not_sent() {
         "target-cpu=native"
     ])));
     assert!(!client::is_portable(&arguments(&["-Ctarget-cpu=native"])));
+    assert!(!client::is_portable(&arguments(&["-Ctarget_cpu=native"])));
+    assert!(!client::is_portable(&arguments(&[
+        "-C",
+        "target_cpu=native"
+    ])));
     assert!(!client::is_portable(&arguments(&["-Ztune-cpu=native"])));
     assert!(!client::is_portable(&arguments(&["@/tmp/arguments"])));
     assert!(!client::is_portable(&arguments(&["--sysroot=/opt/rust"])));

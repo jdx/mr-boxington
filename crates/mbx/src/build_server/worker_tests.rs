@@ -108,7 +108,7 @@ fn the_compiler_can_write_its_outputs_and_cannot_change_a_stored_input() {
                   echo changed > /client/target/out/libdependency.rmeta; \
                   echo built > /client/target/out/libdemo.rmeta";
     let ran = sandbox
-        .command(&toolchain)
+        .command(&toolchain, &[("PATH".into(), "/usr/bin:/bin".into())])
         .unwrap()
         .args(["--", "sh", "-c", script])
         .output()

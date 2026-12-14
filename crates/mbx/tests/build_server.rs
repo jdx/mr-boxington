@@ -279,16 +279,20 @@ fn a_server_that_never_answers_is_given_up_on_and_the_build_succeeds() {
     let root = root.path().canonicalize().unwrap();
     let application = fixture(&root);
     // Connected and silent, which is what a stopped `mbx build-server`
-    // behind a working sshd looks like.
+    // behind a working sshd looks like. The shell stays as the transport
+    // and `sleep` is its child holding the same pipes, so ending the
+    // transport would not end the wait: the client has to stop on its own.
+    let silent = "sleep 45; true";
     let started = std::time::Instant::now();
-    let build = mbx(&root, &application, "exec sleep 600")
+    let build = mbx(&root, &application, silent)
         .args(["build", "--release"])
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&build.stderr);
     assert!(build.status.success(), "{stderr}");
+    // Well before the silent transport would have ended by itself.
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(120),
+        started.elapsed() < std::time::Duration::from_secs(40),
         "{stderr}"
     );
     assert_eq!(
@@ -297,7 +301,7 @@ fn a_server_that_never_answers_is_given_up_on_and_the_build_succeeds() {
         "{stderr}"
     );
     assert!(sent(&root).is_empty());
-    let run = mbx(&root, &application, "exec sleep 600")
+    let run = mbx(&root, &application, silent)
         .args(["run", "--release", "--quiet"])
         .output()
         .unwrap();

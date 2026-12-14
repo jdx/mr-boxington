@@ -315,8 +315,9 @@ fn sandbox_available(state: &Path) -> Result<(), String> {
         return Ok(());
     }
     let probe = Command::new("bwrap")
-        .args(["--unshare-pid", "--die-with-parent", "--ro-bind", "/", "/"])
-        .args(["--dev", "/dev", "--proc", "/proc", "true"])
+        .args(["--unshare-pid", "--die-with-parent", "--clearenv"])
+        .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
+        .arg("true")
         .stdin(Stdio::null())
         .output()
         .map_err(|error| format!("bubblewrap (`bwrap`) could not be run there: {error}"))?;
@@ -370,20 +371,6 @@ impl Job<'_> {
             },
             &[],
         )?;
-        for expected in &missing {
-            let (Message::Blob { digest }, length) = read_message(reader)? else {
-                bail!("the client sent something other than a requested input");
-            };
-            ensure!(
-                &digest == expected && length == digest.size,
-                "the client sent an input that was not requested"
-            );
-            store.receive(&digest, &mut reader.take(length))?;
-        }
-        let receive_ns = elapsed_ns(receiving);
-        self.patience.end();
-
-        let preparing = Instant::now();
         let work_root = self.state.join("work");
         std::fs::create_dir_all(&work_root)?;
         let work = tempfile::Builder::new()
@@ -401,106 +388,104 @@ impl Job<'_> {
                 .filter_map(|path| path.parent())
                 .collect(),
         };
-        sandbox.populate(execute, &store)?;
-        let prepare_ns = elapsed_ns(preparing);
-
-        let compiling = Instant::now();
-        let cpu_before = crate::scheduler::child_cpu_time();
-        let mut command = sandbox.command(self.toolchain)?;
-        command
-            .arg("--chdir")
-            .arg(&execute.working_dir)
-            .arg("--")
-            .arg(&self.offer.rustc)
-            .args(&self.offer.arguments)
-            .env_clear()
-            .envs(
-                execute
-                    .environment
-                    .iter()
-                    .map(|(name, value)| (name, value)),
-            )
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = Running::start(&mut command).wrap_err("failed to start bubblewrap")?;
-        child.kill_when_closed(input);
-        let mut output = child.0.stdout.take().expect("stdout is piped");
-        let captured = std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = output.read_to_end(&mut bytes);
-            bytes
-        });
-
-        // An announced artifact must be on the client before the client's
-        // Cargo hears of it, because Cargo starts the crates that read it at
-        // once. So the file goes first and the announcement after. Before
-        // the first of them goes the dependency information, which rustc has
-        // written by then: it says which environment variables the crate
-        // read, and the client checks that before it lets Cargo use anything.
         let outputs: HashSet<&Path> = execute.outputs.iter().map(PathBuf::as_path).collect();
         let mut sent = HashSet::new();
-        let mut errors = BufReader::new(child.0.stderr.take().expect("stderr is piped"));
-        let shared = Mutex::new(&mut *writer);
-        let done = (Mutex::new(false), Condvar::new());
-        let relayed = std::thread::scope(|scope| -> Result<()> {
-            scope.spawn(|| {
-                loop {
-                    let finished = done.0.lock().unwrap_or_else(|poison| poison.into_inner());
-                    let (finished, waited) = done
-                        .1
-                        .wait_timeout(finished, HEARTBEAT)
-                        .unwrap_or_else(|poison| poison.into_inner());
-                    if *finished {
-                        return;
-                    }
-                    drop(finished);
-                    if waited.timed_out() {
-                        let mut writer = shared.lock().unwrap_or_else(|poison| poison.into_inner());
-                        let _ = write_message(&mut **writer, &Message::Alive, &[]);
-                    }
-                }
+
+        // From here until the compiler exits the client hears from this
+        // process every few seconds, whatever it is busy with: taking in
+        // inputs, laying out the sandbox, or waiting for the compiler.
+        let ran = with_heartbeat(writer, |writer| -> Result<_> {
+            for expected in &missing {
+                let (Message::Blob { digest }, length) = read_message(reader)? else {
+                    bail!("the client sent something other than a requested input");
+                };
+                ensure!(
+                    &digest == expected && length == digest.size,
+                    "the client sent an input that was not requested"
+                );
+                store.receive(&digest, &mut reader.take(length))?;
+            }
+            let receive_ns = elapsed_ns(receiving);
+            self.patience.end();
+
+            let preparing = Instant::now();
+            sandbox.populate(execute, &store)?;
+            let prepare_ns = elapsed_ns(preparing);
+
+            let compiling = Instant::now();
+            let cpu_before = crate::scheduler::child_cpu_time();
+            let mut command = sandbox.command(self.toolchain, &execute.environment)?;
+            command
+                .arg("--chdir")
+                .arg(&execute.working_dir)
+                .arg("--")
+                .arg(&self.offer.rustc)
+                .args(&self.offer.arguments)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = Running::start(&mut command).wrap_err("failed to start bubblewrap")?;
+            child.kill_when_closed(input);
+            let mut output = child.0.stdout.take().expect("stdout is piped");
+            let captured = std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = output.read_to_end(&mut bytes);
+                bytes
             });
-            let relayed = (|| -> Result<()> {
-                let mut line = Vec::new();
-                loop {
-                    line.clear();
-                    if errors.read_until(b'\n', &mut line)? == 0 {
-                        return Ok(());
-                    }
-                    let mut writer = shared.lock().unwrap_or_else(|poison| poison.into_inner());
-                    if let Some(artifact) = artifact_path(line.trim_ascii_end())
-                        && let Some(expected) = outputs.get(artifact.as_path())
-                    {
-                        let dependency_info = execute
-                            .outputs
-                            .iter()
-                            .map(PathBuf::as_path)
-                            .filter(|path| path.extension().is_some_and(|kind| kind == "d"));
-                        for path in dependency_info.chain([*expected]) {
-                            if sent.contains(path) || (path != *expected && !sandbox.holds(path)) {
-                                continue;
-                            }
-                            sent.insert(path);
-                            self.send_output(&mut **writer, &sandbox, &store, path)?;
+
+            // An announced artifact must be on the client before the
+            // client's Cargo hears of it, because Cargo starts the crates
+            // that read it at once. So the file goes first and the
+            // announcement after. Before the first of them goes the
+            // dependency information, which rustc has written by then: it
+            // says which environment variables the crate read, and the
+            // client checks that before it lets Cargo use anything.
+            let mut errors = BufReader::new(child.0.stderr.take().expect("stderr is piped"));
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                if errors.read_until(b'\n', &mut line)? == 0 {
+                    break;
+                }
+                let mut writer = writer.lock().unwrap_or_else(|poison| poison.into_inner());
+                if let Some(artifact) = artifact_path(line.trim_ascii_end())
+                    && let Some(expected) = outputs.get(artifact.as_path())
+                {
+                    let dependency_info = execute
+                        .outputs
+                        .iter()
+                        .map(PathBuf::as_path)
+                        .filter(|path| path.extension().is_some_and(|kind| kind == "d"));
+                    for path in dependency_info.chain([*expected]) {
+                        if sent.contains(path) || (path != *expected && !sandbox.holds(path)) {
+                            continue;
                         }
+                        sent.insert(path);
+                        self.send_output(&mut **writer, &sandbox, &store, path)?;
                     }
-                    write_message(&mut **writer, &Message::Stderr, &line)?;
                 }
-            })();
-            *done.0.lock().unwrap_or_else(|poison| poison.into_inner()) = true;
-            done.1.notify_all();
-            relayed
+                write_message(&mut **writer, &Message::Stderr, &line)?;
+            }
+            let status = child.finish()?;
+            let stdout = captured.join().unwrap_or_default();
+            let cpu_ns = crate::scheduler::child_cpu_time()
+                .zip(cpu_before)
+                .map_or(0, |(after, before)| {
+                    after.saturating_sub(before).as_nanos() as u64
+                });
+            Ok((
+                status,
+                stdout,
+                Finished {
+                    code: status.code(),
+                    cpu_ns,
+                    receive_ns,
+                    prepare_ns,
+                    compile_ns: elapsed_ns(compiling),
+                },
+            ))
         });
-        relayed?;
-        let status = child.finish()?;
-        let stdout = captured.join().unwrap_or_default();
-        let compile_ns = elapsed_ns(compiling);
-        let cpu_ns = crate::scheduler::child_cpu_time()
-            .zip(cpu_before)
-            .map_or(0, |(after, before)| {
-                after.saturating_sub(before).as_nanos() as u64
-            });
+        let (status, stdout, finished) = ran?;
         if status.success() {
             for expected in &execute.outputs {
                 if !sent.contains(expected.as_path()) && sandbox.holds(expected) {
@@ -508,17 +493,7 @@ impl Job<'_> {
                 }
             }
         }
-        write_message(
-            writer,
-            &Message::Exit(Finished {
-                code: status.code(),
-                cpu_ns,
-                receive_ns,
-                prepare_ns,
-                compile_ns,
-            }),
-            &stdout,
-        )?;
+        write_message(writer, &Message::Exit(finished), &stdout)?;
         Ok(status)
     }
 
@@ -563,6 +538,82 @@ impl Job<'_> {
         }
         Ok(())
     }
+}
+
+/// Run `work`, and meanwhile tell the client every [`HEARTBEAT`] that this
+/// process is still at it. `work` writes through the lock it is given.
+fn with_heartbeat<W: Write + Send, T>(writer: &mut W, work: impl FnOnce(&Mutex<&mut W>) -> T) -> T {
+    let writer = Mutex::new(writer);
+    let done = (Mutex::new(false), Condvar::new());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut finished = done.0.lock().unwrap_or_else(|poison| poison.into_inner());
+            // The flag is looked at before each wait, so work that ended
+            // while this thread was starting or writing is not waited for.
+            while !*finished {
+                let (guard, waited) = done
+                    .1
+                    .wait_timeout_while(finished, HEARTBEAT, |finished| !*finished)
+                    .unwrap_or_else(|poison| poison.into_inner());
+                finished = guard;
+                if waited.timed_out() && !*finished {
+                    drop(finished);
+                    {
+                        let mut writer = writer.lock().unwrap_or_else(|poison| poison.into_inner());
+                        let _ = write_message(&mut **writer, &Message::Alive, &[]);
+                    }
+                    finished = done.0.lock().unwrap_or_else(|poison| poison.into_inner());
+                }
+            }
+        });
+        let result = work(&writer);
+        *done.0.lock().unwrap_or_else(|poison| poison.into_inner()) = true;
+        done.1.notify_all();
+        result
+    })
+}
+
+/// Open `path` under `root` for reading in one system call that refuses a
+/// symbolic link anywhere on the way and anything that leads out of `root`.
+fn open_beneath(root: &Path, path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    /// `struct open_how`, as `openat2(2)` defines it.
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_BENEATH: u64 = 0x08;
+    let root = std::fs::File::open(root)?;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::other("a path holds a NUL byte"))?;
+    let how = OpenHow {
+        // Not blocking, so a pipe left in an output's place cannot hold
+        // this process up.
+        flags: (libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH,
+    };
+    // SAFETY: the path is a NUL-terminated string and `how` a structure of
+    // the stated size, both alive for the call; the kernel writes to neither.
+    let descriptor = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            path.as_ptr(),
+            &raw const how,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if descriptor < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the kernel just returned this descriptor and nothing else
+    // owns it.
+    Ok(unsafe { std::fs::File::from_raw_fd(descriptor as std::os::fd::RawFd) })
 }
 
 /// Reject a request that could make the sandbox touch anything but itself.
@@ -657,19 +708,35 @@ impl Sandbox<'_> {
     /// must be an ordinary file.
     fn open_output(&self, path: &Path) -> Result<std::fs::File> {
         let real = self.locate(path)?;
-        let directory = real.parent().expect("a located path has a parent");
-        ensure!(
-            std::fs::canonicalize(directory)? == directory,
-            "the directory of {} was replaced by a link",
-            path.display()
-        );
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            // Not blocking either, so a pipe left in an output's place
-            // cannot hold this process up.
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&real)
-            .wrap_err_with(|| format!("{} could not be opened as a file", path.display()))?;
+        let inside = real
+            .strip_prefix(self.work)
+            .expect("a located path is under the sandbox");
+        let file = match open_beneath(self.work, inside) {
+            Ok(file) => file,
+            // A kernel before 5.6, or a container that filters the call.
+            // The directory an output is in is a mount of its own, which
+            // the compiler cannot move or replace, and everything above it
+            // is read-only to the compiler. So checking the directory and
+            // then refusing a link as the last step is sound as well; it is
+            // only not a single question to the kernel.
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
+                let directory = real.parent().expect("a located path has a parent");
+                ensure!(
+                    std::fs::canonicalize(directory)? == directory,
+                    "the directory of {} was replaced by a link",
+                    path.display()
+                );
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(&real)
+                    .wrap_err_with(|| format!("{} could not be opened as a file", path.display()))?
+            }
+            Err(error) => {
+                return Err(error)
+                    .wrap_err_with(|| format!("{} could not be opened as a file", path.display()));
+            }
+        };
         ensure!(
             file.metadata()?.is_file(),
             "{} is not an ordinary file",
@@ -720,9 +787,17 @@ impl Sandbox<'_> {
 
     /// bubblewrap, set up to show the system, the toolchain at the client's
     /// path, and this sandbox in place of each of the client's directories.
-    fn command(&self, toolchain: &Toolchain) -> Result<Command> {
+    ///
+    /// The client's environment is given to the compiler inside the sandbox
+    /// and to nothing else. bubblewrap itself is found and started with this
+    /// machine's own, so no `PATH` or loader setting a client sends decides
+    /// what runs here outside the sandbox.
+    fn command(&self, toolchain: &Toolchain, environment: &[(String, String)]) -> Result<Command> {
         let mut command = Command::new("bwrap");
-        command.args(["--unshare-pid", "--die-with-parent"]);
+        command.args(["--unshare-pid", "--die-with-parent", "--clearenv"]);
+        for (name, value) in environment {
+            command.arg("--setenv").arg(name).arg(value);
+        }
         for name in SYSTEM_DIRECTORIES {
             let path = Path::new("/").join(name);
             if let Ok(target) = std::fs::read_link(&path) {
