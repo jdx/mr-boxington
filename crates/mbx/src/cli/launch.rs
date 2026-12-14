@@ -62,9 +62,8 @@ pub(super) fn plain_launch(
     // A `+toolchain` argument asks rustup for another toolchain, and the
     // caller's RUSTC or RUSTUP_TOOLCHAIN already settles which compiler runs;
     // any of them wins over Cargo's own.
-    let toolchain_argument = arguments
+    let toolchain_argument = mbx_cache_cargo::cargo_arguments(arguments)
         .iter()
-        .take_while(|argument| argument.as_str() != "--")
         .any(|argument| argument.starts_with('+'));
     let caller_chose = ["RUSTC", "CARGO_BUILD_RUSTC", "RUSTUP_TOOLCHAIN"]
         .iter()
@@ -150,17 +149,15 @@ fn forwarding_launch() -> bool {
 /// these launches with the caller's environment until it offers a stable
 /// resolved-config API. In particular, never replace an unknown runner.
 pub(super) fn needs_plain_launch(arguments: &[String]) -> bool {
-    let args: Vec<_> = arguments
-        .iter()
-        .take_while(|arg| arg.as_str() != "--")
-        .collect();
     matches!(cargo_subcommand(arguments), Some("run" | "r"))
-        && args.iter().any(|arg| {
-            arg.starts_with('+')
-                || arg.as_str() == "--config"
-                || arg.starts_with("--config=")
-                || arg.as_str() == "-C"
-        })
+        && mbx_cache_cargo::cargo_arguments(arguments)
+            .iter()
+            .any(|arg| {
+                arg.starts_with('+')
+                    || arg.as_str() == "--config"
+                    || arg.starts_with("--config=")
+                    || arg.as_str() == "-C"
+            })
 }
 
 /// Locate the command without interpreting option values or program arguments
@@ -457,9 +454,7 @@ fn cli_wrapper_overrides(
     if !rustc_needed && !workspace_needed {
         return Some(wrappers);
     }
-    let mut arguments = arguments
-        .iter()
-        .take_while(|argument| argument.as_str() != "--");
+    let mut arguments = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(argument) = arguments.next() {
         let value = if argument == "--config" {
             arguments.next()?.as_str()
@@ -560,7 +555,7 @@ pub(super) fn requested_targets(
     arguments: &[String],
 ) -> Result<Vec<cargo_config2::TargetTriple>> {
     let mut targets = Vec::new();
-    let mut args = arguments.iter().take_while(|arg| arg.as_str() != "--");
+    let mut args = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(arg) = args.next() {
         if arg == "--target" {
             if let Some(target) = args.next() {
@@ -676,11 +671,7 @@ pub(super) struct Launch {
 
 impl Launch {
     pub(super) fn prepare(arguments: &[String], directory: &Path) -> Result<Option<Self>> {
-        let args: Vec<_> = arguments
-            .iter()
-            .take_while(|arg| arg.as_str() != "--")
-            .collect();
-        if args
+        if mbx_cache_cargo::cargo_arguments(arguments)
             .iter()
             .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
         {
@@ -1065,6 +1056,21 @@ mod tests {
             "a.toml".into(),
             "run".into()
         ]));
+    }
+
+    #[test]
+    fn a_run_programs_options_do_not_ask_for_a_plain_launch() {
+        let plain = |line: &str| {
+            needs_plain_launch(&line.split(' ').map(str::to_owned).collect::<Vec<_>>())
+        };
+        // Cargo gives the program everything from its first argument on.
+        assert!(!plain("run --bin tool generate --config app.toml"));
+        assert!(!plain("run generate -C elsewhere +nightly"));
+        // Ahead of it, the same options are Cargo's.
+        assert!(plain("run --config app.toml generate"));
+        assert!(plain("run --bin tool --config=app.toml generate"));
+        // An alias can redefine `r`, and then they are Cargo's after it too.
+        assert!(plain("r generate --config app.toml"));
     }
 
     #[test]

@@ -558,10 +558,7 @@ fn enclosing_session(session_socket: Option<&OsStr>, exec_session: Option<&OsStr
 }
 
 pub(super) fn cargo_proxy_passthrough(arguments: &[OsString]) -> bool {
-    let cargo_arguments = arguments
-        .iter()
-        .take_while(|argument| argument.as_os_str() != OsStr::new("--"))
-        .collect::<Vec<_>>();
+    let cargo_arguments = mbx_cache_cargo::cargo_arguments(arguments);
     let command = super::launch::cargo_subcommand(arguments);
     if cargo_arguments.iter().any(|argument| {
         matches!(argument.to_str(), Some("-V" | "--help" | "-h"))

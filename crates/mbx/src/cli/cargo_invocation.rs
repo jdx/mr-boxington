@@ -78,17 +78,18 @@ fn default_alias(command: &str) -> Option<&'static str> {
 }
 
 fn unsupported(arguments: &[OsString]) -> bool {
-    arguments.iter().take_while(|arg| *arg != "--").any(|arg| {
-        let arg = arg.to_string_lossy();
-        // Directory changes and single-file scripts need different probing.
-        arg.starts_with("-Z") || arg.starts_with("-C") || arg.starts_with("--directory")
-    })
+    mbx_cache_cargo::cargo_arguments(arguments)
+        .iter()
+        .any(|arg| {
+            let arg = arg.to_string_lossy();
+            // Directory changes and single-file scripts need different probing.
+            arg.starts_with("-Z") || arg.starts_with("-C") || arg.starts_with("--directory")
+        })
 }
 
 fn config_override(arguments: &[OsString]) -> bool {
-    arguments
+    mbx_cache_cargo::cargo_arguments(arguments)
         .iter()
-        .take_while(|arg| *arg != "--")
         .any(|arg| arg == "--config" || arg.to_string_lossy().starts_with("--config="))
 }
 
