@@ -1065,10 +1065,12 @@ mod tests {
         };
         // Cargo gives the program everything from its first argument on.
         assert!(!plain("run --bin tool generate --config app.toml"));
-        assert!(!plain("r generate -C elsewhere +nightly"));
+        assert!(!plain("run generate -C elsewhere +nightly"));
         // Ahead of it, the same options are Cargo's.
         assert!(plain("run --config app.toml generate"));
         assert!(plain("run --bin tool --config=app.toml generate"));
+        // An alias can redefine `r`, and then they are Cargo's after it too.
+        assert!(plain("r generate --config app.toml"));
     }
 
     #[test]

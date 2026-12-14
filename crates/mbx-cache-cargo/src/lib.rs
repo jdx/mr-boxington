@@ -668,12 +668,16 @@ const RUN_SWITCHES: [&str; 13] = [
 /// options included. In `cargo run generate --config app.toml` the `--config`
 /// is the program's, and reading it as Cargo's would name a configuration file
 /// Cargo never opens.
+///
+/// Only the command spelled `run` is read this way. Cargo lets a configured
+/// alias redefine the shorthand `r`, so what follows it is the program's only
+/// once the caller has expanded aliases and found `run`.
 pub fn cargo_arguments<T: AsRef<OsStr>>(arguments: &[T]) -> &[T] {
     let separator = arguments
         .iter()
         .position(|argument| argument.as_ref() == "--");
     let arguments = &arguments[..separator.unwrap_or(arguments.len())];
-    let Some((command, "run" | "r")) = subcommand(arguments) else {
+    let Some((command, "run")) = subcommand(arguments) else {
         return arguments;
     };
     // A lone `-` is a value, as it is for clap.
@@ -687,22 +691,27 @@ pub fn cargo_arguments<T: AsRef<OsStr>>(arguments: &[T]) -> &[T] {
             return &arguments[..index];
         }
         let argument = argument.as_ref().to_string_lossy();
-        let takes_value = match argument.strip_prefix("--") {
-            Some(long) => !long.contains('=') && !RUN_SWITCHES.contains(&long),
+        let (takes_value, jobs) = match argument.strip_prefix("--") {
+            Some(long) => (
+                !long.contains('=') && !RUN_SWITCHES.contains(&long),
+                long == "jobs",
+            ),
             // Switches can share a dash with one option that takes a value,
             // which is the rest of the argument or else the next one.
             None => {
-                argument[1..]
-                    .trim_start_matches(['v', 'q', 'h', 'r'])
-                    .chars()
-                    .count()
-                    == 1
+                let option = argument[1..].trim_start_matches(['v', 'q', 'h', 'r']);
+                (option.chars().count() == 1, option == "j")
             }
         };
         index += 1;
-        // An option whose value is optional, such as `--bin`, leaves a
-        // following option alone.
-        if takes_value && arguments.get(index).is_some_and(|value| !is_option(value)) {
+        // A job count can be negative, so `--jobs` takes whatever follows it.
+        // Any other option leaves a following option alone: its value is
+        // optional, as for `--bin`, or Cargo refuses the command.
+        if takes_value
+            && arguments
+                .get(index)
+                .is_some_and(|value| jobs || !is_option(value))
+        {
             index += 1;
         }
     }
@@ -1760,8 +1769,14 @@ mod tests {
             "run --bin tool --features cli"
         );
         assert_eq!(
-            own("r -rp tool -j4 generate -C elsewhere"),
-            "r -rp tool -j4"
+            own("run -rp tool -j4 generate -C elsewhere"),
+            "run -rp tool -j4"
+        );
+        // A job count can be negative, and is still the option's value.
+        assert_eq!(own("run -j -1 generate --config app.toml"), "run -j -1");
+        assert_eq!(
+            own("run --jobs -1 -qj -2 generate --release"),
+            "run --jobs -1 -qj -2"
         );
         assert_eq!(
             own("+nightly --color always run --release - --help"),
@@ -1779,9 +1794,14 @@ mod tests {
         // An option not known to stand alone keeps what follows it with Cargo.
         let unknown = "run --new-switch generate --config app.toml";
         assert_eq!(own(unknown), unknown);
-        // Other commands read options after their positional arguments.
-        let test = "test filter --config app.toml";
-        assert_eq!(own(test), test);
+        // Other commands read options after their positional arguments, and
+        // an alias can make `r` one of them.
+        for other in [
+            "test filter --config app.toml",
+            "r filter --config app.toml",
+        ] {
+            assert_eq!(own(other), other);
+        }
         assert_eq!(own("build -- run generate"), "build");
     }
 
