@@ -969,11 +969,12 @@ fn flag_name(component: &str) -> String {
 ///
 /// Cargo derives a unit's `-C metadata`, its file-name suffix, its output
 /// directory, and the paths of the artifacts it reads from the hashes of the
-/// unit and its dependencies.
+/// unit and its dependencies. Only the `dependency` search path is Cargo's; a
+/// `native` one comes from a build script and is a change of its own.
 pub(crate) fn follows_unit_hash(component: &str) -> bool {
     [
         "argument --extern",
-        "argument --L",
+        "argument --Ldependency",
         "argument --C metadata",
         "argument --C extra-filename",
         "argument --codegen metadata",
@@ -2410,5 +2411,20 @@ mod tests {
         let pr = load_sessions(directory.path(), &pr).unwrap();
         assert_eq!(main[0].id, "100-1-a");
         assert_eq!(pr[0].id, "200-1-b");
+    }
+
+    #[test]
+    fn a_native_search_path_is_a_change_of_its_own() {
+        assert!(follows_unit_hash("argument --Ldependency"));
+        assert!(!follows_unit_hash("argument --Lnative"));
+        let previous = unit_diagnostic("u", "a", &[("argument --Lnative", "vendor/a")]);
+        let current = unit_diagnostic("u", "b", &[("argument --Lnative", "vendor/b")]);
+        assert_eq!(
+            diff_lines(&previous, &current),
+            [
+                "  key details changed since the last recording:",
+                "    - argument --Lnative",
+            ]
+        );
     }
 }

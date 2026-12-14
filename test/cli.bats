@@ -362,6 +362,9 @@ global_config_file() {
 
 @test "explain --last explains a feature change that skipped the lookup" {
   export MBX_LEARNED_INCREMENTAL=0
+  # CI compiles workspace members eagerly with shared incremental state,
+  # which skips the lookup for a reason other than a missing prediction.
+  export MBX_SHARED_INCREMENTAL=0
   cargo init --lib --vcs none featured-project
   cd featured-project
   printf '\n[features]\nextra = []\n' >>Cargo.toml
@@ -381,6 +384,9 @@ global_config_file() {
 
 @test "explain --against compares with session files copied from another store" {
   export MBX_LEARNED_INCREMENTAL=0
+  # CI compiles workspace members eagerly with shared incremental state,
+  # which skips the lookup for a reason other than a missing prediction.
+  export MBX_SHARED_INCREMENTAL=0
   cargo init --lib --vcs none ci-project
   cd ci-project
 

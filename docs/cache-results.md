@@ -314,11 +314,14 @@ The usual causes, roughly in the order they show up:
   Run [`mbx analyze`](/analyze) to group either outcome by cause, such as a
   changed toolchain or changed compiler arguments. Run `mbx explain --last` to
   replay the most recent recorded build. For each crate that missed, and each
-  crate that was not looked up but has an earlier recording, it names the
-  build it compares with and lists the key details and inputs that changed
+  crate that was not looked up because no prediction named its key but has an
+  earlier recording, it names the build it compares with and lists the key details and inputs that changed
   since that build's recording of the same compilation. It uses this
   checkout's most recent earlier recording, or, when this checkout has none,
-  the most recent one from another checkout of the same project. To choose the
+  the most recent one from another checkout of the same project. A crate that
+  skipped the lookup for another reason, such as
+  [incremental state](/incremental) it keeps or shares, is left out; `mbx
+  analyze` accounts for those. To choose the
   build yourself, such as the one CI recorded for your default branch, see
   [Compare with another build](#compare-builds).
   [Session history](/tui#recording) stores hashes, not source contents or
@@ -387,8 +390,11 @@ else changed, it says only Cargo's hash moved: the profile, features,
 value itself out of the key.
 
 Session files name the workspace path, the Cargo commands, and the crates,
-with hashes of their key details and inputs. They hold no source contents or
-environment values. To compare a pull request with your default branch in
+with hashes of their key details and inputs. mbx writes no source contents or
+environment values into them, but each command is recorded as it was run, so
+an argument that holds a secret, such as a token a shell expanded into the
+command line, is saved with it. Check the recorded commands before you share
+session files outside the machine or job that wrote them. To compare a pull request with your default branch in
 GitHub Actions, see
 [Explain misses against the default branch](/github-action#explain-misses).
 

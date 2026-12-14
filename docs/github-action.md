@@ -74,11 +74,11 @@ steps:
     id: baseline
     if: github.event_name == 'pull_request'
     with:
-      path: ${{ runner.temp }}/mbx-baseline
+      path: ${{ runner.temp }}/mbx-sessions
       key: mbx-sessions-${{ runner.os }}-${{ github.run_id }}
       restore-keys: mbx-sessions-${{ runner.os }}-
   - run: mbx test --workspace
-  - run: mbx explain --last --against "$RUNNER_TEMP/mbx-baseline"
+  - run: mbx explain --last --against "$RUNNER_TEMP/mbx-sessions"
     if: always() && steps.baseline.outputs.cache-matched-key != ''
   - run: cp -R "$(mbx cache dir)/sessions/v1" "$RUNNER_TEMP/mbx-sessions"
     if: github.ref == 'refs/heads/main'
@@ -90,12 +90,15 @@ steps:
       key: mbx-sessions-${{ runner.os }}-${{ github.sha }}
 ```
 
-Pull requests can restore cache entries saved on the default branch. The
-restore key matches no saved entry, so the prefix picks the newest one, and the
+Pull requests can restore cache entries saved on the default branch. A cache
+entry matches only a step that lists the same path, so both steps use
+`mbx-sessions`. The restore key matches no saved entry, so the prefix picks the
+newest one, and the
 explain step compares each crate with what the newest saved push to `main`
 recorded for it: a changed toolchain, flag, feature, environment variable,
-source file, or dependency artifact. The step only reads; it never fails the
-job for a miss. Each commit saves under its own key. Rerunning a job for a
+source file, or dependency artifact. Workspace crates that CI compiles with
+[shared incremental state](/incremental) skip the lookup by design and are not
+listed. The step only reads; it never fails the job for a miss. Each commit saves under its own key. Rerunning a job for a
 commit that already saved leaves that entry alone, and `continue-on-error`
 keeps the refused save from failing the rerun. An older commit's rerun saves
 only when its first run did not, which is the one way it can become the newest
