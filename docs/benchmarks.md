@@ -67,25 +67,25 @@ saved cache. The time shown is the cache step, `cargo fetch`, and the build.
 <BenchmarkResults :results="ci.hk" prefix="hk-" ci />
 
 hk is a short build, and mbx and rust-cache finish within a few seconds of
-each other. With no change, five jobs do not separate them. On the next
-commit mbx leads by about 5 s, which is more than either tool varied. They
-spend the time differently.
+each other. mbx's median is lower in both cases, by about 7 s with no change
+and 5 s after the commit, but its own jobs varied by more than that, so
+neither card names a winner. The two tools spend the time differently.
 
 - hk's build script watches a file the repository does not contain, so Cargo
   runs the script again and compiles hk's own crate in every job, under every
   tool.
 - rust-cache leaves workspace crates out of what it saves, so that compile
-  starts from nothing and its builds take about 12 s.
-- mbx's cache carries the crate's incremental state, and its builds take 4 to
+  starts from nothing and its builds take 9 to 13 s.
+- mbx's cache carries the crate's incremental state, and its builds take 3 to
   5 s. Its cache entry is the largest of the three, and its cache step the
-  longest.
-- kache answered 923 or 924 of 926 compiler calls from its cache in eight of
-  its ten jobs. The calls it missed are two build-script runs, which
+  longest: 6 to 15 s, against 5 to 10 s for rust-cache.
+- kache answered all but two or three of its compiler calls from its cache in
+  eight of its ten jobs. The calls it missed are build-script runs, which
   [an earlier measurement](https://github.com/jdx/mr-boxington/pull/1086)
   of the same commits traced to `libgit2-sys` and `aws-lc-sys` compiling
   their C code again, and after the commit hk's own crate. Its report puts
-  those misses at 30 to 44 s of compile work and its own overhead on the hits
-  at 22 to 29 s per job. In the other two jobs it answered 351 of 926, which
+  those misses at 22 to 39 s of compile work and its own overhead on the hits
+  at 22 to 40 s per job. In the other two jobs it answered 351 of 926, which
   [kache's low-hit jobs](#kache-low-hit-jobs) describes.
 
 ### aube {#ci-aube}
@@ -95,26 +95,19 @@ spend the time differently.
 aube is a 15-crate workspace, and what each tool does with those crates
 decides its row.
 
-- rust-cache restores the dependencies in 9 to 16 s and Cargo then compiles
-  all 15 workspace crates in every job, which takes 32 to 44 s whether or not
+- rust-cache restores the dependencies in 8 to 14 s and Cargo then compiles
+  all 15 workspace crates in every job, which takes 31 to 48 s whether or not
   anything changed.
 - mbx restores the workspace crates too. With no change Cargo compiles nothing
-  and the build takes under a second, so the row is almost entirely the cache
-  step: 19 to 33 s for an entry more than twice the size of rust-cache's.
-  After the commit it compiles the four crates the change reaches, in 11 to
-  17 s.
-- mbx's widest range is that cache step. One next-commit job spent 46 s in
-  it, against 14 to 26 s in the other four, and that job is why the
-  next-commit card names no winner.
-- kache answered 951 of 964 compiler calls from its cache in seven of its ten
+  and the build takes under half a second, so the row is almost entirely the
+  cache step: 10 to 27 s for an entry more than twice the size of
+  rust-cache's. After the commit it compiles the four crates the change
+  reaches, in 13 to 18 s, and its cache step takes 19 to 28 s.
+- kache answered 951 of 964 compiler calls from its cache in nine of its ten
   jobs. Its report puts the calls it missed, build scripts and the `aube`
-  binary crate among them, at 48 s to about a minute of compile work in six
-  of those jobs and about two minutes in the seventh. The other three jobs
-  answered 567 of 964. All three were no-change jobs, so that row's median is
-  one of [kache's low-hit jobs](#kache-low-hit-jobs).
-- One rust-cache next-commit job landed on an older runner image than the job
-  that saved its cache. It restored nothing and compiled all 436 packages in
-  122 s. The image rule below leaves it out, as it would for any row.
+  binary crate among them, at 43 s to about a minute of compile work. The
+  tenth job, after the commit, answered 567 of 964, one of
+  [kache's low-hit jobs](#kache-low-hit-jobs).
 
 ### mise {#ci-mise}
 
@@ -124,52 +117,55 @@ decides its row.
 packages, and its own crate is the longest compile in the build. The next
 commit changes one file in that crate.
 
-- rust-cache restores the dependencies in 18 to 48 s, and Cargo compiles the
-  21 workspace packages in every job, which takes 183 to 270 s.
+- rust-cache restores the dependencies in 18 to 40 s, and Cargo compiles the
+  21 workspace packages in every job, which takes 168 to 282 s.
 - mbx restores the workspace packages and mise's incremental state. With no
   change Cargo compiles nothing, the build takes about a second, and the row
-  is the 38 to 49 s cache step. After the commit Cargo compiles mise itself,
-  in 23 to 36 s.
-- kache answered all but 13 of about 1,678 compiler calls from its cache in
-  nine of its ten jobs. The calls it missed include mise's library and binary
-  in every job, changed or not, which its report puts at about two minutes
-  and about one minute of compiling. The report records no cause for 12 of
-  the 13. Its overhead on the hits, summed over the calls, ran from under a
-  minute to about five minutes per job. The tenth job answered 1,270 of
-  1,678, another of [kache's low-hit jobs](#kache-low-hit-jobs).
-- One kache next-commit job spent 289 s in its cache step, against 40 to 82 s
-  in the other four. It is counted, and it is the top of that row's range.
-- mbx pays for its restores elsewhere. Its entry is 3.0 GB, against 1.3 GB
+  is the 24 to 39 s cache step. After the commit Cargo compiles mise itself,
+  in 20 to 33 s, after a cache step of 36 to 52 s.
+- kache answered 1,665 of 1,678 compiler calls from its cache in three of its
+  ten jobs. The calls it missed include mise's library and binary in every
+  job, changed or not, which its report puts at about two minutes and under a
+  minute of compiling. The other seven jobs answered 1,270 of 1,678, so this
+  card's kache medians are [low-hit jobs](#kache-low-hit-jobs).
+- mbx pays for its restores elsewhere. Its entry is 3.1 GB, against 1.3 GB
   for rust-cache and 1.6 GB for kache, and its first build, with nothing to
-  restore, took 608 s against 518 s and 429 s. Those are one job each on
-  different hardware, where the uncached Cargo builds alone ranged from 380
-  to 492 s.
+  restore, took 507 s against 428 s and 407 s. Those are one job each on
+  different hardware, timed like every row (restore, `cargo fetch`, and
+  build), and plain Cargo's ten jobs with no cache, timed the same way,
+  ranged from 384 to 579 s.
 
 ### kache's low-hit jobs {#kache-low-hit-jobs}
 
-Six of kache's 30 jobs answered far fewer compiler calls from its cache than
-the rest: two on hk, three on aube, and one on mise. All six landed on a
-GitHub runner hosted on AWS. The job that saved kache's cache ran on one
-hosted on Azure, as did the other 24, and every kache job that landed on AWS
-did this.
+Ten of kache's 30 jobs answered far fewer compiler calls from its cache than
+the rest: two on hk, one on aube, and seven on mise. Each of them ran on a
+different cloud from the job that saved kache's cache. On hk and aube that
+job ran on a GitHub runner hosted on Azure, and the low-hit jobs are the
+ones that landed on AWS (an Intel Xeon 6975P-C with its root disk on
+`/dev/mapper/cow-root`). On mise the saving job landed on AWS, and the
+low-hit jobs are the seven that ran on Azure. Every kache job that ran on the
+other cloud did this, and no job on the same cloud did.
 
 kache's report for those jobs lists C files of `aws-lc-sys`, and on hk of
 `libgit2-sys`, among its misses. In the other jobs they are hits, and the
 Rust compiles hit on both clouds. A probe of 24 runners on the same image
 found the same C compiler binary, packages, preprocessed system headers, and
 resolved compiler flags on both clouds, so which part of kache's key differs
-is unknown. rust-cache and mbx jobs that landed on AWS behaved as elsewhere.
+is unknown. rust-cache and mbx jobs that changed cloud behaved as elsewhere.
 
-The six jobs are counted, and they were not slower than the rest. Each
-affected card says what kache's median is without them: 52.0 s either way on
-hk with no change, 75.7 s over two jobs against 82.7 s on aube with no
-change, and 370.2 s against 327.3 s on mise's next commit.
+The ten jobs are counted. Nine of them took longer than every job that hit
+normally on the same card; the tenth, on aube's next commit, took 79.5 s
+against 67.9 to 90.6 s for the other four. Each affected card says what
+kache's median is without them: 35.8 s over three jobs against
+49.4 s on hk with no change, 74.4 s against 77.3 s on aube's next commit, and
+on mise 240.2 s over one job against 287.2 s with no change and 233.9 s over
+two jobs against 294.1 s after the commit.
 
 ### Saving the cache {#ci-saving}
 
 Saving is not part of the time shown. In the one job per tool that saved, the
-save step took about 7 s for rust-cache, 13 s for kache, and 7 s for mbx on
-hk; 6 s, 14 s, and 56 s on aube; and 22 s, 24 s, and 72 s on mise.
+save step took about 8 s for rust-cache, 5 s for kache, and 11 s for mbx on
+hk; 8 s, 13 s, and 23 s on aube; and 19 s, 21 s, and 90 s on mise.
 
 ## Read the results {#reading-the-cards}
 
