@@ -167,6 +167,12 @@ Saving is not part of the time shown. In the one job per tool that saved, the
 save step took about 8 s for rust-cache, 5 s for kache, and 11 s for mbx on
 hk; 8 s, 13 s, and 23 s on aube; and 19 s, 21 s, and 90 s on mise.
 
+Each of these is a single job, and the runner it lands on can move it more
+than the tools differ. A later run saved the same mise tree with the same mbx
+save code in 51 s on another runner type, against the 90 s above. Archiving
+and uploading the cache, which is most of the step, accounted for 32 s of that
+difference.
+
 ## Read the results {#reading-the-cards}
 
 Each scenario has three independent trials per tool. A trial starts with a
