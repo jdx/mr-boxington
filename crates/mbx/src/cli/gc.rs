@@ -1923,8 +1923,19 @@ impl FreeSpace {
 
 /// A target root as the free-space record names it: a digest, for its fixed
 /// width.
+///
+/// Of the absolute path, because the processes that read and write the record
+/// spell one root differently. A build and `mbx gc` hold `target.root` as
+/// configuration resolved it, relative when the cache directory is; a compiler
+/// shim is handed the absolute form, and a detached collector is started with
+/// an absolute cache directory. They all resolve it against the directory the
+/// build or `mbx gc` was started in, so the absolute form is the same for
+/// each. Spellings that still differ, such as one through a symbolic link,
+/// name two roots and compare the cache disk alone.
 fn root_name(target_root: &Path) -> String {
-    mbx_cache_core::CacheDigest::blake3(target_root.to_string_lossy().as_bytes()).hash
+    let absolute = std::path::absolute(target_root);
+    let root = absolute.as_deref().unwrap_or(target_root);
+    mbx_cache_core::CacheDigest::blake3(root.to_string_lossy().as_bytes()).hash
 }
 
 /// Record what the cache's disks have free as a collection finishes.

@@ -526,6 +526,27 @@ fn a_target_disk_is_compared_only_with_a_record_of_the_same_target_root() {
 }
 
 #[test]
+fn a_target_root_is_the_same_root_however_a_process_spells_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let recorded = FreeSpace {
+        cache: Some(500),
+        targets: Some(900),
+    };
+    // As `mbx gc` or the end of a build holds it under a relative cache
+    // directory, and as a compiler shim and the detached collector do.
+    let relative = Path::new("mbx-test-cache/targets");
+    let absolute = std::path::absolute(relative).unwrap();
+    assert_ne!(relative, absolute);
+
+    recorded.record(store, relative).unwrap();
+    assert_eq!(FreeSpace::recorded(store, &absolute), Some(recorded));
+
+    recorded.record(store, &absolute).unwrap();
+    assert_eq!(FreeSpace::recorded(store, relative), Some(recorded));
+}
+
+#[test]
 fn a_target_root_that_cannot_be_compared_is_not_measured_as_a_second_disk() {
     let directory = tempfile::tempdir().unwrap();
     let mut config = super::cargo_tests::managed_target_config(directory.path());
