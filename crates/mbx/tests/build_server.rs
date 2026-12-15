@@ -411,6 +411,50 @@ fn a_server_that_never_answers_is_given_up_on_and_the_build_succeeds() {
 }
 
 #[test]
+fn a_server_that_answers_slowly_is_used_once_and_then_left_alone() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let application = fixture(&root);
+    let server = server_command(&root);
+    // A server with so much to do that it takes four seconds to answer.
+    let build = mbx(&root, &application, &format!("sleep 4; {server}"))
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert!(build.status.success(), "{stderr}");
+    assert_eq!(
+        stderr.matches("seconds to answer; not asking it").count(),
+        1,
+        "{stderr}"
+    );
+    // It accepted, so the compilation it had made room for ran there.
+    let remote = |records: &[serde_json::Value]| {
+        records
+            .iter()
+            .filter(|record| record["crate_name"] == "served" && record["outcome"] == "remote")
+            .count()
+    };
+    assert_eq!(remote(&sent(&root)), 1, "{:?}", sent(&root));
+    // The same dependency compiled another way, so that it is compiled
+    // again, with a server that would now answer at once. It is not asked:
+    // the next compilation does not pay for finding out again.
+    let again = mbx(&root, &application, &server)
+        .env("RUSTFLAGS", "--cfg again")
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(again.status.success(), "{stderr}");
+    assert!(!stderr.contains("seconds to answer"), "{stderr}");
+    assert_eq!(sent(&root).len(), 1, "{:?}", sent(&root));
+}
+
+#[test]
 fn a_compilation_offered_first_waits_for_the_ssh_connection_being_opened() {
     if !sandbox_works() {
         eprintln!("skipped: bubblewrap cannot create a sandbox here");

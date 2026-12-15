@@ -28,6 +28,14 @@ const STATE_DIR: &str = "build-server/client";
 const BUSY_FOR: Duration = Duration::from_millis(500);
 /// How long a server that could not be reached is left alone.
 const DOWN_FOR: Duration = Duration::from_secs(60);
+/// An answer that took longer than this came from a server with too much to
+/// do, whatever the answer was. A compilation is not asking for a slot here
+/// while it asks there, so each such answer is that long lost. An idle server
+/// answers in tens of milliseconds; asked from a machine at a load of a
+/// hundred, the slowest of a thousand answers took 2.6 seconds.
+pub(super) const SLOW_ANSWER: Duration = Duration::from_secs(3);
+/// How long a server that answered that slowly is left alone.
+const SLOW_FOR: Duration = Duration::from_secs(60);
 /// How long an SSH connection is given to come up before another is started.
 /// Nothing waits for it meanwhile, so this only has to outlast a slow sign-in.
 const CONNECTING_FOR: Duration = Duration::from_secs(30);
@@ -193,12 +201,16 @@ impl Candidate {
                     .map(|mut connection| Ok((connection.propose(&self.offer)?, connection)))
                     .transpose()
             });
+            let took = asked.elapsed();
             match answer {
                 // The SSH connection to share is still being made. Nothing
                 // waits for it: this compilation is offered again later if it
                 // is still queued here.
                 Ok(None) => connecting = true,
                 Ok(Some((Answer::Accepted, connection))) => {
+                    // What it accepted it has made room for, so this one
+                    // still runs there.
+                    answered_in(&self.state, server, took);
                     let accepted = Accepted {
                         server: server.clone(),
                         connection,
@@ -206,12 +218,13 @@ impl Candidate {
                         offer: self.offer.clone(),
                         state: self.state.clone(),
                         waited,
-                        asking: asked.elapsed(),
+                        asking: took,
                     };
                     return (Some(accepted), connecting);
                 }
                 Ok(Some((Answer::Busy, _))) => {
                     set_hint(&general, BUSY_FOR, "busy");
+                    answered_in(&self.state, server, took);
                 }
                 Ok(Some((Answer::Refused(reason), _))) => {
                     if set_hint(&compiler, REFUSED_FOR, &reason) {
@@ -219,6 +232,7 @@ impl Candidate {
                             "build server {server} cannot compile for this build: {reason}"
                         ));
                     }
+                    answered_in(&self.state, server, took);
                 }
                 Err(error) => {
                     set_hint(&general, DOWN_FOR, "unreachable");
@@ -269,6 +283,30 @@ fn control_socket(state: &Path, name: &str) -> PathBuf {
         // compilation runs here.
         _ => preferred,
     }
+}
+
+/// Note how long `server` took to answer an offer. One that took too long is
+/// left alone for a while by every build on this machine, and reported at
+/// most as often as an unreachable one. Returns whether it was too long.
+pub(super) fn answered_in(state: &Path, server: &str, took: Duration) -> bool {
+    if took < SLOW_ANSWER {
+        return false;
+    }
+    let slug = server_slug(server);
+    let hints = state.join("hints");
+    set_hint(&hints.join(&slug), SLOW_FOR, "slow");
+    if set_hint(
+        &hints.join(format!("{slug}-slow-warned")),
+        WARNING_INTERVAL,
+        "",
+    ) {
+        crate::session::report_shim_warning(&format!(
+            "build server {server} took {:.1} seconds to answer; not asking it for {} seconds",
+            took.as_secs_f64(),
+            SLOW_FOR.as_secs()
+        ));
+    }
+    true
 }
 
 /// Whether the SSH connection a session would share is there to use.
@@ -1720,7 +1758,7 @@ fn reads_nothing_withheld(dep_info: &Path, withheld: &BTreeSet<String>) -> Resul
 }
 
 /// Whether a note left at `path` still applies.
-fn hint_active(path: &Path) -> bool {
+pub(super) fn hint_active(path: &Path) -> bool {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| text.split_whitespace().next()?.parse::<u128>().ok())

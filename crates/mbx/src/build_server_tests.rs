@@ -592,6 +592,26 @@ fn work_that_ends_at_once_is_not_held_up_by_its_heartbeat() {
     assert!(sent.is_empty());
 }
 
+#[test]
+fn a_server_that_answers_slowly_is_left_alone_and_a_quick_one_is_not() {
+    let state = tempfile::tempdir().unwrap();
+    let note = state.path().join("hints").join(server_slug("buildbox"));
+    let quick = client::SLOW_ANSWER - std::time::Duration::from_millis(1);
+    assert!(!client::answered_in(state.path(), "buildbox", quick));
+    assert!(!client::hint_active(&note));
+    assert!(client::answered_in(
+        state.path(),
+        "buildbox",
+        client::SLOW_ANSWER
+    ));
+    // The note every build on this machine reads before it asks.
+    assert!(client::hint_active(&note));
+    assert!(std::fs::read_to_string(&note).unwrap().ends_with(" slow"));
+    // Another server is not held to this one's account.
+    let other = state.path().join("hints").join(server_slug("otherbox"));
+    assert!(!client::hint_active(&other));
+}
+
 /// A stand-in for `ssh` that notes each time it is run and then does `then`,
 /// with where sessions would share a connection and the note about it.
 #[cfg(unix)]

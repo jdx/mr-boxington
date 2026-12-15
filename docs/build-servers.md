@@ -99,6 +99,16 @@ it has ten seconds to answer an offer, and after accepting one it may go
 thirty seconds without sending anything. A server that is still receiving
 files, setting up or compiling says so every few seconds.
 
+A server with too much to do is left alone as well. A compilation is not in
+line for a slot on the building machine while it asks a server, so a server
+that takes more than three seconds to answer an offer is not asked again for
+a minute by any build on that machine. The compilation it accepted still
+runs there. mbx says so at most once every ten minutes:
+
+```text
+build server buildbox took 4.8 seconds to answer; not asking it for 60 seconds
+```
+
 The same holds the other way. A server gives up the slot it holds for a
 building machine that sends nothing for a minute before the compiler starts,
 or that takes nothing the server sends for a minute at any time. It stops the
