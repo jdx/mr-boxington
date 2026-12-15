@@ -247,15 +247,14 @@ pub(super) fn run(
         Ok(outcome) => outcome,
         Err(error) => {
             let mut freed_bytes = incremental.removed_bytes + generated.removed_bytes;
+            let mut target_lines = Vec::new();
             match pruned {
                 Ok(pruned) => {
                     // Credit what the targets gave back even though the store
                     // sweep failed: those bytes are gone from the disk either way.
                     freed_bytes = freed_bytes.saturating_add(pruned.freed_bytes());
                     if !json {
-                        for line in target_removals(&pruned, dry_run) {
-                            println!("{line}");
-                        }
+                        target_lines = target_removals(&pruned, dry_run);
                     }
                 }
                 Err(prune_error) => {
@@ -276,7 +275,15 @@ pub(super) fn run(
                 .saturating_add(stale_bytes);
             freed_bytes = freed_bytes.saturating_add(low_disk.freed_target_bytes);
             record_collection(&store, low_store_bytes, freed_bytes, dry_run);
+            if !dry_run {
+                // Before the report, as below: printing to a closed pipe ends
+                // the run, and the targets and private state are already gone.
+                record_free_space(config);
+            }
             if !json {
+                for line in target_lines {
+                    println!("{line}");
+                }
                 print_incremental_removals(&incremental, dry_run);
                 print_generated_removals(&generated, dry_run);
                 for line in low_disk.lines {
@@ -285,7 +292,6 @@ pub(super) fn run(
             }
             if !dry_run {
                 warn_if_still_low(config, retention);
-                record_free_space(config);
             }
             return Err(error);
         }
