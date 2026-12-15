@@ -215,9 +215,22 @@ Over budget, mbx collects inactive incremental units least recently used first, 
 - **Default:** `1h`
 - **Set with:** `MBX_GC_INTERVAL`
 
-Minimum interval between automatic sweeps while the disks have room.
+Minimum interval between automatic sweeps while the disks have room and the cache has not grown past `gc.max_growth_size`.
 
-While a disk is short of `gc.min_free_size`, the interval is capped at five minutes, so sweeps can run that often even when this is longer.
+While a disk is short of `gc.min_free_size`, or has lost more than `gc.max_growth_size` of free space since the last collection, the interval is capped at five minutes, so sweeps can run that often even when this is longer.
+
+### `gc.max_growth_size`
+
+- **Type:** `option<string>`
+- **Optional:** true
+- **Default:** 10% of `gc.max_size`, at least 5 GiB
+- **Set with:** `MBX_GC_MAX_GROWTH_SIZE`
+
+Free space the disks that hold the cache directory and managed targets may lose after a collection before the next automatic sweep is brought forward, or `"none"`.
+
+Several builds at once can grow the cache far past its budgets inside one `gc.interval`. Each automatic sweep and each `mbx gc` records how much space those disks have free when it finishes. Once they have this much less, the wait for the next automatic sweep is capped at five minutes, the same as below `gc.min_free_size`, and a compilation that misses the cache can start it before its build ends. That sweep collects to the usual budgets and no further.
+
+The measure is free space, not the cache's own size: it counts managed targets, incremental state, and the action store alike, but also anything else written to those disks, and it misses growth that only refills space freed since the last collection. Outputs that share their bytes with the store by hard link or clone take no space and are not counted. `"none"` leaves sweeps to `gc.interval` and `gc.min_free_size`.
 
 ### `gc.max_size`
 

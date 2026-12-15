@@ -311,6 +311,7 @@ max_total_size = "50GiB" # optional combined budget
 min_free_size = "20GiB"  # default: 10% of each disk
 store_reserve_size = "2GiB" # default; copies that would leave less free are not stored
 interval = "1h"
+max_growth_size = "5GiB" # default: 10% of gc.max_size, at least 5 GiB; free space lost before a sweep comes early
 
 [target]
 views = true

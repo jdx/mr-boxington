@@ -1,7 +1,7 @@
 //! Build-session lifecycle: the cache agent, its transport, and the rustc shim
 //! that cargo invokes through `RUSTC_WRAPPER`.
 
-use crate::config::{Config, MinFree};
+use crate::config::{Config, MinFree, SweepTriggers};
 use crate::events::{ActionDetail, ActionOutcome, EventWriter};
 use crate::util::duration_ns;
 use eyre::Result;
@@ -126,6 +126,8 @@ pub(crate) const BASELINE_INCREMENTAL_ENV: &str = "MBX_SESSION_BASELINE_INCREMEN
 pub(crate) const COMPILER_WARM_REQUEST_ENV: &str = "MBX_COMPILER_WARM_REQUEST";
 pub(crate) const GC_AUTO_ENV: &str = "MBX_SESSION_GC_AUTO";
 pub(crate) const GC_MIN_FREE_ENV: &str = "MBX_SESSION_GC_MIN_FREE";
+/// The resolved `gc.max_growth_size` in bytes; empty when it is off.
+pub(crate) const GC_MAX_GROWTH_ENV: &str = "MBX_SESSION_GC_MAX_GROWTH";
 pub(crate) const GC_CACHE_DIR_ENV: &str = "MBX_SESSION_GC_CACHE_DIR";
 pub(crate) const GC_TARGET_ROOT_ENV: &str = "MBX_SESSION_GC_TARGET_ROOT";
 pub(crate) const GC_EXECUTABLE_ENV: &str = "MBX_SESSION_GC_EXECUTABLE";
@@ -153,11 +155,16 @@ static SHIM_STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
 /// Encode only the resolved retention input the compiler shim needs. The
 /// share form is resolved against the disk being checked, so it cannot be
 /// turned into one byte value while the Cargo session is starting.
-fn session_gc_environment(config: &Config, min_free: Option<MinFree>) -> Vec<(String, String)> {
-    let min_free = min_free.map_or_else(String::new, |min_free| match min_free {
-        MinFree::ShareOfDisk => "share".into(),
-        MinFree::Bytes(bytes) => bytes.to_string(),
-    });
+fn session_gc_environment(config: &Config, triggers: SweepTriggers) -> Vec<(String, String)> {
+    let min_free = triggers
+        .min_free
+        .map_or_else(String::new, |min_free| match min_free {
+            MinFree::ShareOfDisk => "share".into(),
+            MinFree::Bytes(bytes) => bytes.to_string(),
+        });
+    let max_growth = triggers
+        .max_growth_bytes
+        .map_or_else(String::new, |bytes| bytes.to_string());
     // The shim runs from the crate it is compiling, so a relative cache path
     // would probe that crate's disk and could start a collector for a stray
     // cache there. Keep this session-only path separate from MBX_CACHE_DIR so
@@ -176,6 +183,7 @@ fn session_gc_environment(config: &Config, min_free: Option<MinFree>) -> Vec<(St
     vec![
         (GC_AUTO_ENV.into(), u8::from(config.gc.auto).to_string()),
         (GC_MIN_FREE_ENV.into(), min_free),
+        (GC_MAX_GROWTH_ENV.into(), max_growth),
         (GC_CACHE_DIR_ENV.into(), absolute(&config.cache_dir)),
         (GC_TARGET_ROOT_ENV.into(), absolute(&config.target.root)),
         (GC_EXECUTABLE_ENV.into(), executable),
@@ -190,21 +198,25 @@ pub(crate) fn create_session_dir() -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new().prefix("mbx-session-").tempdir()
 }
 
-/// Resolve the session-only low-disk setting without consulting configuration.
-/// A missing or malformed value deliberately disables the shim hook.
-pub(crate) fn low_disk_min_free() -> Option<MinFree> {
-    low_disk_min_free_from_environment(
+/// Resolve the session-only sweep settings without consulting configuration.
+/// A missing or malformed value turns its own check off, and the shim hook
+/// with it once neither is left.
+pub(crate) fn session_sweep_triggers() -> Option<SweepTriggers> {
+    sweep_triggers_from_environment(
         std::env::var(GC_AUTO_ENV).ok().as_deref(),
         std::env::var(GC_MIN_FREE_ENV).ok().as_deref(),
+        std::env::var(GC_MAX_GROWTH_ENV).ok().as_deref(),
     )
 }
 
-/// Check the session's resolved cache disk after a real compiler invocation.
+/// Check the session's resolved cache disk after a real compiler invocation:
+/// for less free space than `gc.min_free_size`, and for more lost since the
+/// last collection than `gc.max_growth_size`.
 ///
 /// Persistent wrappers leave the session-only settings absent or empty, so
 /// they never load configuration just to decide whether to probe the disk.
-pub(crate) fn check_low_disk_after_compile() {
-    let Some(min_free) = low_disk_min_free() else {
+pub(crate) fn check_disk_after_compile() {
+    let Some(triggers) = session_sweep_triggers() else {
         return;
     };
     let session_path = |name: &str| std::env::var_os(name).filter(|path| !path.is_empty());
@@ -218,7 +230,7 @@ pub(crate) fn check_low_disk_after_compile() {
     let mut config = match Config::load() {
         Ok(config) => config,
         Err(error) => {
-            log::debug!("the low-disk sweep check could not load configuration: {error:#}");
+            log::debug!("the sweep check could not load configuration: {error:#}");
             return;
         }
     };
@@ -226,21 +238,29 @@ pub(crate) fn check_low_disk_after_compile() {
     // here would name that crate's disk instead of the session's.
     config.cache_dir = cache_dir.into();
     config.target.root = target_root.into();
-    crate::cli::schedule_low_disk_sweep(&config, min_free, &crate::util::disk_space, &|config| {
-        crate::cli::spawn_collector_from(Path::new(&executable), config)
-    });
+    crate::cli::schedule_sweep_after_compile(
+        &config,
+        triggers,
+        &crate::util::disk_space,
+        &|config| crate::cli::spawn_collector_from(Path::new(&executable), config),
+    );
 }
 
-fn low_disk_min_free_from_environment(
+fn sweep_triggers_from_environment(
     auto: Option<&str>,
     min_free: Option<&str>,
-) -> Option<MinFree> {
+    max_growth: Option<&str>,
+) -> Option<SweepTriggers> {
     (auto == Some("1")).then_some(())?;
-    match min_free? {
-        "share" => Some(MinFree::ShareOfDisk),
-        value if !value.is_empty() => value.parse().ok().map(MinFree::Bytes),
-        _ => None,
-    }
+    let triggers = SweepTriggers {
+        min_free: match min_free {
+            Some("share") => Some(MinFree::ShareOfDisk),
+            Some(value) => value.parse().ok().map(MinFree::Bytes),
+            None => None,
+        },
+        max_growth_bytes: max_growth.and_then(|value| value.parse().ok()),
+    };
+    (triggers != SweepTriggers::default()).then_some(triggers)
 }
 
 /// A cache session: the agent, its listener, and the shim cargo will invoke.
@@ -328,7 +348,14 @@ impl CacheSession {
         config: &Config,
         events_max_size: Option<u64>,
     ) -> Result<Self> {
-        Self::start_with_jobs(session_dir, config, None, events_max_size, None).await
+        Self::start_with_jobs(
+            session_dir,
+            config,
+            None,
+            events_max_size,
+            SweepTriggers::default(),
+        )
+        .await
     }
 
     /// Start a session with the resolved automatic-collection policy.
@@ -336,9 +363,9 @@ impl CacheSession {
         session_dir: &Path,
         config: &Config,
         events_max_size: Option<u64>,
-        min_free: Option<MinFree>,
+        sweep_triggers: SweepTriggers,
     ) -> Result<Self> {
-        Self::start_with_jobs(session_dir, config, None, events_max_size, min_free).await
+        Self::start_with_jobs(session_dir, config, None, events_max_size, sweep_triggers).await
     }
 
     /// Start a session whose Cargo jobserver limits compiler concurrency.
@@ -350,7 +377,7 @@ impl CacheSession {
         config: &Config,
         cargo_jobs: Option<u64>,
         events_max_size: Option<u64>,
-        min_free: Option<MinFree>,
+        sweep_triggers: SweepTriggers,
     ) -> Result<Self> {
         let session_shims = install_session_shims(session_dir, &config.shims_dir)?;
         let (shim, rustdoc_shim) = (session_shims.rustc, session_shims.rustdoc);
@@ -437,7 +464,7 @@ impl CacheSession {
             agent,
             events,
             scheduler_env: crate::scheduler::session_environment_with_jobs(config, cargo_jobs),
-            gc_env: session_gc_environment(config, min_free),
+            gc_env: session_gc_environment(config, sweep_triggers),
             store,
             incremental_root: config.cache_dir.join("incremental"),
             out_dir_root: config.cache_dir.join(crate::out_dir::ROOT),

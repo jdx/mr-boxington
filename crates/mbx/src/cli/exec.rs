@@ -67,7 +67,7 @@ pub(super) fn run(config: &Config, settings: &CliSettings, args: &ExecArgs) -> R
             session_dir.path(),
             config,
             settings.events_max_size,
-            settings.retention.min_free,
+            settings.retention.sweep_triggers(),
         )
         .await?;
         let mut environment = inherited_environment(|name| std::env::var(name).ok(), &working_dir);
