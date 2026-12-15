@@ -6934,7 +6934,11 @@ fn a_disk_that_lost_more_than_the_growth_limit_is_swept_before_the_interval() {
         .unwrap()
         .set_modified(swept)
         .unwrap();
-    std::fs::write(&record, format!("{:>20} {:>20}\n", u64::MAX, "-")).unwrap();
+    std::fs::write(
+        &record,
+        format!("{:>20} {:>20} {:>64}\n", u64::MAX, "-", "-"),
+    )
+    .unwrap();
 
     build_with(
         project.path(),

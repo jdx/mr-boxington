@@ -326,31 +326,30 @@ pub(crate) fn disk_space(path: &Path) -> Option<DiskSpace> {
 /// Whether `a` and `b`, or their nearest existing ancestors, are on the same
 /// filesystem. `false` when either cannot be examined.
 pub(crate) fn same_disk(a: &Path, b: &Path) -> bool {
-    let existing = |path: &Path| {
-        path.ancestors()
-            .find(|ancestor| ancestor.exists())
-            .map(Path::to_path_buf)
-    };
-    let (Some(a), Some(b)) = (existing(a), existing(b)) else {
-        return false;
-    };
-    same_disk_at(&a, &b)
+    same_disk_if_known(a, b).unwrap_or(false)
+}
+
+/// [`same_disk`], with `None` when either path cannot be examined, for a
+/// caller that must not take two paths it could not compare for two disks.
+pub(crate) fn same_disk_if_known(a: &Path, b: &Path) -> Option<bool> {
+    fn existing(path: &Path) -> Option<&Path> {
+        path.ancestors().find(|ancestor| ancestor.exists())
+    }
+    same_disk_at(existing(a)?, existing(b)?)
 }
 
 #[cfg(unix)]
-fn same_disk_at(a: &Path, b: &Path) -> bool {
+fn same_disk_at(a: &Path, b: &Path) -> Option<bool> {
     use std::os::unix::fs::MetadataExt as _;
 
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev(),
-        _ => false,
-    }
+    let device = |path: &Path| std::fs::metadata(path).ok().map(|metadata| metadata.dev());
+    Some(device(a)? == device(b)?)
 }
 
 /// By drive or share: a volume mounted into a folder shares the drive letter
 /// of its parent and reads as the same disk, which only costs a warning.
 #[cfg(windows)]
-fn same_disk_at(a: &Path, b: &Path) -> bool {
+fn same_disk_at(a: &Path, b: &Path) -> Option<bool> {
     let prefix = |path: &Path| {
         std::fs::canonicalize(path)
             .ok()
@@ -361,7 +360,7 @@ fn same_disk_at(a: &Path, b: &Path) -> bool {
                 _ => None,
             })
     };
-    matches!((prefix(a), prefix(b)), (Some(a), Some(b)) if a == b)
+    Some(prefix(a)? == prefix(b)?)
 }
 
 /// Apple's `statvfs` counts blocks in a 32-bit field, which wraps somewhere

@@ -412,11 +412,12 @@ fn swept(store: &Path, ago: Duration, free: u64) {
         .unwrap()
         .set_modified(std::time::SystemTime::now() - ago)
         .unwrap();
+    // No target disk was measured, so the record names no target root.
     FreeSpace {
         cache: Some(free),
         targets: None,
     }
-    .record(store)
+    .record(store, Path::new("targets"))
     .unwrap();
 }
 
@@ -451,14 +452,19 @@ fn free_space_lost_is_summed_over_the_disks_measured_both_times() {
 fn the_free_space_record_is_replaced_in_place() {
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path();
-    assert_eq!(FreeSpace::recorded(store), None, "nothing has swept yet");
+    let root = Path::new("/elsewhere/targets");
+    assert_eq!(
+        FreeSpace::recorded(store, root),
+        None,
+        "nothing has swept yet"
+    );
 
     let first = FreeSpace {
         cache: Some(u64::MAX),
         targets: Some(u64::MAX - 1),
     };
-    first.record(store).unwrap();
-    assert_eq!(FreeSpace::recorded(store), Some(first));
+    first.record(store, root).unwrap();
+    assert_eq!(FreeSpace::recorded(store, root), Some(first));
     let length = std::fs::metadata(store.join(SWEEP_FREE_SPACE))
         .unwrap()
         .len();
@@ -469,8 +475,8 @@ fn the_free_space_record_is_replaced_in_place() {
         cache: Some(7),
         targets: None,
     };
-    second.record(store).unwrap();
-    assert_eq!(FreeSpace::recorded(store), Some(second));
+    second.record(store, root).unwrap();
+    assert_eq!(FreeSpace::recorded(store, root), Some(second));
     assert_eq!(
         std::fs::metadata(store.join(SWEEP_FREE_SPACE))
             .unwrap()
@@ -481,10 +487,98 @@ fn the_free_space_record_is_replaced_in_place() {
 
     std::fs::write(store.join(SWEEP_FREE_SPACE), b"not a record").unwrap();
     assert_eq!(
-        FreeSpace::recorded(store),
+        FreeSpace::recorded(store, root),
         Some(FreeSpace::default()),
         "a record that cannot be read measures no growth"
     );
+}
+
+#[test]
+fn a_target_disk_is_compared_only_with_a_record_of_the_same_target_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let recorded = FreeSpace {
+        cache: Some(500),
+        targets: Some(900),
+    };
+    recorded.record(store, Path::new("/big/targets")).unwrap();
+
+    assert_eq!(
+        FreeSpace::recorded(store, Path::new("/big/targets")),
+        Some(recorded)
+    );
+    // A build whose targets are on another disk, with 100 free: the 800
+    // between the two disks is not space anything lost.
+    let other = FreeSpace::recorded(store, Path::new("/small/targets")).unwrap();
+    assert_eq!(
+        other,
+        FreeSpace {
+            cache: Some(500),
+            targets: None,
+        },
+        "every target root shares the cache disk"
+    );
+    let now = FreeSpace {
+        cache: Some(490),
+        targets: Some(100),
+    };
+    assert_eq!(other.lost(now), 10);
+}
+
+#[test]
+fn a_target_root_that_cannot_be_compared_is_not_measured_as_a_second_disk() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.gc.auto = true;
+    config.gc.interval = Duration::from_secs(3600);
+    // Relative, and nothing of it exists: there is no ancestor to examine.
+    config.target.root = PathBuf::from("mbx-test-no-such-target-root/targets");
+    assert_eq!(
+        crate::util::same_disk_if_known(&config.cache_dir, &config.target.root),
+        None
+    );
+    // One disk, whichever path asks, that has lost 30 since the sweep.
+    let disk = |_path: &Path| {
+        Some(crate::util::DiskSpace {
+            total: 1000,
+            available: 70,
+        })
+    };
+    assert_eq!(
+        FreeSpace::measure(&config, &disk),
+        FreeSpace {
+            cache: Some(70),
+            targets: None,
+        }
+    );
+
+    let store = config.store_dir();
+    store::record_sweep(&store).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(store.join("gc/v1/last-sweep"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(600))
+        .unwrap();
+    // As a collector that could not compare them either would have left it
+    // before this fix: the same disk recorded twice.
+    FreeSpace {
+        cache: Some(100),
+        targets: Some(100),
+    }
+    .record(&store, &config.target.root)
+    .unwrap();
+    let spawned = std::cell::Cell::new(0);
+    let spawn = |_config: &Config| {
+        spawned.set(spawned.get() + 1);
+        Ok(())
+    };
+
+    schedule_sweep_after_compile(&config, grown_past_limit(50), &disk, &spawn);
+    assert_eq!(spawned.get(), 0, "30 lost once is within the limit");
+
+    schedule_sweep_after_compile(&config, grown_past_limit(29), &disk, &spawn);
+    assert_eq!(spawned.get(), 1);
 }
 
 #[test]
@@ -641,7 +735,7 @@ fn a_finished_sweep_measures_growth_from_what_it_left() {
 
     sweep_store(&config, &limited);
 
-    let recorded = FreeSpace::recorded(&store).unwrap();
+    let recorded = FreeSpace::recorded(&store, &config.target.root).unwrap();
     assert!(
         recorded.cache.is_some_and(|free| free < u64::MAX / 4),
         "the sweep recorded the disk as it found it: {recorded:?}"
@@ -665,17 +759,50 @@ fn an_explicit_collection_records_free_space_and_a_dry_run_does_not() {
     let retention = RetentionSettings::default();
 
     gc::run(&config, u64::MAX, true, false, None, &retention).unwrap();
-    assert_eq!(FreeSpace::recorded(&store), None);
+    assert_eq!(FreeSpace::recorded(&store, &config.target.root), None);
 
     gc::run(&config, u64::MAX, false, false, None, &retention).unwrap();
     assert!(
-        FreeSpace::recorded(&store).is_some_and(|free| free.cache.is_some()),
+        FreeSpace::recorded(&store, &config.target.root).is_some_and(|free| free.cache.is_some()),
         "`mbx gc` frees space too, and later growth is measured from there"
     );
     assert!(
         !store.join("gc/v1/last-sweep").exists(),
         "an explicit run still leaves the automatic interval alone"
     );
+}
+
+#[test]
+fn an_explicit_collection_that_fails_to_report_still_records_free_space() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let store = config.store_dir();
+    // A file where the target views belong: their collection fails, after the
+    // store and everything else has been collected.
+    let broken = config.target.root.join("v1");
+    std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+    std::fs::write(&broken, b"not a directory").unwrap();
+
+    for json in [false, true] {
+        let _ = std::fs::remove_file(store.join(SWEEP_FREE_SPACE));
+        let result = gc::run(
+            &config,
+            u64::MAX,
+            false,
+            json,
+            None,
+            &RetentionSettings::default(),
+        );
+        assert!(
+            result.is_err(),
+            "json={json}: the targets were not collected"
+        );
+        assert!(
+            FreeSpace::recorded(&store, &config.target.root)
+                .is_some_and(|free| free.cache.is_some()),
+            "json={json}: what the run freed before it failed is gone from the disk either way"
+        );
+    }
 }
 
 #[test]
@@ -1659,6 +1786,10 @@ fn a_panicking_automatic_collector_records_before_the_previous_hook_aborts() {
     assert_eq!(
         std::fs::read(store.join("panic-hook-chained")).unwrap(),
         b"stamped"
+    );
+    assert!(
+        store.join(SWEEP_FREE_SPACE).exists(),
+        "growth is measured from where the stamped sweep stopped"
     );
 }
 
