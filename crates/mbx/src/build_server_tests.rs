@@ -612,6 +612,40 @@ fn a_server_that_answers_slowly_is_left_alone_and_a_quick_one_is_not() {
     assert!(!client::hint_active(&other));
 }
 
+#[test]
+fn a_note_about_a_server_is_lengthened_but_never_cut_short() {
+    use std::time::Duration;
+    let state = tempfile::tempdir().unwrap();
+    let note = state.path().join("hints").join(server_slug("buildbox"));
+    // Too slow to ask, and then an answer from an offer that was already on
+    // its way: busy, which by itself is worth half a second.
+    assert!(client::answered_in(
+        state.path(),
+        "buildbox",
+        client::SLOW_ANSWER
+    ));
+    let slow = std::fs::read_to_string(&note).unwrap();
+    assert!(!client::set_hint(&note, Duration::from_millis(500), "busy"));
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), slow);
+    // The other way round, the longer one replaces the shorter, and is not
+    // news: a note was in force.
+    let other = state.path().join("hints").join(server_slug("otherbox"));
+    assert!(client::set_hint(&other, Duration::from_millis(500), "busy"));
+    assert!(!client::set_hint(&other, Duration::from_secs(60), "slow"));
+    assert!(std::fs::read_to_string(&other).unwrap().ends_with(" slow"));
+    // One that has run out is replaced by anything.
+    assert!(client::set_hint(
+        &note.with_file_name("gone"),
+        Duration::ZERO,
+        "x"
+    ));
+    assert!(client::set_hint(
+        &note.with_file_name("gone"),
+        Duration::from_millis(500),
+        "busy"
+    ));
+}
+
 /// A stand-in for `ssh` that notes each time it is run and then does `then`,
 /// with where sessions would share a connection and the note about it.
 #[cfg(unix)]

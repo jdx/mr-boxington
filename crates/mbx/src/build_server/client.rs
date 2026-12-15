@@ -1757,27 +1757,40 @@ fn reads_nothing_withheld(dep_info: &Path, withheld: &BTreeSet<String>) -> Resul
     Ok(())
 }
 
-/// Whether a note left at `path` still applies.
-pub(super) fn hint_active(path: &Path) -> bool {
+/// Until when the note left at `path` applies, in milliseconds.
+fn hint_until(path: &Path) -> Option<u128> {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| text.split_whitespace().next()?.parse::<u128>().ok())
-        .is_some_and(|until| now_ms() < until)
+}
+
+/// Whether a note left at `path` still applies.
+pub(super) fn hint_active(path: &Path) -> bool {
+    hint_until(path).is_some_and(|until| now_ms() < until)
 }
 
 /// Leave a note at `path` for every build on this machine. Returns whether
-/// it was not already in force, which is when to say something about it.
-fn set_hint(path: &Path, lasts: Duration, reason: &str) -> bool {
-    let fresh = !hint_active(path);
+/// none was in force, which is when to say something about it.
+///
+/// A note is never cut short. Offers overlap, so the answer that says a
+/// server is busy for half a second can come after the one that found it too
+/// slow to ask for a minute, and the longer of the two has to stand.
+pub(super) fn set_hint(path: &Path, lasts: Duration, reason: &str) -> bool {
+    let now = now_ms();
+    let until = now + lasts.as_millis();
+    let standing = hint_until(path).filter(|standing| now < *standing);
+    if standing.is_some_and(|standing| standing >= until) {
+        return false;
+    }
     let written = (|| -> std::io::Result<()> {
         let directory = path.parent().expect("a hint has a directory");
         std::fs::create_dir_all(directory)?;
         let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-        write!(temporary, "{} {reason}", now_ms() + lasts.as_millis())?;
+        write!(temporary, "{until} {reason}")?;
         temporary.persist(path)?;
         Ok(())
     })();
-    fresh && written.is_ok()
+    standing.is_none() && written.is_ok()
 }
 
 fn now_ms() -> u128 {
