@@ -745,3 +745,24 @@ fn a_failed_connection_nobody_was_told_of_in_time_is_forgotten() {
     assert!(!transport.failed().exists());
     assert!(eventually(|| transport.calls().len() == 1));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_socket_whose_owner_stopped_taking_connections_is_not_waited_for() {
+    use std::os::fd::AsRawFd;
+    let transport = Transport::new("exit 0");
+    let listener = std::os::unix::net::UnixListener::bind(transport.socket()).unwrap();
+    // A queue of one, so that it fills at once: nothing here ever takes a
+    // connection, as an ssh that has been stopped does not.
+    // SAFETY: the descriptor is the listener's, which is still open.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+    assert!(client::listening(&transport.socket()));
+    let asked = std::time::Instant::now();
+    // Each look leaves a connection in the queue. One that waited for room
+    // would never come back.
+    assert!((0..10_000).any(|_| !client::listening(&transport.socket())));
+    // And a new connection is started in its place, without waiting either.
+    assert_eq!(transport.share().unwrap(), client::Shared::Starting);
+    assert!(asked.elapsed() < std::time::Duration::from_secs(10));
+    assert!(eventually(|| transport.calls().len() == 1));
+}

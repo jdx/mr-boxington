@@ -3,7 +3,8 @@
 //!
 //! The "server" is this same mbx started as a local process with a cache
 //! directory of its own, which is everything a second machine would be except
-//! the network. The real transport is `ssh`, which these tests do not run.
+//! the network. The real transport is `ssh`, which these tests do not run;
+//! one of them runs a stand-in for it.
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
@@ -407,4 +408,75 @@ fn a_server_that_never_answers_is_given_up_on_and_the_build_succeeds() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&run.stdout), "42 from the server\n");
+}
+
+#[test]
+fn a_compilation_offered_first_waits_for_the_ssh_connection_being_opened() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let application = fixture(&root);
+    // In place of `ssh`. Asked to open the connection sessions share, it
+    // notes where they would look for it and ends, as ssh does once it has
+    // signed in and left the connection in the background. Asked for a
+    // session, it is the server.
+    let noted = root.join("control-path");
+    let stand_in = root.join("ssh");
+    std::fs::write(
+        &stand_in,
+        format!(
+            "case \" $* \" in\n*' ControlMaster=yes '*)\n  for argument; do\n    case \"$argument\" in\n    \
+             ControlPath=*) printf '%s' \"${{argument#ControlPath=}}\" > '{noted}.new' ;;\n    esac\n  done\n  \
+             mv '{noted}.new' '{noted}'\n  ;;\n*) exec {server} ;;\nesac\n",
+            noted = noted.display(),
+            server = server_command(&root),
+        ),
+    )
+    .unwrap();
+    // The connection itself: something listening where ssh was told to put
+    // it, a second after the sign-in, which is long after the compilation
+    // first asked.
+    let connection = std::thread::spawn({
+        let noted = noted.clone();
+        move || {
+            let asked = std::time::Instant::now();
+            let socket = loop {
+                if let Ok(socket) = std::fs::read_to_string(&noted) {
+                    break socket;
+                }
+                assert!(
+                    asked.elapsed() < std::time::Duration::from_secs(120),
+                    "no connection was asked for"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            std::os::unix::net::UnixListener::bind(socket).unwrap()
+        }
+    });
+    let build = mbx(&root, &application, "")
+        .env_remove("MBX_BUILD_SERVER_COMMAND")
+        // Run by `sh`, not as a program, so it need not be executable.
+        .env("MBX_BUILD_SERVER_SSH", format!("sh {}", stand_in.display()))
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    let _connection = connection.join().unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    // Offered before it asked for a slot here, where there was room: had it
+    // not waited for the connection, it would have compiled here.
+    let records = sent(&root);
+    let served: Vec<_> = records
+        .iter()
+        .filter(|record| record["crate_name"] == "served")
+        .collect();
+    assert_eq!(served.len(), 1, "{records:?}");
+    assert_eq!(served[0]["outcome"], "remote", "{records:?}");
 }

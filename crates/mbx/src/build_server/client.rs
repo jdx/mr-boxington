@@ -30,7 +30,6 @@ const BUSY_FOR: Duration = Duration::from_millis(500);
 const DOWN_FOR: Duration = Duration::from_secs(60);
 /// How long an SSH connection is given to come up before another is started.
 /// Nothing waits for it meanwhile, so this only has to outlast a slow sign-in.
-#[cfg(unix)]
 const CONNECTING_FOR: Duration = Duration::from_secs(30);
 /// How long a server that refused a compiler is not asked about it again.
 const REFUSED_FOR: Duration = Duration::from_secs(10 * 60);
@@ -146,6 +145,31 @@ impl Candidate {
     /// Called while the compilation keeps its place in the local queue, so
     /// this only asks; the work is done by [`Accepted::run`].
     pub(crate) fn offer(&self, waited: Duration) -> Option<Accepted> {
+        self.ask(waited).0
+    }
+
+    /// Offer this compilation before it asks for a local slot, as
+    /// [`super::OFFER_ENV`] has it.
+    ///
+    /// Whoever sets that wants to know where a compilation ran, and with a
+    /// free slot here this is the only time the compilation is offered. So
+    /// this waits for an SSH connection that is still being opened, where
+    /// [`Self::offer`] leaves the compilation to this machine.
+    pub(crate) fn offer_first(&self) -> Option<Accepted> {
+        let asked = Instant::now();
+        loop {
+            let (accepted, connecting) = self.ask(Duration::ZERO);
+            if accepted.is_some() || !connecting || asked.elapsed() >= CONNECTING_FOR {
+                return accepted;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// [`Self::offer`], and whether a server was passed over only because the
+    /// SSH connection to it is still being opened.
+    fn ask(&self, waited: Duration) -> (Option<Accepted>, bool) {
+        let mut connecting = false;
         for server in &self.servers {
             let slug = server_slug(server);
             let general = self.state.join("hints").join(&slug);
@@ -169,9 +193,9 @@ impl Candidate {
                 // The SSH connection to share is still being made. Nothing
                 // waits for it: this compilation is offered again later if it
                 // is still queued here.
-                Ok(None) => {}
+                Ok(None) => connecting = true,
                 Ok(Some((Answer::Accepted, connection))) => {
-                    return Some(Accepted {
+                    let accepted = Accepted {
                         server: server.clone(),
                         connection,
                         _slot: lock,
@@ -179,7 +203,8 @@ impl Candidate {
                         state: self.state.clone(),
                         waited,
                         asking: asked.elapsed(),
-                    });
+                    };
+                    return (Some(accepted), connecting);
                 }
                 Ok(Some((Answer::Busy, _))) => {
                     set_hint(&general, BUSY_FOR, "busy");
@@ -203,7 +228,7 @@ impl Candidate {
                 }
             }
         }
-        None
+        (None, connecting)
     }
 
     /// One of this client's places on a server. A place also names the SSH
@@ -273,10 +298,8 @@ pub(super) fn shared_connection(
     note: &Path,
     errors: Stdio,
 ) -> Result<Shared> {
-    use std::os::unix::net::UnixStream;
-    // ssh puts the socket in place only once the connection is signed in, and
-    // a file left by a connection that has ended refuses this.
-    if UnixStream::connect(socket).is_ok() {
+    // ssh puts the socket in place only once the connection is signed in.
+    if listening(socket) {
         return Ok(Shared::Ready);
     }
     // Named by adding to the note's name: a server's name can hold dots, and
@@ -305,7 +328,7 @@ pub(super) fn shared_connection(
     if !lock.try_lock()? || hint_active(note) {
         return Ok(Shared::Starting);
     }
-    if UnixStream::connect(socket).is_ok() {
+    if listening(socket) {
         return Ok(Shared::Ready);
     }
     set_hint(note, CONNECTING_FOR, "connecting");
@@ -334,6 +357,51 @@ pub(super) fn shared_connection(
         .spawn()
         .wrap_err("failed to start an SSH connection")?;
     Ok(Shared::Starting)
+}
+
+/// Whether a process is taking connections at a Unix socket, asked without
+/// waiting for an answer.
+///
+/// A file left by a process that has ended refuses the connection. So does,
+/// in effect, a process that has stopped taking them: once those it has not
+/// taken fill its queue, a connection that waited would wait for as long as
+/// the process stays stopped, and this runs before any limit on an offer
+/// applies. Such a socket counts as not listening, and a new connection is
+/// started in its place.
+#[cfg(unix)]
+pub(super) fn listening(socket: &Path) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let path = socket.as_os_str().as_bytes();
+    // SAFETY: an address of all zeroes is a valid one to fill in.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    // Shorter than the field, so that the zero after it ends the path.
+    if path.len() >= address.sun_path.len() || path.contains(&0) {
+        return false;
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (to, from) in address.sun_path.iter_mut().zip(path) {
+        *to = *from as libc::c_char;
+    }
+    // SAFETY: creates a descriptor, which is owned from the next line on.
+    let descriptor = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if descriptor < 0 {
+        return false;
+    }
+    // SAFETY: just created, and owned by nothing else.
+    let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
+    let raw = descriptor.as_raw_fd();
+    // SAFETY: the descriptor is open, these calls set its flags, and the
+    // address outlives the call that reads it, which is told its size.
+    unsafe {
+        libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) == 0
+            && libc::fcntl(raw, libc::F_SETFL, libc::O_NONBLOCK) == 0
+            && libc::connect(
+                raw,
+                (&raw const address).cast(),
+                size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            ) == 0
+    }
 }
 
 /// The last thing the transport said, for a message about why it failed.

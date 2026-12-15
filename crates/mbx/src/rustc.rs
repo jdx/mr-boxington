@@ -798,7 +798,7 @@ fn compile_cached(
     let mut spilled = candidate
         .as_ref()
         .filter(|_| crate::build_server::offers_first())
-        .and_then(|candidate| candidate.offer(std::time::Duration::ZERO));
+        .and_then(crate::build_server::client::Candidate::offer_first);
     let mut permit = match (crate::scheduler::pool(), &candidate) {
         (_, Some(_)) if spilled.is_some() => None,
         (Some(pool), Some(candidate)) => {
