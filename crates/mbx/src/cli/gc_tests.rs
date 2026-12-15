@@ -793,6 +793,36 @@ fn an_explicit_collection_records_free_space_and_a_dry_run_does_not() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_record_that_cannot_be_replaced_is_removed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let store = config.store_dir();
+    let retention = RetentionSettings::default();
+    gc::run(&config, u64::MAX, false, false, None, &retention).unwrap();
+    let record = store.join(SWEEP_FREE_SPACE);
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .open(&record)
+        .is_ok()
+    {
+        // Root writes through the mode, so nothing here can fail to record.
+        return;
+    }
+
+    gc::run(&config, u64::MAX, false, false, None, &retention).unwrap();
+
+    assert_eq!(
+        FreeSpace::recorded(&store, &config.target.root),
+        None,
+        "a record older than the collection would keep counting growth it has already answered"
+    );
+}
+
 #[test]
 fn an_explicit_collection_that_fails_to_report_still_records_free_space() {
     let directory = tempfile::tempdir().unwrap();

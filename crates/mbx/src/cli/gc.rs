@@ -164,14 +164,18 @@ pub(super) fn run(
         reserved_bytes,
         &mut low_disk,
     );
-    // First, ahead of the removals it explains, all of which print below.
+    // Printed first, ahead of the removals it explains, but with them: after
+    // everything is collected and the free space recorded, because printing
+    // to a closed pipe ends the run.
+    let mut low_disk_notice = Vec::new();
     if let Some(disk) = &low_disk
         && !json
     {
-        println!("{}", disk.describe(dry_run));
+        low_disk_notice.push(disk.describe(dry_run));
         if dry_run {
-            println!(
+            low_disk_notice.push(
                 "a real run measures the disk again after each step, so it may remove fewer target directories"
+                    .to_owned(),
             );
         }
     }
@@ -281,7 +285,7 @@ pub(super) fn run(
                 record_free_space(config);
             }
             if !json {
-                for line in target_lines {
+                for line in low_disk_notice.into_iter().chain(target_lines) {
                     println!("{line}");
                 }
                 print_incremental_removals(&incremental, dry_run);
@@ -361,6 +365,9 @@ pub(super) fn run(
             generated: merged_generated_report(&generated, low_disk.generated.as_ref()),
         })?;
     } else {
+        for line in low_disk_notice {
+            println!("{line}");
+        }
         print_gc_store_outcome(&report_outcome, dry_run);
         // This collection is independent of the managed-target walk below,
         // so report it even if that walk failed.
@@ -1946,12 +1953,19 @@ fn root_name(target_root: &Path) -> String {
 
 /// Record what the cache's disks have free as a collection finishes.
 ///
-/// A failure costs only the early sweep: growth is then measured from an
-/// older record, or not at all, and `gc.interval` still brings the next one.
+/// A failure costs only the early sweep: the older record is removed where
+/// it can be, so growth is not measured until a collection records it again,
+/// and `gc.interval` still brings the next one.
 fn record_free_space(config: &Config) {
     let free = FreeSpace::measure(config, &crate::util::disk_space);
-    if let Err(error) = free.record(&config.store_dir(), &config.target.root) {
+    let store = config.store_dir();
+    if let Err(error) = free.record(&store, &config.target.root) {
         log::debug!("the free space after collection was not recorded: {error}");
+        // An older record would outlive the sweep stamp written beside it.
+        // If it already shows more growth than the limit, every build would
+        // find a sweep due as soon as one is allowed, with nothing new to
+        // collect. Without a record, growth is not measured at all.
+        let _ = std::fs::remove_file(store.join(SWEEP_FREE_SPACE));
     }
 }
 
