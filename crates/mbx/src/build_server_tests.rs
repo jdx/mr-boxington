@@ -591,3 +591,157 @@ fn work_that_ends_at_once_is_not_held_up_by_its_heartbeat() {
     assert!(started.elapsed() < super::HEARTBEAT);
     assert!(sent.is_empty());
 }
+
+/// A stand-in for `ssh` that notes each time it is run and then does `then`,
+/// with where sessions would share a connection and the note about it.
+#[cfg(unix)]
+struct Transport {
+    directory: tempfile::TempDir,
+    script: String,
+}
+
+#[cfg(unix)]
+impl Transport {
+    fn new(then: &str) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("ssh");
+        let calls = directory.path().join("calls");
+        std::fs::write(
+            &script,
+            format!("echo \"$*\" >> '{}'\n{then}\n", calls.display()),
+        )
+        .unwrap();
+        Self {
+            script: script.to_str().unwrap().to_owned(),
+            directory,
+        }
+    }
+
+    fn socket(&self) -> std::path::PathBuf {
+        self.directory.path().join("socket")
+    }
+
+    fn failed(&self) -> std::path::PathBuf {
+        self.directory
+            .path()
+            .join("hints/192.0.2.1-connecting-0.failed")
+    }
+
+    fn share(&self) -> eyre::Result<client::Shared> {
+        // Run by `sh`, not as a program: a file just written can be refused
+        // as busy while another test's child still holds it open.
+        client::shared_connection(
+            &["sh", &self.script],
+            "buildbox",
+            &self.socket(),
+            // Named as for a server given by address: the dots are what the
+            // names of the files beside this one have to survive.
+            &self.directory.path().join("hints/192.0.2.1-connecting-0"),
+            std::process::Stdio::null(),
+        )
+    }
+
+    /// The command lines the stand-in was run with.
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.directory.path().join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// Wait a few seconds for something another process does.
+#[cfg(unix)]
+fn eventually(mut happened: impl FnMut() -> bool) -> bool {
+    for _ in 0..200 {
+        if happened() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    false
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shared_connection_that_is_up_is_used_and_none_is_started() {
+    let transport = Transport::new("exit 0");
+    let _listening = std::os::unix::net::UnixListener::bind(transport.socket()).unwrap();
+    assert_eq!(transport.share().unwrap(), client::Shared::Ready);
+    assert!(transport.calls().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_shared_connection_is_started_once_and_nobody_waits_for_it() {
+    // A sign-in that takes far longer than any of the calls below may.
+    let transport = Transport::new("sleep 20");
+    let asked = std::time::Instant::now();
+    for _ in 0..5 {
+        assert_eq!(transport.share().unwrap(), client::Shared::Starting);
+    }
+    assert!(asked.elapsed() < std::time::Duration::from_secs(5));
+    assert!(eventually(|| !transport.calls().is_empty()));
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let socket = format!("ControlPath={}", transport.socket().display());
+    assert!(calls[0].contains("-o ControlMaster=yes"), "{calls:?}");
+    assert!(calls[0].contains(&socket), "{calls:?}");
+    assert!(calls[0].ends_with("-- buildbox true"), "{calls:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shared_connection_that_could_not_be_made_is_reported_once() {
+    let transport = Transport::new("exit 255");
+    assert_eq!(transport.share().unwrap(), client::Shared::Starting);
+    assert!(eventually(|| transport.failed().exists()));
+    // Beside the note and named after all of it, not after the part of an
+    // address before its last dot, which another server would share.
+    let hints = transport.failed().with_file_name("");
+    let mut left: Vec<_> = std::fs::read_dir(hints)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "192.0.2.1-connecting-0",
+            "192.0.2.1-connecting-0.failed",
+            "192.0.2.1-connecting-0.lock"
+        ]
+    );
+    assert!(transport.share().is_err());
+    // The next to ask is not told again, and starts nothing while the first
+    // attempt's time has not run out: the caller leaves the server alone.
+    assert_eq!(transport.share().unwrap(), client::Shared::Starting);
+    assert_eq!(transport.calls().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_socket_nothing_listens_on_is_cleared_before_a_connection_is_started() {
+    let transport = Transport::new("exit 0");
+    drop(std::os::unix::net::UnixListener::bind(transport.socket()).unwrap());
+    assert!(transport.socket().exists());
+    assert_eq!(transport.share().unwrap(), client::Shared::Starting);
+    assert!(!transport.socket().exists());
+    assert!(eventually(|| transport.calls().len() == 1));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_connection_nobody_was_told_of_in_time_is_forgotten() {
+    let transport = Transport::new("exit 0");
+    std::fs::create_dir_all(transport.failed().parent().unwrap()).unwrap();
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::create(transport.failed())
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    assert_eq!(transport.share().unwrap(), client::Shared::Starting);
+    assert!(!transport.failed().exists());
+    assert!(eventually(|| transport.calls().len() == 1));
+}

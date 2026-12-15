@@ -28,6 +28,10 @@ const STATE_DIR: &str = "build-server/client";
 const BUSY_FOR: Duration = Duration::from_millis(500);
 /// How long a server that could not be reached is left alone.
 const DOWN_FOR: Duration = Duration::from_secs(60);
+/// How long an SSH connection is given to come up before another is started.
+/// Nothing waits for it meanwhile, so this only has to outlast a slow sign-in.
+#[cfg(unix)]
+const CONNECTING_FOR: Duration = Duration::from_secs(30);
 /// How long a server that refused a compiler is not asked about it again.
 const REFUSED_FOR: Duration = Duration::from_secs(10 * 60);
 /// How often one unreachable server is reported.
@@ -156,10 +160,17 @@ impl Candidate {
                 continue;
             };
             let asked = Instant::now();
-            let answer = Connection::open(server, &slug, slot, &self.state)
-                .and_then(|mut connection| Ok((connection.propose(&self.offer)?, connection)));
+            let answer = Connection::open(server, &slug, slot, &self.state).and_then(|opened| {
+                opened
+                    .map(|mut connection| Ok((connection.propose(&self.offer)?, connection)))
+                    .transpose()
+            });
             match answer {
-                Ok((Answer::Accepted, connection)) => {
+                // The SSH connection to share is still being made. Nothing
+                // waits for it: this compilation is offered again later if it
+                // is still queued here.
+                Ok(None) => {}
+                Ok(Some((Answer::Accepted, connection))) => {
                     return Some(Accepted {
                         server: server.clone(),
                         connection,
@@ -170,10 +181,10 @@ impl Candidate {
                         asking: asked.elapsed(),
                     });
                 }
-                Ok((Answer::Busy, _)) => {
+                Ok(Some((Answer::Busy, _))) => {
                     set_hint(&general, BUSY_FOR, "busy");
                 }
-                Ok((Answer::Refused(reason), _)) => {
+                Ok(Some((Answer::Refused(reason), _))) => {
                     if set_hint(&compiler, REFUSED_FOR, &reason) {
                         crate::session::report_shim_warning(&format!(
                             "build server {server} cannot compile for this build: {reason}"
@@ -231,6 +242,100 @@ fn control_socket(state: &Path, name: &str) -> PathBuf {
     }
 }
 
+/// Whether the SSH connection a session would share is there to use.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Shared {
+    Ready,
+    /// It is being made, by this call or an earlier one.
+    Starting,
+}
+
+/// Look for the SSH connection that sessions to `server` share at `socket`,
+/// and start making it in the background if there is none.
+///
+/// Signing in can take seconds, and with a key held in hardware only one
+/// sign-in runs at a time. Left to themselves, the compilations of a build
+/// that all reach for a server at once each open a connection of their own:
+/// they queue behind each other's sign-in while sshd turns the excess away.
+/// So one process makes the connection, detached from any compilation, and
+/// until it is up every compilation is told the server is not ready and
+/// carries on here. A server that cannot be reached is found out the same
+/// way, without a compilation waiting for the attempt to time out.
+///
+/// An attempt that fails leaves a file beside `note`. The first call to see
+/// it removes it and returns the error, so one failure is reported once.
+#[cfg(unix)]
+pub(super) fn shared_connection(
+    ssh: &[&str],
+    server: &str,
+    socket: &Path,
+    note: &Path,
+    errors: Stdio,
+) -> Result<Shared> {
+    use std::os::unix::net::UnixStream;
+    // ssh puts the socket in place only once the connection is signed in, and
+    // a file left by a connection that has ended refuses this.
+    if UnixStream::connect(socket).is_ok() {
+        return Ok(Shared::Ready);
+    }
+    // Named by adding to the note's name: a server's name can hold dots, and
+    // replacing what follows the last one would give two servers one file.
+    let beside = |suffix: &str| {
+        let mut name = note.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let failed = beside(".failed");
+    if let Ok(left) = std::fs::metadata(&failed).and_then(|file| file.modified()) {
+        // One that nobody was told of in time says nothing about the server
+        // now, and the next attempt will.
+        let recent = left.elapsed().map_or(true, |age| age < DOWN_FOR);
+        if std::fs::remove_file(&failed).is_ok() && recent {
+            bail!("no SSH connection to it could be made");
+        }
+    }
+    if hint_active(note) {
+        return Ok(Shared::Starting);
+    }
+    std::fs::create_dir_all(note.parent().expect("a note has a directory"))?;
+    // One attempt at a time: whoever holds this starts it, and everyone else
+    // finds the note it leaves.
+    let mut lock = fslock::LockFile::open(&beside(".lock"))?;
+    if !lock.try_lock()? || hint_active(note) {
+        return Ok(Shared::Starting);
+    }
+    if UnixStream::connect(socket).is_ok() {
+        return Ok(Shared::Ready);
+    }
+    set_hint(note, CONNECTING_FOR, "connecting");
+    // ssh will not share a connection through a path that is taken, even by
+    // a file nothing listens on.
+    let _ = std::fs::remove_file(socket);
+    // The command ssh runs there ends at once and the connection stays, for
+    // as long as `ControlPersist` says after its last session. Were the
+    // connection not shared after all, it would end with the command instead
+    // of staying open for nothing. `sh` is here to record a failure.
+    Command::new("sh")
+        .args(["-c", r#""$@" || : > "$0""#])
+        .arg(&failed)
+        .args(ssh)
+        .args(["-T", "-o", "BatchMode=yes", "-o", "ControlMaster=yes"])
+        .arg("-o")
+        .arg(format!("ControlPath={}", socket.display()))
+        .args(["-o", "ControlPersist=600", "-o", "ConnectTimeout=5"])
+        .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"])
+        .arg("--")
+        .arg(server)
+        .arg("true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(errors)
+        .spawn()
+        .wrap_err("failed to start an SSH connection")?;
+    Ok(Shared::Starting)
+}
+
 /// The last thing the transport said, for a message about why it failed.
 fn transport_said(state: &Path, slug: &str) -> String {
     let said = std::fs::read(state.join("log").join(format!("{slug}.stderr"))).unwrap_or_default();
@@ -277,8 +382,20 @@ struct Connection {
 }
 
 impl Connection {
-    fn open(server: &str, slug: &str, slot: usize, state: &Path) -> Result<Self> {
+    /// Start a session with a server, or `None` while the SSH connection it
+    /// would share is still being made.
+    fn open(server: &str, slug: &str, slot: usize, state: &Path) -> Result<Option<Self>> {
         std::fs::create_dir_all(state.join("log"))?;
+        // Whatever the transport says goes to a file. Cargo reads this
+        // process's standard error as compiler output, and a connection that
+        // outlives this process must not hold that stream open.
+        let errors = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(state.join("log").join(format!("{slug}.stderr")))
+                .map_or_else(|_| Stdio::null(), Stdio::from)
+        };
         let mut command = match std::env::var_os(COMMAND_ENV) {
             Some(custom) => {
                 let mut command = Command::new("sh");
@@ -289,20 +406,30 @@ impl Connection {
                 command
             }
             None => {
-                let socket = control_socket(
-                    state,
-                    &format!(
-                        "s-{}-{}",
-                        &slug[slug.len() - 8..],
-                        slot / SESSIONS_PER_CONNECTION
-                    ),
-                );
+                let shared = slot / SESSIONS_PER_CONNECTION;
+                let socket =
+                    control_socket(state, &format!("s-{}-{shared}", &slug[slug.len() - 8..]));
                 let ssh = std::env::var(SSH_ENV).unwrap_or_default();
-                let mut ssh = ssh.split_whitespace();
-                let mut command = Command::new(ssh.next().unwrap_or("ssh"));
+                let ssh: Vec<&str> = ssh.split_whitespace().collect();
+                let ssh = if ssh.is_empty() { vec!["ssh"] } else { ssh };
+                #[cfg(unix)]
+                let sharing = {
+                    let note = state
+                        .join("hints")
+                        .join(format!("{slug}-connecting-{shared}"));
+                    match shared_connection(&ssh, server, &socket, &note, errors())? {
+                        Shared::Ready => "ControlMaster=no",
+                        Shared::Starting => return Ok(None),
+                    }
+                };
+                // Without Unix sockets to look at, ssh is left to share a
+                // connection as it sees fit.
+                #[cfg(not(unix))]
+                let sharing = "ControlMaster=auto";
+                let mut command = Command::new(ssh[0]);
                 command
-                    .args(ssh)
-                    .args(["-T", "-o", "BatchMode=yes", "-o", "ControlMaster=auto"])
+                    .args(&ssh[1..])
+                    .args(["-T", "-o", "BatchMode=yes", "-o", sharing])
                     .arg("-o")
                     .arg(format!("ControlPath={}", socket.display()))
                     .args(["-o", "ControlPersist=600", "-o", "ConnectTimeout=5"])
@@ -321,18 +448,10 @@ impl Connection {
                 command
             }
         };
-        // Whatever the transport says goes to a file. Cargo reads this
-        // process's standard error as compiler output, and a connection that
-        // outlives this process must not hold that stream open.
-        let errors = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(state.join("log").join(format!("{slug}.stderr")))
-            .map_or_else(|_| Stdio::null(), Stdio::from);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(errors)
+            .stderr(errors())
             .spawn()
             .wrap_err("failed to start the connection")?;
         let watch = Watch::new();
@@ -344,12 +463,12 @@ impl Connection {
             inner: never_waiting(child.stdin.take().expect("stdin is piped"))?,
             watch: watch.clone(),
         });
-        Ok(Self {
+        Ok(Some(Self {
             child,
             reader,
             writer,
             watch,
-        })
+        }))
     }
 
     fn propose(&mut self, offer: &Offer) -> Result<Answer> {

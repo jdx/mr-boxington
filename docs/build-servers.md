@@ -21,7 +21,11 @@ Each entry is an SSH destination. Servers are asked in the order listed.
 ## Setting up a server
 
 The server needs no configuration and runs no daemon. mbx on the building
-machine runs `ssh <server> mbx build-server` for each compilation it sends.
+machine runs `ssh <server> mbx build-server` for each compilation it sends,
+over SSH connections it keeps open and shares: up to eight compilations use
+one, and it closes ten minutes after its last. mbx opens each connection in
+the background, so no compilation waits for a sign-in. Until a connection is
+up, compilations run on the building machine as they would without a server.
 The server must:
 
 - run Linux on the same CPU architecture as the building machine;
@@ -87,7 +91,10 @@ the toolchain, or the compilation fails there for any reason, the compilation
 runs on the building machine as if no server were configured. mbx warns once
 when a server cannot be reached or refuses a toolchain, and then leaves it
 alone for a while: a minute when unreachable, ten minutes for a toolchain it
-does not have. A server that is connected and silent counts as unreachable:
+does not have. Finding out that a server is unreachable holds up no
+compilation either: the attempt to connect runs in the background and is
+given up after five seconds. A server that is connected and silent counts as
+unreachable:
 it has ten seconds to answer an offer, and after accepting one it may go
 thirty seconds without sending anything. A server that is still receiving
 files, setting up or compiling says so every few seconds.
