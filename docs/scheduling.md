@@ -241,6 +241,21 @@ other builds or containers start, which can rarely delay the waiting request
 after a pass. Cancelling a waiter or killing its process releases its queue
 position.
 
+Several builds at once can queue hundreds of requests, most of them for work
+that takes tens of milliseconds, such as the C files a build script compiles.
+A queued request does not ask again on a fixed timer. The few at the front of
+the queue notice a released permit within a few milliseconds. A request further
+back sleeps until the queue has moved to within eight places of it. It asks
+again sooner when a request just ahead of it is admitted out of turn, and when
+a permit is released while it fits and the oldest request ahead of it does
+not; in a long queue each release prompts only about eight such requests.
+Failing those it asks again on a timer that grows with the queue: 25 ms with
+six requests queued, a quarter of a second with 64, a second with 250, and
+eight seconds at most. That is how long it can take a request far back to
+notice that the requests ahead of it now wait on their own build or container
+limit. A killed request far back in the queue can stay in the activity
+snapshot until the queue reaches it.
+
 Cache hits do not need compiler permits. If a process dies, the kernel
 releases its permits. For the weighting and recovery details, see
 [Machine-wide scheduling](/how-it-works#machine-wide-scheduling).
