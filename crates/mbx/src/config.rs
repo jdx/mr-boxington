@@ -109,6 +109,23 @@ const MIN_FREE: ScaledBudget = ScaledBudget {
 /// disk, so only disks smaller than that get a lower minimum.
 const MIN_FREE_DISK_DIVISOR: u64 = 4;
 
+/// The default `gc.max_growth_size`, as a divisor of the action-store budget.
+///
+/// The budgets are what collection aims for, so what the cache may add to its
+/// disks between two sweeps is sized from one of them. The store's is the one
+/// that is always set, and a tenth of it keeps the overshoot small beside it.
+const MAX_GROWTH_BUDGET_DIVISOR: u64 = 10;
+
+/// The least the default `gc.max_growth_size` is. One clean build of a large
+/// workspace writes a few gigabytes, and a small store budget must not turn
+/// each of those into a sweep.
+const MAX_GROWTH_FLOOR: u64 = 5 * GIB;
+
+/// `gc.max_growth_size` when it is not set, for a store budget of `max_bytes`.
+fn default_max_growth(max_bytes: u64) -> u64 {
+    (max_bytes / MAX_GROWTH_BUDGET_DIVISOR).max(MAX_GROWTH_FLOOR)
+}
+
 impl ScaledBudget {
     fn resolve(self, disk_total_bytes: Option<u64>) -> u64 {
         let Some(total) = disk_total_bytes.filter(|total| *total > 0) else {
@@ -828,12 +845,39 @@ struct RawGc {
     /// left.
     #[usage(env = "MBX_GC_STORE_RESERVE_SIZE", default = "2GiB")]
     store_reserve_size: String,
-    /// Minimum interval between automatic sweeps while the disks have room.
+    /// Minimum interval between automatic sweeps while the disks have room
+    /// and the cache has not grown past `gc.max_growth_size`.
     ///
-    /// While a disk is short of `gc.min_free_size`, the interval is capped at
-    /// five minutes, so sweeps can run that often even when this is longer.
+    /// While a disk is short of `gc.min_free_size`, or has lost more than
+    /// `gc.max_growth_size` of free space since the last collection, the
+    /// interval is capped at five minutes, so sweeps can run that often even
+    /// when this is longer.
     #[usage(env = "MBX_GC_INTERVAL", default = "1h", ty = "duration")]
     interval: String,
+    /// Free space the disks that hold the cache directory and managed targets
+    /// may lose after a collection before the next automatic sweep is brought
+    /// forward, or `"none"`.
+    ///
+    /// Several builds at once can grow the cache far past its budgets inside
+    /// one `gc.interval`. Each automatic sweep and each `mbx gc` records how
+    /// much space those disks have free when it finishes. Once they have this
+    /// much less, the wait for the next automatic sweep is capped at five
+    /// minutes, the same as below `gc.min_free_size`, and a compilation that
+    /// misses the cache can start it before its build ends. That sweep
+    /// collects to the usual budgets and no further.
+    ///
+    /// The measure is free space, not the cache's own size: it counts managed
+    /// targets, incremental state, and the action store alike, but also
+    /// anything else written to those disks, and it misses growth that only
+    /// refills space freed since the last collection. Outputs that share
+    /// their bytes with the store by hard link or clone take no space and are
+    /// not counted. `"none"` leaves sweeps to `gc.interval` and
+    /// `gc.min_free_size`.
+    #[usage(
+        env = "MBX_GC_MAX_GROWTH_SIZE",
+        default_note = "10% of `gc.max_size`, at least 5 GiB"
+    )]
+    max_growth_size: Option<String>,
 }
 
 #[derive(Debug, usage_rs::Config)]
@@ -1210,9 +1254,20 @@ pub(crate) struct RetentionSettings {
     /// Free space below which a sweep collects past the budgets above;
     /// `None` never does.
     pub min_free: Option<MinFree>,
+    /// Free space the cache's disks may lose after a collection before the
+    /// next automatic sweep is brought forward; `None` waits for the interval.
+    pub max_growth_bytes: Option<u64>,
 }
 
 impl RetentionSettings {
+    /// What brings an automatic sweep forward of `gc.interval`.
+    pub(crate) fn sweep_triggers(&self) -> SweepTriggers {
+        SweepTriggers {
+            min_free: self.min_free,
+            max_growth_bytes: self.max_growth_bytes,
+        }
+    }
+
     /// The units collection removes from a managed target ahead of their age.
     pub(crate) fn target_early_removal(&self) -> crate::target::EarlyRemoval {
         crate::target::EarlyRemoval {
@@ -1241,6 +1296,17 @@ impl MinFree {
             Self::Bytes(bytes) => bytes,
         }
     }
+}
+
+/// What brings an automatic sweep forward of `gc.interval`: the two disk
+/// measurements a build, and each of its compiler shims, checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SweepTriggers {
+    /// `gc.min_free_size`: a disk with less free space than this is short.
+    pub min_free: Option<MinFree>,
+    /// `gc.max_growth_size`: the free space the disks may lose after a
+    /// collection.
+    pub max_growth_bytes: Option<u64>,
 }
 
 /// The declared default of `events_max_size`.
@@ -1403,6 +1469,8 @@ impl Default for RetentionSettings {
             // Off, unlike the configured default: whether a disk is short
             // depends on the machine a test happens to run on.
             min_free: None,
+            // Off for the same reason: so does how much its disk has filled.
+            max_growth_bytes: None,
         }
     }
 }
@@ -1608,6 +1676,9 @@ impl Config {
         let target_disk = (total_budget.is_none() && target_budget.is_none())
             .then(|| measure_disk(&target_root))
             .flatten();
+        let max_store_bytes = store_budget
+            .or(total_budget)
+            .unwrap_or_else(|| STORE_BUDGET.resolve(store_disk));
         let retention = RetentionSettings {
             target_max_bytes: target_budget.unwrap_or_else(|| {
                 total_budget
@@ -1656,6 +1727,12 @@ impl Config {
                     .wrap_err(Invalid("gc.min_free_size"))?
                     .map(MinFree::Bytes),
             },
+            max_growth_bytes: match raw.gc.max_growth_size.as_deref() {
+                None => Some(default_max_growth(max_store_bytes)),
+                Some(value) => {
+                    parse_optional_byte_size(value).wrap_err(Invalid("gc.max_growth_size"))?
+                }
+            },
         };
         let mode = raw.remote.mode.parse().wrap_err(Invalid("remote.mode"))?;
         let s3_conditional_writes = raw
@@ -1675,9 +1752,7 @@ impl Config {
         };
         let gc = GcSettings {
             auto: raw.gc.auto,
-            max_bytes: store_budget
-                .or(total_budget)
-                .unwrap_or_else(|| STORE_BUDGET.resolve(store_disk)),
+            max_bytes: max_store_bytes,
             interval: parse_duration(&raw.gc.interval).wrap_err(Invalid("gc.interval"))?,
             store_reserve: parse_optional_byte_size(&raw.gc.store_reserve_size)
                 .wrap_err(Invalid("gc.store_reserve_size"))?,
@@ -2829,6 +2904,11 @@ mod tests {
             "a combined budget stays opt-in"
         );
         assert_eq!(retention.min_free, Some(MinFree::ShareOfDisk));
+        assert_eq!(
+            retention.max_growth_bytes,
+            Some(5 * GIB),
+            "a tenth of the 20GiB store budget is under the floor"
+        );
     }
 
     #[test]
@@ -2879,6 +2959,58 @@ mod tests {
         assert!(
             format!("{error:#}").contains("gc.min_free_size"),
             "{error:#}"
+        );
+    }
+
+    #[test]
+    fn the_growth_limit_follows_the_store_budget_and_can_be_set_or_turned_off() {
+        assert_eq!(default_max_growth(300 * GIB), 30 * GIB);
+        assert_eq!(default_max_growth(50 * GIB), 5 * GIB);
+        assert_eq!(default_max_growth(GIB), 5 * GIB, "the floor");
+
+        let (config, retention) =
+            configured_retention(None, &[("MBX_GC_MAX_SIZE", "300GiB")]).unwrap();
+        assert_eq!(config.gc.max_bytes, 300 * GIB);
+        assert_eq!(retention.max_growth_bytes, Some(30 * GIB));
+        // A combined budget is the store's when the store has none of its own.
+        let (_, retention) =
+            configured_retention(Some("[gc]\nmax_total_size = \"100GiB\""), &[]).unwrap();
+        assert_eq!(retention.max_growth_bytes, Some(10 * GIB));
+
+        let (_, retention) = configured_retention(
+            None,
+            &[
+                ("MBX_GC_MAX_SIZE", "300GiB"),
+                ("MBX_GC_MAX_GROWTH_SIZE", "8GiB"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(retention.max_growth_bytes, Some(8 * GIB));
+        let (_, retention) =
+            configured_retention(Some("[gc]\nmax_growth_size = \"2GiB\""), &[]).unwrap();
+        assert_eq!(retention.max_growth_bytes, Some(2 * GIB));
+        let (_, retention) =
+            configured_retention(Some("[gc]\nmax_growth_size = \"none\""), &[]).unwrap();
+        assert_eq!(retention.max_growth_bytes, None);
+        let (_, retention) =
+            configured_retention(None, &[("MBX_GC_MAX_GROWTH_SIZE", "none")]).unwrap();
+        assert_eq!(retention.max_growth_bytes, None);
+        // The free-space minimum is a separate setting.
+        let (_, retention) =
+            configured_retention(Some("[gc]\nmin_free_size = \"none\""), &[]).unwrap();
+        assert_eq!(retention.max_growth_bytes, Some(5 * GIB));
+
+        let error = configured_retention(None, &[("MBX_GC_MAX_GROWTH_SIZE", "lots")]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("gc.max_growth_size"),
+            "{error:#}"
+        );
+        assert_eq!(
+            retention.sweep_triggers(),
+            SweepTriggers {
+                min_free: None,
+                max_growth_bytes: Some(5 * GIB),
+            }
         );
     }
 
@@ -4122,6 +4254,8 @@ default = "rust-lld"
         assert!(spec.contains(r#"file "<config directory>/mbx/config.toml""#));
         assert!(spec.contains(r#"env "MBX_GC_MAX_SIZE""#));
         assert!(spec.contains(r#"prop "gc.max_size""#));
+        assert!(spec.contains(r#"env "MBX_GC_MAX_GROWTH_SIZE""#));
+        assert!(spec.contains("10% of `gc.max_size`, at least 5 GiB"));
         assert!(spec.contains(r#"prop "target.max_size""#));
         assert!(spec.contains(r#"env "MBX_TARGET_MAX_AGE""#));
         assert!(spec.contains(r#"default="30d""#));

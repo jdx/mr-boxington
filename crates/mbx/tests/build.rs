@@ -6887,6 +6887,77 @@ fn a_low_disk_floor_starts_collection_before_the_build_ends() {
     );
 }
 
+/// A dozen builds at once can outgrow every budget inside one `gc.interval`.
+/// Once the disk has lost more than `gc.max_growth_size` since the last
+/// collection, the next build sweeps without waiting the hour out.
+#[test]
+fn a_disk_that_lost_more_than_the_growth_limit_is_swept_before_the_interval() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let environment = [
+        ("MBX_GC_AUTO", "1"),
+        // Something to evict, so the first sweep leaves a report to wait for.
+        ("MBX_GC_MAX_SIZE", "1"),
+        ("MBX_GC_INTERVAL", "1h"),
+        ("MBX_GC_MIN_FREE_SIZE", "none"),
+        ("MBX_GC_MAX_GROWTH_SIZE", "1GiB"),
+    ];
+    let stamp = store.path().join("actions/gc/v1/last-sweep");
+    let record = store.path().join("actions/gc/v1/last-sweep-free");
+    let recorded_free = || {
+        std::fs::read_to_string(&record)
+            .ok()
+            .and_then(|record| record.split_whitespace().next()?.parse::<u64>().ok())
+    };
+
+    // Nothing has swept this store, so its first build is due a sweep.
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("cold.json"),
+        &environment,
+    );
+    wait_for_sweep_report(store.path());
+    assert!(
+        recorded_free().is_some(),
+        "the sweep should record what the disk had free when it finished"
+    );
+
+    // As if that sweep finished ten minutes ago, inside the hour and past the
+    // five-minute floor, on a disk that had far more free than any disk has.
+    let swept = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stamp)
+        .unwrap()
+        .set_modified(swept)
+        .unwrap();
+    std::fs::write(&record, format!("{:>20} {:>20}\n", u64::MAX, "-")).unwrap();
+
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("warm.json"),
+        &environment,
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let stamped = || std::fs::metadata(&stamp).unwrap().modified().unwrap();
+    while stamped() <= swept + std::time::Duration::from_secs(300)
+        || recorded_free() == Some(u64::MAX)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "growth past the limit should start a sweep inside the interval; its log says: {}",
+            std::fs::read_to_string(store.path().join("actions/gc/v1/sweep.log"))
+                .unwrap_or_default()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// Wait for the collector a build started to leave its report.
 ///
 /// The collector is detached from the build, so a test that wants to observe

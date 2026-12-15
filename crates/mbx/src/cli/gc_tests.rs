@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::{MinFree, SweepTriggers};
 use crate::store;
 use mbx_cache_core::{CacheDigest, LocalCas};
 use std::process::{Command, Stdio};
@@ -19,6 +20,7 @@ fn combined_budget_respects_component_caps_and_occupied_reserves() {
         max_total_bytes: Some(100),
         target_precedence: Default::default(),
         min_free: None,
+        max_growth_bytes: None,
     };
 
     assert_eq!(target_budget(&retention, 70, 10), Some(20));
@@ -220,6 +222,7 @@ fn always_short() -> RetentionSettings {
         rustc_max_age: None,
         max_total_bytes: None,
         min_free: Some(crate::config::MinFree::Bytes(u64::MAX / 2)),
+        max_growth_bytes: None,
         target_precedence: Default::default(),
     }
 }
@@ -267,6 +270,14 @@ fn a_short_disk_brings_the_next_sweep_forward() {
     );
 }
 
+/// Only the free-space minimum: growth is not measured.
+fn short_under(min_free: MinFree) -> SweepTriggers {
+    SweepTriggers {
+        min_free: Some(min_free),
+        max_growth_bytes: None,
+    }
+}
+
 #[test]
 fn a_short_disk_claims_a_detached_collector_without_running_one_here() {
     let directory = tempfile::tempdir().unwrap();
@@ -285,7 +296,7 @@ fn a_short_disk_claims_a_detached_collector_without_running_one_here() {
         Ok(())
     };
 
-    schedule_low_disk_sweep(&config, crate::config::MinFree::Bytes(90), &disk, &spawn);
+    schedule_sweep_after_compile(&config, short_under(MinFree::Bytes(90)), &disk, &spawn);
 
     assert_eq!(spawned.get(), 1);
 }
@@ -307,7 +318,7 @@ fn a_disk_with_room_does_not_start_a_collector() {
         Ok(())
     };
 
-    schedule_low_disk_sweep(&config, crate::config::MinFree::Bytes(90), &disk, &spawn);
+    schedule_sweep_after_compile(&config, short_under(MinFree::Bytes(90)), &disk, &spawn);
 
     assert_eq!(spawned.get(), 0);
 }
@@ -335,7 +346,7 @@ fn a_disk_smaller_than_the_default_minimum_is_short_only_when_it_fills() {
         Ok(())
     };
 
-    schedule_low_disk_sweep(&config, crate::config::MinFree::ShareOfDisk, &disk, &spawn);
+    schedule_sweep_after_compile(&config, short_under(MinFree::ShareOfDisk), &disk, &spawn);
     assert_eq!(
         spawned.get(),
         0,
@@ -343,7 +354,7 @@ fn a_disk_smaller_than_the_default_minimum_is_short_only_when_it_fills() {
     );
 
     available.set(GIB / 2);
-    schedule_low_disk_sweep(&config, crate::config::MinFree::ShareOfDisk, &disk, &spawn);
+    schedule_sweep_after_compile(&config, short_under(MinFree::ShareOfDisk), &disk, &spawn);
     assert_eq!(
         spawned.get(),
         1,
@@ -370,7 +381,7 @@ fn low_disk_collection_respects_auto_off_and_the_sweep_stamp() {
     };
 
     config.gc.auto = false;
-    schedule_low_disk_sweep(&config, crate::config::MinFree::Bytes(90), &disk, &spawn);
+    schedule_sweep_after_compile(&config, short_under(MinFree::Bytes(90)), &disk, &spawn);
     assert_eq!(
         spawned.get(),
         0,
@@ -379,8 +390,292 @@ fn low_disk_collection_respects_auto_off_and_the_sweep_stamp() {
 
     config.gc.auto = true;
     assert!(crate::store::claim_sweep(&config.store_dir(), config.gc.interval).unwrap());
-    schedule_low_disk_sweep(&config, crate::config::MinFree::Bytes(90), &disk, &spawn);
+    schedule_sweep_after_compile(&config, short_under(MinFree::Bytes(90)), &disk, &spawn);
     assert_eq!(spawned.get(), 0, "a fresh sweep stamp is not due");
+}
+
+/// Only the growth limit: no disk is ever short.
+fn grown_past_limit(max_growth_bytes: u64) -> SweepTriggers {
+    SweepTriggers {
+        min_free: None,
+        max_growth_bytes: Some(max_growth_bytes),
+    }
+}
+
+/// Leave the store as a sweep that finished `ago` would have, with `free` on
+/// the cache disk at the time.
+fn swept(store: &Path, ago: Duration, free: u64) {
+    store::record_sweep(store).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(store.join("gc/v1/last-sweep"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - ago)
+        .unwrap();
+    FreeSpace {
+        cache: Some(free),
+        targets: None,
+    }
+    .record(store)
+    .unwrap();
+}
+
+#[test]
+fn free_space_lost_is_summed_over_the_disks_measured_both_times() {
+    let before = FreeSpace {
+        cache: Some(100),
+        targets: Some(50),
+    };
+    let now = |cache, targets| FreeSpace { cache, targets };
+
+    assert_eq!(before.lost(now(Some(70), Some(40))), 40);
+    assert_eq!(
+        before.lost(now(Some(70), Some(90))),
+        30,
+        "space freed on one disk does not hide what the other lost"
+    );
+    assert_eq!(before.lost(now(Some(130), Some(50))), 0);
+    assert_eq!(
+        before.lost(now(None, Some(40))),
+        10,
+        "a disk that cannot be measured has lost nothing"
+    );
+    assert_eq!(
+        now(Some(100), None).lost(now(Some(70), Some(0))),
+        30,
+        "a target disk nothing recorded has nothing to compare with"
+    );
+}
+
+#[test]
+fn the_free_space_record_is_replaced_in_place() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    assert_eq!(FreeSpace::recorded(store), None, "nothing has swept yet");
+
+    let first = FreeSpace {
+        cache: Some(u64::MAX),
+        targets: Some(u64::MAX - 1),
+    };
+    first.record(store).unwrap();
+    assert_eq!(FreeSpace::recorded(store), Some(first));
+    let length = std::fs::metadata(store.join(SWEEP_FREE_SPACE))
+        .unwrap()
+        .len();
+
+    // Shorter numbers, and one disk fewer: nothing of the longer record may
+    // show through the one written over it.
+    let second = FreeSpace {
+        cache: Some(7),
+        targets: None,
+    };
+    second.record(store).unwrap();
+    assert_eq!(FreeSpace::recorded(store), Some(second));
+    assert_eq!(
+        std::fs::metadata(store.join(SWEEP_FREE_SPACE))
+            .unwrap()
+            .len(),
+        length,
+        "every record is the same size"
+    );
+
+    std::fs::write(store.join(SWEEP_FREE_SPACE), b"not a record").unwrap();
+    assert_eq!(
+        FreeSpace::recorded(store),
+        Some(FreeSpace::default()),
+        "a record that cannot be read measures no growth"
+    );
+}
+
+#[test]
+fn growth_within_the_limit_waits_for_the_interval() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.target.views = false;
+    config.gc.interval = Duration::from_secs(3600);
+    // Past the floor and inside the interval: only growth can make it due.
+    swept(&config.store_dir(), Duration::from_secs(600), 100);
+    let spawned = std::cell::Cell::new(0);
+    let disk = |_path: &Path| {
+        Some(crate::util::DiskSpace {
+            total: 1000,
+            available: 60,
+        })
+    };
+    let spawn = |_config: &Config| {
+        spawned.set(spawned.get() + 1);
+        Ok(())
+    };
+
+    schedule_sweep_after_compile(&config, grown_past_limit(40), &disk, &spawn);
+    assert_eq!(spawned.get(), 0, "the disk has lost the limit and no more");
+
+    schedule_sweep_after_compile(&config, grown_past_limit(39), &disk, &spawn);
+    assert_eq!(spawned.get(), 1, "one byte past the limit is due");
+}
+
+#[test]
+fn growth_is_not_measured_without_a_limit_or_a_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.target.views = false;
+    config.gc.interval = Duration::from_secs(3600);
+    let store = config.store_dir();
+    swept(&store, Duration::from_secs(600), 100);
+    let spawned = std::cell::Cell::new(0);
+    let disk = |_path: &Path| {
+        Some(crate::util::DiskSpace {
+            total: 1000,
+            available: 10,
+        })
+    };
+    let spawn = |_config: &Config| {
+        spawned.set(spawned.get() + 1);
+        Ok(())
+    };
+
+    schedule_sweep_after_compile(&config, SweepTriggers::default(), &disk, &spawn);
+    assert_eq!(spawned.get(), 0, "gc.max_growth_size = none");
+
+    // A store last swept by an mbx that recorded no free space.
+    std::fs::remove_file(store.join(SWEEP_FREE_SPACE)).unwrap();
+    schedule_sweep_after_compile(&config, grown_past_limit(0), &disk, &spawn);
+    assert_eq!(spawned.get(), 0, "nothing to measure growth from");
+
+    config.gc.auto = false;
+    swept(&store, Duration::from_secs(600), 100);
+    schedule_sweep_after_compile(&config, grown_past_limit(0), &disk, &spawn);
+    assert_eq!(spawned.get(), 0, "gc.auto = false");
+}
+
+#[test]
+fn growth_past_the_limit_still_waits_out_the_floor() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.target.views = false;
+    config.gc.interval = Duration::from_secs(3600);
+    let store = config.store_dir();
+    let spawned = std::cell::Cell::new(0);
+    let disk = |_path: &Path| {
+        Some(crate::util::DiskSpace {
+            total: 1000,
+            available: 10,
+        })
+    };
+    let spawn = |_config: &Config| {
+        spawned.set(spawned.get() + 1);
+        Ok(())
+    };
+
+    swept(&store, LOW_DISK_INTERVAL - Duration::from_secs(60), 100);
+    schedule_sweep_after_compile(&config, grown_past_limit(40), &disk, &spawn);
+    assert_eq!(
+        spawned.get(),
+        0,
+        "a burst cannot start a collector after every compilation"
+    );
+
+    swept(&store, LOW_DISK_INTERVAL + Duration::from_secs(60), 100);
+    schedule_sweep_after_compile(&config, grown_past_limit(40), &disk, &spawn);
+    assert_eq!(spawned.get(), 1);
+}
+
+/// The check a finished build and the collector itself make, against the
+/// real disk: a record no disk could match reads as growth past any limit.
+#[test]
+fn a_grown_cache_brings_the_next_sweep_forward() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.gc.interval = Duration::from_secs(3600);
+    let store = config.store_dir();
+    let limited = RetentionSettings {
+        max_growth_bytes: Some(u64::MAX / 4),
+        ..RetentionSettings::default()
+    };
+
+    assert_eq!(
+        sweep_interval(&config, &limited),
+        config.gc.interval,
+        "no collection has recorded the disk yet"
+    );
+    swept(&store, Duration::ZERO, u64::MAX / 2);
+    assert_eq!(sweep_interval(&config, &limited), LOW_DISK_INTERVAL);
+    assert_eq!(
+        sweep_interval(&config, &RetentionSettings::default()),
+        config.gc.interval,
+        "no limit, no early sweep"
+    );
+    swept(&store, Duration::ZERO, 0);
+    assert_eq!(
+        sweep_interval(&config, &limited),
+        config.gc.interval,
+        "a disk with more free space than before has lost none"
+    );
+    swept(&store, Duration::ZERO, u64::MAX / 2);
+    config.gc.interval = Duration::ZERO;
+    assert_eq!(
+        sweep_interval(&config, &limited),
+        Duration::ZERO,
+        "a shorter configured interval stands"
+    );
+}
+
+#[test]
+fn a_finished_sweep_measures_growth_from_what_it_left() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.gc.auto = true;
+    config.gc.interval = Duration::from_secs(3600);
+    let store = config.store_dir();
+    let limited = RetentionSettings {
+        max_growth_bytes: Some(u64::MAX / 4),
+        ..RetentionSettings::default()
+    };
+    // Long enough ago to be due by growth, and not by the interval alone.
+    swept(&store, LOW_DISK_INTERVAL * 2, u64::MAX / 2);
+    assert!(store::sweep_is_due(
+        &store,
+        sweep_interval(&config, &limited)
+    ));
+    assert!(!store::sweep_is_due(&store, config.gc.interval));
+
+    sweep_store(&config, &limited);
+
+    let recorded = FreeSpace::recorded(&store).unwrap();
+    assert!(
+        recorded.cache.is_some_and(|free| free < u64::MAX / 4),
+        "the sweep recorded the disk as it found it: {recorded:?}"
+    );
+    assert_eq!(
+        sweep_interval(&config, &limited),
+        config.gc.interval,
+        "growth is measured from the sweep that just finished"
+    );
+    assert!(!store::sweep_is_due(
+        &store,
+        sweep_interval(&config, &limited)
+    ));
+}
+
+#[test]
+fn an_explicit_collection_records_free_space_and_a_dry_run_does_not() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let store = config.store_dir();
+    let retention = RetentionSettings::default();
+
+    gc::run(&config, u64::MAX, true, false, None, &retention).unwrap();
+    assert_eq!(FreeSpace::recorded(&store), None);
+
+    gc::run(&config, u64::MAX, false, false, None, &retention).unwrap();
+    assert!(
+        FreeSpace::recorded(&store).is_some_and(|free| free.cache.is_some()),
+        "`mbx gc` frees space too, and later growth is measured from there"
+    );
+    assert!(
+        !store.join("gc/v1/last-sweep").exists(),
+        "an explicit run still leaves the automatic interval alone"
+    );
 }
 
 #[test]

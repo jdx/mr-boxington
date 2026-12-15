@@ -950,7 +950,7 @@ fn compile_cached(
         if learned_enabled && final_output.status.success() {
             save_dep_info(&compilation, &outputs);
         }
-        session::check_low_disk_after_compile();
+        session::check_disk_after_compile();
         return Ok(exit_code(final_output.status));
     }
     // Released before the outputs are read back and published: hashing and
@@ -1263,7 +1263,7 @@ fn compile_cached(
     if !compiler_input_invalid && let Some(objects) = objects.take() {
         objects.remove_superseded(&output.status);
     }
-    session::check_low_disk_after_compile();
+    session::check_disk_after_compile();
     session::record_compiler_invocation_with_metadata(
         recorded_outcome,
         Some(&timing.crate_name),
@@ -1803,7 +1803,7 @@ fn compile_execution_only_build_script(
             if !forwarded {
                 let _ = replay_bytes(&[], &output.stderr);
             }
-            session::check_low_disk_after_compile();
+            session::check_disk_after_compile();
             return Ok(ExitCode::FAILURE);
         }
         session::report_shim_warning(&format!(
@@ -1871,7 +1871,7 @@ fn compile_execution_only_build_script(
             ));
         }
     }
-    session::check_low_disk_after_compile();
+    session::check_disk_after_compile();
     if !forwarded {
         let _ = replay_output(&output);
     }
