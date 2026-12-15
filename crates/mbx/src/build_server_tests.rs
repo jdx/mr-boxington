@@ -627,6 +627,13 @@ impl Transport {
             .join("hints/192.0.2.1-connecting-0.failed")
     }
 
+    #[cfg(target_os = "linux")]
+    fn stalled(&self) -> std::path::PathBuf {
+        self.directory
+            .path()
+            .join("hints/192.0.2.1-connecting-0.stalled")
+    }
+
     fn share(&self) -> eyre::Result<client::Shared> {
         // Run by `sh`, not as a program: a file just written can be refused
         // as busy while another test's child still holds it open.
@@ -726,6 +733,12 @@ fn a_socket_nothing_listens_on_is_cleared_before_a_connection_is_started() {
     let transport = Transport::new("exit 0");
     drop(std::os::unix::net::UnixListener::bind(transport.socket()).unwrap());
     assert!(transport.socket().exists());
+    // A process another test started while the listener was open holds a
+    // copy of it until it runs its program, and the socket answers until
+    // then.
+    assert!(eventually(
+        || client::look(&transport.socket()) == client::Socket::Dead
+    ));
     assert_eq!(transport.share().unwrap(), client::Shared::Starting);
     assert!(!transport.socket().exists());
     assert!(eventually(|| transport.calls().len() == 1));
@@ -746,23 +759,61 @@ fn a_failed_connection_nobody_was_told_of_in_time_is_forgotten() {
     assert!(eventually(|| transport.calls().len() == 1));
 }
 
+/// A socket whose queue of connections is full, as that of an ssh which is
+/// not taking any: nothing here takes one until the test does.
 #[cfg(target_os = "linux")]
-#[test]
-fn a_socket_whose_owner_stopped_taking_connections_is_not_waited_for() {
+fn full(transport: &Transport) -> std::os::unix::net::UnixListener {
     use std::os::fd::AsRawFd;
-    let transport = Transport::new("exit 0");
     let listener = std::os::unix::net::UnixListener::bind(transport.socket()).unwrap();
-    // A queue of one, so that it fills at once: nothing here ever takes a
-    // connection, as an ssh that has been stopped does not.
+    // A queue of one, so that it fills at once.
     // SAFETY: the descriptor is the listener's, which is still open.
     assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
-    assert!(client::listening(&transport.socket()));
-    let asked = std::time::Instant::now();
+    assert_eq!(client::look(&transport.socket()), client::Socket::Open);
     // Each look leaves a connection in the queue. One that waited for room
     // would never come back.
-    assert!((0..10_000).any(|_| !client::listening(&transport.socket())));
-    // And a new connection is started in its place, without waiting either.
-    assert_eq!(transport.share().unwrap(), client::Shared::Starting);
+    assert!((0..10_000).any(|_| client::look(&transport.socket()) == client::Socket::Full));
+    listener
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shared_connection_that_is_behind_is_left_alone_and_not_waited_for() {
+    let transport = Transport::new("exit 0");
+    let asked = std::time::Instant::now();
+    let listener = full(&transport);
+    for _ in 0..3 {
+        assert_eq!(transport.share().unwrap(), client::Shared::Starting);
+    }
     assert!(asked.elapsed() < std::time::Duration::from_secs(10));
+    // Removing the socket is the first step of replacing the connection.
+    assert!(transport.socket().exists());
+    assert!(transport.stalled().exists());
+    // Once it takes what it was asked for, it is used again, and a later
+    // moment of being behind is not counted from this one.
+    listener.set_nonblocking(true).unwrap();
+    while listener.accept().is_ok() {}
+    assert_eq!(transport.share().unwrap(), client::Shared::Ready);
+    assert!(!transport.stalled().exists());
+    assert!(transport.calls().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shared_connection_that_stays_behind_is_replaced() {
+    let transport = Transport::new("exit 0");
+    let _listener = full(&transport);
+    assert_eq!(transport.share().unwrap(), client::Shared::Starting);
+    assert!(transport.socket().exists());
+    // As an ssh that has been stopped would have it by now.
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(transport.stalled())
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    assert_eq!(transport.share().unwrap(), client::Shared::Starting);
+    assert!(!transport.socket().exists());
+    assert!(!transport.stalled().exists());
     assert!(eventually(|| transport.calls().len() == 1));
 }

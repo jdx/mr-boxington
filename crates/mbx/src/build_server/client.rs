@@ -31,6 +31,10 @@ const DOWN_FOR: Duration = Duration::from_secs(60);
 /// How long an SSH connection is given to come up before another is started.
 /// Nothing waits for it meanwhile, so this only has to outlast a slow sign-in.
 const CONNECTING_FOR: Duration = Duration::from_secs(30);
+/// How long a shared connection may leave the sessions it is asked for
+/// untaken before it is given up for stopped and replaced.
+#[cfg(unix)]
+const STALLED_FOR: Duration = Duration::from_secs(10);
 /// How long a server that refused a compiler is not asked about it again.
 const REFUSED_FOR: Duration = Duration::from_secs(10 * 60);
 /// How often one unreachable server is reported.
@@ -272,7 +276,8 @@ fn control_socket(state: &Path, name: &str) -> PathBuf {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Shared {
     Ready,
-    /// It is being made, by this call or an earlier one.
+    /// It is being made, by this call or an earlier one, or the process that
+    /// holds it is behind on taking sessions.
     Starting,
 }
 
@@ -290,6 +295,9 @@ pub(super) enum Shared {
 ///
 /// An attempt that fails leaves a file beside `note`. The first call to see
 /// it removes it and returns the error, so one failure is reported once.
+///
+/// A connection whose process is behind on taking sessions is left alone and
+/// not used. Only one that stays so for `STALLED_FOR` is replaced.
 #[cfg(unix)]
 pub(super) fn shared_connection(
     ssh: &[&str],
@@ -298,10 +306,6 @@ pub(super) fn shared_connection(
     note: &Path,
     errors: Stdio,
 ) -> Result<Shared> {
-    // ssh puts the socket in place only once the connection is signed in.
-    if listening(socket) {
-        return Ok(Shared::Ready);
-    }
     // Named by adding to the note's name: a server's name can hold dots, and
     // replacing what follows the last one would give two servers one file.
     let beside = |suffix: &str| {
@@ -309,6 +313,29 @@ pub(super) fn shared_connection(
         name.push(suffix);
         PathBuf::from(name)
     };
+    // Since when the connection's process has been behind, by this file's age.
+    let stalled = beside(".stalled");
+    // ssh puts the socket in place only once the connection is signed in.
+    match look(socket) {
+        Socket::Open => {
+            let _ = std::fs::remove_file(&stalled);
+            return Ok(Shared::Ready);
+        }
+        // A busy ssh catches up, and its connection is worth more than the
+        // sign-in that would replace it. One that has been stopped never
+        // does, and nothing else would ever replace that one.
+        Socket::Full => {
+            let Ok(since) = std::fs::metadata(&stalled).and_then(|file| file.modified()) else {
+                std::fs::create_dir_all(note.parent().expect("a note has a directory"))?;
+                std::fs::File::create(&stalled)?;
+                return Ok(Shared::Starting);
+            };
+            if since.elapsed().is_ok_and(|age| age < STALLED_FOR) {
+                return Ok(Shared::Starting);
+            }
+        }
+        Socket::Dead => {}
+    }
     let failed = beside(".failed");
     if let Ok(left) = std::fs::metadata(&failed).and_then(|file| file.modified()) {
         // One that nobody was told of in time says nothing about the server
@@ -328,13 +355,15 @@ pub(super) fn shared_connection(
     if !lock.try_lock()? || hint_active(note) {
         return Ok(Shared::Starting);
     }
-    if listening(socket) {
+    if look(socket) == Socket::Open {
         return Ok(Shared::Ready);
     }
     set_hint(note, CONNECTING_FOR, "connecting");
     // ssh will not share a connection through a path that is taken, even by
-    // a file nothing listens on.
+    // a file nothing listens on. The connection that replaces a stalled one
+    // starts with a clean record.
     let _ = std::fs::remove_file(socket);
+    let _ = std::fs::remove_file(&stalled);
     // The command ssh runs there ends at once and the connection stays, for
     // as long as `ControlPersist` says after its last session. Were the
     // connection not shared after all, it would end with the command instead
@@ -359,17 +388,31 @@ pub(super) fn shared_connection(
     Ok(Shared::Starting)
 }
 
-/// Whether a process is taking connections at a Unix socket, asked without
-/// waiting for an answer.
-///
-/// A file left by a process that has ended refuses the connection. So does,
-/// in effect, a process that has stopped taking them: once those it has not
-/// taken fill its queue, a connection that waited would wait for as long as
-/// the process stays stopped, and this runs before any limit on an offer
-/// applies. Such a socket counts as not listening, and a new connection is
-/// started in its place.
+/// What a look at a Unix socket found.
 #[cfg(unix)]
-pub(super) fn listening(socket: &Path) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Socket {
+    /// A process holds it and has room for a connection.
+    Open,
+    /// A process holds it, and the connections it has not taken yet fill its
+    /// queue: it is busy, or it has been stopped.
+    Full,
+    /// Nothing holds it, or it is not there.
+    Dead,
+}
+
+/// Look at a Unix socket by connecting to it, without waiting for an answer.
+///
+/// A connection that waited for room in a full queue would wait for as long
+/// as the process stays stopped, and this runs before any limit on an offer
+/// applies. Linux says the queue is full. Other systems refuse the connection
+/// as they do for a file whose process has ended, and such a socket is `Dead`
+/// there.
+///
+/// Every look that finds room leaves a connection for the process to take
+/// and find closed.
+#[cfg(unix)]
+pub(super) fn look(socket: &Path) -> Socket {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     let path = socket.as_os_str().as_bytes();
@@ -377,7 +420,7 @@ pub(super) fn listening(socket: &Path) -> bool {
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     // Shorter than the field, so that the zero after it ends the path.
     if path.len() >= address.sun_path.len() || path.contains(&0) {
-        return false;
+        return Socket::Dead;
     }
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (to, from) in address.sun_path.iter_mut().zip(path) {
@@ -386,21 +429,31 @@ pub(super) fn listening(socket: &Path) -> bool {
     // SAFETY: creates a descriptor, which is owned from the next line on.
     let descriptor = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     if descriptor < 0 {
-        return false;
+        return Socket::Dead;
     }
     // SAFETY: just created, and owned by nothing else.
     let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
     let raw = descriptor.as_raw_fd();
     // SAFETY: the descriptor is open, these calls set its flags, and the
     // address outlives the call that reads it, which is told its size.
-    unsafe {
-        libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) == 0
-            && libc::fcntl(raw, libc::F_SETFL, libc::O_NONBLOCK) == 0
-            && libc::connect(
-                raw,
-                (&raw const address).cast(),
-                size_of::<libc::sockaddr_un>() as libc::socklen_t,
-            ) == 0
+    let connected = unsafe {
+        if libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) != 0
+            || libc::fcntl(raw, libc::F_SETFL, libc::O_NONBLOCK) != 0
+        {
+            return Socket::Dead;
+        }
+        libc::connect(
+            raw,
+            (&raw const address).cast(),
+            size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if connected == 0 {
+        return Socket::Open;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(code) if code == libc::EAGAIN || code == libc::EINPROGRESS => Socket::Full,
+        _ => Socket::Dead,
     }
 }
 
