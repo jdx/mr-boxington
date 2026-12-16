@@ -363,7 +363,10 @@ impl Invocation {
                 || arg.starts_with("--emit")
                 || arg.starts_with("--output-format")
                 || arg == "-Zunstable-options"
-        }) {
+        }) || arguments_utf8
+            .windows(2)
+            .any(|pair| pair[0] == "-Z" && pair[1] == "unstable-options")
+        {
             bail!("rustdoc invocation owns its execution or merge mode");
         }
         let output = output_directory(arguments)
@@ -1488,6 +1491,19 @@ mod tests {
             std::fs::read(invocation.parts_root().unwrap().join("widget/lib.json")).unwrap(),
             b"parts"
         );
+    }
+
+    #[test]
+    fn unstable_options_in_either_spelling_are_left_to_rustdoc() {
+        for spelling in [&["-Zunstable-options"][..], &["-Z", "unstable-options"]] {
+            let arguments = spelling
+                .iter()
+                .chain(&["-o", "doc"])
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            let error = Invocation::parse(&arguments).err().unwrap();
+            assert!(error.to_string().contains("merge mode"), "{error}");
+        }
     }
 
     #[test]
