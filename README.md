@@ -91,8 +91,8 @@ Verified release archives are available for Linux, macOS, and Windows.
   their own.
 - **Faster local edits.** mbx keeps private incremental state for crates you
   are changing while sharing eligible work across the rest of the build.
-- **CI reuse.** Use the GitHub Actions cache, a compatible cache server, or an
-  S3-compatible bucket. mbx writes to a cache server or bucket only from
+- **CI reuse.** Use the GitHub Actions cache, a compatible cache server, an
+  S3-compatible bucket, or an OCI registry. mbx writes to a remote only from
   pushes to protected branches, so pull request builds only read from it.
 - **An explanation for each result.** The build summary counts each kind of
   [cache result](https://mr-boxington.jdx.dev/cache-results) separately: hits,

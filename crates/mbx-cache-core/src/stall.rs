@@ -4,7 +4,7 @@
 //! remote, because every object is charged that deadline again. Reads and
 //! uploads are best effort, so once the losses of one kind add up past a
 //! budget the session stops making that kind of request and builds locally.
-//! Both remote backends, the cache server and an S3 bucket, share this.
+//! The cache server, an S3 bucket, and an OCI registry share this.
 
 use crate::{is_transient, is_write_conflict};
 use eyre::{Result, bail};
