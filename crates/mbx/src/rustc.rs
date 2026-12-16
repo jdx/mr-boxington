@@ -4442,6 +4442,9 @@ fn restore_result(
         // touching it here preserves the same ordering as a real compilation.
         if restore_outputs
             && output_already_in_place(&node, &destination, session::file_digest_cache())
+            // One linked into another target directory too is replaced
+            // instead, so the new time stays in this one.
+            && crate::materialize::may_restamp(&destination, source)
         {
             mark_output_restored(&destination)?;
             restore.reused_output_files = restore.reused_output_files.saturating_add(1);

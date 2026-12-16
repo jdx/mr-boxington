@@ -208,8 +208,8 @@ fn stage_verified_cached_output_linking(
     // produced the file now, so give the restored output the same ordering.
     //
     // A hard link has no timestamp of its own, so this moves the store
-    // object's. That is the ordering every link of it wants -- an output is
-    // only restored because something intends to use it now -- but it does
+    // object's. No other target directory sees that: an object one already
+    // holds is not linked again (`hard_link_cached_output`). It does
     // cost this session's remembered identity for that blob, which the agent
     // re-establishes by reading it again if some later action asks for the
     // same bytes. Output blobs are asked for about once per build, so the
@@ -232,8 +232,9 @@ fn stage_verified_cached_output_linking(
 /// independent inode that merely shares data blocks, so it carries its own
 /// mode and timestamps and a writer breaks the sharing rather than the store.
 ///
-/// A hard link shares the object itself, which is why it is second and why the
-/// object is made read-only before a link to it exists. It is not a nicety on
+/// A hard link shares the object itself, which is why it is second, why the
+/// object is made read-only before a link to it exists, and why only one target
+/// directory at a time gets one. It is not a nicety on
 /// a filesystem with no clone support: ext4 is what most Linux CI and most
 /// Linux developer machines run, and there the alternative is copying every
 /// restored byte -- on a warm build of a mid-size workspace, gigabytes of
@@ -289,8 +290,8 @@ fn hard_link_cached_output(source: &Path, destination: &Path, node: &CacheFileNo
     let Ok(file) = std::fs::File::open(source) else {
         return false;
     };
-    // Held for the rest of this function, and the reason the mode is read
-    // after it rather than before.
+    // Held for the rest of this function, and the reason the link count and
+    // mode are read after it rather than before.
     //
     // "Only ever take permissions away" is not a property a process can
     // establish on its own, because it compares against a mode it read
@@ -311,12 +312,18 @@ fn hard_link_cached_output(source: &Path, destination: &Path, node: &CacheFileNo
     let Ok(metadata) = file.metadata() else {
         return false;
     };
+    // Every name of this object has the same modification time, and every
+    // restore moves it to now. A second name is a file in a target directory,
+    // where Cargo would read the new time as a rebuild and recompile whatever
+    // depends on it. So the store's name is the only other one a link may
+    // have; a later restore copies, and its checkout gets a time of its own.
+    if metadata.nlink() > 1 {
+        return false;
+    }
     let current = metadata.permissions().mode() & 0o7777;
     // A link carries no mode of its own, so the object's mode is the mode of
-    // every path linked to it, and this restore cannot be the only one holding
-    // an opinion about it. Matching already is the ordinary case and the one
-    // that keeps this cheap: the same bytes restored into a second target
-    // directory want the mode the first one gave them.
+    // every path linked to it, including ones linked after this one is gone.
+    // Matching already is the ordinary case and the one that keeps this cheap.
     //
     // Otherwise the object is relabelled, under one rule: a relabel may only
     // take readership away, and may never touch whether the object runs.
@@ -418,6 +425,32 @@ fn take_exclusive_lock(file: &std::fs::File) -> bool {
 #[cfg(unix)]
 fn readable_by_owner(mode: u32) -> bool {
     mode & 0o400 != 0
+}
+
+/// Whether a restore may move `destination`'s modification time to now without
+/// also moving it for a file in another target directory.
+///
+/// Wherever mbx makes files in two target directories one file, it is
+/// read-only, so a writable file is safe to stamp. A read-only one is safe
+/// while `object`, the store's, is the only other name it has.
+#[cfg(unix)]
+pub(crate) fn may_restamp(destination: &Path, object: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(metadata) = std::fs::metadata(destination) else {
+        return false;
+    };
+    owner_can_write(&metadata)
+        || metadata.nlink() == 1
+        || (metadata.nlink() == 2
+            && std::fs::metadata(object).is_ok_and(|object| {
+                (object.dev(), object.ino()) == (metadata.dev(), metadata.ino())
+            }))
+}
+
+/// Windows restores are never hard links.
+#[cfg(windows)]
+pub(crate) fn may_restamp(_destination: &Path, _object: &Path) -> bool {
+    true
 }
 
 /// Give a file the modification time a compiler writing it now would.
@@ -1302,13 +1335,9 @@ mod materialization_tests {
     }
 
     #[test]
-    fn a_non_executable_output_never_takes_the_executable_bit_off_a_shared_object() {
+    fn a_non_executable_output_never_takes_the_executable_bit_off_an_object() {
         let root = tempfile::tempdir().unwrap();
         let source = blob(root.path(), "blob", b"program", 0o555);
-        // A binary in somebody else's target directory is already running off
-        // this object.
-        let theirs = root.path().join("their-binary");
-        std::fs::hard_link(&source, &theirs).unwrap();
 
         let (staged, materialization) = stage_verified_cached_output_with(
             root.path(),
@@ -1326,9 +1355,9 @@ mod materialization_tests {
             0o644
         );
         assert_eq!(
-            std::fs::metadata(&theirs).unwrap().permissions().mode() & 0o111,
+            std::fs::metadata(&source).unwrap().permissions().mode() & 0o111,
             0o111,
-            "their binary still runs"
+            "the object still runs"
         );
     }
 
@@ -1472,31 +1501,80 @@ mod materialization_tests {
     }
 
     #[test]
-    fn relabelling_a_shared_object_may_only_take_permissions_away() {
+    fn relabelling_an_object_takes_permissions_away() {
         let root = tempfile::tempdir().unwrap();
         let source = blob(root.path(), "blob", b"shared", 0o444);
-        // Somebody else's target directory is already holding this object.
-        let theirs = root.path().join("their-output");
-        std::fs::hard_link(&source, &theirs).unwrap();
         let mut private = node(b"shared", false);
         private.mode = 0o600;
 
         let (staged, materialization) =
             stage_verified_cached_output_with(root.path(), 0, &source, &private, no_clone).unwrap();
 
-        // Two restores of one digest can read the link count in the same
-        // instant, so the rule has to hold whichever order they land in.
-        // Tightening does: their link ends up less readable than it was,
-        // never more, and its owner can still read it.
         assert_eq!(materialization, Materialization::Hardlink);
         assert_eq!(
             std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
             0o400
         );
-        assert_eq!(
-            std::fs::metadata(&theirs).unwrap().permissions().mode() & 0o777,
-            0o400
-        );
+    }
+
+    #[test]
+    fn an_object_another_target_holds_is_copied_and_its_time_left_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let source = blob(root.path(), "blob", b"rlib", 0o644);
+        let (theirs, materialization) = stage_verified_cached_output_with(
+            root.path(),
+            0,
+            &source,
+            &node(b"rlib", false),
+            no_clone,
+        )
+        .unwrap();
+        assert_eq!(materialization, Materialization::Hardlink);
+        // Cargo in that target compares this time with what it built later.
+        let built = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        set_modified(&theirs, built).unwrap();
+
+        let (ours, materialization) = stage_verified_cached_output_with(
+            root.path(),
+            1,
+            &source,
+            &node(b"rlib", false),
+            no_clone,
+        )
+        .unwrap();
+
+        assert_eq!(materialization, Materialization::Copy);
+        let theirs = std::fs::metadata(&theirs).unwrap();
+        assert_eq!(theirs.modified().unwrap(), built);
+        let ours = std::fs::metadata(&ours).unwrap();
+        assert_ne!(ours.ino(), theirs.ino());
+        assert!(ours.modified().unwrap() > built);
+        assert_eq!(ours.permissions().mode() & 0o777, 0o644);
+    }
+
+    #[test]
+    fn only_a_file_no_other_target_holds_may_be_restamped() {
+        let root = tempfile::tempdir().unwrap();
+        let object = blob(root.path(), "blob", b"rlib", 0o444);
+        let ours = root.path().join("ours");
+        std::fs::hard_link(&object, &ours).unwrap();
+        assert!(may_restamp(&ours, &object), "only the store shares it");
+
+        let theirs = root.path().join("theirs");
+        std::fs::hard_link(&object, &theirs).unwrap();
+        assert!(!may_restamp(&ours, &object), "another target holds it too");
+
+        // The store replaced its object, leaving two targets on the old one.
+        std::fs::remove_file(&object).unwrap();
+        let object = blob(root.path(), "blob", b"rlib", 0o444);
+        assert!(!may_restamp(&ours, &object));
+        std::fs::remove_file(&theirs).unwrap();
+        assert!(may_restamp(&ours, &object), "nothing else names it");
+
+        // Cargo's own uplift of a file a compiler wrote.
+        let written = blob(root.path(), "written", b"rlib", 0o644);
+        std::fs::hard_link(&written, root.path().join("uplifted")).unwrap();
+        assert!(may_restamp(&written, &object));
     }
 
     #[cfg(unix)]

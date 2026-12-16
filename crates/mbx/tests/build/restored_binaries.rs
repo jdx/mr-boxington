@@ -6,8 +6,10 @@ use std::os::unix::fs::MetadataExt as _;
 
 /// Restored by link where the filesystem cannot clone, with the workspace root
 /// mapped so a second checkout restores the first one's results.
-const SHARED: [(&str, &str); 2] = [
+const SHARED: [(&str, &str); 3] = [
     ("MBX_RESTORE_HARDLINK", "1"),
+    // So the first checkout's compiled outputs do not hold the store's objects.
+    ("MBX_STORE_HARDLINK", "0"),
     ("MBX_SHARE_WORKSPACE_ROOT", "1"),
 ];
 
@@ -163,5 +165,34 @@ fn a_restored_binary_is_a_writable_file_of_its_own() {
             "{} (cloning: {cloning})",
             library.display()
         );
+    }
+    // A third checkout restores the same objects. The second one holds them,
+    // and a restore stamps its output with the time it ran, so sharing one
+    // would make Cargo in the second recompile what depends on it.
+    let modified = |libraries: &[PathBuf]| -> Vec<std::time::SystemTime> {
+        libraries
+            .iter()
+            .map(|library| std::fs::metadata(library).unwrap().modified().unwrap())
+            .collect()
+    };
+    let before = modified(&libraries);
+    let third = tempfile::tempdir().unwrap();
+    copy_sources(first.path(), third.path());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let (restored, _) = build_with(
+        third.path(),
+        store.path(),
+        &reports.path().join("third.json"),
+        &SHARED,
+    );
+    assert_eq!(count(&restored, "misses"), 0, "{restored}");
+    assert_eq!(run_above(third.path()), "42");
+    assert_eq!(
+        modified(&libraries),
+        before,
+        "a restore elsewhere must not touch this checkout's libraries"
+    );
+    for library in target_files(third.path(), |name| name.ends_with(".rlib")) {
+        assert!(!shares_with(&library, &inodes), "{}", library.display());
     }
 }

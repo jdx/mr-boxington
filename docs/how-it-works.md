@@ -169,7 +169,8 @@ first of these methods that works:
    by path are linked: `.rlib` and `.rmeta` files, proc macros, build scripts,
    and test and bench harnesses.
 3. **Copy.** mbx copies the bytes when `restore_hardlink` is off, when it can
-   neither clone nor link, when the output is a binary, an example, a
+   neither clone nor link, when another target directory already holds the
+   store object, when the output is a binary, an example, a
    `harness = false` test or bench, or a `cdylib`, `dylib`, or `staticlib`
    library, which a job may strip, patch, or sign in place, and when the
    output needs a mode the store object cannot carry (see
@@ -183,7 +184,7 @@ reaches the store.
 
 Most Linux CI runners and many Linux developer machines use ext4, which has no
 clone support at all, so on those machines linking is what keeps a warm
-restore from writing every cached byte. Windows never hard links a restored
+restore into a single target directory from writing every cached byte. Windows never hard links a restored
 output: a read-only file there cannot be deleted until its attribute is
 cleared, and the store object relies on staying read-only. Without ReFS
 cloning, restores on Windows copy whatever `restore_hardlink` says.
@@ -194,7 +195,9 @@ handled. `MBX_STATS_REPORT` includes the same values as
 `reflinked_output_files`, `reflinked_output_bytes`, `hardlinked_output_files`,
 `hardlinked_output_bytes`, `copied_output_files`, and `copied_output_bytes`.
 An output whose destination already holds the same bytes stays where it is;
-mbx refreshes the modification time of a Rust output kept this way. The
+mbx refreshes the modification time of a Rust output kept this way, unless the
+file is also linked into another target directory, in which case it replaces
+it. The
 summary counts it as `already in place`, and the report as
 `reused_output_files` and `reused_output_bytes`.
 
@@ -206,7 +209,10 @@ a copy, since restores there never hard link.
 
 A hard link is another name for the store object rather than a copy of it, so
 it shares that object's mode and modification time with every other path
-linked to it. mbx makes the object read-only before linking to it, so the
+linked to it. A restore sets the modification time to now, which Cargo in
+another target directory holding the same file would read as a rebuild, so mbx
+links a cached file into one target directory at a time and copies it into any
+other. mbx makes the object read-only before linking to it, so the
 filesystem refuses a compiler that would overwrite a restored output instead
 of letting it rewrite bytes every other checkout shares. mbx unlinks such an
 output before it runs a real compiler, so rebuilding through mbx

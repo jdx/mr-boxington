@@ -208,8 +208,8 @@ fn linked_outputs_share_the_store_and_later_edits_still_build() {
     // A job runs, strips or ships the binary, so it is never linked.
     assert_independent_and_writable(&binaries, &inodes);
 
-    // Another checkout restores the build from the same objects, so one inode
-    // now backs the store and both targets.
+    // Another checkout restores the build from the same objects. The first
+    // one holds them, so it gets files of its own.
     copy_sources(first.path(), second.path());
     let (restored, _) = build_with(
         second.path(),
@@ -220,11 +220,11 @@ fn linked_outputs_share_the_store_and_later_edits_still_build() {
     assert_eq!(count(&restored, "misses"), 0, "{restored}");
     assert!(count(&restored, "hits") >= 3, "{restored}");
     assert_eq!(run_above(second.path()), "42");
-    if !cloning {
-        let unlinked = unlinked(&library_outputs(second.path()), &inodes);
+    for output in library_outputs(second.path()) {
         assert!(
-            unlinked.is_empty(),
-            "the second checkout should restore libraries by link: {unlinked:#?}"
+            !shares_with(&output, &inodes),
+            "{} should not be shared with the first checkout",
+            output.display()
         );
     }
     let restored_binaries = binary_outputs(second.path());
@@ -232,8 +232,8 @@ fn linked_outputs_share_the_store_and_later_edits_still_build() {
     assert_independent_and_writable(&restored_binaries, &store_inodes(store.path()));
 
     // An edit in the first checkout recompiles base and its dependents over
-    // outputs the store and the second checkout share. The compiler must
-    // write new files rather than through the shared ones.
+    // outputs the store shares. The compiler must write new files rather
+    // than through the shared ones.
     edit_base(first.path(), 22);
     build_with(
         first.path(),
@@ -391,10 +391,11 @@ fn shared_libraries_are_copied_and_build_scripts_still_linked() {
     let shared = shared_library_outputs(second.path());
     assert!(!shared.is_empty(), "the cdylib should be restored");
     assert_independent_and_writable(&shared, &inodes);
+    // The first checkout holds the build script, so this one gets a copy.
+    let scripts = build_script_outputs(second.path());
+    assert!(!scripts.is_empty(), "the build script should be restored");
     assert!(
-        build_script_outputs(second.path())
-            .iter()
-            .any(|script| shares_with(script, &inodes)),
-        "the restored build script should be linked"
+        !scripts.iter().any(|script| shares_with(script, &inodes)),
+        "the restored build script should not be shared: {scripts:#?}"
     );
 }
