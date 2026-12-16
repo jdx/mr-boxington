@@ -446,6 +446,8 @@ pub struct CacheAgent {
     /// Blobs a build's own lookup could not fetch because the download budget
     /// was spent, so the response can say that instead of reporting them gone.
     budget_refused_blobs: Arc<Mutex<BTreeSet<CacheDigest>>>,
+    /// Blobs the remote cache was asked for and no longer holds.
+    absent_remote_blobs: Arc<Mutex<BTreeSet<CacheDigest>>>,
     pending_remote_actions: Arc<Mutex<BTreeMap<CacheDigest, RemoteActionResult>>>,
     /// Results this session wrote to the local store and has not had a hit
     /// on yet. A record written just now looks recently used, but the objects
@@ -1108,6 +1110,7 @@ impl CacheAgent {
             remote_download_limit,
             remote_download_bytes: Arc::new(AtomicU64::new(0)),
             budget_refused_blobs: Arc::new(Mutex::new(BTreeSet::new())),
+            absent_remote_blobs: Arc::default(),
             pending_remote_actions: Arc::new(Mutex::new(BTreeMap::new())),
             stored_results: Arc::new(Mutex::new(BTreeSet::new())),
             first_uses: Arc::default(),
@@ -1287,6 +1290,55 @@ impl CacheAgent {
                 Err(observed) => current = observed,
             }
         }
+    }
+
+    /// Whether `error` says the remote cache does not hold `digest`, in which
+    /// case it is remembered for the summary and the caller warns of nothing:
+    /// what needed the blob is a miss.
+    fn noted_as_absent(&self, digest: &CacheDigest, error: &eyre::Report) -> bool {
+        if error.downcast_ref::<crate::RemoteBlobAbsent>().is_none() {
+            return false;
+        }
+        debug!("{error:#}");
+        self.absent_remote_blobs
+            .lock()
+            .unwrap()
+            .insert(digest.clone());
+        true
+    }
+
+    /// The earlier records for `result`'s action that name a blob the remote
+    /// no longer holds, any of which publishing `result` has to overwrite.
+    ///
+    /// The candidates are the one fetched from the remote and `local`, the one
+    /// this store held before `result`: a local record answers a lookup
+    /// without the remote's being read, even once its blobs are gone.
+    fn broken_records(
+        &self,
+        result: &RemoteActionResult,
+        local: Option<RemoteActionResult>,
+    ) -> Vec<RemoteActionResult> {
+        let absent = self.absent_remote_blobs.lock().unwrap().clone();
+        if absent.is_empty() {
+            return Vec::new();
+        }
+        let fetched = self
+            .pending_remote_actions
+            .lock()
+            .unwrap()
+            .get(&result.action)
+            .cloned();
+        [fetched, local]
+            .into_iter()
+            .flatten()
+            .filter(|earlier| earlier != result)
+            .filter(|earlier| {
+                self.actions
+                    .named_objects(earlier)
+                    .iter()
+                    .any(|digest| absent.contains(digest))
+            })
+            .collect()
     }
 
     /// The error to answer a lookup with when the budget, not the remote, is
@@ -2363,6 +2415,7 @@ impl CacheAgent {
             unit_outcomes: self.stats.unit_outcomes.lock().unwrap().clone(),
             remote_failures: self.stats.remote_failures.load(Ordering::Relaxed),
             remote_skipped: self.stats.remote_skipped.load(Ordering::Relaxed),
+            remote_absent_blobs: self.absent_remote_blobs.lock().unwrap().len() as u64,
             remote_manifest_lookups: self.stats.remote_manifest_lookups.load(Ordering::Relaxed),
             remote_manifest_lookup_duration_ns: self
                 .stats
@@ -2748,7 +2801,7 @@ impl CacheAgent {
         match self.fetch_remote_blob(remote, digest).await {
             Ok(path) => Ok(AgentResponse::Blob { path: Some(path) }),
             Err(error) => {
-                if !self.reported_as_unreachable(&error) {
+                if !self.reported_as_unreachable(&error) && !self.noted_as_absent(digest, &error) {
                     warn!(
                         "remote cache blob lookup failed for {}: {error}",
                         digest.hash
@@ -2996,13 +3049,15 @@ impl CacheAgent {
         result: &RemoteActionResult,
         connection: &ConnectionUploads,
     ) -> Result<AgentResponse> {
-        let path = {
+        let (path, previous) = {
             let publication = self.publication_lock(&result.action);
             let _guard = publication.lock().await;
+            // Read before it is replaced. An unreadable record names nothing.
+            let previous = self.actions.find(&result.action).ok().flatten();
             let path = self.actions.store(result)?;
             // A result this session produced replaces whatever it prefetched.
             self.first_uses.produced(&result.action);
-            path
+            (path, previous)
         };
         self.stored_results
             .lock()
@@ -3012,7 +3067,8 @@ impl CacheAgent {
             // The descriptor is read on the upload worker, off this request; a
             // missing one leaves the server to judge the upload.
             let descriptor = self.cas.path_for(&result.action).ok();
-            uploads.queue_action_result(result, descriptor, connection);
+            let broken = self.broken_records(result, previous);
+            uploads.queue_action_result(result, descriptor, broken, connection);
         }
         Ok(AgentResponse::ActionStored { path })
     }

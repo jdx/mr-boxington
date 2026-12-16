@@ -32,6 +32,20 @@ pub(crate) fn report_shim_warning(message: &str) {
     report_shim_diagnostic(Severity::Warning, message);
 }
 
+/// Report why a cached result was not used: a warning, unless it was only
+/// that a blob it names is gone, which the session summary counts once.
+pub(crate) fn report_restore_failure(what: &str, error: &eyre::Report) {
+    let message = format!("{what}: {error:#}");
+    if error
+        .downcast_ref::<crate::materialize::MissingBlob>()
+        .is_some()
+    {
+        report_shim_debug(&message);
+    } else {
+        report_shim_warning(&message);
+    }
+}
+
 /// Transient scheduler feedback at warning level, without storing each update
 /// in the session's capped diagnostic history. Compiler stderr stays reserved.
 pub(crate) fn report_shim_progress(message: &str) {

@@ -1366,6 +1366,11 @@ fn serve(stream: TcpStream, objects: &Mutex<BTreeMap<String, Vec<u8>>>, writes: 
                         ("200 OK", Some(etag), Vec::new())
                     }
                 }
+                // No `Last-Modified`, so no blob looks old enough to rewrite.
+                "HEAD" => match objects.get(&key) {
+                    Some(bytes) => ("200 OK", Some(tag(bytes)), Vec::new()),
+                    None => ("404 Not Found", None, Vec::new()),
+                },
                 _ => ("405 Method Not Allowed", None, error("MethodNotAllowed")),
             }
         };

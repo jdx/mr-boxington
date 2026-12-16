@@ -38,6 +38,10 @@ pub(crate) const PREDICTION_VERSION: u8 = 6;
 /// contain the publishing checkout's canonical target paths. Keys before 6
 /// named no profile, so profiles that compile a script identically shared
 /// their runs.
+///
+/// Digesting environment values did not move this number. The descriptor kept
+/// its shape, the keys differ anyway, and a cache server refuses uploads of a
+/// schema newer than the one it knows.
 pub(crate) const ACTION_SCHEMA_VERSION: u8 = 6;
 
 #[derive(Debug, Serialize)]
@@ -53,6 +57,7 @@ struct Action<'a> {
     /// is a different entry instead of a stale restore. See [`crate::ar`].
     archive_timestamps: Option<&'a str>,
     binary_action: &'a CacheDigest,
+    /// Digests from [`environment_digest`], like `environment`.
     cargo_environment: &'a BTreeMap<String, Option<String>>,
     /// The package directory of a result kept per checkout. Checkouts that
     /// share one target directory share `OUT_DIR` too, so that alone does not
@@ -65,6 +70,9 @@ struct Action<'a> {
     /// reused across checkouts. Absent from every key without such a root.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     embedded_roots: &'a BTreeMap<&'static str, BTreeSet<String>>,
+    /// The variables the script declares, each with the digest of its value
+    /// or `null` when unset. Never the values: this descriptor is stored as a
+    /// blob, in a shared cache too, and a script may watch a token.
     environment: &'a BTreeMap<String, Option<String>>,
     /// The commit checked out around the package, `null` when there is none,
     /// for a result keyed on it: its output embedded that commit, or no
@@ -629,9 +637,9 @@ pub(crate) fn run() -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             Ok(None) => {}
-            Err(error) => session::report_shim_warning(&format!(
-                "build-script result was not restored: {error:#}"
-            )),
+            Err(error) => {
+                session::report_restore_failure("build-script result was not restored", &error)
+            }
         }
     }
     if !looked_up {
@@ -1144,7 +1152,7 @@ fn build_action(
                         .map_err(|_| eyre::eyre!("environment input is not UTF-8: {name}"))
                 })
                 .transpose()?
-                .map(|value| normalize_environment_value(&value, &mappings));
+                .map(|value| environment_digest(&value, &mappings));
             Ok((name.clone(), value))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
@@ -2490,6 +2498,12 @@ fn normalize_environment_value(value: &str, mappings: &[PathMapping]) -> String 
     .expect("normalizing UTF-8 paths preserves UTF-8")
 }
 
+/// What the key records of one environment value: the digest of its portable
+/// spelling, so checkouts agree on it and the value itself is never stored.
+fn environment_digest(value: &str, mappings: &[PathMapping]) -> String {
+    CacheDigest::blake3(normalize_environment_value(value, mappings).as_bytes()).hash
+}
+
 /// Cargo-provided values that are implicit inputs to the build-script unit.
 /// Cargo reruns the script when these change even though scripts do not emit
 /// `rerun-if-env-changed` for them, so the execution key must do the same.
@@ -2521,7 +2535,7 @@ fn cargo_environment(mappings: &[PathMapping]) -> BTreeMap<String, Option<String
         .map(|name| {
             let value = std::env::var(&name)
                 .ok()
-                .map(|value| normalize_environment_value(&value, mappings));
+                .map(|value| environment_digest(&value, mappings));
             (name, value)
         })
         .collect()
@@ -3378,6 +3392,56 @@ mod tests {
             .unwrap();
         assert!(parsed.default_package);
         assert_eq!(parsed.inputs, ["${build_script_manifest_dir}"]);
+    }
+
+    #[test]
+    fn environment_digests_follow_the_value_and_not_the_checkout() {
+        let [first, second] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let mappings = |root: &Path| {
+            build_script_mappings_with_env(|name| {
+                (name == "CARGO_MANIFEST_DIR").then(|| root.to_path_buf())
+            })
+        };
+        let digest = |root: &Path, value: &Path| {
+            environment_digest(value.to_str().unwrap(), &mappings(root))
+        };
+        assert_eq!(
+            digest(first.path(), &first.path().join("header.h")),
+            digest(second.path(), &second.path().join("header.h")),
+        );
+        assert_ne!(
+            environment_digest("one", &[]),
+            environment_digest("two", &[])
+        );
+        assert_ne!(environment_digest("", &[]), environment_digest("one", &[]));
+    }
+
+    #[test]
+    fn the_action_descriptor_holds_digests_of_environment_values() {
+        const UNSET: &str = "MBX_TEST_NEVER_SET_BY_ANYTHING";
+        let prediction = Prediction {
+            default_package: false,
+            embedded_roots: Vec::new(),
+            environment: vec!["CARGO_PKG_NAME".into(), UNSET.into()],
+            head: false,
+            inputs: Vec::new(),
+            link_dirs: Vec::new(),
+            portable_out_dir: true,
+            version: 5,
+        };
+        let (bytes, _) = build_action(
+            &CacheDigest::blake3(b"binary"),
+            &prediction,
+            &CheckoutHead::Read(None),
+        )
+        .unwrap()
+        .unwrap();
+        let descriptor: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        // Cargo sets this for the test process itself.
+        let digest = CacheDigest::blake3(env!("CARGO_PKG_NAME").as_bytes()).hash;
+        assert_eq!(descriptor["environment"]["CARGO_PKG_NAME"], *digest);
+        assert_eq!(descriptor["cargo_environment"]["CARGO_PKG_NAME"], *digest);
+        assert!(descriptor["environment"][UNSET].is_null());
     }
 
     #[test]

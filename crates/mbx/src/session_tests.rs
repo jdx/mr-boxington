@@ -1654,9 +1654,9 @@ fn an_off_summary_still_writes_the_versioned_stats_report() {
     // Bumped whenever the report grows a field, so a reader can tell from the
     // version alone which ones it may expect.
     // Bumped to 5 when `compiler` stopped carrying an "incremental" entry and
-    // the count moved to a field of its own, and to 6 for the
-    // `shared_state_*` fields.
-    assert_eq!(report["version"], 6);
+    // the count moved to a field of its own, to 6 for the `shared_state_*`
+    // fields, and to 7 for `remote_absent_blobs`.
+    assert_eq!(report["version"], 7);
     assert_eq!(report["predictions_loaded"], 11);
     assert_eq!(report["session_duration_ns"], 42);
     assert_eq!(report["hits"], 2);

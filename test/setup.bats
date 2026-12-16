@@ -581,6 +581,66 @@ EOF
   assert_file_exists "$BATS_TEST_TMPDIR/second-doc-target/doc/fixture/index.html"
 }
 
+write_documented_project() {
+  local project="$1"
+  write_project "$project"
+  cat >"$project/src/lib.rs" <<'RS'
+#[doc = env!("DOC_GREETING")]
+pub fn greeting() {}
+include!(concat!(env!("OUT_DIR"), "/built.rs"));
+RS
+  cat >"$project/build.rs" <<'RS'
+fn main() {
+    println!("cargo:rerun-if-env-changed=BUILD_VALUE");
+    let value = std::env::var("BUILD_VALUE").unwrap();
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(
+        out.join("built.rs"),
+        format!("pub const BUILT: &str = {value:?};\n"),
+    )
+    .unwrap();
+}
+RS
+}
+
+# document <name> <greeting> <build value> <unrelated value>
+document() {
+  run env PATH="$MBX_SHIM_DIR:$PATH" \
+    CARGO_TARGET_DIR="$BATS_TEST_TMPDIR/$1-target" \
+    MBX_STATS_REPORT="$BATS_TEST_TMPDIR/$1.json" \
+    DOC_GREETING="$2" BUILD_VALUE="$3" UNRELATED_VARIABLE="$4" CMAKE="/elsewhere/$1/cmake" \
+    cargo doc --offline --no-deps --manifest-path "$BATS_TEST_TMPDIR/$1/Cargo.toml"
+  assert_success
+  # A bypass runs rustdoc uncached, which adds no miss and changes no page.
+  run grep '"rustdoc"' "$BATS_TEST_TMPDIR/$1.json"
+  assert_failure 1
+}
+
+@test "rustdoc keys only what it reads" {
+  # Checkouts reached through links, with physical paths that contain the linked
+  # ones, as in macOS temporary directories.
+  local name physical="$BATS_TEST_TMPDIR/private$BATS_TEST_TMPDIR"
+  for name in first second greeting built; do
+    write_documented_project "$physical/$name"
+    ln -s "$physical/$name" "$BATS_TEST_TMPDIR/$name"
+  done
+  "$MBX_BIN" setup >/dev/null
+
+  document first doc-greeting-one built-one unrelated-value-one
+  # Unrelated variables differ between machines and jobs.
+  document second doc-greeting-one built-one unrelated-value-two
+  run grep -E '"misses"[[:space:]]*:[[:space:]]*0' "$BATS_TEST_TMPDIR/second.json"
+  assert_success
+  run grep -r -e unrelated-value-one -e unrelated-value-two -e UNRELATED_VARIABLE "$MBX_CACHE_DIR"
+  assert_failure 1
+
+  document greeting doc-greeting-two built-one unrelated-value-one
+  assert_file_contains "$BATS_TEST_TMPDIR/greeting-target/doc/fixture/fn.greeting.html" doc-greeting-two
+
+  document built doc-greeting-one built-two unrelated-value-one
+  assert_file_contains "$BATS_TEST_TMPDIR/built-target/doc/fixture/constant.BUILT.html" built-two
+}
+
 @test "path installs preserve build fingerprints with shared target directories" {
   unset CC CXX HOST_CC HOST_CXX RUSTC_WRAPPER CARGO_TARGET_DIR
   export MBX_CC=true

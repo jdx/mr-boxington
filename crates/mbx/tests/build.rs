@@ -5944,6 +5944,82 @@ fn changed_declared_environment_executes_build_script_again() {
     );
 }
 
+/// A script may watch a token or a database URL, and the action descriptor is
+/// a blob that a shared cache receives, so it must name values by digest only.
+#[test]
+fn build_script_environment_values_are_not_stored_in_the_cache() {
+    const DECLARED: [&str; 2] = ["declared-canary-7f3a9", "declared-canary-02c4e"];
+    const PACKAGE: &str = "package-canary-5d1e8";
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let checkouts = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    // Which value each checkout builds with, the last repeating the first.
+    let values = [DECLARED[0], DECLARED[1], DECLARED[0]];
+    for (index, (checkout, value)) in checkouts.iter().zip(values).enumerate() {
+        write_execution_cached_project(checkout.path(), true);
+        let manifest = checkout.path().join("Cargo.toml");
+        let mut text = std::fs::read_to_string(&manifest).unwrap();
+        text.push_str(&format!("description = \"{PACKAGE}\"\n"));
+        std::fs::write(manifest, text).unwrap();
+        build_with(
+            checkout.path(),
+            store.path(),
+            &reports.path().join(format!("{index}.json")),
+            &[("EXECUTION_CACHE_MODE", value)],
+        );
+    }
+    let ran = checkouts
+        .each_ref()
+        .map(|checkout| checkout.path().join("runs").exists());
+    assert_eq!(
+        ran,
+        [true, true, false],
+        "a changed value should run the script, and a repeated one should not"
+    );
+
+    let mut descriptors = Vec::new();
+    for path in find_files(&store.path().join("actions"), |_| true) {
+        let bytes = std::fs::read(&path).unwrap();
+        for canary in DECLARED.into_iter().chain([PACKAGE]) {
+            assert!(
+                !bytes
+                    .windows(canary.len())
+                    .any(|window| window == canary.as_bytes()),
+                "{canary} was stored in {}",
+                path.display()
+            );
+        }
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && value["kind"] == "build-script"
+            && value.get("cargo_environment").is_some()
+        {
+            descriptors.push(value);
+        }
+    }
+    assert_eq!(descriptors.len(), 2, "one descriptor for each value");
+    for descriptor in &descriptors {
+        for value in [
+            &descriptor["environment"]["EXECUTION_CACHE_MODE"],
+            &descriptor["cargo_environment"]["CARGO_PKG_DESCRIPTION"],
+        ] {
+            assert_eq!(value.as_str().map(str::len), Some(64), "{descriptor}");
+        }
+    }
+
+    let output = mbx_command()
+        .current_dir(checkouts[2].path())
+        .env("MBX_CACHE_DIR", store.path())
+        .args(["explain", "--last"])
+        .output()
+        .unwrap();
+    let explained = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{explained}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn build_script_without_declared_inputs_uses_the_package_tree() {
     let store = tempfile::tempdir().unwrap();
