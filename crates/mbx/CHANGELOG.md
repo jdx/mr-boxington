@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0](https://github.com/jdx/mr-boxington/compare/v2.1.0...v2.2.0) - 2026-12-16
+
+### Added
+
+- *(build-server)* compile queued dependencies on another machine ([#1181](https://github.com/jdx/mr-boxington/pull/1181))
+- *(gc)* bring the next sweep forward when the cache grows quickly ([#1183](https://github.com/jdx/mr-boxington/pull/1183))
+- *(explain)* explain misses that skipped the lookup, and compare with builds from CI ([#1174](https://github.com/jdx/mr-boxington/pull/1174))
+
+### Fixed
+
+- *(scheduler)* reserve nextest runs for the thread count in nextest.toml ([#1185](https://github.com/jdx/mr-boxington/pull/1185))
+- *(remote)* stop asking an s3:// remote that keeps timing out or failing ([#1173](https://github.com/jdx/mr-boxington/pull/1173))
+- *(cache)* show reuse of the checkout's own incremental state in the CI summary ([#1175](https://github.com/jdx/mr-boxington/pull/1175))
+- *(cc)* stop mbx updates from rebuilding crates that compile C ([#1170](https://github.com/jdx/mr-boxington/pull/1170))
+
+### Other
+
+- *(scheduler)* keep cores busy when several builds queue hundreds of compiles ([#1184](https://github.com/jdx/mr-boxington/pull/1184))
+- *(macos)* rewrite debug maps without re-signing the whole program ([#1179](https://github.com/jdx/mr-boxington/pull/1179))
+- *(cc)* stop reading every header twice after a cached C compile ([#1176](https://github.com/jdx/mr-boxington/pull/1176))
+
 ## [2.1.0](https://github.com/jdx/mr-boxington/compare/v2.0.1...v2.1.0) - 2026-12-14
 
 ### Added

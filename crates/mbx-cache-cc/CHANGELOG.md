@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.25.0...mbx-cache-cc-v0.25.1) - 2026-12-16
+
+### Other
+
+- *(cc)* stop reading every header twice after a cached C compile ([#1176](https://github.com/jdx/mr-boxington/pull/1176))
+
 ## [0.25.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.24.1...mbx-cache-cc-v0.25.0) - 2026-12-14
 
 ### Added
