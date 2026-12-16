@@ -6994,16 +6994,36 @@ fn a_long_queue_of_short_work_is_admitted_without_reading_it_over() {
     // says nothing of how full a queue keeps the pool.
     const SETTLING: u64 = 64;
     const ADMISSIONS: u64 = 300;
+    /// Tells the requesters to stop and stops counting, however the test
+    /// ends: one that fails must not leave them asking, or its counter
+    /// behind for the tests that run after it.
+    struct Finish {
+        stop: Arc<AtomicBool>,
+        reads: Arc<AtomicU64>,
+    }
+    impl Drop for Finish {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            QUEUE_READS
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(_, counted)| !Arc::ptr_eq(counted, &self.reads));
+        }
+    }
     let dir = tempfile::tempdir().unwrap();
     let reads = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
     QUEUE_READS
         .write()
         .unwrap()
         .push((dir.path().join(WAITERS_DIR), reads.clone()));
+    let finish = Finish {
+        stop: stop.clone(),
+        reads: reads.clone(),
+    };
     let in_use = Arc::new(AtomicU64::new(0));
     let admitted = Arc::new(AtomicU64::new(0));
     let others_in_use = Arc::new(AtomicU64::new(0));
-    let stop = Arc::new(AtomicBool::new(false));
     let requesters: Vec<_> = (0..REQUESTERS)
         .map(|index| {
             let (in_use, admitted, others_in_use, stop) = (
@@ -7046,19 +7066,16 @@ fn a_long_queue_of_short_work_is_admitted_without_reading_it_over() {
     let admitted = admitted.load(Ordering::SeqCst);
     let read = reads.load(Ordering::Relaxed);
     // Said before waiting for the requesters, which would wait for ever on
-    // one whose admission never comes.
+    // one whose admission never comes. They are told to stop all the same,
+    // and left to it.
     assert!(
         admitted >= ADMISSIONS,
         "only {admitted} requests were admitted in two minutes"
     );
-    stop.store(true, Ordering::Relaxed);
+    drop(finish);
     for requester in requesters {
         requester.join().unwrap();
     }
-    QUEUE_READS
-        .write()
-        .unwrap()
-        .retain(|(_, counted)| !Arc::ptr_eq(counted, &reads));
     let others = others_in_use.load(Ordering::SeqCst) as f64 / (ADMISSIONS - SETTLING) as f64;
     // Reading the whole queue once for every admission would be `REQUESTERS`
     // records each. Reading it on every attempt came to 3,500 where this
@@ -7382,19 +7399,36 @@ fn a_long_wait_keeps_saying_that_a_normal_request_waits() {
     let mut outlook = state.outlook.take().unwrap();
     assert_eq!(outlook.ahead, QUEUE_FRONT);
     outlook.queued = 2048;
+    //
+    // By that second time the mark is made to look as old as a wait of
+    // seconds would leave it, too old to hold low-priority work back, and
+    // saying so again is what has to make it fresh.
     let mut stamped = None;
     let mut said_waiting = 0;
+    let mut went_stale = false;
     let mut pacing = Pacing::new();
     let woke = pacing.wait(Some(&outlook), None, &mut || {
         said_waiting += 1;
-        pool.keep_priority_wait_marked(&mut stamped);
         if said_waiting == 2 {
+            std::fs::File::options()
+                .write(true)
+                .open(&stamp)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - PRIORITY_WAIT_FRESHNESS * 2)
+                .unwrap();
+            went_stale = !Pool::priority_stamp_is_fresh(&stamp);
+            stamped = Instant::now().checked_sub(PRIORITY_STAMP_INTERVAL);
             entries[QUEUE_FRONT / 2] = None;
         }
+        pool.keep_priority_wait_marked(&mut stamped);
     });
     assert_eq!(woke, Wake::Nearer);
     assert_eq!(said_waiting, 2);
-    assert!(stamp.exists());
+    assert!(went_stale, "the mark was not made old");
+    assert!(
+        Pool::priority_stamp_is_fresh(&stamp),
+        "a long wait let the mark go stale"
+    );
     drop(held);
 }
 
@@ -7438,6 +7472,29 @@ fn a_long_wait_ends_when_the_request_is_due_to_be_offered_elsewhere() {
     assert_eq!((woke, said_waiting), (Wake::Timer, looked));
     drop(entries);
     drop(held);
+}
+
+#[test]
+fn a_waiting_compilation_comes_back_when_it_owes_an_offer_or_a_warning() {
+    let now = Instant::now();
+    let offer = now + SPILL_RETRY_MAX;
+    let warning = now + RESERVATION_NOTICE;
+    // Work nobody else can take, with no reservation in its way, waits for
+    // as long as the queue has it wait.
+    assert_eq!(next_due(None, None, false), None);
+    assert_eq!(next_due(Some(offer), None, false), Some(offer));
+    // A reservation has to be warned of once it has held the compilation
+    // back for ten seconds, which may end before a wait of twelve does.
+    assert_eq!(next_due(None, Some(now), false), Some(warning));
+    // Whichever is due first ends the wait.
+    assert_eq!(next_due(Some(offer), Some(now), false), Some(offer));
+    assert_eq!(
+        next_due(Some(warning + SPILL_RETRY_MAX), Some(now), false),
+        Some(warning)
+    );
+    // The warning is given once.
+    assert_eq!(next_due(None, Some(now), true), None);
+    assert_eq!(next_due(Some(offer), Some(now), true), Some(offer));
 }
 
 #[test]
@@ -7497,12 +7554,29 @@ fn a_request_far_back_looks_again_when_a_nearer_one_leaves_out_of_turn() {
     assert_eq!((outlook.ahead, outlook.queued), (QUEUE_FRONT, 10));
     assert_eq!(outlook.blockers.last(), Some(&record(&entries[1])));
 
+    // The watch it kept is on the request it named furthest ahead the first
+    // time, which this attempt counts as a nearer one. When that request
+    // leaves, eight are still in its way: it is not near the front, and
+    // looks again as it does when any other nearer one leaves.
+    entries[2] = None;
+    let mut outlook = state.outlook.take().unwrap();
+    outlook.queued = 128;
+    assert_eq!(
+        pacing.wait(Some(&outlook), None, &mut || ()),
+        Wake::Nearer,
+        "a nearer request that left was taken for the one furthest ahead"
+    );
+    attempt(&mut state);
+    let outlook = state.outlook.as_ref().unwrap();
+    assert_eq!((outlook.ahead, outlook.queued), (QUEUE_FRONT, 9));
+    assert_eq!(outlook.blockers.last(), Some(&record(&entries[0])));
+
     // With two more gone it is near the front and names no records.
     entries[0] = None;
     entries[1] = None;
     attempt(&mut state);
     let outlook = state.outlook.as_ref().unwrap();
-    assert_eq!((outlook.ahead, outlook.queued), (7, 8));
+    assert_eq!((outlook.ahead, outlook.queued), (6, 7));
     assert!(outlook.blockers.is_empty());
     drop(held);
 }

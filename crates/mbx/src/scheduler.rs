@@ -782,6 +782,8 @@ struct Pacing {
 
 /// A thread waiting for the lock on another request's record.
 struct Watch {
+    /// The record whose lock it waits for.
+    record: PathBuf,
     /// `true` when the lock was taken, so the record's holder let go of it.
     released: std::sync::mpsc::Receiver<bool>,
 }
@@ -808,7 +810,10 @@ impl Watch {
                 let _ = sender.send(wait_for_release(&watched));
             })
             .ok()?;
-        Some(Self { released })
+        Some(Self {
+            record: path.to_path_buf(),
+            released,
+        })
     }
 }
 
@@ -861,6 +866,24 @@ fn departures(queue: Option<&Path>) -> impl Fn(&Path) -> bool {
     }
 }
 
+/// When a waiting compilation next has something to do besides attempting:
+/// its next offer to another machine at `next_spill`, or the warning owed
+/// once a reservation has held it back since `held_since` for
+/// `RESERVATION_NOTICE`, unless it has `warned` already.
+fn next_due(
+    next_spill: Option<Instant>,
+    held_since: Option<Instant>,
+    warned: bool,
+) -> Option<Instant> {
+    let warning = held_since
+        .filter(|_| !warned)
+        .map(|since| since + RESERVATION_NOTICE);
+    match (next_spill, warning) {
+        (Some(spill), Some(warning)) => Some(spill.min(warning)),
+        (spill, warning) => spill.or(warning),
+    }
+}
+
 /// Why a wait between two attempts ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wake {
@@ -895,10 +918,11 @@ impl Pacing {
     /// normal-priority request is waiting, cannot wait for its next attempt.
     ///
     /// `until` is when the caller has something else due, and the wait ends
-    /// then at the latest. A request that another machine could take is
-    /// offered there every `SPILL_RETRY_MAX` at most, however far back in
-    /// the queue it is and however long it would otherwise go without
-    /// attempting.
+    /// then at the latest, however far back in the queue the request is and
+    /// however long it would otherwise go without attempting. A request that
+    /// another machine could take is offered there every `SPILL_RETRY_MAX`
+    /// at most, and one that a reservation holds back says so when it has
+    /// for `RESERVATION_NOTICE`.
     fn wait(
         &mut self,
         outlook: Option<&Outlook>,
@@ -948,13 +972,7 @@ impl Pacing {
             Some((behind, nearer)) => (Some(behind), nearer),
             None => (None, &[][..]),
         };
-        if !self.unwatchable
-            && self.watch.is_none()
-            && let Some(behind) = behind
-        {
-            self.watch = Watch::start(behind);
-            self.unwatchable = self.watch.is_none();
-        }
+        self.watch_record(behind);
         // Each look also says that the request still waits, so with its
         // jitter one is never further off than that has to be said.
         let look = POLL_MAX
@@ -969,19 +987,32 @@ impl Pacing {
             }
             waiting();
             let look = jittered(look).min(timeout - elapsed);
-            match &self.watch {
-                Some(watch) => match watch.released.recv_timeout(look) {
-                    Ok(true) => {
-                        self.watch = None;
+            let report = match &self.watch {
+                Some(watch) => Some(watch.released.recv_timeout(look)),
+                None => {
+                    std::thread::sleep(look);
+                    None
+                }
+            };
+            match report {
+                Some(Ok(true)) => {
+                    // The watch is kept from one wait to the next, so the
+                    // record it reports may be one an earlier attempt named
+                    // and this one counts nearer, or not at all.
+                    let left = self.watch.take().map(|watch| watch.record);
+                    if left.as_ref() == behind {
                         break true;
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        self.watch = None;
-                        self.unwatchable = true;
+                    if left.is_some_and(|record| nearer.contains(&record)) {
+                        break false;
                     }
-                },
-                None => std::thread::sleep(look),
+                    self.watch_record(behind);
+                }
+                Some(Err(std::sync::mpsc::RecvTimeoutError::Timeout)) | None => {}
+                Some(Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) => {
+                    self.watch = None;
+                    self.unwatchable = true;
+                }
             }
             // Looking for a record misses a request that died, whose record
             // stays until a scan reclaims it. The lock reports that for the
@@ -1036,9 +1067,21 @@ impl Pacing {
             .saturating_sub(held.len());
         let releases = QUEUE_FRONT.saturating_sub(room);
         if releases > 0 {
-            self.watch_leases(&outlook.leases, &held, releases, jittered(POLL_MAX));
+            self.watch_leases(&outlook.leases, &held, releases, within(jittered(POLL_MAX)));
         }
         Wake::Front
+    }
+
+    /// Wait for the lock on `record`, unless a watch is already waiting for
+    /// one or records cannot be watched.
+    fn watch_record(&mut self, record: Option<&PathBuf>) {
+        if !self.unwatchable
+            && self.watch.is_none()
+            && let Some(record) = record
+        {
+            self.watch = Watch::start(record);
+            self.unwatchable = self.watch.is_none();
+        }
     }
 
     /// Sleep until `releases` of the leases in `held` are gone, or `timeout`.
@@ -3144,10 +3187,13 @@ impl Pool {
                     .spawn(move || crate::session::report_shim_warning(&warning));
                 warned_of_reservation = true;
             }
-            // A request that is offered elsewhere comes back for its next
-            // offer, which a long queue would otherwise put off for as long
-            // as it keeps the request from attempting.
-            pacing.wait(state.outlook.as_ref(), next_spill, &mut || {
+            // A request comes back for its next offer elsewhere, and to warn
+            // of the reservation holding it back. A long queue would
+            // otherwise put both off for as long as it keeps the request
+            // from attempting, and a reservation that ended meanwhile would
+            // never be warned of.
+            let due = next_due(next_spill, held_since, warned_of_reservation);
+            pacing.wait(state.outlook.as_ref(), due, &mut || {
                 self.keep_priority_wait_marked(&mut stamped);
             });
         }
