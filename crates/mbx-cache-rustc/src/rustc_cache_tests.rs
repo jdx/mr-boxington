@@ -2057,6 +2057,8 @@ fn the_action_descriptor_holds_digests_of_environment_values() {
         let text = String::from_utf8(action.bytes.clone()).unwrap();
         assert!(!text.contains("canary"), "{text}");
         let descriptor: serde_json::Value = serde_json::from_str(&text).unwrap();
+        // Keeps these keys apart from ones that held values as written.
+        assert_eq!(descriptor["environment_encoding"], "blake3");
         descriptor["environment"]["DECLARED"].clone()
     };
 
@@ -2066,6 +2068,13 @@ fn the_action_descriptor_holds_digests_of_environment_values() {
     let unset = action(None, false);
     assert!(held(&unset).is_null());
     assert_ne!(unset.digest, action(Some(""), false).digest);
+
+    // With no value to encode, the key is what it was before values were
+    // digested, so nothing is rebuilt for it.
+    let mut none_set = context(inputs);
+    none_set.environment = BTreeMap::from([("DECLARED".into(), None)]);
+    let text = String::from_utf8(invocation.action(none_set).unwrap().bytes).unwrap();
+    assert!(!text.contains("environment_encoding"), "{text}");
 
     // A portable value is digested in its placeholder spelling.
     let path = workspace().join("canary.h").display().to_string();
@@ -3181,7 +3190,7 @@ fn modeling_the_linker_leaves_existing_keys_untouched() {
     // at which someone confirms whose change it was.
     assert_eq!(
         action.digest.key(),
-        "blake3/d5c8ce2ee1eb7fc84533518fc8a84838bd5ad8c97179878110c7312e91283f59/924"
+        "blake3/f87089d7f947fb694ca85e3c762821cab5dea2557884521a254eac06a4403e84/956"
     );
 }
 

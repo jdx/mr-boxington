@@ -3669,6 +3669,9 @@ fn action_diagnostic(action: &RustcAction, source: &str) -> Result<ActionDiagnos
             );
         }
     }
+    // Says how values are written, so it follows from them and is not a change
+    // of its own to report.
+    descriptor.remove("environment_encoding");
     if let Some(serde_json::Value::Object(environment)) = descriptor.remove("environment") {
         for (name, value) in environment {
             components.insert(

@@ -1419,6 +1419,14 @@ struct ActionDescriptor {
     /// or `null` when unset. Never the values: this descriptor is stored as a
     /// blob, in a shared cache too, and `env!` may read a token.
     environment: BTreeMap<String, Option<String>>,
+    /// How the values in `environment` are written, present when any is set.
+    ///
+    /// Releases that wrote values as they were never wrote this field, so no
+    /// value of theirs spells a key that one of these also has. Without it, a
+    /// variable holding the text of another value's digest would share that
+    /// value's key, and either release would restore the other's result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    environment_encoding: Option<&'static str>,
     inputs: Vec<InputDescriptor>,
     /// Omitted entirely unless the invocation links natively, so every key
     /// written before this field existed still serializes to the same bytes.
@@ -2940,6 +2948,10 @@ impl<'a> ActionBuilder<'a> {
             adapter_version: ADAPTER_VERSION,
             compiler: invocation.compiler,
             arguments: invocation.arguments,
+            environment_encoding: environment
+                .values()
+                .any(Option::is_some)
+                .then_some("blake3"),
             environment,
             inputs,
             linker: self.linker.clone(),
