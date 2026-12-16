@@ -49,6 +49,9 @@ const MAX_RUNS: usize = 64;
 /// How many pairs of compilers one session's summary counts changes between.
 /// A real session has one or two; the rest are not counted.
 const MAX_CHANGES: usize = 8;
+/// How many kind and compiler pairs a run stages, or a task keeps pending or
+/// remembers writing: as many as its file can hold.
+const MAX_PAIRS: usize = MAX_KINDS * MAX_COMPILERS_PER_KIND;
 
 /// A kind or compiler fit to persist and print: bounded, and plain text.
 fn valid_field(field: &str) -> bool {
@@ -136,6 +139,8 @@ struct TaskCompilers {
 /// The agent's view of recorded compilers, and what it found this session.
 pub(super) struct RecordedCompilers {
     directory: PathBuf,
+    /// Where the task manifests these records describe are kept.
+    manifests: PathBuf,
     tasks: Mutex<BTreeMap<String, TaskCompilers>>,
     /// Kinds and compilers each uncommitted run recorded predictions with.
     /// Kept by run rather than by task, because runs of one task can overlap
@@ -150,6 +155,7 @@ impl RecordedCompilers {
     pub(super) fn new(store: &Path) -> Self {
         Self {
             directory: compiler_record_dir(store),
+            manifests: super::task_manifest_dir(store),
             tasks: Mutex::default(),
             runs: Mutex::default(),
             changes: Mutex::default(),
@@ -176,7 +182,7 @@ impl RecordedCompilers {
             return Ok(());
         }
         let staged = runs.entry(run.to_string()).or_default();
-        if staged.len() < MAX_KINDS * MAX_COMPILERS_PER_KIND {
+        if staged.len() < MAX_PAIRS {
             staged.insert(pair);
         }
         Ok(())
@@ -188,11 +194,14 @@ impl RecordedCompilers {
     pub(super) fn committed(&self, run: &str, task: &str) {
         let staged = self.runs.lock().unwrap().remove(run).unwrap_or_default();
         if let Some(state) = self.tasks.lock().unwrap().get_mut(task) {
-            state.pending.extend(
-                staged
-                    .into_iter()
-                    .filter(|pair| !state.written.contains(pair)),
-            );
+            for pair in staged {
+                if state.pending.len() >= MAX_PAIRS {
+                    break;
+                }
+                if !state.written.contains(&pair) {
+                    state.pending.insert(pair);
+                }
+            }
         }
     }
 
@@ -220,6 +229,11 @@ impl RecordedCompilers {
         }
         let pending = std::mem::take(&mut state.pending);
         state.written.extend(pending);
+        // Only spares rewriting what is already there, so past the file's
+        // size it is forgotten rather than grown.
+        if state.written.len() > MAX_PAIRS {
+            state.written.clear();
+        }
         Ok(())
     }
 
@@ -259,8 +273,15 @@ impl RecordedCompilers {
             return None;
         }
         Some(tasks.entry(task.to_string()).or_insert_with(|| {
+            // A record describes its task's manifest. One left behind after
+            // the manifest was removed says nothing about why a prediction is
+            // missing now.
+            let manifest = self.manifests.join(format!("{task}.json"));
             TaskCompilers {
-                baseline: read(&self.path(task))
+                baseline: manifest
+                    .is_file()
+                    .then(|| read(&self.path(task)))
+                    .flatten()
                     .map(|file| file.kinds.into_iter().collect())
                     .unwrap_or_default(),
                 ..TaskCompilers::default()
@@ -331,7 +352,11 @@ mod tests {
         .unwrap()
     }
 
+    /// What the agent does when a run commits: its manifest is written first,
+    /// then the compilers that recorded it.
     fn commit(compilers: &RecordedCompilers, run: &str, task: &str) -> Result<()> {
+        fs::create_dir_all(&compilers.manifests).unwrap();
+        fs::write(compilers.manifests.join(format!("{task}.json")), b"{}").unwrap();
         compilers.committed(run, task);
         compilers.write_pending(task)
     }
@@ -464,6 +489,19 @@ mod tests {
             session(directory.path(), &[], &[(TEST, STABLE)]),
             BTreeMap::from([((BETA.to_string(), STABLE.to_string()), 1)])
         );
+    }
+
+    #[test]
+    fn a_record_whose_manifest_is_gone_is_no_evidence() {
+        let directory = tempfile::tempdir().unwrap();
+        session(directory.path(), &[(TEST, BETA)], &[]);
+        fs::remove_file(
+            super::super::task_manifest_dir(directory.path()).join(format!("{TASK}.json")),
+        )
+        .unwrap();
+        let compilers = RecordedCompilers::new(directory.path());
+        compilers.unconsulted(record(TEST, STABLE)).unwrap();
+        assert!(compilers.changes().is_empty());
     }
 
     #[test]
