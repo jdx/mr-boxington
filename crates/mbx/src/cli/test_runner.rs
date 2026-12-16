@@ -136,7 +136,7 @@ impl TestRunner {
             SHIM,
             crate::session::ShimLink::Tracking,
         )?;
-        let reservation = RunReservation::start(config, arguments, directory);
+        let reservation = RunReservation::start(config, arguments, workspace_root, directory);
         Ok(Some(Self {
             keys,
             runners,
@@ -204,20 +204,25 @@ impl RunReservation {
     /// Inside an enclosing reservation the run takes nothing: that lease
     /// already pays for its tests, and asking the pool again would wait for
     /// capacity the enclosing reservation holds.
-    fn start(config: &crate::config::Config, arguments: &[String], session: &Path) -> Option<Self> {
+    fn start(
+        config: &crate::config::Config,
+        arguments: &[String],
+        workspace_root: &Path,
+        session: &Path,
+    ) -> Option<Self> {
         if !is_nextest_run(arguments) || crate::scheduler::covered_by_enclosing_reservation() {
             return None;
         }
         let pool = crate::scheduler::reservation_pool(config, config.scheduler.priority)?;
         let dir = session.join("nextest-run");
         std::fs::create_dir_all(&dir).ok()?;
-        let threads = nextest_test_threads(
+        let cpus = std::thread::available_parallelism().map_or(1, |count| count.get() as u64);
+        let threads = super::nextest_width::test_threads(
             arguments,
-            std::env::var("NEXTEST_TEST_THREADS").ok().as_deref(),
-        )
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism().map_or(1, |count| count.get() as u64)
-        });
+            &super::nextest_width::Environment::current(),
+            workspace_root,
+            cpus,
+        );
         // Held for as long as the thread can still answer, so a shim waiting
         // for it can tell when no answer is coming.
         let mut alive = fslock::LockFile::open(&dir.join(RUN_ALIVE)).ok()?;
@@ -423,28 +428,6 @@ fn is_nextest_run(arguments: &[String]) -> bool {
         }
     }
     false
-}
-
-/// The number of tests nextest runs at once, when the command line or
-/// environment says. Its own default, one per CPU, is left to the caller.
-fn nextest_test_threads(arguments: &[String], environment: Option<&str>) -> Option<u64> {
-    let mut stated = None;
-    let mut arguments = arguments
-        .iter()
-        .take_while(|argument| argument.as_str() != "--")
-        .map(String::as_str);
-    while let Some(argument) = arguments.next() {
-        let value = match argument {
-            "--test-threads" | "-j" => arguments.next(),
-            _ => argument
-                .strip_prefix("--test-threads=")
-                .or_else(|| argument.strip_prefix("-j").filter(|rest| !rest.is_empty())),
-        };
-        if let Some(value) = value {
-            stated = value.parse().ok();
-        }
-    }
-    stated.or_else(|| environment?.parse().ok())
 }
 
 /// Whether a Cargo command line runs test binaries mbx can wrap.
@@ -992,41 +975,6 @@ mod tests {
         assert!(!is_nextest_run(&strings(&["nextest"])));
         assert!(!is_nextest_run(&strings(&["test"])));
         assert!(!is_nextest_run(&strings(&["nextest", "list", "--", "run"])));
-    }
-
-    #[test]
-    fn nextest_test_threads_reads_flags_then_environment() {
-        assert_eq!(
-            nextest_test_threads(&strings(&["nextest", "run"]), None),
-            None
-        );
-        assert_eq!(
-            nextest_test_threads(&strings(&["nextest", "run", "--test-threads", "4"]), None),
-            Some(4)
-        );
-        assert_eq!(
-            nextest_test_threads(&strings(&["nextest", "run", "--test-threads=3"]), Some("8")),
-            Some(3)
-        );
-        assert_eq!(
-            nextest_test_threads(&strings(&["nextest", "run", "-j", "2"]), None),
-            Some(2)
-        );
-        assert_eq!(
-            nextest_test_threads(&strings(&["nextest", "run", "-j6"]), None),
-            Some(6)
-        );
-        assert_eq!(
-            nextest_test_threads(&strings(&["nextest", "run"]), Some("5")),
-            Some(5)
-        );
-        assert_eq!(
-            nextest_test_threads(
-                &strings(&["nextest", "run", "--", "--test-threads", "9"]),
-                None
-            ),
-            None
-        );
     }
 
     #[test]
