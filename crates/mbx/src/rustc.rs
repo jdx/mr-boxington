@@ -1008,8 +1008,23 @@ fn compile_cached(
         };
         crate::scheduler::record_compiler_memory(&demand, &final_output.status);
         // Only the retry's own run is timed; the attempt it replaced failed.
+        // It ran Cargo's arguments without mbx's incremental flag, so its
+        // cores belong to that compile mode, not the one admitted.
         if let Ok(retried) = &retried {
-            crate::scheduler::record_compiler_cpu(&demand, &retried.status, retry_run, granted_cpu);
+            let (retry_demand, _) = compiler_demand(
+                invocation.crate_name(),
+                invocation.links_natively(),
+                rustc,
+                cargo_arguments,
+                None,
+                wrapper_argument,
+            );
+            crate::scheduler::record_compiler_cpu(
+                &retry_demand,
+                &retried.status,
+                retry_run,
+                granted_cpu,
+            );
         }
         session::record_compiler_invocation_with_metadata(
             "bypass",
