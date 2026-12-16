@@ -3103,6 +3103,38 @@ fn keeps_an_unclaimed_manifest_another_process_has_locked() {
 }
 
 #[test]
+fn keeps_a_compiler_record_whose_task_another_process_has_locked() {
+    // A build writes its record under the manifest's lock, so a sweep that
+    // found an old record waits on the build rather than removing the record
+    // the build is replacing.
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let identity = "6".repeat(64);
+    let path = mbx_cache_core::compiler_record_path(store, &identity).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"{}").unwrap();
+    crate::filetime_compat::set_file_mtime(
+        &path,
+        filetime::FileTime::from_system_time(
+            SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60),
+        ),
+    )
+    .unwrap();
+    let lock_path = task_manifest_lock_path(store, &identity);
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let mut held = fslock::LockFile::open(&lock_path).unwrap();
+    held.lock().unwrap();
+
+    gc(store, u64::MAX).unwrap();
+    assert!(path.exists());
+
+    held.unlock().unwrap();
+    gc(store, u64::MAX).unwrap();
+    assert!(!path.exists());
+    assert!(!lock_path.exists());
+}
+
+#[test]
 fn a_dry_run_does_not_create_task_manifest_locks() {
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path();

@@ -1784,9 +1784,12 @@ impl CacheAgent {
             .map(|state| state.manifest.clone());
         let completed = self.commit_task_predictions(run).await?;
         // Which compilers recorded the run's predictions, written only now
-        // that those predictions are committed.
+        // that those predictions are committed, and under the manifest's lock
+        // so a store sweep never removes a record a build is replacing.
         if let Some(task) = task
-            && let Err(error) = self.recorded_compilers.commit(&task)
+            && let Err(error) = self
+                .lock_task_manifest(&task)
+                .and_then(|_guard| self.recorded_compilers.commit(run, &task))
         {
             debug!("compiler record for {task} was not written: {error}");
         }
@@ -2661,11 +2664,11 @@ impl CacheAgent {
                         .or_default()
                         .insert(outcome.to_string());
                 } else if target == compilers::COMPILATION_RECORDED {
-                    if let Some(record) = self.compilation_record(&message)? {
-                        self.recorded_compilers.recorded(record)?;
+                    if let Some((run, record)) = self.compilation_record(&message)? {
+                        self.recorded_compilers.recorded(&run, record)?;
                     }
                 } else if target == compilers::COMPILATION_UNCONSULTED {
-                    if let Some(record) = self.compilation_record(&message)? {
+                    if let Some((_, record)) = self.compilation_record(&message)? {
                         self.recorded_compilers.unconsulted(record)?;
                     }
                 } else if target == "mbx::scheduler-progress" {
@@ -3707,12 +3710,16 @@ impl CacheAgent {
             .collect()
     }
 
-    /// Read a shim's compilation record and name it by its task identity.
+    /// Read a shim's compilation record, returning its run and the record
+    /// named by the run's task identity.
     ///
     /// A shim knows the run it was given, which is the task identity for a
     /// Cargo session and a fresh identity for each standalone run. Records are
     /// kept by task, so a run this agent is not holding is ignored.
-    fn compilation_record(&self, message: &str) -> Result<Option<compilers::CompilationRecord>> {
+    fn compilation_record(
+        &self,
+        message: &str,
+    ) -> Result<Option<(String, compilers::CompilationRecord)>> {
         let mut record = compilers::parse(message)?;
         let Some(task) = self
             .task_actions
@@ -3723,8 +3730,8 @@ impl CacheAgent {
         else {
             return Ok(None);
         };
-        record.task = task;
-        Ok(Some(record))
+        let run = std::mem::replace(&mut record.task, task);
+        Ok(Some((run, record)))
     }
 
     fn find_action_prediction(

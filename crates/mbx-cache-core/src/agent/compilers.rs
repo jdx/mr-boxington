@@ -44,6 +44,8 @@ const MAX_FIELD_BYTES: usize = 256;
 /// Tasks one session tracks. A session builds one workspace; the bound only
 /// keeps a misbehaving client from making the agent read records without end.
 const MAX_TASKS: usize = 64;
+/// How many uncommitted runs one session stages records for.
+const MAX_RUNS: usize = 64;
 
 /// A kind or compiler fit to persist and print: bounded, and plain text.
 fn valid_field(field: &str) -> bool {
@@ -121,8 +123,8 @@ struct TaskCompilers {
     /// of its kind recorded a prediction is still judged against the builds
     /// before this one.
     baseline: BTreeMap<String, Vec<String>>,
-    /// Kinds and compilers this session recorded predictions with, to be
-    /// written when its run commits.
+    /// Kinds and compilers whose predictions committed but whose write
+    /// failed, kept for the task's next commit.
     pending: BTreeSet<(String, String)>,
     /// Kinds and compilers this session has already written.
     written: BTreeSet<(String, String)>,
@@ -132,6 +134,10 @@ struct TaskCompilers {
 pub(super) struct RecordedCompilers {
     directory: PathBuf,
     tasks: Mutex<BTreeMap<String, TaskCompilers>>,
+    /// Kinds and compilers each uncommitted run recorded predictions with.
+    /// Kept by run rather than by task, because runs of one task can overlap
+    /// and only the one that commits may write what it recorded.
+    runs: Mutex<BTreeMap<String, BTreeSet<(String, String)>>>,
     /// Compilations with no prediction whose kind earlier builds recorded only
     /// with other compilers, keyed by the most recent of those and this one.
     changes: Mutex<BTreeMap<(String, String), u64>>,
@@ -142,6 +148,7 @@ impl RecordedCompilers {
         Self {
             directory: compiler_record_dir(store),
             tasks: Mutex::default(),
+            runs: Mutex::default(),
             changes: Mutex::default(),
         }
     }
@@ -150,28 +157,41 @@ impl RecordedCompilers {
         self.changes.lock().unwrap().clone()
     }
 
-    /// Note that a compilation of this kind recorded a prediction. Nothing is
-    /// written until [`Self::commit`].
-    pub(super) fn recorded(&self, record: CompilationRecord) -> Result<()> {
+    /// Note that a compilation of this kind in `run` recorded a prediction.
+    /// Nothing is written until that run commits.
+    pub(super) fn recorded(&self, run: &str, record: CompilationRecord) -> Result<()> {
         let mut tasks = self.tasks.lock().unwrap();
         let Some(task) = self.task(&mut tasks, &record.task) else {
             return Ok(());
         };
         let pair = (record.kind, record.compiler);
-        if !task.written.contains(&pair) && task.pending.len() < MAX_KINDS * MAX_COMPILERS_PER_KIND
-        {
-            task.pending.insert(pair);
+        if task.written.contains(&pair) {
+            return Ok(());
+        }
+        let mut runs = self.runs.lock().unwrap();
+        if !runs.contains_key(run) && runs.len() >= MAX_RUNS {
+            return Ok(());
+        }
+        let staged = runs.entry(run.to_string()).or_default();
+        if staged.len() < MAX_KINDS * MAX_COMPILERS_PER_KIND {
+            staged.insert(pair);
         }
         Ok(())
     }
 
-    /// Write what this session recorded for `task`, once the predictions it
-    /// describes are committed. A failed write keeps it for the next commit.
-    pub(super) fn commit(&self, task: &str) -> Result<()> {
+    /// Write what `run` recorded for `task`, once the predictions it describes
+    /// are committed. A failed write keeps it for the task's next commit.
+    pub(super) fn commit(&self, run: &str, task: &str) -> Result<()> {
+        let staged = self.runs.lock().unwrap().remove(run).unwrap_or_default();
         let mut tasks = self.tasks.lock().unwrap();
         let Some(state) = tasks.get_mut(task) else {
             return Ok(());
         };
+        state.pending.extend(
+            staged
+                .into_iter()
+                .filter(|pair| !state.written.contains(pair)),
+        );
         if state.pending.is_empty() {
             return Ok(());
         }
@@ -254,8 +274,8 @@ pub fn compiler_record_path(store: &Path, task: &str) -> Result<PathBuf> {
     Ok(compiler_record_dir(store).join(format!("{task}.json")))
 }
 
-/// Read a record from a shim. Its `task` is the run the shim was given, which
-/// the agent resolves to the task identity before passing the record on.
+/// Read a record from a shim. Its `task` is the run the shim was given; the
+/// agent passes that on as the run and resolves `task` to the run's task.
 pub(super) fn parse(message: &str) -> Result<CompilationRecord> {
     let record: CompilationRecord = serde_json::from_str(message)?;
     record.validate()?;
@@ -315,9 +335,9 @@ mod tests {
             compilers.unconsulted(record(kind, compiler)).unwrap();
         }
         for (kind, compiler) in recorded {
-            compilers.recorded(record(kind, compiler)).unwrap();
+            compilers.recorded(TASK, record(kind, compiler)).unwrap();
         }
-        compilers.commit(TASK).unwrap();
+        compilers.commit(TASK, TASK).unwrap();
         compilers.changes()
     }
 
@@ -361,8 +381,8 @@ mod tests {
         session(directory.path(), &[(TEST, BETA)], &[]);
         let compilers = RecordedCompilers::new(directory.path());
         compilers.unconsulted(record(TEST, STABLE)).unwrap();
-        compilers.recorded(record(TEST, STABLE)).unwrap();
-        compilers.commit(TASK).unwrap();
+        compilers.recorded(TASK, record(TEST, STABLE)).unwrap();
+        compilers.commit(TASK, TASK).unwrap();
         compilers.unconsulted(record(TEST, STABLE)).unwrap();
         assert_eq!(
             compilers.changes(),
@@ -376,9 +396,24 @@ mod tests {
         // predictions, so it must leave no claim that it recorded any.
         let directory = tempfile::tempdir().unwrap();
         let stopped = RecordedCompilers::new(directory.path());
-        stopped.recorded(record(TEST, BETA)).unwrap();
+        stopped.recorded(TASK, record(TEST, BETA)).unwrap();
         drop(stopped);
         assert!(session(directory.path(), &[], &[(TEST, STABLE)]).is_empty());
+    }
+
+    #[test]
+    fn only_the_run_that_commits_writes_its_records() {
+        // Two overlapping runs of one task: the one that commits must not
+        // write what the other, which never commits, recorded.
+        let directory = tempfile::tempdir().unwrap();
+        let compilers = RecordedCompilers::new(directory.path());
+        compilers.recorded("stopped", record(TEST, BETA)).unwrap();
+        compilers.recorded("finished", record(CHECK, BETA)).unwrap();
+        compilers.commit("finished", TASK).unwrap();
+        assert_eq!(
+            session(directory.path(), &[], &[(TEST, STABLE), (CHECK, STABLE)]),
+            BTreeMap::from([((BETA.to_string(), STABLE.to_string()), 1)])
+        );
     }
 
     #[test]
@@ -389,11 +424,11 @@ mod tests {
         // A file where the directory belongs makes the write fail.
         fs::write(&records, b"").unwrap();
         let compilers = RecordedCompilers::new(directory.path());
-        compilers.recorded(record(TEST, BETA)).unwrap();
-        assert!(compilers.commit(TASK).is_err());
+        compilers.recorded("first", record(TEST, BETA)).unwrap();
+        assert!(compilers.commit("first", TASK).is_err());
         fs::remove_file(&records).unwrap();
-        compilers.recorded(record(TEST, BETA)).unwrap();
-        compilers.commit(TASK).unwrap();
+        // The next run of the task records nothing, and still writes it.
+        compilers.commit("second", TASK).unwrap();
         assert_eq!(
             session(directory.path(), &[], &[(TEST, STABLE)]),
             BTreeMap::from([((BETA.to_string(), STABLE.to_string()), 1)])

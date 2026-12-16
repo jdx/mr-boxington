@@ -1379,8 +1379,9 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
 
     // A lock outlives its manifest, so the directory holds one per identity
     // that ever built, including ones whose manifest this or an earlier sweep
-    // removed.
+    // removed. Records go first, since they take those locks too.
     if !dry_run {
+        prune_compiler_records(store, live);
         let locks = read_dir_or_empty(&root.join("locks")).unwrap_or_else(|error| {
             log::warn!("could not list task manifest locks: {error}");
             Vec::new()
@@ -1404,7 +1405,6 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        prune_compiler_records(store, live);
     }
     prune
 }
@@ -1413,10 +1413,11 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
 /// manifest remains for.
 ///
 /// A record says which compilers recorded a manifest's predictions, so it is
-/// worth nothing once the manifest is gone. A build writes its record before
-/// it commits its manifest, so a build stopped in between leaves a record that
-/// never had one; the grace period keeps one a running build is still writing.
-/// Records are a few hundred bytes and are not counted in what a sweep frees.
+/// worth nothing once the manifest is gone. A build writes its record under
+/// the manifest's lock after committing the manifest, so the record is looked
+/// at again under that lock: one a build has just written, or a manifest it
+/// has just committed, keeps it. Records are a few hundred bytes and are not
+/// counted in what a sweep frees.
 fn prune_compiler_records(store: &Path, live: &BTreeSet<String>) {
     let root = mbx_cache_core::compiler_record_dir(store);
     let records = read_dir_or_empty(&root).unwrap_or_else(|error| {
@@ -1434,11 +1435,25 @@ fn prune_compiler_records(store: &Path, live: &BTreeSet<String>) {
         {
             continue;
         }
-        let idle = entry
-            .metadata()
-            .is_ok_and(|metadata| metadata.is_file() && task_manifest_is_idle(&metadata));
-        if idle {
-            let _ = std::fs::remove_file(entry.path());
+        let idle = |path: &Path| {
+            std::fs::metadata(path)
+                .is_ok_and(|metadata| metadata.is_file() && task_manifest_is_idle(&metadata))
+        };
+        if !idle(&entry.path()) {
+            continue;
+        }
+        let lock_path = task_manifest_lock_path(store, identity);
+        let Some(guard) = claim_task_manifest_lock(&lock_path) else {
+            continue;
+        };
+        let removed = idle(&entry.path())
+            && !task_manifest_path(store, identity).exists()
+            && std::fs::remove_file(entry.path()).is_ok();
+        drop(guard);
+        // With neither a manifest nor a record left, the lock guards nothing,
+        // as when a manifest is pruned.
+        if removed {
+            let _ = std::fs::remove_file(&lock_path);
         }
     }
 }
