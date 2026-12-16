@@ -61,8 +61,8 @@ pub use agent::{
     FileDigestResolution, FileDigestScope, FileIdentity, FileObjectIdentity, FileSnapshot,
     HitSourceStats, IncrementalState, NoFileDigestCache, PinnedFile, PinnedState,
     RecordedFileDigest, RestoreStats, SharedStateMetrics, TASK_MANIFEST_GENERATION,
-    ValidatedFileDigest, WrapperSpan, WrapperTiming, compiler_record_path, digest_file,
-    digest_file_validated, generation_task_identity, is_task_identity,
+    ValidatedFileDigest, WrapperSpan, WrapperTiming, compiler_record_dir, compiler_record_path,
+    digest_file, digest_file_validated, generation_task_identity, is_task_identity,
     merge_task_action_predictions, task_manifest_actions,
 };
 pub use client::BlockingAgentClient;

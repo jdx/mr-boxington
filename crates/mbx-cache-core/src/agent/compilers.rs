@@ -12,7 +12,8 @@
 //! The shim reports a compilation's kind and compiler through the reserved
 //! debug envelope when it records a prediction and when it finds none, which
 //! keeps the request enum and the manifest format unchanged. The record is a
-//! local file beside the task's manifest, so it travels with a restored store.
+//! local file beside the task manifests, in `task-manifests/compilers/v1`, so
+//! it travels with a restored store.
 //! Losing a concurrent update costs at most one summary note.
 
 use super::validate_task_identity;
@@ -128,9 +129,9 @@ pub(super) struct RecordedCompilers {
 }
 
 impl RecordedCompilers {
-    pub(super) fn new(manifest_dir: &Path) -> Self {
+    pub(super) fn new(store: &Path) -> Self {
         Self {
-            directory: record_dir(manifest_dir),
+            directory: compiler_record_dir(store),
             tasks: Mutex::default(),
             changes: Mutex::default(),
         }
@@ -207,18 +208,17 @@ impl RecordedCompilers {
     }
 }
 
-/// Where a store keeps these records: beside its task manifests, in a
-/// directory of its own so nothing that lists manifests mistakes one for a
-/// manifest.
-fn record_dir(manifest_dir: &Path) -> PathBuf {
-    manifest_dir.join("compilers")
+/// Where a store keeps these records: beside its task manifests, but outside
+/// their directory, so nothing that reads every file there as a manifest
+/// meets one.
+pub fn compiler_record_dir(store: &Path) -> PathBuf {
+    store.join("task-manifests").join("compilers").join("v1")
 }
 
-/// The compiler record for `task` in `store`, which goes when its manifest
-/// does.
+/// The compiler record for `task` in `store`.
 pub fn compiler_record_path(store: &Path, task: &str) -> Result<PathBuf> {
     validate_task_identity(task)?;
-    Ok(record_dir(&super::task_manifest_dir(store)).join(format!("{task}.json")))
+    Ok(compiler_record_dir(store).join(format!("{task}.json")))
 }
 
 fn parse(message: &str) -> Result<CompilationRecord> {
@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn an_unreadable_record_is_no_record() {
         let directory = tempfile::tempdir().unwrap();
-        let path = record_dir(directory.path()).join(format!("{TASK}.json"));
+        let path = compiler_record_dir(directory.path()).join(format!("{TASK}.json"));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"{\"version\":99,\"kinds\":[]}").unwrap();
         assert!(session(directory.path(), &[], &[(TEST, STABLE)]).is_empty());

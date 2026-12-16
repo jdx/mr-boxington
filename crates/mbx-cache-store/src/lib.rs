@@ -1374,11 +1374,6 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
         drop(guard);
         if removed.contains(identity) {
             let _ = std::fs::remove_file(&lock_path);
-            // What compilers recorded the manifest's predictions says nothing
-            // once the manifest is gone.
-            if let Ok(record) = mbx_cache_core::compiler_record_path(store, identity) {
-                let _ = std::fs::remove_file(record);
-            }
         }
     }
 
@@ -1409,8 +1404,43 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+        prune_compiler_records(store, live);
     }
     prune
+}
+
+/// Drop the compiler record of every identity no live checkout claims and no
+/// manifest remains for.
+///
+/// A record says which compilers recorded a manifest's predictions, so it is
+/// worth nothing once the manifest is gone. A build writes its record before
+/// it commits its manifest, so a build stopped in between leaves a record that
+/// never had one; the grace period keeps one a running build is still writing.
+/// Records are a few hundred bytes and are not counted in what a sweep frees.
+fn prune_compiler_records(store: &Path, live: &BTreeSet<String>) {
+    let root = mbx_cache_core::compiler_record_dir(store);
+    let records = read_dir_or_empty(&root).unwrap_or_else(|error| {
+        log::warn!("could not list compiler records: {error}");
+        Vec::new()
+    });
+    for entry in records {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(identity) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !is_task_identity(identity)
+            || live.contains(identity)
+            || task_manifest_path(store, identity).exists()
+        {
+            continue;
+        }
+        let idle = entry
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && task_manifest_is_idle(&metadata));
+        if idle {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn task_manifest_is_idle(metadata: &std::fs::Metadata) -> bool {

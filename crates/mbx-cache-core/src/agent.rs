@@ -30,7 +30,8 @@ mod stats;
 mod wire;
 
 pub use compilers::{
-    COMPILATION_RECORDED, COMPILATION_UNCONSULTED, CompilationRecord, compiler_record_path,
+    COMPILATION_RECORDED, COMPILATION_UNCONSULTED, CompilationRecord, compiler_record_dir,
+    compiler_record_path,
 };
 use prefetch::prediction_prefetch_group;
 #[cfg(test)]
@@ -1105,9 +1106,7 @@ impl CacheAgent {
             executable_identities: Arc::new(Mutex::new(BTreeMap::new())),
             identity_dir: Arc::new(cache_dir.join("executable-identities").join("v1")),
             manifest_dir: Arc::new(task_manifest_dir(&cache_dir)),
-            recorded_compilers: Arc::new(compilers::RecordedCompilers::new(&task_manifest_dir(
-                &cache_dir,
-            ))),
+            recorded_compilers: Arc::new(compilers::RecordedCompilers::new(&cache_dir)),
             task_actions: Arc::new(Mutex::new(BTreeMap::new())),
             task_fallbacks: Arc::new(Mutex::new(BTreeMap::new())),
             next_task_run: Arc::new(AtomicU64::new(0)),
