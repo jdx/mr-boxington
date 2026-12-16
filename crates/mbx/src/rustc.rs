@@ -783,7 +783,35 @@ fn compile_cached(
         learned.directory.as_deref(),
         wrapper_argument,
     );
-    let permit = crate::scheduler::pool().and_then(|pool| pool.admit(&demand));
+    // With build servers configured, a library compilation that would have to
+    // wait here is offered to them while it waits. Everything else, and
+    // everything on a machine with room, is admitted as it always was.
+    let candidate = (crate::build_server::configured()
+        && !verify
+        && !private_inputs
+        && !learned.engaged()
+        && incremental_flag.is_none()
+        && wrapper_argument.is_none()
+        && unit_kind.as_deref() == Some("lib"))
+    .then(|| build_server_candidate(rustc, &arguments, invocation.crate_name()))
+    .flatten();
+    let mut spilled = candidate
+        .as_ref()
+        .filter(|_| crate::build_server::offers_first())
+        .and_then(crate::build_server::client::Candidate::offer_first);
+    let mut permit = match (crate::scheduler::pool(), &candidate) {
+        (_, Some(_)) if spilled.is_some() => None,
+        (Some(pool), Some(candidate)) => {
+            match pool.admit_or_spill(&demand, &mut |waited| candidate.offer(waited)) {
+                crate::scheduler::Admission::Local(permit) => permit,
+                crate::scheduler::Admission::Spilled(accepted) => {
+                    spilled = Some(accepted);
+                    None
+                }
+            }
+        }
+        (pool, _) => pool.and_then(|pool| pool.admit(&demand)),
+    };
     // Capture these after admission: an edit while this compile waits for
     // capacity happened before rustc ran and belongs to the valid compilation
     // it is about to perform, not to the overlap this snapshot detects.
@@ -833,7 +861,7 @@ fn compile_cached(
     // write fails, so a unit that may need a retry never announces metadata
     // it is about to replace.
     let forwarded = session::forward_compiler_notifications_requested();
-    let deferred = forwarded && retry_out_dir.is_some();
+    let mut deferred = forwarded && retry_out_dir.is_some();
     // An earlier hit may have linked these very paths to the store's objects,
     // which are read-only so that nothing rewrites them in place. rustc would
     // refuse them rather than overwrite them.
@@ -852,25 +880,84 @@ fn compile_cached(
     );
     let eligible =
         wrapper_argument.is_none() && !invocation.crate_name().starts_with("build_script_");
+    // A build server that accepted this compilation runs it now. Whatever
+    // goes wrong there, the compilation runs here instead and the build never
+    // learns of it.
+    let mut remote = None;
+    let mut announced = false;
+    if let Some(accepted) = spilled.take() {
+        let request = crate::build_server::client::Request {
+            working_dir: &working_dir,
+            required_inputs: &required_inputs,
+            outputs: outputs
+                .files
+                .iter()
+                .chain(std::iter::once(&outputs.dep_info))
+                .map(|path| working_dir.join(path))
+                .collect(),
+            dep_info: &outputs.dep_info,
+            forward: forwarded,
+        };
+        match crate::phase_timing::measure("compiler", || {
+            run_compiler_remotely(accepted, &request, &portable.mappings)
+        }) {
+            Ok(ran) => {
+                // Its diagnostics were held back like a deferred local run's,
+                // and are released below in the same way.
+                deferred = forwarded;
+                remote = Some(ran);
+            }
+            Err(failure) => {
+                session::report_shim_debug(&format!(
+                    "{} is compiled here after a build server did not finish it: {:#}",
+                    invocation.crate_name(),
+                    failure.error
+                ));
+                announced = failure.announced;
+                // It takes its turn here, now that this is where it runs.
+                permit = crate::scheduler::pool().and_then(|pool| pool.admit(&demand));
+                if let Some(permit) = &permit {
+                    permit.mark_held(&mut command);
+                }
+            }
+        }
+    }
+    let ran_remotely = remote.is_some();
     let cpu_before = crate::scheduler::child_cpu_time();
-    let output = crate::phase_timing::measure("compiler", || {
-        run_compiler_with(
-            &mut command,
-            forwarded,
-            deferred,
-            eligible,
-            &portable.mappings,
-        )
-    })
-    .wrap_err("failed to execute rustc")?;
+    let (output, remote_cpu_ns) = match remote {
+        Some((output, cpu_ns)) => (output, Some(cpu_ns)),
+        None => {
+            // Cargo may already have heard of this unit's metadata from the
+            // server's attempt, and treats hearing it twice as an error. Then
+            // nothing is forwarded live, and everything but the announcements
+            // is released below like a deferred run's.
+            let live = forwarded && !announced;
+            if announced {
+                deferred = true;
+            }
+            let output = crate::phase_timing::measure("compiler", || {
+                run_compiler_with(
+                    &mut command,
+                    live,
+                    live && deferred,
+                    eligible,
+                    &portable.mappings,
+                )
+            })
+            .wrap_err("failed to execute rustc")?;
+            (output, None)
+        }
+    };
     // This process reaped rustc, and rustc reaped its linker, so the growth of
-    // the children's total is the compiler process tree's.
-    let compiler_cpu_ns =
+    // the children's total is the compiler process tree's. A build server
+    // reports the same for the compiler it ran.
+    let compiler_cpu_ns = remote_cpu_ns.unwrap_or_else(|| {
         cpu_before
             .zip(crate::scheduler::child_cpu_time())
             .map_or(0, |(before, after)| {
                 u64::try_from(after.saturating_sub(before).as_nanos()).unwrap_or(u64::MAX)
-            });
+            })
+    });
     let retry_out_dir = retry_out_dir.filter(|_| shared_out_dir_write_failed(&output));
     if deferred && retry_out_dir.is_none() {
         // No retry: release the diagnostics held back, so that from here on
@@ -956,7 +1043,11 @@ fn compile_cached(
     // Released before the outputs are read back and published: hashing and
     // storing cost I/O, not the CPU and memory the permit stands for.
     drop(permit);
-    crate::scheduler::record_compiler_memory(&demand, &output.status);
+    // What ran elsewhere used no memory here, and the server keeps its own
+    // record; this process's children were only the connection.
+    if !ran_remotely {
+        crate::scheduler::record_compiler_memory(&demand, &output.status);
+    }
     let timing = CompileTiming {
         cpu_ns: compiler_cpu_ns,
         crate_name: invocation.crate_name().to_string(),
@@ -1420,6 +1511,66 @@ fn run_compiler(
 /// [`run_compiler`] that, when `defer` is set, forwards only artifact
 /// notifications live and holds every other line for the caller to replay with
 /// [`replay_unforwarded`] once it knows no retry follows.
+/// A compilation that may be offered to a build server, when this process
+/// can describe its compiler to one.
+fn build_server_candidate(
+    rustc: &OsStr,
+    arguments: &[OsString],
+    crate_name: &str,
+) -> Option<crate::build_server::client::Candidate> {
+    let cache_dir = crate::scheduler::pool()?.dir.parent()?;
+    crate::build_server::client::Candidate::new(
+        rustc,
+        || {
+            let identity = compiler_identity(rustc).ok()?;
+            // A codegen backend or driver of this machine's own is not
+            // something a server's toolchain can be checked for.
+            if identity.driver.is_some() || identity.rustc_version.contains("mbx-codegen-backend:")
+            {
+                return None;
+            }
+            Some((identity.rustc_version.clone(), identity.host.clone()))
+        },
+        crate_name,
+        arguments,
+        cache_dir,
+    )
+}
+
+/// Run a compilation on the build server that accepted it.
+///
+/// Its output is treated like a local compiler's whose diagnostics are held
+/// back: artifact notifications reach Cargo as they arrive, when notifications
+/// are forwarded at all, and the rest is returned for the caller to release.
+fn run_compiler_remotely(
+    accepted: crate::build_server::client::Accepted,
+    request: &crate::build_server::client::Request<'_>,
+    mappings: &[PathMapping],
+) -> std::result::Result<(Output, u64), crate::build_server::client::Failure> {
+    let forward = request.forward;
+    let completed = accepted.run(request, &mut |source| {
+        if forward {
+            forward_stream_deferring(source, std::io::stderr(), mappings, true)
+        } else {
+            let mut raw = Vec::new();
+            source.read_to_end(&mut raw)?;
+            Ok(OutputPaths::new(mappings).denormalize(&raw))
+        }
+    })?;
+    #[cfg(unix)]
+    let status = std::os::unix::process::ExitStatusExt::from_raw(0);
+    #[cfg(windows)]
+    let status = std::os::windows::process::ExitStatusExt::from_raw(0);
+    Ok((
+        Output {
+            status,
+            stdout: OutputPaths::new(mappings).denormalize(&completed.stdout),
+            stderr: completed.stderr,
+        },
+        completed.cpu_ns,
+    ))
+}
+
 fn run_compiler_with(
     command: &mut Command,
     forward: bool,

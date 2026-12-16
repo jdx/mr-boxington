@@ -332,6 +332,30 @@ pub(crate) struct RawConfig {
     /// always restored as writable files of their own.
     #[usage(env = "MBX_RESTORE_HARDLINK", default = true)]
     restore_hardlink: bool,
+    /// Machines that compile for this one when all of its own slots are taken.
+    ///
+    /// Each entry is an SSH destination, as in `["buildbox", "me@10.0.0.2"]`.
+    /// None by default. A compilation that would have to wait for a
+    /// scheduler slot here is offered to each server in order, and runs on the
+    /// first with a slot free there; otherwise it waits here as before. A
+    /// build on a machine with free slots never uses a server.
+    ///
+    /// mbx runs `ssh <server> mbx build-server` and sends the files the
+    /// compilation reads, each of them once. The server must accept this
+    /// machine's SSH key without a prompt, have `mbx` on the `PATH` of an SSH
+    /// command, have `bwrap` (bubblewrap) installed, run Linux on the same CPU
+    /// architecture, and have the same Rust toolchain installed with rustup.
+    /// This machine must run Linux too.
+    /// A server that is unreachable, busy, or lacks the toolchain is skipped
+    /// and the compilation runs here, so a server can never fail a build.
+    ///
+    /// Only library crates that Cargo downloaded, from a registry or a git
+    /// repository, are sent: a project's dependencies, in any profile. The
+    /// workspace's own crates, binaries, tests, proc macros, build scripts,
+    /// and Clippy runs compile here. The scheduler must be enabled
+    /// (`scheduler.enabled`).
+    #[usage(env = "MBX_BUILD_SERVERS", parse = "list_by_comma")]
+    build_servers: Option<Vec<String>>,
     /// Store compiler outputs by hard link when the filesystem cannot clone them.
     ///
     /// On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or
@@ -968,6 +992,9 @@ pub struct Config {
     /// filesystem without clone support it is the only alternative to writing
     /// every restored byte.
     pub restore_hardlink: bool,
+    /// SSH destinations of the machines that take compilations this one would
+    /// have to queue, in the order they are asked.
+    pub build_servers: Vec<String>,
     /// Store fresh compiler outputs by hard link where the filesystem cannot
     /// clone them. `None` follows CI detection; see
     /// [`Config::store_hardlink_enabled`].
@@ -1069,6 +1096,7 @@ impl Config {
             compiler_warm: None,
             share_out_dir: false,
             restore_hardlink: true,
+            build_servers: Vec::new(),
             store_hardlink: None,
             share_workspace_root: false,
             build_script_execution: false,
@@ -1840,6 +1868,13 @@ impl Config {
             compiler_warm: raw.compiler_warm,
             share_out_dir: raw.share_out_dir,
             restore_hardlink: raw.restore_hardlink,
+            build_servers: raw
+                .build_servers
+                .unwrap_or_default()
+                .into_iter()
+                .map(|server| server.trim().to_owned())
+                .filter(|server| !server.is_empty())
+                .collect(),
             store_hardlink: raw.store_hardlink,
             share_workspace_root: raw.share_workspace_root,
             build_script_execution: raw.build_script_execution,

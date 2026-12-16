@@ -1,0 +1,136 @@
+# Build servers
+
+A build server is another machine of yours that compiles for this one when
+this one is full. It is for a machine that runs many builds at once, such as
+several agent sessions or worktrees building at the same time, with a second
+machine on the same network that has cores to spare.
+
+A compilation is sent only when it would otherwise wait for a
+[scheduler](/scheduling) slot here, and only if the server has a slot free at
+that moment. A build on a machine with room never uses a server, and a single
+build does not get faster: Cargo starts no more compilations than before. What
+changes is that compilations queued behind other builds stop waiting.
+
+```toml
+# ~/.config/mbx/config.toml on the machine you build on
+build_servers = ["buildbox"]
+```
+
+Each entry is an SSH destination. Servers are asked in the order listed.
+
+## Setting up a server
+
+The server needs no configuration and runs no daemon. mbx on the building
+machine runs `ssh <server> mbx build-server` for each compilation it sends,
+over SSH connections it keeps open and shares: up to eight compilations use
+one, and it closes ten minutes after its last. mbx opens each connection in
+the background, so no compilation waits for a sign-in. Until a connection is
+up, compilations run on the building machine as they would without a server.
+The server must:
+
+- run Linux on the same CPU architecture as the building machine;
+- accept the building machine's SSH key without a prompt
+  (`ssh -o BatchMode=yes <server> true` must succeed);
+- have the same version of `mbx` on the `PATH` of an SSH command. mbx looks
+  in `~/.local/share/mise/shims`, `~/.local/bin` and `~/.cargo/bin` as well;
+- have [bubblewrap](https://github.com/containers/bubblewrap) installed
+  (`bwrap`), and allow it to create unprivileged user namespaces;
+- have the same Rust toolchain installed with rustup: the same release and
+  commit, with the `rust-src` component if the building machine's toolchain
+  has it. The toolchain's name and location on the server do not matter.
+  The compiler has to be a toolchain's own `bin/rustc`, as rustup installs
+  it: a compiler under another name compiles on the building machine.
+
+The server may run builds of its own. Each compilation it accepts takes a slot
+from its own scheduler, exactly like a compilation started there.
+
+## What is sent
+
+Library crates Cargo downloaded, from a registry or a git repository, that
+compile without incremental state. In practice that is a project's
+dependencies, in every profile. A workspace's own crates, binaries, tests,
+proc macros, build scripts and Clippy runs compile on the building machine.
+So does anything compiled for the building machine's own CPU with
+`-C target-cpu=native`, which on a server would mean the server's CPU.
+
+A downloaded crate also stays on the building machine when anything it
+depends on, directly or through another crate, is not a downloaded crate
+itself: one replaced with a local path by `[patch]`, for example. The
+compiler reads the sources of the crates it depends on, and mbx sends source
+files only from packages Cargo downloaded and from what their build scripts
+generated. A source file that is a symbolic link out of those keeps the
+compilation on the building machine too. So does a build script that adds a
+library search directory of no particular kind (`cargo::rustc-link-search`
+without `native=`) holding Rust libraries, since the compiler would read
+crates there that mbx knows nothing about.
+
+For each compilation mbx sends the package's sources, the metadata of the
+crates it depends on and their sources, and the output of its build script.
+Files are sent by content, each of them once, and the server keeps them for
+fourteen days after their last use in `build-server/inputs` under its cache
+directory. The compiler runs in a sandbox that puts those files at the paths
+they have on the building machine, so it writes what a local compilation
+would have written and the result is cached as usual. It can write only into
+the directory its outputs go to; everything else it sees is read-only.
+
+Of the server itself the compiler, and any proc macro it loads, sees the
+system directories (`/usr`, `/bin`, `/lib`, `/etc` and the like) and the Rust
+toolchain. It does not see the server's home directories, its own builds, or
+the files other compilations sent.
+
+Environment variables are sent, except ones that describe the building
+machine or its session and ones whose names look like credentials (`TOKEN`,
+`SECRET`, `PASSWORD`, `_KEY`, …). A crate that reads one of those at compile
+time with `env!` or `option_env!` is compiled on the building machine
+instead, before Cargo is told anything about the server's attempt.
+
+## When a server cannot be used
+
+A server can never fail a build. If it is unreachable, has no free slot, lacks
+the toolchain, or the compilation fails there for any reason, the compilation
+runs on the building machine as if no server were configured. mbx warns once
+when a server cannot be reached or refuses a toolchain, and then leaves it
+alone for a while: a minute when unreachable, ten minutes for a toolchain it
+does not have. Finding out that a server is unreachable holds up no
+compilation either: the attempt to connect runs in the background and is
+given up after five seconds. A server that is connected and silent counts as
+unreachable:
+it has ten seconds to answer an offer, and after accepting one it may go
+thirty seconds without sending anything. A server that is still receiving
+files, setting up or compiling says so every few seconds.
+
+A server with too much to do is left alone as well. A compilation is not in
+line for a slot on the building machine while it asks a server, so a server
+that takes more than three seconds to answer an offer is not asked again for
+a minute by any build on that machine. The compilation it accepted still
+runs there. mbx says so at most once every ten minutes:
+
+```text
+build server buildbox took 4.8 seconds to answer; not asking it for 60 seconds
+```
+
+The same holds the other way. A server gives up the slot it holds for a
+building machine that sends nothing for a minute before the compiler starts,
+or that takes nothing the server sends for a minute at any time. It stops the
+compiler if one is running and removes what it had half received. A building machine that is still
+listing a compilation's inputs says so every few seconds.
+
+`build-server/client/log/` under the cache directory of the building machine
+records what happened: `compilations.jsonl` has one line per compilation a
+server accepted, with where the time went or why it ran locally after all,
+and `<server>.stderr` has whatever `ssh` printed.
+
+## Limits
+
+- The scheduler must be enabled on the building machine, which it is by
+  default.
+- Linux servers only. The building machine must also be Linux for now, since
+  proc macros a compilation loads must run on the server.
+- Cargo older than 1.100 keeps every crate of a build in one directory, where
+  mbx cannot tell which of them a compilation depends on. Once that directory
+  holds one of the workspace's own crates, later compilations stay on the
+  building machine. A build into an empty target directory still sends its
+  dependencies until the first workspace crate is compiled.
+- A proc macro that reads an environment variable itself, without telling the
+  compiler, is not noticed. If the variable is one that is not sent, the
+  macro runs on the server as if it were unset.
