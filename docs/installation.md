@@ -213,7 +213,8 @@ takes:
    so running Cargo without mbx in that target directory can fail with
    `output file ... is not writeable`. Binaries, examples, and `cdylib`
    libraries are never linked: they are copied, so a job can strip or patch
-   them in place.
+   them in place. A cached file is linked into one target directory at a time,
+   so restoring it into a second one copies it.
 3. **Copy.** mbx copies the bytes when it can do neither. On Windows it never
    hard links, so it copies wherever it cannot clone. The store and the copied
    output take separate disk space.

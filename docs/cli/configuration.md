@@ -540,6 +540,8 @@ Restore cached outputs by hard link when the filesystem cannot clone them.
 
 Filesystems with clone support (APFS, Btrfs, XFS with reflink, ZFS) are unaffected: they clone either way. On other Unix filesystems, ext4 above all, this is the difference between a restore that writes nothing and one that copies every cached byte. On Windows, mbx copies whatever it cannot clone. A hard-linked output is the store's object, so it is read-only. mbx unlinks it before a compiler rewrites it, but Cargo run without mbx in the same target directory can fail with `output file ... is not writeable`. Disable to give every restored output a file of its own.
 
+Only one target directory shares a cached file this way. A link has one modification time, which a restore sets to now, and Cargo in another target directory holding the file would take that for a rebuild. So a restore of an output that a target directory already holds copies it.
+
 Of rustc's outputs, only libraries and metadata (`.rlib`, `.rmeta`), proc macros, build scripts, and test and bench harnesses are restored by link. Binaries, examples, and `cdylib` libraries, which Cargo places at `target/<profile>/` for a job to run, ship, strip, or patch, are always restored as writable files of their own.
 
 ### `savings`
@@ -724,7 +726,7 @@ Store compiler outputs by hard link when the filesystem cannot clone them.
 
 On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or `yes`) and off elsewhere; `true` turns it on anywhere and `false` off anywhere. Unix only. Filesystems with clone support (APFS, Btrfs, XFS with reflink, ZFS) are unaffected: they clone either way. On others, ext4 above all, mbx otherwise copies every fresh output into the cache, so the target directory and the cache each hold the bytes once. With this on, the cached file and the output in the target directory are one file on disk, so a cold build takes about half the space.
 
-Off on a developer machine because of what that shared file costs. Every freshly compiled output it links becomes read-only. mbx unlinks it before a compiler rewrites it, but Cargo run without mbx in the same target directory can fail with `output file ... is not writeable`. And when another checkout restores the same output by hard link (`restore_hardlink`), mbx sets the file's modification time to the time of that restore, which changes it in the first checkout too, and Cargo there rebuilds what depends on it. On a fresh CI runner neither happens, and disk space is what runs out.
+Off on a developer machine because of what that shared file costs. Every freshly compiled output it links becomes read-only. mbx unlinks it before a compiler rewrites it, but Cargo run without mbx in the same target directory can fail with `output file ... is not writeable`. And another checkout restoring the same output gets a copy of it rather than a link (see `restore_hardlink`). On a fresh CI runner neither matters, and disk space is what runs out.
 
 Only rustc outputs that nobody addresses by path are linked: libraries and metadata (`.rlib`, `.rmeta`), proc macros, build-script executables, and test and bench harnesses. The binaries, examples, and `cdylib` libraries a build ships, which Cargo places at `target/<profile>/`, are always copied and stay writable, so a job can strip, patch, or sign them in place; so are build-script and C/C++ outputs, documentation, files mbx writes itself, and any output whose file has another name already or belongs to another user.
 
