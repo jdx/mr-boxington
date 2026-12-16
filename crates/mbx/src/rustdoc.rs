@@ -107,14 +107,27 @@ struct InstalledDocs {
 
 pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCode> {
     let invocation = Invocation::parse(arguments)?;
-    let action_bytes = action_descriptor(rustdoc, &invocation)?;
-    let action = CacheDigest::blake3(&action_bytes);
-    if let Some(cached) = restore(&action, &action_bytes)? {
+    let lookup = action_descriptor(rustdoc, &invocation).and_then(|bytes| {
+        let action = CacheDigest::blake3(&bytes);
+        let cached = restore(&action, &bytes)?;
+        Ok((action, bytes, cached))
+    });
+    // A crate the cache cannot serve is still documented into its own parts.
+    // In rustdoc's default merge mode its entries in the shared files would
+    // last only until the next crate's `finalize` rewrote them from the parts.
+    let (keyed, cached) = match lookup {
+        Ok((action, bytes, cached)) => (Some((action, bytes)), cached),
+        Err(error) => {
+            session::record_rustdoc_bypass(&error);
+            (None, None)
+        }
+    };
+    if let (Some((action, _)), Some(cached)) = (&keyed, cached) {
         let started = Instant::now();
         let installed = install_archive(&cached.archive, &invocation)?;
         finalize(rustdoc, &invocation)?;
         record_action_hit(
-            &action,
+            action,
             mbx_cache_core::RestoreStats {
                 duration_ns: duration_ns(started.elapsed()),
                 output_files: installed.files,
@@ -149,7 +162,9 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
     // so a documentation build that fails is still a compilation the cache was
     // asked about and could not answer. Returning first left it out of the
     // session's accounting entirely.
-    session::record_compiler_invocation("miss", Some(&invocation.crate_name), duration);
+    if keyed.is_some() {
+        session::record_compiler_invocation("miss", Some(&invocation.crate_name), duration);
+    }
     if !output.status.success() {
         return Ok(ExitCode::from(
             u8::try_from(output.status.code().unwrap_or(1)).unwrap_or(1),
@@ -160,6 +175,9 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
     write_archive(&archive, &[(&doc, "doc"), (&parts, "parts")])?;
     install_archive(&archive, &invocation)?;
     finalize(rustdoc, &invocation)?;
+    let Some((action, action_bytes)) = keyed else {
+        return Ok(ExitCode::SUCCESS);
+    };
     // Documentation that was written but not stored is still written: only a
     // store keeping its free-space reserve gets here without running rustdoc
     // a second time, because the agent has already warned about it.
@@ -200,22 +218,8 @@ impl Invocation {
         }) {
             bail!("rustdoc invocation owns its execution or merge mode");
         }
-        let mut output = None;
-        let mut index = 0;
-        while index < arguments_utf8.len() {
-            let arg = &arguments_utf8[index];
-            if matches!(arg.as_str(), "-o" | "--out-dir" | "--output") {
-                index += 1;
-                output = arguments_utf8.get(index).map(PathBuf::from);
-            } else if let Some(value) = arg
-                .strip_prefix("--out-dir=")
-                .or_else(|| arg.strip_prefix("--output="))
-            {
-                output = Some(PathBuf::from(value));
-            }
-            index += 1;
-        }
-        let output = output.ok_or_else(|| eyre::eyre!("rustdoc has no output directory"))?;
+        let output = output_directory(arguments)
+            .ok_or_else(|| eyre::eyre!("rustdoc has no output directory"))?;
         let output = std::path::absolute(output)?;
         let crate_name = std::env::var("CARGO_CRATE_NAME")
             .or_else(|_| std::env::var("CARGO_PKG_NAME"))
@@ -261,12 +265,62 @@ impl Invocation {
     }
 
     fn parts_root(&self) -> Result<PathBuf> {
-        Ok(self
-            .output
-            .parent()
-            .ok_or_else(|| eyre::eyre!("rustdoc output has no parent"))?
-            .join(".mbx-rustdoc-parts"))
+        parts_root(&self.output)
     }
+}
+
+fn output_directory(arguments: &[OsString]) -> Option<PathBuf> {
+    let mut output = None;
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let Some(text) = argument.to_str() else {
+            continue;
+        };
+        if matches!(text, "-o" | "--out-dir" | "--output") {
+            output = arguments.next().map(PathBuf::from);
+        } else if let Some(value) = text
+            .strip_prefix("--out-dir=")
+            .or_else(|| text.strip_prefix("--output="))
+        {
+            output = Some(PathBuf::from(value));
+        }
+    }
+    output
+}
+
+fn parts_root(output: &Path) -> Result<PathBuf> {
+    Ok(output
+        .parent()
+        .ok_or_else(|| eyre::eyre!("rustdoc output has no parent"))?
+        .join(".mbx-rustdoc-parts"))
+}
+
+/// The lock guarding the shared files in the output beside `parts_root`.
+fn merge_lock(parts_root: &Path) -> std::io::Result<File> {
+    std::fs::create_dir_all(parts_root)?;
+    File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(parts_root.join("merge.lock"))
+}
+
+/// Holds `finalize` off while rustdoc runs exactly as Cargo asked.
+///
+/// Such a run reads and rewrites the shared files under rustdoc's own `.lock`,
+/// which `--merge=finalize` does not take, so the two could otherwise remove
+/// and write the search index at once. Shared, because rustdoc already
+/// serializes these runs among themselves. `None` means there is nothing to
+/// guard, or that the lock could not be taken; the run goes ahead either way.
+pub(crate) fn lock_shared_output(arguments: &[OsString]) -> Option<File> {
+    // Doctests write no documentation, and can run for a long time.
+    if arguments.iter().any(|argument| argument == "--test") {
+        return None;
+    }
+    let output = std::path::absolute(output_directory(arguments)?).ok()?;
+    let lock = merge_lock(&parts_root(&output).ok()?).ok()?;
+    lock.lock_shared().ok()?;
+    Some(lock)
 }
 
 fn action_descriptor(rustdoc: &OsStr, invocation: &Invocation) -> Result<Vec<u8>> {
@@ -426,19 +480,9 @@ fn collect_argument_inputs(
                 .get(index)
                 .and_then(|value| value.to_str())
                 .ok_or_else(|| eyre::eyre!("rustdoc --extern has no UTF-8 value"))?;
-            Some(
-                value
-                    .split_once('=')
-                    .map(|(_, path)| path)
-                    .ok_or_else(|| eyre::eyre!("rustdoc --extern has no artifact"))?,
-            )
+            extern_artifact(value)?
         } else if let Some(value) = text.strip_prefix("--extern=") {
-            Some(
-                value
-                    .split_once('=')
-                    .map(|(_, path)| path)
-                    .ok_or_else(|| eyre::eyre!("rustdoc --extern has no artifact"))?,
-            )
+            extern_artifact(value)?
         } else if PATH_FLAGS.contains(&text.as_ref()) {
             index += 1;
             Some(
@@ -465,6 +509,16 @@ fn collect_argument_inputs(
         index += 1;
     }
     Ok(())
+}
+
+fn extern_artifact(value: &str) -> Result<Option<&str>> {
+    match value.split_once('=') {
+        Some((_, path)) => Ok(Some(path)),
+        // Cargo names a proc-macro crate's `proc_macro` without a path. It
+        // comes from the sysroot, which the rustdoc version already keys.
+        None if value == "proc_macro" => Ok(None),
+        None => bail!("rustdoc --extern has no artifact"),
+    }
 }
 
 fn restore(action: &CacheDigest, action_bytes: &[u8]) -> Result<Option<CachedDocs>> {
@@ -725,9 +779,7 @@ fn read_u32(input: &mut File) -> Result<u32> {
 fn finalize(rustdoc: &OsStr, invocation: &Invocation) -> Result<()> {
     std::fs::create_dir_all(&invocation.output)?;
     let parts_root = invocation.parts_root()?;
-    std::fs::create_dir_all(&parts_root)?;
-    let lock_path = parts_root.join("merge.lock");
-    let mut lock = fslock::LockFile::open(&lock_path)?;
+    let lock = merge_lock(&parts_root)?;
     lock.lock()?;
     let mut parts = std::fs::read_dir(&parts_root)?
         .filter_map(Result::ok)
@@ -745,7 +797,7 @@ fn finalize(rustdoc: &OsStr, invocation: &Invocation) -> Result<()> {
         command.arg("--include-parts-dir").arg(part);
     }
     let status = command.status()?;
-    lock.unlock()?;
+    drop(lock);
     if !status.success() {
         bail!("rustdoc shared-output finalization failed");
     }
@@ -879,6 +931,47 @@ mod tests {
             std::fs::read(invocation.parts_root().unwrap().join("widget/lib.json")).unwrap(),
             b"parts"
         );
+    }
+
+    #[test]
+    fn only_the_sysroot_proc_macro_extern_needs_no_artifact() {
+        for arguments in [
+            vec!["--extern".into(), "proc_macro".into()],
+            vec!["--extern=proc_macro".into()],
+        ] {
+            let mut inputs = BTreeMap::new();
+            collect_argument_inputs(&arguments, &[], &mut inputs).unwrap();
+            assert!(inputs.is_empty());
+        }
+
+        let other = ["--extern".into(), "widget".into()];
+        assert!(collect_argument_inputs(&other, &[], &mut BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn a_transparent_run_holds_off_finalize() {
+        let target = tempfile::tempdir().unwrap();
+        let output = target.path().join("doc");
+        let arguments = [OsString::from("-o"), output.clone().into()];
+        let finalize = merge_lock(&parts_root(&output).unwrap()).unwrap();
+
+        let first = lock_shared_output(&arguments).unwrap();
+        let second = lock_shared_output(&arguments).unwrap();
+        assert!(finalize.try_lock().is_err());
+        drop((first, second));
+        finalize.try_lock().unwrap();
+    }
+
+    #[test]
+    fn doctests_do_not_hold_off_finalize() {
+        let target = tempfile::tempdir().unwrap();
+        let arguments = [
+            OsString::from("--test"),
+            "-o".into(),
+            target.path().join("doc").into(),
+        ];
+
+        assert!(lock_shared_output(&arguments).is_none());
     }
 
     #[test]

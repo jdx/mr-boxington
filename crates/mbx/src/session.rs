@@ -1518,18 +1518,23 @@ pub fn run_rustdoc_shim() -> ExitCode {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     match crate::rustdoc::document(&rustdoc, &arguments) {
         Ok(code) => code,
-        Err(_error) => {
-            let _ = request_agent(&[AgentRequest::RecordBypass {
-                kind: "rustdoc".into(),
-            }]);
-            #[cfg(debug_assertions)]
-            eprintln!("mbx[warning]: rustdoc cache bypassed: {_error:#}");
+        Err(error) => {
+            record_rustdoc_bypass(&error);
             run_transparent_rustdoc(rustdoc, arguments)
         }
     }
 }
 
+pub(crate) fn record_rustdoc_bypass(_error: &eyre::Report) {
+    let _ = request_agent(&[AgentRequest::RecordBypass {
+        kind: "rustdoc".into(),
+    }]);
+    #[cfg(debug_assertions)]
+    eprintln!("mbx[warning]: rustdoc cache bypassed: {_error:#}");
+}
+
 fn run_transparent_rustdoc(rustdoc: OsString, arguments: Vec<OsString>) -> ExitCode {
+    let _lock = crate::rustdoc::lock_shared_output(&arguments);
     let status = Command::new(&rustdoc).args(arguments).status();
     match status {
         Ok(status) => ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1)),

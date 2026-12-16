@@ -1275,6 +1275,79 @@ fn rustdoc_pages_restore_and_rebuild_the_shared_index() {
     assert!(changed_page.contains("changed workspace documentation"));
 }
 
+#[test]
+fn proc_macro_documentation_is_cached_and_listed_in_the_shared_index() {
+    let store = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    for project in [first.path(), second.path()] {
+        write_dependent_project(project);
+        std::fs::write(
+            project.join("base/Cargo.toml"),
+            "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("base/src/lib.rs"), "//! A macro crate.\n").unwrap();
+        std::fs::write(project.join("above/src/lib.rs"), "pub fn value() {}\n").unwrap();
+    }
+
+    document(
+        first.path(),
+        store.path(),
+        &reports.path().join("cold-doc.json"),
+    );
+    let warm = document(
+        second.path(),
+        store.path(),
+        &reports.path().join("warm-doc.json"),
+    );
+
+    assert!(
+        count(&warm, "hits") >= 2,
+        "both crates should restore: {warm}"
+    );
+    assert!(
+        warm["bypasses"].get("rustdoc").is_none(),
+        "a proc-macro crate should be cached: {warm}"
+    );
+    let index = std::fs::read_to_string(second.path().join("target/doc/crates.js")).unwrap();
+    assert!(
+        index.contains("base") && index.contains("above"),
+        "the finalized index should name both crates"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn documentation_the_cache_cannot_serve_is_still_finalized_from_parts() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_dependent_project(project.path());
+    std::os::unix::fs::symlink("README.md", project.path().join("LINKED.md")).unwrap();
+
+    let stats = document(
+        project.path(),
+        store.path(),
+        &reports.path().join("doc.json"),
+    );
+
+    assert_eq!(stats["bypasses"]["rustdoc"], 2, "{stats}");
+    for name in ["base", "above"] {
+        let part = format!("target/.mbx-rustdoc-parts/{name}/{name}.json");
+        assert!(
+            project.path().join(&part).is_file(),
+            "{part} should be there for the next finalize"
+        );
+    }
+    let index = std::fs::read_to_string(project.path().join("target/doc/crates.js")).unwrap();
+    assert!(
+        index.contains("base") && index.contains("above"),
+        "the finalized index should name both crates"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_failed_mergeable_render_is_not_run_again_transparently() {
