@@ -354,11 +354,13 @@ pub(crate) struct RawConfig {
     /// A server that is unreachable, busy, or lacks the toolchain is skipped
     /// and the compilation runs here, so a server can never fail a build.
     ///
-    /// Only library crates that Cargo downloaded, from a registry or a git
-    /// repository, are sent: a project's dependencies, in any profile. The
-    /// workspace's own crates, binaries, tests, proc macros, build scripts,
-    /// and Clippy runs compile here. The scheduler must be enabled
-    /// (`scheduler.enabled`).
+    /// Library crates are sent: ones Cargo downloaded, from a registry or a
+    /// git repository, and the workspace's own crates, in any profile, when
+    /// they compile without incremental state. A local build compiles a
+    /// workspace crate with that state, so those compiles stay here; a
+    /// release build, and a build in CI, do not. Binaries, tests, proc
+    /// macros, build scripts, and Clippy runs compile here. The scheduler
+    /// must be enabled (`scheduler.enabled`).
     #[usage(env = "MBX_BUILD_SERVERS", parse = "list_by_comma")]
     build_servers: Option<Vec<String>>,
     /// Store compiler outputs by hard link when the filesystem cannot clone them.

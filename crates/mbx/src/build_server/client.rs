@@ -115,10 +115,10 @@ impl Candidate {
         if servers.is_empty() {
             return None;
         }
-        // Only packages Cargo downloaded: their sources are one directory
-        // that never changes. A workspace's own crates read from anywhere in
-        // the checkout, through whatever links it has, and stay here for now.
-        if !is_downloaded_package() {
+        // Downloaded packages and the workspace's own crates. Anything else,
+        // a path dependency outside the workspace for example, stays here:
+        // its sources are not this compilation's to describe.
+        if !is_sendable_package() {
             return None;
         }
         let rustc = PathBuf::from(rustc);
@@ -1084,7 +1084,7 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or_else(|| eyre!("Cargo did not say where the package is"))?;
-    let source_root = source_root(&manifest_dir);
+    let (source_root, workspace) = compilation_sources(&manifest_dir)?;
     let out_dir = std::env::var_os("OUT_DIR")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute() && path.is_dir());
@@ -1092,9 +1092,14 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
     let outputs: HashSet<&Path> = request.outputs.iter().map(PathBuf::as_path).collect();
 
     let mut inputs = Inputs::default();
-    inputs.tree(&source_root, true)?;
+    // The managed target is a symlink out of the checkout. Walking it would
+    // record that link, and the sandbox would then follow it to a directory
+    // it does not show. The artifacts a compilation reads are listed from
+    // the search directories Cargo names, at the paths the compiler uses.
+    let skip_target = workspace.then(|| source_root.join("target"));
+    inputs.tree(&source_root, true, skip_target.as_deref())?;
     if let Some(out_dir) = &out_dir {
-        inputs.tree(out_dir, true)?;
+        inputs.tree(out_dir, true, None)?;
     }
     let library = std::env::consts::DLL_EXTENSION;
     for directory in &searched.dependencies {
@@ -1120,6 +1125,7 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
     let downloaded: Vec<PathBuf> = cargo_home()
         .map(|home| vec![home.join("registry/src"), home.join("git/checkouts")])
         .unwrap_or_default();
+    let workspace_root = workspace.then(|| source_root.clone());
     let mut beside: BTreeSet<PathBuf> = searched
         .dependencies
         .iter()
@@ -1135,8 +1141,11 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
     let mut resolved = Resolved::default();
     for directory in &beside {
         for dependency in dependency_sources(directory, working_dir)? {
+            let local = workspace_root
+                .as_ref()
+                .is_some_and(|root| dependency.is_in_workspace(root, &downloaded));
             ensure!(
-                dependency.is_downloaded(&downloaded),
+                dependency.is_downloaded(&downloaded) || local,
                 "it depends on a crate Cargo did not download ({})",
                 dependency.dep_info.display()
             );
@@ -1151,19 +1160,40 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
                     && let Ok(metadata) = std::fs::metadata(&source)
                     && metadata.is_file()
                 {
-                    // Its name is in a downloaded package. What is sent is
-                    // the file the name leads to, which a link can put
-                    // anywhere.
+                    // What is sent is the file the name leads to, which a
+                    // link can put anywhere. A downloaded crate may read
+                    // only what Cargo downloaded. A workspace crate may
+                    // also read the checkout.
+                    let mut roots: Vec<&PathBuf> = downloaded.iter().chain(&out_dir).collect();
+                    if local && let Some(root) = &workspace_root {
+                        roots.push(root);
+                    }
                     ensure!(
-                        resolved.is_inside(&source, downloaded.iter().chain(&out_dir)),
-                        "a crate it depends on reads a file through a link out of what Cargo \
-                         downloaded ({})",
+                        resolved.is_inside(&source, roots.iter().copied()),
+                        "a crate it depends on reads a file through a link out of what may be \
+                         sent ({})",
                         source.display()
                     );
                     inputs.file(source, &metadata)?;
                 }
             }
             described.insert(dep_info);
+        }
+    }
+    if workspace {
+        let mut roots: Vec<&PathBuf> = downloaded.iter().collect();
+        roots.push(&source_root);
+        if let Some(out_dir) = &out_dir {
+            roots.push(out_dir);
+        }
+        for path in inputs.symlinks.keys() {
+            if std::fs::canonicalize(path).is_ok() {
+                ensure!(
+                    resolved.is_inside(path, roots.iter().copied()),
+                    "the workspace reads a file through a link out of the checkout ({})",
+                    path.display()
+                );
+            }
         }
     }
     for directory in &searched.any_kind {
@@ -1270,16 +1300,50 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
     })
 }
 
-/// Whether the package being compiled is one Cargo downloaded: from a
-/// registry or a git repository.
-fn is_downloaded_package() -> bool {
+/// Whether the package being compiled may be described to a server: one
+/// Cargo downloaded, or one whose sources are in this workspace.
+fn is_sendable_package() -> bool {
     let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from) else {
         return false;
     };
+    is_downloaded_manifest(&manifest_dir) || workspace_containing(&manifest_dir).is_some()
+}
+
+/// Whether `manifest_dir` is a package Cargo downloaded: from a registry or
+/// a git repository.
+fn is_downloaded_manifest(manifest_dir: &Path) -> bool {
     cargo_home().is_some_and(|home| {
         manifest_dir.starts_with(home.join("registry/src"))
             || manifest_dir.starts_with(home.join("git/checkouts"))
     })
+}
+
+/// The workspace root, when this package is one of its members.
+///
+/// Compared both as spelled and after resolving links, because Cargo and the
+/// session do not always name the same path the same way.
+fn workspace_containing(manifest_dir: &Path) -> Option<PathBuf> {
+    let root = std::env::var_os(crate::session::WORKSPACE_ROOT_ENV).map(PathBuf::from)?;
+    if !root.is_absolute() || !manifest_dir.is_absolute() {
+        return None;
+    }
+    if manifest_dir.starts_with(&root) {
+        return Some(root);
+    }
+    let real_root = std::fs::canonicalize(&root).ok()?;
+    let real_manifest = std::fs::canonicalize(manifest_dir).ok()?;
+    real_manifest.starts_with(&real_root).then_some(root)
+}
+
+/// Where this compilation's sources are read from, and whether that is the
+/// workspace rather than a package Cargo downloaded.
+fn compilation_sources(manifest_dir: &Path) -> Result<(PathBuf, bool)> {
+    if is_downloaded_manifest(manifest_dir) {
+        return Ok((source_root(manifest_dir), false));
+    }
+    let root = workspace_containing(manifest_dir)
+        .ok_or_else(|| eyre!("the package is neither downloaded nor in the workspace"))?;
+    Ok((root, true))
 }
 
 fn cargo_home() -> Option<PathBuf> {
@@ -1360,6 +1424,25 @@ impl Described {
                 .sources
                 .iter()
                 .all(|source| fetched(source) || generated(source))
+    }
+
+    /// Whether this is a crate of the workspace: it has sources under
+    /// `workspace`, and the only others are downloaded sources or files its
+    /// own build script generated. A crate that also reads a path outside
+    /// both is not, and none of its files are sent.
+    pub(super) fn is_in_workspace(&self, workspace: &Path, downloaded: &[PathBuf]) -> bool {
+        let fetched = |source: &Path| downloaded.iter().any(|root| source.starts_with(root));
+        let local = |source: &Path| source.starts_with(workspace);
+        let generated = |source: &Path| {
+            self.out_dir
+                .as_deref()
+                .is_some_and(|out_dir| source.starts_with(out_dir))
+        };
+        self.sources.iter().any(|source| local(source))
+            && self
+                .sources
+                .iter()
+                .all(|source| local(source) || fetched(source) || generated(source))
     }
 }
 
@@ -1593,8 +1676,9 @@ impl Inputs {
     }
 
     /// Everything under `directory`, except version-control data, other
-    /// checkouts nested in it, and build output.
-    fn tree(&mut self, directory: &Path, top: bool) -> Result<()> {
+    /// checkouts nested in it, build output, and `skip` when that path is
+    /// inside it.
+    fn tree(&mut self, directory: &Path, top: bool, skip: Option<&Path>) -> Result<()> {
         if !top && (directory.join("CACHEDIR.TAG").exists() || directory.join(".git").exists()) {
             return Ok(());
         }
@@ -1606,6 +1690,9 @@ impl Inputs {
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
+            if skip.is_some_and(|skip| path == skip) {
+                continue;
+            }
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 let skipped = entry
@@ -1613,7 +1700,7 @@ impl Inputs {
                     .to_str()
                     .is_some_and(|name| SKIPPED_DIRECTORIES.contains(&name));
                 if !skipped {
-                    self.tree(&path, false)?;
+                    self.tree(&path, false, skip)?;
                 }
             } else if kind.is_symlink() {
                 self.symlinks

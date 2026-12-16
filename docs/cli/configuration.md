@@ -58,7 +58,7 @@ Each entry is an SSH destination, as in `["buildbox", "me@10.0.0.2"]`. None by d
 
 mbx runs `ssh <server> mbx build-server` and sends the files the compilation reads, each of them once. The server must accept this machine's SSH key without a prompt, have `mbx` on the `PATH` of an SSH command, have `bwrap` (bubblewrap) installed, run Linux on the same CPU architecture, and have the same Rust toolchain installed with rustup. This machine must run Linux too. A server that is unreachable, busy, or lacks the toolchain is skipped and the compilation runs here, so a server can never fail a build.
 
-Only library crates that Cargo downloaded, from a registry or a git repository, are sent: a project's dependencies, in any profile. The workspace's own crates, binaries, tests, proc macros, build scripts, and Clippy runs compile here. The scheduler must be enabled (`scheduler.enabled`).
+Library crates are sent: ones Cargo downloaded, from a registry or a git repository, and the workspace's own crates, in any profile, when they compile without incremental state. A local build compiles a workspace crate with that state, so those compiles stay here; a release build, and a build in CI, do not. Binaries, tests, proc macros, build scripts, and Clippy runs compile here. The scheduler must be enabled (`scheduler.enabled`).
 
 ### `bypass_log`
 

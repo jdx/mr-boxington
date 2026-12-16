@@ -242,6 +242,49 @@ fn a_crate_counts_as_downloaded_only_when_all_it_was_compiled_from_is() {
 
 #[cfg(unix)]
 #[test]
+fn a_workspace_crate_is_sendable_when_its_sources_stay_in_the_checkout() {
+    let downloaded = [PathBuf::from("/home/u/.cargo/registry/src")];
+    let workspace = Path::new("/home/u/project");
+    let registry = "/home/u/.cargo/registry/src/index/served-1.0.0";
+
+    assert!(
+        described(
+            "/t/libmember.rmeta: /home/u/project/member/src/lib.rs /home/u/project/README.md\n"
+        )
+        .is_in_workspace(workspace, &downloaded)
+    );
+    // A file a dependency's macro expanded from, named beside the crate's own.
+    assert!(
+        described(&format!(
+            "/t/libmember.rmeta: /home/u/project/member/src/lib.rs {registry}/src/lib.rs\n"
+        ))
+        .is_in_workspace(workspace, &downloaded)
+    );
+    let generated = "/cache/out-dirs/v1/abcd";
+    assert!(
+        described(&format!(
+            "/t/libmember.rmeta: /home/u/project/member/src/lib.rs {generated}/bindings.rs\n\n\
+             # env-dep:OUT_DIR={generated}\n"
+        ))
+        .is_in_workspace(workspace, &downloaded)
+    );
+    // A path dependency outside the workspace.
+    assert!(
+        !described(
+            "/t/libmember.rmeta: /home/u/project/member/src/lib.rs /home/u/other/src/lib.rs\n"
+        )
+        .is_in_workspace(workspace, &downloaded)
+    );
+    assert!(!described("").is_in_workspace(workspace, &downloaded));
+    // A downloaded crate is not a workspace crate.
+    assert!(
+        !described(&format!("/t/x.rmeta: {registry}/src/lib.rs\n"))
+            .is_in_workspace(workspace, &downloaded)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn a_source_that_a_link_leads_out_of_its_package_is_not_inside_it() {
     use std::os::unix::fs::symlink;
     let root = tempfile::tempdir().unwrap();
