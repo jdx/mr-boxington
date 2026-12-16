@@ -10,6 +10,7 @@ use mbx_cache_core::{
     AgentRequest, AgentResponse, CacheDigest, CacheDirectory, CacheFileNode, RemoteActionResult,
     RustcMetadata, canonical_json,
 };
+use mbx_cache_rustc::RustcInvocation;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -106,7 +107,11 @@ struct InstalledDocs {
 }
 
 pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCode> {
-    let invocation = Invocation::parse(arguments)?;
+    // Cargo moves every argument, `-o` included, into an `@file` when the
+    // command line would be too long.
+    let expanded = RustcInvocation::expand_arguments(arguments)?;
+    let response_file = expanded != arguments;
+    let invocation = Invocation::parse(&expanded)?;
     let lookup = action_descriptor(rustdoc, &invocation).and_then(|bytes| {
         let action = CacheDigest::blake3(&bytes);
         let cached = restore(&action, &bytes)?;
@@ -151,7 +156,12 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
     let rewritten = invocation.rewritten(&doc, &parts);
     let started = Instant::now();
     let mut command = Command::new(rustdoc);
-    command.args(&rewritten);
+    if response_file {
+        // The line that was too long for Cargo is too long for us as well.
+        command.arg(write_response_file(generated.path(), &rewritten)?);
+    } else {
+        command.args(&rewritten);
+    }
     prepare_command(&mut command);
     let output = command.output().wrap_err("failed to run rustdoc")?;
     let duration = duration_ns(started.elapsed());
@@ -269,6 +279,23 @@ impl Invocation {
     }
 }
 
+/// The `@file` argument holding `arguments`, one to a line as rustdoc reads it.
+fn write_response_file(directory: &Path, arguments: &[OsString]) -> Result<OsString> {
+    let mut contents = String::new();
+    for argument in arguments {
+        let argument = argument
+            .to_str()
+            .ok_or_else(|| eyre::eyre!("rustdoc argument is not UTF-8"))?;
+        contents.push_str(argument);
+        contents.push('\n');
+    }
+    let path = directory.join("arguments");
+    std::fs::write(&path, contents)?;
+    let mut argument = OsString::from("@");
+    argument.push(path);
+    Ok(argument)
+}
+
 fn output_directory(arguments: &[OsString]) -> Option<PathBuf> {
     let mut output = None;
     let mut arguments = arguments.iter();
@@ -313,11 +340,12 @@ fn merge_lock(parts_root: &Path) -> std::io::Result<File> {
 /// serializes these runs among themselves. `None` means there is nothing to
 /// guard, or that the lock could not be taken; the run goes ahead either way.
 pub(crate) fn lock_shared_output(arguments: &[OsString]) -> Option<File> {
+    let arguments = RustcInvocation::expand_arguments(arguments).ok()?;
     // Doctests write no documentation, and can run for a long time.
     if arguments.iter().any(|argument| argument == "--test") {
         return None;
     }
-    let output = std::path::absolute(output_directory(arguments)?).ok()?;
+    let output = std::path::absolute(output_directory(&arguments)?).ok()?;
     let lock = merge_lock(&parts_root(&output).ok()?).ok()?;
     lock.lock_shared().ok()?;
     Some(lock)
@@ -959,6 +987,20 @@ mod tests {
         let second = lock_shared_output(&arguments).unwrap();
         assert!(finalize.try_lock().is_err());
         drop((first, second));
+        finalize.try_lock().unwrap();
+    }
+
+    #[test]
+    fn an_output_named_in_a_response_file_holds_off_finalize() {
+        let target = tempfile::tempdir().unwrap();
+        let output = target.path().join("doc");
+        let response_file =
+            write_response_file(target.path(), &["-o".into(), output.clone().into()]).unwrap();
+        let finalize = merge_lock(&parts_root(&output).unwrap()).unwrap();
+
+        let run = lock_shared_output(&[response_file]).unwrap();
+        assert!(finalize.try_lock().is_err());
+        drop(run);
         finalize.try_lock().unwrap();
     }
 
