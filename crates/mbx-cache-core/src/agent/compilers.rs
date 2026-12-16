@@ -55,7 +55,28 @@ const MAX_PAIRS: usize = MAX_KINDS * MAX_COMPILERS_PER_KIND;
 
 /// A kind or compiler fit to persist and print: bounded, and plain text.
 fn valid_field(field: &str) -> bool {
-    !field.is_empty() && field.len() <= MAX_FIELD_BYTES && !field.chars().any(char::is_control)
+    !field.is_empty()
+        && field.len() <= MAX_FIELD_BYTES
+        && !field
+            .chars()
+            .any(|c| c.is_control() || is_invisible_format(c))
+}
+
+/// Characters that print nothing themselves but change how the text around
+/// them is shown: direction overrides and isolates, and zero-width marks. A
+/// summary prints labels as they are, so none may be in one.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
 }
 
 /// One compilation, as the shim reports it.
@@ -215,6 +236,13 @@ impl RecordedCompilers {
         if state.pending.is_empty() {
             return Ok(());
         }
+        // A record describes its task's manifest, and is never read without
+        // one. A commit that left no manifest has nothing for it to describe,
+        // so it is dropped rather than left as a file a sweep must find.
+        if !self.manifest_path(task).is_file() {
+            state.pending.clear();
+            return Ok(());
+        }
         // Re-read rather than written from the baseline, so a concurrent
         // session's kinds are kept.
         let path = self.path(task);
@@ -276,7 +304,7 @@ impl RecordedCompilers {
             // A record describes its task's manifest. One left behind after
             // the manifest was removed says nothing about why a prediction is
             // missing now.
-            let manifest = self.manifests.join(format!("{task}.json"));
+            let manifest = self.manifest_path(task);
             TaskCompilers {
                 baseline: manifest
                     .is_file()
@@ -291,6 +319,10 @@ impl RecordedCompilers {
 
     fn path(&self, task: &str) -> PathBuf {
         self.directory.join(format!("{task}.json"))
+    }
+
+    fn manifest_path(&self, task: &str) -> PathBuf {
+        self.manifests.join(format!("{task}.json"))
     }
 }
 
@@ -557,6 +589,24 @@ mod tests {
         assert!(parse(&message(TEST, "")).is_err());
         // Printed in the summary, so plain text only.
         assert!(parse(&message(TEST, "rustc \u{1b}[2J1.100.1")).is_err());
+        // Nor anything that changes how the text around it is shown.
+        assert!(parse(&message(TEST, "rustc \u{202e}1.001.1")).is_err());
+        assert!(parse(&message(TEST, "rustc 1.100.1\u{2066}")).is_err());
+        assert!(parse(&message("rustc;lib\u{200b};link", BETA)).is_err());
+        assert!(parse(&message(TEST, "rustc 1.100.1-ñ (日本 2026)")).is_ok());
+    }
+
+    #[test]
+    fn a_commit_that_left_no_manifest_writes_no_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let compilers = RecordedCompilers::new(directory.path());
+        compilers.recorded(TASK, record(TEST, BETA)).unwrap();
+        compilers.committed(TASK, TASK);
+        compilers.write_pending(TASK).unwrap();
+        assert!(!compilers.path(TASK).exists());
+        // Nor is it kept for a later commit that does leave one.
+        commit(&compilers, "later", TASK).unwrap();
+        assert!(!compilers.path(TASK).exists());
     }
 
     #[test]
