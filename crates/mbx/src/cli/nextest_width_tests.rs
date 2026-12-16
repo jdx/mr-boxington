@@ -52,6 +52,22 @@ fn flags_outrank_the_environment() {
 }
 
 #[test]
+fn grouped_short_flags_outrank_the_config() {
+    let root = workspace("[profile.default]\ntest-threads = 1\n[profile.ci]\ntest-threads = 8\n");
+    let run = |flags: &[&str]| {
+        let arguments = [&["nextest", "run"][..], flags].concat();
+        width(&arguments, Environment::default(), root.path())
+    };
+    assert_eq!(run(&["-vj4"]), 4);
+    assert_eq!(run(&["-rvj", "4"]), 4);
+    assert_eq!(run(&["-vPci"]), 8);
+    assert_eq!(run(&["-vP", "ci"]), 8);
+    // Another option's value is not read as flags.
+    assert_eq!(run(&["-pjobs"]), 1);
+    assert_eq!(run(&["-F", "-j9"]), 1);
+}
+
+#[test]
 fn a_run_without_capture_is_one_test_at_a_time() {
     let root = tempfile::tempdir().unwrap();
     for flags in [

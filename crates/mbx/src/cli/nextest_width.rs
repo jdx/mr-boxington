@@ -66,17 +66,27 @@ impl<'a> Options<'a> {
                     "no-capture" | "nocapture" => options.serial = true,
                     _ => {}
                 }
-            } else if let Some(rest) = argument.strip_prefix('-') {
-                let target = match rest.chars().next() {
-                    Some('j') => &mut options.threads,
-                    Some('P') => &mut options.profile,
-                    _ => continue,
+            } else if let Some(group) = argument.strip_prefix('-') {
+                // Short options group, as in `-vj4`, and the first one that
+                // takes a value takes the rest of the group.
+                let Some((at, option)) = group
+                    .char_indices()
+                    .find(|(_, option)| !matches!(option, 'v' | 'r'))
+                else {
+                    continue;
                 };
-                let attached = rest[1..].strip_prefix('=').unwrap_or(&rest[1..]);
-                if attached.is_empty() {
-                    *target = arguments.next();
-                } else {
-                    *target = Some(attached);
+                if !matches!(option, 'j' | 'P' | 'p' | 'F' | 'E' | 'R') {
+                    continue;
+                }
+                let rest = &group[at + 1..];
+                let value = match rest.strip_prefix('=').unwrap_or(rest) {
+                    "" => arguments.next(),
+                    attached => Some(attached),
+                };
+                match option {
+                    'j' => options.threads = value,
+                    'P' => options.profile = value,
+                    _ => {}
                 }
             }
         }
