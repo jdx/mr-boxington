@@ -9233,15 +9233,15 @@ async fn asking_before_an_action_upload_can_find_the_outage() {
     assert_eq!(stats.remote_skipped, 1);
 }
 
-/// An object a reachable remote does not have was not lost to an outage, so
-/// the action that needs it is still reported.
+/// An object a reachable remote refuses to serve was neither lost to an outage
+/// nor expired, so the action that needs it is still reported.
 #[tokio::test]
-async fn a_prefetch_does_not_blame_an_outage_for_a_missing_object() {
+async fn a_prefetch_still_reports_an_object_the_remote_refused() {
     let directory = tempfile::tempdir().unwrap();
     let mut server = mockito::Server::new_async().await;
     let _anything = server
         .mock("GET", mockito::Matcher::Any)
-        .with_status(404)
+        .with_status(400)
         .create_async()
         .await;
     let agent = remote_agent_url(
@@ -9251,7 +9251,7 @@ async fn a_prefetch_does_not_blame_an_outage_for_a_missing_object() {
     );
     let remote = agent.remote.as_deref().unwrap();
 
-    let digest = CacheDigest::blake3(b"an object the remote does not have");
+    let digest = CacheDigest::blake3(b"an object the remote will not serve");
     let mut lost = BTreeSet::new();
     let verified = agent
         .fetch_remote_blobs_noting_outage(remote, vec![digest.clone()], None, &mut lost)
@@ -9457,6 +9457,98 @@ async fn a_result_naming_an_expired_blob_is_counted_and_overwritten() {
             })
             .await;
     }
+    let response = agent
+        .respond(AgentRequest::StoreActionResult { result: rebuilt })
+        .await;
+    assert!(
+        matches!(response, AgentResponse::ActionStored { .. }),
+        "{response:?}"
+    );
+    agent.wait_for_uploads().await;
+
+    overwrite.assert_async().await;
+}
+
+#[tokio::test]
+async fn an_expired_blob_is_accounted_for_and_its_local_record_overwritten() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let action = CacheDigest::blake3(b"action recorded here earlier");
+    let expired = CacheDigest::blake3(b"metadata since evicted");
+    let object = |kind: &str, digest: &CacheDigest| {
+        format!(
+            "/cache-bucket/test/v1/{kind}/{}/{}/{}",
+            digest.algorithm, digest.hash, digest.size
+        )
+    };
+    server
+        .mock("GET", object("blobs", &expired).as_str())
+        .with_status(404)
+        .create_async()
+        .await;
+    server
+        .mock("PUT", mockito::Matcher::Regex("/blobs/".into()))
+        .with_status(200)
+        .create_async()
+        .await;
+    let overwrite = server
+        .mock("PUT", object("action-results", &action).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+    let agent = s3_remote_agent(
+        &server,
+        directory.path().join("cache"),
+        RemoteCacheMode::ReadWrite,
+    );
+    // A local record whose metadata the local store no longer holds.
+    agent
+        .cas
+        .store_bytes(&action, b"action recorded here earlier")
+        .unwrap();
+    let evicted = agent
+        .cas
+        .store_bytes(&expired, b"metadata since evicted")
+        .unwrap();
+    agent
+        .actions
+        .store(&RemoteActionResult {
+            action: action.clone(),
+            metadata: Some(expired.clone()),
+            output_root: None,
+            version: 1,
+        })
+        .unwrap();
+    fs::remove_file(evicted).unwrap();
+
+    let mut lost = BTreeSet::new();
+    agent
+        .fetch_remote_blobs_noting_outage(
+            agent.remote.as_ref().unwrap(),
+            vec![expired.clone()],
+            None,
+            &mut lost,
+        )
+        .await;
+    assert!(lost.contains(&expired), "prefetch must not report it again");
+
+    let metadata = directory.path().join("metadata");
+    fs::write(&metadata, b"rebuilt metadata").unwrap();
+    let rebuilt = RemoteActionResult {
+        action,
+        metadata: Some(CacheDigest::blake3(b"rebuilt metadata")),
+        output_root: None,
+        version: 1,
+    };
+    agent
+        .respond(AgentRequest::StoreBlob {
+            digest: rebuilt.metadata.clone().unwrap(),
+            source: metadata,
+            link: false,
+        })
+        .await;
     let response = agent
         .respond(AgentRequest::StoreActionResult { result: rebuilt })
         .await;

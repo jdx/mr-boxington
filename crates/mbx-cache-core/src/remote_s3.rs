@@ -906,7 +906,14 @@ impl S3RemoteCache {
                     BlobSource::File(file) => self.put_create_file(&url, file.path()).await?,
                     BlobSource::Path(path) => self.put_create_file(&url, path).await?,
                 };
-                if !created && let Err(error) = self.renew_blob(&url, &upload.source).await {
+                // An attempt of its own, so that a bucket too slow to answer
+                // is charged to the upload budget even though the upload
+                // goes on to succeed.
+                if !created
+                    && let Err(error) = self
+                        .write_attempt(self.renew_blob(&url, &upload.source))
+                        .await
+                {
                     // The blob is stored, which is what this upload is for. A
                     // bucket may refuse to have an object written twice.
                     debug!("the age of a blob in the remote cache was not renewed: {error:#}");
@@ -928,7 +935,9 @@ impl S3RemoteCache {
         // Gone since the create-only write found it: write it below.
         if status != StatusCode::NOT_FOUND {
             if !status.is_success() {
-                bail!("failed to check {url}: {status}");
+                return Err(FailedRequest::read(response, self.upload_idle_timeout)
+                    .await
+                    .report("check", url));
             }
             let date = |name| {
                 response

@@ -103,8 +103,8 @@ pub(super) fn prediction_prefetch_group(prediction: &ActionPrediction) -> Option
 
 /// A prefetched action is unusable because one object it names did not arrive.
 ///
-/// It names the object, so that whoever reports the action can tell one the
-/// remote did not have from one an unreachable remote was never asked for.
+/// It names the object, so that whoever reports the action can tell whether
+/// its absence has been accounted for.
 #[derive(Debug)]
 pub(super) struct PrefetchObjectMissing {
     what: &'static str,
@@ -511,9 +511,10 @@ impl CacheAgent {
                 top_level.insert(digest.clone(), ());
             }
         }
-        // What an unreachable remote kept from this prefetch. That was
-        // reported once, when the outage was found, so an action that is
-        // incomplete only for want of these is not reported again below.
+        // What an unreachable remote kept from this prefetch, and what the
+        // remote no longer holds. The outage was reported when it was found
+        // and the session summary counts the absent blobs, so an action that
+        // is incomplete only for want of these is not reported again below.
         let mut lost = BTreeSet::new();
         let mut verified = self
             .fetch_remote_blobs_noting_outage(
@@ -706,8 +707,9 @@ impl CacheAgent {
             .await
     }
 
-    /// Fetch `digests`, adding to `lost` those that did not arrive because the
-    /// remote cache is unreachable.
+    /// Fetch `digests`, adding to `lost` those that did not arrive for a
+    /// reason that needs no further report: the remote cache is unreachable,
+    /// or no longer holds them.
     pub(super) async fn fetch_remote_blobs_noting_outage(
         &self,
         remote: &RemoteCacheClient,
@@ -780,7 +782,9 @@ impl CacheAgent {
                 Err(error) if self.reported_as_unreachable(&error) => {
                     lost.insert(digest);
                 }
-                Err(error) if self.noted_as_absent(&digest, &error) => {}
+                Err(error) if self.noted_as_absent(&digest, &error) => {
+                    lost.insert(digest);
+                }
                 Err(error) => warn!(
                     "remote cache blob prefetch failed for {}: {error}",
                     digest.hash

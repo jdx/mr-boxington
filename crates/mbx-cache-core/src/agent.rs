@@ -1307,25 +1307,37 @@ impl CacheAgent {
         true
     }
 
-    /// Whether the remote record for `result`'s action names a blob the remote
+    /// Whether an earlier record for `result`'s action names a blob the remote
     /// no longer holds, so that publishing `result` has to overwrite it.
-    fn replaces_broken_record(&self, result: &RemoteActionResult) -> bool {
-        let stale = self
+    ///
+    /// The earlier record is the one fetched from the remote, or `local`, the
+    /// one this store held before `result`: a local record answers a lookup
+    /// without the remote's being read, even once its blobs are gone.
+    fn replaces_broken_record(
+        &self,
+        result: &RemoteActionResult,
+        local: Option<RemoteActionResult>,
+    ) -> bool {
+        let absent = self.absent_remote_blobs.lock().unwrap().clone();
+        if absent.is_empty() {
+            return false;
+        }
+        let fetched = self
             .pending_remote_actions
             .lock()
             .unwrap()
             .get(&result.action)
             .cloned();
-        let Some(stale) = stale.filter(|stale| stale != result) else {
-            return false;
-        };
-        let absent = self.absent_remote_blobs.lock().unwrap().clone();
-        !absent.is_empty()
-            && self
-                .actions
-                .named_objects(&stale)
-                .iter()
-                .any(|digest| absent.contains(digest))
+        [fetched, local]
+            .into_iter()
+            .flatten()
+            .filter(|earlier| earlier != result)
+            .any(|earlier| {
+                self.actions
+                    .named_objects(&earlier)
+                    .iter()
+                    .any(|digest| absent.contains(digest))
+            })
     }
 
     /// The error to answer a lookup with when the budget, not the remote, is
@@ -3036,13 +3048,15 @@ impl CacheAgent {
         result: &RemoteActionResult,
         connection: &ConnectionUploads,
     ) -> Result<AgentResponse> {
-        let path = {
+        let (path, previous) = {
             let publication = self.publication_lock(&result.action);
             let _guard = publication.lock().await;
+            // Read before it is replaced. An unreadable record names nothing.
+            let previous = self.actions.find(&result.action).ok().flatten();
             let path = self.actions.store(result)?;
             // A result this session produced replaces whatever it prefetched.
             self.first_uses.produced(&result.action);
-            path
+            (path, previous)
         };
         self.stored_results
             .lock()
@@ -3052,7 +3066,7 @@ impl CacheAgent {
             // The descriptor is read on the upload worker, off this request; a
             // missing one leaves the server to judge the upload.
             let descriptor = self.cas.path_for(&result.action).ok();
-            let replace = self.replaces_broken_record(result);
+            let replace = self.replaces_broken_record(result, previous);
             uploads.queue_action_result(result, descriptor, replace, connection);
         }
         Ok(AgentResponse::ActionStored { path })

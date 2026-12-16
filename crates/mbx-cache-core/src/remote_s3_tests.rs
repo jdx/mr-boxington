@@ -2097,3 +2097,33 @@ async fn a_download_of_an_expired_blob_says_it_is_absent() {
         "{error:#}"
     );
 }
+
+#[tokio::test]
+async fn a_renewal_the_store_cannot_answer_is_charged_to_the_upload_budget() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"held by a struggling bucket";
+    let digest = CacheDigest::blake3(contents);
+    server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(412)
+        .with_body(s3_error_body("PreconditionFailed"))
+        .create_async()
+        .await;
+    server
+        .mock("HEAD", blob_path(&digest).as_str())
+        .with_status(503)
+        .create_async()
+        .await;
+    let mut store = test_store(&server);
+    store.set_write_stall_budget(Duration::from_nanos(1));
+
+    store
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+
+    assert!(store.writes_abandoned());
+}
