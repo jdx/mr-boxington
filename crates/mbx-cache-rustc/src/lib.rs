@@ -44,9 +44,15 @@ mod dep_info;
 
 const NIX_STORE_ROOT: &str = "/nix/store";
 
-pub use dep_info::{DepInfoCommand, DiscoveredInputs, RustcDepInfo};
+pub use dep_info::{
+    DepInfoCommand, DiscoveredInputs, RustcDepInfo, redact_environment, restore_environment,
+};
 
 /// Schema version embedded in canonical rustc action descriptors.
+///
+/// Digesting environment values did not move this number. The descriptor kept
+/// its shape, the keys differ anyway, and a cache server refuses uploads of a
+/// schema newer than the one it knows.
 pub const ACTION_SCHEMA_VERSION: u8 = 1;
 /// Version of the rustc argument and input model used to construct keys.
 ///
@@ -1409,6 +1415,9 @@ struct ActionDescriptor {
     adapter_version: u8,
     compiler: CompilerDescriptor,
     arguments: Vec<String>,
+    /// The variables the compilation reads, each with the digest of its value
+    /// or `null` when unset. Never the values: this descriptor is stored as a
+    /// blob, in a shared cache too, and `env!` may read a token.
     environment: BTreeMap<String, Option<String>>,
     inputs: Vec<InputDescriptor>,
     /// Omitted entirely unless the invocation links natively, so every key
@@ -3054,12 +3063,13 @@ impl<'a> ActionBuilder<'a> {
         }
     }
 
-    /// Environment values enter the key verbatim, because rustc may embed one
+    /// Every environment value enters the key, because rustc may embed one
     /// through `env!`: unlike a path used to locate an input, changing the value
-    /// changes the artifact.
+    /// changes the artifact. The key holds its digest.
     ///
-    /// A name in `portable_environment` is the exception the caller has earned.
-    /// Its value normalizes like any other path, so two checkouts agree on it.
+    /// A value is digested as written. A name in `portable_environment` is the
+    /// exception the caller has earned: its value first normalizes like any
+    /// other path, so two checkouts agree on it.
     fn environment_descriptor(&self) -> Result<BTreeMap<String, Option<String>>, BypassReason> {
         self.context
             .environment
@@ -3071,6 +3081,7 @@ impl<'a> ActionBuilder<'a> {
                     }
                     value => value.clone(),
                 };
+                let value = value.map(|value| CacheDigest::blake3(value.as_bytes()).hash);
                 Ok((name.clone(), value))
             })
             .collect()

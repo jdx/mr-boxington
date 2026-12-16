@@ -16,7 +16,8 @@ use mbx_cache_core::{
 use mbx_cache_rustc::{
     ActionContext, ActionInput, BypassReason, CompilerIdentity, DiscoveredInputs, LinkerIdentity,
     ParseOptions, PathMapping, RustcAction, RustcDepInfo, RustcInputPrediction, RustcInvocation,
-    RustcOutputs, normalize_input_path, normalize_mapped_path,
+    RustcOutputs, normalize_input_path, normalize_mapped_path, redact_environment,
+    restore_environment,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -4392,12 +4393,16 @@ fn restore_result(
     for (index, ((node, destination), source)) in files.into_iter().zip(&blobs[2..]).enumerate() {
         // The dep-info was stored in placeholder form, so it is written out
         // rather than cloned: what belongs on disk is this checkout's spelling
-        // of it, and that is what the verification below must compare against.
+        // of it, with this compilation's environment values, and that is what
+        // the verification below must compare against.
         if destination == outputs.dep_info {
-            let bytes = denormalize_output_text(
-                &read_verified_blob(source, &node.digest, "dep-info")?,
-                mappings,
-            );
+            let bytes = restore_environment(
+                &denormalize_output_text(
+                    &read_verified_blob(source, &node.digest, "dep-info")?,
+                    mappings,
+                ),
+                &discovered.environment,
+            )?;
             let digest = CacheDigest::blake3(&bytes);
             cached_outputs.push(CachedOutput {
                 path: destination.clone(),
@@ -5482,9 +5487,10 @@ fn publish_result<'a>(
         }
         // The dep-info is stored in its placeholder form, so the checkout that
         // restores it gets rules naming its own target directory rather than
-        // the one that published them.
+        // the one that published them, and so no environment value is stored.
         let digest = if path == &outputs.dep_info {
-            let normalized = normalize_output_text(&std::fs::read(path)?, mappings);
+            let normalized =
+                normalize_output_text(&redact_environment(&std::fs::read(path)?), mappings);
             let staged = staged_bytes(staging.path(), "dep-info", &normalized)?;
             blobs.push(staged.clone());
             staged.0
