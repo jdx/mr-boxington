@@ -88,7 +88,7 @@ struct SlowCompilationReport {
 impl From<&AgentStats> for StatsReport {
     fn from(stats: &AgentStats) -> Self {
         Self {
-            version: 6,
+            version: 7,
             wrapper_phases_ns: stats.wrapper_phases_ns.clone(),
             session_duration_ns: stats.session_duration_ns,
             lookups: stats.lookups,
