@@ -4352,6 +4352,9 @@ fn compilation_kind(
     let driver = driver
         .and_then(|driver| driver.split_whitespace().next())
         .unwrap_or("rustc");
+    // Cargo moves a long command line into an `@argfile`, unit kind and
+    // outputs with it.
+    let arguments = &profile_arguments(arguments);
     let unit = compiler_unit_kind(arguments, invocation.crate_name());
     let mut emit = BTreeSet::new();
     for (index, argument) in arguments.iter().enumerate() {

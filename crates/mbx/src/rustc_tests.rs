@@ -2928,6 +2928,17 @@ fn a_compilation_kind_names_what_a_compiler_change_does_not_alter() {
     assert_eq!(kinds.len(), 4, "{kinds:?}");
     // Crates of one kind share it, whatever Cargo's per-compiler metadata hash.
     assert_eq!(test, other_crate);
+    // Cargo moves a long command line into a response file.
+    let directory = tempfile::tempdir().unwrap();
+    let argfile = directory.path().join("rustc-args");
+    std::fs::write(
+        &argfile,
+        "--crate-name\nserde\nsrc/lib.rs\n--crate-type\nlib\n--emit=dep-info,link\n-C\ndebuginfo=2\n-C\nmetadata=0123456789abcdef\n",
+    )
+    .unwrap();
+    let response = vec![OsString::from(format!("@{}", argfile.display()))];
+    let invocation = RustcInvocation::parse(&response).unwrap();
+    assert_eq!(compilation_kind(&response, &invocation, None), test);
     // An output's path is not part of what it is.
     assert_eq!(
         test,
