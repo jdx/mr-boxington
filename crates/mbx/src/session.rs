@@ -64,8 +64,8 @@ pub(crate) use stats::display_stats;
 pub(crate) use stats::session_was_active;
 #[cfg(test)]
 use stats::{
-    ci_summary, shared_state_summary, short_summary, should_display_short_stats,
-    should_display_stats, stale_manifest_note,
+    ci_summary, compiler_change_note, shared_state_summary, short_summary,
+    should_display_short_stats, should_display_stats,
 };
 
 pub const RUSTC_SHIM_STEM: &str = "mbx-rustc";

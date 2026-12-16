@@ -1,0 +1,388 @@
+//! Which compilers earlier builds of a task recorded each kind of compilation
+//! with.
+//!
+//! A prediction is found by an invocation digest that includes the compiler,
+//! so after a toolchain change nothing in the manifest matches and every
+//! compilation goes without a lookup. The manifest alone cannot say that is
+//! why: one manifest holds every command a workspace runs, and a build of a
+//! kind it has never recorded -- the first Clippy run after `cargo test`, say
+//! -- matches nothing either. What tells them apart is whether this kind of
+//! compilation was recorded before, and with which compiler.
+//!
+//! The shim reports a compilation's kind and compiler through the reserved
+//! debug envelope when it records a prediction and when it finds none, which
+//! keeps the request enum and the manifest format unchanged. The record is a
+//! local file beside the task's manifest, so it travels with a restored store.
+//! Losing a concurrent update costs at most one summary note.
+
+use super::validate_task_identity;
+use eyre::{Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Debug target for a compilation whose prediction was recorded. The message
+/// is a JSON [`CompilationRecord`].
+pub const COMPILATION_RECORDED: &str = "mbx::compilation-recorded";
+/// Debug target for a compilation that found no prediction to look up with.
+/// The message is a JSON [`CompilationRecord`].
+pub const COMPILATION_UNCONSULTED: &str = "mbx::compilation-unconsulted";
+
+const RECORD_VERSION: u8 = 1;
+/// Compilers kept per kind, most recent first. More than one lets a workspace
+/// built with two toolchains in turn keep both without a false note.
+const MAX_COMPILERS_PER_KIND: usize = 4;
+/// Kinds kept per task, most recent first. A workspace has a few dozen: driver,
+/// unit kind, emitted outputs, and profile.
+const MAX_KINDS: usize = 256;
+const MAX_FIELD_BYTES: usize = 256;
+
+/// One compilation, as the shim reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompilationRecord {
+    /// Task identity whose manifest the compilation's prediction belongs to.
+    pub task: String,
+    /// Compiler-independent description of what was compiled.
+    pub kind: String,
+    /// The compiler, as a summary should name it.
+    pub compiler: String,
+}
+
+impl CompilationRecord {
+    fn validate(&self) -> Result<()> {
+        validate_task_identity(&self.task)?;
+        for field in [&self.kind, &self.compiler] {
+            if field.is_empty()
+                || field.len() > MAX_FIELD_BYTES
+                || field.contains(['\n', '\r', '\0'])
+            {
+                bail!("invalid compilation record");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordFile {
+    version: u8,
+    /// Kinds with the compilers that recorded them, most recent first.
+    kinds: Vec<(String, Vec<String>)>,
+}
+
+impl RecordFile {
+    fn validate(&self) -> bool {
+        self.version == RECORD_VERSION
+            && self.kinds.len() <= MAX_KINDS
+            && self
+                .kinds
+                .iter()
+                .all(|(_, compilers)| compilers.len() <= MAX_COMPILERS_PER_KIND)
+    }
+
+    /// Put `compiler` first for `kind`, and `kind` first in the file. Returns
+    /// whether anything moved.
+    fn record(&mut self, kind: &str, compiler: &str) -> bool {
+        if self.kinds.first().is_some_and(|(first, compilers)| {
+            first == kind && compilers.first().is_some_and(|c| c == compiler)
+        }) {
+            return false;
+        }
+        let mut compilers = self
+            .kinds
+            .iter()
+            .position(|(recorded, _)| recorded == kind)
+            .map(|index| self.kinds.remove(index).1)
+            .unwrap_or_default();
+        compilers.retain(|recorded| recorded != compiler);
+        compilers.insert(0, compiler.to_string());
+        compilers.truncate(MAX_COMPILERS_PER_KIND);
+        self.kinds.insert(0, (kind.to_string(), compilers));
+        self.kinds.truncate(MAX_KINDS);
+        true
+    }
+}
+
+#[derive(Default)]
+struct TaskCompilers {
+    /// What earlier builds recorded, as it was when this session first asked.
+    /// Never updated by this session, so a compilation that runs after another
+    /// of its kind recorded a prediction is still judged against the builds
+    /// before this one.
+    baseline: BTreeMap<String, Vec<String>>,
+    /// Kinds and compilers this session has already written.
+    written: BTreeSet<(String, String)>,
+}
+
+/// The agent's view of recorded compilers, and what it found this session.
+pub(super) struct RecordedCompilers {
+    directory: PathBuf,
+    tasks: Mutex<BTreeMap<String, TaskCompilers>>,
+    /// Compilations with no prediction whose kind earlier builds recorded only
+    /// with other compilers, keyed by the most recent of those and this one.
+    changes: Mutex<BTreeMap<(String, String), u64>>,
+}
+
+impl RecordedCompilers {
+    pub(super) fn new(manifest_dir: &Path) -> Self {
+        Self {
+            directory: record_dir(manifest_dir),
+            tasks: Mutex::default(),
+            changes: Mutex::default(),
+        }
+    }
+
+    pub(super) fn changes(&self) -> BTreeMap<(String, String), u64> {
+        self.changes.lock().unwrap().clone()
+    }
+
+    /// Note that a compilation of this kind recorded a prediction.
+    pub(super) fn recorded(&self, message: &str) -> Result<()> {
+        let record = parse(message)?;
+        let mut tasks = self.tasks.lock().unwrap();
+        let task = self.task(&mut tasks, &record.task);
+        if !task
+            .written
+            .insert((record.kind.clone(), record.compiler.clone()))
+        {
+            return Ok(());
+        }
+        // Re-read rather than written from the baseline, so a concurrent
+        // session's kinds are kept.
+        let path = self.path(&record.task);
+        let mut file = read(&path).unwrap_or_default();
+        file.version = RECORD_VERSION;
+        if file.record(&record.kind, &record.compiler) {
+            write(&path, &file)?;
+        }
+        Ok(())
+    }
+
+    /// Note that a compilation of this kind found no prediction.
+    pub(super) fn unconsulted(&self, message: &str) -> Result<()> {
+        let record = parse(message)?;
+        let mut tasks = self.tasks.lock().unwrap();
+        let task = self.task(&mut tasks, &record.task);
+        let Some(previous) = task.baseline.get(&record.kind) else {
+            // Never built before: a new kind of compilation, not a changed one.
+            return Ok(());
+        };
+        if previous.contains(&record.compiler) {
+            // Recorded with this very compiler, so something else changed.
+            return Ok(());
+        }
+        let Some(latest) = previous.first() else {
+            return Ok(());
+        };
+        *self
+            .changes
+            .lock()
+            .unwrap()
+            .entry((latest.clone(), record.compiler))
+            .or_insert(0) += 1;
+        Ok(())
+    }
+
+    fn task<'a>(
+        &self,
+        tasks: &'a mut BTreeMap<String, TaskCompilers>,
+        task: &str,
+    ) -> &'a mut TaskCompilers {
+        tasks
+            .entry(task.to_string())
+            .or_insert_with(|| TaskCompilers {
+                baseline: read(&self.path(task))
+                    .map(|file| file.kinds.into_iter().collect())
+                    .unwrap_or_default(),
+                written: BTreeSet::new(),
+            })
+    }
+
+    fn path(&self, task: &str) -> PathBuf {
+        self.directory.join(format!("{task}.json"))
+    }
+}
+
+/// Where a store keeps these records: beside its task manifests, in a
+/// directory of its own so nothing that lists manifests mistakes one for a
+/// manifest.
+fn record_dir(manifest_dir: &Path) -> PathBuf {
+    manifest_dir.join("compilers")
+}
+
+/// The compiler record for `task` in `store`, which goes when its manifest
+/// does.
+pub fn compiler_record_path(store: &Path, task: &str) -> Result<PathBuf> {
+    validate_task_identity(task)?;
+    Ok(record_dir(&super::task_manifest_dir(store)).join(format!("{task}.json")))
+}
+
+fn parse(message: &str) -> Result<CompilationRecord> {
+    let record: CompilationRecord = serde_json::from_str(message)?;
+    record.validate()?;
+    Ok(record)
+}
+
+/// A missing, unreadable, or foreign record is no record: the worst that
+/// costs is a note the summary does not print.
+fn read(path: &Path) -> Option<RecordFile> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice::<RecordFile>(&bytes)
+        .ok()
+        .filter(RecordFile::validate)
+}
+
+fn write(path: &Path, file: &RecordFile) -> Result<()> {
+    let directory = path.parent().expect("compiler record has a parent");
+    fs::create_dir_all(directory)?;
+    let mut temporary = crate::shared_tempfile_builder().tempfile_in(directory)?;
+    serde_json::to_writer(temporary.as_file_mut(), file)?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TASK: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const BETA: &str = "rustc 1.101.0-beta.6 (0b4f4a3e1 2026-11-30)";
+    const STABLE: &str = "rustc 1.100.1 (5a2b1c9d0 2026-11-20)";
+    const TEST: &str = "rustc;lib;dep-info,link;0123456789abcdef";
+    const CHECK: &str = "rustc;lib;dep-info,metadata;0123456789abcdef";
+
+    fn message(kind: &str, compiler: &str) -> String {
+        serde_json::to_string(&CompilationRecord {
+            task: TASK.into(),
+            kind: kind.into(),
+            compiler: compiler.into(),
+        })
+        .unwrap()
+    }
+
+    /// One mbx session against `manifests`: record what it compiled, then
+    /// report what it could not look up.
+    fn session(
+        manifests: &Path,
+        recorded: &[(&str, &str)],
+        unconsulted: &[(&str, &str)],
+    ) -> BTreeMap<(String, String), u64> {
+        let compilers = RecordedCompilers::new(manifests);
+        for (kind, compiler) in unconsulted {
+            compilers.unconsulted(&message(kind, compiler)).unwrap();
+        }
+        for (kind, compiler) in recorded {
+            compilers.recorded(&message(kind, compiler)).unwrap();
+        }
+        compilers.changes()
+    }
+
+    #[test]
+    fn a_kind_first_built_with_this_compiler_is_not_a_change() {
+        // `test` then `clippy` with one toolchain: Clippy's check units match
+        // nothing in the manifest, but they were never recorded at all.
+        let directory = tempfile::tempdir().unwrap();
+        assert!(session(directory.path(), &[(TEST, BETA)], &[(TEST, BETA)]).is_empty());
+        assert!(session(directory.path(), &[(CHECK, BETA)], &[(CHECK, BETA)]).is_empty());
+    }
+
+    #[test]
+    fn a_kind_recorded_only_with_another_compiler_is_a_change() {
+        let directory = tempfile::tempdir().unwrap();
+        session(directory.path(), &[(TEST, BETA), (CHECK, BETA)], &[]);
+        // `test` with the new toolchain: its kinds were recorded with beta.
+        let changes = session(
+            directory.path(),
+            &[(TEST, STABLE)],
+            &[(TEST, STABLE), (TEST, STABLE)],
+        );
+        assert_eq!(
+            changes,
+            BTreeMap::from([((BETA.to_string(), STABLE.to_string()), 2)])
+        );
+        // `clippy` with the new toolchain: `test` has just recorded its own
+        // kinds with it, but Clippy's were still only recorded with beta.
+        let changes = session(directory.path(), &[(CHECK, STABLE)], &[(CHECK, STABLE)]);
+        assert_eq!(
+            changes,
+            BTreeMap::from([((BETA.to_string(), STABLE.to_string()), 1)])
+        );
+    }
+
+    #[test]
+    fn a_session_is_judged_against_the_builds_before_it() {
+        // Early units record predictions with the new compiler before later
+        // ones of the same kind find nothing; those are still a change.
+        let directory = tempfile::tempdir().unwrap();
+        session(directory.path(), &[(TEST, BETA)], &[]);
+        let compilers = RecordedCompilers::new(directory.path());
+        compilers.unconsulted(&message(TEST, STABLE)).unwrap();
+        compilers.recorded(&message(TEST, STABLE)).unwrap();
+        compilers.unconsulted(&message(TEST, STABLE)).unwrap();
+        assert_eq!(
+            compilers.changes(),
+            BTreeMap::from([((BETA.to_string(), STABLE.to_string()), 2)])
+        );
+    }
+
+    #[test]
+    fn toolchains_used_in_turn_are_both_remembered() {
+        let directory = tempfile::tempdir().unwrap();
+        session(directory.path(), &[(TEST, BETA)], &[]);
+        session(directory.path(), &[(TEST, STABLE)], &[]);
+        assert!(session(directory.path(), &[], &[(TEST, BETA)]).is_empty());
+        assert!(session(directory.path(), &[], &[(TEST, STABLE)]).is_empty());
+    }
+
+    #[test]
+    fn records_are_bounded() {
+        let mut file = RecordFile {
+            version: RECORD_VERSION,
+            ..RecordFile::default()
+        };
+        for index in 0..MAX_KINDS + 3 {
+            assert!(file.record(&format!("kind-{index}"), BETA));
+        }
+        for index in 0..MAX_COMPILERS_PER_KIND + 3 {
+            file.record("kind", &format!("rustc {index}"));
+        }
+        assert!(!file.record("kind", &format!("rustc {}", MAX_COMPILERS_PER_KIND + 2)));
+        assert!(file.validate());
+        assert_eq!(file.kinds.len(), MAX_KINDS);
+        assert_eq!(file.kinds[0].1.len(), MAX_COMPILERS_PER_KIND);
+    }
+
+    #[test]
+    fn invalid_records_are_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let compilers = RecordedCompilers::new(directory.path());
+        assert!(compilers.recorded("not json").is_err());
+        let traversal = serde_json::to_string(&CompilationRecord {
+            task: "../escape".into(),
+            kind: TEST.into(),
+            compiler: BETA.into(),
+        })
+        .unwrap();
+        assert!(compilers.recorded(&traversal).is_err());
+        assert!(compilers.unconsulted(&message(TEST, "")).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_record_is_no_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = record_dir(directory.path()).join(format!("{TASK}.json"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{\"version\":99,\"kinds\":[]}").unwrap();
+        assert!(session(directory.path(), &[], &[(TEST, STABLE)]).is_empty());
+        // And the next recording replaces it.
+        session(directory.path(), &[(TEST, BETA)], &[]);
+        assert_eq!(
+            session(directory.path(), &[], &[(TEST, STABLE)]),
+            BTreeMap::from([((BETA.to_string(), STABLE.to_string()), 1)])
+        );
+    }
+}

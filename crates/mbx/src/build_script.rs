@@ -643,7 +643,12 @@ pub(crate) fn run() -> Result<ExitCode> {
         }
     }
     if !looked_up {
-        session::record_unconsulted();
+        let mut requests: Vec<_> =
+            crate::rustc::build_script_run_record(mbx_cache_core::COMPILATION_UNCONSULTED)
+                .into_iter()
+                .collect();
+        requests.push(AgentRequest::RecordUnconsulted);
+        let _ = session::request_agent(&requests);
     }
 
     let mut command = Command::new(&real);
@@ -816,7 +821,7 @@ fn record_prediction(
 ) -> Result<()> {
     let task = std::env::var(session::BUILD_ENV)?;
     let payload = prediction_payload(prediction)?;
-    let responses = session::request_agent(&[AgentRequest::RecordActionPrediction {
+    let mut requests = vec![AgentRequest::RecordActionPrediction {
         task,
         prediction: ActionPrediction {
             invocation,
@@ -824,7 +829,11 @@ fn record_prediction(
             adapter: ADAPTER.into(),
             payload,
         },
-    }])?;
+    }];
+    requests.extend(crate::rustc::build_script_run_record(
+        mbx_cache_core::COMPILATION_RECORDED,
+    ));
+    let responses = session::request_agent(&requests)?;
     match responses.into_iter().next() {
         Some(AgentResponse::ActionPredictionRecorded) => Ok(()),
         Some(AgentResponse::Error { message }) => bail!(message),

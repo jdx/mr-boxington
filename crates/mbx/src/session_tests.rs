@@ -1436,37 +1436,57 @@ fn a_hit_on_the_literal_key_is_not_also_a_miss() {
     assert_eq!(cache_misses(&stats), 0);
 }
 
+const BETA: &str = "rustc 1.101.0-beta.6 (0b4f4a3e1 2026-11-30)";
+const STABLE: &str = "rustc 1.100.1 (5a2b1c9d0 2026-11-20)";
+
 #[test]
-fn a_loaded_manifest_that_matched_nothing_is_called_out() {
-    // The shape a toolchain update leaves behind: a warm store, a manifest
-    // full of predictions, and not one lookup all build.
-    let unmatched = agent_stats(|stats| {
-        stats.unconsulted = 255;
-        stats.predictions_loaded = 257;
+fn compilations_recorded_with_another_compiler_are_called_out() {
+    // A warm store after a toolchain update: what this build compiles was
+    // recorded before, only with the old compiler.
+    let changed = agent_stats(|stats| {
+        stats.unconsulted = 343;
+        stats.predictions_loaded = 590;
+        stats.compiler_changes = BTreeMap::from([((BETA.into(), STABLE.into()), 340)]);
     });
-    assert!(stale_manifest_note(&unmatched).unwrap().contains("257"));
+    assert_eq!(
+        compiler_change_note(&changed).unwrap(),
+        format!(
+            "mbx[cache]: 340 of them were recorded by earlier builds only with {BETA}, and this build uses {STABLE}; predictions do not carry over to another compiler (a toolchain update does this)"
+        )
+    );
 
-    // A genuinely cold store has nothing to explain.
+    // Two older compilers, most frequent first.
+    let mixed = agent_stats(|stats| {
+        stats.unconsulted = 12;
+        stats.compiler_changes = BTreeMap::from([
+            ((BETA.into(), STABLE.into()), 2),
+            (("rustc 1.99.0".into(), STABLE.into()), 10),
+        ]);
+    });
+    assert!(
+        compiler_change_note(&mixed)
+            .unwrap()
+            .contains(&format!("12 of them were recorded by earlier builds only with rustc 1.99.0 (10), {BETA} (2), and this build uses {STABLE};")),
+    );
+}
+
+#[test]
+fn compilations_nothing_recorded_are_not_blamed_on_the_compiler() {
+    // The first Clippy run after `cargo test` with one toolchain: the shared
+    // manifest predicts hundreds of compilations, none of them Clippy's, and
+    // nothing looks anything up. Nothing about the compiler changed.
+    let new_command = agent_stats(|stats| {
+        stats.unconsulted = 249;
+        stats.predictions_loaded = 343;
+    });
+    assert_eq!(compiler_change_note(&new_command), None);
+    let summary = ci_summary(&new_command);
+    assert!(!summary.contains("toolchain"), "{summary}");
+    assert!(!summary.contains("recorded by earlier builds"), "{summary}");
+
+    // A genuinely cold store has nothing to explain either.
     let cold = agent_stats(|stats| stats.unconsulted = 255);
-    assert_eq!(stale_manifest_note(&cold), None);
-
-    // A session whose lookups happened was matching its manifest fine; the
-    // stragglers are ordinary cold units, not a stale baseline.
-    let live = agent_stats(|stats| {
-        stats.unconsulted = 2;
-        stats.lookups = 253;
-        stats.predictions_loaded = 257;
-    });
-    assert_eq!(stale_manifest_note(&live), None);
-
-    // The first `cargo test --no-run` after `cargo build`: the shared manifest
-    // predicts the whole build, and the two test harnesses it has never seen
-    // are all that compiles. Nothing about the toolchain changed.
-    let new_shape = agent_stats(|stats| {
-        stats.unconsulted = 2;
-        stats.predictions_loaded = 816;
-    });
-    assert_eq!(stale_manifest_note(&new_shape), None);
+    assert_eq!(compiler_change_note(&cold), None);
 }
 
 #[test]
@@ -1602,12 +1622,21 @@ fn ci_summary_preserves_verification_and_failure_diagnostics() {
 }
 
 #[test]
-fn ci_summary_explains_an_unmatched_manifest() {
+fn ci_summary_explains_a_compiler_change() {
+    // After `test` and `clippy` with one toolchain, the manifest holds twice
+    // what either build compiles; the note no longer depends on that ratio.
     let stats = agent_stats(|stats| {
-        stats.unconsulted = 20;
-        stats.predictions_loaded = 20;
+        stats.unconsulted = 249;
+        stats.predictions_loaded = 590;
+        stats.compiler_changes = BTreeMap::from([((BETA.into(), STABLE.into()), 249)]);
     });
-    assert!(ci_summary(&stats).contains("none matched this build"));
+    let summary = ci_summary(&stats);
+    assert!(
+        summary.contains(&format!(
+            "mbx[cache]: 249 compilations had no usable prior inputs or matching prediction for a lookup\nmbx[cache]: 249 of them were recorded by earlier builds only with {BETA}, and this build uses {STABLE};"
+        )),
+        "{summary}"
+    );
 }
 
 #[test]

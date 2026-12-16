@@ -22,12 +22,16 @@ use std::time::{Duration, Instant, SystemTime};
 const ACTION_PROMISE_WAIT: Duration = Duration::from_secs(60 * 60);
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
+mod compilers;
 mod file_digest;
 mod manifest;
 mod prefetch;
 mod stats;
 mod wire;
 
+pub use compilers::{
+    COMPILATION_RECORDED, COMPILATION_UNCONSULTED, CompilationRecord, compiler_record_path,
+};
 use prefetch::prediction_prefetch_group;
 #[cfg(test)]
 pub(crate) use prefetch::select_prefetch_actions;
@@ -430,6 +434,8 @@ pub struct CacheAgent {
     /// Where identities pinned to their executables outlive the session.
     identity_dir: Arc<PathBuf>,
     manifest_dir: Arc<PathBuf>,
+    /// Which compilers earlier builds recorded each kind of compilation with.
+    recorded_compilers: Arc<compilers::RecordedCompilers>,
     task_actions: Arc<Mutex<BTreeMap<String, TaskActionState>>>,
     /// Where a task may inherit predictions from, by task identity.
     task_fallbacks: Arc<Mutex<BTreeMap<String, TaskFallbacks>>>,
@@ -1099,6 +1105,9 @@ impl CacheAgent {
             executable_identities: Arc::new(Mutex::new(BTreeMap::new())),
             identity_dir: Arc::new(cache_dir.join("executable-identities").join("v1")),
             manifest_dir: Arc::new(task_manifest_dir(&cache_dir)),
+            recorded_compilers: Arc::new(compilers::RecordedCompilers::new(&task_manifest_dir(
+                &cache_dir,
+            ))),
             task_actions: Arc::new(Mutex::new(BTreeMap::new())),
             task_fallbacks: Arc::new(Mutex::new(BTreeMap::new())),
             next_task_run: Arc::new(AtomicU64::new(0)),
@@ -2413,6 +2422,7 @@ impl CacheAgent {
             compiler: self.stats.compiler.lock().unwrap().clone(),
             slow_compilations: self.stats.slow_compilations.lock().unwrap().clone(),
             unit_outcomes: self.stats.unit_outcomes.lock().unwrap().clone(),
+            compiler_changes: self.recorded_compilers.changes(),
             remote_failures: self.stats.remote_failures.load(Ordering::Relaxed),
             remote_skipped: self.stats.remote_skipped.load(Ordering::Relaxed),
             remote_absent_blobs: self.absent_remote_blobs.lock().unwrap().len() as u64,
@@ -2633,6 +2643,10 @@ impl CacheAgent {
                         .entry(unit)
                         .or_default()
                         .insert(outcome.to_string());
+                } else if target == compilers::COMPILATION_RECORDED {
+                    self.recorded_compilers.recorded(&message)?;
+                } else if target == compilers::COMPILATION_UNCONSULTED {
+                    self.recorded_compilers.unconsulted(&message)?;
                 } else if target == "mbx::scheduler-progress" {
                     // Transient warning-level feedback: do not spend the
                     // diagnostic budget or accumulate warning-browser entries

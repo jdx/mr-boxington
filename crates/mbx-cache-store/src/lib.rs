@@ -1374,6 +1374,11 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
         drop(guard);
         if removed.contains(identity) {
             let _ = std::fs::remove_file(&lock_path);
+            // What compilers recorded the manifest's predictions says nothing
+            // once the manifest is gone.
+            if let Ok(record) = mbx_cache_core::compiler_record_path(store, identity) {
+                let _ = std::fs::remove_file(record);
+            }
         }
     }
 

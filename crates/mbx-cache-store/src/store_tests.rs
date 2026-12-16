@@ -3020,6 +3020,12 @@ fn drops_manifests_and_locks_no_checkout_claims() {
     let old = Duration::from_secs(3 * 24 * 60 * 60);
     let kept = write_manifest_aged(&store, &claimed, 10, old);
     let dropped = write_manifest_aged(&store, &unclaimed, 100, old);
+    let records = [&claimed, &unclaimed].map(|identity| {
+        let path = mbx_cache_core::compiler_record_path(&store, identity).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{}").unwrap();
+        path
+    });
     // Left behind by a manifest that is already gone.
     let orphan_lock = task_manifest_lock_path(&store, &"3".repeat(64));
     std::fs::write(&orphan_lock, b"").unwrap();
@@ -3043,6 +3049,9 @@ fn drops_manifests_and_locks_no_checkout_claims() {
     assert!(!dropped.exists());
     assert!(!task_manifest_lock_path(&store, &unclaimed).exists());
     assert!(!orphan_lock.exists());
+    // A manifest's compiler record goes with it.
+    assert!(records[0].exists());
+    assert!(!records[1].exists());
 }
 
 #[test]
