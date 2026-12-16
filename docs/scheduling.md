@@ -457,12 +457,26 @@ together.
 `cargo nextest run` waits for capacity once, before its first test. nextest
 lists every test binary before it runs any test and does not time the listing,
 so mbx holds the run's cores there: the number of tests nextest runs at once
-(`--test-threads`, `-j`, or `NEXTEST_TEST_THREADS`; otherwise one per CPU)
 times the cores a test in the run's first binary has used, never more than the
 pool. The tests then draw from that reservation, not from the machine, so a
 busy host never counts toward `slow-timeout` or `terminate-after`. If the pool
 is busy, mbx says on stderr that the run is waiting and names what holds the
-pool. On Linux, the reservation follows what the run's tests hold and wait
+pool.
+
+mbx reads that number where nextest does: `--test-threads` or `-j`, then
+`NEXTEST_TEST_THREADS`, then `test-threads` in the selected profile of
+`.config/nextest.toml` (or `--config-file`) and any `--tool-config-file`,
+following `inherits`. With none of those it is one per CPU, and with
+`--no-capture` it is one. For example, this holds cores for four tests, not
+for the whole machine:
+
+```toml
+# .config/nextest.toml
+[profile.default]
+test-threads = 4
+```
+
+On Linux, the reservation follows what the run's tests hold and wait
 for. Once fewer tests are left than nextest runs at once, the cores the
 finished ones held go back to the machine after five seconds. Tests that keep
 no core busy, for example while they wait on a shared artifact another test

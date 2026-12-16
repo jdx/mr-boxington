@@ -564,6 +564,55 @@ fn work() { event("start"); std::thread::sleep(std::time::Duration::from_millis(
     }
 
     #[test]
+    fn a_run_reserves_for_the_width_its_nextest_profile_states() {
+        if !nextest_available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("fixture");
+        fs::create_dir_all(root.join(".config")).unwrap();
+        let cache = temp.path().join("shared-cache");
+        project(
+            &root,
+            "schedule-profile-width",
+            r#"#[test] fn records_the_reservation() {
+    let run = std::path::PathBuf::from(std::env::var_os("MBX_NEXTEST_RUN").unwrap());
+    let granted = std::fs::read_to_string(run.join("granted")).unwrap();
+    std::fs::write(std::env::var_os("TEST_GRANTED").unwrap(), granted).unwrap();
+}"#,
+        );
+        fs::write(
+            root.join(".config/nextest.toml"),
+            "[profile.default]\ntest-threads = 1\n[profile.wide]\ntest-threads = 2\n",
+        )
+        .unwrap();
+        prepare_nextest(&root, &cache);
+        for (extra, expected) in [
+            (&[][..], "1 0"),
+            (&["--profile", "wide"], "2 0"),
+            (&["--test-threads", "3"], "3 0"),
+        ] {
+            let granted = temp.path().join("granted");
+            let output = nextest(&root, &cache)
+                .env("MBX_SCHEDULER_CPUS", "4")
+                .env("TEST_GRANTED", &granted)
+                .args(["run", "--offline"])
+                .args(extra)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", output_text(&output));
+            // The pool never reserves more cores than the machine has.
+            let cpus = thread::available_parallelism().map_or(1, |count| count.get());
+            let cores: usize = expected.split_once(' ').unwrap().0.parse().unwrap();
+            assert_eq!(
+                fs::read_to_string(&granted).unwrap(),
+                format!("{} 0", cores.min(cpus)),
+                "{extra:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_cargo_alias_for_nextest_is_scheduled() {
         if !nextest_available() {
             return;
