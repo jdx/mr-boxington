@@ -4247,7 +4247,7 @@ fn record_prediction_value(
     let crate_name = compilation.invocation.crate_name();
     let result = (|| {
         let task = prediction_task(&invocation);
-        let mut requests = vec![AgentRequest::RecordActionPrediction {
+        let responses = session::request_agent(&[AgentRequest::RecordActionPrediction {
             task,
             prediction: ActionPrediction {
                 invocation,
@@ -4255,11 +4255,16 @@ fn record_prediction_value(
                 adapter: "rustc".into(),
                 payload,
             },
-        }];
-        requests.extend(compilation_record(COMPILATION_RECORDED, compilation));
-        let responses = session::request_agent(&requests)?;
+        }])?;
         match responses.into_iter().next() {
-            Some(AgentResponse::ActionPredictionRecorded) => Ok(()),
+            Some(AgentResponse::ActionPredictionRecorded) => {
+                // Only once the agent took the prediction: a compiler record
+                // says a prediction of this kind was recorded with it.
+                if let Some(record) = compilation_record(COMPILATION_RECORDED, compilation) {
+                    let _ = session::request_agent(&[record]);
+                }
+                Ok(())
+            }
             Some(AgentResponse::Error { message }) => bail!(message),
             _ => bail!("cache agent returned an unexpected prediction response"),
         }

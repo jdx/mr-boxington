@@ -2661,9 +2661,13 @@ impl CacheAgent {
                         .or_default()
                         .insert(outcome.to_string());
                 } else if target == compilers::COMPILATION_RECORDED {
-                    self.recorded_compilers.recorded(&message)?;
+                    if let Some(record) = self.compilation_record(&message)? {
+                        self.recorded_compilers.recorded(record)?;
+                    }
                 } else if target == compilers::COMPILATION_UNCONSULTED {
-                    self.recorded_compilers.unconsulted(&message)?;
+                    if let Some(record) = self.compilation_record(&message)? {
+                        self.recorded_compilers.unconsulted(record)?;
+                    }
                 } else if target == "mbx::scheduler-progress" {
                     // Transient warning-level feedback: do not spend the
                     // diagnostic budget or accumulate warning-browser entries
@@ -3701,6 +3705,26 @@ impl CacheAgent {
             .iter()
             .map(|((scope, _), entry)| (*scope, entry.clone()))
             .collect()
+    }
+
+    /// Read a shim's compilation record and name it by its task identity.
+    ///
+    /// A shim knows the run it was given, which is the task identity for a
+    /// Cargo session and a fresh identity for each standalone run. Records are
+    /// kept by task, so a run this agent is not holding is ignored.
+    fn compilation_record(&self, message: &str) -> Result<Option<compilers::CompilationRecord>> {
+        let mut record = compilers::parse(message)?;
+        let Some(task) = self
+            .task_actions
+            .lock()
+            .unwrap()
+            .get(&record.task)
+            .map(|state| state.manifest.clone())
+        else {
+            return Ok(None);
+        };
+        record.task = task;
+        Ok(Some(record))
     }
 
     fn find_action_prediction(

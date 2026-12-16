@@ -821,7 +821,7 @@ fn record_prediction(
 ) -> Result<()> {
     let task = std::env::var(session::BUILD_ENV)?;
     let payload = prediction_payload(prediction)?;
-    let mut requests = vec![AgentRequest::RecordActionPrediction {
+    let responses = session::request_agent(&[AgentRequest::RecordActionPrediction {
         task,
         prediction: ActionPrediction {
             invocation,
@@ -829,13 +829,17 @@ fn record_prediction(
             adapter: ADAPTER.into(),
             payload,
         },
-    }];
-    requests.extend(crate::rustc::build_script_run_record(
-        mbx_cache_core::COMPILATION_RECORDED,
-    ));
-    let responses = session::request_agent(&requests)?;
+    }])?;
     match responses.into_iter().next() {
-        Some(AgentResponse::ActionPredictionRecorded) => Ok(()),
+        Some(AgentResponse::ActionPredictionRecorded) => {
+            // Only once the agent took the prediction, as for a compilation.
+            if let Some(record) =
+                crate::rustc::build_script_run_record(mbx_cache_core::COMPILATION_RECORDED)
+            {
+                let _ = session::request_agent(&[record]);
+            }
+            Ok(())
+        }
         Some(AgentResponse::Error { message }) => bail!(message),
         _ => bail!("cache agent did not record the build-script prediction"),
     }

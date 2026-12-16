@@ -1730,6 +1730,89 @@ async fn begin_task_reports_how_many_predictions_were_loaded() {
     assert_eq!(reader.stats().predictions_loaded, 2);
 }
 
+/// One standalone session: record a prediction of `kind` with `compiler`,
+/// report another compilation of `kind` that found nothing, and commit.
+async fn compiler_session(
+    cache: &std::path::Path,
+    task: &str,
+    compiler: &str,
+) -> std::collections::BTreeMap<(String, String), u64> {
+    let agent = CacheAgent::new(cache, "test-version");
+    // A standalone run's key is fresh, not the task identity, and it is what
+    // the shim sends in its records.
+    let run = agent.begin_task_on_prediction(task).await.unwrap();
+    assert_ne!(run, task);
+    let record = |target: &str| AgentRequest::RecordDebug {
+        target: target.into(),
+        message: serde_json::to_string(&crate::CompilationRecord {
+            task: run.clone(),
+            kind: "rustc;lib;dep-info,link;0123456789abcdef".into(),
+            compiler: compiler.into(),
+        })
+        .unwrap(),
+    };
+    assert!(matches!(
+        agent.respond(record(crate::COMPILATION_UNCONSULTED)).await,
+        AgentResponse::DebugRecorded
+    ));
+    assert!(matches!(
+        agent
+            .respond(AgentRequest::RecordActionPrediction {
+                task: run.clone(),
+                prediction: ActionPrediction {
+                    invocation: CacheDigest::blake3(compiler.as_bytes()),
+                    action: CacheDigest::blake3(compiler.as_bytes()),
+                    adapter: "rustc".into(),
+                    payload: "{}".into(),
+                },
+            })
+            .await,
+        AgentResponse::ActionPredictionRecorded
+    ));
+    assert!(matches!(
+        agent.respond(record(crate::COMPILATION_RECORDED)).await,
+        AgentResponse::DebugRecorded
+    ));
+    agent.commit_task(&run).await.unwrap();
+    agent.stats().compiler_changes
+}
+
+#[tokio::test]
+async fn compiler_records_from_a_standalone_run_are_kept_under_its_task() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let task = "c".repeat(64);
+
+    assert!(
+        compiler_session(&cache, &task, "rustc 1.99.0")
+            .await
+            .is_empty()
+    );
+    assert!(crate::compiler_record_path(&cache, &task).unwrap().exists());
+    assert_eq!(
+        compiler_session(&cache, &task, "rustc 1.100.0").await,
+        std::collections::BTreeMap::from([(("rustc 1.99.0".into(), "rustc 1.100.0".into()), 1)])
+    );
+
+    // A run this agent does not hold names no task, so it records nothing.
+    let agent = CacheAgent::new(&cache, "test-version");
+    assert!(matches!(
+        agent
+            .respond(AgentRequest::RecordDebug {
+                target: crate::COMPILATION_UNCONSULTED.into(),
+                message: serde_json::to_string(&crate::CompilationRecord {
+                    task: "d".repeat(64),
+                    kind: "rustc;lib;dep-info,link;0123456789abcdef".into(),
+                    compiler: "rustc 1.101.0".into(),
+                })
+                .unwrap(),
+            })
+            .await,
+        AgentResponse::DebugRecorded
+    ));
+    assert!(agent.stats().compiler_changes.is_empty());
+}
+
 #[test]
 fn a_matching_prediction_activates_only_its_adapter_once() {
     let rustc_first = ActionPrediction {

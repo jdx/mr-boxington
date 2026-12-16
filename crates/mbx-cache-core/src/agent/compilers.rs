@@ -152,8 +152,7 @@ impl RecordedCompilers {
 
     /// Note that a compilation of this kind recorded a prediction. Nothing is
     /// written until [`Self::commit`].
-    pub(super) fn recorded(&self, message: &str) -> Result<()> {
-        let record = parse(message)?;
+    pub(super) fn recorded(&self, record: CompilationRecord) -> Result<()> {
         let mut tasks = self.tasks.lock().unwrap();
         let Some(task) = self.task(&mut tasks, &record.task) else {
             return Ok(());
@@ -194,8 +193,7 @@ impl RecordedCompilers {
     }
 
     /// Note that a compilation of this kind found no prediction.
-    pub(super) fn unconsulted(&self, message: &str) -> Result<()> {
-        let record = parse(message)?;
+    pub(super) fn unconsulted(&self, record: CompilationRecord) -> Result<()> {
         let mut tasks = self.tasks.lock().unwrap();
         let Some(task) = self.task(&mut tasks, &record.task) else {
             return Ok(());
@@ -256,7 +254,9 @@ pub fn compiler_record_path(store: &Path, task: &str) -> Result<PathBuf> {
     Ok(compiler_record_dir(store).join(format!("{task}.json")))
 }
 
-fn parse(message: &str) -> Result<CompilationRecord> {
+/// Read a record from a shim. Its `task` is the run the shim was given, which
+/// the agent resolves to the task identity before passing the record on.
+pub(super) fn parse(message: &str) -> Result<CompilationRecord> {
     let record: CompilationRecord = serde_json::from_str(message)?;
     record.validate()?;
     Ok(record)
@@ -299,6 +299,10 @@ mod tests {
         .unwrap()
     }
 
+    fn record(kind: &str, compiler: &str) -> CompilationRecord {
+        parse(&message(kind, compiler)).unwrap()
+    }
+
     /// One mbx session against `manifests`: record what it compiled, then
     /// report what it could not look up.
     fn session(
@@ -308,10 +312,10 @@ mod tests {
     ) -> BTreeMap<(String, String), u64> {
         let compilers = RecordedCompilers::new(manifests);
         for (kind, compiler) in unconsulted {
-            compilers.unconsulted(&message(kind, compiler)).unwrap();
+            compilers.unconsulted(record(kind, compiler)).unwrap();
         }
         for (kind, compiler) in recorded {
-            compilers.recorded(&message(kind, compiler)).unwrap();
+            compilers.recorded(record(kind, compiler)).unwrap();
         }
         compilers.commit(TASK).unwrap();
         compilers.changes()
@@ -356,10 +360,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         session(directory.path(), &[(TEST, BETA)], &[]);
         let compilers = RecordedCompilers::new(directory.path());
-        compilers.unconsulted(&message(TEST, STABLE)).unwrap();
-        compilers.recorded(&message(TEST, STABLE)).unwrap();
+        compilers.unconsulted(record(TEST, STABLE)).unwrap();
+        compilers.recorded(record(TEST, STABLE)).unwrap();
         compilers.commit(TASK).unwrap();
-        compilers.unconsulted(&message(TEST, STABLE)).unwrap();
+        compilers.unconsulted(record(TEST, STABLE)).unwrap();
         assert_eq!(
             compilers.changes(),
             BTreeMap::from([((BETA.to_string(), STABLE.to_string()), 2)])
@@ -372,7 +376,7 @@ mod tests {
         // predictions, so it must leave no claim that it recorded any.
         let directory = tempfile::tempdir().unwrap();
         let stopped = RecordedCompilers::new(directory.path());
-        stopped.recorded(&message(TEST, BETA)).unwrap();
+        stopped.recorded(record(TEST, BETA)).unwrap();
         drop(stopped);
         assert!(session(directory.path(), &[], &[(TEST, STABLE)]).is_empty());
     }
@@ -385,10 +389,10 @@ mod tests {
         // A file where the directory belongs makes the write fail.
         fs::write(&records, b"").unwrap();
         let compilers = RecordedCompilers::new(directory.path());
-        compilers.recorded(&message(TEST, BETA)).unwrap();
+        compilers.recorded(record(TEST, BETA)).unwrap();
         assert!(compilers.commit(TASK).is_err());
         fs::remove_file(&records).unwrap();
-        compilers.recorded(&message(TEST, BETA)).unwrap();
+        compilers.recorded(record(TEST, BETA)).unwrap();
         compilers.commit(TASK).unwrap();
         assert_eq!(
             session(directory.path(), &[], &[(TEST, STABLE)]),
@@ -425,23 +429,17 @@ mod tests {
 
     #[test]
     fn invalid_records_are_refused() {
-        let directory = tempfile::tempdir().unwrap();
-        let compilers = RecordedCompilers::new(directory.path());
-        assert!(compilers.recorded("not json").is_err());
+        assert!(parse("not json").is_err());
         let traversal = serde_json::to_string(&CompilationRecord {
             task: "../escape".into(),
             kind: TEST.into(),
             compiler: BETA.into(),
         })
         .unwrap();
-        assert!(compilers.recorded(&traversal).is_err());
-        assert!(compilers.unconsulted(&message(TEST, "")).is_err());
+        assert!(parse(&traversal).is_err());
+        assert!(parse(&message(TEST, "")).is_err());
         // Printed in the summary, so plain text only.
-        assert!(
-            compilers
-                .unconsulted(&message(TEST, "rustc \u{1b}[2J1.100.1"))
-                .is_err()
-        );
+        assert!(parse(&message(TEST, "rustc \u{1b}[2J1.100.1")).is_err());
     }
 
     #[test]
