@@ -161,6 +161,11 @@ const MAX_FLIGHT_PAYLOAD: usize = 4 * 1024 * 1024;
 const LEDGER_VERSION: u8 = 1;
 /// Most crates the ledger retains; the smallest are dropped first.
 const MAX_LEDGER_ENTRIES: usize = 1024;
+
+/// A compile shorter than this is too brief for its CPU time over its wall
+/// time to say how many cores it keeps busy: process start-up and the final
+/// write dominate it.
+const MIN_COMPILER_CPU_SAMPLE: Duration = Duration::from_secs(2);
 /// Link measurements the window keeps, newest last.
 ///
 /// Small on purpose: it stands for what *this* machine's links cost lately,
@@ -325,7 +330,9 @@ pub(crate) struct Demand {
     /// how many threads it will really use.
     threads: Option<u64>,
     /// Whether the ledger's record of cores this process kept busy replaces
-    /// `threads`. Only test binaries are measured; a compiler is one thread.
+    /// `threads`, which test binaries state loosely or not at all. A compiler
+    /// starts at one thread and is charged more once it has been measured
+    /// keeping more busy; see [`Demand::cpu_key`].
     learns_cpu: bool,
     /// The code-generation settings of a link, which key its window of recent
     /// measurements: a release link's peaks must not stand in for a dev
@@ -416,6 +423,23 @@ impl Demand {
             ));
         }
         demand
+    }
+
+    /// What a compiler's measured cores are remembered under: its compile
+    /// mode, or for a link its link profile. `None` for a test binary, which
+    /// is remembered under its name instead.
+    ///
+    /// rustc compiles a crate's codegen units on as many threads as Cargo's
+    /// jobserver hands it, and each build has a jobserver of its own, so one
+    /// large crate can keep many cores busy while the pool counts one.
+    fn cpu_key(&self) -> Option<String> {
+        if self.learns_cpu {
+            return None;
+        }
+        match &self.compile_mode {
+            Some(mode) => Some(mode.clone()),
+            None => self.links.then(|| ledger_key(&self.name, true)),
+        }
     }
 
     #[cfg(test)]
@@ -2391,7 +2415,8 @@ struct MemoryLedger {
     crates: BTreeMap<String, u64>,
     /// Recent link measurements, newest last, whatever crate they came from.
     link_peaks: Vec<u64>,
-    /// Average cores each test binary kept busy, by demand name.
+    /// Average cores each test binary kept busy, by demand name, and each
+    /// compile mode or link profile measured keeping more than one busy.
     #[serde(default)]
     cpus: BTreeMap<String, u64>,
     /// Recent link measurements by code-generation profile, newest last.
@@ -2718,6 +2743,37 @@ pub(crate) fn record_compiler_memory(demand: &Demand, status: &ExitStatus) {
         return;
     };
     pool.note_compilation(demand, status);
+}
+
+/// Record the cores a compiler that ran here kept busy, for its next
+/// admission. `granted` is what its permit was admitted for: a compile that
+/// was charged one core and measured using one has nothing to record, and
+/// skipping it keeps the ledger lock off the path of most compilations.
+pub(crate) fn record_compiler_cpu(
+    demand: &Demand,
+    status: &ExitStatus,
+    cpu: Duration,
+    wall: Duration,
+    granted: Option<u64>,
+) {
+    if !status.success() || !demand.count_compile_samples || wall < MIN_COMPILER_CPU_SAMPLE {
+        return;
+    }
+    let cores = average_cores(cpu, wall);
+    if cores <= 1 && granted.unwrap_or(1) <= 1 {
+        return;
+    }
+    let (Some(pool), Some(key)) = (pool(), demand.cpu_key()) else {
+        return;
+    };
+    // Without a memory budget a compile's admission reads no history, so
+    // there is nothing to record for it.
+    if pool.bytes_per_permit == 0 {
+        return;
+    }
+    if let Err(error) = pool.record_compiler_cpu(&key, cores) {
+        debug!("compiler CPU use was not recorded: {error:#}");
+    }
 }
 
 /// Record what a finished test binary or nextest test cost, for its next
@@ -3411,7 +3467,8 @@ impl Pool {
 
     fn admission_plan(&self, demand: &Demand, cache: &mut Option<LedgerCache>) -> Plan {
         // Nextest uses separate per-test history. CPU-only compilers have no
-        // ledger prediction, while test binaries may still need learned cores.
+        // ledger prediction, and do not read it for learned cores either,
+        // while test binaries may still need learned cores.
         if demand.per_test.is_some() || (self.bytes_per_permit == 0 && !demand.learns_cpu) {
             return self.demand_vector_with_ledger(demand, &MemoryLedger::default());
         }
@@ -3475,11 +3532,16 @@ impl Pool {
         }
         // What a test binary was measured using beats what it said or what
         // its harness would default to: libtest starts a thread per CPU
-        // whether or not the tests keep them busy.
-        let learned = demand
-            .learns_cpu
-            .then(|| ledger.cpus.get(&demand.name).copied())
-            .flatten();
+        // whether or not the tests keep them busy. A compiler measured
+        // keeping more than one core busy is charged for what it kept busy.
+        let learned = if demand.learns_cpu {
+            ledger.cpus.get(&demand.name).copied()
+        } else {
+            demand
+                .cpu_key()
+                .and_then(|key| ledger.cpus.get(&key).copied())
+                .map(|cores| cores.min(self.domain_capacity))
+        };
         let threads = learned
             .or(demand.threads)
             .unwrap_or_else(|| self.domain_capacity.div_ceil(2))
@@ -4380,6 +4442,53 @@ impl Pool {
                 .map(|(name, _)| name.clone())
                 .expect("an overfull ledger has entries");
             ledger.cpus.remove(&smallest);
+        }
+        let mut contents = serde_json::to_vec(&ledger)?;
+        contents.push(b'\n');
+        crate::util::write_advisory(&path, &contents)
+    }
+}
+
+impl Pool {
+    /// Move a compile mode's recorded cores toward a new reading: up to it at
+    /// once, and down from it one core per lower reading.
+    ///
+    /// Unlike a test suite's, a compiler's reading is not a ceiling. The same
+    /// mode compiles a whole crate cold and a one-line edit incrementally, and
+    /// a crate's codegen parallelism falls when the machine is busy because
+    /// its jobserver hands out fewer tokens. Rising at once charges a heavy
+    /// compile its full width the next time; falling slowly keeps one light
+    /// reading from undoing that, while a mode that has really narrowed still
+    /// gives its cores back. A mode back at one core is forgotten.
+    fn record_compiler_cpu(&self, key: &str, cores: u64) -> Result<()> {
+        std::fs::create_dir_all(&self.dir)
+            .wrap_err_with(|| format!("failed to create {}", self.dir.display()))?;
+        let mut lock = fslock::LockFile::open(&self.dir.join(LEDGER_LOCK))?;
+        lock.lock()?;
+        let path = self.ledger_path();
+        let mut ledger = read_ledger(&path);
+        let known = ledger.cpus.get(key).copied();
+        let next = match known {
+            Some(known) if cores < known => known - 1,
+            _ => cores,
+        };
+        if known == Some(next) || (known.is_none() && next <= 1) {
+            return Ok(());
+        }
+        ledger.version = LEDGER_VERSION;
+        if next <= 1 {
+            ledger.cpus.remove(key);
+        } else {
+            ledger.cpus.insert(key.to_string(), next);
+            while ledger.cpus.len() > MAX_LEDGER_ENTRIES {
+                let smallest = ledger
+                    .cpus
+                    .iter()
+                    .min_by_key(|(_, cores)| **cores)
+                    .map(|(name, _)| name.clone())
+                    .expect("an overfull ledger has entries");
+                ledger.cpus.remove(&smallest);
+            }
         }
         let mut contents = serde_json::to_vec(&ledger)?;
         contents.push(b'\n');

@@ -955,6 +955,7 @@ fn compile_cached(
             (output, None)
         }
     };
+    let compiler_wall = compiler_timer.elapsed();
     // This process reaped rustc, and rustc reaped its linker, so the growth of
     // the children's total is the compiler process tree's. A build server
     // reports the same for the compiler it ran.
@@ -1049,11 +1050,21 @@ fn compile_cached(
     }
     // Released before the outputs are read back and published: hashing and
     // storing cost I/O, not the CPU and memory the permit stands for.
+    let granted_cpu = permit
+        .as_ref()
+        .and_then(crate::scheduler::Permit::granted_cpu);
     drop(permit);
-    // What ran elsewhere used no memory here, and the server keeps its own
-    // record; this process's children were only the connection.
+    // What ran elsewhere used no memory or cores here, and the server keeps
+    // its own record; this process's children were only the connection.
     if !ran_remotely {
         crate::scheduler::record_compiler_memory(&demand, &output.status);
+        crate::scheduler::record_compiler_cpu(
+            &demand,
+            &output.status,
+            std::time::Duration::from_nanos(compiler_cpu_ns),
+            compiler_wall,
+            granted_cpu,
+        );
     }
     let timing = CompileTiming {
         cpu_ns: compiler_cpu_ns,

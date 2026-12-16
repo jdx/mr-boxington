@@ -601,7 +601,7 @@ fn test_binaries_are_weighed_by_the_cores_they_were_measured_using() {
     assert_eq!(
         pool.plan(&Demand::new("suite", false)),
         (1, None),
-        "compilations are not measured for cores"
+        "a compilation does not borrow a test binary's cores"
     );
 
     pool.record_cpu("suite [test]", 1).unwrap();
@@ -612,6 +612,70 @@ fn test_binaries_are_weighed_by_the_cores_they_were_measured_using() {
         (8, None),
         "a higher reading raises it, clamped to the capacity"
     );
+}
+
+/// A compiler measured keeping several cores busy is charged for them: rustc
+/// compiles codegen units on as many threads as its build's jobserver allows,
+/// which the pool would otherwise count as one.
+#[test]
+fn compilers_are_charged_the_cores_they_were_measured_using() {
+    let directory = tempfile::tempdir().unwrap();
+    {
+        let pool = pool_at(directory.path(), 8, 1 << 30);
+        let cores = |demand: &Demand| pool.demand_vector(demand).resources.cpu;
+        let compile = || Demand::new("big", false).with_link_profile(&[]);
+        let key = compile().cpu_key().unwrap();
+        assert_eq!(cores(&compile()), 1, "an unmeasured compile is one core");
+
+        pool.record_compiler_cpu(&key, 6).unwrap();
+        assert_eq!(cores(&compile()), 6, "a measurement raises it at once");
+        assert_eq!(
+            cores(&Demand::test("big", None)),
+            4,
+            "a test binary of the same name does not borrow it"
+        );
+
+        pool.record_compiler_cpu(&key, 2).unwrap();
+        assert_eq!(cores(&compile()), 5, "a lower reading lowers it one core");
+        pool.record_compiler_cpu(&key, 12).unwrap();
+        assert_eq!(cores(&compile()), 8, "a higher reading raises it, clamped");
+
+        // Stored as measured, 12, and clamped only when charged.
+        for _ in 0..11 {
+            pool.record_compiler_cpu(&key, 1).unwrap();
+        }
+        assert_eq!(cores(&compile()), 1);
+        assert!(
+            !read_ledger(&pool.ledger_path()).cpus.contains_key(&key),
+            "a mode back at one core is forgotten"
+        );
+        pool.record_compiler_cpu(&key, 1).unwrap();
+        assert!(!read_ledger(&pool.ledger_path()).cpus.contains_key(&key));
+    }
+
+    // Without a memory budget a compile's admission reads no history.
+    let pool = pool_at(directory.path(), 8, 0);
+    let compile = Demand::new("big", false).with_link_profile(&[]);
+    pool.record_compiler_cpu(&compile.cpu_key().unwrap(), 6)
+        .unwrap();
+    assert_eq!(pool.demand_vector(&compile).resources.cpu, 1);
+}
+
+/// A link is remembered under its link profile, apart from the same crate's
+/// metadata-only compile.
+#[test]
+fn links_learn_cores_apart_from_compiles() {
+    let directory = tempfile::tempdir().unwrap();
+    let pool = pool_at(directory.path(), 8, 1 << 30);
+    let link = || Demand::new("app", true).with_link_profile(&[]);
+    let compile = || Demand::new("app", false).with_link_profile(&[]);
+    assert_ne!(link().cpu_key(), compile().cpu_key());
+    assert_eq!(Demand::test("app", None).cpu_key(), None);
+
+    pool.record_compiler_cpu(&link().cpu_key().unwrap(), 3)
+        .unwrap();
+    assert_eq!(pool.demand_vector(&link()).resources.cpu, 3);
+    assert_eq!(pool.demand_vector(&compile()).resources.cpu, 1);
 }
 
 #[test]
