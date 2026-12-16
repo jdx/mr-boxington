@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod archive;
+pub(crate) mod exposure;
 
 const SESSION_START_GRACE_SECS: u64 = 60;
 

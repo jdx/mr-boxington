@@ -1306,7 +1306,10 @@ fn compile_cached(
                                 .filter(|_| {
                                     carry_state && session::incremental_state_packing_requested()
                                 })
-                                .map(StateToAttach::Unit)
+                                .map(|directory| StateToAttach::Unit {
+                                    directory,
+                                    environment: &discovered.environment,
+                                })
                         };
                         let (mappings, kind) = (&portable.mappings, unit_kind.as_deref());
                         let (action, packed) =
@@ -5550,7 +5553,10 @@ fn publish_result<'a>(
     let mut directories = Vec::new();
     let mut attached = None;
     if let Some(state) = state {
-        match attach_state(staging.path(), state, &mut blobs) {
+        // Every file the result uploads as rustc wrote it. The dep-info is
+        // left out: its values were removed.
+        let shown = outputs.files.iter().chain(&objects);
+        match attach_state(staging.path(), state, shown, &mut blobs) {
             Ok(Some(state)) => {
                 directories.push(state.node.clone());
                 attached = Some(state);
@@ -5732,8 +5738,12 @@ struct PackedState {
 /// What a result carries in its incremental state directory.
 #[derive(Clone, Copy)]
 enum StateToAttach<'a> {
-    /// The state of the unit at this path, packed.
-    Unit(&'a Path),
+    /// The state of the unit at this path, packed, unless it holds a value
+    /// of the environment the compilation read that its outputs do not.
+    Unit {
+        directory: &'a Path,
+        environment: &'a BTreeMap<String, Option<String>>,
+    },
     /// Only the record of this checkout, naming no packed state.
     RecordOnly,
 }
@@ -5763,16 +5773,21 @@ fn state_workspace_root() -> Result<PathBuf> {
 /// directory's blobs to `blobs`.
 ///
 /// The packed session is returned apart: no tree names it, so it is stored
-/// on its own. `None` when the unit holds no finished session to pack.
-fn attach_state(
+/// on its own. `None` when the unit holds no finished session to pack, or one
+/// that shows an environment value none of `outputs` does.
+fn attach_state<'o>(
     staging: &Path,
     state: StateToAttach<'_>,
+    outputs: impl IntoIterator<Item = &'o PathBuf>,
     blobs: &mut Vec<(CacheDigest, PathBuf)>,
 ) -> Result<Option<AttachedState>> {
     let started = Instant::now();
     let workspace_root = state_workspace_root()?;
-    let unit = match state {
-        StateToAttach::Unit(unit) => unit,
+    let (unit, environment) = match state {
+        StateToAttach::Unit {
+            directory,
+            environment,
+        } => (directory, environment),
         StateToAttach::RecordOnly => {
             let (directory, record) = state_directory(
                 staging,
@@ -5794,6 +5809,13 @@ fn attach_state(
         return Ok(None);
     }
     drop(file);
+    let shown = outputs.into_iter().map(PathBuf::as_path);
+    if let Some(name) = incremental::exposure::unshown_variable(&archive, shown, environment)? {
+        session::report_shim_debug(&format!(
+            "incremental state was not stored: it holds the value of {name}, which the outputs do not"
+        ));
+        return Ok(None);
+    }
     let archive_digest = CacheDigest::blake3_file(&archive)?;
     let (directory, record) = state_directory(
         staging,
