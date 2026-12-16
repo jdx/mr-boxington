@@ -1941,3 +1941,159 @@ async fn a_manifest_refresh_is_not_charged_to_the_upload_budget() {
     assert!(!store.writes_abandoned());
     request.assert_async().await;
 }
+
+/// A blob the store already holds, last written `age` before the store's clock.
+/// Returns the digest and the refused create-only write and `HEAD` mocks.
+async fn held_blob(
+    server: &mut mockito::ServerGuard,
+    contents: &[u8],
+    age: Duration,
+) -> (CacheDigest, mockito::Mock, mockito::Mock) {
+    let digest = CacheDigest::blake3(contents);
+    let now = SystemTime::now();
+    let create = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", "*")
+        .with_status(412)
+        .with_body(s3_error_body("PreconditionFailed"))
+        .expect(1)
+        .create_async()
+        .await;
+    let head = server
+        .mock("HEAD", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_header("date", &httpdate::fmt_http_date(now))
+        .with_header("last-modified", &httpdate::fmt_http_date(now - age))
+        .expect(1)
+        .create_async()
+        .await;
+    (digest, create, head)
+}
+
+#[tokio::test]
+async fn an_old_blob_the_store_holds_is_written_again() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"shared by many results";
+    let (digest, create, head) = held_blob(&mut server, contents, BLOB_RENEWAL_AGE * 2).await;
+    let rewrite = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .match_body(contents.to_vec())
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+
+    test_store(&server)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+
+    create.assert_async().await;
+    head.assert_async().await;
+    rewrite.assert_async().await;
+}
+
+#[tokio::test]
+async fn an_old_blob_backed_by_a_file_is_written_again_from_it() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = vec![b'r'; 128 * 1024];
+    let (digest, _create, _head) = held_blob(&mut server, &contents, BLOB_RENEWAL_AGE * 2).await;
+    let rewrite = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .match_header("content-length", contents.len().to_string().as_str())
+        .match_body(contents.clone())
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("blob");
+    fs::write(&path, &contents).unwrap();
+
+    test_store(&server)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Path(path),
+        })
+        .await
+        .unwrap();
+
+    rewrite.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_recently_written_blob_is_left_alone() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"written a moment ago";
+    let (digest, _create, head) = held_blob(&mut server, contents, BLOB_RENEWAL_AGE / 2).await;
+    let rewrite = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .expect(0)
+        .create_async()
+        .await;
+
+    test_store(&server)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+
+    head.assert_async().await;
+    rewrite.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_refused_rewrite_leaves_the_blob_stored() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"may only be written once";
+    let (digest, _create, _head) = held_blob(&mut server, contents, BLOB_RENEWAL_AGE * 2).await;
+    let rewrite = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .with_status(403)
+        .with_body(s3_error_body("AccessDenied"))
+        .expect(1)
+        .create_async()
+        .await;
+
+    test_store(&server)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+
+    rewrite.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_download_of_an_expired_blob_says_it_is_absent() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"expired");
+    server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(404)
+        .with_body(s3_error_body("NoSuchKey"))
+        .create_async()
+        .await;
+    let staging = tempfile::tempdir().unwrap();
+
+    let error = test_store(&server)
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.downcast_ref::<RemoteBlobAbsent>().is_some(),
+        "{error:#}"
+    );
+}

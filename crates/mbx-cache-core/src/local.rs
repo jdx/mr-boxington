@@ -919,7 +919,7 @@ impl LocalActionCache {
     ///
     /// Nothing is verified. An object that is missing or does not parse names
     /// nothing further, so the walk yields what it can reach.
-    fn named_objects(&self, result: &RemoteActionResult) -> Vec<CacheDigest> {
+    pub(crate) fn named_objects(&self, result: &RemoteActionResult) -> Vec<CacheDigest> {
         let read = |digest: &CacheDigest| {
             self.cas
                 .path_for(digest)

@@ -629,9 +629,9 @@ pub(crate) fn run() -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             Ok(None) => {}
-            Err(error) => session::report_shim_warning(&format!(
-                "build-script result was not restored: {error:#}"
-            )),
+            Err(error) => {
+                session::report_restore_failure("build-script result was not restored", &error)
+            }
         }
     }
     if !looked_up {

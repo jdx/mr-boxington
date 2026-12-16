@@ -527,7 +527,7 @@ fn compile_cached(
                 }
             }
             Err(error) => {
-                session::report_shim_warning(&format!("result was not restored: {error:#}"));
+                session::report_restore_failure("result was not restored", &error);
             }
         }
     }
@@ -573,7 +573,7 @@ fn compile_cached(
             }
             Err(error) => {
                 prediction_error = true;
-                session::report_shim_warning(&format!("prediction was not restored: {error:#}"));
+                session::report_restore_failure("prediction was not restored", &error);
             }
         }
     }
@@ -624,9 +624,7 @@ fn compile_cached(
                 ));
             }
             Err(error) => {
-                session::report_shim_warning(&format!(
-                    "a flight prediction was not restored: {error:#}"
-                ));
+                session::report_restore_failure("a flight prediction was not restored", &error);
             }
         }
     }
@@ -706,9 +704,10 @@ fn compile_cached(
                                 "a remote flight prediction was not restored: {error:#}"
                             ));
                         }
-                        Err(error) => session::report_shim_warning(&format!(
-                            "a remote flight prediction was not restored: {error:#}"
-                        )),
+                        Err(error) => session::report_restore_failure(
+                            "a remote flight prediction was not restored",
+                            &error,
+                        ),
                     }
                 }
                 Some(AgentResponse::ActionPromise { .. }) => {}

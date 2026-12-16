@@ -9375,3 +9375,96 @@ async fn a_store_short_of_its_reserve_refuses_objects_and_warns_once() {
     assert!(message.contains("2.0 GiB reserve"), "{message}");
     assert!(message.contains("gc.store_reserve_size"), "{message}");
 }
+
+#[tokio::test]
+async fn a_result_naming_an_expired_blob_is_counted_and_overwritten() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let action = CacheDigest::blake3(b"action with an expired output");
+    let expired = CacheDigest::blake3(b"expired metadata");
+    let stale = RemoteActionResult {
+        action: action.clone(),
+        metadata: Some(expired.clone()),
+        output_root: None,
+        version: 1,
+    };
+    let object = |kind: &str, digest: &CacheDigest| {
+        format!(
+            "/cache-bucket/test/v1/{kind}/{}/{}/{}",
+            digest.algorithm, digest.hash, digest.size
+        )
+    };
+    server
+        .mock("GET", object("action-results", &action).as_str())
+        .with_status(200)
+        .with_body(serde_json::to_vec(&stale).unwrap())
+        .create_async()
+        .await;
+    server
+        .mock("GET", object("blobs", &expired).as_str())
+        .with_status(404)
+        .create_async()
+        .await;
+    server
+        .mock("PUT", mockito::Matcher::Regex("/blobs/".into()))
+        .with_status(200)
+        .create_async()
+        .await;
+    let overwrite = server
+        .mock("PUT", object("action-results", &action).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+    let agent = s3_remote_agent(
+        &server,
+        directory.path().join("cache"),
+        RemoteCacheMode::ReadWrite,
+    );
+
+    agent
+        .respond(AgentRequest::FindActionResult {
+            action: action.clone(),
+        })
+        .await;
+    let response = agent
+        .respond(AgentRequest::FindBlobs {
+            digests: vec![expired],
+        })
+        .await;
+    assert!(
+        matches!(&response, AgentResponse::Blobs { paths } if paths == &[None]),
+        "{response:?}"
+    );
+    assert_eq!(agent.stats().remote_absent_blobs, 1);
+
+    let mut rebuilt = stale;
+    let descriptor = directory.path().join("descriptor");
+    let metadata = directory.path().join("metadata");
+    fs::write(&descriptor, b"action with an expired output").unwrap();
+    fs::write(&metadata, b"rebuilt metadata").unwrap();
+    rebuilt.metadata = Some(CacheDigest::blake3(b"rebuilt metadata"));
+    for (digest, source) in [
+        (action, descriptor),
+        (rebuilt.metadata.clone().unwrap(), metadata),
+    ] {
+        agent
+            .respond(AgentRequest::StoreBlob {
+                digest,
+                source,
+                link: false,
+            })
+            .await;
+    }
+    let response = agent
+        .respond(AgentRequest::StoreActionResult { result: rebuilt })
+        .await;
+    assert!(
+        matches!(response, AgentResponse::ActionStored { .. }),
+        "{response:?}"
+    );
+    agent.wait_for_uploads().await;
+
+    overwrite.assert_async().await;
+}

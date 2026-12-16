@@ -780,6 +780,7 @@ impl CacheAgent {
                 Err(error) if self.reported_as_unreachable(&error) => {
                     lost.insert(digest);
                 }
+                Err(error) if self.noted_as_absent(&digest, &error) => {}
                 Err(error) => warn!(
                     "remote cache blob prefetch failed for {}: {error}",
                     digest.hash

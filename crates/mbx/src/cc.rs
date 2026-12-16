@@ -151,7 +151,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
         ) {
             Ok(restored) => restored,
             Err(error) => {
-                session::report_shim_warning(&format!("cc result was not restored: {error:#}"));
+                session::report_restore_failure("cc result was not restored", &error);
                 None
             }
         };
@@ -225,9 +225,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
             }
             Ok(None) => {}
             Err(error) => {
-                session::report_shim_warning(&format!(
-                    "a flight prediction was not restored: {error:#}"
-                ));
+                session::report_restore_failure("a flight prediction was not restored", &error);
             }
         }
     }
@@ -282,9 +280,10 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
                             return Ok(ExitCode::SUCCESS);
                         }
                         Ok(None) => {}
-                        Err(error) => session::report_shim_warning(&format!(
-                            "a remote flight prediction was not restored: {error:#}"
-                        )),
+                        Err(error) => session::report_restore_failure(
+                            "a remote flight prediction was not restored",
+                            &error,
+                        ),
                     }
                 }
                 Some(AgentResponse::ActionPromise { .. }) => {}

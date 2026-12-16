@@ -575,6 +575,17 @@ impl RemoteCacheClient {
         }
     }
 
+    /// Publish a result over one that can no longer be restored.
+    ///
+    /// A bucket keeps the first record written for an action unless told to
+    /// overwrite it. A server is sent the result as usual and decides.
+    pub(crate) async fn replace_action_result(&self, result: &RemoteActionResult) -> Result<()> {
+        match &self.backend {
+            Backend::Http(client) => client.put_action_result(result).await,
+            Backend::S3(store) => store.replace_action_result(result).await,
+        }
+    }
+
     /// Atomically join or claim a server-wide compilation promise.
     ///
     /// `None` means this backend does not support ephemeral coordination.
@@ -848,6 +859,19 @@ pub(crate) enum TransientRequest {
         throttled: bool,
         retry_after: Option<Duration>,
     },
+}
+
+/// The remote cache does not hold a blob it was asked for.
+///
+/// Expected once a bucket or server has expired a blob that a result still
+/// names, which costs that result and nothing else.
+#[derive(Debug)]
+pub(crate) struct RemoteBlobAbsent;
+
+impl std::fmt::Display for RemoteBlobAbsent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the remote cache does not hold this blob")
+    }
 }
 
 /// Whether a remote request failed because the server rate limited it.

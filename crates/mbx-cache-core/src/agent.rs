@@ -446,6 +446,8 @@ pub struct CacheAgent {
     /// Blobs a build's own lookup could not fetch because the download budget
     /// was spent, so the response can say that instead of reporting them gone.
     budget_refused_blobs: Arc<Mutex<BTreeSet<CacheDigest>>>,
+    /// Blobs the remote cache was asked for and no longer holds.
+    absent_remote_blobs: Arc<Mutex<BTreeSet<CacheDigest>>>,
     pending_remote_actions: Arc<Mutex<BTreeMap<CacheDigest, RemoteActionResult>>>,
     /// Results this session wrote to the local store and has not had a hit
     /// on yet. A record written just now looks recently used, but the objects
@@ -1108,6 +1110,7 @@ impl CacheAgent {
             remote_download_limit,
             remote_download_bytes: Arc::new(AtomicU64::new(0)),
             budget_refused_blobs: Arc::new(Mutex::new(BTreeSet::new())),
+            absent_remote_blobs: Arc::default(),
             pending_remote_actions: Arc::new(Mutex::new(BTreeMap::new())),
             stored_results: Arc::new(Mutex::new(BTreeSet::new())),
             first_uses: Arc::default(),
@@ -1287,6 +1290,42 @@ impl CacheAgent {
                 Err(observed) => current = observed,
             }
         }
+    }
+
+    /// Whether `error` says the remote cache does not hold `digest`, in which
+    /// case it is remembered for the summary and the caller warns of nothing:
+    /// what needed the blob is a miss.
+    fn noted_as_absent(&self, digest: &CacheDigest, error: &eyre::Report) -> bool {
+        if error.downcast_ref::<crate::RemoteBlobAbsent>().is_none() {
+            return false;
+        }
+        debug!("{error:#}");
+        self.absent_remote_blobs
+            .lock()
+            .unwrap()
+            .insert(digest.clone());
+        true
+    }
+
+    /// Whether the remote record for `result`'s action names a blob the remote
+    /// no longer holds, so that publishing `result` has to overwrite it.
+    fn replaces_broken_record(&self, result: &RemoteActionResult) -> bool {
+        let stale = self
+            .pending_remote_actions
+            .lock()
+            .unwrap()
+            .get(&result.action)
+            .cloned();
+        let Some(stale) = stale.filter(|stale| stale != result) else {
+            return false;
+        };
+        let absent = self.absent_remote_blobs.lock().unwrap().clone();
+        !absent.is_empty()
+            && self
+                .actions
+                .named_objects(&stale)
+                .iter()
+                .any(|digest| absent.contains(digest))
     }
 
     /// The error to answer a lookup with when the budget, not the remote, is
@@ -2363,6 +2402,7 @@ impl CacheAgent {
             unit_outcomes: self.stats.unit_outcomes.lock().unwrap().clone(),
             remote_failures: self.stats.remote_failures.load(Ordering::Relaxed),
             remote_skipped: self.stats.remote_skipped.load(Ordering::Relaxed),
+            remote_absent_blobs: self.absent_remote_blobs.lock().unwrap().len() as u64,
             remote_manifest_lookups: self.stats.remote_manifest_lookups.load(Ordering::Relaxed),
             remote_manifest_lookup_duration_ns: self
                 .stats
@@ -2748,7 +2788,7 @@ impl CacheAgent {
         match self.fetch_remote_blob(remote, digest).await {
             Ok(path) => Ok(AgentResponse::Blob { path: Some(path) }),
             Err(error) => {
-                if !self.reported_as_unreachable(&error) {
+                if !self.reported_as_unreachable(&error) && !self.noted_as_absent(digest, &error) {
                     warn!(
                         "remote cache blob lookup failed for {}: {error}",
                         digest.hash
@@ -3012,7 +3052,8 @@ impl CacheAgent {
             // The descriptor is read on the upload worker, off this request; a
             // missing one leaves the server to judge the upload.
             let descriptor = self.cas.path_for(&result.action).ok();
-            uploads.queue_action_result(result, descriptor, connection);
+            let replace = self.replaces_broken_record(result);
+            uploads.queue_action_result(result, descriptor, replace, connection);
         }
         Ok(AgentResponse::ActionStored { path })
     }

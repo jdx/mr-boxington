@@ -129,6 +129,9 @@ pub struct AgentStats {
     /// here rather than in `remote_failures`, which counts requests that were
     /// tried.
     pub remote_skipped: u64,
+    /// Blobs that results named and the remote cache no longer held, which a
+    /// bucket or server that expires objects leaves behind.
+    pub remote_absent_blobs: u64,
     /// Number of task manifest requests made to the remote cache.
     pub remote_manifest_lookups: u64,
     /// Cumulative time spent requesting remote task manifests.
