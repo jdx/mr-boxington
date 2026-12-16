@@ -4294,7 +4294,7 @@ fn mixed_legacy_waiter_blocks_passer_in_real_pool() {
     let waiters = dir.path().join(WAITERS_DIR);
     std::fs::create_dir_all(&waiters).unwrap();
     let _head_guard = pool
-        .lock_record(&waiters, &serde_json::to_vec(&head).unwrap())
+        .lock_record(&waiters, &serde_json::to_vec(&head).unwrap(), None)
         .unwrap();
     let mut vector_head = head.clone();
     vector_head.cpu = Some(4);
@@ -4306,7 +4306,7 @@ fn mixed_legacy_waiter_blocks_passer_in_real_pool() {
     assert!(pool.try_admit_queued(1, None, &mut None).unwrap().is_none());
     drop(_head_guard);
     let _vector_head_guard = pool
-        .lock_record(&waiters, &serde_json::to_vec(&vector_head).unwrap())
+        .lock_record(&waiters, &serde_json::to_vec(&vector_head).unwrap(), None)
         .unwrap();
     assert!(pool.try_admit_queued(1, None, &mut None).unwrap().is_some());
     drop(held);
@@ -6365,7 +6365,7 @@ fn a_charged_permit_keeps_its_memory() {
 fn a_waiters_record_cannot_be_charged() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool_at(dir.path(), 8, 0);
-    let record = pool.lock_record(dir.path(), b"{}").unwrap();
+    let record = pool.lock_record(dir.path(), b"{}", None).unwrap();
     assert!(record.charge_cpu(1).is_err());
 }
 
@@ -6967,4 +6967,657 @@ fn a_request_too_large_for_its_headroom_blames_no_reservation() {
             .is_none()
     );
     assert_eq!(state.held_back_by_reservation, None);
+}
+
+/// Several builds at once queue a few hundred requests for work that takes
+/// tens of milliseconds each, as build scripts compiling C do. Admission has
+/// to keep pace with the releases, or permits sit free with work queued for
+/// them. When every queued request attempted forty times a second and read
+/// the whole queue under the registrar lock each time, the lock was never
+/// free and the requests at the front seldom got it: each admission from
+/// this queue came after several thousand records had been read, and found
+/// two or three of the other seven permits in use.
+///
+/// Judged by the records read for each admission. How full the pool stays is
+/// what matters, but it follows the machine: a virtual machine with four
+/// cores kept four of the seven in use with the code that keeps six in use
+/// on a workstation. The reading that kept the lock busy is counted the same
+/// on both.
+#[test]
+fn a_long_queue_of_short_work_is_admitted_without_reading_it_over() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    const PERMITS: u64 = 8;
+    const REQUESTERS: u64 = 200;
+    const WORK: Duration = Duration::from_millis(80);
+    // The first admissions are the requesters all arriving at once, which
+    // says nothing of how full a queue keeps the pool.
+    const SETTLING: u64 = 64;
+    const ADMISSIONS: u64 = 300;
+    /// Tells the requesters to stop and stops counting, however the test
+    /// ends: one that fails must not leave them asking, or its counter
+    /// behind for the tests that run after it.
+    struct Finish {
+        stop: Arc<AtomicBool>,
+        reads: Arc<AtomicU64>,
+    }
+    impl Drop for Finish {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            QUEUE_READS
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(_, counted)| !Arc::ptr_eq(counted, &self.reads));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let reads = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    QUEUE_READS
+        .write()
+        .unwrap()
+        .push((dir.path().join(WAITERS_DIR), reads.clone()));
+    let finish = Finish {
+        stop: stop.clone(),
+        reads: reads.clone(),
+    };
+    let in_use = Arc::new(AtomicU64::new(0));
+    let admitted = Arc::new(AtomicU64::new(0));
+    let others_in_use = Arc::new(AtomicU64::new(0));
+    let requesters: Vec<_> = (0..REQUESTERS)
+        .map(|index| {
+            let (in_use, admitted, others_in_use, stop) = (
+                in_use.clone(),
+                admitted.clone(),
+                others_in_use.clone(),
+                stop.clone(),
+            );
+            let path = dir.path().to_path_buf();
+            std::thread::spawn(move || {
+                let pool = pool_at(&path, PERMITS, 0);
+                let demand = Demand::new(&format!("work-{index}"), false);
+                while !stop.load(Ordering::Relaxed) {
+                    let permit = pool
+                        .admit_unless_held(&demand, None)
+                        .expect("the pool admits");
+                    let others = in_use.fetch_add(1, Ordering::SeqCst);
+                    let turn = admitted.fetch_add(1, Ordering::SeqCst);
+                    if (SETTLING..ADMISSIONS).contains(&turn) {
+                        others_in_use.fetch_add(others, Ordering::SeqCst);
+                    }
+                    // Once the count is in, the rest only have to get out.
+                    if !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(WORK);
+                    }
+                    in_use.fetch_sub(1, Ordering::SeqCst);
+                    drop(permit);
+                }
+            })
+        })
+        .collect();
+    let started = Instant::now();
+    while admitted.load(Ordering::SeqCst) < ADMISSIONS
+        && started.elapsed() < Duration::from_secs(120)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Taken before the requesters are told to stop: what they read and are
+    // admitted for while leaving is not the queue being judged.
+    let admitted = admitted.load(Ordering::SeqCst);
+    let read = reads.load(Ordering::Relaxed);
+    // Said before waiting for the requesters, which would wait for ever on
+    // one whose admission never comes. They are told to stop all the same,
+    // and left to it.
+    assert!(
+        admitted >= ADMISSIONS,
+        "only {admitted} requests were admitted in two minutes"
+    );
+    drop(finish);
+    for requester in requesters {
+        requester.join().unwrap();
+    }
+    let others = others_in_use.load(Ordering::SeqCst) as f64 / (ADMISSIONS - SETTLING) as f64;
+    // Reading the whole queue once for every admission would be `REQUESTERS`
+    // records each. Reading it on every attempt came to 3,500 where this
+    // test was written, and to 9,500 with one core to run on; reading only
+    // as far as each attempt needs comes to about 40 on either.
+    assert!(
+        read / admitted < REQUESTERS,
+        "{} queue records were read for each admission from a queue of {REQUESTERS}, \
+         which found {others:.1} of the other {} permits in use",
+        read / admitted,
+        PERMITS - 1
+    );
+}
+
+/// Admission reads the queue oldest first and stops reading at a refusal.
+/// That is the decision the whole queue would give only if no request
+/// further down can take a refusal back, whatever mix of sizes, builds,
+/// containers, priorities, reservations and older writers it holds.
+#[test]
+fn a_refusal_by_the_oldest_requests_stands_with_the_rest_of_the_queue() {
+    let (mut refused_early, mut refused_late, mut admitted) = (0, 0, 0);
+    for seed in 0..4096_u64 {
+        let mut state = seed + 1;
+        // Half the pools are roomy and lightly limited, so that requests
+        // are also let through.
+        let roomy = seed % 2 == 0;
+        let capacity = if roomy {
+            sim_random(&mut state, 24, 96)
+        } else {
+            sim_random(&mut state, 2, 24)
+        };
+        let least = if roomy { capacity / 2 } else { 1 };
+        let unit = GIB * sim_random(&mut state, 1, 3);
+        let domains: Vec<_> = (0..sim_random(&mut state, 1, 3))
+            .map(|index| {
+                (
+                    format!("domain-{index}"),
+                    sim_random(&mut state, least, capacity),
+                )
+            })
+            .collect();
+        let builds: Vec<_> = (0..sim_random(&mut state, 1, 4))
+            .map(|index| {
+                (
+                    format!("build-{index}"),
+                    sim_random(&mut state, least, capacity),
+                )
+            })
+            .collect();
+        let make_record = |ticket: u64, state: &mut u64| {
+            let domain = &domains[sim_random(state, 0, domains.len() as u64 - 1) as usize];
+            let build = &builds[sim_random(state, 0, builds.len() as u64 - 1) as usize];
+            let weight = sim_random(state, 1, 6);
+            let mut record = sim_request(
+                ticket,
+                0,
+                weight,
+                1,
+                (&domain.0, domain.1),
+                (sim_random(state, 0, 3) > 0).then_some((build.0.as_str(), build.1)),
+            )
+            .record;
+            record.bytes_per_permit = unit;
+            if sim_random(state, 0, 3) > 0 {
+                record.global_capacity = Some(sim_random(state, least, capacity));
+            }
+            // One in four is a record from a version that charged one weight.
+            if sim_random(state, 0, 3) > 0 {
+                record.cpu = Some(sim_random(state, 0, weight));
+                record.memory_bytes = Some(sim_random(state, 0, weight * 2) * unit / 2);
+                record.cpu_cap = Some(sim_random(state, least, capacity));
+                record.mem_cap = Some(sim_random(state, least, capacity) * unit);
+                record.domain_cpu_cap = Some(sim_random(state, least.min(domain.1), domain.1));
+                record.domain_memory_cap =
+                    Some(sim_random(state, least.min(domain.1), domain.1) * unit);
+                record.cpus_outside_affinity = sim_random(state, 0, 3).saturating_sub(1);
+            }
+            if sim_random(state, 0, 4) == 0 {
+                record.priority = "low".into();
+            }
+            record
+        };
+        let live: Vec<_> = (0..sim_random(&mut state, 0, 12))
+            .map(|_| {
+                let mut lease = sim_lease(&make_record(0, &mut state));
+                lease.reservation = sim_random(&mut state, 0, 4) == 0;
+                lease
+            })
+            .collect();
+        let queue: Vec<_> = (1..=sim_random(&mut state, 1, if roomy { 8 } else { 24 }))
+            .map(|ticket| make_record(ticket, &mut state))
+            .collect();
+        let request = make_record(100, &mut state);
+        let whole = admission_decision(capacity, &live, queue.iter(), &request);
+        if whole != AdmissionDecision::Waiting {
+            admitted += 1;
+        }
+        for read in 0..queue.len() {
+            let oldest = admission_decision(capacity, &live, queue[..read].iter(), &request);
+            if oldest == AdmissionDecision::Waiting {
+                assert_eq!(
+                    whole,
+                    AdmissionDecision::Waiting,
+                    "seed {seed}: the oldest {read} of {} requests refuse it and all of them do not",
+                    queue.len()
+                );
+                if read == 0 {
+                    refused_early += 1;
+                } else {
+                    refused_late += 1;
+                }
+                break;
+            }
+        }
+    }
+    // The cases have to include refusals that needed part of the queue, and
+    // requests the whole queue lets through.
+    assert!(refused_early > 100, "{refused_early} refused unread");
+    assert!(
+        refused_late > 100,
+        "{refused_late} refused by part of the queue"
+    );
+    assert!(admitted > 100, "{admitted} admitted");
+}
+
+#[test]
+fn a_queue_records_name_carries_its_ticket() {
+    let named = |name: &str| named_ticket(std::ffi::OsStr::new(name));
+    assert_eq!(named("4021-Ab3dE9xQ-17-t5"), Some(5));
+    assert_eq!(
+        named("4021-Ab3dE9xQ-17-t18446744073709551615"),
+        Some(u64::MAX)
+    );
+    // Records from versions that did not name the ticket, whose process
+    // token can itself begin with the mark's letter.
+    assert_eq!(named("4021-Ab3dE9xQ-17"), None);
+    assert_eq!(named("4021-t3dE9xQ7-17"), None);
+    assert_eq!(named("4021-Ab3dE9xQ-17-t"), None);
+    assert_eq!(named("4021-Ab3dE9xQ-17-t5x"), None);
+    assert_eq!(named("4021-Ab3dE9xQ-17-t99999999999999999999"), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.try_admit(1, None).unwrap().unwrap();
+    let mut queued = None;
+    assert!(
+        pool.try_admit_queued(1, None, &mut queued)
+            .unwrap()
+            .is_none()
+    );
+    let entry = queued.as_ref().unwrap();
+    assert_eq!(
+        named_ticket(entry._guard.path.file_name().unwrap()),
+        Some(entry.ticket)
+    );
+    drop(held);
+}
+
+/// What keeps an attempt cheap in a long queue: it lists every record and
+/// reads only the ones it is asked for, never one younger than the request.
+#[test]
+fn a_queue_is_read_only_as_far_as_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.try_admit(1, None).unwrap().unwrap();
+    let mut entries: Vec<_> = (0..12).map(|_| None).collect();
+    for entry in &mut entries {
+        assert!(pool.try_admit_queued(1, None, entry).unwrap().is_none());
+    }
+    let waiters = dir.path().join(WAITERS_DIR);
+    let tenth = entries[9].as_ref().unwrap().ticket;
+    let unread = |queue: &Queue| {
+        queue
+            .slots
+            .iter()
+            .filter(|slot| matches!(slot.record, Probed::Unread))
+            .count()
+    };
+    let mut queue = Queue::list(&waiters, tenth, false, None, &mut Vec::new()).unwrap();
+    assert_eq!((queue.slots.len(), queue.older, unread(&queue)), (9, 9, 9));
+    assert_eq!(queue.newest, entries[11].as_ref().unwrap().ticket);
+    assert!(!queue.read_oldest(4, None, &mut Vec::new()).unwrap());
+    assert_eq!(unread(&queue), 5);
+    let tickets: Vec<_> = queue.oldest(4).map(|record| record.ticket).collect();
+    let expected: Vec<_> = entries[..4]
+        .iter()
+        .map(|entry| entry.as_ref().unwrap().ticket)
+        .collect();
+    assert_eq!(tickets, expected);
+    assert!(
+        queue
+            .read_oldest(usize::MAX, None, &mut Vec::new())
+            .unwrap()
+    );
+    assert_eq!((unread(&queue), queue.read().count()), (0, 9));
+
+    // A caller that asks about younger requests gets every record read.
+    let whole = Queue::list(&waiters, tenth, true, None, &mut Vec::new()).unwrap();
+    assert_eq!((whole.slots.len(), whole.older, unread(&whole)), (12, 9, 0));
+
+    // A request that left is passed over, and one whose record names a
+    // ticket it does not hold fails the scan, as any unreadable record does.
+    entries[1] = None;
+    let mut queue = Queue::list(&waiters, tenth, false, None, &mut Vec::new()).unwrap();
+    assert_eq!(queue.older, 8);
+    let record = serde_json::to_vec(&Waiting {
+        ticket: 3,
+        ..queue
+            .probe(0, None, &mut Vec::new())
+            .unwrap()
+            .unwrap()
+            .clone()
+    })
+    .unwrap();
+    let _misnamed = pool.lock_record(&waiters, &record, Some(1)).unwrap();
+    let mut queue = Queue::list(&waiters, tenth, false, None, &mut Vec::new()).unwrap();
+    assert!(
+        queue
+            .read_oldest(usize::MAX, None, &mut Vec::new())
+            .is_err()
+    );
+    drop(held);
+}
+
+/// A request far back in the queue sleeps on the record of a request ahead
+/// of it, and has to wake when that request leaves or dies. Not on Windows,
+/// where it looks for the record instead; see `Watch::start`.
+#[cfg(not(windows))]
+#[test]
+fn a_watched_queue_record_reports_when_its_holder_lets_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.try_admit(1, None).unwrap().unwrap();
+    let mut ahead = None;
+    assert!(
+        pool.try_admit_queued(1, None, &mut ahead)
+            .unwrap()
+            .is_none()
+    );
+    let path = ahead.as_ref().unwrap()._guard.path.clone();
+    let watch = Watch::start(&path).unwrap();
+    assert!(
+        watch
+            .released
+            .recv_timeout(Duration::from_millis(50))
+            .is_err(),
+        "the record's holder is still queued"
+    );
+    drop(ahead);
+    assert_eq!(
+        watch.released.recv_timeout(Duration::from_secs(30)),
+        Ok(true)
+    );
+    // A record already removed was let go of too.
+    assert!(wait_for_release(&path));
+    drop(held);
+}
+
+/// Another program can have a record open when its holder removes it: a
+/// virus scanner, or a request watching the record. On Windows the name then
+/// stays in the directory, and nothing can open it, until that program lets
+/// go. A scan that meets it there has met a request that left, and must not
+/// fail over it the way it does over a record it is not allowed to read.
+#[test]
+fn a_record_removed_while_another_program_has_it_open_has_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("watched");
+    std::fs::write(&path, b"{}").unwrap();
+    let open = File::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    // Where removal takes the name away at once, the Windows probe creates
+    // the file it looks for and finds nobody holding it.
+    assert!(matches!(
+        Record::probe(&path, true).unwrap(),
+        Record::Gone | Record::Abandoned(_)
+    ));
+    assert!(scan_leases(&records).unwrap().is_empty());
+    assert!(scan_waiters(&records).unwrap().is_empty());
+    assert!(wait_for_release(&path));
+    drop(open);
+    assert!(departures(Some(&records))(&path));
+
+    // What cannot be opened for another reason is still an error. Windows
+    // refuses a directory the same way it refuses a file being removed.
+    std::fs::create_dir(records.join("directory")).unwrap();
+    assert!(Record::probe(&records.join("directory"), true).is_err());
+    assert!(scan_leases(&records).is_err());
+    assert!(scan_waiters(&records).is_err());
+}
+
+/// A request far back attempts seconds apart. Low-priority work is held back
+/// only while normal-priority requests keep saying that they wait, which
+/// they used to say at each attempt, so a long wait has to say it too.
+#[test]
+fn a_long_wait_keeps_saying_that_a_normal_request_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.try_admit(1, None).unwrap().unwrap();
+    let mut entries: Vec<_> = (0..QUEUE_FRONT).map(|_| None).collect();
+    for entry in &mut entries {
+        assert!(pool.try_admit_queued(1, None, entry).unwrap().is_none());
+    }
+    let resources = record_resources(None, None, 1, pool.bytes_per_permit);
+    let mut state = AdmissionState::new(0);
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    let stamp = dir.path().join(PRIORITY_WAIT_STAMP);
+    assert!(!stamp.exists(), "an attempt alone says nothing");
+
+    // In a queue this long the wait may last eight seconds or more. Nothing
+    // it waits for changes until it has said a second time that it waits,
+    // which it can only have done after sleeping through a look, and then a
+    // request just ahead leaves, which the next look finds. So how often it
+    // said so does not depend on how fast this machine is, short of one that
+    // stalls for those eight seconds.
+    let mut outlook = state.outlook.take().unwrap();
+    assert_eq!(outlook.ahead, QUEUE_FRONT);
+    outlook.queued = 2048;
+    //
+    // By that second time the mark is made to look as old as a wait of
+    // seconds would leave it, too old to hold low-priority work back, and
+    // saying so again is what has to make it fresh.
+    let mut stamped = None;
+    let mut said_waiting = 0;
+    let mut went_stale = false;
+    let mut pacing = Pacing::new();
+    let woke = pacing.wait(Some(&outlook), None, &mut || {
+        said_waiting += 1;
+        if said_waiting == 2 {
+            std::fs::File::options()
+                .write(true)
+                .open(&stamp)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - PRIORITY_WAIT_FRESHNESS * 2)
+                .unwrap();
+            went_stale = !Pool::priority_stamp_is_fresh(&stamp);
+            stamped = Instant::now().checked_sub(PRIORITY_STAMP_INTERVAL);
+            entries[QUEUE_FRONT / 2] = None;
+        }
+        pool.keep_priority_wait_marked(&mut stamped);
+    });
+    assert_eq!(woke, Wake::Nearer);
+    assert_eq!(said_waiting, 2);
+    assert!(went_stale, "the mark was not made old");
+    assert!(
+        Pool::priority_stamp_is_fresh(&stamp),
+        "a long wait let the mark go stale"
+    );
+    drop(held);
+}
+
+#[test]
+fn a_long_wait_ends_when_the_request_is_due_to_be_offered_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.try_admit(1, None).unwrap().unwrap();
+    let mut entries: Vec<_> = (0..QUEUE_FRONT).map(|_| None).collect();
+    for entry in &mut entries {
+        assert!(pool.try_admit_queued(1, None, entry).unwrap().is_none());
+    }
+    let resources = record_resources(None, None, 1, pool.bytes_per_permit);
+    let mut state = AdmissionState::new(0);
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+
+    // In a queue this long the request would go eight seconds or more
+    // without attempting, and say sixteen times or more that it waits.
+    // Its next offer to another machine is due long before that, and the
+    // wait is over by then: after the one look that fits, or none on a
+    // machine too busy to start one in time, with nothing it waits for
+    // having changed.
+    let mut outlook = state.outlook.take().unwrap();
+    assert_eq!(outlook.ahead, QUEUE_FRONT);
+    outlook.queued = 2048;
+    let due = Instant::now() + POLL_MAX;
+    let mut said_waiting = 0;
+    let mut pacing = Pacing::new();
+    let woke = pacing.wait(Some(&outlook), Some(due), &mut || said_waiting += 1);
+    assert_eq!(woke, Wake::Timer);
+    assert!(said_waiting <= 1, "it looked {said_waiting} times");
+    assert!(Instant::now() >= due, "the wait ended early");
+
+    // An offer that is already due leaves no wait at all.
+    let looked = said_waiting;
+    let woke = pacing.wait(Some(&outlook), Some(due), &mut || said_waiting += 1);
+    assert_eq!((woke, said_waiting), (Wake::Timer, looked));
+    drop(entries);
+    drop(held);
+}
+
+#[test]
+fn a_waiting_compilation_comes_back_when_it_owes_an_offer_or_a_warning() {
+    let now = Instant::now();
+    let offer = now + SPILL_RETRY_MAX;
+    let warning = now + RESERVATION_NOTICE;
+    // Work nobody else can take, with no reservation in its way, waits for
+    // as long as the queue has it wait.
+    assert_eq!(next_due(None, None, false), None);
+    assert_eq!(next_due(Some(offer), None, false), Some(offer));
+    // A reservation has to be warned of once it has held the compilation
+    // back for ten seconds, which may end before a wait of twelve does.
+    assert_eq!(next_due(None, Some(now), false), Some(warning));
+    // Whichever is due first ends the wait.
+    assert_eq!(next_due(Some(offer), Some(now), false), Some(offer));
+    assert_eq!(
+        next_due(Some(warning + SPILL_RETRY_MAX), Some(now), false),
+        Some(warning)
+    );
+    // The warning is given once.
+    assert_eq!(next_due(None, Some(now), true), None);
+    assert_eq!(next_due(Some(offer), Some(now), true), Some(offer));
+}
+
+#[test]
+fn a_request_far_back_looks_again_when_a_nearer_one_leaves_out_of_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.try_admit(1, None).unwrap().unwrap();
+    let mut entries: Vec<_> = (0..10).map(|_| None).collect();
+    for entry in &mut entries {
+        assert!(pool.try_admit_queued(1, None, entry).unwrap().is_none());
+    }
+    let record = |entry: &Option<QueueEntry>| entry.as_ref().unwrap()._guard.path.clone();
+    let resources = record_resources(None, None, 1, pool.bytes_per_permit);
+    let mut state = AdmissionState::new(0);
+    let attempt = |state: &mut AdmissionState| {
+        assert!(
+            pool.try_admit_state(resources, 1, None, state, None)
+                .unwrap()
+                .is_none()
+        );
+    };
+
+    // Ten older requests are in its way. It counts the nearest eight, and
+    // names them from the nearest to the one it waits to see leave.
+    attempt(&mut state);
+    let outlook = state.outlook.as_ref().unwrap();
+    assert_eq!((outlook.ahead, outlook.queued), (QUEUE_FRONT, 10));
+    let expected: Vec<_> = entries[2..].iter().rev().map(record).collect();
+    assert_eq!(outlook.blockers, expected);
+
+    // One of the nearer ones is admitted out of turn, as when it passes a
+    // request too large for what is free. The wait ends on the first look
+    // for it, long before the timer of a queue this long.
+    entries[6] = None;
+    let mut outlook = state.outlook.take().unwrap();
+    outlook.queued = 128;
+    let mut pacing = Pacing::new();
+    let mut said_waiting = 0;
+    assert_eq!(
+        pacing.wait(Some(&outlook), None, &mut || said_waiting += 1),
+        Wake::Nearer,
+        "a request that had already left was not looked for"
+    );
+    // It says that it is still waiting before each look, however long the
+    // whole wait is allowed to be.
+    assert_eq!(said_waiting, 1);
+    assert_eq!(
+        pacing.watch.is_some(),
+        cfg!(not(windows)),
+        "the oldest it counted is still queued, and watched where it can be"
+    );
+
+    // Nine are still in its way, so it stays that far back, behind the next
+    // older one, and keeps the watch it has. It is queued itself by now.
+    attempt(&mut state);
+    let outlook = state.outlook.as_ref().unwrap();
+    assert_eq!((outlook.ahead, outlook.queued), (QUEUE_FRONT, 10));
+    assert_eq!(outlook.blockers.last(), Some(&record(&entries[1])));
+
+    // The watch it kept is on the request it named furthest ahead the first
+    // time, which this attempt counts as a nearer one. When that request
+    // leaves, eight are still in its way: it is not near the front, and
+    // looks again as it does when any other nearer one leaves.
+    entries[2] = None;
+    let mut outlook = state.outlook.take().unwrap();
+    outlook.queued = 128;
+    assert_eq!(
+        pacing.wait(Some(&outlook), None, &mut || ()),
+        Wake::Nearer,
+        "a nearer request that left was taken for the one furthest ahead"
+    );
+    attempt(&mut state);
+    let outlook = state.outlook.as_ref().unwrap();
+    assert_eq!((outlook.ahead, outlook.queued), (QUEUE_FRONT, 9));
+    assert_eq!(outlook.blockers.last(), Some(&record(&entries[0])));
+
+    // With two more gone it is near the front and names no records.
+    entries[0] = None;
+    entries[1] = None;
+    attempt(&mut state);
+    let outlook = state.outlook.as_ref().unwrap();
+    assert_eq!((outlook.ahead, outlook.queued), (6, 7));
+    assert!(outlook.blockers.is_empty());
+    drop(held);
+}
+
+#[test]
+fn a_request_that_fits_behind_one_that_does_not_is_known_to_wait_on_a_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 4, 0);
+    let resources = |weight| record_resources(None, None, weight, pool.bytes_per_permit);
+    let attempt = |weight, state: &mut AdmissionState| {
+        pool.try_admit_state(resources(weight), weight, None, state, None)
+            .unwrap()
+    };
+    let first = pool.try_admit(2, None).unwrap().unwrap();
+    let second = pool.try_admit(2, None).unwrap().unwrap();
+
+    // The oldest request wants the whole pool. One permit is free beside it,
+    // but taking it would leave the pool short when the other lease ends, so
+    // the small request is refused, and only a release can change that.
+    let mut whole = AdmissionState::new(0);
+    assert!(attempt(4, &mut whole).is_none());
+    drop(second);
+    let mut small = AdmissionState::new(0);
+    assert!(attempt(1, &mut small).is_none());
+    let outlook = small.outlook.as_ref().unwrap();
+    assert_eq!((outlook.ahead, outlook.room), (1, 2));
+    assert!(outlook.passes);
+    drop(whole);
+    drop(small);
+
+    // The oldest request fits what is free and has not come back for it yet.
+    // The small one is refused the same way, but what it waits for now is
+    // that request's turn.
+    let second = pool.try_admit(2, None).unwrap().unwrap();
+    let mut half = AdmissionState::new(0);
+    assert!(attempt(2, &mut half).is_none());
+    drop(second);
+    let mut small = AdmissionState::new(0);
+    assert!(attempt(1, &mut small).is_none());
+    let outlook = small.outlook.as_ref().unwrap();
+    assert_eq!((outlook.ahead, outlook.room), (1, 2));
+    assert!(!outlook.passes);
+    drop(first);
 }
