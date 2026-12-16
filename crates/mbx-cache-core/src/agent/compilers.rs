@@ -46,6 +46,9 @@ const MAX_FIELD_BYTES: usize = 256;
 const MAX_TASKS: usize = 64;
 /// How many uncommitted runs one session stages records for.
 const MAX_RUNS: usize = 64;
+/// How many pairs of compilers one session's summary counts changes between.
+/// A real session has one or two; the rest are not counted.
+const MAX_CHANGES: usize = 8;
 
 /// A kind or compiler fit to persist and print: bounded, and plain text.
 fn valid_field(field: &str) -> bool {
@@ -179,19 +182,27 @@ impl RecordedCompilers {
         Ok(())
     }
 
-    /// Write what `run` recorded for `task`, once the predictions it describes
-    /// are committed. A failed write keeps it for the task's next commit.
-    pub(super) fn commit(&self, run: &str, task: &str) -> Result<()> {
+    /// Hand what `run` recorded to `task`, once the predictions it describes
+    /// are committed. Nothing here can fail, so what cannot be written now is
+    /// still written by the task's next [`Self::write_pending`].
+    pub(super) fn committed(&self, run: &str, task: &str) {
         let staged = self.runs.lock().unwrap().remove(run).unwrap_or_default();
+        if let Some(state) = self.tasks.lock().unwrap().get_mut(task) {
+            state.pending.extend(
+                staged
+                    .into_iter()
+                    .filter(|pair| !state.written.contains(pair)),
+            );
+        }
+    }
+
+    /// Write what committed runs of `task` recorded. The caller holds the task
+    /// manifest's lock. A failed write keeps it for the next call.
+    pub(super) fn write_pending(&self, task: &str) -> Result<()> {
         let mut tasks = self.tasks.lock().unwrap();
         let Some(state) = tasks.get_mut(task) else {
             return Ok(());
         };
-        state.pending.extend(
-            staged
-                .into_iter()
-                .filter(|pair| !state.written.contains(pair)),
-        );
         if state.pending.is_empty() {
             return Ok(());
         }
@@ -229,12 +240,13 @@ impl RecordedCompilers {
         let Some(latest) = previous.first() else {
             return Ok(());
         };
-        *self
-            .changes
-            .lock()
-            .unwrap()
-            .entry((latest.clone(), record.compiler))
-            .or_insert(0) += 1;
+        let mut changes = self.changes.lock().unwrap();
+        let pair = (latest.clone(), record.compiler);
+        if let Some(count) = changes.get_mut(&pair) {
+            *count += 1;
+        } else if changes.len() < MAX_CHANGES {
+            changes.insert(pair, 1);
+        }
         Ok(())
     }
 
@@ -319,6 +331,11 @@ mod tests {
         .unwrap()
     }
 
+    fn commit(compilers: &RecordedCompilers, run: &str, task: &str) -> Result<()> {
+        compilers.committed(run, task);
+        compilers.write_pending(task)
+    }
+
     fn record(kind: &str, compiler: &str) -> CompilationRecord {
         parse(&message(kind, compiler)).unwrap()
     }
@@ -337,7 +354,7 @@ mod tests {
         for (kind, compiler) in recorded {
             compilers.recorded(TASK, record(kind, compiler)).unwrap();
         }
-        compilers.commit(TASK, TASK).unwrap();
+        commit(&compilers, TASK, TASK).unwrap();
         compilers.changes()
     }
 
@@ -382,7 +399,7 @@ mod tests {
         let compilers = RecordedCompilers::new(directory.path());
         compilers.unconsulted(record(TEST, STABLE)).unwrap();
         compilers.recorded(TASK, record(TEST, STABLE)).unwrap();
-        compilers.commit(TASK, TASK).unwrap();
+        commit(&compilers, TASK, TASK).unwrap();
         compilers.unconsulted(record(TEST, STABLE)).unwrap();
         assert_eq!(
             compilers.changes(),
@@ -409,7 +426,7 @@ mod tests {
         let compilers = RecordedCompilers::new(directory.path());
         compilers.recorded("stopped", record(TEST, BETA)).unwrap();
         compilers.recorded("finished", record(CHECK, BETA)).unwrap();
-        compilers.commit("finished", TASK).unwrap();
+        commit(&compilers, "finished", TASK).unwrap();
         assert_eq!(
             session(directory.path(), &[], &[(TEST, STABLE), (CHECK, STABLE)]),
             BTreeMap::from([((BETA.to_string(), STABLE.to_string()), 1)])
@@ -425,10 +442,24 @@ mod tests {
         fs::write(&records, b"").unwrap();
         let compilers = RecordedCompilers::new(directory.path());
         compilers.recorded("first", record(TEST, BETA)).unwrap();
-        assert!(compilers.commit("first", TASK).is_err());
+        assert!(commit(&compilers, "first", TASK).is_err());
         fs::remove_file(&records).unwrap();
         // The next run of the task records nothing, and still writes it.
-        compilers.commit("second", TASK).unwrap();
+        commit(&compilers, "second", TASK).unwrap();
+        assert_eq!(
+            session(directory.path(), &[], &[(TEST, STABLE)]),
+            BTreeMap::from([((BETA.to_string(), STABLE.to_string()), 1)])
+        );
+    }
+
+    #[test]
+    fn a_committed_run_not_yet_written_is_written_by_the_next() {
+        // The task lock could not be taken after the first run committed.
+        let directory = tempfile::tempdir().unwrap();
+        let compilers = RecordedCompilers::new(directory.path());
+        compilers.recorded("first", record(TEST, BETA)).unwrap();
+        compilers.committed("first", TASK);
+        commit(&compilers, "second", TASK).unwrap();
         assert_eq!(
             session(directory.path(), &[], &[(TEST, STABLE)]),
             BTreeMap::from([((BETA.to_string(), STABLE.to_string()), 1)])
@@ -459,6 +490,19 @@ mod tests {
         assert!(!file.record("kind", &format!("rustc {}", MAX_COMPILERS_PER_KIND + 2)));
         assert!(file.validate());
         assert_eq!(file.kinds.len(), MAX_KINDS);
+        // However many compilers a client names, the summary counts a few.
+        let directory = tempfile::tempdir().unwrap();
+        session(directory.path(), &[(TEST, BETA)], &[]);
+        let compilers = RecordedCompilers::new(directory.path());
+        for index in 0..MAX_CHANGES + 3 {
+            compilers
+                .unconsulted(record(TEST, &format!("rustc {index}")))
+                .unwrap();
+        }
+        compilers.unconsulted(record(TEST, "rustc 0")).unwrap();
+        let changes = compilers.changes();
+        assert_eq!(changes.len(), MAX_CHANGES);
+        assert_eq!(changes[&(BETA.to_string(), "rustc 0".to_string())], 2);
         assert_eq!(file.kinds[0].1.len(), MAX_COMPILERS_PER_KIND);
     }
 

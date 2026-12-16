@@ -1783,15 +1783,19 @@ impl CacheAgent {
             .get(run)
             .map(|state| state.manifest.clone());
         let completed = self.commit_task_predictions(run).await?;
-        // Which compilers recorded the run's predictions, written only now
-        // that those predictions are committed, and under the manifest's lock
-        // so a store sweep never removes a record a build is replacing.
-        if let Some(task) = task
-            && let Err(error) = self
+        // Which compilers recorded the run's predictions, handed to the task
+        // only now that those predictions are committed, and written under the
+        // manifest's lock so a store sweep never removes a record a build is
+        // replacing. If the lock or the write fails, the task's next commit
+        // writes them.
+        if let Some(task) = task {
+            self.recorded_compilers.committed(run, &task);
+            if let Err(error) = self
                 .lock_task_manifest(&task)
-                .and_then(|_guard| self.recorded_compilers.commit(run, &task))
-        {
-            debug!("compiler record for {task} was not written: {error}");
+                .and_then(|_guard| self.recorded_compilers.write_pending(&task))
+            {
+                debug!("compiler record for {task} was not written: {error}");
+            }
         }
         Ok(completed)
     }

@@ -3131,6 +3131,16 @@ fn keeps_a_compiler_record_whose_task_another_process_has_locked() {
     held.unlock().unwrap();
     gc(store, u64::MAX).unwrap();
     assert!(!path.exists());
+    // Kept, since a build may be waiting on it, until it too is idle.
+    assert!(lock_path.exists());
+    crate::filetime_compat::set_file_mtime(
+        &lock_path,
+        filetime::FileTime::from_system_time(
+            SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60),
+        ),
+    )
+    .unwrap();
+    gc(store, u64::MAX).unwrap();
     assert!(!lock_path.exists());
 }
 

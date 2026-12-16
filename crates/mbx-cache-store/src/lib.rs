@@ -1364,6 +1364,11 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
         }
         match remove(&entry.path()) {
             Ok(Removal::Removed) => {
+                // Its compiler record describes this manifest, so it goes too,
+                // under the same lock.
+                if let Ok(record) = mbx_cache_core::compiler_record_path(store, identity) {
+                    let _ = std::fs::remove_file(record);
+                }
                 removed.insert(identity.to_string());
                 prune.removed_manifests += 1;
                 prune.removed_bytes += metadata.len();
@@ -1413,7 +1418,8 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
 /// manifest remains for.
 ///
 /// A record says which compilers recorded a manifest's predictions, so it is
-/// worth nothing once the manifest is gone. A build writes its record under
+/// worth nothing once the manifest is gone. A manifest this sweep removes
+/// takes its record with it; this finds the rest. A build writes its record under
 /// the manifest's lock after committing the manifest, so the record is looked
 /// at again under that lock: one a build has just written, or a manifest it
 /// has just committed, keeps it. Records are a few hundred bytes and are not
@@ -1446,15 +1452,13 @@ fn prune_compiler_records(store: &Path, live: &BTreeSet<String>) {
         let Some(guard) = claim_task_manifest_lock(&lock_path) else {
             continue;
         };
-        let removed = idle(&entry.path())
-            && !task_manifest_path(store, identity).exists()
-            && std::fs::remove_file(entry.path()).is_ok();
-        drop(guard);
-        // With neither a manifest nor a record left, the lock guards nothing,
-        // as when a manifest is pruned.
-        if removed {
-            let _ = std::fs::remove_file(&lock_path);
+        if idle(&entry.path()) && !task_manifest_path(store, identity).exists() {
+            let _ = std::fs::remove_file(entry.path());
         }
+        // The lock stays: a build may already be waiting on it, and one that
+        // then made a fresh lock would not exclude it. The lock sweep removes
+        // it once it is idle.
+        drop(guard);
     }
 }
 
