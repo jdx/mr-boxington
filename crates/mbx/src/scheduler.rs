@@ -2771,26 +2771,29 @@ impl CompilerRun {
 }
 
 /// Record the cores a compiler that ran here kept busy, for its next
-/// admission. `granted` is what the compile's own permit was admitted for:
-/// one admitted for one core and measured using one has nothing to record,
-/// and skipping it keeps the ledger lock off the path of most compilations.
-/// A compile with no permit of its own records nothing: without a pool there
-/// is nowhere to record it, and one nested in another compiler's permit is
-/// counted by the process that holds it, which reaps it.
+/// admission. `granted` is what the compile's own permit was admitted for,
+/// and `None` when it ran without one. A compile admitted for one core and
+/// measured using one has nothing to record, and skipping it keeps the
+/// ledger lock off the path of most compilations.
+///
+/// A compile nested inside another compiler's permit records nothing: the
+/// process that holds the permit reaps it and counts its CPU time. One that
+/// ran unscheduled because admission failed is recorded like a one-core
+/// admission.
 pub(crate) fn record_compiler_cpu(
     demand: &Demand,
     status: &ExitStatus,
     run: Option<(Duration, Duration)>,
     granted: Option<u64>,
 ) {
-    let (Some((cpu, wall)), Some(granted)) = (run, granted) else {
+    let Some((cpu, wall)) = run else {
         return;
     };
     if !status.success() || !demand.count_compile_samples || wall < MIN_COMPILER_CPU_SAMPLE {
         return;
     }
     let cores = average_cores(cpu, wall);
-    if cores <= 1 && granted <= 1 {
+    if cores <= 1 && granted.unwrap_or(1) <= 1 {
         return;
     }
     let (Some(pool), Some(key)) = (pool(), demand.cpu_key()) else {
@@ -2799,6 +2802,11 @@ pub(crate) fn record_compiler_cpu(
     // Without a memory budget a compile's admission reads no history, so
     // there is nothing to record for it.
     if pool.bytes_per_permit == 0 {
+        return;
+    }
+    if granted.is_none()
+        && pool.permit_held_by_enclosing(std::env::var(SCHED_PERMIT_HELD_ENV).ok().as_deref())
+    {
         return;
     }
     if let Err(error) = pool.record_compiler_cpu(&key, cores) {
@@ -3145,6 +3153,15 @@ impl Pool {
         }
     }
 
+    /// Whether `held`, the build an enclosing compiler says it holds a permit
+    /// for, is this pool's build: then a compile beneath it asks for no permit
+    /// of its own.
+    fn permit_held_by_enclosing(&self, held: Option<&str>) -> bool {
+        self.build
+            .as_ref()
+            .is_some_and(|(build, _)| held == Some(build.as_str()))
+    }
+
     /// `held` is the build an enclosing compiler says it holds a permit for.
     fn admit_unless_held(&self, demand: &Demand, held: Option<&str>) -> Option<Permit> {
         match self.admit_spilling::<std::convert::Infallible>(demand, held, None) {
@@ -3159,9 +3176,7 @@ impl Pool {
         held: Option<&str>,
         mut spill: Option<&mut dyn FnMut(Duration) -> Option<S>>,
     ) -> Admission<S> {
-        if let Some((build, _)) = &self.build
-            && held == Some(build.as_str())
-        {
+        if self.permit_held_by_enclosing(held) {
             debug!(
                 "an enclosing compiler already holds this build's permit; not asking for another ({})",
                 demand.name

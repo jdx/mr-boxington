@@ -661,6 +661,19 @@ fn compilers_are_charged_the_cores_they_were_measured_using() {
     assert_eq!(pool.demand_vector(&compile).resources.cpu, 1);
 }
 
+/// Only a compile beneath another compiler's permit for the same build counts
+/// as nested; one that ran without a permit for any other reason is measured.
+#[test]
+fn only_an_enclosing_permit_for_this_build_counts_as_nested() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(directory.path(), 8, 1 << 30);
+    assert!(!pool.permit_held_by_enclosing(Some("build-1")), "no build");
+    pool.build = Some(("build-1".to_owned(), 4));
+    assert!(pool.permit_held_by_enclosing(Some("build-1")));
+    assert!(!pool.permit_held_by_enclosing(Some("build-2")));
+    assert!(!pool.permit_held_by_enclosing(None));
+}
+
 /// A link is remembered under its link profile, apart from the same crate's
 /// metadata-only compile.
 #[test]
