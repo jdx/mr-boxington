@@ -59,8 +59,12 @@ pub(crate) fn unshown_variable<'a, 'o>(
 
 /// Whether `name` is one Cargo, or clippy, sets itself. Their values name
 /// packages, targets and paths that the state holds in any case, and the
-/// outputs need not. Not every `CARGO_` variable is one:
-/// `CARGO_REGISTRY_TOKEN` is a secret.
+/// outputs need not.
+///
+/// Each is named in full. Cargo does not reserve the `CARGO_` prefixes, so a
+/// build can inherit a `CARGO_PKG_DEPLOY_TOKEN`, and
+/// `CARGO_REGISTRY_TOKEN` is a secret Cargo reads. `CARGO_BIN_EXE_<name>` is
+/// left to the search, since its names cannot be listed.
 fn set_for_every_compilation(name: &str) -> bool {
     matches!(
         name,
@@ -70,13 +74,26 @@ fn set_for_every_compilation(name: &str) -> bool {
             | "CARGO_MANIFEST_DIR"
             | "CARGO_MANIFEST_LINKS"
             | "CARGO_MANIFEST_PATH"
+            | "CARGO_PKG_AUTHORS"
+            | "CARGO_PKG_DESCRIPTION"
+            | "CARGO_PKG_HOMEPAGE"
+            | "CARGO_PKG_LICENSE"
+            | "CARGO_PKG_LICENSE_FILE"
+            | "CARGO_PKG_NAME"
+            | "CARGO_PKG_README"
+            | "CARGO_PKG_REPOSITORY"
+            | "CARGO_PKG_RUST_VERSION"
+            | "CARGO_PKG_VERSION"
+            | "CARGO_PKG_VERSION_MAJOR"
+            | "CARGO_PKG_VERSION_MINOR"
+            | "CARGO_PKG_VERSION_PATCH"
+            | "CARGO_PKG_VERSION_PRE"
             | "CARGO_PRIMARY_PACKAGE"
             | "CARGO_RUSTC_CURRENT_DIR"
             | "CARGO_TARGET_TMPDIR"
             | "CLIPPY_ARGS"
             | "OUT_DIR"
-    ) || name.starts_with("CARGO_PKG_")
-        || name.starts_with("CARGO_BIN_EXE_")
+    )
 }
 
 /// Which of `values`, none of them empty, occur in what `reader` yields.
@@ -178,7 +195,13 @@ mod tests {
             ]),
             None
         );
-        for name in ["HIDDEN", "CARGO_REGISTRY_TOKEN"] {
+        // Cargo's prefixes are not Cargo's alone.
+        for name in [
+            "HIDDEN",
+            "CARGO_REGISTRY_TOKEN",
+            "CARGO_PKG_DEPLOY_TOKEN",
+            "CARGO_BIN_EXE_DEPLOY_TOKEN",
+        ] {
             assert_eq!(
                 read(&[("SHOWN", Some("shown-value")), (name, Some("hidden-value"))]),
                 Some(name.to_string())
