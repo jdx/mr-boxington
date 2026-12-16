@@ -1364,6 +1364,11 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
         }
         match remove(&entry.path()) {
             Ok(Removal::Removed) => {
+                // Its compiler record describes this manifest, so it goes too,
+                // under the same lock.
+                if let Ok(record) = mbx_cache_core::compiler_record_path(store, identity) {
+                    let _ = std::fs::remove_file(record);
+                }
                 removed.insert(identity.to_string());
                 prune.removed_manifests += 1;
                 prune.removed_bytes += metadata.len();
@@ -1379,8 +1384,9 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
 
     // A lock outlives its manifest, so the directory holds one per identity
     // that ever built, including ones whose manifest this or an earlier sweep
-    // removed.
+    // removed. Records go first, since they take those locks too.
     if !dry_run {
+        prune_compiler_records(store, live);
         let locks = read_dir_or_empty(&root.join("locks")).unwrap_or_else(|error| {
             log::warn!("could not list task manifest locks: {error}");
             Vec::new()
@@ -1406,6 +1412,54 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
         }
     }
     prune
+}
+
+/// Drop the compiler record of every identity no live checkout claims and no
+/// manifest remains for.
+///
+/// A record says which compilers recorded a manifest's predictions, so it is
+/// worth nothing once the manifest is gone. A manifest this sweep removes
+/// takes its record with it; this finds the rest. A build writes its record under
+/// the manifest's lock after committing the manifest, so the record is looked
+/// at again under that lock: one a build has just written, or a manifest it
+/// has just committed, keeps it. Records are a few hundred bytes and are not
+/// counted in what a sweep frees.
+fn prune_compiler_records(store: &Path, live: &BTreeSet<String>) {
+    let root = mbx_cache_core::compiler_record_dir(store);
+    let records = read_dir_or_empty(&root).unwrap_or_else(|error| {
+        log::warn!("could not list compiler records: {error}");
+        Vec::new()
+    });
+    for entry in records {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(identity) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !is_task_identity(identity)
+            || live.contains(identity)
+            || task_manifest_path(store, identity).exists()
+        {
+            continue;
+        }
+        let idle = |path: &Path| {
+            std::fs::metadata(path)
+                .is_ok_and(|metadata| metadata.is_file() && task_manifest_is_idle(&metadata))
+        };
+        if !idle(&entry.path()) {
+            continue;
+        }
+        let lock_path = task_manifest_lock_path(store, identity);
+        let Some(guard) = claim_task_manifest_lock(&lock_path) else {
+            continue;
+        };
+        if idle(&entry.path()) && !task_manifest_path(store, identity).exists() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+        // The lock stays: a build may already be waiting on it, and one that
+        // then made a fresh lock would not exclude it. The lock sweep removes
+        // it once it is idle.
+        drop(guard);
+    }
 }
 
 fn task_manifest_is_idle(metadata: &std::fs::Metadata) -> bool {

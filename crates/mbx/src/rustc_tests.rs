@@ -2866,3 +2866,95 @@ fn convergence_never_replaces_the_dep_info() {
         ConvergencePlan::Replace(vec!["libdemo.rlib".into()])
     );
 }
+
+#[test]
+fn a_compilation_kind_names_what_a_compiler_change_does_not_alter() {
+    let kind = |driver: Option<&str>, extra: &[&str]| {
+        let arguments: Vec<OsString> = [
+            "--crate-name",
+            "serde",
+            "src/lib.rs",
+            "--crate-type",
+            "lib",
+            "-C",
+            "debuginfo=2",
+            "-C",
+            "metadata=0123456789abcdef",
+            "--out-dir",
+            "/work/target/debug/deps",
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .map(OsString::from)
+        .collect();
+        let invocation = RustcInvocation::parse(&arguments).unwrap();
+        compilation_kind(&arguments, &invocation, driver)
+    };
+    let test = kind(None, &["--emit=dep-info,link"]);
+    let check = kind(None, &["--emit=dep-info,metadata"]);
+    let clippy = kind(
+        Some("clippy 0.1.101 (0b4f4a3e1 2026-11-30)"),
+        &["--emit=dep-info,metadata"],
+    );
+    let release = kind(None, &["--emit=dep-info,link", "-C", "opt-level=3"]);
+    let other_crate = {
+        let arguments: Vec<OsString> = [
+            "--crate-name",
+            "tokio",
+            "src/lib.rs",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "dep-info,link",
+            "-C",
+            "debuginfo=2",
+            "-C",
+            "metadata=fedcba9876543210",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let invocation = RustcInvocation::parse(&arguments).unwrap();
+        compilation_kind(&arguments, &invocation, None)
+    };
+
+    assert!(test.starts_with("rustc;lib;dep-info,link;"), "{test}");
+    assert!(
+        clippy.starts_with("clippy;lib;dep-info,metadata;"),
+        "{clippy}"
+    );
+    // `cargo test` and Clippy compile different kinds, and so do profiles.
+    let kinds = BTreeSet::from([&test, &check, &clippy, &release]);
+    assert_eq!(kinds.len(), 4, "{kinds:?}");
+    // Crates of one kind share it, whatever Cargo's per-compiler metadata hash.
+    assert_eq!(test, other_crate);
+    // Cargo moves a long command line into a response file.
+    let directory = tempfile::tempdir().unwrap();
+    let argfile = directory.path().join("rustc-args");
+    std::fs::write(
+        &argfile,
+        "--crate-name\nserde\nsrc/lib.rs\n--crate-type\nlib\n--emit=dep-info,link\n-C\ndebuginfo=2\n-C\nmetadata=0123456789abcdef\n",
+    )
+    .unwrap();
+    let response = vec![OsString::from(format!("@{}", argfile.display()))];
+    let invocation = RustcInvocation::parse(&response).unwrap();
+    assert_eq!(compilation_kind(&response, &invocation, None), test);
+    // An output's path is not part of what it is.
+    assert_eq!(
+        test,
+        kind(
+            None,
+            &["--emit=dep-info,link=/work/target/debug/deps/libserde.rlib"]
+        )
+    );
+}
+
+#[test]
+fn a_compiler_label_is_the_first_line_of_its_version() {
+    assert_eq!(
+        compiler_label(
+            "rustc 1.100.1 (5a2b1c9d0 2026-11-20); commit-hash: 5a2b1c9d0; commit-date: 2026-11-20; LLVM version: 21.1.0"
+        ),
+        "rustc 1.100.1 (5a2b1c9d0 2026-11-20)"
+    );
+}

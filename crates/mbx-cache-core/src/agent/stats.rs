@@ -97,11 +97,9 @@ pub struct AgentStats {
     /// Predictions carried by the task manifest this session loaded.
     ///
     /// Zero means no earlier build left a manifest behind -- a genuinely cold
-    /// start. Together with `lookups`, this is what tells a session that loaded
-    /// hundreds of predictions and matched none of them apart from one that had
-    /// nothing to match against; the first means the invocations changed (a
-    /// compiler update does this to every one of them at once), the second that
-    /// the store was empty.
+    /// start. A manifest is shared by every command a workspace runs, so how
+    /// many it holds says little about why this build matched none of them;
+    /// [`Self::compiler_changes`] says when a compiler change is why.
     pub predictions_loaded: u64,
     /// Compilations that were not cacheable, counted by reason.
     pub bypasses: BTreeMap<String, u64>,
@@ -109,6 +107,15 @@ pub struct AgentStats {
     pub avoided_compiler_duration_ns: u64,
     /// Real compiler work performed in this session, grouped by outcome.
     pub compiler: BTreeMap<String, CompilerStats>,
+    /// Compilations that found no prediction although earlier builds had
+    /// recorded their kind -- only ever with other compilers.
+    ///
+    /// Keyed by the compiler those builds most recently used and the one this
+    /// build uses. A prediction is found by an invocation digest that includes
+    /// the compiler, so a toolchain change leaves every one of them unusable.
+    /// A kind no earlier build recorded is not counted: a new command's first
+    /// run matches nothing either, and nothing about the compiler changed.
+    pub compiler_changes: BTreeMap<(String, String), u64>,
     /// Observed outcomes keyed by crate name and Cargo unit fingerprint.
     pub unit_outcomes: BTreeMap<String, BTreeSet<String>>,
     /// Cumulative real compiler time by crate name.

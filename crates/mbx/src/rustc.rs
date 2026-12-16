@@ -8,10 +8,11 @@ use crate::materialize::{
 use crate::{incremental, session, util::workspace_root};
 use eyre::{Context, Result, bail};
 use mbx_cache_core::{
-    ActionDiagnostic, ActionPrediction, AgentRequest, AgentResponse, CacheDigest, CacheDirectory,
-    CacheFileNode, CompileMetadata, FileDigestResolution, FileDigestScope, FileIdentity,
-    FileSnapshot, IncrementalState, PinnedFile, RecordedFileDigest, RemoteActionResult,
-    RestoreStats, RustcMetadata, SharedStateMetrics, canonical_json,
+    ActionDiagnostic, ActionPrediction, AgentRequest, AgentResponse, COMPILATION_RECORDED,
+    COMPILATION_UNCONSULTED, CacheDigest, CacheDirectory, CacheFileNode, CompilationRecord,
+    CompileMetadata, FileDigestResolution, FileDigestScope, FileIdentity, FileSnapshot,
+    IncrementalState, PinnedFile, RecordedFileDigest, RemoteActionResult, RestoreStats,
+    RustcMetadata, SharedStateMetrics, canonical_json,
 };
 use mbx_cache_rustc::{
     ActionContext, ActionInput, BypassReason, CompilerIdentity, DiscoveredInputs, LinkerIdentity,
@@ -733,7 +734,13 @@ fn compile_cached(
     // rather than where the prediction came up empty, because a flight can
     // still turn such a compilation into a real lookup.
     if prediction_missing && !action_lookup_attempted {
-        session::record_unconsulted();
+        // With what kind of compilation this was and which compiler ran it,
+        // so the summary can say when a compiler change is why.
+        let mut requests: Vec<_> = compilation_record(COMPILATION_UNCONSULTED, &compilation)
+            .into_iter()
+            .collect();
+        requests.push(AgentRequest::RecordUnconsulted);
+        let _ = session::request_agent(&requests);
     }
     // Shared incremental state: a unit with no state of its own starts from
     // the state its previous result carried, when that fits this checkout.
@@ -3532,11 +3539,11 @@ fn restore_prediction_payload(
             // manifest already inherits it, but this run's build receipt must
             // say that the restored action was actually used.
             record_prediction_value(
+                compilation,
                 invocation_digest.clone(),
                 action,
                 grouped_prediction_payload(&input_prediction, invocation)
                     .unwrap_or_else(|| payload.to_string()),
-                invocation.crate_name(),
             );
             Ok(Some(cached))
         }
@@ -4049,10 +4056,10 @@ fn record_prediction(
             flight.leave(&payload);
         }
         record_prediction_value(
+            compilation,
             invocation_digest.clone(),
             action.clone(),
             payload.clone(),
-            invocation.crate_name(),
         );
         if let Some(claim) = remote_claim {
             let prediction = ActionPrediction {
@@ -4189,12 +4196,7 @@ fn refresh_prediction(
         prediction.compiler_cpu_ns = timing.cpu_ns;
         prediction.crate_name.clone_from(&timing.crate_name);
         let payload = String::from_utf8(canonical_json(&prediction)?)?;
-        record_prediction_value(
-            invocation_digest,
-            action.clone(),
-            payload,
-            compilation.invocation.crate_name(),
-        );
+        record_prediction_value(compilation, invocation_digest, action.clone(), payload);
         Result::<()>::Ok(())
     })();
     if let Err(error) = recorded {
@@ -4237,11 +4239,12 @@ fn decode_prediction_timing(
 }
 
 fn record_prediction_value(
+    compilation: &Compilation<'_>,
     invocation: CacheDigest,
     action: CacheDigest,
     payload: String,
-    crate_name: &str,
 ) {
+    let crate_name = compilation.invocation.crate_name();
     let result = (|| {
         let task = prediction_task(&invocation);
         let responses = session::request_agent(&[AgentRequest::RecordActionPrediction {
@@ -4254,7 +4257,14 @@ fn record_prediction_value(
             },
         }])?;
         match responses.into_iter().next() {
-            Some(AgentResponse::ActionPredictionRecorded) => Ok(()),
+            Some(AgentResponse::ActionPredictionRecorded) => {
+                // Only once the agent took the prediction: a compiler record
+                // says a prediction of this kind was recorded with it.
+                if let Some(record) = compilation_record(COMPILATION_RECORDED, compilation) {
+                    let _ = session::request_agent(&[record]);
+                }
+                Ok(())
+            }
             Some(AgentResponse::Error { message }) => bail!(message),
             _ => bail!("cache agent returned an unexpected prediction response"),
         }
@@ -4283,6 +4293,105 @@ pub(crate) fn prediction_task(invocation: &CacheDigest) -> String {
         let shard = invocation.hash.get(..2).unwrap_or(&invocation.hash);
         CacheDigest::blake3(format!("standalone-predictions-v1\0{shard}").as_bytes()).hash
     })
+}
+
+/// Report a compilation's kind and compiler under the reserved debug `target`.
+///
+/// Only within a build session: that is what owns a summary, and the task its
+/// predictions belong to is the session's.
+fn compilation_record(target: &str, compilation: &Compilation<'_>) -> Option<AgentRequest> {
+    let identity = compiler_identity(compilation.rustc).ok()?;
+    let kind = compilation_kind(
+        compilation.arguments,
+        compilation.invocation,
+        identity.driver.as_deref(),
+    );
+    debug_record(target, kind, &identity)
+}
+
+/// [`compilation_record`] for a build-script run, from the environment Cargo
+/// runs the script in.
+///
+/// A run is found by the action of the binary it runs, which the compiler
+/// built, so a compiler change leaves these predictions unusable too. The kind
+/// is the target and profile the script is told about.
+pub(crate) fn build_script_run_record(target: &str) -> Option<AgentRequest> {
+    let identity = compiler_identity(&std::env::var_os("RUSTC")?).ok()?;
+    let setting = |name| std::env::var(name).unwrap_or_default();
+    let kind = format!(
+        "build-script-run;{};{};{}",
+        setting("TARGET"),
+        setting("OPT_LEVEL"),
+        setting("DEBUG"),
+    );
+    debug_record(target, kind, &identity)
+}
+
+fn debug_record(target: &str, kind: String, identity: &CompilerIdentity) -> Option<AgentRequest> {
+    let record = CompilationRecord {
+        task: std::env::var(session::BUILD_ENV).ok()?,
+        kind,
+        compiler: compiler_label(&identity.rustc_version).to_string(),
+    };
+    Some(AgentRequest::RecordDebug {
+        target: target.into(),
+        message: serde_json::to_string(&record).ok()?,
+    })
+}
+
+/// What a compilation is, apart from the crate and the compiler: the driver,
+/// the kind of unit, what it emits, and the profile's build settings.
+///
+/// This is what separates a toolchain change from a command a workspace has
+/// not run before. A Clippy run after `cargo test` compiles check units that
+/// were never recorded, and a release build after a dev build compiles units
+/// in a profile that was never recorded; neither is a compiler change. Crate
+/// names, features, and paths are left out. Every crate the workspace compiles
+/// shares a few kinds, and a summary only needs to know that its kind was
+/// recorded before.
+fn compilation_kind(
+    arguments: &[OsString],
+    invocation: &RustcInvocation,
+    driver: Option<&str>,
+) -> String {
+    let driver = driver
+        .and_then(|driver| driver.split_whitespace().next())
+        .unwrap_or("rustc");
+    // Cargo moves a long command line into an `@argfile`, unit kind and
+    // outputs with it.
+    let arguments = &profile_arguments(arguments);
+    let unit = compiler_unit_kind(arguments, invocation.crate_name());
+    let mut emit = BTreeSet::new();
+    for (index, argument) in arguments.iter().enumerate() {
+        let value = argument
+            .to_str()
+            .and_then(|argument| argument.strip_prefix("--emit="))
+            .or_else(|| {
+                (argument == "--emit")
+                    .then(|| arguments.get(index + 1).and_then(|value| value.to_str()))
+                    .flatten()
+            });
+        if let Some(value) = value {
+            // `--emit=link=path` names where an output goes, not what it is.
+            emit.extend(
+                value
+                    .split(',')
+                    .map(|kind| kind.split('=').next().unwrap_or(kind)),
+            );
+        }
+    }
+    format!(
+        "{driver};{};{};{}",
+        unit.as_deref().unwrap_or("other"),
+        emit.into_iter().collect::<Vec<_>>().join(","),
+        invocation.prefetch_group(),
+    )
+}
+
+/// The first line of `rustc -vV`, which names the release and its commit:
+/// `rustc 1.95.0 (59807616e 2026-04-28)`.
+fn compiler_label(rustc_version: &str) -> &str {
+    rustc_version.split("; ").next().unwrap_or(rustc_version)
 }
 
 fn verify_environment(environment: &BTreeMap<String, Option<String>>) -> Result<()> {

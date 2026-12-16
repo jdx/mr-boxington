@@ -56,13 +56,14 @@ mod uploads;
 pub use action_slot::ActionSlot;
 pub use agent::{
     AGENT_PROTOCOL_VERSION, ActionDiagnostic, AgentEvent, AgentEventObserver, AgentRemoteCache,
-    AgentRequest, AgentResponse, AgentStats, CacheAgent, CompileMetadata, CompilerStats,
-    FileDigestCache, FileDigestResolution, FileDigestScope, FileIdentity, FileObjectIdentity,
-    FileSnapshot, HitSourceStats, IncrementalState, NoFileDigestCache, PinnedFile, PinnedState,
+    AgentRequest, AgentResponse, AgentStats, COMPILATION_RECORDED, COMPILATION_UNCONSULTED,
+    CacheAgent, CompilationRecord, CompileMetadata, CompilerStats, FileDigestCache,
+    FileDigestResolution, FileDigestScope, FileIdentity, FileObjectIdentity, FileSnapshot,
+    HitSourceStats, IncrementalState, NoFileDigestCache, PinnedFile, PinnedState,
     RecordedFileDigest, RestoreStats, SharedStateMetrics, TASK_MANIFEST_GENERATION,
-    ValidatedFileDigest, WrapperSpan, WrapperTiming, digest_file, digest_file_validated,
-    generation_task_identity, is_task_identity, merge_task_action_predictions,
-    task_manifest_actions,
+    ValidatedFileDigest, WrapperSpan, WrapperTiming, compiler_record_dir, compiler_record_path,
+    digest_file, digest_file_validated, generation_task_identity, is_task_identity,
+    merge_task_action_predictions, task_manifest_actions,
 };
 pub use client::BlockingAgentClient;
 pub use imds::{InstanceRoleCredentials, TemporaryCredentials};

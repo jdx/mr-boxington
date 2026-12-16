@@ -22,12 +22,17 @@ use std::time::{Duration, Instant, SystemTime};
 const ACTION_PROMISE_WAIT: Duration = Duration::from_secs(60 * 60);
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
+mod compilers;
 mod file_digest;
 mod manifest;
 mod prefetch;
 mod stats;
 mod wire;
 
+pub use compilers::{
+    COMPILATION_RECORDED, COMPILATION_UNCONSULTED, CompilationRecord, compiler_record_dir,
+    compiler_record_path,
+};
 use prefetch::prediction_prefetch_group;
 #[cfg(test)]
 pub(crate) use prefetch::select_prefetch_actions;
@@ -430,6 +435,8 @@ pub struct CacheAgent {
     /// Where identities pinned to their executables outlive the session.
     identity_dir: Arc<PathBuf>,
     manifest_dir: Arc<PathBuf>,
+    /// Which compilers earlier builds recorded each kind of compilation with.
+    recorded_compilers: Arc<compilers::RecordedCompilers>,
     task_actions: Arc<Mutex<BTreeMap<String, TaskActionState>>>,
     /// Where a task may inherit predictions from, by task identity.
     task_fallbacks: Arc<Mutex<BTreeMap<String, TaskFallbacks>>>,
@@ -1099,6 +1106,7 @@ impl CacheAgent {
             executable_identities: Arc::new(Mutex::new(BTreeMap::new())),
             identity_dir: Arc::new(cache_dir.join("executable-identities").join("v1")),
             manifest_dir: Arc::new(task_manifest_dir(&cache_dir)),
+            recorded_compilers: Arc::new(compilers::RecordedCompilers::new(&cache_dir)),
             task_actions: Arc::new(Mutex::new(BTreeMap::new())),
             task_fallbacks: Arc::new(Mutex::new(BTreeMap::new())),
             next_task_run: Arc::new(AtomicU64::new(0)),
@@ -1768,6 +1776,31 @@ impl CacheAgent {
     /// earlier runs. Callers that need a receipt for this one run must not
     /// mistake that cumulative manifest for the work the run completed.
     pub async fn commit_task_actions(&self, run: &str) -> Result<Vec<ActionPrediction>> {
+        let task = self
+            .task_actions
+            .lock()
+            .unwrap()
+            .get(run)
+            .map(|state| state.manifest.clone());
+        let completed = self.commit_task_predictions(run).await?;
+        // Which compilers recorded the run's predictions, handed to the task
+        // only now that those predictions are committed, and written under the
+        // manifest's lock so a store sweep never removes a record a build is
+        // replacing. If the lock or the write fails, the task's next commit
+        // writes them.
+        if let Some(task) = task {
+            self.recorded_compilers.committed(run, &task);
+            if let Err(error) = self
+                .lock_task_manifest(&task)
+                .and_then(|_guard| self.recorded_compilers.write_pending(&task))
+            {
+                debug!("compiler record for {task} was not written: {error}");
+            }
+        }
+        Ok(completed)
+    }
+
+    async fn commit_task_predictions(&self, run: &str) -> Result<Vec<ActionPrediction>> {
         validate_task_identity(run)?;
         let mut state = {
             let mut runs = self.task_actions.lock().unwrap();
@@ -2413,6 +2446,7 @@ impl CacheAgent {
             compiler: self.stats.compiler.lock().unwrap().clone(),
             slow_compilations: self.stats.slow_compilations.lock().unwrap().clone(),
             unit_outcomes: self.stats.unit_outcomes.lock().unwrap().clone(),
+            compiler_changes: self.recorded_compilers.changes(),
             remote_failures: self.stats.remote_failures.load(Ordering::Relaxed),
             remote_skipped: self.stats.remote_skipped.load(Ordering::Relaxed),
             remote_absent_blobs: self.absent_remote_blobs.lock().unwrap().len() as u64,
@@ -2633,6 +2667,14 @@ impl CacheAgent {
                         .entry(unit)
                         .or_default()
                         .insert(outcome.to_string());
+                } else if target == compilers::COMPILATION_RECORDED {
+                    if let Some((run, record)) = self.compilation_record(&message)? {
+                        self.recorded_compilers.recorded(&run, record)?;
+                    }
+                } else if target == compilers::COMPILATION_UNCONSULTED {
+                    if let Some((_, record)) = self.compilation_record(&message)? {
+                        self.recorded_compilers.unconsulted(record)?;
+                    }
                 } else if target == "mbx::scheduler-progress" {
                     // Transient warning-level feedback: do not spend the
                     // diagnostic budget or accumulate warning-browser entries
@@ -3670,6 +3712,30 @@ impl CacheAgent {
             .iter()
             .map(|((scope, _), entry)| (*scope, entry.clone()))
             .collect()
+    }
+
+    /// Read a shim's compilation record, returning its run and the record
+    /// named by the run's task identity.
+    ///
+    /// A shim knows the run it was given, which is the task identity for a
+    /// Cargo session and a fresh identity for each standalone run. Records are
+    /// kept by task, so a run this agent is not holding is ignored.
+    fn compilation_record(
+        &self,
+        message: &str,
+    ) -> Result<Option<(String, compilers::CompilationRecord)>> {
+        let mut record = compilers::parse(message)?;
+        let Some(task) = self
+            .task_actions
+            .lock()
+            .unwrap()
+            .get(&record.task)
+            .map(|state| state.manifest.clone())
+        else {
+            return Ok(None);
+        };
+        let run = std::mem::replace(&mut record.task, task);
+        Ok(Some((run, record)))
     }
 
     fn find_action_prediction(

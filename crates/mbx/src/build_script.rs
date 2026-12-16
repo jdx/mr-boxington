@@ -643,7 +643,12 @@ pub(crate) fn run() -> Result<ExitCode> {
         }
     }
     if !looked_up {
-        session::record_unconsulted();
+        let mut requests: Vec<_> =
+            crate::rustc::build_script_run_record(mbx_cache_core::COMPILATION_UNCONSULTED)
+                .into_iter()
+                .collect();
+        requests.push(AgentRequest::RecordUnconsulted);
+        let _ = session::request_agent(&requests);
     }
 
     let mut command = Command::new(&real);
@@ -826,7 +831,15 @@ fn record_prediction(
         },
     }])?;
     match responses.into_iter().next() {
-        Some(AgentResponse::ActionPredictionRecorded) => Ok(()),
+        Some(AgentResponse::ActionPredictionRecorded) => {
+            // Only once the agent took the prediction, as for a compilation.
+            if let Some(record) =
+                crate::rustc::build_script_run_record(mbx_cache_core::COMPILATION_RECORDED)
+            {
+                let _ = session::request_agent(&[record]);
+            }
+            Ok(())
+        }
         Some(AgentResponse::Error { message }) => bail!(message),
         _ => bail!("cache agent did not record the build-script prediction"),
     }

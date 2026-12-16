@@ -244,7 +244,7 @@ pub(crate) fn display_stats(stats: &AgentStats, config: &Config, style: SummaryS
             "mbx[cache]: could not look up {} compilations: no usable dep-info from an earlier build and no prediction to derive an action key from",
             stats.unconsulted,
         ));
-        if let Some(explanation) = stale_manifest_note(stats) {
+        if let Some(explanation) = compiler_change_note(stats) {
             note(&explanation);
         }
     }
@@ -472,7 +472,7 @@ pub(super) fn ci_summary(stats: &AgentStats) -> String {
             "mbx[cache]: {} compilations had no usable prior inputs or matching prediction for a lookup",
             stats.unconsulted,
         ));
-        if let Some(explanation) = stale_manifest_note(stats) {
+        if let Some(explanation) = compiler_change_note(stats) {
             lines.push(explanation);
         }
     }
@@ -545,31 +545,51 @@ pub(super) fn should_display_short_stats(stats: &AgentStats) -> bool {
         || stats.remote_skipped > 0
 }
 
-/// Explain a session that loaded a full manifest and matched none of it.
+/// Explain compilations that went without a lookup because the compiler
+/// changed since their kind was recorded.
 ///
 /// "No prediction to derive an action key from" reads as an empty store, and
 /// for a warm store that just watched its compiler change underneath it -- a
 /// CI runner image updating its preinstalled toolchain is the common way --
-/// that reading sends people hunting for restore failures. The distinction is
-/// observable: predictions were loaded, and not one lookup was ever made.
+/// that reading sends people hunting for restore failures.
 ///
-/// Only when what compiled is a real share of what was predicted, though. The
-/// manifest is shared by every Cargo command in a workspace, so the first
-/// `cargo test --no-run` after `cargo build` compiles a couple of test
-/// harnesses the manifest has never seen and looks nothing up, while a
-/// toolchain change recompiles everything the manifest predicted. A handful
-/// of new units against hundreds of predictions is the former.
-pub(super) fn stale_manifest_note(stats: &AgentStats) -> Option<String> {
-    (stats.unconsulted > 0
-        && stats.lookups == 0
-        && stats.predictions_loaded > 0
-        && stats.unconsulted.saturating_mul(2) >= stats.predictions_loaded)
-        .then(|| {
-        format!(
-            "mbx[cache]: a manifest predicting {} compilations was loaded, but none matched this build; the compiler or its flags changed since they were recorded (a toolchain update does this)",
-            stats.predictions_loaded,
-        )
-    })
+/// Counted per compilation by the agent, from what earlier builds recorded
+/// each kind of compilation with, rather than guessed from how much of the
+/// manifest matched. The manifest is shared by every Cargo command in a
+/// workspace, so its size says nothing about this build: the first Clippy run
+/// after `cargo test` matches none of it with the compiler unchanged, and a
+/// toolchain change after both have run matches none of a manifest twice the
+/// size of either build.
+pub(super) fn compiler_change_note(stats: &AgentStats) -> Option<String> {
+    let total: u64 = stats.compiler_changes.values().sum();
+    if total == 0 {
+        return None;
+    }
+    let mut recorded = BTreeMap::<&str, u64>::new();
+    let mut current = BTreeMap::<&str, u64>::new();
+    for ((before, now), count) in &stats.compiler_changes {
+        *recorded.entry(before).or_default() += count;
+        *current.entry(now).or_default() += count;
+    }
+    Some(format!(
+        "mbx[cache]: {total} of them were recorded by earlier builds only with {}, and this build uses {}; predictions do not carry over to another compiler (a toolchain update does this)",
+        compiler_list(recorded),
+        compiler_list(current),
+    ))
+}
+
+/// One compiler by name; several, most frequent first, with their counts.
+fn compiler_list(compilers: BTreeMap<&str, u64>) -> String {
+    if compilers.len() == 1 {
+        return compilers.into_keys().collect();
+    }
+    let mut compilers = compilers.into_iter().collect::<Vec<_>>();
+    compilers.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(right.0)));
+    compilers
+        .into_iter()
+        .map(|(compiler, count)| format!("{compiler} ({count})"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Whether the cache took part in this build at all.

@@ -401,8 +401,11 @@ pub enum AgentRequest {
     /// Filtering uses the original target; these records never consume the
     /// warning/error allowance or enter compiler output.
     /// The reserved `mbx::scheduler-progress` target prints transient progress
-    /// at warning level without retaining it in diagnostic history. Older
-    /// agents treat that target as an ordinary filtered debug record.
+    /// at warning level without retaining it in diagnostic history. The
+    /// reserved `mbx::compilation-recorded` and `mbx::compilation-unconsulted`
+    /// targets carry a JSON [`crate::CompilationRecord`] naming what kind of
+    /// compilation recorded or lacked a prediction and with which compiler.
+    /// Older agents treat these targets as ordinary filtered debug records.
     RecordDebug {
         /// Original logging module target.
         target: String,

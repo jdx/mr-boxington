@@ -3020,6 +3020,25 @@ fn drops_manifests_and_locks_no_checkout_claims() {
     let old = Duration::from_secs(3 * 24 * 60 * 60);
     let kept = write_manifest_aged(&store, &claimed, 10, old);
     let dropped = write_manifest_aged(&store, &unclaimed, 100, old);
+    // Compiler records: one per manifest, one a stopped build left without a
+    // manifest, and one a running build is still writing.
+    let records = [
+        (&claimed, old),
+        (&unclaimed, old),
+        (&"4".repeat(64), old),
+        (&"5".repeat(64), Duration::from_secs(60)),
+    ]
+    .map(|(identity, age)| {
+        let path = mbx_cache_core::compiler_record_path(&store, identity).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{}").unwrap();
+        crate::filetime_compat::set_file_mtime(
+            &path,
+            filetime::FileTime::from_system_time(SystemTime::now() - age),
+        )
+        .unwrap();
+        path
+    });
     // Left behind by a manifest that is already gone.
     let orphan_lock = task_manifest_lock_path(&store, &"3".repeat(64));
     std::fs::write(&orphan_lock, b"").unwrap();
@@ -3043,6 +3062,11 @@ fn drops_manifests_and_locks_no_checkout_claims() {
     assert!(!dropped.exists());
     assert!(!task_manifest_lock_path(&store, &unclaimed).exists());
     assert!(!orphan_lock.exists());
+    // A compiler record goes with its manifest, or once idle without one.
+    assert!(records[0].exists());
+    assert!(!records[1].exists());
+    assert!(!records[2].exists());
+    assert!(records[3].exists());
 }
 
 #[test]
@@ -3076,6 +3100,48 @@ fn keeps_an_unclaimed_manifest_another_process_has_locked() {
 
     assert_eq!(outcome.removed_task_manifests, 0);
     assert!(path.exists());
+}
+
+#[test]
+fn keeps_a_compiler_record_whose_task_another_process_has_locked() {
+    // A build writes its record under the manifest's lock, so a sweep that
+    // found an old record waits on the build rather than removing the record
+    // the build is replacing.
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let identity = "6".repeat(64);
+    let path = mbx_cache_core::compiler_record_path(store, &identity).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"{}").unwrap();
+    crate::filetime_compat::set_file_mtime(
+        &path,
+        filetime::FileTime::from_system_time(
+            SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60),
+        ),
+    )
+    .unwrap();
+    let lock_path = task_manifest_lock_path(store, &identity);
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let mut held = fslock::LockFile::open(&lock_path).unwrap();
+    held.lock().unwrap();
+
+    gc(store, u64::MAX).unwrap();
+    assert!(path.exists());
+
+    held.unlock().unwrap();
+    gc(store, u64::MAX).unwrap();
+    assert!(!path.exists());
+    // Kept, since a build may be waiting on it, until it too is idle.
+    assert!(lock_path.exists());
+    crate::filetime_compat::set_file_mtime(
+        &lock_path,
+        filetime::FileTime::from_system_time(
+            SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60),
+        ),
+    )
+    .unwrap();
+    gc(store, u64::MAX).unwrap();
+    assert!(!lock_path.exists());
 }
 
 #[test]
