@@ -4061,7 +4061,7 @@ impl Pool {
     }
 
     fn mark_priority_wait(&self) {
-        let _ = std::fs::write(self.dir.join(PRIORITY_WAIT_STAMP), b"");
+        touch(&self.dir.join(PRIORITY_WAIT_STAMP));
         if self.scope.is_none() {
             let directory = self.dir.join(PRIORITY_DOMAINS_DIR);
             if std::fs::create_dir_all(&directory).is_ok() {
@@ -4071,7 +4071,7 @@ impl Pool {
                     // containers remove hints left unwritten for a day.
                     crate::pressure::prune(&directory, std::time::SystemTime::now());
                 }
-                let _ = std::fs::write(path, b"");
+                touch(&path);
             }
         }
     }
@@ -5768,6 +5768,18 @@ impl Queue {
             }
         }
         Ok((blockers.len(), Vec::new()))
+    }
+}
+
+/// Create an empty file at `path`, or say that the one there was written
+/// just now.
+///
+/// The time is set outright. Windows changes nothing about an empty file
+/// that is written empty again, its modification time included, so a mark
+/// that is only rewritten there is as old as its first writing.
+fn touch(path: &Path) {
+    if let Ok(file) = std::fs::File::create(path) {
+        let _ = file.set_modified(std::time::SystemTime::now());
     }
 }
 
