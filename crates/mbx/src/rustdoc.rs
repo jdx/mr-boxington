@@ -190,7 +190,7 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
     // Rendering into the output reads `crates.js`, which `finalize` rewrites.
     let lock = match lookup {
         Some(_) => None,
-        None => lock_shared_output(arguments),
+        None => lock_shared_output(&expanded),
     };
     let output = command.output().wrap_err("failed to run rustdoc")?;
     // `finalize` takes this lock itself.
@@ -424,8 +424,9 @@ fn write_response_file(directory: &Path, arguments: &[OsString]) -> Result<OsStr
         let argument = argument
             .to_str()
             .ok_or_else(|| eyre::eyre!("rustdoc argument is not UTF-8"))?;
-        if argument.contains('\n') {
-            bail!("rustdoc argument with a newline cannot go in a response file");
+        // Reading splits on newlines, and drops a `\r` before one.
+        if argument.contains('\n') || argument.ends_with('\r') {
+            bail!("rustdoc argument with a line ending cannot go in a response file");
         }
         contents.push_str(argument);
         contents.push('\n');
@@ -1533,10 +1534,12 @@ mod tests {
     }
 
     #[test]
-    fn a_response_file_cannot_carry_an_argument_with_a_newline() {
+    fn a_response_file_cannot_carry_an_argument_with_a_line_ending() {
         let directory = tempfile::tempdir().unwrap();
 
-        assert!(write_response_file(directory.path(), &["one\ntwo".into()]).is_err());
+        for argument in ["one\ntwo", "one\r"] {
+            assert!(write_response_file(directory.path(), &[argument.into()]).is_err());
+        }
     }
 
     #[test]
