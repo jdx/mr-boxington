@@ -149,13 +149,8 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
     let dep_info = generated.path().join("rustdoc.d");
     std::fs::create_dir_all(&doc)?;
     std::fs::create_dir_all(&parts)?;
-    let mut emit = OsString::from(format!(
-        "--emit={},dep-info=",
-        html_emit_kinds(&action.rustdoc)
-    ));
-    emit.push(&dep_info);
     let mut rewritten = invocation.rewritten(&doc, &parts);
-    rewritten.push(emit);
+    rewritten.push(emit_argument(&action.rustdoc, &dep_info)?);
     let started = Instant::now();
     let started_at = SystemTime::now();
     let mut command = Command::new(rustdoc);
@@ -181,8 +176,10 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
     write_archive(&archive, &[(&doc, "doc"), (&parts, "parts")])?;
     install_archive(&archive, &invocation)?;
     finalize(rustdoc, &invocation)?;
-    let keyed = action.observe(&dep_info, started_at).and_then(|observed| {
+    let keyed = action.observe(&dep_info).and_then(|observed| {
         let bytes = action.descriptor(&observed, |name| std::env::var_os(name))?;
+        // After hashing, so a write between rustdoc's read and ours is seen.
+        action.verify_unchanged_since(&observed, started_at)?;
         Ok((observed, bytes))
     });
     let (observed, action_bytes) = match keyed {
@@ -230,6 +227,20 @@ fn html_emit_kinds(identity: &str) -> &'static str {
     } else {
         "html-static-files,html-non-static-files"
     }
+}
+
+/// Ask for the HTML outputs and for dep-info at `dep_info`. Rustdoc splits the
+/// value on commas, so a temporary directory holding one cannot be named.
+fn emit_argument(identity: &str, dep_info: &Path) -> Result<OsString> {
+    if dep_info.as_os_str().as_encoded_bytes().contains(&b',') {
+        bail!(
+            "rustdoc dep-info path contains a comma: {}",
+            dep_info.display()
+        );
+    }
+    let mut emit = OsString::from(format!("--emit={},dep-info=", html_emit_kinds(identity)));
+    emit.push(dep_info);
+    Ok(emit)
 }
 
 fn find_prediction(invocation: &CacheDigest) -> Option<Observed> {
@@ -448,8 +459,13 @@ impl Action {
             .files
             .iter()
             .map(|file| {
-                let path = denormalize(file, &self.file_mappings);
-                Ok((file.clone(), CacheDigest::blake3_file(Path::new(&path))?))
+                let path = PathBuf::from(denormalize(file, &self.file_mappings));
+                // The paths come from a stored prediction, and opening a pipe
+                // or a device could block the build.
+                if !std::fs::metadata(&path)?.is_file() {
+                    bail!("rustdoc input is not a file: {}", path.display());
+                }
+                Ok((file.clone(), CacheDigest::blake3_file(&path)?))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         canonical_json(&ActionDescriptor {
@@ -464,26 +480,37 @@ impl Action {
     }
 
     /// Read back what the run that just finished reported reading.
-    fn observe(&self, dep_info: &Path, started_at: SystemTime) -> Result<Observed> {
+    fn observe(&self, dep_info: &Path) -> Result<Observed> {
         let dep_info = RustcDepInfo::read(dep_info)?;
+        let roots = self
+            .file_mappings
+            .iter()
+            .map(|(root, _)| PathBuf::from(root))
+            .collect::<Vec<_>>();
         let mut files = BTreeSet::new();
         for file in dep_info.files {
-            let file = std::path::absolute(file)?;
+            let file = respell(std::path::absolute(file)?, &roots);
             if self.covered.contains(&file) {
                 continue;
             }
-            if std::fs::metadata(&file)?.modified()? > started_at {
-                bail!("{} changed while rustdoc was running", file.display());
-            }
-            let file = file
-                .to_str()
-                .ok_or_else(|| eyre::eyre!("rustdoc input path is not UTF-8"))?;
-            files.insert(normalize(file, &self.file_mappings));
+            files.insert(portable_file(&file, &self.file_mappings)?);
         }
         Ok(Observed {
             environment: dep_info.environment.into_keys().collect(),
             files,
         })
+    }
+
+    /// Refuse an observation whose files changed after `started_at`, whose
+    /// digests may not describe what rustdoc read.
+    fn verify_unchanged_since(&self, observed: &Observed, started_at: SystemTime) -> Result<()> {
+        for file in &observed.files {
+            let path = PathBuf::from(denormalize(file, &self.file_mappings));
+            if std::fs::metadata(&path)?.modified()? > started_at {
+                bail!("{} changed while rustdoc was running", path.display());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -523,6 +550,42 @@ fn file_mappings(mappings: &[(String, String)], out_dir: Option<PathBuf>) -> Vec
         mappings.sort_by_key(|root| std::cmp::Reverse(root.0.len()));
     }
     mappings
+}
+
+/// Spell `file` under the root it belongs to.
+///
+/// Rustdoc reports sources relative to its working directory, which the kernel
+/// names physically. Cargo's roots keep the links they were reached through, as
+/// every macOS temporary directory does.
+fn respell(file: PathBuf, roots: &[PathBuf]) -> PathBuf {
+    if roots.iter().any(|root| file.starts_with(root)) {
+        return file;
+    }
+    roots
+        .iter()
+        .filter_map(|root| {
+            let physical = std::fs::canonicalize(root).ok()?;
+            let rest = file.strip_prefix(&physical).ok()?;
+            Some((physical.components().count(), root.join(rest)))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map_or(file, |(_, respelled)| respelled)
+}
+
+/// The portable spelling of a file, which `denormalize` reads back. Roots match
+/// whole components, so one that merely appears inside a path does not.
+fn portable_file(file: &Path, mappings: &[(String, String)]) -> Result<String> {
+    let utf8 = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| eyre::eyre!("rustdoc input path is not UTF-8"))
+    };
+    for (root, key) in mappings {
+        if let Ok(rest) = file.strip_prefix(root) {
+            return Ok(format!("{key}/{}", utf8(rest)?.replace('\\', "/")));
+        }
+    }
+    utf8(file)
 }
 
 fn denormalize(value: &str, mappings: &[(String, String)]) -> String {
@@ -1118,6 +1181,83 @@ mod tests {
         assert_eq!(
             html_emit_kinds("rustdoc 1.101.0-beta.6\nrelease: 1.101.0-beta.6\n"),
             "html-static-files,html-non-static-files"
+        );
+    }
+
+    #[test]
+    fn a_file_written_after_rustdoc_started_is_not_stored() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("generated.rs"), "one").unwrap();
+        let written = std::fs::metadata(directory.path().join("generated.rs"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let observed = Observed {
+            environment: BTreeSet::new(),
+            files: ["${out_dir}/generated.rs".into()].into(),
+        };
+        let mut action = test_action(Vec::new());
+        action.file_mappings = file_mappings(&[], Some(directory.path().into()));
+        let second = std::time::Duration::from_secs(1);
+
+        assert!(
+            action
+                .verify_unchanged_since(&observed, written + second)
+                .is_ok()
+        );
+        assert!(
+            action
+                .verify_unchanged_since(&observed, written - second)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_predicted_path_that_is_not_a_file_is_not_opened() {
+        let directory = tempfile::tempdir().unwrap();
+        let observed = Observed {
+            environment: BTreeSet::new(),
+            files: [directory.path().to_str().unwrap().into()].into(),
+        };
+
+        let error = test_action(Vec::new())
+            .descriptor(&observed, |_| None)
+            .unwrap_err();
+
+        assert!(error.to_string().contains("not a file"), "{error}");
+    }
+
+    #[test]
+    fn emit_argument_refuses_a_path_rustdoc_would_split() {
+        let identity = "release: 1.100.0\n";
+
+        assert!(emit_argument(identity, Path::new("/tmp/one/rustdoc.d")).is_ok());
+        assert!(emit_argument(identity, Path::new("/tmp/one,two/rustdoc.d")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_reached_physically_are_spelled_under_the_linked_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(directory.path()).unwrap();
+        // As on macOS, the physical path contains the linked one.
+        let root = base.join("var");
+        let physical = base.join(format!("private{}", root.display()));
+        std::fs::create_dir_all(physical.join("src")).unwrap();
+        std::os::unix::fs::symlink(&physical, &root).unwrap();
+        let mappings = vec![(root.to_string_lossy().into_owned(), "${package}".to_owned())];
+
+        let file = respell(physical.join("src/lib.rs"), std::slice::from_ref(&root));
+
+        assert_eq!(file, root.join("src/lib.rs"));
+        assert_eq!(
+            portable_file(&file, &mappings).unwrap(),
+            "${package}/src/lib.rs"
+        );
+        let elsewhere = physical.join("src/lib.rs");
+        assert_eq!(
+            portable_file(&elsewhere, &mappings).unwrap(),
+            elsewhere.to_str().unwrap()
         );
     }
 

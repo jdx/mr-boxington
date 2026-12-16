@@ -614,9 +614,12 @@ document() {
 }
 
 @test "rustdoc keys only what it reads" {
-  local name
+  # Checkouts reached through links, with physical paths that contain the linked
+  # ones, as in macOS temporary directories.
+  local name physical="$BATS_TEST_TMPDIR/private$BATS_TEST_TMPDIR"
   for name in first second greeting built; do
-    write_documented_project "$BATS_TEST_TMPDIR/$name"
+    write_documented_project "$physical/$name"
+    ln -s "$physical/$name" "$BATS_TEST_TMPDIR/$name"
   done
   "$MBX_BIN" setup >/dev/null
 
