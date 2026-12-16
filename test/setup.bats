@@ -611,6 +611,9 @@ document() {
     DOC_GREETING="$2" BUILD_VALUE="$3" UNRELATED_VARIABLE="$4" CMAKE="/elsewhere/$1/cmake" \
     cargo doc --offline --no-deps --manifest-path "$BATS_TEST_TMPDIR/$1/Cargo.toml"
   assert_success
+  # A bypass runs rustdoc uncached, which adds no miss and changes no page.
+  run grep '"rustdoc"' "$BATS_TEST_TMPDIR/$1.json"
+  assert_failure 1
 }
 
 @test "rustdoc keys only what it reads" {
