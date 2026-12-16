@@ -6925,22 +6925,32 @@ fn a_request_too_large_for_its_headroom_blames_no_reservation() {
 /// to keep pace with the releases, or permits sit free with work queued for
 /// them. When every queued request attempted forty times a second and read
 /// the whole queue under the registrar lock each time, the lock was never
-/// free and the requests at the front seldom got it: a request admitted from
-/// this queue then found two or three of the other seven permits in use.
+/// free and the requests at the front seldom got it: each admission from
+/// this queue came after several thousand records had been read, and found
+/// two or three of the other seven permits in use.
 ///
-/// Judged by what was in use at each admission rather than by elapsed time,
-/// so a slow or busy machine changes how long this takes and not its verdict.
+/// Judged by the records read for each admission. How full the pool stays is
+/// what matters, but it follows the machine: a virtual machine with four
+/// cores kept four of the seven in use with the code that keeps six in use
+/// on a workstation. The reading that kept the lock busy is counted the same
+/// on both.
 #[test]
-fn a_long_queue_of_short_work_keeps_the_pool_in_use() {
+fn a_long_queue_of_short_work_is_admitted_without_reading_it_over() {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     const PERMITS: u64 = 8;
     const REQUESTERS: u64 = 200;
     const WORK: Duration = Duration::from_millis(80);
-    // The first admissions are the requesters all arriving at once.
+    // The first admissions are the requesters all arriving at once, which
+    // says nothing of how full a queue keeps the pool.
     const SETTLING: u64 = 64;
-    const JUDGED: u64 = 240;
+    const ADMISSIONS: u64 = 300;
     let dir = tempfile::tempdir().unwrap();
+    let reads = Arc::new(AtomicU64::new(0));
+    QUEUE_READS
+        .write()
+        .unwrap()
+        .push((dir.path().join(WAITERS_DIR), reads.clone()));
     let in_use = Arc::new(AtomicU64::new(0));
     let admitted = Arc::new(AtomicU64::new(0));
     let others_in_use = Arc::new(AtomicU64::new(0));
@@ -6963,10 +6973,13 @@ fn a_long_queue_of_short_work_keeps_the_pool_in_use() {
                         .expect("the pool admits");
                     let others = in_use.fetch_add(1, Ordering::SeqCst);
                     let turn = admitted.fetch_add(1, Ordering::SeqCst);
-                    if (SETTLING..SETTLING + JUDGED).contains(&turn) {
+                    if (SETTLING..ADMISSIONS).contains(&turn) {
                         others_in_use.fetch_add(others, Ordering::SeqCst);
                     }
-                    std::thread::sleep(WORK);
+                    // Once the count is in, the rest only have to get out.
+                    if !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(WORK);
+                    }
                     in_use.fetch_sub(1, Ordering::SeqCst);
                     drop(permit);
                 }
@@ -6974,27 +6987,37 @@ fn a_long_queue_of_short_work_keeps_the_pool_in_use() {
         })
         .collect();
     let started = Instant::now();
-    while admitted.load(Ordering::SeqCst) < SETTLING + JUDGED
+    while admitted.load(Ordering::SeqCst) < ADMISSIONS
         && started.elapsed() < Duration::from_secs(120)
     {
         std::thread::sleep(Duration::from_millis(20));
     }
+    // Taken before the requesters are told to stop: what they read and are
+    // admitted for while leaving is not the queue being judged.
+    let admitted = admitted.load(Ordering::SeqCst);
+    let read = reads.load(Ordering::Relaxed);
     stop.store(true, Ordering::Relaxed);
     for requester in requesters {
         requester.join().unwrap();
     }
-    let admitted = admitted.load(Ordering::SeqCst);
+    QUEUE_READS
+        .write()
+        .unwrap()
+        .retain(|(_, counted)| !Arc::ptr_eq(counted, &reads));
     assert!(
-        admitted >= SETTLING + JUDGED,
+        admitted >= ADMISSIONS,
         "only {admitted} requests were admitted in two minutes"
     );
-    let others = others_in_use.load(Ordering::SeqCst) as f64 / JUDGED as f64;
-    // Seven would be a pool that never has a second permit free. A request
-    // near the front notices a release within a few milliseconds of an 80 ms
-    // job, which leaves the average a little under that.
+    let others = others_in_use.load(Ordering::SeqCst) as f64 / (ADMISSIONS - SETTLING) as f64;
+    // Reading the whole queue once for every admission would be `REQUESTERS`
+    // records each. Reading it on every attempt came to 3,500 where this
+    // test was written, and to 9,500 with one core to run on; reading only
+    // as far as each attempt needs comes to about 40 on either.
     assert!(
-        others >= 5.0,
-        "an admitted request found {others:.1} of the other {} permits in use",
+        read / admitted < REQUESTERS,
+        "{} queue records were read for each admission from a queue of {REQUESTERS}, \
+         which found {others:.1} of the other {} permits in use",
+        read / admitted,
         PERMITS - 1
     );
 }
@@ -7210,7 +7233,9 @@ fn a_queue_is_read_only_as_far_as_asked() {
 }
 
 /// A request far back in the queue sleeps on the record of a request ahead
-/// of it, and has to wake when that request leaves or dies.
+/// of it, and has to wake when that request leaves or dies. Not on Windows,
+/// where it looks for the record instead; see `Watch::start`.
+#[cfg(not(windows))]
 #[test]
 fn a_watched_queue_record_reports_when_its_holder_lets_go() {
     let dir = tempfile::tempdir().unwrap();
@@ -7238,6 +7263,81 @@ fn a_watched_queue_record_reports_when_its_holder_lets_go() {
     );
     // A record already removed was let go of too.
     assert!(wait_for_release(&path));
+    drop(held);
+}
+
+/// Another program can have a record open when its holder removes it: a
+/// virus scanner, or a request watching the record. On Windows the name then
+/// stays in the directory, and nothing can open it, until that program lets
+/// go. A scan that meets it there has met a request that left, and must not
+/// fail over it the way it does over a record it is not allowed to read.
+#[test]
+fn a_record_removed_while_another_program_has_it_open_has_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let path = records.join("watched");
+    std::fs::write(&path, b"{}").unwrap();
+    let open = File::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    // Where removal takes the name away at once, the Windows probe creates
+    // the file it looks for and finds nobody holding it.
+    assert!(matches!(
+        Record::probe(&path, true).unwrap(),
+        Record::Gone | Record::Abandoned(_)
+    ));
+    assert!(scan_leases(&records).unwrap().is_empty());
+    assert!(scan_waiters(&records).unwrap().is_empty());
+    assert!(wait_for_release(&path));
+    drop(open);
+    assert!(departures(Some(&records))(&path));
+
+    // What cannot be opened for another reason is still an error. Windows
+    // refuses a directory the same way it refuses a file being removed.
+    std::fs::create_dir(records.join("directory")).unwrap();
+    assert!(Record::probe(&records.join("directory"), true).is_err());
+    assert!(scan_leases(&records).is_err());
+    assert!(scan_waiters(&records).is_err());
+}
+
+/// A request far back attempts seconds apart. Low-priority work is held back
+/// only while normal-priority requests keep saying that they wait, which
+/// they used to say at each attempt, so a long wait has to say it too.
+#[test]
+fn a_long_wait_keeps_saying_that_a_normal_request_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.try_admit(1, None).unwrap().unwrap();
+    let mut entries: Vec<_> = (0..QUEUE_FRONT).map(|_| None).collect();
+    for entry in &mut entries {
+        assert!(pool.try_admit_queued(1, None, entry).unwrap().is_none());
+    }
+    let resources = record_resources(None, None, 1, pool.bytes_per_permit);
+    let mut state = AdmissionState::new(0);
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+    let stamp = dir.path().join(PRIORITY_WAIT_STAMP);
+    assert!(!stamp.exists(), "an attempt alone says nothing");
+
+    // Nothing it waits for changes, so the wait runs to its timer: half a
+    // second or more in a queue this long, looking a dozen times on the way.
+    // Counted rather than timed, and one would be a wait that slept through.
+    let mut outlook = state.outlook.take().unwrap();
+    assert_eq!(outlook.ahead, QUEUE_FRONT);
+    outlook.queued = 128;
+    let mut stamped = None;
+    let mut said_waiting = 0;
+    let mut pacing = Pacing::new();
+    let woke = pacing.wait(Some(&outlook), &mut || {
+        said_waiting += 1;
+        pool.keep_priority_wait_marked(&mut stamped);
+    });
+    assert_eq!(woke, Wake::Timer);
+    assert!(said_waiting >= 2, "said it {said_waiting} times");
+    assert!(stamp.exists());
     drop(held);
 }
 
@@ -7270,22 +7370,25 @@ fn a_request_far_back_looks_again_when_a_nearer_one_leaves_out_of_turn() {
     assert_eq!(outlook.blockers, expected);
 
     // One of the nearer ones is admitted out of turn, as when it passes a
-    // request too large for what is free. The wait ends on the first look for
-    // it, which with a queue this long is half a second before the timer.
+    // request too large for what is free. The wait ends on the first look
+    // for it, long before the timer of a queue this long.
     entries[6] = None;
     let mut outlook = state.outlook.take().unwrap();
     outlook.queued = 128;
     let mut pacing = Pacing::new();
-    let started = Instant::now();
-    pacing.wait(Some(&outlook));
-    assert!(
-        started.elapsed() < POLL_QUEUED * 128,
-        "waited {:?} for a request that had already left",
-        started.elapsed()
+    let mut said_waiting = 0;
+    assert_eq!(
+        pacing.wait(Some(&outlook), &mut || said_waiting += 1),
+        Wake::Nearer,
+        "a request that had already left was not looked for"
     );
-    assert!(
+    // It says that it is still waiting before each look, however long the
+    // whole wait is allowed to be.
+    assert_eq!(said_waiting, 1);
+    assert_eq!(
         pacing.watch.is_some(),
-        "the oldest it counted is still queued"
+        cfg!(not(windows)),
+        "the oldest it counted is still queued, and watched where it can be"
     );
 
     // Nine are still in its way, so it stays that far back, behind the next

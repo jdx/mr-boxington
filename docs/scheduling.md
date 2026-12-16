@@ -251,9 +251,10 @@ a permit is released while it fits and the oldest request ahead of it does
 not; in a long queue each release prompts only about eight such requests.
 Failing those it asks again on a timer that grows with the queue: 25 ms with
 six requests queued, a quarter of a second with 64, a second with 250, and
-eight seconds at most. That is how long it can take a request far back to
-notice that the requests ahead of it now wait on their own build or container
-limit. A killed request far back in the queue can stay in the activity
+eight seconds at most. Each wait is stretched by up to half, so that requests
+do not all ask at once, which makes the longest twelve seconds. That is how
+long it can take a request far back to notice that the requests ahead of it
+now wait on their own build or container limit. A killed request far back in the queue can stay in the activity
 snapshot until the queue reaches it.
 
 Cache hits do not need compiler permits. If a process dies, the kernel

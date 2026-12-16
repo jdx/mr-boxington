@@ -233,16 +233,19 @@ const POLL_MAX: Duration = Duration::from_millis(25);
 const QUEUE_FRONT: usize = 8;
 /// How long a request with `QUEUE_FRONT` requests in its way goes without
 /// attempting, for each request in the queue: a quarter of a second with 64
-/// queued, a second with 250. It is woken when its turn nears, so this only
-/// bounds what that wake cannot report: a pass that has become safe while
-/// the requests in its way stay where they are, or older requests that
-/// stopped being in its way because their own build or container filled up.
+/// queued, a second with 250, and each wait up to half as long again so
+/// that requests do not all come back together. It is woken when its turn
+/// nears, so this only bounds what that wake cannot report: a pass that has
+/// become safe while the requests in its way stay where they are, or older
+/// requests that stopped being in its way because their own build or
+/// container filled up.
 /// Scaling by the length of the queue keeps the attempts it makes on this
 /// timer, each of which lists all of it, near 200 a second however long it
 /// gets. With six queued or fewer it is `POLL_MAX`.
 const POLL_QUEUED: Duration = Duration::from_millis(4);
-/// Longest `POLL_QUEUED` grows to. A waiting request also owes a progress
-/// notice every minute, which it can only send between waits.
+/// Longest `POLL_QUEUED` grows to, which makes the longest wait twelve
+/// seconds. A waiting request also owes a progress notice every minute,
+/// which it can only send between waits.
 const POLL_QUEUED_MAX: Duration = Duration::from_secs(8);
 /// How many queued requests it takes to halve how often one far back looks
 /// whether the requests in its way are still queued.
@@ -738,9 +741,10 @@ struct Outlook {
 ///   lock, and attempts once as many leases have been released as it needs;
 /// - a request further back sleeps until the request `QUEUE_FRONT` places
 ///   ahead of it leaves, which it learns by waiting for the lock on that
-///   request's record, and meanwhile looks now and then whether the nearer
-///   ones are still queued: one admitted out of turn, past a request too
-///   large for what is free, brings it nearer the front as well.
+///   request's record (on Windows, by looking for the record), and meanwhile
+///   looks now and then whether the nearer ones are still queued: one
+///   admitted out of turn, past a request too large for what is free, brings
+///   it nearer the front as well.
 ///
 /// Both still attempt on a timer, because neither signal sees everything: a
 /// lease whose holder died stays in the directory, a running test's charge
@@ -770,7 +774,16 @@ struct Watch {
 }
 
 impl Watch {
+    /// `None` when the record cannot be watched, and always on Windows.
+    /// Windows keeps the name of a removed file, and refuses to open it,
+    /// until every handle on it is closed. A watch has the record open at
+    /// the moment its holder removes it, and a scan by a version of mbx
+    /// from before `being_removed` that meets the record then fails. So a
+    /// request there looks for the record instead, which opens nothing.
     fn start(path: &Path) -> Option<Self> {
+        if cfg!(windows) {
+            return None;
+        }
         let (sender, released) = std::sync::mpsc::channel();
         let watched = path.to_path_buf();
         std::thread::Builder::new()
@@ -797,7 +810,9 @@ impl Watch {
 fn wait_for_release(path: &Path) -> bool {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+        Err(error) => {
+            return error.kind() == std::io::ErrorKind::NotFound || being_removed(path);
+        }
     };
     loop {
         match file.lock_shared() {
@@ -808,12 +823,44 @@ fn wait_for_release(path: &Path) -> bool {
     }
 }
 
-/// The names in the leases directory, read without the registrar lock.
-fn lease_names(leases: &Path) -> Option<std::collections::HashSet<std::ffi::OsString>> {
-    std::fs::read_dir(leases)
+/// The names in a directory of leases or queue records, read without the
+/// registrar lock.
+fn names_in(directory: &Path) -> Option<std::collections::HashSet<std::ffi::OsString>> {
+    std::fs::read_dir(directory)
         .ok()?
         .map(|entry| entry.map(|entry| entry.file_name()).ok())
         .collect()
+}
+
+/// Says of each record in `queue` whether it has left, as of now.
+///
+/// By asking for the file, except on Windows, where asking opens it and
+/// `Watch::start` says what an open record costs: there the directory is
+/// listed once. A directory that cannot be listed says nothing has left, and
+/// the timer covers it.
+fn departures(queue: Option<&Path>) -> impl Fn(&Path) -> bool {
+    let listed = cfg!(windows).then(|| queue.and_then(names_in));
+    move |record| match &listed {
+        Some(names) => names
+            .as_ref()
+            .is_some_and(|names| record.file_name().is_some_and(|name| !names.contains(name))),
+        None => !record.exists(),
+    }
+}
+
+/// Why a wait between two attempts ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wake {
+    /// Nothing was seen to change in the time the wait allows.
+    Timer,
+    /// As many leases were released as the request waited for.
+    Released,
+    /// A request counted in its way has left the queue out of turn, or a
+    /// release may have made passing the ones in its way safe.
+    Nearer,
+    /// The request `QUEUE_FRONT` places ahead has left, which puts this one
+    /// near the front.
+    Front,
 }
 
 impl Pacing {
@@ -828,7 +875,12 @@ impl Pacing {
     }
 
     /// Sleep until the next attempt is worth making.
-    fn wait(&mut self, outlook: Option<&Outlook>) {
+    ///
+    /// `waiting` is called at least every `PRIORITY_STAMP_INTERVAL` of a
+    /// wait longer than that. A request far back in a long queue attempts
+    /// seconds apart, and what it has to keep saying meanwhile, that a
+    /// normal-priority request is waiting, cannot wait for its next attempt.
+    fn wait(&mut self, outlook: Option<&Outlook>, waiting: &mut dyn FnMut()) -> Wake {
         use rand::RngExt as _;
         // The attempt between two waits was refused, or there would be no
         // second wait.
@@ -841,7 +893,7 @@ impl Pacing {
         let Some(outlook) = outlook else {
             std::thread::sleep(jittered(self.delay));
             self.delay = (self.delay * 2).min(POLL_MAX);
-            return;
+            return Wake::Timer;
         };
         if outlook.ahead < QUEUE_FRONT {
             let ahead = u32::try_from(outlook.ahead).unwrap_or(u32::MAX);
@@ -853,8 +905,7 @@ impl Pacing {
             } else {
                 (outlook.ahead + 1).saturating_sub(outlook.room).max(1)
             };
-            self.watch_leases(&outlook.leases, &outlook.held, releases, timeout);
-            return;
+            return self.watch_leases(&outlook.leases, &outlook.held, releases, timeout);
         }
         let queued = u32::try_from(outlook.queued).unwrap_or(u32::MAX);
         let timeout = jittered(
@@ -862,22 +913,32 @@ impl Pacing {
                 .saturating_mul(queued)
                 .clamp(POLL_MAX, POLL_QUEUED_MAX),
         );
-        let Some((behind, nearer)) = outlook.blockers.split_last() else {
-            std::thread::sleep(timeout);
-            return;
+        // An attempt that counted `QUEUE_FRONT` requests in the way names
+        // them, so this is every such wait.
+        let (behind, nearer) = match outlook.blockers.split_last() {
+            Some((behind, nearer)) => (Some(behind), nearer),
+            None => (None, &[][..]),
         };
-        if !self.unwatchable && self.watch.is_none() {
+        if !self.unwatchable
+            && self.watch.is_none()
+            && let Some(behind) = behind
+        {
             self.watch = Watch::start(behind);
             self.unwatchable = self.watch.is_none();
         }
-        let look = POLL_MAX.saturating_mul((queued / QUEUE_DEPTH).max(1));
+        // Each look also says that the request still waits, so with its
+        // jitter one is never further off than that has to be said.
+        let look = POLL_MAX
+            .saturating_mul((queued / QUEUE_DEPTH).max(1))
+            .min(PRIORITY_STAMP_INTERVAL * 2 / 3);
         let started = Instant::now();
         let mut released = 0;
         let left = loop {
             let elapsed = started.elapsed();
             if elapsed >= timeout {
-                return;
+                return Wake::Timer;
             }
+            waiting();
             let look = jittered(look).min(timeout - elapsed);
             match &self.watch {
                 Some(watch) => match watch.released.recv_timeout(look) {
@@ -897,10 +958,11 @@ impl Pacing {
             // stays until a scan reclaims it. The lock reports that for the
             // one furthest ahead where it can be waited for, and the timer
             // covers the rest.
-            if !behind.exists() {
+            let departed = departures(behind.and_then(|record| record.parent()));
+            if behind.is_some_and(|record| departed(record)) {
                 break true;
             }
-            if nearer.iter().any(|record| !record.exists()) {
+            if nearer.iter().any(|record| departed(record)) {
                 break false;
             }
             // A request that might pass has nobody to wait for: any release
@@ -908,7 +970,7 @@ impl Pacing {
             // is what a long queue cannot afford, so each release prompts
             // `QUEUE_PASSES` of the queue, whoever they turn out to be.
             if outlook.passes {
-                let gone = lease_names(&outlook.leases).map_or(0, |names| {
+                let gone = names_in(&outlook.leases).map_or(0, |names| {
                     outlook
                         .held
                         .iter()
@@ -928,7 +990,7 @@ impl Pacing {
         if !left {
             // Fewer are in the way than the attempt counted, or a pass may
             // have become safe, and which takes an attempt to say.
-            return;
+            return Wake::Nearer;
         }
         // With the request `QUEUE_FRONT` places ahead gone, this one is near
         // the front. Rather than take the lock to hear so, watch from here as
@@ -937,7 +999,7 @@ impl Pacing {
         // much is free is judged by how many leases there are now, against
         // how many there were when the attempt found room for `room` more.
         self.delay = POLL_INITIAL;
-        let held: Vec<_> = lease_names(&outlook.leases).into_iter().flatten().collect();
+        let held: Vec<_> = names_in(&outlook.leases).into_iter().flatten().collect();
         let room = outlook
             .held
             .len()
@@ -947,6 +1009,7 @@ impl Pacing {
         if releases > 0 {
             self.watch_leases(&outlook.leases, &held, releases, jittered(POLL_MAX));
         }
+        Wake::Front
     }
 
     /// Sleep until `releases` of the leases in `held` are gone, or `timeout`.
@@ -956,7 +1019,7 @@ impl Pacing {
         held: &[std::ffi::OsString],
         releases: usize,
         timeout: Duration,
-    ) {
+    ) -> Wake {
         let started = Instant::now();
         // Each attempt releases prompted and that was refused doubles how
         // long the next one waits before releases may prompt it.
@@ -977,7 +1040,7 @@ impl Pacing {
                 continue;
             }
             // An unreadable directory is the attempt's to report.
-            let gone = lease_names(leases).map_or(usize::MAX, |names| {
+            let gone = names_in(leases).map_or(usize::MAX, |names| {
                 held.iter().filter(|name| !names.contains(*name)).count()
             });
             if gone >= releases {
@@ -986,6 +1049,11 @@ impl Pacing {
             }
         }
         self.delay = (self.delay * 2).min(POLL_MAX);
+        if self.released {
+            Wake::Released
+        } else {
+            Wake::Timer
+        }
     }
 }
 
@@ -2951,15 +3019,7 @@ impl Pool {
                     return None;
                 }
             }
-            // Refreshed well inside the freshness window rather than on every
-            // attempt: this says "somebody is waiting", which does not become
-            // truer for being written forty times a second by every waiter.
-            if self.priority == SchedulerPriority::Normal
-                && stamped.is_none_or(|last| last.elapsed() >= PRIORITY_STAMP_INTERVAL)
-            {
-                self.mark_priority_wait();
-                stamped = Some(Instant::now());
-            }
+            self.keep_priority_wait_marked(&mut stamped);
             let elapsed = started.elapsed();
             if state.feedback_due {
                 let status = state.feedback.as_ref().map_or_else(
@@ -2999,7 +3059,9 @@ impl Pool {
                     .spawn(move || crate::session::report_shim_warning(&warning));
                 warned_of_reservation = true;
             }
-            pacing.wait(state.outlook.as_ref());
+            pacing.wait(state.outlook.as_ref(), &mut || {
+                self.keep_priority_wait_marked(&mut stamped);
+            });
         }
     }
 
@@ -3169,12 +3231,7 @@ impl Pool {
             )? {
                 return Ok(permit);
             }
-            if self.priority == SchedulerPriority::Normal
-                && stamped.is_none_or(|last| last.elapsed() >= PRIORITY_STAMP_INTERVAL)
-            {
-                self.mark_priority_wait();
-                stamped = Some(Instant::now());
-            }
+            self.keep_priority_wait_marked(&mut stamped);
             if state.feedback_due {
                 let elapsed = started.elapsed();
                 let status = state.feedback.as_ref().map_or_else(
@@ -3194,7 +3251,9 @@ impl Pool {
                 ));
                 last_notice = Some(elapsed);
             }
-            pacing.wait(state.outlook.as_ref());
+            pacing.wait(state.outlook.as_ref(), &mut || {
+                self.keep_priority_wait_marked(&mut stamped);
+            });
         }
     }
 
@@ -3853,6 +3912,18 @@ impl Pool {
         self.dir
             .join(PRIORITY_DOMAINS_DIR)
             .join(format!("{}.json", hex::encode(&digest[..16])))
+    }
+
+    /// Refreshed well inside the freshness window rather than on every
+    /// call: this says "somebody is waiting", which does not become truer
+    /// for being written forty times a second by every waiter.
+    fn keep_priority_wait_marked(&self, stamped: &mut Option<Instant>) {
+        if self.priority == SchedulerPriority::Normal
+            && stamped.is_none_or(|last| last.elapsed() >= PRIORITY_STAMP_INTERVAL)
+        {
+            self.mark_priority_wait();
+            *stamped = Some(Instant::now());
+        }
     }
 
     fn mark_priority_wait(&self) {
@@ -5186,6 +5257,12 @@ thread_local! {
     static FAIL_AFTER_RECLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// How many queue records have been read in each queue directory a test
+/// asked to have counted.
+#[cfg(test)]
+static QUEUE_READS: std::sync::RwLock<Vec<(PathBuf, std::sync::Arc<AtomicU64>)>> =
+    std::sync::RwLock::new(Vec::new());
+
 fn scan_waiters_logged(
     directory: &Path,
     pool: Option<&Pool>,
@@ -5205,14 +5282,26 @@ fn probe_waiter(
     pool: Option<&Pool>,
     events: &mut Vec<decisions::Event>,
 ) -> Result<Option<Waiting>> {
+    #[cfg(test)]
+    if let Some((_, reads)) = QUEUE_READS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(directory, _)| path.parent() == Some(directory))
+    {
+        reads.fetch_add(1, Ordering::Relaxed);
+    }
     let logged = pool.filter(|pool| pool.events);
     let bytes = match Record::probe(path, logged.is_some())? {
         Record::Gone => return Ok(None),
-        Record::Abandoned(bytes) => {
+        Record::Abandoned(left) => {
             if let Some(pool) = logged
-                && let Some(Ok(Some(record))) = bytes.as_deref().map(parse_waiter)
+                && let Some(left) = left
+                && let Ok(Some(record)) = parse_waiter(&left.bytes)
             {
-                let age = waiter_mtime_ms(path).map(|time| (pool.clock)().saturating_sub(time));
+                let age = left
+                    .modified_ms
+                    .map(|time| (pool.clock)().saturating_sub(time));
                 pool.decision_event("abandoned", &record, age, events);
             }
             let _ = std::fs::remove_file(path);
@@ -5243,9 +5332,18 @@ enum Record {
     /// Nobody holds its lock: whoever wrote it has died. Carries what it
     /// held when that was asked for and could be read. The lock taken to
     /// find out is released, so the caller can remove the file.
-    Abandoned(Option<Vec<u8>>),
+    Abandoned(Option<Left>),
     /// Its holder is alive; what it holds, or why that could not be read.
     Held(std::io::Result<Vec<u8>>),
+}
+
+/// What a dead holder left in its record.
+struct Left {
+    bytes: Vec<u8>,
+    /// When the record was last written, in milliseconds since the epoch.
+    /// Taken while the probe still holds the record: on Windows letting go
+    /// of the lock empties the file, which makes it look written just now.
+    modified_ms: Option<u64>,
 }
 
 impl Record {
@@ -5270,7 +5368,13 @@ impl Record {
         };
         match file.try_lock() {
             Ok(()) => Ok(Self::Abandoned(
-                read_abandoned.then(|| read(&mut file).ok()).flatten(),
+                read_abandoned
+                    .then(|| {
+                        let bytes = read(&mut file).ok()?;
+                        let modified_ms = file.metadata().ok().and_then(|data| modified_ms(&data));
+                        Some(Left { bytes, modified_ms })
+                    })
+                    .flatten(),
             )),
             Err(std::fs::TryLockError::WouldBlock) => Ok(Self::Held(read(&mut file))),
             Err(std::fs::TryLockError::Error(error))
@@ -5287,17 +5391,66 @@ impl Record {
     /// before the record is read.
     #[cfg(not(unix))]
     fn probe(path: &Path, read_abandoned: bool) -> Result<Self> {
-        let mut lock = fslock::LockFile::open(path)?;
+        let mut lock = match fslock::LockFile::open(path) {
+            Ok(lock) => lock,
+            Err(_) if being_removed(path) => return Ok(Self::Gone),
+            Err(error) => return Err(error.into()),
+        };
         if lock.try_lock()? {
-            let bytes = read_abandoned.then(|| std::fs::read(path).ok()).flatten();
+            let left = read_abandoned
+                .then(|| {
+                    let bytes = std::fs::read(path).ok()?;
+                    Some(Left {
+                        bytes,
+                        modified_ms: waiter_mtime_ms(path),
+                    })
+                })
+                .flatten();
             drop(lock);
-            return Ok(Self::Abandoned(bytes));
+            return Ok(Self::Abandoned(left));
         }
         Ok(match std::fs::read(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Gone,
+            Err(_) if being_removed(path) => Self::Gone,
             bytes => Self::Held(bytes),
         })
     }
+}
+
+/// Whether `path`, which could not be opened, is a file whose removal has
+/// been asked for and waits for a handle somebody else still has on it, or
+/// has finished since.
+///
+/// A request that waits for the lock on another request's record has that
+/// record open when its holder removes it, and Windows then keeps the name
+/// in the directory, refusing every new handle, until the last one is closed.
+/// It refuses them as "access denied", the same as a file this user really
+/// may not open, and only the status behind that error tells the two apart.
+/// So this opens the file again itself and asks for that status at once,
+/// before anything else on this thread can replace it.
+#[cfg(windows)]
+fn being_removed(path: &Path) -> bool {
+    use windows_sys::Win32::Foundation::{NTSTATUS, STATUS_DELETE_PENDING};
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        /// The status of the last system call this thread made that failed.
+        safe fn RtlGetLastNtStatus() -> NTSTATUS;
+    }
+    match std::fs::File::open(path) {
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            error.kind() == std::io::ErrorKind::PermissionDenied
+                && RtlGetLastNtStatus() == STATUS_DELETE_PENDING
+        }
+    }
+}
+
+/// Elsewhere a removed file is gone from its directory at once, and opening
+/// it says so.
+#[cfg(not(windows))]
+fn being_removed(_path: &Path) -> bool {
+    false
 }
 
 /// What separates a queue record's ticket from the rest of its name.
@@ -5485,8 +5638,11 @@ impl Queue {
 }
 
 fn waiter_mtime_ms(path: &Path) -> Option<u64> {
-    std::fs::metadata(path)
-        .ok()?
+    modified_ms(&std::fs::metadata(path).ok()?)
+}
+
+fn modified_ms(metadata: &std::fs::Metadata) -> Option<u64> {
+    metadata
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
