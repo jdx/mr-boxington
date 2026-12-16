@@ -174,8 +174,9 @@ settings apply only to an `s3://` URL: with any other scheme, mbx refuses
 A cache server verifies every blob against the digest in its URL before storing
 it. A bucket stores what it is given, so a corrupted object in the local store
 can be published under a key naming different content. Writes are create-only,
-so nothing later overwrites it: every machine that downloads it fails
-verification and recompiles. `mbx cache verify` finds such an object locally.
+so it stays until a later build publishes that blob again an hour or more
+afterwards, and until then every machine that downloads it fails verification
+and recompiles. `mbx cache verify` finds such an object locally.
 
 A bucket also does not coordinate in-flight compilations, answer batched
 lookups, stream blob packs, or negotiate compression. mbx asks for none of
@@ -194,6 +195,26 @@ writes, mbx re-reads the manifest and merges into it just before each update,
 but two updates that land within one round trip can still lose each other's
 predictions, which costs prefetch coverage on later builds.
 `MBX_REMOTE_S3_CONDITIONAL_WRITES=required` refuses such a bucket instead.
+
+### Expiring objects
+
+mbx never deletes from a bucket. To bound its size, give it a lifecycle rule
+that expires objects by age, and apply one age of at least a day to everything
+under `<prefix>/<namespace>/v1/`.
+
+Such a rule counts from an object's last write, and many results share one blob.
+So when a build publishes a result that names a blob already in the bucket, mbx
+writes the blob again if it is more than an hour old, which restarts its age.
+This costs a `HEAD` request for each blob the bucket already holds, and usually
+no more than one extra write per blob per hour; builds that publish the same old
+blob at the same moment may each write it. A bucket policy that requires
+conditional writes refuses the rewrite, and the blob keeps its first age.
+
+Restoring a result writes nothing, so a result that builds only ever restore
+still expires, and the next build compiles it and publishes it again. If a blob
+goes before a result that names it, that result is a miss. The build summary
+counts the blobs found gone, and an `s3://` writer that compiles the work again
+overwrites the broken record.
 
 ### Who may publish
 

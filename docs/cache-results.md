@@ -232,6 +232,12 @@ a cache that has stopped serving should read both `remote_failures` and
 [An unreachable remote](/remote-cache#an-unreachable-remote) for how mbx
 decides and when it resumes.
 
+A bucket or server that expires objects can drop a blob before a result that
+names it. mbx runs that work again without a warning for each compilation, and
+counts the missing blobs: `blobs gone from the remote` in the short summary and
+`remote_absent_blobs` in the JSON build report. See
+[Expiring objects](/remote-cache#expiring-objects).
+
 ## Interpret the hit rate {#reading-the-hit-rate}
 
 A build can report a high hit rate among attempted lookups while spending most

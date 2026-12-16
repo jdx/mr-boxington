@@ -57,6 +57,19 @@ pub(crate) enum Materialization {
 /// however many files an output tree holds.
 const MAX_BLOB_LOOKUP_BATCH: usize = 4096;
 
+/// A cached result names a blob that neither the local store nor the remote
+/// holds. What needed it is a miss like any other, so it is not warned about.
+#[derive(Debug)]
+pub(crate) struct MissingBlob(pub(crate) String);
+
+impl std::fmt::Display for MissingBlob {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "cached action is missing blob {}", self.0)
+    }
+}
+
+impl std::error::Error for MissingBlob {}
+
 /// Look up every blob, failing if the action is missing any of them.
 pub(crate) fn find_blobs(digests: &[CacheDigest]) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::with_capacity(digests.len());
@@ -79,7 +92,7 @@ fn find_blob_batch(digests: &[CacheDigest]) -> Result<Vec<PathBuf>> {
             .zip(digests)
             .map(|(path, digest)| match path {
                 Some(path) => Ok(path),
-                None => bail!("cached action is missing blob {}", digest.hash),
+                None => Err(MissingBlob(digest.hash.clone()).into()),
             })
             .collect(),
         AgentResponse::Blobs { .. } => {
@@ -87,8 +100,7 @@ fn find_blob_batch(digests: &[CacheDigest]) -> Result<Vec<PathBuf>> {
         }
         AgentResponse::Blob { path: Some(path) } if digests.len() == 1 => Ok(vec![path]),
         AgentResponse::Blob { path: None } if digests.len() == 1 => {
-            let digest = &digests[0];
-            bail!("cached action is missing blob {}", digest.hash)
+            Err(MissingBlob(digests[0].hash.clone()).into())
         }
         AgentResponse::Error { message } => bail!(message),
         _ => bail!("cache agent returned an unexpected blob lookup response"),

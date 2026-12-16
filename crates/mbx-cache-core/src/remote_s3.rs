@@ -21,13 +21,15 @@ use crate::upload_timer::{UploadTimer, diagnostic_chunk};
 use crate::{
     BlobPackReceipt, BlobSource, BlobUpload, CacheDigest, MAX_REMOTE_BLOB_BYTES,
     MAX_REMOTE_JSON_BYTES, ManifestPutOutcome, RemoteActionManifest, RemoteActionResult,
-    RemoteBlobPack, TransientRequest, parse_strong_etag, quoted_etag, read_bounded_json,
-    retry_async, retry_async_within,
+    RemoteBlobAbsent, RemoteBlobPack, TransientRequest, parse_strong_etag, quoted_etag,
+    read_bounded_json, retry_async, retry_async_within,
 };
 use eyre::{Result, bail, eyre};
-use log::warn;
+use log::{debug, warn};
 use reqwest::StatusCode;
-use reqwest::header::{CONTENT_LENGTH, ETAG, IF_MATCH, IF_NONE_MATCH, RETRY_AFTER};
+use reqwest::header::{
+    CONTENT_LENGTH, DATE, ETAG, IF_MATCH, IF_NONE_MATCH, LAST_MODIFIED, RETRY_AFTER,
+};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,6 +55,18 @@ const RENEWAL_MARGIN: Duration = Duration::from_secs(5 * 60);
 /// How long to wait before asking the metadata service again after it failed
 /// or had nothing newer, so a stalled service is not asked once per request.
 const RENEWAL_RETRY: Duration = Duration::from_secs(30);
+
+/// How old a blob already in the bucket may be before publishing it again
+/// rewrites it.
+///
+/// An age-based lifecycle rule expires an object a fixed time after its last
+/// write. A create-only write that finds the blob there does not move that
+/// time, so without a rewrite a blob shared by many builds would expire under
+/// results published long after it. Rewriting only old blobs bounds what a new
+/// result can outlive its blobs by, at about one extra write per shared blob per
+/// hour; builds that find the same old blob at once each write it. Lifecycle
+/// rules count in days.
+const BLOB_RENEWAL_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Whether conditional writes are required, refused, or tried and given up on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, strum::EnumString, strum::Display)]
@@ -100,6 +114,16 @@ pub struct S3RemoteCacheConfig {
     pub download_timeout: Duration,
     /// Number of attempts after the initial request for retryable failures.
     pub retries: i64,
+}
+
+/// What a `HEAD` says about a blob a create-only write found already stored.
+enum HeldBlob {
+    /// Young enough to leave, or of unknown age.
+    Recent,
+    /// Old enough to write again.
+    Old,
+    /// No longer there.
+    Gone,
 }
 
 /// Kinds of object the cache stores, which are also their key prefixes.
@@ -587,7 +611,19 @@ impl S3RemoteCache {
         }
         let url = self.object_url(ObjectKind::Blob, digest)?;
         let download = retry_async("GET", &url, self.retries, || async {
-            let mut response = self.get(&url).await?;
+            let request = self
+                .signed(reqwest::Method::GET, &url, &PayloadHash::empty())
+                .await?;
+            let mut response = self.send(request).await?;
+            if !response.status().is_success() {
+                let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
+                let report = failure.report("read", &url);
+                return Err(if self.reads_as_absent(&failure) {
+                    report.wrap_err(RemoteBlobAbsent)
+                } else {
+                    report
+                });
+            }
             fs::create_dir_all(staging_dir)?;
             let temporary = crate::shared_tempfile_builder().tempfile_in(staging_dir)?;
             let mut output = tokio::fs::File::from_std(temporary.reopen()?);
@@ -709,6 +745,77 @@ impl S3RemoteCache {
             self.write_attempt(async { self.put_create(&url, &body).await.map(drop) })
         })
         .await
+    }
+
+    /// Publish `result` over a record whose blobs the store lost.
+    ///
+    /// Only a record that is one of `broken` is overwritten, and only if it
+    /// is still the one read here: another build may have repaired it since,
+    /// or the store may hold a record this session never assessed.
+    pub(crate) async fn replace_action_result(
+        &self,
+        result: &RemoteActionResult,
+        broken: &[RemoteActionResult],
+    ) -> Result<()> {
+        let url = self.object_url(ObjectKind::ActionResult, &result.action)?;
+        let body = serde_json::to_vec(result)?;
+        retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
+            self.write_attempt(self.replace_record(&url, &body, broken))
+        })
+        .await
+    }
+
+    /// One attempt of [`Self::replace_action_result`].
+    async fn replace_record(
+        &self,
+        url: &Url,
+        body: &[u8],
+        broken: &[RemoteActionResult],
+    ) -> Result<()> {
+        let request = self
+            .signed(reqwest::Method::GET, url, &PayloadHash::empty())
+            .await?;
+        let response = self.send(request).await?;
+        if !response.status().is_success() {
+            let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
+            if !self.reads_as_absent(&failure) {
+                return Err(failure.report("read", url));
+            }
+            return self.put_create(url, body).await.map(drop);
+        }
+        let etag = response.headers().get(ETAG).cloned();
+        let bytes = read_bounded_json(response, "action result").await?;
+        let current = serde_json::from_slice::<RemoteActionResult>(&bytes)?;
+        if !broken.contains(&current) {
+            return Ok(());
+        }
+        let mut conditional = self.conditionals_enabled();
+        loop {
+            let mut request = self
+                .signed(reqwest::Method::PUT, url, &PayloadHash::of(body))
+                .await?
+                .header(CONTENT_LENGTH, body.len())
+                .body(body.to_vec());
+            if conditional {
+                let etag = quoted_etag(&parse_strong_etag(etag.as_ref())?)?;
+                request = request.header(IF_MATCH, etag);
+            }
+            let response = self.send(request).await?;
+            let status = response.status();
+            // Someone else replaced it first.
+            if status.is_success() || (conditional && status == StatusCode::PRECONDITION_FAILED) {
+                return Ok(());
+            }
+            if status == StatusCode::CONFLICT {
+                return Err(conditional_request_conflict(url));
+            }
+            let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
+            if conditional && failure.is_not_implemented() && self.may_drop_conditionals() {
+                conditional = false;
+                continue;
+            }
+            return Err(failure.report("update", url));
+        }
     }
 
     pub(crate) async fn get_action_manifest(
@@ -866,14 +973,127 @@ impl S3RemoteCache {
         let url = self.object_url(ObjectKind::Blob, &upload.digest)?;
         retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
             self.write_attempt(async {
-                match &upload.source {
-                    BlobSource::Bytes(bytes) => self.put_create(&url, bytes).await.map(drop),
-                    BlobSource::File(file) => self.put_create_file(&url, file.path()).await,
-                    BlobSource::Path(path) => self.put_create_file(&url, path).await,
+                if self.create_blob(&url, &upload.source).await? {
+                    return Ok(());
                 }
+                // The blob is stored, which is what this upload is for, so
+                // failing to keep it young is not the upload failing. Each
+                // request is an attempt of its own, so that a bucket too slow
+                // to answer is still charged to the upload budget.
+                let held = self.write_attempt(self.held_blob(&url)).await;
+                let renewed = match held {
+                    Ok(HeldBlob::Recent) => Ok(()),
+                    Ok(HeldBlob::Old) => {
+                        self.write_attempt(self.renew_blob(&url, &upload.digest, &upload.source))
+                            .await
+                    }
+                    // Expired since the create-only write found it, so this is
+                    // the upload again, and its failure is the upload's.
+                    Ok(HeldBlob::Gone) => {
+                        self.create_blob(&url, &upload.source).await?;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = renewed {
+                    // A bucket may refuse to have an object written twice.
+                    debug!("the age of a blob in the remote cache was not renewed: {error:#}");
+                }
+                Ok(())
             })
         })
         .await
+    }
+
+    /// Store a blob create-only, returning whether this request created it.
+    async fn create_blob(&self, url: &Url, source: &BlobSource) -> Result<bool> {
+        match source {
+            BlobSource::Bytes(bytes) => self.put_create(url, bytes).await,
+            BlobSource::File(file) => self.put_create_file(url, file.path()).await,
+            BlobSource::Path(path) => self.put_create_file(url, path).await,
+        }
+    }
+
+    /// How long ago a blob the store already holds was written, as far as
+    /// deciding whether to write it again needs.
+    async fn held_blob(&self, url: &Url) -> Result<HeldBlob> {
+        let request = self
+            .signed(reqwest::Method::HEAD, url, &PayloadHash::empty())
+            .await?;
+        let response = self.send(request).await?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(HeldBlob::Gone);
+        }
+        if !status.is_success() {
+            return Err(FailedRequest::read(response, self.upload_idle_timeout)
+                .await
+                .report("check", url));
+        }
+        let date = |name| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| httpdate::parse_http_date(value).ok())
+        };
+        let Some(written) = date(LAST_MODIFIED) else {
+            return Ok(HeldBlob::Recent);
+        };
+        // Both times from the store, so this machine's clock does not matter.
+        let now = date(DATE).unwrap_or_else(SystemTime::now);
+        // A write time ahead of `now` is a new one.
+        let recent = now
+            .duration_since(written)
+            .map_or(true, |age| age < BLOB_RENEWAL_AGE);
+        Ok(if recent {
+            HeldBlob::Recent
+        } else {
+            HeldBlob::Old
+        })
+    }
+
+    /// Write a blob the store already holds again, so that an age-based
+    /// lifecycle rule counts from now.
+    async fn renew_blob(&self, url: &Url, digest: &CacheDigest, source: &BlobSource) -> Result<()> {
+        // A create-only write never replaces a good object with a damaged one,
+        // and this one must not either: the local copy was verified when it
+        // was stored, which may be long ago.
+        let intact = match source {
+            BlobSource::Bytes(bytes) => digest.matches_bytes(bytes)?,
+            BlobSource::File(file) => matches_off_task(digest, file.path()).await?,
+            BlobSource::Path(path) => matches_off_task(digest, path).await?,
+        };
+        if !intact {
+            bail!("the local copy of {} no longer matches it", digest.hash);
+        }
+        self.overwrite(url, source).await
+    }
+
+    /// Write an object whether or not one is already there.
+    async fn overwrite(&self, url: &Url, source: &BlobSource) -> Result<()> {
+        let timer = UploadTimer::new(self.upload_idle_timeout);
+        let (payload, length, body) = match source {
+            BlobSource::Bytes(bytes) => (
+                PayloadHash::of(bytes),
+                bytes.len() as u64,
+                timer.bytes(bytes::Bytes::copy_from_slice(bytes)),
+            ),
+            BlobSource::File(file) => unsigned_file_body(file.path(), &timer).await?,
+            BlobSource::Path(path) => unsigned_file_body(path, &timer).await?,
+        };
+        let request = self
+            .signed_from(&self.upload_client, reqwest::Method::PUT, url, &payload)
+            .await?
+            .header(CONTENT_LENGTH, length)
+            .body(body);
+        let response = timer.bound(self.send(request)).await?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        Err(FailedRequest::read(response, self.upload_idle_timeout)
+            .await
+            .report("store", url))
     }
 
     /// Store bytes under a key that is their content address.
@@ -917,7 +1137,7 @@ impl S3RemoteCache {
     /// S3 requires, and is signed as an unsigned payload so that a multi-gigabyte
     /// artifact is not read twice just to compute a hash TLS and the content
     /// address already stand behind.
-    async fn put_create_file(&self, url: &Url, path: &Path) -> Result<()> {
+    async fn put_create_file(&self, url: &Url, path: &Path) -> Result<bool> {
         let mut dropped_condition = false;
         loop {
             let conditional = self.conditionals_enabled() && !dropped_condition;
@@ -939,11 +1159,11 @@ impl S3RemoteCache {
             }
             let response = timer.bound(self.send(request)).await?;
             match self.finish_create(url, response, conditional).await? {
-                Some(_) => {
+                Some(created) => {
                     if dropped_condition {
                         self.note_conditionals_unsupported();
                     }
-                    return Ok(());
+                    return Ok(created);
                 }
                 None => dropped_condition = true,
             }
@@ -1030,6 +1250,26 @@ impl S3RemoteCache {
             existing: 0,
         }))
     }
+}
+
+/// Whether the file at `path` still holds what `digest` names.
+///
+/// Hashing a large output takes long enough to hold up the other transfers
+/// that share the caller's task, so it runs off it.
+async fn matches_off_task(digest: &CacheDigest, path: &Path) -> Result<bool> {
+    let (digest, path) = (digest.clone(), path.to_path_buf());
+    tokio::task::spawn_blocking(move || digest.matches_file(&path)).await?
+}
+
+/// A file as a streamed, unsigned request body, with its length.
+async fn unsigned_file_body(
+    path: &Path,
+    timer: &UploadTimer,
+) -> Result<(PayloadHash, u64, reqwest::Body)> {
+    let file = tokio::fs::File::open(path).await?;
+    let length = file.metadata().await?.len();
+    let body = timer.stream(tokio_util::io::ReaderStream::new(file));
+    Ok((PayloadHash::Unsigned, length, body))
 }
 
 /// A concurrent conditional write, which S3 asks callers to retry.

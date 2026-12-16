@@ -17,9 +17,9 @@ use crate::{
     MAX_ACTION_RESULT_BYTES, MAX_REMOTE_BLOB_BYTES, MAX_REMOTE_JSON_BYTES,
     MAX_STAGED_BLOB_PACK_BYTES, MAX_STAGED_BLOB_PACK_ITEMS, ManifestPutOutcome, NAMESPACE_HEADER,
     PACK_STREAM_CHUNK_BYTES, PROTOCOL_HEADER, PROTOCOL_VERSION, RemoteActionManifest,
-    RemoteActionResult, RemoteBlobPack, RemoteCacheConfig, TASK_ACTION_MANIFEST_MEDIA_TYPE,
-    parse_strong_etag, quoted_etag, read_bounded_json, read_json_idle, read_json_within,
-    retry_async,
+    RemoteActionResult, RemoteBlobAbsent, RemoteBlobPack, RemoteCacheConfig,
+    TASK_ACTION_MANIFEST_MEDIA_TYPE, parse_strong_etag, quoted_etag, read_bounded_json,
+    read_json_idle, read_json_within, retry_async,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use eyre::{Result, bail, eyre};
@@ -1034,7 +1034,11 @@ impl HttpRemoteCache {
                 .request(reqwest::Method::GET, url.clone(), BLOB_MEDIA_TYPE)
                 .await?;
             let response = self.send(request).await?;
-            let mut response = error_for_status_with_body(response).await?;
+            let absent = response.status() == StatusCode::NOT_FOUND;
+            let mut response = match error_for_status_with_body(response).await {
+                Err(error) if absent => return Err(error.wrap_err(RemoteBlobAbsent)),
+                response => response?,
+            };
             fs::create_dir_all(staging_dir)?;
             let temporary = crate::shared_tempfile_builder().tempfile_in(staging_dir)?;
             let mut output = tokio::fs::File::from_std(temporary.reopen()?);

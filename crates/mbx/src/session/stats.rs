@@ -49,6 +49,7 @@ pub(super) struct StatsReport {
     reused_output_bytes: u64,
     remote_failures: u64,
     remote_skipped: u64,
+    remote_absent_blobs: u64,
     remote_manifest_lookups: u64,
     remote_action_lookups: u64,
     remote_blob_requests: u64,
@@ -87,7 +88,7 @@ struct SlowCompilationReport {
 impl From<&AgentStats> for StatsReport {
     fn from(stats: &AgentStats) -> Self {
         Self {
-            version: 6,
+            version: 7,
             wrapper_phases_ns: stats.wrapper_phases_ns.clone(),
             session_duration_ns: stats.session_duration_ns,
             lookups: stats.lookups,
@@ -143,6 +144,7 @@ impl From<&AgentStats> for StatsReport {
             reused_output_bytes: stats.reused_output_bytes,
             remote_failures: stats.remote_failures,
             remote_skipped: stats.remote_skipped,
+            remote_absent_blobs: stats.remote_absent_blobs,
             remote_manifest_lookups: stats.remote_manifest_lookups,
             remote_action_lookups: stats.remote_action_lookups,
             remote_blob_requests: stats.remote_blob_requests,
@@ -225,6 +227,12 @@ pub(crate) fn display_stats(stats: &AgentStats, config: &Config, style: SummaryS
         note(&format!(
             "mbx[cache]: the remote cache was unreachable; {} lookups and uploads were skipped while it was, and this build ran without them",
             stats.remote_skipped,
+        ));
+    }
+    if stats.remote_absent_blobs > 0 {
+        note(&format!(
+            "mbx[cache]: the remote cache no longer holds {} blobs that cached results name; the work that needed them ran again (a bucket that expires objects by age does this)",
+            stats.remote_absent_blobs,
         ));
     }
     if stats.unconsulted > 0 {
@@ -432,6 +440,12 @@ pub(super) fn short_summary(stats: &AgentStats) -> String {
         outcomes.push(format!(
             "{} skipped while the remote was unreachable",
             stats.remote_skipped
+        ));
+    }
+    if stats.remote_absent_blobs > 0 {
+        outcomes.push(format!(
+            "{} blobs gone from the remote",
+            stats.remote_absent_blobs
         ));
     }
     format!(
