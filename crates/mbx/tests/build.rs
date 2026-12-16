@@ -1353,8 +1353,12 @@ fn documentation_arguments_in_a_response_file_are_cached_by_their_contents() {
             .env("MBX_CACHE_DIR", store.path())
             .env("MBX_STATS_REPORT", &report)
             .env("MBX_GC_AUTO", "0")
-            .env("RUSTDOCFLAGS", format!("@{}", response_file.display()))
-            .env_remove("CARGO_ENCODED_RUSTDOCFLAGS")
+            // Encoded, so a space in the path cannot split the argument.
+            .env(
+                "CARGO_ENCODED_RUSTDOCFLAGS",
+                format!("@{}", response_file.display()),
+            )
+            .env_remove("RUSTDOCFLAGS")
             .env_remove("MBX_SOCKET")
             .env_remove("RUSTC_WRAPPER")
             .env_remove("RUSTC_WORKSPACE_WRAPPER")
@@ -1385,6 +1389,11 @@ fn documentation_the_cache_cannot_serve_is_still_finalized_from_parts() {
     let project = tempfile::tempdir().unwrap();
     let reports = tempfile::tempdir().unwrap();
     write_dependent_project(project.path());
+    std::fs::write(
+        project.path().join("above/src/lib.rs"),
+        "//! See [base::value].\npub fn doubled() -> u32 { base::value() * 2 }\n",
+    )
+    .unwrap();
     std::os::unix::fs::symlink("README.md", project.path().join("LINKED.md")).unwrap();
 
     let stats = document(
@@ -1394,6 +1403,11 @@ fn documentation_the_cache_cannot_serve_is_still_finalized_from_parts() {
     );
 
     assert_eq!(stats["bypasses"]["rustdoc"], 2, "{stats}");
+    let page = std::fs::read_to_string(project.path().join("target/doc/above/index.html")).unwrap();
+    assert!(
+        page.contains("base/fn.value.html"),
+        "the dependency's pages should be linked to"
+    );
     for name in ["base", "above"] {
         let part = format!("target/.mbx-rustdoc-parts/{name}/{name}.json");
         assert!(

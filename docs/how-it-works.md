@@ -157,8 +157,8 @@ inexpensive finalization step, so cached dependency documentation remains
 composable and the shared indexes do not depend on restore order.
 
 A crate that cannot be cached, such as one whose source tree contains a
-symbolic link, is documented the same way but not stored, so it stays in the
-shared indexes. The exception is an invocation that picks its own merge or
+symbolic link, still writes its own per-crate metadata, so it stays in the shared
+indexes. Its pages are rendered straight into the output and are not stored. The exception is an invocation that picks its own merge or
 output mode: rustdoc runs exactly as Cargo asked, and finalization waits for it.
 
 ## Output restoration

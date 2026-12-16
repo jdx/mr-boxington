@@ -160,7 +160,14 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
     }
 
     let generated = tempfile::tempdir()?;
-    let doc = generated.path().join("doc");
+    // Pages that will be stored are rendered apart, so only this crate's end up
+    // in the archive. The rest go straight into the output, where rustdoc finds
+    // its dependencies' pages and links to them.
+    let doc = if lookup.is_some() {
+        generated.path().join("doc")
+    } else {
+        invocation.output.clone()
+    };
     let parts = generated.path().join("parts");
     let dep_info = generated.path().join("rustdoc.d");
     std::fs::create_dir_all(&doc)?;
@@ -180,7 +187,14 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
         command.args(&rewritten);
     }
     prepare_command(&mut command);
+    // Rendering into the output reads `crates.js`, which `finalize` rewrites.
+    let lock = match lookup {
+        Some(_) => None,
+        None => lock_shared_output(arguments),
+    };
     let output = command.output().wrap_err("failed to run rustdoc")?;
+    // `finalize` takes this lock itself.
+    drop(lock);
     let duration = duration_ns(started.elapsed());
     session::check_disk_after_compile();
     std::io::stdout().write_all(&output.stdout)?;
@@ -199,7 +213,11 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
     }
 
     let archive = generated.path().join("rustdoc.archive");
-    write_archive(&archive, &[(&doc, "doc"), (&parts, "parts")])?;
+    let mut roots = vec![(parts.as_path(), "parts")];
+    if lookup.is_some() {
+        roots.push((doc.as_path(), "doc"));
+    }
+    write_archive(&archive, &roots)?;
     install_archive(&archive, &invocation)?;
     finalize(rustdoc, &invocation)?;
     let Some(Lookup {
@@ -406,6 +424,9 @@ fn write_response_file(directory: &Path, arguments: &[OsString]) -> Result<OsStr
         let argument = argument
             .to_str()
             .ok_or_else(|| eyre::eyre!("rustdoc argument is not UTF-8"))?;
+        if argument.contains('\n') {
+            bail!("rustdoc argument with a newline cannot go in a response file");
+        }
         contents.push_str(argument);
         contents.push('\n');
     }
@@ -1509,6 +1530,13 @@ mod tests {
         assert!(finalize.try_lock().is_err());
         drop(run);
         finalize.try_lock().unwrap();
+    }
+
+    #[test]
+    fn a_response_file_cannot_carry_an_argument_with_a_newline() {
+        let directory = tempfile::tempdir().unwrap();
+
+        assert!(write_response_file(directory.path(), &["one\ntwo".into()]).is_err());
     }
 
     #[test]
