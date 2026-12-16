@@ -39,7 +39,8 @@ jobs:
           set -euo pipefail
 
           if [ "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ]; then
-            latest_tag=$(git describe --tags --match 'v[0-9]*' --abbrev=0 || true)
+            # A library-only release tags no v* version, so count those too.
+            latest_tag=$(git describe --tags --match 'v[0-9]*' --match 'mbx-cache-*-v[0-9]*' --abbrev=0 || true)
             if [ -n "$latest_tag" ]; then
               range="${latest_tag}..HEAD"
               tag_time=$(git for-each-ref --format='%(creatordate:unix)' "refs/tags/$latest_tag")
@@ -55,7 +56,7 @@ jobs:
             else
               # Nothing to measure a cadence against yet — let the first
               # release through rather than deadlocking on a missing tag.
-              echo "No v[0-9]* release tag found; allowing bootstrap release"
+              echo "No release tag found; allowing bootstrap release"
               range=""
             fi
             # Docs, CI and chore commits do not move a version anyone installs.
