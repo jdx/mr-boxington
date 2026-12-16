@@ -265,8 +265,10 @@ When the setting is on, a build:
   from the local cache or the remote, unpacks it into the crate's private
   state directory, and compiles from it.
 - packs the finished state of each crate it compiles and stores it with the
-  result. The result's outputs are not private, so the crates that depend on
-  it are looked up and stored too.
+  result, unless the state shows an
+  [environment value](/limits#cached-results-can-contain-environment-values)
+  that the outputs do not. The result's outputs are not private, so the crates
+  that depend on it are looked up and stored too.
 
 A CI job whose [remote cache](/remote-cache#read-and-write-policy) is
 read-only, such as a pull request job, fetches state but packs none, since it

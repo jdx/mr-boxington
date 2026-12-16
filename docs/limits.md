@@ -113,6 +113,13 @@ That does not make the cache safe for secrets:
 
 - A value the code uses is in the compiled artifact. A library's `.rlib` and
   `.rmeta` can hold a value that it reads and never uses.
+- A workspace crate's result can carry its
+  [incremental state](/incremental#carry-state-in-the-cache), rustc's own data,
+  which also keeps a value used only while compiling. mbx stores no state that
+  holds a value the crate reads which its outputs do not, so a later build that
+  misses compiles that crate without it. Only variables the crate itself reads
+  are checked: state can still hold a value that arrives through a dependency's
+  constant.
 - A short or guessable value can be recovered from its digest by trying
   candidates.
 - Compiler arguments, such as a `-D` definition passed to the C compiler, and

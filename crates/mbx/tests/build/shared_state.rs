@@ -308,6 +308,68 @@ fn shared_incremental_stores_state_with_results_and_a_hit_writes_none() {
     assert_eq!(run_above(project.path()), "0");
 }
 
+/// rustc's state keeps a value used only while compiling, which the outputs do
+/// not. Such state is not stored in the cache; state holding only values its
+/// outputs hold too still is.
+#[test]
+fn shared_incremental_stores_no_state_showing_a_value_the_outputs_do_not() {
+    const SHOWN: &str = "environment-canary-in-the-library";
+    const HIDDEN: &str = "environment-canary-only-in-state";
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    std::fs::write(
+        project.path().join("src/lib.rs"),
+        "pub fn value() -> &'static str { env!(\"MBX_TEST_SHOWN\") }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("src/main.rs"),
+        "const UNUSED: &str = env!(\"MBX_TEST_HIDDEN\");\nfn main() { fixture::value(); }\n",
+    )
+    .unwrap();
+    let settings = [
+        SHARED[0],
+        SHARED[1],
+        ("MBX_TEST_SHOWN", SHOWN),
+        ("MBX_TEST_HIDDEN", HIDDEN),
+    ];
+    let seed = build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("seed.json"),
+        &settings,
+    )
+    .0;
+    let holds = |bytes: &[u8], value: &str| {
+        bytes
+            .windows(value.len())
+            .any(|window| window == value.as_bytes())
+    };
+
+    // The binary's own state does hold the value, so there was one to keep out.
+    let private = find_files(&store.path().join("incremental"), |path| {
+        file_name_is(path, |name| name == "query-cache.bin")
+    });
+    assert!(
+        private
+            .iter()
+            .any(|path| holds(&std::fs::read(path).unwrap(), HIDDEN)),
+        "{private:?}"
+    );
+    assert_eq!(
+        seed["shared_state_packed_units"].as_u64(),
+        Some(1),
+        "{seed}"
+    );
+    let packed = packed_state_objects(store.path());
+    assert_eq!(packed.len(), 1, "{packed:?}");
+    let state = zstd::stream::decode_all(std::fs::File::open(&packed[0]).unwrap()).unwrap();
+    assert!(holds(&state, SHOWN), "the library keeps its state");
+    assert!(!holds(&state, HIDDEN));
+}
+
 /// A result carrying state is keyed apart, so neither kind of build restores
 /// the other's results, and a build with the mode off keys its results as
 /// before.
