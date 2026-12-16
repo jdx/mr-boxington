@@ -883,9 +883,13 @@ fn build(project: &Path, store: &Path, report: &Path) -> serde_json::Value {
 }
 
 fn document(project: &Path, store: &Path, report: &Path) -> serde_json::Value {
+    document_with(project, store, report, &["doc", "--offline", "--no-deps"])
+}
+
+fn document_with(project: &Path, store: &Path, report: &Path, args: &[&str]) -> serde_json::Value {
     let output = mbx_command()
         .current_dir(project)
-        .args(["doc", "--offline", "--no-deps"])
+        .args(args)
         .env("MBX_CACHE_DIR", store)
         .env("MBX_STATS_REPORT", report)
         .env("MBX_GC_AUTO", "0")
@@ -1396,10 +1400,13 @@ fn documentation_the_cache_cannot_serve_is_still_finalized_from_parts() {
     .unwrap();
     std::os::unix::fs::symlink("README.md", project.path().join("LINKED.md")).unwrap();
 
-    let stats = document(
+    // With dependencies, so Cargo documents `base` before `above` looks for its
+    // pages. `--no-deps` leaves the two unordered.
+    let stats = document_with(
         project.path(),
         store.path(),
         &reports.path().join("doc.json"),
+        &["doc", "--offline"],
     );
 
     assert_eq!(stats["bypasses"]["rustdoc"], 2, "{stats}");
