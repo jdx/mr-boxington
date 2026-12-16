@@ -1776,6 +1776,24 @@ impl CacheAgent {
     /// earlier runs. Callers that need a receipt for this one run must not
     /// mistake that cumulative manifest for the work the run completed.
     pub async fn commit_task_actions(&self, run: &str) -> Result<Vec<ActionPrediction>> {
+        let task = self
+            .task_actions
+            .lock()
+            .unwrap()
+            .get(run)
+            .map(|state| state.manifest.clone());
+        let completed = self.commit_task_predictions(run).await?;
+        // Which compilers recorded the run's predictions, written only now
+        // that those predictions are committed.
+        if let Some(task) = task
+            && let Err(error) = self.recorded_compilers.commit(&task)
+        {
+            debug!("compiler record for {task} was not written: {error}");
+        }
+        Ok(completed)
+    }
+
+    async fn commit_task_predictions(&self, run: &str) -> Result<Vec<ActionPrediction>> {
         validate_task_identity(run)?;
         let mut state = {
             let mut runs = self.task_actions.lock().unwrap();
