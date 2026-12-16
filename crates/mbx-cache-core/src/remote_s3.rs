@@ -1026,8 +1026,8 @@ impl S3RemoteCache {
         // was stored, which may be long ago.
         let intact = match source {
             BlobSource::Bytes(bytes) => digest.matches_bytes(bytes)?,
-            BlobSource::File(file) => digest.matches_file(file.path())?,
-            BlobSource::Path(path) => digest.matches_file(path)?,
+            BlobSource::File(file) => matches_off_task(digest, file.path()).await?,
+            BlobSource::Path(path) => matches_off_task(digest, path).await?,
         };
         if !intact {
             bail!("the local copy of {} no longer matches it", digest.hash);
@@ -1215,6 +1215,15 @@ impl S3RemoteCache {
             existing: 0,
         }))
     }
+}
+
+/// Whether the file at `path` still holds what `digest` names.
+///
+/// Hashing a large output takes long enough to hold up the other transfers
+/// that share the caller's task, so it runs off it.
+async fn matches_off_task(digest: &CacheDigest, path: &Path) -> Result<bool> {
+    let (digest, path) = (digest.clone(), path.to_path_buf());
+    tokio::task::spawn_blocking(move || digest.matches_file(&path)).await?
 }
 
 /// A file as a streamed, unsigned request body, with its length.
