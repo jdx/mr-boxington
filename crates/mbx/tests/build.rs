@@ -1386,6 +1386,47 @@ fn documentation_arguments_in_a_response_file_are_cached_by_their_contents() {
     }
 }
 
+#[test]
+fn a_literal_at_value_in_a_response_file_survives_finalize() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let flags = tempfile::tempdir().unwrap();
+    let response_file = flags.path().join("flags");
+    write_project(project.path());
+    // A file whose name begins with `@`, which only a response file can name.
+    std::fs::write(project.path().join("@header.html"), "<meta name=\"at\">").unwrap();
+    std::fs::write(&response_file, "--html-in-header\n@header.html\n").unwrap();
+    let report = reports.path().join("doc.json");
+    let output = mbx_command()
+        .current_dir(project.path())
+        .args(["doc", "--offline", "--no-deps"])
+        .env("MBX_CACHE_DIR", store.path())
+        .env("MBX_STATS_REPORT", &report)
+        .env("MBX_GC_AUTO", "0")
+        .env(
+            "CARGO_ENCODED_RUSTDOCFLAGS",
+            format!("@{}", response_file.display()),
+        )
+        .env_remove("RUSTDOCFLAGS")
+        .env_remove("MBX_SOCKET")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .expect("mbx should run");
+
+    assert!(
+        output.status.success(),
+        "documentation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stats: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert!(stats["bypasses"].get("rustdoc").is_none(), "{stats}");
+    assert_eq!(count(&stats, "misses"), 1, "{stats}");
+}
+
 #[cfg(unix)]
 #[test]
 fn documentation_the_cache_cannot_serve_is_still_finalized_from_parts() {

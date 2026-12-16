@@ -190,7 +190,7 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
     // Rendering into the output reads `crates.js`, which `finalize` rewrites.
     let lock = match lookup {
         Some(_) => None,
-        None => lock_shared_output(&expanded),
+        None => lock_expanded_output(&expanded),
     };
     let output = command.output().wrap_err("failed to run rustdoc")?;
     // `finalize` takes this lock itself.
@@ -485,12 +485,17 @@ fn merge_lock(parts_root: &Path) -> std::io::Result<File> {
 /// serializes these runs among themselves. `None` means there is nothing to
 /// guard, or that the lock could not be taken; the run goes ahead either way.
 pub(crate) fn lock_shared_output(arguments: &[OsString]) -> Option<File> {
-    let arguments = RustcInvocation::expand_arguments(arguments).ok()?;
+    lock_expanded_output(&RustcInvocation::expand_arguments(arguments).ok()?)
+}
+
+/// [`lock_shared_output`] for arguments whose `@file`s are already read. One
+/// left beginning with `@` is a literal value, not another file to read.
+fn lock_expanded_output(arguments: &[OsString]) -> Option<File> {
     // Doctests write no documentation, and can run for a long time.
     if arguments.iter().any(|argument| argument == "--test") {
         return None;
     }
-    let output = std::path::absolute(output_directory(&arguments)?).ok()?;
+    let output = std::path::absolute(output_directory(arguments)?).ok()?;
     let lock = merge_lock(&parts_root(&output).ok()?).ok()?;
     lock.lock_shared().ok()?;
     Some(lock)
@@ -1157,14 +1162,29 @@ fn finalize(rustdoc: &OsStr, invocation: &Invocation) -> Result<()> {
         .filter(|path| path.is_dir())
         .collect::<Vec<_>>();
     parts.sort();
-    let mut command = Command::new(rustdoc);
-    command
-        .args(["-Zunstable-options", "--merge=finalize", "-o"])
-        .arg(&invocation.output);
-    prepare_command(&mut command);
-    command.args(finalize_arguments(&invocation.arguments));
+    let mut arguments: Vec<OsString> = vec![
+        "-Zunstable-options".into(),
+        "--merge=finalize".into(),
+        "-o".into(),
+        invocation.output.clone().into(),
+    ];
+    arguments.extend(finalize_arguments(&invocation.arguments));
     for part in parts {
-        command.arg("--include-parts-dir").arg(part);
+        arguments.extend(["--include-parts-dir".into(), part.into()]);
+    }
+    let mut command = Command::new(rustdoc);
+    prepare_command(&mut command);
+    // A value beginning with `@` came out of a response file, and would be read
+    // as another one from the command line.
+    let staging;
+    if arguments
+        .iter()
+        .any(|argument| argument.as_encoded_bytes().starts_with(b"@"))
+    {
+        staging = tempfile::tempdir()?;
+        command.arg(write_response_file(staging.path(), &arguments)?);
+    } else {
+        command.args(&arguments);
     }
     let status = command.status()?;
     drop(lock);
@@ -1556,6 +1576,19 @@ mod tests {
         for argument in ["one\ntwo", "one\r"] {
             assert!(write_response_file(directory.path(), &[argument.into()]).is_err());
         }
+    }
+
+    #[test]
+    fn a_literal_at_value_from_a_response_file_is_not_read_again() {
+        let target = tempfile::tempdir().unwrap();
+        let arguments = [
+            OsString::from("--html-in-header"),
+            "@no-such-file.html".into(),
+            "-o".into(),
+            target.path().join("doc").into(),
+        ];
+
+        assert!(lock_expanded_output(&arguments).is_some());
     }
 
     #[test]
