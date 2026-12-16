@@ -582,7 +582,15 @@ fn portable_file(file: &Path, mappings: &[(String, String)]) -> Result<String> {
     };
     for (root, key) in mappings {
         if let Ok(rest) = file.strip_prefix(root) {
-            return Ok(format!("{key}/{}", utf8(rest)?.replace('\\', "/")));
+            let rest = utf8(rest)?;
+            // A backslash separates components only on Windows. Elsewhere it
+            // is part of a name, and replacing it would name another file.
+            let rest = if cfg!(windows) {
+                rest.replace('\\', "/")
+            } else {
+                rest
+            };
+            return Ok(format!("{key}/{rest}"));
         }
     }
     utf8(file)
@@ -1182,6 +1190,17 @@ mod tests {
             html_emit_kinds("rustdoc 1.101.0-beta.6\nrelease: 1.101.0-beta.6\n"),
             "html-static-files,html-non-static-files"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_stays_part_of_a_file_name() {
+        let mappings = vec![("/out".to_owned(), "${out_dir}".to_owned())];
+
+        let portable = portable_file(Path::new("/out/a\\b.rs"), &mappings).unwrap();
+
+        assert_eq!(portable, "${out_dir}/a\\b.rs");
+        assert_eq!(denormalize(&portable, &mappings), "/out/a\\b.rs");
     }
 
     #[test]
