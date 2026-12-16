@@ -46,6 +46,20 @@ Cache executions of build scripts using Cargo's freshness inputs.
 
 This may also be set in workspace `.mbx.toml`; the environment variable wins.
 
+### `build_servers`
+
+- **Type:** `option<list<string>>`
+- **Optional:** true
+- **Set with:** `MBX_BUILD_SERVERS`
+
+Machines that compile for this one when all of its own slots are taken.
+
+Each entry is an SSH destination, as in `["buildbox", "me@10.0.0.2"]`. None by default. A compilation that would have to wait for a scheduler slot here is offered to each server in order, and runs on the first with a slot free there; otherwise it waits here as before. A build on a machine with free slots never uses a server.
+
+mbx runs `ssh <server> mbx build-server` and sends the files the compilation reads, each of them once. The server must accept this machine's SSH key without a prompt, have `mbx` on the `PATH` of an SSH command, have `bwrap` (bubblewrap) installed, run Linux on the same CPU architecture, and have the same Rust toolchain installed with rustup. This machine must run Linux too. A server that is unreachable, busy, or lacks the toolchain is skipped and the compilation runs here, so a server can never fail a build.
+
+Only library crates that Cargo downloaded, from a registry or a git repository, are sent: a project's dependencies, in any profile. The workspace's own crates, binaries, tests, proc macros, build scripts, and Clippy runs compile here. The scheduler must be enabled (`scheduler.enabled`).
+
 ### `bypass_log`
 
 - **Type:** `option<path>`
@@ -215,9 +229,22 @@ Over budget, mbx collects inactive incremental units least recently used first, 
 - **Default:** `1h`
 - **Set with:** `MBX_GC_INTERVAL`
 
-Minimum interval between automatic sweeps while the disks have room.
+Minimum interval between automatic sweeps while the disks have room and the cache has not grown past `gc.max_growth_size`.
 
-While a disk is short of `gc.min_free_size`, the interval is capped at five minutes, so sweeps can run that often even when this is longer.
+While a disk is short of `gc.min_free_size`, or has lost more than `gc.max_growth_size` of free space since the last collection, the interval is capped at five minutes, so sweeps can run that often even when this is longer.
+
+### `gc.max_growth_size`
+
+- **Type:** `option<string>`
+- **Optional:** true
+- **Default:** 10% of `gc.max_size`, at least 5 GiB
+- **Set with:** `MBX_GC_MAX_GROWTH_SIZE`
+
+Free space the disks that hold the cache directory and managed targets may lose after a collection before the next automatic sweep is brought forward, or `"none"`.
+
+Several builds at once can grow the cache far past its budgets inside one `gc.interval`. Each automatic sweep and each `mbx gc` records how much space those disks have free when it finishes. Once they have this much less, the wait for the next automatic sweep is capped at five minutes, the same as below `gc.min_free_size`, and a compilation that misses the cache can start it before its build ends. That sweep collects to the usual budgets and no further.
+
+The measure is free space, not the cache's own size: it counts managed targets, incremental state, and the action store alike, but also anything else written to those disks, and it misses growth that only refills space freed since the last collection. Outputs that share their bytes with the store by hard link or clone take no space and are not counted. `"none"` leaves sweeps to `gc.interval` and `gc.min_free_size`.
 
 ### `gc.max_size`
 

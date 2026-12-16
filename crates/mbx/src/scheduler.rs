@@ -268,6 +268,11 @@ const RELEASE_WATCH: Duration = POLL_INITIAL;
 /// Older requests one decision reads first; it reads twice as many each time
 /// they do not settle it.
 const QUEUE_READ: usize = 4;
+/// First delay before a queued request is offered to its spill target again.
+const SPILL_RETRY_INITIAL: Duration = Duration::from_millis(250);
+/// Longest delay between such offers. An offer costs a round trip to another
+/// machine, so a request that keeps being declined asks less and less often.
+const SPILL_RETRY_MAX: Duration = Duration::from_secs(2);
 /// How recently the stamp must have been touched to hold low priority back.
 const PRIORITY_WAIT_FRESHNESS: Duration = Duration::from_secs(2);
 /// How often one waiter refreshes that stamp, well inside its freshness.
@@ -557,6 +562,14 @@ impl Permit {
             command.env(SCHED_PERMIT_HELD_ENV, build);
         }
     }
+}
+
+/// Where a request that could also run elsewhere ended up.
+pub(crate) enum Admission<S> {
+    /// It runs here. `None` is the unscheduled case of [`Pool::admit`].
+    Local(Option<Permit>),
+    /// The caller's spill target took it, and it holds no local capacity.
+    Spilled(S),
 }
 
 impl Drop for Permit {
@@ -880,8 +893,24 @@ impl Pacing {
     /// wait longer than that. A request far back in a long queue attempts
     /// seconds apart, and what it has to keep saying meanwhile, that a
     /// normal-priority request is waiting, cannot wait for its next attempt.
-    fn wait(&mut self, outlook: Option<&Outlook>, waiting: &mut dyn FnMut()) -> Wake {
+    ///
+    /// `until` is when the caller has something else due, and the wait ends
+    /// then at the latest. A request that another machine could take is
+    /// offered there every `SPILL_RETRY_MAX` at most, however far back in
+    /// the queue it is and however long it would otherwise go without
+    /// attempting.
+    fn wait(
+        &mut self,
+        outlook: Option<&Outlook>,
+        until: Option<Instant>,
+        waiting: &mut dyn FnMut(),
+    ) -> Wake {
         use rand::RngExt as _;
+        let within = |timeout: Duration| {
+            until.map_or(timeout, |until| {
+                timeout.min(until.saturating_duration_since(Instant::now()))
+            })
+        };
         // The attempt between two waits was refused, or there would be no
         // second wait.
         self.refused = if self.released {
@@ -891,13 +920,13 @@ impl Pacing {
         };
         self.released = false;
         let Some(outlook) = outlook else {
-            std::thread::sleep(jittered(self.delay));
+            std::thread::sleep(within(jittered(self.delay)));
             self.delay = (self.delay * 2).min(POLL_MAX);
             return Wake::Timer;
         };
         if outlook.ahead < QUEUE_FRONT {
             let ahead = u32::try_from(outlook.ahead).unwrap_or(u32::MAX);
-            let timeout = jittered(self.delay.max(POLL_MAX.saturating_mul(ahead)));
+            let timeout = within(jittered(self.delay.max(POLL_MAX.saturating_mul(ahead))));
             // One release for each request in the way that the free capacity
             // did not already cover, and one for this request.
             let releases = if outlook.passes {
@@ -908,11 +937,11 @@ impl Pacing {
             return self.watch_leases(&outlook.leases, &outlook.held, releases, timeout);
         }
         let queued = u32::try_from(outlook.queued).unwrap_or(u32::MAX);
-        let timeout = jittered(
+        let timeout = within(jittered(
             POLL_QUEUED
                 .saturating_mul(queued)
                 .clamp(POLL_MAX, POLL_QUEUED_MAX),
-        );
+        ));
         // An attempt that counted `QUEUE_FRONT` requests in the way names
         // them, so this is every such wait.
         let (behind, nearer) = match outlook.blockers.split_last() {
@@ -2961,8 +2990,46 @@ impl Pool {
         Some(permit)
     }
 
+    /// [`Pool::admit`] for work that another machine could run instead.
+    ///
+    /// `spill` is asked only once the request would have to wait here: first
+    /// at that moment, then at growing intervals while it stays queued. It is
+    /// given how long the request has waited. Returning a value takes the
+    /// request out of the local queue, so the work it stands for must then run
+    /// without a permit from this pool. The request keeps its place in the
+    /// queue while `spill` is asked, which is why `spill` should answer
+    /// quickly and do the work itself only after this returns.
+    pub(crate) fn admit_or_spill<S>(
+        &self,
+        demand: &Demand,
+        spill: &mut dyn FnMut(Duration) -> Option<S>,
+    ) -> Admission<S> {
+        let held = std::env::var(SCHED_PERMIT_HELD_ENV).ok();
+        match self.admit_spilling(demand, held.as_deref(), Some(spill)) {
+            Admission::Local(Some(mut permit)) => {
+                if self.export_permit_marker {
+                    permit.held_for_build = self.build.as_ref().map(|(build, _)| build.clone());
+                }
+                Admission::Local(Some(permit))
+            }
+            other => other,
+        }
+    }
+
     /// `held` is the build an enclosing compiler says it holds a permit for.
     fn admit_unless_held(&self, demand: &Demand, held: Option<&str>) -> Option<Permit> {
+        match self.admit_spilling::<std::convert::Infallible>(demand, held, None) {
+            Admission::Local(permit) => permit,
+            Admission::Spilled(never) => match never {},
+        }
+    }
+
+    fn admit_spilling<S>(
+        &self,
+        demand: &Demand,
+        held: Option<&str>,
+        mut spill: Option<&mut dyn FnMut(Duration) -> Option<S>>,
+    ) -> Admission<S> {
         if let Some((build, _)) = &self.build
             && held == Some(build.as_str())
         {
@@ -2970,7 +3037,7 @@ impl Pool {
                 "an enclosing compiler already holds this build's permit; not asking for another ({})",
                 demand.name
             );
-            return None;
+            return Admission::Local(None);
         }
         let _phase = crate::phase_timing::phase("permit_wait");
         demand.observation.set(None);
@@ -2982,6 +3049,8 @@ impl Pool {
         let mut ledger_cache = None;
         let mut warned_of_reservation = false;
         let mut held_since: Option<Instant> = None;
+        let mut spill_delay = SPILL_RETRY_INITIAL;
+        let mut next_spill: Option<Instant> = None;
         loop {
             // Polls can run every 2 ms. Reuse the plan until history reloads;
             // its calibration features remain paired with the cached charge.
@@ -3011,12 +3080,28 @@ impl Pool {
                         wait_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
                         started: Instant::now(),
                     }));
-                    return Some(permit);
+                    return Admission::Local(Some(permit));
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if let Some(spill) = spill.as_mut()
+                        && next_spill.is_none_or(|at| Instant::now() >= at)
+                    {
+                        if let Some(spilled) = spill(started.elapsed()) {
+                            // Out of the queue before the work starts
+                            // elsewhere: a waiter that will never take a slot
+                            // here must not keep younger requests behind it.
+                            let mut events = Vec::new();
+                            self.dequeue(&mut state.queued, "spilled", &mut events);
+                            self.write_decisions(events);
+                            return Admission::Spilled(spilled);
+                        }
+                        next_spill = Some(Instant::now() + spill_delay);
+                        spill_delay = (spill_delay * 2).min(SPILL_RETRY_MAX);
+                    }
+                }
                 Err(error) => {
                     debug!("compiling without a machine-wide permit: {error:#}");
-                    return None;
+                    return Admission::Local(None);
                 }
             }
             self.keep_priority_wait_marked(&mut stamped);
@@ -3059,7 +3144,10 @@ impl Pool {
                     .spawn(move || crate::session::report_shim_warning(&warning));
                 warned_of_reservation = true;
             }
-            pacing.wait(state.outlook.as_ref(), &mut || {
+            // A request that is offered elsewhere comes back for its next
+            // offer, which a long queue would otherwise put off for as long
+            // as it keeps the request from attempting.
+            pacing.wait(state.outlook.as_ref(), next_spill, &mut || {
                 self.keep_priority_wait_marked(&mut stamped);
             });
         }
@@ -3251,7 +3339,7 @@ impl Pool {
                 ));
                 last_notice = Some(elapsed);
             }
-            pacing.wait(state.outlook.as_ref(), &mut || {
+            pacing.wait(state.outlook.as_ref(), None, &mut || {
                 self.keep_priority_wait_marked(&mut stamped);
             });
         }

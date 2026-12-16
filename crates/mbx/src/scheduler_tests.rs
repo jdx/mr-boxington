@@ -5789,6 +5789,55 @@ fn a_compiler_beneath_a_permit_holder_does_not_ask_for_a_second_permit() {
 }
 
 #[test]
+fn a_request_that_would_wait_is_offered_elsewhere_and_leaves_the_queue_when_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    // With room here nothing is offered.
+    let mut offers = 0;
+    let admission = pool.admit_or_spill(&Demand::new("first", false), &mut |_| {
+        offers += 1;
+        Some(())
+    });
+    let Admission::Local(Some(held)) = admission else {
+        panic!("a request with room must run locally");
+    };
+    assert_eq!(offers, 0);
+    // With the only slot held, the next request is offered at once, and one
+    // that is taken holds nothing here.
+    let admission = pool.admit_or_spill(&Demand::new("second", false), &mut |_| Some("taken"));
+    assert!(matches!(admission, Admission::Spilled("taken")));
+    drop(held);
+    // It left no place in the queue behind: the slot it did not take is free
+    // for the next request immediately.
+    let admission = pool.admit_or_spill(&Demand::new("third", false), &mut |_| Some(()));
+    assert!(matches!(admission, Admission::Local(Some(_))));
+}
+
+#[test]
+fn a_request_nobody_takes_waits_for_a_local_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.admit(&Demand::new("first", false)).unwrap();
+    // The slot is released once the request has been offered, and no
+    // sooner, so the offer cannot be missed on a slow machine. If it is
+    // never offered the slot is released anyway and the count below fails.
+    let (offered, seen) = std::sync::mpsc::channel();
+    let release = std::thread::spawn(move || {
+        let _ = seen.recv_timeout(Duration::from_secs(30));
+        drop(held);
+    });
+    let mut offers = 0;
+    let admission = pool.admit_or_spill(&Demand::new("second", false), &mut |_| {
+        offers += 1;
+        let _ = offered.send(());
+        None::<()>
+    });
+    release.join().unwrap();
+    assert!(matches!(admission, Admission::Local(Some(_))));
+    assert!(offers >= 1, "a waiting request must be offered");
+}
+
+#[test]
 fn eight_machine_cpus_allow_two_four_cpu_domains() {
     let directory = tempfile::tempdir().unwrap();
     let mut a = pool_at(directory.path(), 8, 0);
@@ -7336,7 +7385,7 @@ fn a_long_wait_keeps_saying_that_a_normal_request_waits() {
     let mut stamped = None;
     let mut said_waiting = 0;
     let mut pacing = Pacing::new();
-    let woke = pacing.wait(Some(&outlook), &mut || {
+    let woke = pacing.wait(Some(&outlook), None, &mut || {
         said_waiting += 1;
         pool.keep_priority_wait_marked(&mut stamped);
         if said_waiting == 2 {
@@ -7346,6 +7395,48 @@ fn a_long_wait_keeps_saying_that_a_normal_request_waits() {
     assert_eq!(woke, Wake::Nearer);
     assert_eq!(said_waiting, 2);
     assert!(stamp.exists());
+    drop(held);
+}
+
+#[test]
+fn a_long_wait_ends_when_the_request_is_due_to_be_offered_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 1, 0);
+    let held = pool.try_admit(1, None).unwrap().unwrap();
+    let mut entries: Vec<_> = (0..QUEUE_FRONT).map(|_| None).collect();
+    for entry in &mut entries {
+        assert!(pool.try_admit_queued(1, None, entry).unwrap().is_none());
+    }
+    let resources = record_resources(None, None, 1, pool.bytes_per_permit);
+    let mut state = AdmissionState::new(0);
+    assert!(
+        pool.try_admit_state(resources, 1, None, &mut state, None)
+            .unwrap()
+            .is_none()
+    );
+
+    // In a queue this long the request would go eight seconds or more
+    // without attempting, and say sixteen times or more that it waits.
+    // Its next offer to another machine is due long before that, and the
+    // wait is over by then: after the one look that fits, or none on a
+    // machine too busy to start one in time, with nothing it waits for
+    // having changed.
+    let mut outlook = state.outlook.take().unwrap();
+    assert_eq!(outlook.ahead, QUEUE_FRONT);
+    outlook.queued = 2048;
+    let due = Instant::now() + POLL_MAX;
+    let mut said_waiting = 0;
+    let mut pacing = Pacing::new();
+    let woke = pacing.wait(Some(&outlook), Some(due), &mut || said_waiting += 1);
+    assert_eq!(woke, Wake::Timer);
+    assert!(said_waiting <= 1, "it looked {said_waiting} times");
+    assert!(Instant::now() >= due, "the wait ended early");
+
+    // An offer that is already due leaves no wait at all.
+    let looked = said_waiting;
+    let woke = pacing.wait(Some(&outlook), Some(due), &mut || said_waiting += 1);
+    assert_eq!((woke, said_waiting), (Wake::Timer, looked));
+    drop(entries);
     drop(held);
 }
 
@@ -7386,7 +7477,7 @@ fn a_request_far_back_looks_again_when_a_nearer_one_leaves_out_of_turn() {
     let mut pacing = Pacing::new();
     let mut said_waiting = 0;
     assert_eq!(
-        pacing.wait(Some(&outlook), &mut || said_waiting += 1),
+        pacing.wait(Some(&outlook), None, &mut || said_waiting += 1),
         Wake::Nearer,
         "a request that had already left was not looked for"
     );

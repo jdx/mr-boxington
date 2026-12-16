@@ -360,6 +360,7 @@ fn the_first_run_notice_states_the_resolved_caps() {
         max_total_bytes: None,
         target_precedence: Default::default(),
         min_free: None,
+        max_growth_bytes: None,
     };
 
     let notice = first_run_notice(&config, &retention, false);
@@ -391,6 +392,7 @@ fn the_first_run_notice_omits_limits_that_are_off() {
         max_total_bytes: None,
         target_precedence: Default::default(),
         min_free: None,
+        max_growth_bytes: None,
     };
 
     let notice = first_run_notice(&config, &retention, false);
@@ -489,6 +491,7 @@ pub(super) fn managed_target_config(root: &Path) -> Config {
         compiler_warm: None,
         share_out_dir: false,
         restore_hardlink: true,
+        build_servers: Vec::new(),
         store_hardlink: None,
         share_workspace_root: false,
         build_script_execution: false,

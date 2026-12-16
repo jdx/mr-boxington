@@ -60,6 +60,7 @@ pub mod util;
 mod analyze;
 mod ar;
 mod build_script;
+mod build_server;
 // A program of its own, which the build script compiles for Windows. This
 // crate shares the format of what it appends to each installed launcher, and
 // runs its tests.

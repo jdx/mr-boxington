@@ -5,7 +5,7 @@ use super::shims::{ShimLease, first_in_path};
 use super::shims::{binary_identity, installation_identity};
 use super::shims::{is_shim_directory, mark_shim_directory};
 use super::*;
-use crate::config::SummaryStyle;
+use crate::config::{SummaryStyle, SweepTriggers};
 
 #[test]
 fn low_disk_session_settings_require_an_explicit_session_policy() {
@@ -16,11 +16,16 @@ fn low_disk_session_settings_require_an_explicit_session_policy() {
             .to_string_lossy()
             .into_owned()
     };
+    let triggers = SweepTriggers {
+        min_free: Some(crate::config::MinFree::Bytes(90)),
+        max_growth_bytes: Some(4096),
+    };
     assert_eq!(
-        session_gc_environment(&config, Some(crate::config::MinFree::Bytes(90))),
+        session_gc_environment(&config, triggers),
         vec![
             (GC_AUTO_ENV.to_string(), "1".to_string()),
             (GC_MIN_FREE_ENV.to_string(), "90".to_string()),
+            (GC_MAX_GROWTH_ENV.to_string(), "4096".to_string()),
             (GC_CACHE_DIR_ENV.to_string(), absolute(Path::new("/cache"))),
             (
                 GC_TARGET_ROOT_ENV.to_string(),
@@ -33,30 +38,58 @@ fn low_disk_session_settings_require_an_explicit_session_policy() {
         ]
     );
     assert_eq!(
-        low_disk_min_free_from_environment(None, Some("90")),
+        sweep_triggers_from_environment(None, Some("90"), Some("4096")),
         None,
         "a persistent wrapper has no session setting"
     );
     assert_eq!(
-        low_disk_min_free_from_environment(Some("0"), Some("90")),
+        sweep_triggers_from_environment(Some("0"), Some("90"), Some("4096")),
         None,
         "gc.auto=false is carried through the session"
     );
     assert_eq!(
-        low_disk_min_free_from_environment(Some("1"), None),
+        sweep_triggers_from_environment(Some("1"), None, None),
         None,
-        "a missing floor leaves the hook disabled"
+        "a missing floor and growth limit leave the hook disabled"
     );
     assert_eq!(
-        low_disk_min_free_from_environment(Some("1"), Some("share")),
-        Some(crate::config::MinFree::ShareOfDisk)
+        sweep_triggers_from_environment(Some("1"), Some(""), Some("")),
+        None,
+        "both settings off, as a session writes them"
     );
+    assert_eq!(
+        sweep_triggers_from_environment(Some("1"), Some("share"), Some("")),
+        Some(SweepTriggers {
+            min_free: Some(crate::config::MinFree::ShareOfDisk),
+            max_growth_bytes: None,
+        })
+    );
+    assert_eq!(
+        sweep_triggers_from_environment(Some("1"), Some(""), Some("4096")),
+        Some(SweepTriggers {
+            min_free: None,
+            max_growth_bytes: Some(4096),
+        }),
+        "the growth limit alone keeps the hook"
+    );
+    assert_eq!(
+        sweep_triggers_from_environment(Some("1"), Some("90"), Some("lots")),
+        Some(triggers_without_growth()),
+        "a malformed limit turns off only its own check"
+    );
+}
+
+fn triggers_without_growth() -> SweepTriggers {
+    SweepTriggers {
+        min_free: Some(crate::config::MinFree::Bytes(90)),
+        max_growth_bytes: None,
+    }
 }
 
 #[test]
 fn low_disk_session_cache_dir_is_absolute_for_shims() {
     let config = Config::for_test(Path::new("relative-cache"));
-    let environment = session_gc_environment(&config, None);
+    let environment = session_gc_environment(&config, SweepTriggers::default());
     let cache_dir = environment
         .iter()
         .find_map(|(name, value)| (name == GC_CACHE_DIR_ENV).then_some(value));
@@ -72,7 +105,7 @@ fn low_disk_session_cache_dir_is_absolute_for_shims() {
 fn low_disk_session_target_root_is_absolute_for_shims() {
     let mut config = Config::for_test(Path::new("cache"));
     config.target.root = PathBuf::from("relative-targets");
-    let environment = session_gc_environment(&config, None);
+    let environment = session_gc_environment(&config, SweepTriggers::default());
     let target_root = environment
         .iter()
         .find_map(|(name, value)| (name == GC_TARGET_ROOT_ENV).then_some(value));
@@ -247,6 +280,7 @@ fn test_config(cache_dir: &Path) -> Config {
         compiler_warm: None,
         share_out_dir: false,
         restore_hardlink: true,
+        build_servers: Vec::new(),
         store_hardlink: None,
         share_workspace_root: false,
         build_script_execution: false,
