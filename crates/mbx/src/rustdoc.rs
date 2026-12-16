@@ -10,7 +10,7 @@ use mbx_cache_core::{
     ActionPrediction, AgentRequest, AgentResponse, CacheDigest, CacheDirectory, CacheFileNode,
     RemoteActionResult, RustcMetadata, canonical_json,
 };
-use mbx_cache_rustc::RustcDepInfo;
+use mbx_cache_rustc::{RustcDepInfo, RustcInvocation};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -111,52 +111,90 @@ struct InstalledDocs {
 }
 
 pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCode> {
-    let invocation = Invocation::parse(arguments)?;
-    let action = Action::new(rustdoc, &invocation)?;
-    let lookup = action.invocation_digest()?;
-    // With nothing recorded, the lookup assumes rustdoc reads nothing beyond
-    // the inputs already known, which only matches a run that did just that.
-    let observed = find_prediction(&lookup).unwrap_or_default();
-    // A file the last run read may be gone, leaving nothing to look up.
-    if let Ok(action_bytes) = action.descriptor(&observed, |name| std::env::var_os(name)) {
-        let digest = CacheDigest::blake3(&action_bytes);
-        if let Some(cached) = restore(&digest, &action_bytes)? {
-            let started = Instant::now();
-            let installed = install_archive(&cached.archive, &invocation)?;
-            finalize(rustdoc, &invocation)?;
-            record_action_hit(
-                &digest,
-                mbx_cache_core::RestoreStats {
-                    duration_ns: duration_ns(started.elapsed()),
-                    output_files: installed.files,
-                    output_bytes: installed.bytes,
-                    copied_output_files: installed.files,
-                    copied_output_bytes: installed.bytes,
-                    ..Default::default()
-                },
-                &invocation.crate_name,
-            );
-            record_prediction(lookup, digest, &observed, &invocation.crate_name);
-            std::io::stdout().write_all(&cached.stdout)?;
-            std::io::stderr().write_all(&cached.stderr)?;
-            return Ok(ExitCode::SUCCESS);
+    // Cargo moves every argument, `-o` included, into an `@file` when the
+    // command line would be too long.
+    let expanded = RustcInvocation::expand_arguments(arguments)?;
+    let response_file = expanded != arguments;
+    let invocation = Invocation::parse(&expanded)?;
+    // A crate the cache cannot serve is still documented into its own parts.
+    // In rustdoc's default merge mode its entries in the shared files would
+    // last only until the next crate's `finalize` rewrote them from the parts.
+    let lookup = match look_up(rustdoc, &invocation) {
+        Ok(lookup) => Some(lookup),
+        Err(error) => {
+            session::record_rustdoc_bypass(&error);
+            None
         }
+    };
+    if let Some(Lookup {
+        key,
+        observed,
+        cached: Some((digest, cached)),
+        ..
+    }) = &lookup
+    {
+        let started = Instant::now();
+        let installed = install_archive(&cached.archive, &invocation)?;
+        finalize(rustdoc, &invocation)?;
+        record_action_hit(
+            digest,
+            mbx_cache_core::RestoreStats {
+                duration_ns: duration_ns(started.elapsed()),
+                output_files: installed.files,
+                output_bytes: installed.bytes,
+                copied_output_files: installed.files,
+                copied_output_bytes: installed.bytes,
+                ..Default::default()
+            },
+            &invocation.crate_name,
+        );
+        record_prediction(
+            key.clone(),
+            digest.clone(),
+            observed,
+            &invocation.crate_name,
+        );
+        std::io::stdout().write_all(&cached.stdout)?;
+        std::io::stderr().write_all(&cached.stderr)?;
+        return Ok(ExitCode::SUCCESS);
     }
 
     let generated = tempfile::tempdir()?;
-    let doc = generated.path().join("doc");
+    // Pages that will be stored are rendered apart, so only this crate's end up
+    // in the archive. The rest go straight into the output, where rustdoc finds
+    // its dependencies' pages and links to them.
+    let doc = if lookup.is_some() {
+        generated.path().join("doc")
+    } else {
+        invocation.output.clone()
+    };
     let parts = generated.path().join("parts");
     let dep_info = generated.path().join("rustdoc.d");
     std::fs::create_dir_all(&doc)?;
     std::fs::create_dir_all(&parts)?;
     let mut rewritten = invocation.rewritten(&doc, &parts);
-    rewritten.push(emit_argument(&action.rustdoc, &dep_info)?);
+    // Dep-info is only for keying what gets stored.
+    if let Some(lookup) = &lookup {
+        rewritten.push(emit_argument(&lookup.action.rustdoc, &dep_info)?);
+    }
     let started = Instant::now();
     let started_at = SystemTime::now();
     let mut command = Command::new(rustdoc);
-    command.args(&rewritten);
+    if response_file {
+        // The line that was too long for Cargo is too long for us as well.
+        command.arg(write_response_file(generated.path(), &rewritten)?);
+    } else {
+        command.args(&rewritten);
+    }
     prepare_command(&mut command);
+    // Rendering into the output reads `crates.js`, which `finalize` rewrites.
+    let lock = match lookup {
+        Some(_) => None,
+        None => lock_expanded_output(&expanded),
+    };
     let output = command.output().wrap_err("failed to run rustdoc")?;
+    // `finalize` takes this lock itself.
+    drop(lock);
     let duration = duration_ns(started.elapsed());
     session::check_disk_after_compile();
     std::io::stdout().write_all(&output.stdout)?;
@@ -165,7 +203,9 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
     // so a documentation build that fails is still a compilation the cache was
     // asked about and could not answer. Returning first left it out of the
     // session's accounting entirely.
-    session::record_compiler_invocation("miss", Some(&invocation.crate_name), duration);
+    if lookup.is_some() {
+        session::record_compiler_invocation("miss", Some(&invocation.crate_name), duration);
+    }
     if !output.status.success() {
         return Ok(ExitCode::from(
             u8::try_from(output.status.code().unwrap_or(1)).unwrap_or(1),
@@ -173,9 +213,21 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
     }
 
     let archive = generated.path().join("rustdoc.archive");
-    write_archive(&archive, &[(&doc, "doc"), (&parts, "parts")])?;
+    let mut roots = vec![(parts.as_path(), "parts")];
+    if lookup.is_some() {
+        roots.push((doc.as_path(), "doc"));
+    }
+    write_archive(&archive, &roots)?;
     install_archive(&archive, &invocation)?;
     finalize(rustdoc, &invocation)?;
+    let Some(Lookup {
+        action,
+        key: lookup_key,
+        ..
+    }) = lookup
+    else {
+        return Ok(ExitCode::SUCCESS);
+    };
     let keyed = action.observe(&dep_info).and_then(|observed| {
         let bytes = action.descriptor(&observed, |name| std::env::var_os(name))?;
         // After hashing, so a write between rustdoc's read and ours is seen.
@@ -203,7 +255,7 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
         &output.stdout,
         &output.stderr,
     ) {
-        Ok(()) => record_prediction(lookup, digest, &observed, &invocation.crate_name),
+        Ok(()) => record_prediction(lookup_key, digest, &observed, &invocation.crate_name),
         Err(error) if session::is_space_refusal(&error) => {
             session::report_unstored("documentation", &error);
         }
@@ -311,25 +363,14 @@ impl Invocation {
                 || arg.starts_with("--emit")
                 || arg.starts_with("--output-format")
                 || arg == "-Zunstable-options"
-        }) {
+        }) || arguments_utf8
+            .windows(2)
+            .any(|pair| pair[0] == "-Z" && pair[1] == "unstable-options")
+        {
             bail!("rustdoc invocation owns its execution or merge mode");
         }
-        let mut output = None;
-        let mut index = 0;
-        while index < arguments_utf8.len() {
-            let arg = &arguments_utf8[index];
-            if matches!(arg.as_str(), "-o" | "--out-dir" | "--output") {
-                index += 1;
-                output = arguments_utf8.get(index).map(PathBuf::from);
-            } else if let Some(value) = arg
-                .strip_prefix("--out-dir=")
-                .or_else(|| arg.strip_prefix("--output="))
-            {
-                output = Some(PathBuf::from(value));
-            }
-            index += 1;
-        }
-        let output = output.ok_or_else(|| eyre::eyre!("rustdoc has no output directory"))?;
+        let output = output_directory(arguments)
+            .ok_or_else(|| eyre::eyre!("rustdoc has no output directory"))?;
         let output = std::path::absolute(output)?;
         let crate_name = std::env::var("CARGO_CRATE_NAME")
             .or_else(|_| std::env::var("CARGO_PKG_NAME"))
@@ -375,12 +416,118 @@ impl Invocation {
     }
 
     fn parts_root(&self) -> Result<PathBuf> {
-        Ok(self
-            .output
-            .parent()
-            .ok_or_else(|| eyre::eyre!("rustdoc output has no parent"))?
-            .join(".mbx-rustdoc-parts"))
+        parts_root(&self.output)
     }
+}
+
+/// The `@file` argument holding `arguments`, one to a line as rustdoc reads it.
+fn write_response_file(directory: &Path, arguments: &[OsString]) -> Result<OsString> {
+    let mut contents = String::new();
+    for argument in arguments {
+        let argument = argument
+            .to_str()
+            .ok_or_else(|| eyre::eyre!("rustdoc argument is not UTF-8"))?;
+        // Reading splits on newlines, and drops a `\r` before one.
+        if argument.contains('\n') || argument.ends_with('\r') {
+            bail!("rustdoc argument with a line ending cannot go in a response file");
+        }
+        contents.push_str(argument);
+        contents.push('\n');
+    }
+    let path = directory.join("arguments");
+    std::fs::write(&path, contents)?;
+    let mut argument = OsString::from("@");
+    argument.push(path);
+    Ok(argument)
+}
+
+fn output_directory(arguments: &[OsString]) -> Option<PathBuf> {
+    let mut output = None;
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let Some(text) = argument.to_str() else {
+            continue;
+        };
+        if matches!(text, "-o" | "--out-dir" | "--output") {
+            output = arguments.next().map(PathBuf::from);
+        } else if let Some(value) = text
+            .strip_prefix("--out-dir=")
+            .or_else(|| text.strip_prefix("--output="))
+        {
+            output = Some(PathBuf::from(value));
+        }
+    }
+    output
+}
+
+fn parts_root(output: &Path) -> Result<PathBuf> {
+    Ok(output
+        .parent()
+        .ok_or_else(|| eyre::eyre!("rustdoc output has no parent"))?
+        .join(".mbx-rustdoc-parts"))
+}
+
+/// The lock guarding the shared files in the output beside `parts_root`.
+fn merge_lock(parts_root: &Path) -> std::io::Result<File> {
+    std::fs::create_dir_all(parts_root)?;
+    File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(parts_root.join("merge.lock"))
+}
+
+/// Holds `finalize` off while rustdoc runs exactly as Cargo asked.
+///
+/// Such a run reads and rewrites the shared files under rustdoc's own `.lock`,
+/// which `--merge=finalize` does not take, so the two could otherwise remove
+/// and write the search index at once. Shared, because rustdoc already
+/// serializes these runs among themselves. `None` means there is nothing to
+/// guard, or that the lock could not be taken; the run goes ahead either way.
+pub(crate) fn lock_shared_output(arguments: &[OsString]) -> Option<File> {
+    lock_expanded_output(&RustcInvocation::expand_arguments(arguments).ok()?)
+}
+
+/// [`lock_shared_output`] for arguments whose `@file`s are already read. One
+/// left beginning with `@` is a literal value, not another file to read.
+fn lock_expanded_output(arguments: &[OsString]) -> Option<File> {
+    // Doctests write no documentation, and can run for a long time.
+    if arguments.iter().any(|argument| argument == "--test") {
+        return None;
+    }
+    let output = std::path::absolute(output_directory(arguments)?).ok()?;
+    let lock = merge_lock(&parts_root(&output).ok()?).ok()?;
+    lock.lock_shared().ok()?;
+    Some(lock)
+}
+
+/// What the cache knows about an invocation it can key.
+struct Lookup {
+    action: Action,
+    /// Where the record of what rustdoc read is filed.
+    key: CacheDigest,
+    observed: Observed,
+    cached: Option<(CacheDigest, CachedDocs)>,
+}
+
+fn look_up(rustdoc: &OsStr, invocation: &Invocation) -> Result<Lookup> {
+    let action = Action::new(rustdoc, invocation)?;
+    let key = action.invocation_digest()?;
+    // With nothing recorded, the lookup assumes rustdoc reads nothing beyond
+    // the inputs already known, which only matches a run that did just that.
+    let observed = find_prediction(&key).unwrap_or_default();
+    let mut cached = None;
+    // A file the last run read may be gone, leaving nothing to look up.
+    if let Ok(action_bytes) = action.descriptor(&observed, |name| std::env::var_os(name)) {
+        let digest = CacheDigest::blake3(&action_bytes);
+        cached = restore(&digest, &action_bytes)?.map(|docs| (digest, docs));
+    }
+    Ok(Lookup {
+        action,
+        key,
+        observed,
+        cached,
+    })
 }
 
 impl Action {
@@ -708,19 +855,9 @@ fn collect_argument_inputs(
                 .get(index)
                 .and_then(|value| value.to_str())
                 .ok_or_else(|| eyre::eyre!("rustdoc --extern has no UTF-8 value"))?;
-            Some(
-                value
-                    .split_once('=')
-                    .map(|(_, path)| path)
-                    .ok_or_else(|| eyre::eyre!("rustdoc --extern has no artifact"))?,
-            )
+            extern_artifact(value)?
         } else if let Some(value) = text.strip_prefix("--extern=") {
-            Some(
-                value
-                    .split_once('=')
-                    .map(|(_, path)| path)
-                    .ok_or_else(|| eyre::eyre!("rustdoc --extern has no artifact"))?,
-            )
+            extern_artifact(value)?
         } else if PATH_FLAGS.contains(&text.as_ref()) {
             index += 1;
             Some(
@@ -747,6 +884,16 @@ fn collect_argument_inputs(
         index += 1;
     }
     Ok(())
+}
+
+fn extern_artifact(value: &str) -> Result<Option<&str>> {
+    match value.split_once('=') {
+        Some((_, path)) => Ok(Some(path)),
+        // Cargo names a proc-macro crate's `proc_macro` without a path. It
+        // comes from the sysroot, which the rustdoc version already keys.
+        None if value == "proc_macro" => Ok(None),
+        None => bail!("rustdoc --extern has no artifact"),
+    }
 }
 
 fn restore(action: &CacheDigest, action_bytes: &[u8]) -> Result<Option<CachedDocs>> {
@@ -1007,9 +1154,7 @@ fn read_u32(input: &mut File) -> Result<u32> {
 fn finalize(rustdoc: &OsStr, invocation: &Invocation) -> Result<()> {
     std::fs::create_dir_all(&invocation.output)?;
     let parts_root = invocation.parts_root()?;
-    std::fs::create_dir_all(&parts_root)?;
-    let lock_path = parts_root.join("merge.lock");
-    let mut lock = fslock::LockFile::open(&lock_path)?;
+    let lock = merge_lock(&parts_root)?;
     lock.lock()?;
     let mut parts = std::fs::read_dir(&parts_root)?
         .filter_map(Result::ok)
@@ -1017,17 +1162,32 @@ fn finalize(rustdoc: &OsStr, invocation: &Invocation) -> Result<()> {
         .filter(|path| path.is_dir())
         .collect::<Vec<_>>();
     parts.sort();
-    let mut command = Command::new(rustdoc);
-    command
-        .args(["-Zunstable-options", "--merge=finalize", "-o"])
-        .arg(&invocation.output);
-    prepare_command(&mut command);
-    command.args(finalize_arguments(&invocation.arguments));
+    let mut arguments: Vec<OsString> = vec![
+        "-Zunstable-options".into(),
+        "--merge=finalize".into(),
+        "-o".into(),
+        invocation.output.clone().into(),
+    ];
+    arguments.extend(finalize_arguments(&invocation.arguments));
     for part in parts {
-        command.arg("--include-parts-dir").arg(part);
+        arguments.extend(["--include-parts-dir".into(), part.into()]);
+    }
+    let mut command = Command::new(rustdoc);
+    prepare_command(&mut command);
+    // A value beginning with `@` came out of a response file, and would be read
+    // as another one from the command line.
+    let staging;
+    if arguments
+        .iter()
+        .any(|argument| argument.as_encoded_bytes().starts_with(b"@"))
+    {
+        staging = tempfile::tempdir()?;
+        command.arg(write_response_file(staging.path(), &arguments)?);
+    } else {
+        command.args(&arguments);
     }
     let status = command.status()?;
-    lock.unlock()?;
+    drop(lock);
     if !status.success() {
         bail!("rustdoc shared-output finalization failed");
     }
@@ -1351,6 +1511,96 @@ mod tests {
             std::fs::read(invocation.parts_root().unwrap().join("widget/lib.json")).unwrap(),
             b"parts"
         );
+    }
+
+    #[test]
+    fn unstable_options_in_either_spelling_are_left_to_rustdoc() {
+        for spelling in [&["-Zunstable-options"][..], &["-Z", "unstable-options"]] {
+            let arguments = spelling
+                .iter()
+                .chain(&["-o", "doc"])
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            let error = Invocation::parse(&arguments).err().unwrap();
+            assert!(error.to_string().contains("merge mode"), "{error}");
+        }
+    }
+
+    #[test]
+    fn only_the_sysroot_proc_macro_extern_needs_no_artifact() {
+        for arguments in [
+            vec!["--extern".into(), "proc_macro".into()],
+            vec!["--extern=proc_macro".into()],
+        ] {
+            let mut inputs = BTreeMap::new();
+            collect_argument_inputs(&arguments, &[], &mut inputs).unwrap();
+            assert!(inputs.is_empty());
+        }
+
+        let other = ["--extern".into(), "widget".into()];
+        assert!(collect_argument_inputs(&other, &[], &mut BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn a_transparent_run_holds_off_finalize() {
+        let target = tempfile::tempdir().unwrap();
+        let output = target.path().join("doc");
+        let arguments = [OsString::from("-o"), output.clone().into()];
+        let finalize = merge_lock(&parts_root(&output).unwrap()).unwrap();
+
+        let first = lock_shared_output(&arguments).unwrap();
+        let second = lock_shared_output(&arguments).unwrap();
+        assert!(finalize.try_lock().is_err());
+        drop((first, second));
+        finalize.try_lock().unwrap();
+    }
+
+    #[test]
+    fn an_output_named_in_a_response_file_holds_off_finalize() {
+        let target = tempfile::tempdir().unwrap();
+        let output = target.path().join("doc");
+        let response_file =
+            write_response_file(target.path(), &["-o".into(), output.clone().into()]).unwrap();
+        let finalize = merge_lock(&parts_root(&output).unwrap()).unwrap();
+
+        let run = lock_shared_output(&[response_file]).unwrap();
+        assert!(finalize.try_lock().is_err());
+        drop(run);
+        finalize.try_lock().unwrap();
+    }
+
+    #[test]
+    fn a_response_file_cannot_carry_an_argument_with_a_line_ending() {
+        let directory = tempfile::tempdir().unwrap();
+
+        for argument in ["one\ntwo", "one\r"] {
+            assert!(write_response_file(directory.path(), &[argument.into()]).is_err());
+        }
+    }
+
+    #[test]
+    fn a_literal_at_value_from_a_response_file_is_not_read_again() {
+        let target = tempfile::tempdir().unwrap();
+        let arguments = [
+            OsString::from("--html-in-header"),
+            "@no-such-file.html".into(),
+            "-o".into(),
+            target.path().join("doc").into(),
+        ];
+
+        assert!(lock_expanded_output(&arguments).is_some());
+    }
+
+    #[test]
+    fn doctests_do_not_hold_off_finalize() {
+        let target = tempfile::tempdir().unwrap();
+        let arguments = [
+            OsString::from("--test"),
+            "-o".into(),
+            target.path().join("doc").into(),
+        ];
+
+        assert!(lock_shared_output(&arguments).is_none());
     }
 
     #[test]

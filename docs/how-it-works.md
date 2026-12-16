@@ -156,6 +156,11 @@ with the crate's merge metadata. After restoring them, it runs rustdoc's
 inexpensive finalization step, so cached dependency documentation remains
 composable and the shared indexes do not depend on restore order.
 
+A crate that cannot be cached, such as one whose source tree contains a
+symbolic link, still writes its own per-crate metadata, so it stays in the shared
+indexes. Its pages are rendered straight into the output and are not stored. The exception is an invocation that picks its own merge or
+output mode: rustdoc runs exactly as Cargo asked, and finalization waits for it.
+
 ## Output restoration
 
 The cache agent verifies each local store object against its digest before

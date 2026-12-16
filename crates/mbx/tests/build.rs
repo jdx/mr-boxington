@@ -883,9 +883,13 @@ fn build(project: &Path, store: &Path, report: &Path) -> serde_json::Value {
 }
 
 fn document(project: &Path, store: &Path, report: &Path) -> serde_json::Value {
+    document_with(project, store, report, &["doc", "--offline", "--no-deps"])
+}
+
+fn document_with(project: &Path, store: &Path, report: &Path, args: &[&str]) -> serde_json::Value {
     let output = mbx_command()
         .current_dir(project)
-        .args(["doc", "--offline", "--no-deps"])
+        .args(args)
         .env("MBX_CACHE_DIR", store)
         .env("MBX_STATS_REPORT", report)
         .env("MBX_GC_AUTO", "0")
@@ -1273,6 +1277,197 @@ fn rustdoc_pages_restore_and_rebuild_the_shared_index() {
     let changed_page =
         std::fs::read_to_string(changed.path().join("target/doc/base/index.html")).unwrap();
     assert!(changed_page.contains("changed workspace documentation"));
+}
+
+#[test]
+fn proc_macro_documentation_is_cached_and_listed_in_the_shared_index() {
+    let store = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    for project in [first.path(), second.path()] {
+        write_dependent_project(project);
+        std::fs::write(
+            project.join("base/Cargo.toml"),
+            "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("base/src/lib.rs"), "//! A macro crate.\n").unwrap();
+        // Unrelated crates, so nothing is compiled and every count below is a
+        // documentation run.
+        std::fs::write(
+            project.join("above/Cargo.toml"),
+            "[package]\nname = \"above\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("above/src/lib.rs"), "pub fn value() {}\n").unwrap();
+        generate_lockfile(project);
+    }
+
+    let cold = document(
+        first.path(),
+        store.path(),
+        &reports.path().join("cold-doc.json"),
+    );
+    assert_eq!(count(&cold, "misses"), 2, "{cold}");
+    let warm = document(
+        second.path(),
+        store.path(),
+        &reports.path().join("warm-doc.json"),
+    );
+
+    assert_eq!(
+        count(&warm, "hits"),
+        2,
+        "both crates should restore: {warm}"
+    );
+    assert_eq!(count(&warm, "misses"), 0, "{warm}");
+    assert!(
+        warm["bypasses"].get("rustdoc").is_none(),
+        "a proc-macro crate should be cached: {warm}"
+    );
+    let index = std::fs::read_to_string(second.path().join("target/doc/crates.js")).unwrap();
+    assert!(
+        index.contains("base") && index.contains("above"),
+        "the finalized index should name both crates"
+    );
+}
+
+#[test]
+fn documentation_arguments_in_a_response_file_are_cached_by_their_contents() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    // Outside the project, so only the arguments can carry it into the key.
+    let flags = tempfile::tempdir().unwrap();
+    let response_file = flags.path().join("flags");
+    for name in ["first", "second"] {
+        std::fs::write(&response_file, format!("--cfg\n{name}\n")).unwrap();
+        // A project of its own, so Cargo has nothing it considers fresh.
+        let project = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        std::fs::write(
+            project.path().join("src/lib.rs"),
+            "#[cfg(first)]\npub fn first() {}\n#[cfg(second)]\npub fn second() {}\n",
+        )
+        .unwrap();
+        let report = reports.path().join(format!("{name}.json"));
+        let output = mbx_command()
+            .current_dir(project.path())
+            .args(["doc", "--offline", "--no-deps"])
+            .env("MBX_CACHE_DIR", store.path())
+            .env("MBX_STATS_REPORT", &report)
+            .env("MBX_GC_AUTO", "0")
+            // Encoded, so a space in the path cannot split the argument.
+            .env(
+                "CARGO_ENCODED_RUSTDOCFLAGS",
+                format!("@{}", response_file.display()),
+            )
+            .env_remove("RUSTDOCFLAGS")
+            .env_remove("MBX_SOCKET")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CARGO_TARGET_DIR")
+            .output()
+            .expect("mbx should run");
+        assert!(
+            output.status.success(),
+            "documentation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stats: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+        assert!(stats["bypasses"].get("rustdoc").is_none(), "{stats}");
+        let pages = std::fs::read_dir(project.path().join("target/doc"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.join(format!("fn.{name}.html")).is_file());
+        assert!(pages.is_some(), "the {name} function should be documented");
+    }
+}
+
+#[test]
+fn a_literal_at_value_in_a_response_file_survives_finalize() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let flags = tempfile::tempdir().unwrap();
+    let response_file = flags.path().join("flags");
+    write_project(project.path());
+    // A file whose name begins with `@`, which only a response file can name.
+    std::fs::write(project.path().join("@header.html"), "<meta name=\"at\">").unwrap();
+    std::fs::write(&response_file, "--html-in-header\n@header.html\n").unwrap();
+    let report = reports.path().join("doc.json");
+    let output = mbx_command()
+        .current_dir(project.path())
+        .args(["doc", "--offline", "--no-deps"])
+        .env("MBX_CACHE_DIR", store.path())
+        .env("MBX_STATS_REPORT", &report)
+        .env("MBX_GC_AUTO", "0")
+        .env(
+            "CARGO_ENCODED_RUSTDOCFLAGS",
+            format!("@{}", response_file.display()),
+        )
+        .env_remove("RUSTDOCFLAGS")
+        .env_remove("MBX_SOCKET")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .expect("mbx should run");
+
+    assert!(
+        output.status.success(),
+        "documentation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stats: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert!(stats["bypasses"].get("rustdoc").is_none(), "{stats}");
+    assert_eq!(count(&stats, "misses"), 1, "{stats}");
+}
+
+#[cfg(unix)]
+#[test]
+fn documentation_the_cache_cannot_serve_is_still_finalized_from_parts() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_dependent_project(project.path());
+    std::fs::write(
+        project.path().join("above/src/lib.rs"),
+        "//! See [base::value].\npub fn doubled() -> u32 { base::value() * 2 }\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("README.md", project.path().join("LINKED.md")).unwrap();
+
+    // With dependencies, so Cargo documents `base` before `above` looks for its
+    // pages. `--no-deps` leaves the two unordered.
+    let stats = document_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("doc.json"),
+        &["doc", "--offline"],
+    );
+
+    assert_eq!(stats["bypasses"]["rustdoc"], 2, "{stats}");
+    let page = std::fs::read_to_string(project.path().join("target/doc/above/index.html")).unwrap();
+    assert!(
+        page.contains("base/fn.value.html"),
+        "the dependency's pages should be linked to"
+    );
+    for name in ["base", "above"] {
+        let part = format!("target/.mbx-rustdoc-parts/{name}/{name}.json");
+        assert!(
+            project.path().join(&part).is_file(),
+            "{part} should be there for the next finalize"
+        );
+    }
+    let index = std::fs::read_to_string(project.path().join("target/doc/crates.js")).unwrap();
+    assert!(
+        index.contains("base") && index.contains("above"),
+        "the finalized index should name both crates"
+    );
 }
 
 #[cfg(unix)]
