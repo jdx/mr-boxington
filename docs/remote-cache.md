@@ -205,8 +205,9 @@ under `<prefix>/<namespace>/v1/`.
 Such a rule counts from an object's last write, and many results share one blob.
 So when a build publishes a result that names a blob already in the bucket, mbx
 writes the blob again if it is more than an hour old, which restarts its age.
-This costs a `HEAD` request for each blob the bucket already holds, and at most
-about one extra write per blob per hour. A bucket policy that requires
+This costs a `HEAD` request for each blob the bucket already holds, and usually
+no more than one extra write per blob per hour; builds that publish the same old
+blob at the same moment may each write it. A bucket policy that requires
 conditional writes refuses the rewrite, and the blob keeps its first age.
 
 Restoring a result writes nothing, so a result that builds only ever restore

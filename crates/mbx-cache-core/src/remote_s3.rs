@@ -63,8 +63,9 @@ const RENEWAL_RETRY: Duration = Duration::from_secs(30);
 /// write. A create-only write that finds the blob there does not move that
 /// time, so without a rewrite a blob shared by many builds would expire under
 /// results published long after it. Rewriting only old blobs bounds what a new
-/// result can outlive its blobs by, at one extra write per shared blob per hour
-/// across everyone using the bucket. Lifecycle rules count in days.
+/// result can outlive its blobs by, at about one extra write per shared blob per
+/// hour; builds that find the same old blob at once each write it. Lifecycle
+/// rules count in days.
 const BLOB_RENEWAL_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Whether conditional writes are required, refused, or tried and given up on.
