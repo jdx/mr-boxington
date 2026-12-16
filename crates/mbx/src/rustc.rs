@@ -930,6 +930,7 @@ fn compile_cached(
         }
     }
     let ran_remotely = remote.is_some();
+    let local_run = crate::scheduler::CompilerRun::start();
     let cpu_before = crate::scheduler::child_cpu_time();
     let (output, remote_cpu_ns) = match remote {
         Some((output, cpu_ns)) => (output, Some(cpu_ns)),
@@ -955,7 +956,7 @@ fn compile_cached(
             (output, None)
         }
     };
-    let compiler_wall = compiler_timer.elapsed();
+    let local_run = local_run.finish();
     // This process reaped rustc, and rustc reaped its linker, so the growth of
     // the children's total is the compiler process tree's. A build server
     // reports the same for the compiler it ran.
@@ -990,9 +991,14 @@ fn compile_cached(
         if let Some(permit) = &permit {
             permit.mark_held(&mut retry);
         }
+        let retry_run = crate::scheduler::CompilerRun::start();
         let retried = crate::phase_timing::measure("compiler", || {
             run_compiler(&mut retry, false, eligible, &[])
         });
+        let retry_run = retry_run.finish();
+        let granted_cpu = permit
+            .as_ref()
+            .and_then(crate::scheduler::Permit::granted_cpu);
         drop(permit);
         let final_output = match &retried {
             Ok(result) if result.status.success() || result.status.code().is_none() => result,
@@ -1001,6 +1007,10 @@ fn compile_cached(
             _ => &output,
         };
         crate::scheduler::record_compiler_memory(&demand, &final_output.status);
+        // Only the retry's own run is timed; the attempt it replaced failed.
+        if let Ok(retried) = &retried {
+            crate::scheduler::record_compiler_cpu(&demand, &retried.status, retry_run, granted_cpu);
+        }
         session::record_compiler_invocation_with_metadata(
             "bypass",
             Some(invocation.crate_name()),
@@ -1058,13 +1068,7 @@ fn compile_cached(
     // its own record; this process's children were only the connection.
     if !ran_remotely {
         crate::scheduler::record_compiler_memory(&demand, &output.status);
-        crate::scheduler::record_compiler_cpu(
-            &demand,
-            &output.status,
-            std::time::Duration::from_nanos(compiler_cpu_ns),
-            compiler_wall,
-            granted_cpu,
-        );
+        crate::scheduler::record_compiler_cpu(&demand, &output.status, local_run, granted_cpu);
     }
     let timing = CompileTiming {
         cpu_ns: compiler_cpu_ns,
@@ -1947,10 +1951,16 @@ fn compile_execution_only_build_script(
         &profile_arguments(arguments),
         working_dir,
     );
+    let run = crate::scheduler::CompilerRun::start();
     let output = run_compiler(&mut command, forwarded, false, &portable.mappings)
         .wrap_err("failed to execute rustc")?;
+    let run = run.finish();
+    let granted_cpu = permit
+        .as_ref()
+        .and_then(crate::scheduler::Permit::granted_cpu);
     drop(permit);
     crate::scheduler::record_compiler_memory(&demand, &output.status);
+    crate::scheduler::record_compiler_cpu(&demand, &output.status, run, granted_cpu);
     session::record_compiler_invocation_with_metadata(
         "bypass",
         Some(invocation.crate_name()),

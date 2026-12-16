@@ -65,10 +65,14 @@ every concurrent build has a jobserver of its own, so a large crate can keep
 several cores busy. A compile mode measured that way is charged for them the
 next time it compiles; the charge rises to a higher reading at once and falls
 by one core per lower one, so a cold compile's width survives the light
-incremental ones between them. Compiles shorter than two seconds, failed ones,
-and ones a [build server](/build-servers) ran are not measured. Without a
-memory budget, compiles stay at one core. Memory charges use predicted bytes
-from past measurements. A compile predicted to use 24 GiB on one core therefore
+incremental ones between them. Only the compiler's own run is measured, not a
+build server's attempt before it or the wait for a permit. Compiles shorter
+than two seconds, failed ones, ones a [build server](/build-servers) ran, and
+ones nested inside another compiler's permit are not measured, and Windows,
+which does not report the CPU time of finished child processes, measures none.
+Without a memory budget, CPU learning is off: other compiles stay at one core,
+while native links keep their two-core floor. Memory charges use predicted
+bytes from past measurements. A compile predicted to use 24 GiB on one core therefore
 leaves other cores available for work that fits the remaining memory.
 Each budget allows an oversize request when no running request consumes that
 resource: an oversize memory request still needs CPU room, and an oversize

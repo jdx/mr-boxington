@@ -2745,22 +2745,52 @@ pub(crate) fn record_compiler_memory(demand: &Demand, status: &ExitStatus) {
     pool.note_compilation(demand, status);
 }
 
+/// The CPU time and wall time of one compiler run on this machine, both
+/// measured from just before it starts, so that neither a build server's
+/// attempt nor the wait for a permit counts as time it ran.
+pub(crate) struct CompilerRun {
+    cpu_before: Option<Duration>,
+    started: Instant,
+}
+
+impl CompilerRun {
+    pub(crate) fn start() -> Self {
+        Self {
+            cpu_before: child_cpu_time(),
+            started: Instant::now(),
+        }
+    }
+
+    /// CPU time of the children reaped since the run started, and how long
+    /// it took. `None` where CPU time cannot be measured.
+    pub(crate) fn finish(&self) -> Option<(Duration, Duration)> {
+        let wall = self.started.elapsed();
+        let cpu = child_cpu_time()?.saturating_sub(self.cpu_before?);
+        Some((cpu, wall))
+    }
+}
+
 /// Record the cores a compiler that ran here kept busy, for its next
-/// admission. `granted` is what its permit was admitted for: a compile that
-/// was charged one core and measured using one has nothing to record, and
-/// skipping it keeps the ledger lock off the path of most compilations.
+/// admission. `granted` is what the compile's own permit was admitted for:
+/// one admitted for one core and measured using one has nothing to record,
+/// and skipping it keeps the ledger lock off the path of most compilations.
+/// A compile with no permit of its own records nothing: without a pool there
+/// is nowhere to record it, and one nested in another compiler's permit is
+/// counted by the process that holds it, which reaps it.
 pub(crate) fn record_compiler_cpu(
     demand: &Demand,
     status: &ExitStatus,
-    cpu: Duration,
-    wall: Duration,
+    run: Option<(Duration, Duration)>,
     granted: Option<u64>,
 ) {
+    let (Some((cpu, wall)), Some(granted)) = (run, granted) else {
+        return;
+    };
     if !status.success() || !demand.count_compile_samples || wall < MIN_COMPILER_CPU_SAMPLE {
         return;
     }
     let cores = average_cores(cpu, wall);
-    if cores <= 1 && granted.unwrap_or(1) <= 1 {
+    if cores <= 1 && granted <= 1 {
         return;
     }
     let (Some(pool), Some(key)) = (pool(), demand.cpu_key()) else {

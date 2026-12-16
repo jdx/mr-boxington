@@ -2383,18 +2383,24 @@ fn run_transparent_rustc(
         // lease lock is close-on-exec, so this process has to outlive the
         // compiler rather than become it.
         let compiler = crate::phase_timing::phase("compiler");
+        let run = crate::scheduler::CompilerRun::start();
         let waited = command.spawn().and_then(|mut child| {
             if let Some(action) = &mut action {
                 action.started();
             }
             child.wait()
         });
+        let run = run.finish();
         drop(compiler);
         match waited {
             Ok(status) => {
+                let granted_cpu = permit
+                    .as_ref()
+                    .and_then(crate::scheduler::Permit::granted_cpu);
                 drop(permit);
                 if let Some(demand) = &demand {
                     crate::scheduler::record_compiler_memory(demand, &status);
+                    crate::scheduler::record_compiler_cpu(demand, &status, run, granted_cpu);
                 }
                 if let Some(objects) = objects {
                     objects.remove_superseded(&status);
@@ -2435,6 +2441,8 @@ fn run_transparent_rustc(
         drop(compiler);
         match waited {
             Ok((exit_code, status)) => {
+                // Windows reports no CPU time of reaped children, so there is
+                // no core count to learn here.
                 drop(permit);
                 if let Some(demand) = &demand {
                     crate::scheduler::record_compiler_memory(demand, &status);
