@@ -51,6 +51,12 @@ the target directory outside `OUT_DIR` is not cached at all.
 Set `build_script_execution = false` or `MBX_BUILD_SCRIPT_EXECUTION=0` to turn
 off build-script caching while keeping Rust and C/C++ compilation caching.
 
+The action descriptor stored beside a result, in a shared cache too, holds a
+digest of each environment value, not the value. A short or guessable value can
+still be recovered from its digest by trying candidates. The script's outputs
+are stored as written, so a value that it prints or writes into `OUT_DIR` is in
+the cache.
+
 A script that emits neither kind of rerun directive uses Cargo's package-wide
 default. mbx hashes the package tree into the action key, excluding the target
 directory and version-control metadata. This content key is stricter than
