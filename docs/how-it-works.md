@@ -141,7 +141,15 @@ content validation. If an entry cannot be validated, mbx hashes the file again.
 
 Cargo invokes rustdoc through a separate shim. Each documentation action keys
 the rustdoc version and arguments, the package source tree, explicit compiler
-artifacts, and Cargo's compile-time environment. In mergeable-output mode,
+artifacts, and Cargo's package variables. Like the [rustc adapter](#prediction-and-dep-info),
+it adds only the other variables and files that rustdoc reports reading, such as
+`env!`, `option_env!`, and build-script output pulled in with `include!`. The
+stored action records these values as digests. A
+procedural macro that reads a variable with `std::env::var` without tracking it
+does not add it to the key, so changing only that variable can restore the
+earlier documentation.
+
+In mergeable-output mode,
 rustdoc separates deterministic per-crate pages from files, such as the search
 index, that combine every documented crate. mbx caches the per-crate pages
 with the crate's merge metadata. After restoring them, it runs rustdoc's
