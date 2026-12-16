@@ -7,17 +7,18 @@ use crate::session;
 use crate::util::duration_ns;
 use eyre::{Context as _, Result, bail};
 use mbx_cache_core::{
-    AgentRequest, AgentResponse, CacheDigest, CacheDirectory, CacheFileNode, RemoteActionResult,
-    RustcMetadata, canonical_json,
+    ActionPrediction, AgentRequest, AgentResponse, CacheDigest, CacheDirectory, CacheFileNode,
+    RemoteActionResult, RustcMetadata, canonical_json,
 };
-use serde::Serialize;
-use std::collections::BTreeMap;
+use mbx_cache_rustc::RustcDepInfo;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 const ARCHIVE_MAGIC: &[u8] = b"mbx-rustdoc-v1\0";
 const REMOVED_ENVIRONMENT: &[&str] = &[
@@ -40,50 +41,54 @@ const REMOVED_ENVIRONMENT: &[&str] = &[
     "RUSTC_BOOTSTRAP",
     "RUSTDOC",
 ];
-const HOST_ENVIRONMENT: &[&str] = &[
-    "_",
-    "CI",
-    "CARGO_HOME",
-    "CODEBUILD_BUILD_ID",
-    "COMSPEC",
-    "GITHUB_ACTIONS",
-    "HOME",
-    "HOSTNAME",
-    "NUMBER_OF_PROCESSORS",
-    "OLDPWD",
-    "PATH",
-    "PATHEXT",
-    "PWD",
-    "RUSTUP_HOME",
-    "SHLVL",
-    "SYSTEMROOT",
-    "TEMP",
-    "TMP",
-    "TMPDIR",
-    "USER",
-    "USERDOMAIN",
-    "USERNAME",
-    "USERPROFILE",
+/// Variables keyed for every documentation action, along with `CARGO_PKG_*`.
+///
+/// Cargo derives them from the package, so they agree between machines, and a
+/// procedural macro may read one with `std::env::var`, which dep-info does not
+/// record. Every other variable enters a key only when rustdoc reports reading
+/// it, which is what `env!`, `option_env!` and tracked procedural-macro reads
+/// do. The rustc adapter chooses its variables the same way.
+const KEYED_ENVIRONMENT: &[&str] = &[
+    "CARGO_BIN_NAME",
+    "CARGO_CRATE_NAME",
+    "CARGO_MANIFEST_DIR",
+    "CARGO_MANIFEST_PATH",
+    "DOCS_RS",
 ];
-const HOST_ENVIRONMENT_PREFIXES: &[&str] = &[
-    "ACTIONS_",
-    "BUILDKITE_",
-    "CIRCLE_",
-    "GITHUB_",
-    "JENKINS_",
-    "RUNNER_",
-    "TEAMCITY_",
-    "TF_BUILD",
-];
+const KEYED_ENVIRONMENT_PREFIX: &str = "CARGO_PKG_";
 
 #[derive(Serialize)]
-struct ActionDescriptor {
+struct ActionDescriptor<'a> {
     adapter: &'static str,
     version: u8,
+    rustdoc: &'a str,
+    arguments: &'a [String],
+    /// A digest of each variable's value, or null when it is unset.
+    environment: BTreeMap<String, Option<String>>,
+    inputs: &'a BTreeMap<String, CacheDigest>,
+    /// Files rustdoc reported reading that `inputs` does not already cover,
+    /// such as build-script output.
+    discovered: BTreeMap<String, CacheDigest>,
+}
+
+/// What rustdoc reported reading for one invocation, which the next lookup
+/// reads again. Holds names and paths only.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Observed {
+    environment: BTreeSet<String>,
+    files: BTreeSet<String>,
+}
+
+/// The parts of an action known before rustdoc runs.
+struct Action {
     rustdoc: String,
     arguments: Vec<String>,
-    environment: BTreeMap<String, String>,
+    mappings: Vec<(String, String)>,
+    /// The names of the set `CARGO_PKG_*` variables.
+    package_variables: Vec<String>,
+    file_mappings: Vec<(String, String)>,
     inputs: BTreeMap<String, CacheDigest>,
+    covered: BTreeSet<PathBuf>,
 }
 
 struct Invocation {
@@ -107,36 +112,52 @@ struct InstalledDocs {
 
 pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCode> {
     let invocation = Invocation::parse(arguments)?;
-    let action_bytes = action_descriptor(rustdoc, &invocation)?;
-    let action = CacheDigest::blake3(&action_bytes);
-    if let Some(cached) = restore(&action, &action_bytes)? {
-        let started = Instant::now();
-        let installed = install_archive(&cached.archive, &invocation)?;
-        finalize(rustdoc, &invocation)?;
-        record_action_hit(
-            &action,
-            mbx_cache_core::RestoreStats {
-                duration_ns: duration_ns(started.elapsed()),
-                output_files: installed.files,
-                output_bytes: installed.bytes,
-                copied_output_files: installed.files,
-                copied_output_bytes: installed.bytes,
-                ..Default::default()
-            },
-            &invocation.crate_name,
-        );
-        std::io::stdout().write_all(&cached.stdout)?;
-        std::io::stderr().write_all(&cached.stderr)?;
-        return Ok(ExitCode::SUCCESS);
+    let action = Action::new(rustdoc, &invocation)?;
+    let lookup = action.invocation_digest()?;
+    // With nothing recorded, the lookup assumes rustdoc reads nothing beyond
+    // the inputs already known, which only matches a run that did just that.
+    let observed = find_prediction(&lookup).unwrap_or_default();
+    // A file the last run read may be gone, leaving nothing to look up.
+    if let Ok(action_bytes) = action.descriptor(&observed, |name| std::env::var_os(name)) {
+        let digest = CacheDigest::blake3(&action_bytes);
+        if let Some(cached) = restore(&digest, &action_bytes)? {
+            let started = Instant::now();
+            let installed = install_archive(&cached.archive, &invocation)?;
+            finalize(rustdoc, &invocation)?;
+            record_action_hit(
+                &digest,
+                mbx_cache_core::RestoreStats {
+                    duration_ns: duration_ns(started.elapsed()),
+                    output_files: installed.files,
+                    output_bytes: installed.bytes,
+                    copied_output_files: installed.files,
+                    copied_output_bytes: installed.bytes,
+                    ..Default::default()
+                },
+                &invocation.crate_name,
+            );
+            record_prediction(lookup, digest, &observed, &invocation.crate_name);
+            std::io::stdout().write_all(&cached.stdout)?;
+            std::io::stderr().write_all(&cached.stderr)?;
+            return Ok(ExitCode::SUCCESS);
+        }
     }
 
     let generated = tempfile::tempdir()?;
     let doc = generated.path().join("doc");
     let parts = generated.path().join("parts");
+    let dep_info = generated.path().join("rustdoc.d");
     std::fs::create_dir_all(&doc)?;
     std::fs::create_dir_all(&parts)?;
-    let rewritten = invocation.rewritten(&doc, &parts);
+    let mut emit = OsString::from(format!(
+        "--emit={},dep-info=",
+        html_emit_kinds(&action.rustdoc)
+    ));
+    emit.push(&dep_info);
+    let mut rewritten = invocation.rewritten(&doc, &parts);
+    rewritten.push(emit);
     let started = Instant::now();
+    let started_at = SystemTime::now();
     let mut command = Command::new(rustdoc);
     command.args(&rewritten);
     prepare_command(&mut command);
@@ -160,22 +181,104 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
     write_archive(&archive, &[(&doc, "doc"), (&parts, "parts")])?;
     install_archive(&archive, &invocation)?;
     finalize(rustdoc, &invocation)?;
+    let keyed = action.observe(&dep_info, started_at).and_then(|observed| {
+        let bytes = action.descriptor(&observed, |name| std::env::var_os(name))?;
+        Ok((observed, bytes))
+    });
+    let (observed, action_bytes) = match keyed {
+        Ok(keyed) => keyed,
+        Err(error) => {
+            session::report_shim_warning(&format!(
+                "documentation for {} was not stored: {error:#}",
+                invocation.crate_name
+            ));
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
+    let digest = CacheDigest::blake3(&action_bytes);
     // Documentation that was written but not stored is still written: only a
     // store keeping its free-space reserve gets here without running rustdoc
     // a second time, because the agent has already warned about it.
-    if let Err(error) = publish(
-        &action,
+    match publish(
+        &digest,
         &action_bytes,
         &archive,
         &output.stdout,
         &output.stderr,
     ) {
-        if !session::is_space_refusal(&error) {
-            return Err(error);
+        Ok(()) => record_prediction(lookup, digest, &observed, &invocation.crate_name),
+        Err(error) if session::is_space_refusal(&error) => {
+            session::report_unstored("documentation", &error);
         }
-        session::report_unstored("documentation", &error);
+        Err(error) => return Err(error),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The names this rustdoc gives the HTML outputs it emits by default, which
+/// have to be asked for once `--emit` is passed at all.
+///
+/// Rust 1.96 renamed them and 1.99 dropped the old names. The releases between
+/// accept both, so the older names serve everything before 1.99.
+fn html_emit_kinds(identity: &str) -> &'static str {
+    let minor = identity
+        .lines()
+        .find_map(|line| line.strip_prefix("release: 1."))
+        .and_then(|release| release.split('.').next()?.parse::<u32>().ok());
+    if minor.is_some_and(|minor| minor < 99) {
+        "toolchain-shared-resources,invocation-specific"
+    } else {
+        "html-static-files,html-non-static-files"
+    }
+}
+
+fn find_prediction(invocation: &CacheDigest) -> Option<Observed> {
+    let response = session::request_agent(&[AgentRequest::FindActionPrediction {
+        task: crate::rustc::prediction_task(invocation),
+        invocation: invocation.clone(),
+    }])
+    .ok()?
+    .into_iter()
+    .next()?;
+    let AgentResponse::ActionPrediction {
+        prediction: Some(prediction),
+    } = response
+    else {
+        return None;
+    };
+    (prediction.adapter == "rustdoc")
+        .then(|| serde_json::from_str(&prediction.payload).ok())
+        .flatten()
+}
+
+/// Best-effort: losing this costs a later build a miss, never a wrong hit.
+fn record_prediction(
+    invocation: CacheDigest,
+    action: CacheDigest,
+    observed: &Observed,
+    crate_name: &str,
+) {
+    let result = (|| {
+        let responses = session::request_agent(&[AgentRequest::RecordActionPrediction {
+            task: crate::rustc::prediction_task(&invocation),
+            prediction: ActionPrediction {
+                invocation,
+                action,
+                adapter: "rustdoc".into(),
+                payload: serde_json::to_string(observed)?,
+            },
+        }])?;
+        match responses.into_iter().next() {
+            Some(AgentResponse::ActionPredictionRecorded) => Ok(()),
+            Some(AgentResponse::Error { message }) => bail!(message),
+            _ => bail!("cache agent returned an unexpected prediction response"),
+        }
+    })();
+    if let Err(error) = result {
+        session::report_shim_warning(&format!(
+            "action prediction for {crate_name} was not recorded: {error:#}"
+        ));
+    }
 }
 
 impl Invocation {
@@ -269,62 +372,168 @@ impl Invocation {
     }
 }
 
-fn action_descriptor(rustdoc: &OsStr, invocation: &Invocation) -> Result<Vec<u8>> {
-    let rustdoc = resolve_executable(rustdoc)?;
-    let identity = Command::new(&rustdoc).arg("-Vv").output()?;
-    if !identity.status.success() {
-        bail!("rustdoc identity query failed");
+impl Action {
+    fn new(rustdoc: &OsStr, invocation: &Invocation) -> Result<Self> {
+        let rustdoc = resolve_executable(rustdoc)?;
+        let identity = Command::new(&rustdoc).arg("-Vv").output()?;
+        if !identity.status.success() {
+            bail!("rustdoc identity query failed");
+        }
+        let mappings = path_mappings(invocation);
+        let arguments = invocation
+            .arguments
+            .iter()
+            .map(|arg| normalize(&arg.to_string_lossy(), &mappings))
+            .collect();
+        let mut inputs = BTreeMap::new();
+        let mut covered = BTreeSet::new();
+        let target = std::env::var_os(session::TARGET_DIR_ENV).map(PathBuf::from);
+        let workspace = std::env::var_os(session::WORKSPACE_ROOT_ENV).map(PathBuf::from);
+        let (input_root, portable_root) = workspace
+            .as_deref()
+            .filter(|workspace| invocation.manifest.starts_with(workspace))
+            .map_or((invocation.manifest.as_path(), "${package}"), |workspace| {
+                (workspace, "${workspace}")
+            });
+        collect_tree(
+            input_root,
+            input_root,
+            portable_root,
+            target.as_deref(),
+            &mut inputs,
+            &mut covered,
+        )?;
+        collect_argument_inputs(&invocation.arguments, &mappings, &mut inputs)?;
+        Ok(Self {
+            rustdoc: String::from_utf8(identity.stdout)?,
+            arguments,
+            file_mappings: file_mappings(&mappings, std::env::var_os("OUT_DIR").map(PathBuf::from)),
+            mappings,
+            package_variables: std::env::vars_os()
+                .filter_map(|(name, _)| name.into_string().ok())
+                .filter(|name| name.starts_with(KEYED_ENVIRONMENT_PREFIX))
+                .collect(),
+            inputs,
+            covered,
+        })
     }
-    let mappings = path_mappings(invocation);
-    let arguments = invocation
-        .arguments
-        .iter()
-        .map(|arg| normalize(&arg.to_string_lossy(), &mappings))
-        .collect();
-    let environment = action_environment(std::env::vars(), &mappings);
-    let mut inputs = BTreeMap::new();
-    let target = std::env::var_os(session::TARGET_DIR_ENV).map(PathBuf::from);
-    let workspace = std::env::var_os(session::WORKSPACE_ROOT_ENV).map(PathBuf::from);
-    let (input_root, portable_root) = workspace
-        .as_deref()
-        .filter(|workspace| invocation.manifest.starts_with(workspace))
-        .map_or((invocation.manifest.as_path(), "${package}"), |workspace| {
-            (workspace, "${workspace}")
-        });
-    collect_tree(
-        input_root,
-        input_root,
-        portable_root,
-        target.as_deref(),
-        &mut inputs,
-    )?;
-    collect_argument_inputs(&invocation.arguments, &mappings, &mut inputs)?;
-    canonical_json(&ActionDescriptor {
-        adapter: "rustdoc",
-        version: 1,
-        rustdoc: String::from_utf8(identity.stdout)?,
-        arguments,
-        environment,
-        inputs,
-    })
+
+    /// Where the record of what rustdoc read is filed. It leaves out source
+    /// contents and variable values, so an edit finds the previous record.
+    fn invocation_digest(&self) -> Result<CacheDigest> {
+        Ok(CacheDigest::blake3(&canonical_json(&(
+            "rustdoc",
+            &self.rustdoc,
+            &self.arguments,
+        ))?))
+    }
+
+    fn descriptor(
+        &self,
+        observed: &Observed,
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Vec<u8>> {
+        let keyed = KEYED_ENVIRONMENT
+            .iter()
+            .filter(|name| lookup(name).is_some())
+            .map(|name| (*name).to_owned());
+        let names = self
+            .package_variables
+            .iter()
+            .cloned()
+            .chain(keyed)
+            .chain(observed.environment.iter().cloned());
+        let environment = action_environment(names, &self.mappings, &lookup);
+        let discovered = observed
+            .files
+            .iter()
+            .map(|file| {
+                let path = denormalize(file, &self.file_mappings);
+                Ok((file.clone(), CacheDigest::blake3_file(Path::new(&path))?))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        canonical_json(&ActionDescriptor {
+            adapter: "rustdoc",
+            version: 2,
+            rustdoc: &self.rustdoc,
+            arguments: &self.arguments,
+            environment,
+            inputs: &self.inputs,
+            discovered,
+        })
+    }
+
+    /// Read back what the run that just finished reported reading.
+    fn observe(&self, dep_info: &Path, started_at: SystemTime) -> Result<Observed> {
+        let dep_info = RustcDepInfo::read(dep_info)?;
+        let mut files = BTreeSet::new();
+        for file in dep_info.files {
+            let file = std::path::absolute(file)?;
+            if self.covered.contains(&file) {
+                continue;
+            }
+            if std::fs::metadata(&file)?.modified()? > started_at {
+                bail!("{} changed while rustdoc was running", file.display());
+            }
+            let file = file
+                .to_str()
+                .ok_or_else(|| eyre::eyre!("rustdoc input path is not UTF-8"))?;
+            files.insert(normalize(file, &self.file_mappings));
+        }
+        Ok(Observed {
+            environment: dep_info.environment.into_keys().collect(),
+            files,
+        })
+    }
 }
 
+/// The digest of the value rustdoc sees for each named variable.
 fn action_environment(
-    environment: impl IntoIterator<Item = (String, String)>,
+    names: impl IntoIterator<Item = String>,
     mappings: &[(String, String)],
-) -> BTreeMap<String, String> {
-    environment
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> BTreeMap<String, Option<String>> {
+    names
         .into_iter()
-        .filter(|(name, _)| {
-            !name.starts_with("MBX_")
-                && !REMOVED_ENVIRONMENT.contains(&name.as_str())
-                && !HOST_ENVIRONMENT.contains(&name.as_str())
-                && !HOST_ENVIRONMENT_PREFIXES
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
+        .map(|name| {
+            // What `prepare_command` does to the child's environment.
+            let value = if name == "RUSTC_BOOTSTRAP" {
+                Some("1".into())
+            } else if name.starts_with("MBX_") || REMOVED_ENVIRONMENT.contains(&name.as_str()) {
+                None
+            } else {
+                lookup(&name)
+            };
+            let digest = value.map(|value| match value.to_str() {
+                Some(value) => CacheDigest::blake3(normalize(value, mappings).as_bytes()).hash,
+                None => CacheDigest::blake3(value.as_encoded_bytes()).hash,
+            });
+            (name, digest)
         })
-        .map(|(name, value)| (name, normalize(&value, mappings)))
         .collect()
+}
+
+/// Mappings for the files rustdoc read. `OUT_DIR` gets its own placeholder so
+/// a later lookup reads this build's generated files, even where no target
+/// directory is known to map it.
+fn file_mappings(mappings: &[(String, String)], out_dir: Option<PathBuf>) -> Vec<(String, String)> {
+    let mut mappings = mappings.to_vec();
+    if let Some(out_dir) = out_dir {
+        mappings.push((out_dir.to_string_lossy().into_owned(), "${out_dir}".into()));
+        mappings.sort_by_key(|root| std::cmp::Reverse(root.0.len()));
+    }
+    mappings
+}
+
+fn denormalize(value: &str, mappings: &[(String, String)]) -> String {
+    mappings
+        .iter()
+        .find_map(|(root, key)| {
+            value
+                .strip_prefix(key.as_str())
+                .map(|rest| format!("{root}{rest}"))
+        })
+        .unwrap_or_else(|| value.to_owned())
 }
 
 fn path_mappings(invocation: &Invocation) -> Vec<(String, String)> {
@@ -362,6 +571,7 @@ fn collect_tree(
     portable_root: &str,
     excluded: Option<&Path>,
     inputs: &mut BTreeMap<String, CacheDigest>,
+    covered: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
@@ -384,7 +594,7 @@ fn collect_tree(
         }
         if path.is_dir() {
             if name != ".git" {
-                collect_tree(root, &path, portable_root, excluded, inputs)?;
+                collect_tree(root, &path, portable_root, excluded, inputs, covered)?;
             }
         } else if path.is_file() {
             let relative = path.strip_prefix(root)?;
@@ -392,6 +602,7 @@ fn collect_tree(
                 format!("{portable_root}/{}", relative.to_string_lossy()),
                 CacheDigest::blake3_file(&path)?,
             );
+            covered.insert(path);
         }
     }
     // `root` is used to establish the portable spelling above; keeping this
@@ -810,22 +1021,123 @@ fn finalize_arguments(arguments: &[OsString]) -> Vec<OsString> {
 mod tests {
     use super::*;
 
+    fn test_action(mappings: Vec<(String, String)>) -> Action {
+        Action {
+            rustdoc: "rustdoc 1.0.0".into(),
+            arguments: Vec::new(),
+            file_mappings: file_mappings(&mappings, None),
+            mappings,
+            package_variables: Vec::new(),
+            inputs: BTreeMap::new(),
+            covered: BTreeSet::new(),
+        }
+    }
+
+    fn descriptor(observed: &Observed, environment: &[(&str, &str)]) -> String {
+        let bytes = test_action(Vec::new())
+            .descriptor(observed, |name| {
+                environment
+                    .iter()
+                    .find(|(candidate, _)| *candidate == name)
+                    .map(|(_, value)| OsString::from(value))
+            })
+            .unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
     #[test]
-    fn action_environment_omits_host_identity_but_keeps_compile_inputs() {
-        let environment = action_environment(
-            [
-                ("GITHUB_RUN_ID".into(), "123".into()),
-                ("HOME".into(), "/home/one".into()),
-                ("CARGO_PKG_VERSION".into(), "1.2.3".into()),
-                ("DOCS_RS".into(), "1".into()),
+    fn descriptor_leaves_out_variables_rustdoc_did_not_read() {
+        let observed = Observed {
+            environment: ["USER_VAR".into()].into(),
+            files: BTreeSet::new(),
+        };
+        let quiet = descriptor(&observed, &[("USER_VAR", "read-value")]);
+        let noisy = descriptor(
+            &observed,
+            &[
+                ("USER_VAR", "read-value"),
+                ("UNRELATED_VARIABLE", "unrelated-value"),
+                ("CMAKE", "/home/one/.cache/mbx/shims/cmake"),
+                ("HOST_CC", "/home/one/.cache/mbx/shims/cc"),
+                ("GITHUB_RUN_ID", "123"),
             ],
-            &[],
         );
 
-        assert!(!environment.contains_key("GITHUB_RUN_ID"));
-        assert!(!environment.contains_key("HOME"));
-        assert_eq!(environment.get("CARGO_PKG_VERSION").unwrap(), "1.2.3");
-        assert_eq!(environment.get("DOCS_RS").unwrap(), "1");
+        assert_eq!(quiet, noisy);
+        assert!(!noisy.contains("UNRELATED_VARIABLE"));
+        assert!(!noisy.contains("unrelated-value"));
+    }
+
+    #[test]
+    fn descriptor_keys_read_variables_by_digest() {
+        let observed = Observed {
+            environment: ["READ_VARIABLE".into()].into(),
+            files: BTreeSet::new(),
+        };
+        let one = descriptor(&observed, &[("READ_VARIABLE", "first-value")]);
+        let two = descriptor(&observed, &[("READ_VARIABLE", "second-value")]);
+        let unset = descriptor(&observed, &[]);
+
+        assert!(one.contains("READ_VARIABLE"));
+        assert!(!one.contains("first-value"));
+        assert_ne!(one, two);
+        assert_ne!(one, unset);
+    }
+
+    #[test]
+    fn action_environment_reports_what_the_rustdoc_child_sees() {
+        let environment = action_environment(
+            [
+                "MBX_SOCKET".into(),
+                "RUSTDOC".into(),
+                "RUSTC_BOOTSTRAP".into(),
+                "OUT_DIR".into(),
+            ],
+            &[("/one".into(), "${target}".into())],
+            |name| (name == "OUT_DIR").then(|| "/one/out".into()),
+        );
+
+        assert_eq!(environment["MBX_SOCKET"], None);
+        assert_eq!(environment["RUSTDOC"], None);
+        assert_eq!(
+            environment["RUSTC_BOOTSTRAP"],
+            Some(CacheDigest::blake3(b"1").hash)
+        );
+        assert_eq!(
+            environment["OUT_DIR"],
+            Some(CacheDigest::blake3(b"${target}/out").hash)
+        );
+    }
+
+    #[test]
+    fn html_emit_names_follow_the_rustdoc_release() {
+        assert_eq!(
+            html_emit_kinds("rustdoc 1.95.0\nrelease: 1.95.0\n"),
+            "toolchain-shared-resources,invocation-specific"
+        );
+        assert_eq!(
+            html_emit_kinds("rustdoc 1.101.0-beta.6\nrelease: 1.101.0-beta.6\n"),
+            "html-static-files,html-non-static-files"
+        );
+    }
+
+    #[test]
+    fn discovered_files_are_read_from_this_builds_out_dir() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join("generated.rs"), "one").unwrap();
+        std::fs::write(second.path().join("generated.rs"), "two").unwrap();
+        let observed = Observed {
+            environment: BTreeSet::new(),
+            files: ["${out_dir}/generated.rs".into()].into(),
+        };
+        let key = |out_dir: &Path| {
+            let mut action = test_action(Vec::new());
+            action.file_mappings = file_mappings(&[], Some(out_dir.into()));
+            action.descriptor(&observed, |_| None).unwrap()
+        };
+
+        assert_ne!(key(first.path()), key(second.path()));
     }
 
     #[cfg(unix)]
@@ -843,6 +1155,7 @@ mod tests {
             "${package}",
             Some(managed.path()),
             &mut inputs,
+            &mut BTreeSet::new(),
         )
         .unwrap();
 

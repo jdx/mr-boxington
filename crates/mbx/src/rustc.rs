@@ -4269,7 +4269,7 @@ fn warn_prediction_not_recorded(crate_name: &str, error: &eyre::Report) {
 
 /// Select the session run, or a bounded persistent-manifest shard when this
 /// shim was installed directly in Cargo configuration.
-fn prediction_task(invocation: &CacheDigest) -> String {
+pub(crate) fn prediction_task(invocation: &CacheDigest) -> String {
     std::env::var(session::BUILD_ENV).unwrap_or_else(|_| {
         // A global manifest would eventually hit the prediction count limit.
         // Sharding by the invocation digest keeps related reads and writes
