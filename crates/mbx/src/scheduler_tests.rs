@@ -6996,6 +6996,12 @@ fn a_long_queue_of_short_work_is_admitted_without_reading_it_over() {
     // admitted for while leaving is not the queue being judged.
     let admitted = admitted.load(Ordering::SeqCst);
     let read = reads.load(Ordering::Relaxed);
+    // Said before waiting for the requesters, which would wait for ever on
+    // one whose admission never comes.
+    assert!(
+        admitted >= ADMISSIONS,
+        "only {admitted} requests were admitted in two minutes"
+    );
     stop.store(true, Ordering::Relaxed);
     for requester in requesters {
         requester.join().unwrap();
@@ -7004,10 +7010,6 @@ fn a_long_queue_of_short_work_is_admitted_without_reading_it_over() {
         .write()
         .unwrap()
         .retain(|(_, counted)| !Arc::ptr_eq(counted, &reads));
-    assert!(
-        admitted >= ADMISSIONS,
-        "only {admitted} requests were admitted in two minutes"
-    );
     let others = others_in_use.load(Ordering::SeqCst) as f64 / (ADMISSIONS - SETTLING) as f64;
     // Reading the whole queue once for every admission would be `REQUESTERS`
     // records each. Reading it on every attempt came to 3,500 where this
@@ -7322,21 +7324,27 @@ fn a_long_wait_keeps_saying_that_a_normal_request_waits() {
     let stamp = dir.path().join(PRIORITY_WAIT_STAMP);
     assert!(!stamp.exists(), "an attempt alone says nothing");
 
-    // Nothing it waits for changes, so the wait runs to its timer: half a
-    // second or more in a queue this long, looking a dozen times on the way.
-    // Counted rather than timed, and one would be a wait that slept through.
+    // In a queue this long the wait may last eight seconds or more. Nothing
+    // it waits for changes until it has said a second time that it waits,
+    // which it can only have done after sleeping through a look, and then a
+    // request just ahead leaves, which the next look finds. So how often it
+    // said so does not depend on how fast this machine is, short of one that
+    // stalls for those eight seconds.
     let mut outlook = state.outlook.take().unwrap();
     assert_eq!(outlook.ahead, QUEUE_FRONT);
-    outlook.queued = 128;
+    outlook.queued = 2048;
     let mut stamped = None;
     let mut said_waiting = 0;
     let mut pacing = Pacing::new();
     let woke = pacing.wait(Some(&outlook), &mut || {
         said_waiting += 1;
         pool.keep_priority_wait_marked(&mut stamped);
+        if said_waiting == 2 {
+            entries[QUEUE_FRONT / 2] = None;
+        }
     });
-    assert_eq!(woke, Wake::Timer);
-    assert!(said_waiting >= 2, "said it {said_waiting} times");
+    assert_eq!(woke, Wake::Nearer);
+    assert_eq!(said_waiting, 2);
     assert!(stamp.exists());
     drop(held);
 }
