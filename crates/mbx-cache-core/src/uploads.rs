@@ -163,8 +163,9 @@ enum QueuedUpload {
         /// schema before the upload. `None` when the CAS does not hold it.
         descriptor: Option<PathBuf>,
         prerequisites: Vec<UploadTicket>,
-        /// Whether to overwrite a record the remote holds for this action.
-        replace: bool,
+        /// Records for this action that can no longer be restored, any of
+        /// which the upload overwrites.
+        broken: Vec<RemoteActionResult>,
         done: tokio::sync::oneshot::Sender<UploadOutcome>,
     },
 }
@@ -310,7 +311,7 @@ impl UploadQueue {
         &self,
         result: &RemoteActionResult,
         descriptor: Option<PathBuf>,
-        replace: bool,
+        broken: Vec<RemoteActionResult>,
         connection: &ConnectionUploads,
     ) {
         let mut prerequisites = connection.prerequisites();
@@ -338,7 +339,7 @@ impl UploadQueue {
             result: result.clone(),
             descriptor,
             prerequisites,
-            replace,
+            broken,
             done,
         });
     }
@@ -584,11 +585,11 @@ impl Inner {
                 result,
                 descriptor,
                 prerequisites,
-                replace,
+                broken,
                 done,
             } => {
                 let outcome = self
-                    .upload_action_result(&result, descriptor.as_deref(), prerequisites, replace)
+                    .upload_action_result(&result, descriptor.as_deref(), prerequisites, &broken)
                     .await;
                 let _ = done.send(outcome);
             }
@@ -715,7 +716,7 @@ impl Inner {
         result: &RemoteActionResult,
         descriptor: Option<&Path>,
         prerequisites: Vec<UploadTicket>,
-        replace: bool,
+        broken: &[RemoteActionResult],
     ) -> UploadOutcome {
         for prerequisite in prerequisites {
             if !prerequisite.await.published() {
@@ -767,10 +768,10 @@ impl Inner {
         if self.stopped() {
             return UploadOutcome::Failed;
         }
-        let put = if replace {
-            self.remote.replace_action_result(result).await
-        } else {
+        let put = if broken.is_empty() {
             self.remote.put_action_result(result).await
+        } else {
+            self.remote.replace_action_result(result, broken).await
         };
         match put {
             Ok(()) => {

@@ -575,14 +575,18 @@ impl RemoteCacheClient {
         }
     }
 
-    /// Publish a result over one that can no longer be restored.
+    /// Publish a result over one of `broken`, which can no longer be restored.
     ///
     /// A bucket keeps the first record written for an action unless told to
     /// overwrite it. A server is sent the result as usual and decides.
-    pub(crate) async fn replace_action_result(&self, result: &RemoteActionResult) -> Result<()> {
+    pub(crate) async fn replace_action_result(
+        &self,
+        result: &RemoteActionResult,
+        broken: &[RemoteActionResult],
+    ) -> Result<()> {
         match &self.backend {
             Backend::Http(client) => client.put_action_result(result).await,
-            Backend::S3(store) => store.replace_action_result(result).await,
+            Backend::S3(store) => store.replace_action_result(result, broken).await,
         }
     }
 

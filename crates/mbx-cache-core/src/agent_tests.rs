@@ -9397,6 +9397,7 @@ async fn a_result_naming_an_expired_blob_is_counted_and_overwritten() {
     server
         .mock("GET", object("action-results", &action).as_str())
         .with_status(200)
+        .with_header("etag", "\"stale\"")
         .with_body(serde_json::to_vec(&stale).unwrap())
         .create_async()
         .await;
@@ -9412,7 +9413,7 @@ async fn a_result_naming_an_expired_blob_is_counted_and_overwritten() {
         .await;
     let overwrite = server
         .mock("PUT", object("action-results", &action).as_str())
-        .match_header("if-none-match", mockito::Matcher::Missing)
+        .match_header("if-match", "\"stale\"")
         .with_status(200)
         .expect(1)
         .create_async()
@@ -9491,9 +9492,24 @@ async fn an_expired_blob_is_accounted_for_and_its_local_record_overwritten() {
         .with_status(200)
         .create_async()
         .await;
+    server
+        .mock("GET", object("action-results", &action).as_str())
+        .with_status(200)
+        .with_header("etag", "\"stale\"")
+        .with_body(
+            serde_json::to_vec(&RemoteActionResult {
+                action: action.clone(),
+                metadata: Some(expired.clone()),
+                output_root: None,
+                version: 1,
+            })
+            .unwrap(),
+        )
+        .create_async()
+        .await;
     let overwrite = server
         .mock("PUT", object("action-results", &action).as_str())
-        .match_header("if-none-match", mockito::Matcher::Missing)
+        .match_header("if-match", "\"stale\"")
         .with_status(200)
         .expect(1)
         .create_async()

@@ -2127,3 +2127,64 @@ async fn a_renewal_the_store_cannot_answer_is_charged_to_the_upload_budget() {
 
     assert!(store.writes_abandoned());
 }
+
+#[tokio::test]
+async fn a_record_another_build_already_replaced_is_left_alone() {
+    let mut server = mockito::Server::new_async().await;
+    let action = CacheDigest::blake3(b"contended action");
+    let record = |metadata: &[u8]| RemoteActionResult {
+        action: action.clone(),
+        metadata: Some(CacheDigest::blake3(metadata)),
+        output_root: None,
+        version: 1,
+    };
+    let path = format!(
+        "/cache-bucket/acme/v1/action-results/{}/{}/{}",
+        action.algorithm, action.hash, action.size
+    );
+    server
+        .mock("GET", path.as_str())
+        .with_status(200)
+        .with_header("etag", "\"repaired\"")
+        .with_body(serde_json::to_vec(&record(b"already repaired")).unwrap())
+        .create_async()
+        .await;
+    let write = server
+        .mock("PUT", path.as_str())
+        .expect(0)
+        .create_async()
+        .await;
+
+    test_store(&server)
+        .replace_action_result(&record(b"rebuilt"), &[record(b"broken")])
+        .await
+        .unwrap();
+
+    write.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_damaged_local_copy_never_overwrites_a_stored_blob() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"as it was published";
+    let (digest, _create, _head) = held_blob(&mut server, contents, BLOB_RENEWAL_AGE * 2).await;
+    let rewrite = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .expect(0)
+        .create_async()
+        .await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("blob");
+    fs::write(&path, b"as it is damaged now").unwrap();
+
+    test_store(&server)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Path(path),
+        })
+        .await
+        .unwrap();
+
+    rewrite.assert_async().await;
+}

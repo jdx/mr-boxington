@@ -1307,20 +1307,20 @@ impl CacheAgent {
         true
     }
 
-    /// Whether an earlier record for `result`'s action names a blob the remote
-    /// no longer holds, so that publishing `result` has to overwrite it.
+    /// The earlier records for `result`'s action that name a blob the remote
+    /// no longer holds, any of which publishing `result` has to overwrite.
     ///
-    /// The earlier record is the one fetched from the remote, or `local`, the
-    /// one this store held before `result`: a local record answers a lookup
+    /// The candidates are the one fetched from the remote and `local`, the one
+    /// this store held before `result`: a local record answers a lookup
     /// without the remote's being read, even once its blobs are gone.
-    fn replaces_broken_record(
+    fn broken_records(
         &self,
         result: &RemoteActionResult,
         local: Option<RemoteActionResult>,
-    ) -> bool {
+    ) -> Vec<RemoteActionResult> {
         let absent = self.absent_remote_blobs.lock().unwrap().clone();
         if absent.is_empty() {
-            return false;
+            return Vec::new();
         }
         let fetched = self
             .pending_remote_actions
@@ -1332,12 +1332,13 @@ impl CacheAgent {
             .into_iter()
             .flatten()
             .filter(|earlier| earlier != result)
-            .any(|earlier| {
+            .filter(|earlier| {
                 self.actions
-                    .named_objects(&earlier)
+                    .named_objects(earlier)
                     .iter()
                     .any(|digest| absent.contains(digest))
             })
+            .collect()
     }
 
     /// The error to answer a lookup with when the budget, not the remote, is
@@ -3066,8 +3067,8 @@ impl CacheAgent {
             // The descriptor is read on the upload worker, off this request; a
             // missing one leaves the server to judge the upload.
             let descriptor = self.cas.path_for(&result.action).ok();
-            let replace = self.replaces_broken_record(result, previous);
-            uploads.queue_action_result(result, descriptor, replace, connection);
+            let broken = self.broken_records(result, previous);
+            uploads.queue_action_result(result, descriptor, broken, connection);
         }
         Ok(AgentResponse::ActionStored { path })
     }
