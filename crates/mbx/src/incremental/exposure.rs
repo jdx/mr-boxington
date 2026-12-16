@@ -57,9 +57,10 @@ pub(crate) fn unshown_variable<'a, 'o>(
     Ok(values.first().map(|(name, _)| *name))
 }
 
-/// Whether `name` is one Cargo, or clippy, sets itself. Their values name
-/// packages, targets and paths that the state holds in any case, and the
-/// outputs need not.
+/// Whether `name` is one Cargo sets itself. Their values name packages,
+/// targets and paths that the state holds in any case, and the outputs need
+/// not. The match is by name alone: for a unit Cargo does not set one for, an
+/// inherited value goes unchecked.
 ///
 /// Each is named in full. Cargo does not reserve the `CARGO_` prefixes, so a
 /// build can inherit a `CARGO_PKG_DEPLOY_TOKEN`, and
@@ -91,7 +92,6 @@ fn set_for_every_compilation(name: &str) -> bool {
             | "CARGO_PRIMARY_PACKAGE"
             | "CARGO_RUSTC_CURRENT_DIR"
             | "CARGO_TARGET_TMPDIR"
-            | "CLIPPY_ARGS"
             | "OUT_DIR"
     )
 }
@@ -201,6 +201,7 @@ mod tests {
             "CARGO_REGISTRY_TOKEN",
             "CARGO_PKG_DEPLOY_TOKEN",
             "CARGO_BIN_EXE_DEPLOY_TOKEN",
+            "CLIPPY_ARGS",
         ] {
             assert_eq!(
                 read(&[("SHOWN", Some("shown-value")), (name, Some("hidden-value"))]),

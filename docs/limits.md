@@ -119,7 +119,8 @@ That does not make the cache safe for secrets:
   holds a value the crate reads which its outputs do not, so a later build that
   misses compiles that crate without it. Only variables the crate itself reads
   are checked: state can still hold a value that arrives through a dependency's
-  constant.
+  constant. Variables Cargo sets itself, such as `CARGO_PKG_NAME` or `OUT_DIR`,
+  are skipped by name, so do not keep a secret under one of those names.
 - A short or guessable value can be recovered from its digest by trying
   candidates.
 - Compiler arguments, such as a `-D` definition passed to the C compiler, and
