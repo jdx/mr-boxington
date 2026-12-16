@@ -21,6 +21,8 @@ use std::process::{Command, ExitCode};
 use std::time::{Instant, SystemTime};
 
 const ARCHIVE_MAGIC: &[u8] = b"mbx-rustdoc-v1\0";
+/// Marks a crate whose parts no merge has listed yet.
+const PENDING_EXTENSION: &str = "pending";
 const REMOVED_ENVIRONMENT: &[&str] = &[
     "CARGO_MAKEFLAGS",
     "MBX_BUILD",
@@ -1153,44 +1155,73 @@ fn read_u32(input: &mut File) -> Result<u32> {
 
 fn finalize(rustdoc: &OsStr, invocation: &Invocation) -> Result<()> {
     std::fs::create_dir_all(&invocation.output)?;
-    let parts_root = invocation.parts_root()?;
-    let lock = merge_lock(&parts_root)?;
+    merge_parts(&invocation.parts_root()?, &invocation.crate_name, |parts| {
+        let mut arguments: Vec<OsString> = vec![
+            "-Zunstable-options".into(),
+            "--merge=finalize".into(),
+            "-o".into(),
+            invocation.output.clone().into(),
+        ];
+        arguments.extend(finalize_arguments(&invocation.arguments));
+        for part in parts {
+            arguments.extend(["--include-parts-dir".into(), part.into()]);
+        }
+        // Always a response file: a value beginning with `@` came out of one
+        // and would be read as another from the command line, and one
+        // directory per crate outgrows Windows' command line in a large
+        // workspace.
+        let staging = tempfile::tempdir()?;
+        let mut command = Command::new(rustdoc);
+        command.arg(write_response_file(staging.path(), &arguments)?);
+        prepare_command(&mut command);
+        if !command.status()?.success() {
+            bail!("rustdoc shared-output finalization failed");
+        }
+        Ok(())
+    })
+}
+
+/// Runs `merge` over every crate's parts, unless another shim's merge has
+/// already covered those `crate_name` just installed.
+///
+/// One merge rewrites the shared files for the whole workspace, so the shims
+/// that queue up behind one need only one more between them. On return the
+/// last merge succeeded and read this crate's parts.
+fn merge_parts(
+    parts_root: &Path,
+    crate_name: &str,
+    merge: impl FnOnce(Vec<PathBuf>) -> Result<()>,
+) -> Result<()> {
+    std::fs::create_dir_all(parts_root)?;
+    // Created now that the parts are installed. A merge removes these before it
+    // lists any parts, so a marker that is gone had its parts read.
+    let pending = parts_root.join(format!("{crate_name}.{PENDING_EXTENSION}"));
+    File::create(&pending)?;
+    let lock = merge_lock(parts_root)?;
     lock.lock()?;
-    let mut parts = std::fs::read_dir(&parts_root)?
+    // Present from the start of a merge until it succeeds, so a merge that
+    // failed or was killed is run again by whoever comes next.
+    let unfinished = parts_root.join("merge.unfinished");
+    if !pending.try_exists()? && !unfinished.try_exists()? {
+        return Ok(());
+    }
+    File::create(&unfinished)?;
+    // Two passes: a single listing could show a marker but miss the parts
+    // directory installed just before it.
+    for entry in std::fs::read_dir(parts_root)? {
+        let path = entry?.path();
+        if path.extension() == Some(OsStr::new(PENDING_EXTENSION)) {
+            std::fs::remove_file(path)?;
+        }
+    }
+    let mut parts = std::fs::read_dir(parts_root)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.is_dir())
         .collect::<Vec<_>>();
     parts.sort();
-    let mut arguments: Vec<OsString> = vec![
-        "-Zunstable-options".into(),
-        "--merge=finalize".into(),
-        "-o".into(),
-        invocation.output.clone().into(),
-    ];
-    arguments.extend(finalize_arguments(&invocation.arguments));
-    for part in parts {
-        arguments.extend(["--include-parts-dir".into(), part.into()]);
-    }
-    let mut command = Command::new(rustdoc);
-    prepare_command(&mut command);
-    // A value beginning with `@` came out of a response file, and would be read
-    // as another one from the command line.
-    let staging;
-    if arguments
-        .iter()
-        .any(|argument| argument.as_encoded_bytes().starts_with(b"@"))
-    {
-        staging = tempfile::tempdir()?;
-        command.arg(write_response_file(staging.path(), &arguments)?);
-    } else {
-        command.args(&arguments);
-    }
-    let status = command.status()?;
-    drop(lock);
-    if !status.success() {
-        bail!("rustdoc shared-output finalization failed");
-    }
+    merge(parts)?;
+    std::fs::remove_file(unfinished)?;
     Ok(())
 }
 
@@ -1539,6 +1570,109 @@ mod tests {
 
         let other = ["--extern".into(), "widget".into()];
         assert!(collect_argument_inputs(&other, &[], &mut BTreeMap::new()).is_err());
+    }
+
+    fn install_part(parts_root: &Path, crate_name: &str) {
+        std::fs::create_dir_all(parts_root.join(crate_name)).unwrap();
+    }
+
+    /// Queues a shim for each crate behind a held lock, then lets them merge.
+    fn merge_together(parts_root: &Path, crates: &[&str], fail_first: bool) -> Merged {
+        let merges = std::sync::Mutex::new(Vec::new());
+        let lock = merge_lock(parts_root).unwrap();
+        lock.lock().unwrap();
+        let failures = std::thread::scope(|scope| {
+            let shims = crates
+                .iter()
+                .map(|name| {
+                    install_part(parts_root, name);
+                    let merges = &merges;
+                    scope.spawn(move || {
+                        merge_parts(parts_root, name, |parts| {
+                            let mut merges = merges.lock().unwrap();
+                            merges.push(
+                                parts
+                                    .iter()
+                                    .map(|part| part.file_name().unwrap().to_owned())
+                                    .collect::<Vec<_>>(),
+                            );
+                            if fail_first && merges.len() == 1 {
+                                bail!("merge failed");
+                            }
+                            Ok(())
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
+            while !crates.iter().all(|name| {
+                parts_root
+                    .join(format!("{name}.{PENDING_EXTENSION}"))
+                    .exists()
+            }) {
+                std::thread::yield_now();
+            }
+            drop(lock);
+            shims
+                .into_iter()
+                .filter_map(|shim| shim.join().unwrap().err())
+                .count()
+        });
+        Merged {
+            merges: merges.into_inner().unwrap(),
+            failures,
+        }
+    }
+
+    struct Merged {
+        merges: Vec<Vec<OsString>>,
+        failures: usize,
+    }
+
+    #[test]
+    fn shims_waiting_together_share_one_merge() {
+        let target = tempfile::tempdir().unwrap();
+        let parts_root = target.path().join(".mbx-rustdoc-parts");
+
+        let merged = merge_together(&parts_root, &["above", "base", "other"], false);
+
+        assert_eq!(
+            merged.merges,
+            [["above", "base", "other"].map(OsString::from)]
+        );
+        assert_eq!(merged.failures, 0);
+    }
+
+    #[test]
+    fn a_failed_merge_is_run_again_by_a_waiting_shim() {
+        let target = tempfile::tempdir().unwrap();
+        let parts_root = target.path().join(".mbx-rustdoc-parts");
+
+        let merged = merge_together(&parts_root, &["above", "base", "other"], true);
+
+        // The failed merge had claimed every marker, so only the record that it
+        // did not finish sends the next shim to merge again.
+        let all = ["above", "base", "other"].map(OsString::from);
+        assert_eq!(merged.merges, [all.clone(), all]);
+        assert_eq!(merged.failures, 1);
+        assert!(!parts_root.join("merge.unfinished").exists());
+    }
+
+    #[test]
+    fn a_crate_documented_again_is_merged_again() {
+        let target = tempfile::tempdir().unwrap();
+        let parts_root = target.path().join(".mbx-rustdoc-parts");
+        let mut merges = 0;
+
+        for _ in 0..2 {
+            install_part(&parts_root, "base");
+            merge_parts(&parts_root, "base", |_| {
+                merges += 1;
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        assert_eq!(merges, 2);
     }
 
     #[test]

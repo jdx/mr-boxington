@@ -154,7 +154,9 @@ rustdoc separates deterministic per-crate pages from files, such as the search
 index, that combine every documented crate. mbx caches the per-crate pages
 with the crate's merge metadata. After restoring them, it runs rustdoc's
 inexpensive finalization step, so cached dependency documentation remains
-composable and the shared indexes do not depend on restore order.
+composable and the shared indexes do not depend on restore order. One run covers
+every crate installed before it started, so crates that finish while it is
+running share the next one instead of each running their own.
 
 A crate that cannot be cached, such as one whose source tree contains a
 symbolic link, still writes its own per-crate metadata, so it stays in the shared
