@@ -2188,3 +2188,38 @@ async fn a_damaged_local_copy_never_overwrites_a_stored_blob() {
 
     rewrite.assert_async().await;
 }
+
+#[tokio::test]
+async fn a_blob_that_expired_and_cannot_be_stored_again_is_not_published() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"gone between two requests";
+    let digest = CacheDigest::blake3(contents);
+    let found = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .with_status(412)
+        .with_body(s3_error_body("PreconditionFailed"))
+        .expect(1)
+        .create_async()
+        .await;
+    let refused = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", "*")
+        .with_status(503)
+        .expect(1)
+        .create_async()
+        .await;
+    server
+        .mock("HEAD", blob_path(&digest).as_str())
+        .with_status(404)
+        .create_async()
+        .await;
+
+    let upload = BlobUpload {
+        digest,
+        source: BlobSource::Bytes(contents.to_vec()),
+    };
+    assert!(test_store(&server).put_blob(&upload).await.is_err());
+
+    found.assert_async().await;
+    refused.assert_async().await;
+}

@@ -115,6 +115,16 @@ pub struct S3RemoteCacheConfig {
     pub retries: i64,
 }
 
+/// What a `HEAD` says about a blob a create-only write found already stored.
+enum HeldBlob {
+    /// Young enough to leave, or of unknown age.
+    Recent,
+    /// Old enough to write again.
+    Old,
+    /// No longer there.
+    Gone,
+}
+
 /// Kinds of object the cache stores, which are also their key prefixes.
 #[derive(Clone, Copy)]
 enum ObjectKind {
@@ -962,21 +972,30 @@ impl S3RemoteCache {
         let url = self.object_url(ObjectKind::Blob, &upload.digest)?;
         retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
             self.write_attempt(async {
-                let created = match &upload.source {
-                    BlobSource::Bytes(bytes) => self.put_create(&url, bytes).await?,
-                    BlobSource::File(file) => self.put_create_file(&url, file.path()).await?,
-                    BlobSource::Path(path) => self.put_create_file(&url, path).await?,
+                if self.create_blob(&url, &upload.source).await? {
+                    return Ok(());
+                }
+                // The blob is stored, which is what this upload is for, so
+                // failing to keep it young is not the upload failing. Each
+                // request is an attempt of its own, so that a bucket too slow
+                // to answer is still charged to the upload budget.
+                let held = self.write_attempt(self.held_blob(&url)).await;
+                let renewed = match held {
+                    Ok(HeldBlob::Recent) => Ok(()),
+                    Ok(HeldBlob::Old) => {
+                        self.write_attempt(self.renew_blob(&url, &upload.digest, &upload.source))
+                            .await
+                    }
+                    // Expired since the create-only write found it, so this is
+                    // the upload again, and its failure is the upload's.
+                    Ok(HeldBlob::Gone) => {
+                        self.create_blob(&url, &upload.source).await?;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
                 };
-                // An attempt of its own, so that a bucket too slow to answer
-                // is charged to the upload budget even though the upload
-                // goes on to succeed.
-                if !created
-                    && let Err(error) = self
-                        .write_attempt(self.renew_blob(&url, &upload.digest, &upload.source))
-                        .await
-                {
-                    // The blob is stored, which is what this upload is for. A
-                    // bucket may refuse to have an object written twice.
+                if let Err(error) = renewed {
+                    // A bucket may refuse to have an object written twice.
                     debug!("the age of a blob in the remote cache was not renewed: {error:#}");
                 }
                 Ok(())
@@ -985,42 +1004,57 @@ impl S3RemoteCache {
         .await
     }
 
-    /// Write a blob the store already holds again if it is old, so that an
-    /// age-based lifecycle rule counts from now.
-    async fn renew_blob(&self, url: &Url, digest: &CacheDigest, source: &BlobSource) -> Result<()> {
+    /// Store a blob create-only, returning whether this request created it.
+    async fn create_blob(&self, url: &Url, source: &BlobSource) -> Result<bool> {
+        match source {
+            BlobSource::Bytes(bytes) => self.put_create(url, bytes).await,
+            BlobSource::File(file) => self.put_create_file(url, file.path()).await,
+            BlobSource::Path(path) => self.put_create_file(url, path).await,
+        }
+    }
+
+    /// How long ago a blob the store already holds was written, as far as
+    /// deciding whether to write it again needs.
+    async fn held_blob(&self, url: &Url) -> Result<HeldBlob> {
         let request = self
             .signed(reqwest::Method::HEAD, url, &PayloadHash::empty())
             .await?;
         let response = self.send(request).await?;
         let status = response.status();
-        // Gone since the create-only write found it: write it below.
-        if status != StatusCode::NOT_FOUND {
-            if !status.is_success() {
-                return Err(FailedRequest::read(response, self.upload_idle_timeout)
-                    .await
-                    .report("check", url));
-            }
-            let date = |name| {
-                response
-                    .headers()
-                    .get(name)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| httpdate::parse_http_date(value).ok())
-            };
-            let Some(written) = date(LAST_MODIFIED) else {
-                return Ok(());
-            };
-            // Both times from the store, so this machine's clock does not
-            // matter.
-            let now = date(DATE).unwrap_or_else(SystemTime::now);
-            // A write time ahead of `now` is a new one.
-            if now
-                .duration_since(written)
-                .map_or(true, |age| age < BLOB_RENEWAL_AGE)
-            {
-                return Ok(());
-            }
+        if status == StatusCode::NOT_FOUND {
+            return Ok(HeldBlob::Gone);
         }
+        if !status.is_success() {
+            return Err(FailedRequest::read(response, self.upload_idle_timeout)
+                .await
+                .report("check", url));
+        }
+        let date = |name| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| httpdate::parse_http_date(value).ok())
+        };
+        let Some(written) = date(LAST_MODIFIED) else {
+            return Ok(HeldBlob::Recent);
+        };
+        // Both times from the store, so this machine's clock does not matter.
+        let now = date(DATE).unwrap_or_else(SystemTime::now);
+        // A write time ahead of `now` is a new one.
+        let recent = now
+            .duration_since(written)
+            .map_or(true, |age| age < BLOB_RENEWAL_AGE);
+        Ok(if recent {
+            HeldBlob::Recent
+        } else {
+            HeldBlob::Old
+        })
+    }
+
+    /// Write a blob the store already holds again, so that an age-based
+    /// lifecycle rule counts from now.
+    async fn renew_blob(&self, url: &Url, digest: &CacheDigest, source: &BlobSource) -> Result<()> {
         // A create-only write never replaces a good object with a damaged one,
         // and this one must not either: the local copy was verified when it
         // was stored, which may be long ago.
