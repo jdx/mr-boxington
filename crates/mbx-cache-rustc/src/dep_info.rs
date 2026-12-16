@@ -870,6 +870,90 @@ fn render_argument(argument: &Argument) -> Result<OsString, BypassReason> {
     Ok(rendered.into())
 }
 
+const ENVIRONMENT_RECORD: &[u8] = b"# env-dep:";
+
+/// Stands for the value of an `# env-dep:` record in a stored dep-info file.
+const ENVIRONMENT_VALUE: &[u8] = b"${mbx_environment_value}";
+
+/// Replace the value of every `# env-dep:` record with a placeholder.
+///
+/// A dep-info file is stored beside the result it describes, in a shared cache
+/// too, and rustc writes each value it read into it. [`restore_environment`]
+/// puts the values back. An unset variable's record has no value to replace.
+pub fn redact_environment(contents: &[u8]) -> Vec<u8> {
+    let mut redacted = Vec::with_capacity(contents.len());
+    for line in contents.split_inclusive(|byte| *byte == b'\n') {
+        match environment_record(line) {
+            Some((name, _, ending)) => {
+                for part in [ENVIRONMENT_RECORD, name, b"=", ENVIRONMENT_VALUE, ending] {
+                    redacted.extend_from_slice(part);
+                }
+            }
+            None => redacted.extend_from_slice(line),
+        }
+    }
+    redacted
+}
+
+/// Put the values [`redact_environment`] removed back, as rustc spells them.
+///
+/// `environment` holds what this compilation reads. A result is only restored
+/// when its key agrees with those values, so they are the ones removed. A
+/// record naming a variable without one is an error rather than a dep-info
+/// file that would tell Cargo something untrue.
+pub fn restore_environment(
+    contents: &[u8],
+    environment: &BTreeMap<String, Option<String>>,
+) -> Result<Vec<u8>, BypassReason> {
+    let mut restored = Vec::with_capacity(contents.len());
+    for line in contents.split_inclusive(|byte| *byte == b'\n') {
+        match environment_record(line) {
+            Some((name, value, ending)) if value == ENVIRONMENT_VALUE => {
+                let text = std::str::from_utf8(name).map_err(|_| {
+                    BypassReason::MalformedDepInfo("environment name is not UTF-8".into())
+                })?;
+                let variable = unescape_environment(text)?;
+                let Some(Some(value)) = environment.get(&variable) else {
+                    return Err(BypassReason::MalformedDepInfo(format!(
+                        "no value to restore for environment input {variable}"
+                    )));
+                };
+                let value = escape_environment(value);
+                for part in [ENVIRONMENT_RECORD, name, b"=", value.as_bytes(), ending] {
+                    restored.extend_from_slice(part);
+                }
+            }
+            _ => restored.extend_from_slice(line),
+        }
+    }
+    Ok(restored)
+}
+
+/// The escaped name, escaped value, and line ending of an `# env-dep:` record
+/// that carries a value.
+fn environment_record(line: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let record = line.strip_prefix(ENVIRONMENT_RECORD)?;
+    // As `str::lines` splits them for the parser: a lone `\r` is content.
+    let end = if record.ends_with(b"\r\n") {
+        record.len() - 2
+    } else if record.ends_with(b"\n") {
+        record.len() - 1
+    } else {
+        record.len()
+    };
+    let (record, ending) = record.split_at(end);
+    let separator = record.iter().position(|byte| *byte == b'=')?;
+    Some((&record[..separator], &record[separator + 1..], ending))
+}
+
+/// The inverse of [`unescape_environment`], matching rustc's own escaping.
+fn escape_environment(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
 fn unescape_environment(value: &str) -> Result<String, BypassReason> {
     let mut output = String::with_capacity(value.len());
     let mut characters = value.chars();
@@ -904,6 +988,30 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn redacted_dep_info_holds_no_values_and_restores_byte_for_byte() {
+        let original: &[u8] = b"target: src/lib.rs\n\n\
+            # env-dep:TOKEN=canary-7f3a9\n\
+            # env-dep:EMPTY=\n\
+            # env-dep:UNSET\n\
+            # env-dep:LINES=canary\\ncanary\\r\\\\canary=canary\n\
+            # env-dep:WINDOWS=canary\r\n\
+            # env-dep:LAST=canary";
+        let redacted = redact_environment(original);
+        let text = std::str::from_utf8(&redacted).unwrap();
+        assert!(!text.contains("canary"), "{text}");
+        assert!(text.contains("# env-dep:UNSET\n"), "{text}");
+
+        let environment = RustcDepInfo::parse(std::str::from_utf8(original).unwrap()).unwrap();
+        assert_eq!(
+            environment.environment["LINES"].as_deref(),
+            Some("canary\ncanary\r\\canary=canary")
+        );
+        let restored = restore_environment(&redacted, &environment.environment).unwrap();
+        assert_eq!(restored, original);
+        assert!(restore_environment(&redacted, &BTreeMap::new()).is_err());
     }
 
     #[test]
@@ -1603,10 +1711,10 @@ mod tests {
         };
         discovered.clone().apply_to(&mut context).unwrap();
         let action = invocation.action(context).unwrap();
-        assert!(
-            String::from_utf8(action.bytes)
-                .unwrap()
-                .contains(r#""MBX_DISCOVERY_TEST":"observed""#)
+        let descriptor: serde_json::Value = serde_json::from_slice(&action.bytes).unwrap();
+        assert_eq!(
+            descriptor["environment"]["MBX_DISCOVERY_TEST"],
+            *CacheDigest::blake3(b"observed").hash
         );
         discovered.verify().unwrap();
         std::fs::write(root.join("child.rs"), "pub fn changed() {}\n").unwrap();

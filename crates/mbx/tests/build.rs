@@ -6060,6 +6060,88 @@ fn a_second_build_of_an_out_dir_reader_compiles_nothing() {
     );
 }
 
+/// `env!` may read a token. The action descriptor and the dep-info are stored
+/// beside the result, and a shared cache receives both, so neither may hold the
+/// value. A restored dep-info has to hold it again, or Cargo would rebuild.
+#[test]
+fn environment_values_are_kept_out_of_descriptors_and_dep_info() {
+    const SECRET: [&str; 2] = ["environment-canary-7f3a9", "environment-canary-02c4e"];
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let checkouts = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    for checkout in &checkouts {
+        write_project(checkout.path());
+        std::fs::write(
+            checkout.path().join("src/lib.rs"),
+            "pub fn length() -> usize { env!(\"MBX_TEST_SECRET\").len() }\n",
+        )
+        .unwrap();
+    }
+    let build = |checkout: &Path, value: &str, report: &str| {
+        cargo_with(
+            checkout,
+            store.path(),
+            &reports.path().join(report),
+            &["build", "--release", "--offline"],
+            &[("MBX_TEST_SECRET", value), ("MBX_SHARED_INCREMENTAL", "0")],
+        )
+        .0
+    };
+    let dep_info_has = |checkout: &Path, value: &str| {
+        let record = format!("# env-dep:MBX_TEST_SECRET={value}\n");
+        let dep_info = find_files(&checkout.join("target"), |path| {
+            path.extension().is_some_and(|extension| extension == "d")
+        });
+        dep_info
+            .iter()
+            .any(|path| std::fs::read_to_string(path).unwrap().contains(&record))
+    };
+
+    build(checkouts[0].path(), SECRET[0], "first.json");
+    let restored = build(checkouts[1].path(), SECRET[0], "restored.json");
+    assert_eq!(restored["hits"].as_u64(), Some(1), "{restored}");
+    assert!(dep_info_has(checkouts[1].path(), SECRET[0]));
+    let fresh = build(checkouts[1].path(), SECRET[0], "fresh.json");
+    assert_eq!(
+        (fresh["hits"].as_u64(), fresh["misses"].as_u64()),
+        (Some(0), Some(0)),
+        "Cargo should read the restored dep-info as up to date: {fresh}"
+    );
+
+    let changed = build(checkouts[0].path(), SECRET[1], "changed.json");
+    assert_eq!(changed["hits"].as_u64(), Some(0), "{changed}");
+    let output = mbx_command()
+        .current_dir(checkouts[0].path())
+        .env("MBX_CACHE_DIR", store.path())
+        .args(["explain", "--last"])
+        .output()
+        .unwrap();
+    let explained = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        explained.contains("environment MBX_TEST_SECRET"),
+        "{explained}"
+    );
+    assert!(!explained.contains("canary"), "{explained}");
+
+    // The compiled library holds the value, so only text is held to this.
+    let mut descriptors = 0;
+    let mut dep_info = 0;
+    for path in find_files(&store.path().join("actions"), |_| true) {
+        let Ok(text) = String::from_utf8(std::fs::read(&path).unwrap()) else {
+            continue;
+        };
+        assert!(
+            !text.contains("canary"),
+            "a value was stored in {}: {text}",
+            path.display()
+        );
+        descriptors += usize::from(text.contains("\"MBX_TEST_SECRET\":\""));
+        dep_info += usize::from(text.contains("# env-dep:MBX_TEST_SECRET="));
+    }
+    // With the value removed, the two dep-info files are one blob.
+    assert_eq!((descriptors, dep_info), (2, 1));
+}
+
 fn write_generated_project(directory: &Path, generated: Generated) {
     if matches!(generated, Generated::Dependent) {
         write_dependent_generated_project(directory);

@@ -2005,7 +2005,7 @@ fn predicted_mapping_root_round_trips() {
 }
 
 #[test]
-fn absolute_environment_values_remain_literal_action_inputs() {
+fn absolute_environment_values_are_digested_as_written() {
     let invocation = common_invocation();
     let mut first_context = context(&[
         ("src/lib.rs", "source"),
@@ -2027,15 +2027,61 @@ fn absolute_environment_values_remain_literal_action_inputs() {
     );
     let second = invocation.action(second_context).unwrap();
 
-    // The descriptor is canonical JSON, so the value appears the way JSON writes it --
-    // on Windows that means escaped separators. Quote it with the same serializer instead
-    // of hand-rolling the escaping; that also pins the surrounding quotes, so this only
-    // matches a whole JSON string rather than any substring.
-    let descriptor = String::from_utf8(first.bytes).unwrap();
-    let expected =
-        String::from_utf8(canonical_json(&first_out_dir.display().to_string()).unwrap()).unwrap();
-    assert!(descriptor.contains(&expected), "{descriptor}");
+    let descriptor: serde_json::Value = serde_json::from_slice(&first.bytes).unwrap();
+    let literal = digest(&first_out_dir.display().to_string()).hash;
+    assert_eq!(descriptor["environment"]["OUT_DIR"], *literal);
     assert_ne!(first.digest, second.digest);
+}
+
+/// `env!` may read a token, and the descriptor is a blob that a shared cache
+/// receives, so it names every value by digest only.
+#[test]
+fn the_action_descriptor_holds_digests_of_environment_values() {
+    const CANARY: &str = "environment-canary-7f3a9";
+    let invocation = common_invocation();
+    let inputs = &[
+        ("src/lib.rs", "source"),
+        ("target/debug/deps/libserde.rlib", "serde"),
+    ];
+    let action = |value: Option<&str>, portable: bool| {
+        let mut context = context(inputs);
+        context
+            .environment
+            .insert("DECLARED".into(), value.map(str::to_owned));
+        if portable {
+            context.portable_environment.insert("DECLARED".into());
+        }
+        invocation.action(context).unwrap()
+    };
+    let held = |action: &RustcAction| {
+        let text = String::from_utf8(action.bytes.clone()).unwrap();
+        assert!(!text.contains("canary"), "{text}");
+        let descriptor: serde_json::Value = serde_json::from_str(&text).unwrap();
+        // Keeps these keys apart from ones that held values as written.
+        assert_eq!(descriptor["environment_encoding"], "blake3");
+        descriptor["environment"]["DECLARED"].clone()
+    };
+
+    let set = action(Some(CANARY), false);
+    assert_eq!(held(&set), *digest(CANARY).hash);
+    assert_ne!(set.digest, action(Some("another-canary"), false).digest);
+    let unset = action(None, false);
+    assert!(held(&unset).is_null());
+    assert_ne!(unset.digest, action(Some(""), false).digest);
+
+    // With no value to encode, the key is what it was before values were
+    // digested, so nothing is rebuilt for it.
+    let mut none_set = context(inputs);
+    none_set.environment = BTreeMap::from([("DECLARED".into(), None)]);
+    let text = String::from_utf8(invocation.action(none_set).unwrap().bytes).unwrap();
+    assert!(!text.contains("environment_encoding"), "{text}");
+
+    // A portable value is digested in its placeholder spelling.
+    let path = workspace().join("canary.h").display().to_string();
+    assert_eq!(
+        held(&action(Some(&path), true)),
+        *digest("${workspace}/canary.h").hash
+    );
 }
 
 /// The counterpart to the test above. Naming `OUT_DIR` portable normalizes
@@ -3144,7 +3190,7 @@ fn modeling_the_linker_leaves_existing_keys_untouched() {
     // at which someone confirms whose change it was.
     assert_eq!(
         action.digest.key(),
-        "blake3/943ce7a1474e7e3aeb11e54fd513bfe7ef44fd5367f3a5486197b730c6f1e0d3/865"
+        "blake3/f87089d7f947fb694ca85e3c762821cab5dea2557884521a254eac06a4403e84/956"
     );
 }
 

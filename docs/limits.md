@@ -101,6 +101,26 @@ symlink that may escape `OUT_DIR` makes the execution uncacheable.
 The launcher mbx leaves in a target directory is transparent when the build
 later runs under plain Cargo, outside a build session.
 
+## Cached results can contain environment values
+
+A Rust compilation's key covers each variable it reads, through `env!` or
+`option_env!` for one. The action descriptor stored beside the result, in a
+shared cache too, holds a digest of each value, and the stored dep-info file
+holds no value at all. A restore writes this build's own values back into the
+dep-info that Cargo reads.
+
+That does not make the cache safe for secrets:
+
+- A value the code uses is in the compiled artifact. A library's `.rlib` and
+  `.rmeta` can hold a value that it reads and never uses.
+- A short or guessable value can be recovered from its digest by trying
+  candidates.
+- Compiler arguments, such as a `-D` definition passed to the C compiler, and
+  compiler messages are stored as written.
+- Results stored by earlier mbx versions are not reused, but they keep their
+  values until the cache drops them. Rotate any secret that reached a shared
+  cache.
+
 <span id="incremental-output-reduces-sharing"></span>
 
 ## Incremental compilations are not cached
