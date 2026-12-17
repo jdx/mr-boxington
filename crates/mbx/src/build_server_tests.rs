@@ -459,6 +459,18 @@ fn a_planned_link_inside_the_send_roots_can_be_opened() {
             .contains("is no longer inside what may be sent"),
         "{error:#}"
     );
+
+    std::fs::write(root.join(".env"), "secret\n").unwrap();
+    std::os::unix::fs::symlink(".env", root.join("config.txt")).unwrap();
+    assert!(client::withheld_input(&root.join("config.txt")));
+    let error = client::open_planned_input(&root.join("config.txt"), std::slice::from_ref(&root))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("leads to a file that is not sent to build servers"),
+        "{error:#}"
+    );
 }
 
 #[test]

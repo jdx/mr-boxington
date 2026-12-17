@@ -1676,7 +1676,7 @@ impl Inputs {
         // `src/../README.md` is how rustc records an `include_str!` of a
         // file beside `src`. The sandbox holds it where that leads.
         let path = normalized(&path);
-        if is_withheld_file(&path) {
+        if withheld_input(&path) {
             return Ok(());
         }
         ensure!(is_plain(&path), "{} is not a plain path", path.display());
@@ -1729,7 +1729,7 @@ impl Inputs {
                     self.tree(&path, false, skip)?;
                 }
             } else if kind.is_symlink() {
-                if !is_withheld_file(&path) {
+                if !withheld_input(&path) {
                     self.symlinks
                         .insert(path.clone(), std::fs::read_link(&path)?);
                 }
@@ -1832,6 +1832,15 @@ fn environment() -> (Vec<(String, String)>, BTreeSet<String>) {
     (sent, withheld)
 }
 
+/// Whether this path, or the file a link leads to, has a credential-like name.
+/// A link named as an ordinary file can still lead to a withheld file, and
+/// following it would send that file's bytes.
+pub(super) fn withheld_input(path: &Path) -> bool {
+    is_withheld_file(path)
+        || (std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+            && std::fs::canonicalize(path).is_ok_and(|target| is_withheld_file(&target)))
+}
+
 /// Whether a file name looks like a credential. The compiler may still read
 /// it; that compilation then stays on the building machine.
 pub(super) fn is_withheld_file(path: &Path) -> bool {
@@ -1888,6 +1897,11 @@ pub(super) fn open_planned_input(path: &Path, roots: &[PathBuf]) -> Result<std::
     if kind.is_symlink() {
         let target = std::fs::canonicalize(path)
             .wrap_err_with(|| format!("failed to read {}", path.display()))?;
+        ensure!(
+            !is_withheld_file(&target),
+            "{} leads to a file that is not sent to build servers",
+            path.display()
+        );
         ensure!(
             std::fs::symlink_metadata(&target)
                 .wrap_err_with(|| format!("failed to read {}", path.display()))?
@@ -1970,7 +1984,7 @@ fn reads_no_withheld_files(dep_info: &Path) -> Result<()> {
     let text = String::from_utf8_lossy(&text);
     for source in dep_info_sources(&text) {
         ensure!(
-            !is_withheld_file(&source),
+            !withheld_input(&source),
             "the crate reads {}, which is not sent to build servers",
             source.display()
         );

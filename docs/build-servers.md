@@ -81,7 +81,8 @@ directory through the checkout, and the artifacts in it are sent at those
 paths. Files the compiler never reads are included, because a crate can
 `include_str!` a file the plan cannot name in advance. Files whose names
 look like credentials are left out, the same way those environment
-variables are. A crate that reads one of those files is compiled on the
+variables are. A link is left out too when the file it leads to has such
+a name. A crate that reads one of those files is compiled on the
 building machine instead. A link whose target cannot be read here is left
 unsent as well, and that compilation stays here. In either case it also
 sends the metadata of the crates the compilation depends on and their
