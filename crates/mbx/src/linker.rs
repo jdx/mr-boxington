@@ -146,9 +146,11 @@ pub(crate) fn identity_for(
         // rustc puts its own tool directories ahead of PATH for a linker
         // named without a directory, so the bundled `rust-lld` wins over one
         // on PATH, and the one recorded must be the one that will run.
-        let bundled = (cfg!(windows) && is_rust_lld(linker) && is_bare_name(linker))
-            .then(|| bundled_rust_lld(linker, rustc, sysroot))
-            .flatten();
+        let bundled = if cfg!(windows) && is_rust_lld(linker) && is_bare_name(linker) {
+            bundled_rust_lld(linker, rustc, sysroot)?
+        } else {
+            None
+        };
         match bundled {
             Some(found) => found,
             None => which::which(linker)
@@ -542,20 +544,31 @@ fn is_bare_name(linker: &Path) -> bool {
 /// its own tool directory to the linker's search path, so a bare `rust-lld`
 /// works for Cargo and has to be found the same way here. Asked of the
 /// compiler that is compiling, never of whichever `rustc` PATH names.
-fn bundled_rust_lld(linker: &Path, rustc: &OsStr, sysroot: Option<&Path>) -> Option<PathBuf> {
+fn bundled_rust_lld(
+    linker: &Path,
+    rustc: &OsStr,
+    sysroot: Option<&Path>,
+) -> Result<Option<PathBuf>> {
     let rustc = Path::new(rustc);
-    let report = run(rustc, &["-vV"]).ok()?;
+    // A question the compiler cannot answer is not the same as a linker it
+    // does not ship: only the second lets PATH be searched, since in the
+    // first the linker rustc runs is unknown and no identity can vouch for it.
+    let report = run(rustc, &["-vV"]).wrap_err("could not ask rustc for its host")?;
     let host = report
         .lines()
-        .find_map(|line| line.strip_prefix("host: "))?
+        .find_map(|line| line.strip_prefix("host: "))
+        .ok_or_else(|| eyre::eyre!("rustc did not report its host"))?
         .trim()
         .to_owned();
-    let mut name = linker.file_name()?.to_owned();
+    let Some(file_name) = linker.file_name() else {
+        return Ok(None);
+    };
+    let mut name = file_name.to_owned();
     // Windows adds `.exe` to a program named without an extension.
     if linker.extension().is_none() {
         name.push(".exe");
     }
-    let in_sysroot = |sysroot: &Path| {
+    let in_sysroot = |sysroot: &Path| -> Option<PathBuf> {
         // Absolute, because the identity is recorded under this path and a
         // relative one means a different file in every package directory.
         let candidate = std::path::absolute(
@@ -571,10 +584,12 @@ fn bundled_rust_lld(linker: &Path, rustc: &OsStr, sysroot: Option<&Path>) -> Opt
     };
     // rustc searches an explicit `--sysroot` first and then its own, so the
     // compiler's is asked only when the explicit one does not supply it.
-    sysroot.and_then(in_sysroot).or_else(|| {
-        let default = run(rustc, &["--print", "sysroot"]).ok()?;
-        in_sysroot(Path::new(&default))
-    })
+    if let Some(found) = sysroot.and_then(in_sysroot) {
+        return Ok(Some(found));
+    }
+    let default =
+        run(rustc, &["--print", "sysroot"]).wrap_err("could not ask rustc for its sysroot")?;
+    Ok(in_sysroot(Path::new(&default)))
 }
 
 /// Bind a Windows link to the MSVC/LLVM linker, toolset, SDK, and CRT import
