@@ -437,6 +437,10 @@ impl OciRemoteCache {
         let result = LOOKUP_DEADLINE
             .scope(limit, async {
                 retry_async_throttled("GET", url, self.retries, || async {
+                    // Before each attempt, whether or not a pause is left to
+                    // wait out, so a lookup past its deadline stops even after
+                    // uploads were abandoned.
+                    LOOKUP_DEADLINE.with(LookupDeadline::check)?;
                     self.write_stall.pause_remaining().await?;
                     let outcome = attempt().await;
                     if let Err(error) = &outcome

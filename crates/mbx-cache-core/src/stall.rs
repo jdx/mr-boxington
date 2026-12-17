@@ -134,20 +134,21 @@ impl StallBudget {
     /// Sleep out a pause without failing when uploads were abandoned, for
     /// reads that share the pause but outlive the uploads.
     pub(crate) async fn pause_remaining(&self) -> Result<()> {
-        // Checked first, so a lookup past its deadline stops even when
-        // uploads were abandoned and there is no pause left to wait out.
+        // The lookup deadline ends a wait, not a request: with no pause to wait
+        // out this returns at once, whatever the deadline says, so a request
+        // that was answered in time is not dropped before its next step.
         let check = || {
             LOOKUP_DEADLINE
                 .try_with(LookupDeadline::check)
                 .unwrap_or(Ok(()))
         };
-        check()?;
         while !self.abandoned() {
             let until = *self.pause_until.lock().unwrap_or_else(|e| e.into_inner());
             let Some(wait) = until.and_then(|until| until.checked_duration_since(Instant::now()))
             else {
                 return Ok(());
             };
+            check()?;
             // Sliced, so giving up on uploads or the lookup deadline ends the wait.
             let slice = wait.min(Duration::from_secs(1));
             tokio::time::sleep(slice).await;
@@ -395,11 +396,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_lookup_deadline_still_applies_after_uploads_are_abandoned() {
-        let mut budget = StallBudget::new("uploads");
-        budget.set_budget(Duration::from_secs(1));
-        budget.throttled(Some(Duration::from_secs(3600)));
-        assert!(budget.abandoned());
+    async fn an_expired_deadline_does_not_drop_a_request_with_no_pause_to_wait_out() {
+        let budget = StallBudget::new("uploads");
         let deadline = LookupDeadline::new(Duration::ZERO);
         deadline.note_throttled();
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -408,6 +406,6 @@ mod tests {
             .scope(deadline, async { budget.pause_remaining().await })
             .await;
 
-        assert!(outcome.is_err());
+        assert!(outcome.is_ok());
     }
 }
