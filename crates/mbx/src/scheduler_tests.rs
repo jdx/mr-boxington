@@ -2628,13 +2628,18 @@ fn scheduler_stats_list_compile_modes_known_only_for_their_cores() {
     };
     assert_eq!(link_charge(1 << 30), Some(Some(3)));
     assert_eq!(link_charge(0), Some(Some(LINK_WEIGHT)));
-    assert_eq!(
-        pool_at(directory.path(), 8, 0)
-            .demand_vector(&Demand::new("wide", true).with_link_profile(&[]))
-            .resources
-            .cpu,
-        LINK_WEIGHT
-    );
+    // Admission requests the floor even from a pool narrower than it.
+    let narrow = scheduler_snapshot(directory.path(), 1, 0, true)
+        .entries
+        .into_iter()
+        .find(|entry| entry.key == link)
+        .map(|entry| entry.charge_cpu);
+    let admitted = pool_at(directory.path(), 1, 0)
+        .demand_vector(&Demand::new("wide", true).with_link_profile(&[]))
+        .resources
+        .cpu;
+    assert_eq!(admitted, LINK_WEIGHT);
+    assert_eq!(narrow, Some(Some(admitted)));
 }
 
 #[test]
