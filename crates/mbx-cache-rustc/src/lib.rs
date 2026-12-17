@@ -605,6 +605,15 @@ impl RustcInvocation {
         })
     }
 
+    /// Explicit `--sysroot`, read from the parsed arguments so one given in a
+    /// response file is seen too.
+    pub fn sysroot(&self) -> Option<&Path> {
+        self.arguments.iter().find_map(|argument| match argument {
+            Argument::Path { flag, path } if flag == "--sysroot" => Some(path.as_path()),
+            _ => None,
+        })
+    }
+
     /// Linker selected with `-C link-arg=-fuse-ld=<name>`, if the invocation
     /// passes one the adapter models.
     pub fn fuse_ld(&self) -> Option<&str> {

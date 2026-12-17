@@ -388,7 +388,7 @@ fn compile_cached(
         invocation: &invocation,
         working_dir: &working_dir,
         portable: &portable,
-        linker: linker_for(&invocation, rustc, &arguments)?,
+        linker: linker_for(&invocation, rustc)?,
         incremental_state: None,
     };
     // Verification may select a consumer of an unsampled private artifact,
@@ -2024,7 +2024,7 @@ fn compile_execution_only_build_script(
                     invocation,
                     working_dir,
                     portable,
-                    linker: linker_for(invocation, rustc, arguments)?,
+                    linker: linker_for(invocation, rustc)?,
                     incremental_state: None,
                 };
                 Ok(
@@ -4046,11 +4046,7 @@ fn with_oso_prefix(arguments: &[OsString], cache_links: bool) -> Cow<'_, [OsStri
     Cow::Owned(extended)
 }
 
-fn linker_for(
-    invocation: &RustcInvocation,
-    rustc: &OsStr,
-    arguments: &[OsString],
-) -> Result<Option<LinkerIdentity>> {
+fn linker_for(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<LinkerIdentity>> {
     if !invocation.links_natively() {
         return Ok(None);
     }
@@ -4058,7 +4054,7 @@ fn linker_for(
         invocation.linker_override(),
         invocation.fuse_ld(),
         rustc,
-        flag_value(arguments, "--sysroot").as_deref(),
+        invocation.sysroot(),
     ) {
         Ok(identity) => Ok(Some(identity)),
         Err(error) => Err(BypassReason::UnportableNativeLink(format!(

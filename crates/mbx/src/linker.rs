@@ -121,7 +121,7 @@ pub(crate) fn identity_for(
     override_linker: Option<&Path>,
     fuse_ld: Option<&str>,
     rustc: &OsStr,
-    sysroot: Option<&str>,
+    sysroot: Option<&Path>,
 ) -> Result<LinkerIdentity> {
     if fuse_ld.is_some() && cfg!(windows) {
         bail!("a `-fuse-ld` selection with a Windows linker is not one mbx can identify");
@@ -542,12 +542,12 @@ fn is_bare_name(linker: &Path) -> bool {
 /// its own tool directory to the linker's search path, so a bare `rust-lld`
 /// works for Cargo and has to be found the same way here. Asked of the
 /// compiler that is compiling, never of whichever `rustc` PATH names.
-fn bundled_rust_lld(linker: &Path, rustc: &OsStr, sysroot: Option<&str>) -> Option<PathBuf> {
+fn bundled_rust_lld(linker: &Path, rustc: &OsStr, sysroot: Option<&Path>) -> Option<PathBuf> {
     let rustc = Path::new(rustc);
     // An explicit `--sysroot` is searched instead of the compiler's own.
     let sysroot = match sysroot {
-        Some(sysroot) => sysroot.to_owned(),
-        None => run(rustc, &["--print", "sysroot"]).ok()?,
+        Some(sysroot) => sysroot.to_path_buf(),
+        None => PathBuf::from(run(rustc, &["--print", "sysroot"]).ok()?),
     };
     let report = run(rustc, &["-vV"]).ok()?;
     let host = report
@@ -558,12 +558,15 @@ fn bundled_rust_lld(linker: &Path, rustc: &OsStr, sysroot: Option<&str>) -> Opti
     if linker.extension().is_none() {
         name.push(".exe");
     }
-    let candidate = Path::new(&sysroot)
+    let candidate = sysroot
         .join("lib")
         .join("rustlib")
         .join(host.trim())
         .join("bin")
         .join(name);
+    // Absolute, because the identity is recorded under this path and a
+    // relative one means a different file in every package directory.
+    let candidate = std::path::absolute(candidate).ok()?;
     candidate.is_file().then_some(candidate)
 }
 
