@@ -120,6 +120,11 @@ impl StallBudget {
         }
     }
 
+    /// Whether no upload budget is set, so nothing bounds waits but their caps.
+    pub(crate) fn is_unlimited(&self) -> bool {
+        self.budget.is_zero()
+    }
+
     /// How long throttling may hold requests up before uploads are abandoned.
     pub(crate) fn throttle_allowance(&self) -> Duration {
         self.budget.saturating_mul(THROTTLE_BUDGET_FACTOR)

@@ -1146,7 +1146,8 @@ where
                 };
                 // A request with no upload budget to abandon (a read) bounds its
                 // own throttle waits: one wait is capped, and so is their total.
-                let delay = if throttled && budget.is_none() {
+                let unbounded = budget.is_none_or(stall::StallBudget::is_unlimited);
+                let delay = if extend_throttled && unbounded {
                     let delay = delay.min(MAX_UNBUDGETED_THROTTLE_WAIT);
                     throttled_wait += delay;
                     if throttled_wait > MAX_UNBUDGETED_THROTTLE_TOTAL {
@@ -1177,6 +1178,11 @@ where
                     if let Some(budget) = budget {
                         budget.check()?;
                     }
+                    // A lookup's deadline ends the sleep too, not only the
+                    // wait on a shared pause.
+                    stall::LOOKUP_DEADLINE
+                        .try_with(stall::LookupDeadline::check)
+                        .unwrap_or(Ok(()))?;
                 }
                 attempt += 1;
                 failed_attempt = Some(error);
