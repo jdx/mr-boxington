@@ -617,8 +617,17 @@ fn a_remote_registry_cannot_send_credentials_to_loopback() {
     let error = validate_token_realm(&registry, &https_realm).unwrap_err();
     assert!(error.to_string().contains("loopback"), "{error:#}");
 
+    for realm in ["https://[::1]/token", "https://[::ffff:127.0.0.1]/token"] {
+        let realm: Url = realm.parse().unwrap();
+        let error = validate_token_realm(&registry, &realm).unwrap_err();
+        assert!(error.to_string().contains("loopback"), "{error:#}");
+    }
+
     let local: Url = "http://127.0.0.1:5000/".parse().unwrap();
     validate_token_realm(&local, &http_realm).unwrap();
+    let local_v6: Url = "http://[::1]:5000/".parse().unwrap();
+    let realm_v6: Url = "http://[::1]:9/token".parse().unwrap();
+    validate_token_realm(&local_v6, &realm_v6).unwrap();
 }
 
 #[tokio::test]
