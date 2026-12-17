@@ -2590,6 +2590,29 @@ fn scheduler_stats_read_old_records_without_locking_or_reclaiming_them() {
     assert!(fallback.text().contains("charge=1 cores + 1000 B (legacy)"));
 }
 
+/// A compile mode remembered only for the cores it keeps busy is listed with
+/// the charge admission gives it, clamped to capacity, and one core without a
+/// memory budget.
+#[test]
+fn scheduler_stats_list_compile_modes_known_only_for_their_cores() {
+    let directory = tempfile::tempdir().unwrap();
+    let pool = pool_at(directory.path(), 8, 1 << 30);
+    let key = Demand::new("wide", false)
+        .with_link_profile(&[])
+        .cpu_key()
+        .unwrap();
+    pool.record_compiler_cpu(&key, 12).unwrap();
+    let charge = |bytes_per_permit| {
+        scheduler_snapshot(directory.path(), 8, bytes_per_permit, true)
+            .entries
+            .into_iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.charge_cpu)
+    };
+    assert_eq!(charge(1 << 30), Some(Some(8)));
+    assert_eq!(charge(0), Some(Some(1)));
+}
+
 #[test]
 fn scheduler_stats_report_links_and_defer_test_charges_to_admission() {
     let directory = tempfile::tempdir().unwrap();

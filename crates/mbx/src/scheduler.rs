@@ -5015,10 +5015,13 @@ fn scheduler_snapshot(
             }
         }
     }
+    // Every key admission could charge from history, including a compile
+    // mode remembered only for the cores it keeps busy.
     let keys: std::collections::BTreeSet<_> = ledger
         .crates
         .keys()
         .chain(ledger.memory_windows.keys())
+        .chain(ledger.compiler_cpus.keys())
         .chain(
             activity
                 .iter()
