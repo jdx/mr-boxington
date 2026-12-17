@@ -419,13 +419,18 @@ impl OciRemoteCache {
     /// A lookup holds a transfer permit and a compile may be waiting on it,
     /// and a miss only costs a local build, so pauses are bounded too. It is a
     /// read, so it stays available after uploads are abandoned.
-    async fn throttled_lookup<T, F, Fut>(&self, url: &Url, attempt: F) -> Result<T>
+    async fn throttled_lookup<T, F, Fut>(
+        &self,
+        url: &Url,
+        deadline: Duration,
+        attempt: F,
+    ) -> Result<T>
     where
         F: Fn() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
         let result = tokio::time::timeout(
-            LOOKUP_THROTTLE_DEADLINE,
+            deadline,
             retry_async_throttled("GET", url, self.retries, || async {
                 self.write_stall.pause_remaining().await;
                 attempt().await
@@ -437,7 +442,7 @@ impl OciRemoteCache {
             // and charging it to the upload budget would blame the uploads for
             // time the lookup lost. A repair that hits it fails once and is
             // retried by a later build.
-            eyre!("lookup of {url} still throttled after {LOOKUP_THROTTLE_DEADLINE:?}")
+            eyre!("lookup of {url} still throttled after {deadline:?}")
         })?;
         if result.is_ok() {
             self.write_stall.succeeded();
@@ -451,7 +456,13 @@ impl OciRemoteCache {
     ) -> Result<Option<RemoteActionManifest>> {
         let tag = self.tag(ObjectKind::ActionManifest, key)?;
         let url = self.repo_url(&format!("manifests/{tag}"))?;
-        self.throttled_lookup(&url, || async {
+        // The read that rebuilds a task manifest also feeds its publication, so
+        // it may use the whole throttle allowance that the uploads have.
+        let deadline = self
+            .write_stall
+            .throttle_allowance()
+            .max(LOOKUP_THROTTLE_DEADLINE);
+        self.throttled_lookup(&url, deadline, || async {
             let response = self
                 .registry_request(
                     &self.client,
@@ -695,7 +706,8 @@ impl OciRemoteCache {
         }
         // Action results are looked up while uploads are being published.
         // Blob reads keep the ordinary retries.
-        self.throttled_lookup(&url, attempt).await
+        self.throttled_lookup(&url, LOOKUP_THROTTLE_DEADLINE, attempt)
+            .await
     }
 
     /// Whether the tag exists and still names a layer the registry holds.

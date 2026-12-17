@@ -77,6 +77,11 @@ impl StallBudget {
         }
     }
 
+    /// How long throttling may hold requests up before uploads are abandoned.
+    pub(crate) fn throttle_allowance(&self) -> Duration {
+        self.budget.saturating_mul(THROTTLE_BUDGET_FACTOR)
+    }
+
     /// A request that was not throttled finished: the next 429 starts the
     /// backoff over.
     pub(crate) fn succeeded(&self) {
