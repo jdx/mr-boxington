@@ -811,6 +811,7 @@ impl OciRemoteCache {
                 .reachability
                 .send(self.client.get(current.clone()))
                 .await?;
+            self.note_throttle(&response);
         }
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -990,6 +991,7 @@ impl OciRemoteCache {
                 .reachability
                 .send(self.client.get(current.clone()).header(RANGE, "bytes=0-0"))
                 .await?;
+            self.note_throttle(&response);
         }
         match response.status() {
             StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE => {

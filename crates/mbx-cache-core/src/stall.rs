@@ -148,6 +148,8 @@ impl StallBudget {
             else {
                 return Ok(());
             };
+            // A shared pause counts against a lookup as its own 429 would.
+            let _ = LOOKUP_DEADLINE.try_with(LookupDeadline::note_throttled);
             check()?;
             // Sliced, so giving up on uploads or the lookup deadline ends the wait.
             let slice = wait.min(Duration::from_secs(1));
@@ -407,5 +409,20 @@ mod tests {
             .await;
 
         assert!(outcome.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_pause_another_request_started_counts_against_a_lookup() {
+        let budget = StallBudget::new("uploads");
+        budget.throttled(Some(Duration::from_secs(20)));
+        let deadline = LookupDeadline::new(Duration::from_millis(1500));
+
+        let started_at = Instant::now();
+        let outcome = LOOKUP_DEADLINE
+            .scope(deadline, async { budget.pause_remaining().await })
+            .await;
+
+        assert!(outcome.is_err());
+        assert!(started_at.elapsed() < Duration::from_secs(10));
     }
 }
