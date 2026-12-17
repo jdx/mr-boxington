@@ -993,6 +993,9 @@ impl OciRemoteCache {
             RegistryBody::Path(path) => tokio::fs::metadata(path).await?.len(),
             RegistryBody::None => 0,
         };
+        // The delegated completion request honours a pause that began while
+        // the start request was in flight.
+        self.write_stall.wait_out_pause().await?;
         let timer = UploadTimer::new(self.upload_idle_timeout);
         let headers = [(CONTENT_TYPE, "application/octet-stream".to_string())];
         let call = RegistryCall {

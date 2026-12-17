@@ -1116,12 +1116,16 @@ where
                 // not use up the retries meant for ordinary failures.
                 let throttled = extend_throttled && is_registry_throttled(&error);
                 throttled_retries += u32::from(throttled);
-                let delay = match delays.next() {
-                    Some(delay) => delay,
-                    None if throttled && throttled_retries <= MAX_THROTTLED_RETRIES => {
-                        Duration::from_millis(200)
+                let delay = if throttled {
+                    if throttled_retries > MAX_THROTTLED_RETRIES {
+                        return Err(error);
                     }
-                    None => return Err(error),
+                    Duration::from_millis(200)
+                } else {
+                    let Some(delay) = delays.next() else {
+                        return Err(error);
+                    };
+                    delay
                 };
                 let requested = requested_retry_wait(&error);
                 if let (Some(budget), Some(wait)) = (budget, requested)
