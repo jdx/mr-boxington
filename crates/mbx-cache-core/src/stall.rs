@@ -6,10 +6,11 @@
 //! budget the session stops making that kind of request and builds locally.
 //! The cache server, an S3 bucket, and an OCI registry share this.
 
-use crate::{is_transient, is_write_conflict};
+use crate::{is_registry_throttled, is_transient, is_write_conflict, requested_retry_wait};
 use eyre::{Result, bail};
 use log::warn;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Wall clock a session may lose to failed requests of one kind before it
@@ -21,7 +22,20 @@ pub(crate) struct StallBudget {
     budget: Duration,
     lost_nanos: AtomicU64,
     abandoned: AtomicBool,
+    /// Requests wait here after the remote answered 429, so one throttled
+    /// request slows every request instead of each one retrying alone.
+    pause_until: Mutex<Option<Instant>>,
+    /// Consecutive throttled answers since the last success.
+    throttle_streak: AtomicU32,
+    /// Wall clock spent paused for throttling.
+    paused_nanos: AtomicU64,
 }
+
+/// A throttled remote is healthy, only busy, so waiting for it is allowed to
+/// cost this many times the stall budget before the session stops asking.
+const THROTTLE_BUDGET_FACTOR: u32 = 10;
+const MIN_THROTTLE_PAUSE: Duration = Duration::from_secs(1);
+const MAX_THROTTLE_PAUSE: Duration = Duration::from_secs(30);
 
 impl StallBudget {
     pub(crate) fn new(what: &'static str) -> Self {
@@ -31,6 +45,64 @@ impl StallBudget {
             budget: Duration::ZERO,
             lost_nanos: AtomicU64::new(0),
             abandoned: AtomicBool::new(false),
+            pause_until: Mutex::new(None),
+            throttle_streak: AtomicU32::new(0),
+            paused_nanos: AtomicU64::new(0),
+        }
+    }
+
+    /// Wait out a pause a throttled answer started.
+    async fn wait_out_pause(&self) -> Result<()> {
+        loop {
+            let until = *self.pause_until.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(wait) = until.and_then(|until| until.checked_duration_since(Instant::now()))
+            else {
+                return self.check();
+            };
+            // Sliced, so a session that gives up does not sleep out a long pause.
+            tokio::time::sleep(wait.min(Duration::from_secs(1))).await;
+            self.check()?;
+        }
+    }
+
+    /// The remote answered 429: pause every request of this kind. The pause
+    /// grows with consecutive throttled answers, honours `Retry-After`, and is
+    /// charged to a separate, larger budget than failed requests are.
+    fn throttled(&self, requested: Option<Duration>) {
+        let streak = self.throttle_streak.fetch_add(1, Ordering::Relaxed).min(8);
+        let backoff = MIN_THROTTLE_PAUSE
+            .saturating_mul(1 << streak)
+            .min(MAX_THROTTLE_PAUSE);
+        let jitter = 0.75 + rand::random::<f64>() * 0.5;
+        let pause = requested.unwrap_or_default().max(backoff.mul_f64(jitter));
+        let target = Instant::now() + pause;
+        let extension = {
+            let mut until = self.pause_until.lock().unwrap_or_else(|e| e.into_inner());
+            let extension = match *until {
+                Some(current) if current >= target => Duration::ZERO,
+                Some(current) if current > Instant::now() => target - current,
+                _ => pause,
+            };
+            if extension > Duration::ZERO {
+                *until = Some(target);
+            }
+            extension
+        };
+        if extension.is_zero() || self.budget.is_zero() {
+            return;
+        }
+        let nanos = u64::try_from(extension.as_nanos()).unwrap_or(u64::MAX);
+        let total = Duration::from_nanos(
+            self.paused_nanos
+                .fetch_add(nanos, Ordering::Relaxed)
+                .saturating_add(nanos),
+        );
+        let limit = self.budget.saturating_mul(THROTTLE_BUDGET_FACTOR);
+        if total >= limit && !self.abandoned.swap(true, Ordering::Relaxed) {
+            warn!(
+                "remote cache {} gave up after the remote throttled them for {total:?}, over the {limit:?} allowance; skipping them for the rest of this session",
+                self.what
+            );
         }
     }
 
@@ -88,10 +160,19 @@ impl StallBudget {
     /// A wait the store asks for before the retry (`Retry-After`) is charged by
     /// [`crate::retry_async_within`], which knows whether a retry follows.
     pub(crate) async fn attempt<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
-        self.check()?;
+        self.wait_out_pause().await?;
         let started_at = Instant::now();
         let result = attempt.await;
+        if result.is_ok() {
+            self.throttle_streak.store(0, Ordering::Relaxed);
+        }
         if let Err(error) = &result
+            && is_registry_throttled(error)
+        {
+            // Busy, not broken: slow down instead of spending the stall budget.
+            self.throttled(requested_retry_wait(error));
+            self.check()?;
+        } else if let Err(error) = &result
             && is_transient(error)
             && !is_write_conflict(error)
         {
@@ -101,5 +182,50 @@ impl StallBudget {
             self.check()?;
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TransientRequest;
+
+    fn throttled(retry_after: Option<Duration>) -> eyre::Report {
+        eyre::Report::new(TransientRequest::Registry {
+            throttled: true,
+            retry_after,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_throttled_answer_pauses_the_next_request_without_spending_the_stall_budget() {
+        let mut budget = StallBudget::new("uploads");
+        budget.set_budget(Duration::from_secs(1));
+
+        let first: Result<()> = budget
+            .attempt(async { Err(throttled(Some(Duration::from_secs(1)))) })
+            .await;
+        assert!(first.is_err());
+
+        let started_at = Instant::now();
+        budget.attempt(async { Ok(()) }).await.unwrap();
+        assert!(
+            started_at.elapsed() >= Duration::from_millis(900),
+            "the next request must wait out the Retry-After the registry asked for"
+        );
+        assert!(!budget.abandoned());
+    }
+
+    #[tokio::test]
+    async fn a_pause_longer_than_the_throttle_allowance_abandons_the_session() {
+        let mut budget = StallBudget::new("uploads");
+        budget.set_budget(Duration::from_secs(1));
+
+        let outcome: Result<()> = budget
+            .attempt(async { Err(throttled(Some(Duration::from_secs(3600)))) })
+            .await;
+        assert!(outcome.is_err());
+        assert!(budget.abandoned());
+        assert!(budget.attempt(async { Ok(()) }).await.is_err());
     }
 }

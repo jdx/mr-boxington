@@ -961,6 +961,20 @@ pub fn is_remote_throttled(error: &eyre::Report) -> bool {
     })
 }
 
+/// Whether an OCI registry answered 429. Only registries pause every request
+/// on it; S3 keeps its per-request retry accounting.
+pub(crate) fn is_registry_throttled(error: &eyre::Report) -> bool {
+    error.chain().any(|source| {
+        matches!(
+            source.downcast_ref::<TransientRequest>(),
+            Some(TransientRequest::Registry {
+                throttled: true,
+                ..
+            })
+        )
+    })
+}
+
 impl std::fmt::Display for TransientRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
@@ -1069,6 +1083,7 @@ where
                 let requested = requested_retry_wait(&error);
                 if let (Some(budget), Some(wait)) = (budget, requested)
                     && !is_write_conflict(&error)
+                    && !is_registry_throttled(&error)
                 {
                     budget.charge(wait);
                     budget.check()?;
