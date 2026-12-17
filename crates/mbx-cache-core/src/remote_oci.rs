@@ -14,13 +14,13 @@
 //! not implement them.
 
 use crate::reachability::Reachability;
-use crate::stall::StallBudget;
+use crate::stall::{LOOKUP_DEADLINE, LookupDeadline, StallBudget};
 use crate::upload_timer::{UploadTimer, diagnostic_chunk};
 use crate::{
     BlobPackReceipt, BlobSource, BlobUpload, CacheDigest, MAX_REMOTE_BLOB_BYTES,
     MAX_REMOTE_JSON_BYTES, ManifestPutOutcome, RemoteActionManifest, RemoteActionResult,
     RemoteBlobAbsent, RemoteBlobPack, TransientRequest, parse_strong_etag, read_bounded_json,
-    retry_async, retry_async_within,
+    retry_async, retry_async_throttled, retry_async_within,
 };
 use base64::Engine as _;
 use eyre::{Result, bail, eyre};
@@ -57,6 +57,8 @@ const EMPTY_CONFIG_DIGEST: &str =
 /// Media type of the layer that holds the mbx object.
 const LAYER_MEDIA_TYPE: &str = "application/vnd.mbx.object.v1";
 /// Bytes of an error body read before giving up on a diagnosis.
+/// The longest an action-result lookup waits out a throttling registry.
+const LOOKUP_THROTTLE_DEADLINE: Duration = Duration::from_secs(60);
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 /// Redirects followed while fetching one blob.
 const MAX_BLOB_REDIRECTS: usize = 4;
@@ -411,13 +413,65 @@ impl OciRemoteCache {
         .await
     }
 
+    /// Run a lookup that shares the uploads' pause: it waits the pause out
+    /// before each attempt, retries 429s without spending its ordinary
+    /// retries, and gives up as a whole after [`LOOKUP_THROTTLE_DEADLINE`].
+    /// A lookup holds a transfer permit and a compile may be waiting on it,
+    /// and a miss only costs a local build, so pauses are bounded too. It is a
+    /// read, so it stays available after uploads are abandoned.
+    async fn throttled_lookup<T, F, Fut>(
+        &self,
+        url: &Url,
+        deadline: Duration,
+        attempt: F,
+    ) -> Result<T>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        // The deadline bounds the time since the registry first throttled this
+        // lookup, not the whole read: a healthy download that keeps making
+        // progress is not what it is for. It is checked before every wait and
+        // attempt, so it ends waits and never a request on the wire.
+        let limit = LookupDeadline::new(deadline);
+        let result = LOOKUP_DEADLINE
+            .scope(limit, async {
+                retry_async_throttled("GET", url, self.retries, || async {
+                    // Before each attempt, whether or not a pause is left to
+                    // wait out, so a lookup past its deadline stops even after
+                    // uploads were abandoned.
+                    LOOKUP_DEADLINE.with(LookupDeadline::check)?;
+                    self.write_stall.pause_remaining().await?;
+                    let outcome = attempt().await;
+                    if let Err(error) = &outcome
+                        && crate::is_registry_throttled(error)
+                    {
+                        LOOKUP_DEADLINE.with(LookupDeadline::note_throttled);
+                    }
+                    outcome
+                })
+                .await
+            })
+            .await;
+        if result.is_ok() {
+            self.write_stall.succeeded();
+        }
+        result
+    }
+
     pub(crate) async fn get_action_manifest(
         &self,
         key: &CacheDigest,
     ) -> Result<Option<RemoteActionManifest>> {
         let tag = self.tag(ObjectKind::ActionManifest, key)?;
         let url = self.repo_url(&format!("manifests/{tag}"))?;
-        retry_async("GET", &url, self.retries, || async {
+        // The read that rebuilds a task manifest also feeds its publication, so
+        // it may use the whole throttle allowance that the uploads have.
+        let deadline = self
+            .write_stall
+            .throttle_allowance()
+            .max(LOOKUP_THROTTLE_DEADLINE);
+        self.throttled_lookup(&url, deadline, || async {
             let response = self
                 .registry_request(
                     &self.client,
@@ -437,6 +491,7 @@ impl OciRemoteCache {
             }
             let etag = manifest_etag(response.headers())?;
             let manifest = read_manifest(response).await?;
+            self.write_stall.pause_remaining().await?;
             let Some(bytes) = self.fetch_layer(&manifest, MAX_REMOTE_JSON_BYTES).await? else {
                 return Ok(None);
             };
@@ -481,6 +536,9 @@ impl OciRemoteCache {
             self.retries,
             || async {
                 self.write_stall.check()?;
+                // The read that rebuilds the manifest is a GET, which the
+                // pause does not gate, so wait it out here.
+                self.write_stall.wait_out_pause().await?;
                 let body = match manifest().await {
                     Ok(body) => body,
                     Err(error) => return Ok(Err(error)),
@@ -635,11 +693,14 @@ impl OciRemoteCache {
     ) -> Result<Option<Vec<u8>>> {
         let tag = self.tag(kind, digest)?;
         let url = self.repo_url(&format!("manifests/{tag}"))?;
-        retry_async("GET", &url, self.retries, || async {
+        let attempt = || async {
             let Some(manifest) = self.fetch_manifest(kind, digest).await? else {
                 return Ok(None);
             };
             let limit = layer_byte_limit(kind, digest)?;
+            if !matches!(kind, ObjectKind::Blob) {
+                self.write_stall.pause_remaining().await?;
+            }
             match self.fetch_layer(&manifest, limit).await? {
                 Some(bytes) => Ok(Some(bytes)),
                 None if matches!(kind, ObjectKind::Blob) => {
@@ -648,8 +709,14 @@ impl OciRemoteCache {
                 }
                 None => Ok(None),
             }
-        })
-        .await
+        };
+        if matches!(kind, ObjectKind::Blob) {
+            return retry_async("GET", &url, self.retries, attempt).await;
+        }
+        // Action results are looked up while uploads are being published.
+        // Blob reads keep the ordinary retries.
+        self.throttled_lookup(&url, LOOKUP_THROTTLE_DEADLINE, attempt)
+            .await
     }
 
     /// Whether the tag exists and still names a layer the registry holds.
@@ -744,6 +811,7 @@ impl OciRemoteCache {
                 .reachability
                 .send(self.client.get(current.clone()))
                 .await?;
+            self.note_throttle(&response);
         }
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -923,6 +991,7 @@ impl OciRemoteCache {
                 .reachability
                 .send(self.client.get(current.clone()).header(RANGE, "bytes=0-0"))
                 .await?;
+            self.note_throttle(&response);
         }
         match response.status() {
             StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE => {
@@ -940,15 +1009,22 @@ impl OciRemoteCache {
         // Bearer setup keeps its own request timeouts. The upload-start
         // deadline covers only the POST that returns the upload Location.
         self.ensure_bearer().await?;
+        // Wait out a pause before the start deadline begins: a registry that
+        // asked for a break must not make the wait look like a stalled upload.
+        self.write_stall.wait_out_pause().await?;
+        let accept = [(reqwest::header::ACCEPT, LAYER_MEDIA_TYPE.to_string())];
         let response = tokio::time::timeout(
             self.upload_idle_timeout,
-            self.registry_request(
-                &self.client,
-                reqwest::Method::POST,
-                &start,
-                LAYER_MEDIA_TYPE,
-                None,
-            ),
+            self.registry_request_body(RegistryCall {
+                client: &self.client,
+                method: reqwest::Method::POST,
+                url: &start,
+                headers: &accept,
+                body: RegistryBody::None,
+                length: None,
+                timer: None,
+                gated: false,
+            }),
         )
         .await
         .map_err(|_| {
@@ -978,6 +1054,9 @@ impl OciRemoteCache {
             RegistryBody::Path(path) => tokio::fs::metadata(path).await?.len(),
             RegistryBody::None => 0,
         };
+        // The delegated completion request honours a pause that began while
+        // the start request was in flight.
+        self.write_stall.wait_out_pause().await?;
         let timer = UploadTimer::new(self.upload_idle_timeout);
         let headers = [(CONTENT_TYPE, "application/octet-stream".to_string())];
         let call = RegistryCall {
@@ -988,6 +1067,7 @@ impl OciRemoteCache {
             body,
             length: Some(length),
             timer: Some(&timer),
+            gated: true,
         };
         let response = if self.upload_stays_on_registry(&upload) {
             self.registry_request_body(call).await?
@@ -995,7 +1075,9 @@ impl OciRemoteCache {
             // A delegated upload URL is authorized by the registry's Location.
             // The registry bearer stays on the registry.
             let request = self.request_with_body(&call).await?;
-            timer.bound(self.reachability.send(request)).await?
+            let response = timer.bound(self.reachability.send(request)).await?;
+            self.note_throttle(&response);
+            response
         };
         if response.status().is_success() {
             return Ok(());
@@ -1055,17 +1137,25 @@ impl OciRemoteCache {
             body,
             length,
             timer: None,
+            gated: true,
         })
         .await
     }
 
     async fn registry_request_body(&self, call: RegistryCall<'_>) -> Result<reqwest::Response> {
+        // An upload runs several requests inside one attempt, so the pause a
+        // 429 started has to be honoured before each of them, not only
+        // before the first.
+        if call.gated && call.method != reqwest::Method::GET {
+            self.write_stall.wait_out_pause().await?;
+        }
         self.ensure_bearer().await?;
         let request = self.authorize(self.request_with_body(&call).await?).await?;
         let response = match call.timer {
             Some(timer) => timer.bound(self.reachability.send(request)).await?,
             None => self.reachability.send(request).await?,
         };
+        self.note_throttle(&response);
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
@@ -1074,10 +1164,26 @@ impl OciRemoteCache {
         *self.bearer.lock().unwrap() = None;
         self.ensure_bearer_from(response).await?;
         let request = self.authorize(self.request_with_body(&call).await?).await?;
-        match call.timer {
-            Some(timer) => timer.bound(self.reachability.send(request)).await,
-            None => self.reachability.send(request).await,
+        let response = match call.timer {
+            Some(timer) => timer.bound(self.reachability.send(request)).await?,
+            None => self.reachability.send(request).await?,
+        };
+        self.note_throttle(&response);
+        Ok(response)
+    }
+
+    /// Start the shared pause when the registry answers 429. Every response
+    /// is recorded here, once, wherever its error later surfaces.
+    fn note_throttle(&self, response: &reqwest::Response) {
+        if response.status() != StatusCode::TOO_MANY_REQUESTS {
+            return;
         }
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_retry_after);
+        self.write_stall.throttled(retry_after);
     }
 
     async fn request_with_body(&self, call: &RegistryCall<'_>) -> Result<reqwest::RequestBuilder> {
@@ -1125,6 +1231,7 @@ impl OciRemoteCache {
         }
         let probe = self.registry_url("v2/")?;
         let response = self.reachability.send(self.client.get(probe)).await?;
+        self.note_throttle(&response);
         if response.status().is_success() {
             return Ok(());
         }
@@ -1164,6 +1271,7 @@ impl OciRemoteCache {
             request = request.header(AUTHORIZATION, format!("Basic {basic}"));
         }
         let response = self.reachability.send(request).await?;
+        self.note_throttle(&response);
         if !response.status().is_success() {
             return Err(FailedRequest::read(response, self.upload_idle_timeout)
                 .await
@@ -1270,6 +1378,9 @@ struct RegistryCall<'a> {
     body: RegistryBody<'a>,
     length: Option<u64>,
     timer: Option<&'a UploadTimer>,
+    /// Whether to wait out the shared pause first. A caller that already did,
+    /// and then bounds the request with a deadline, turns it off.
+    gated: bool,
 }
 
 #[derive(Deserialize)]

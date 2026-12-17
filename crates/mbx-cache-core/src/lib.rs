@@ -961,6 +961,30 @@ pub fn is_remote_throttled(error: &eyre::Report) -> bool {
     })
 }
 
+/// Whether an OCI registry answered 429. Only registries pause every request
+/// on it; S3 keeps its per-request retry accounting.
+/// Whether the error came from an OCI registry, not S3 or the cache server.
+pub(crate) fn is_registry_error(error: &eyre::Report) -> bool {
+    error.chain().any(|source| {
+        matches!(
+            source.downcast_ref::<TransientRequest>(),
+            Some(TransientRequest::Registry { .. })
+        )
+    })
+}
+
+pub(crate) fn is_registry_throttled(error: &eyre::Report) -> bool {
+    error.chain().any(|source| {
+        matches!(
+            source.downcast_ref::<TransientRequest>(),
+            Some(TransientRequest::Registry {
+                throttled: true,
+                ..
+            })
+        )
+    })
+}
+
 impl std::fmt::Display for TransientRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
@@ -1029,6 +1053,13 @@ pub(crate) fn is_transient(error: &eyre::Report) -> bool {
     })
 }
 
+/// Most retries one request spends on 429s once its ordinary retries are used.
+const MAX_THROTTLED_RETRIES: u32 = 100;
+/// The longest one throttled retry of a request without a stall budget sleeps,
+/// and the most such a request sleeps in all.
+const MAX_UNBUDGETED_THROTTLE_WAIT: Duration = Duration::from_secs(30);
+const MAX_UNBUDGETED_THROTTLE_TOTAL: Duration = Duration::from_secs(300);
+
 async fn retry_async<F, Fut, T>(verb: &str, url: &Url, retries: i64, operation: F) -> Result<T>
 where
     F: FnMut() -> Fut,
@@ -1049,6 +1080,36 @@ async fn retry_async_within<F, Fut, T>(
     verb: &str,
     url: &Url,
     retries: i64,
+    operation: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    retry_with(budget, budget.is_some(), verb, url, retries, operation).await
+}
+
+/// [`retry_async`] for a request that shares a registry's throttle pause but
+/// not its upload budget: a 429 does not use up its ordinary retries.
+async fn retry_async_throttled<F, Fut, T>(
+    verb: &str,
+    url: &Url,
+    retries: i64,
+    operation: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    retry_with(None, true, verb, url, retries, operation).await
+}
+
+async fn retry_with<F, Fut, T>(
+    budget: Option<&stall::StallBudget>,
+    extend_throttled: bool,
+    verb: &str,
+    url: &Url,
+    retries: i64,
     mut operation: F,
 ) -> Result<T>
 where
@@ -1058,17 +1119,33 @@ where
     let mut delays = retry_delays(retries);
     let mut attempt = 1;
     let mut failed_attempt = None;
+    let mut throttled_retries = 0u32;
+    let mut throttled_wait = Duration::ZERO;
     loop {
         let started_at = Instant::now();
         match operation().await {
             Ok(value) => return Ok(value),
             Err(error) if is_transient(&error) => {
-                let Some(delay) = delays.next() else {
-                    return Err(error);
+                // A throttling registry is busy, not failing: its pauses are
+                // bounded by the stall budget's throttle allowance, so they do
+                // not use up the retries meant for ordinary failures.
+                let throttled = extend_throttled && is_registry_throttled(&error);
+                throttled_retries += u32::from(throttled);
+                let delay = if throttled {
+                    if throttled_retries > MAX_THROTTLED_RETRIES {
+                        return Err(error);
+                    }
+                    Duration::from_millis(200)
+                } else {
+                    let Some(delay) = delays.next() else {
+                        return Err(error);
+                    };
+                    delay
                 };
                 let requested = requested_retry_wait(&error);
                 if let (Some(budget), Some(wait)) = (budget, requested)
                     && !is_write_conflict(&error)
+                    && !is_registry_throttled(&error)
                 {
                     budget.charge(wait);
                     budget.check()?;
@@ -1077,11 +1154,46 @@ where
                     Some(retry_after) => delay.max(retry_after),
                     None => delay,
                 };
+                // A request with no upload budget to abandon (a read) bounds its
+                // own throttle waits: one wait is capped, and so is their total.
+                let unbounded = budget.is_none_or(stall::StallBudget::is_unlimited);
+                let delay = if extend_throttled && unbounded && is_registry_error(&error) {
+                    let delay = delay.min(MAX_UNBUDGETED_THROTTLE_WAIT);
+                    throttled_wait += delay;
+                    if throttled_wait > MAX_UNBUDGETED_THROTTLE_TOTAL {
+                        return Err(error);
+                    }
+                    delay
+                } else {
+                    delay
+                };
                 warn!(
                     "HTTP {verb} {url} attempt {attempt} failed after {:?} (transient): {error}; retrying in {delay:?}",
                     started_at.elapsed()
                 );
-                tokio::time::sleep(delay).await;
+                // Sliced, so a session whose uploads were abandoned meanwhile
+                // does not sleep out a long `Retry-After`.
+                let wake = Instant::now() + delay;
+                loop {
+                    let left = wake.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    let slice = left.min(Duration::from_secs(1));
+                    tokio::time::sleep(slice).await;
+                    if throttled {
+                        // Waiting on a registry is not time it cost an attempt.
+                        stall::note_paused(slice);
+                    }
+                    if let Some(budget) = budget {
+                        budget.check()?;
+                    }
+                    // A lookup's deadline ends the sleep too, not only the
+                    // wait on a shared pause.
+                    stall::LOOKUP_DEADLINE
+                        .try_with(stall::LookupDeadline::check)
+                        .unwrap_or(Ok(()))?;
+                }
                 attempt += 1;
                 failed_attempt = Some(error);
             }
