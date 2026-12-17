@@ -80,10 +80,9 @@ impl StallBudget {
     /// Sleep out a pause without failing when uploads were abandoned, for
     /// reads that share the pause but outlive the uploads.
     pub(crate) async fn pause_remaining(&self) {
-        // A read holds a transfer permit while it waits, so it never waits
-        // longer than one capped pause, however long the registry asked for.
-        let give_up_at = Instant::now() + MAX_THROTTLE_PAUSE;
-        while !self.abandoned() && Instant::now() < give_up_at {
+        // A pause longer than the throttle allowance abandons uploads and
+        // clears itself, so what is left to wait out is within that allowance.
+        while !self.abandoned() {
             let until = *self.pause_until.lock().unwrap_or_else(|e| e.into_inner());
             let Some(wait) = until.and_then(|until| until.checked_duration_since(Instant::now()))
             else {
