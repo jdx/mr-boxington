@@ -1066,6 +1066,36 @@ async fn retry_async_within<F, Fut, T>(
     verb: &str,
     url: &Url,
     retries: i64,
+    operation: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    retry_with(budget, budget.is_some(), verb, url, retries, operation).await
+}
+
+/// [`retry_async`] for a request that shares a registry's throttle pause but
+/// not its upload budget: a 429 does not use up its ordinary retries.
+async fn retry_async_throttled<F, Fut, T>(
+    verb: &str,
+    url: &Url,
+    retries: i64,
+    operation: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    retry_with(None, true, verb, url, retries, operation).await
+}
+
+async fn retry_with<F, Fut, T>(
+    budget: Option<&stall::StallBudget>,
+    extend_throttled: bool,
+    verb: &str,
+    url: &Url,
+    retries: i64,
     mut operation: F,
 ) -> Result<T>
 where
@@ -1084,7 +1114,7 @@ where
                 // A throttling registry is busy, not failing: its pauses are
                 // bounded by the stall budget's throttle allowance, so they do
                 // not use up the retries meant for ordinary failures.
-                let throttled = budget.is_some() && is_registry_throttled(&error);
+                let throttled = extend_throttled && is_registry_throttled(&error);
                 throttled_retries += u32::from(throttled);
                 let delay = match delays.next() {
                     Some(delay) => delay,

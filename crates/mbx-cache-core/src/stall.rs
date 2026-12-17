@@ -80,12 +80,16 @@ impl StallBudget {
     /// Sleep out a pause without failing when uploads were abandoned, for
     /// reads that share the pause but outlive the uploads.
     pub(crate) async fn pause_remaining(&self) {
-        while let Some(wait) = {
+        while !self.abandoned() {
             let until = *self.pause_until.lock().unwrap_or_else(|e| e.into_inner());
-            until.and_then(|until| until.checked_duration_since(Instant::now()))
-        } {
-            tokio::time::sleep(wait).await;
-            note_paused(wait);
+            let Some(wait) = until.and_then(|until| until.checked_duration_since(Instant::now()))
+            else {
+                return;
+            };
+            // Sliced, so giving up on uploads ends the wait.
+            let slice = wait.min(Duration::from_secs(1));
+            tokio::time::sleep(slice).await;
+            note_paused(slice);
         }
     }
 
@@ -123,6 +127,8 @@ impl StallBudget {
         );
         let limit = self.budget.saturating_mul(THROTTLE_BUDGET_FACTOR);
         if total >= limit && !self.abandoned.swap(true, Ordering::Relaxed) {
+            // Nothing will be sent again, so nobody has to wait the pause out.
+            *self.pause_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
             warn!(
                 "remote cache {} gave up after the remote throttled them for {total:?}, over the {limit:?} allowance; skipping them for the rest of this session",
                 self.what

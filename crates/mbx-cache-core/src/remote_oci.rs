@@ -20,7 +20,7 @@ use crate::{
     BlobPackReceipt, BlobSource, BlobUpload, CacheDigest, MAX_REMOTE_BLOB_BYTES,
     MAX_REMOTE_JSON_BYTES, ManifestPutOutcome, RemoteActionManifest, RemoteActionResult,
     RemoteBlobAbsent, RemoteBlobPack, TransientRequest, parse_strong_etag, read_bounded_json,
-    retry_async, retry_async_within,
+    retry_async, retry_async_throttled, retry_async_within,
 };
 use base64::Engine as _;
 use eyre::{Result, bail, eyre};
@@ -417,41 +417,36 @@ impl OciRemoteCache {
     ) -> Result<Option<RemoteActionManifest>> {
         let tag = self.tag(ObjectKind::ActionManifest, key)?;
         let url = self.repo_url(&format!("manifests/{tag}"))?;
-        // The manifest read before a write shares the uploads' pause and their
-        // throttle allowance, so a 429 here waits it out instead of spending
-        // the ordinary retries.
-        retry_async_within(
-            Some(&self.write_stall),
-            "GET",
-            &url,
-            self.retries,
-            || async {
-                self.write_stall.pause_remaining().await;
-                let response = self
-                    .registry_request(
-                        &self.client,
-                        reqwest::Method::GET,
-                        &url,
-                        MANIFEST_MEDIA_TYPE,
-                        None,
-                    )
-                    .await?;
-                if response.status() == StatusCode::NOT_FOUND {
-                    return Ok(None);
-                }
-                if !response.status().is_success() {
-                    return Err(FailedRequest::read(response, self.upload_idle_timeout)
-                        .await
-                        .report("read", &url));
-                }
-                let etag = manifest_etag(response.headers())?;
-                let manifest = read_manifest(response).await?;
-                let Some(bytes) = self.fetch_layer(&manifest, MAX_REMOTE_JSON_BYTES).await? else {
-                    return Ok(None);
-                };
-                Ok(Some(RemoteActionManifest { bytes, etag }))
-            },
-        )
+        // The manifest read before a write shares the uploads' pause, so a 429
+        // here waits it out instead of spending the ordinary retries. It is a
+        // read, so it stays available after uploads are abandoned.
+        retry_async_throttled("GET", &url, self.retries, || async {
+            self.write_stall.pause_remaining().await;
+            let response = self
+                .registry_request(
+                    &self.client,
+                    reqwest::Method::GET,
+                    &url,
+                    MANIFEST_MEDIA_TYPE,
+                    None,
+                )
+                .await?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !response.status().is_success() {
+                return Err(FailedRequest::read(response, self.upload_idle_timeout)
+                    .await
+                    .report("read", &url));
+            }
+            let etag = manifest_etag(response.headers())?;
+            let manifest = read_manifest(response).await?;
+            self.write_stall.pause_remaining().await;
+            let Some(bytes) = self.fetch_layer(&manifest, MAX_REMOTE_JSON_BYTES).await? else {
+                return Ok(None);
+            };
+            Ok(Some(RemoteActionManifest { bytes, etag }))
+        })
         .await
     }
 
@@ -1105,10 +1100,12 @@ impl OciRemoteCache {
         *self.bearer.lock().unwrap() = None;
         self.ensure_bearer_from(response).await?;
         let request = self.authorize(self.request_with_body(&call).await?).await?;
-        match call.timer {
-            Some(timer) => timer.bound(self.reachability.send(request)).await,
-            None => self.reachability.send(request).await,
-        }
+        let response = match call.timer {
+            Some(timer) => timer.bound(self.reachability.send(request)).await?,
+            None => self.reachability.send(request).await?,
+        };
+        self.note_throttle(&response);
+        Ok(response)
     }
 
     /// Start the shared pause when the registry answers 429. Every response
@@ -1170,6 +1167,7 @@ impl OciRemoteCache {
         }
         let probe = self.registry_url("v2/")?;
         let response = self.reachability.send(self.client.get(probe)).await?;
+        self.note_throttle(&response);
         if response.status().is_success() {
             return Ok(());
         }
@@ -1209,6 +1207,7 @@ impl OciRemoteCache {
             request = request.header(AUTHORIZATION, format!("Basic {basic}"));
         }
         let response = self.reachability.send(request).await?;
+        self.note_throttle(&response);
         if !response.status().is_success() {
             return Err(FailedRequest::read(response, self.upload_idle_timeout)
                 .await
