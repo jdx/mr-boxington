@@ -1045,6 +1045,10 @@ pub(crate) fn is_transient(error: &eyre::Report) -> bool {
 
 /// Most retries one request spends on 429s once its ordinary retries are used.
 const MAX_THROTTLED_RETRIES: u32 = 100;
+/// The longest one throttled retry of a request without a stall budget sleeps,
+/// and the most such a request sleeps in all.
+const MAX_UNBUDGETED_THROTTLE_WAIT: Duration = Duration::from_secs(30);
+const MAX_UNBUDGETED_THROTTLE_TOTAL: Duration = Duration::from_secs(300);
 
 async fn retry_async<F, Fut, T>(verb: &str, url: &Url, retries: i64, operation: F) -> Result<T>
 where
@@ -1106,6 +1110,7 @@ where
     let mut attempt = 1;
     let mut failed_attempt = None;
     let mut throttled_retries = 0u32;
+    let mut throttled_wait = Duration::ZERO;
     loop {
         let started_at = Instant::now();
         match operation().await {
@@ -1138,6 +1143,18 @@ where
                 let delay = match requested {
                     Some(retry_after) => delay.max(retry_after),
                     None => delay,
+                };
+                // A request with no upload budget to abandon (a read) bounds its
+                // own throttle waits: one wait is capped, and so is their total.
+                let delay = if throttled && budget.is_none() {
+                    let delay = delay.min(MAX_UNBUDGETED_THROTTLE_WAIT);
+                    throttled_wait += delay;
+                    if throttled_wait > MAX_UNBUDGETED_THROTTLE_TOTAL {
+                        return Err(error);
+                    }
+                    delay
+                } else {
+                    delay
                 };
                 warn!(
                     "HTTP {verb} {url} attempt {attempt} failed after {:?} (transient): {error}; retrying in {delay:?}",
