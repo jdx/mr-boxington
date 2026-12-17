@@ -15,7 +15,7 @@ use mbx_cache_core::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -115,10 +115,10 @@ impl Candidate {
         if servers.is_empty() {
             return None;
         }
-        // Only packages Cargo downloaded: their sources are one directory
-        // that never changes. A workspace's own crates read from anywhere in
-        // the checkout, through whatever links it has, and stay here for now.
-        if !is_downloaded_package() {
+        // Downloaded packages and the workspace's own crates. Anything else,
+        // a path dependency outside the workspace for example, stays here:
+        // its sources are not this compilation's to describe.
+        if !is_sendable_package() {
             return None;
         }
         let rustc = PathBuf::from(rustc);
@@ -817,12 +817,16 @@ impl Accepted {
             let path = by_digest
                 .get(digest.hash.as_str())
                 .ok_or_else(|| eyre!("the server asked for an input that was not offered"))?;
-            let mut file = std::fs::File::open(path)?;
+            let mut file = open_planned_input(path, &plan.execute.roots)?;
             ensure!(
                 file.metadata()?.len() == digest.size,
                 "{} changed while it was being sent",
                 path.display()
             );
+            // The bytes sent are a snapshot of the handle that was checked.
+            // Hashing the live file and then reading it again would disclose a
+            // concurrent write the server later rejects.
+            let mut snapshot = snapshot_planned_input(&mut file, path, &digest)?;
             record.sent += 1;
             record.sent_bytes += digest.size;
             write_message_from(
@@ -830,7 +834,7 @@ impl Accepted {
                 &Message::Blob {
                     digest: digest.clone(),
                 },
-                &mut file,
+                &mut snapshot,
                 digest.size,
             )?;
         }
@@ -874,6 +878,7 @@ impl Accepted {
                 ))
         );
         reads_nothing_withheld(request.dep_info, &plan.withheld)?;
+        reads_no_withheld_files(request.dep_info)?;
         // A server that could not find an output leaves it out, and says the
         // compiler succeeded all the same. What is at that path here is then
         // whatever an earlier build left, or nothing.
@@ -936,6 +941,8 @@ impl<R: Read> Read for Diagnostics<'_, R> {
                                 ));
                             }
                             reads_nothing_withheld(&self.dep_info, self.withheld)
+                                .map_err(std::io::Error::other)?;
+                            reads_no_withheld_files(&self.dep_info)
                                 .map_err(std::io::Error::other)?;
                             self.checked = true;
                         }
@@ -1084,7 +1091,7 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or_else(|| eyre!("Cargo did not say where the package is"))?;
-    let source_root = source_root(&manifest_dir);
+    let (source_root, workspace) = compilation_sources(&manifest_dir)?;
     let out_dir = std::env::var_os("OUT_DIR")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute() && path.is_dir());
@@ -1092,9 +1099,14 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
     let outputs: HashSet<&Path> = request.outputs.iter().map(PathBuf::as_path).collect();
 
     let mut inputs = Inputs::default();
-    inputs.tree(&source_root, true)?;
+    // The managed target is a symlink out of the checkout. Walking it would
+    // record that link, and the sandbox would then follow it to a directory
+    // it does not show. The artifacts a compilation reads are listed from
+    // the search directories Cargo names, at the paths the compiler uses.
+    let skip_target = workspace.then(|| source_root.join("target"));
+    inputs.tree(&source_root, true, skip_target.as_deref())?;
     if let Some(out_dir) = &out_dir {
-        inputs.tree(out_dir, true)?;
+        inputs.tree(out_dir, true, None)?;
     }
     let library = std::env::consts::DLL_EXTENSION;
     for directory in &searched.dependencies {
@@ -1120,6 +1132,7 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
     let downloaded: Vec<PathBuf> = cargo_home()
         .map(|home| vec![home.join("registry/src"), home.join("git/checkouts")])
         .unwrap_or_default();
+    let workspace_root = workspace.then(|| source_root.clone());
     let mut beside: BTreeSet<PathBuf> = searched
         .dependencies
         .iter()
@@ -1135,8 +1148,11 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
     let mut resolved = Resolved::default();
     for directory in &beside {
         for dependency in dependency_sources(directory, working_dir)? {
+            let local = workspace_root
+                .as_ref()
+                .is_some_and(|root| dependency.is_in_workspace(root, &downloaded));
             ensure!(
-                dependency.is_downloaded(&downloaded),
+                dependency.is_downloaded(&downloaded) || local,
                 "it depends on a crate Cargo did not download ({})",
                 dependency.dep_info.display()
             );
@@ -1151,19 +1167,56 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
                     && let Ok(metadata) = std::fs::metadata(&source)
                     && metadata.is_file()
                 {
-                    // Its name is in a downloaded package. What is sent is
-                    // the file the name leads to, which a link can put
-                    // anywhere.
+                    // What is sent is the file the name leads to, which a
+                    // link can put anywhere. A downloaded crate may read
+                    // only what Cargo downloaded. A workspace crate may
+                    // also read the checkout.
+                    let mut roots: Vec<&PathBuf> = downloaded.iter().chain(&out_dir).collect();
+                    if local && let Some(root) = &workspace_root {
+                        roots.push(root);
+                    }
                     ensure!(
-                        resolved.is_inside(&source, downloaded.iter().chain(&out_dir)),
-                        "a crate it depends on reads a file through a link out of what Cargo \
-                         downloaded ({})",
+                        resolved.is_inside(&source, roots.iter().copied()),
+                        "a crate it depends on reads a file through a link out of what may be \
+                         sent ({})",
                         source.display()
                     );
                     inputs.file(source, &metadata)?;
                 }
             }
             described.insert(dep_info);
+        }
+    }
+    if workspace {
+        let mut roots: Vec<&PathBuf> = downloaded.iter().collect();
+        roots.push(&source_root);
+        if let Some(out_dir) = &out_dir {
+            roots.push(out_dir);
+        }
+        for (path, target) in &inputs.symlinks {
+            // The worker recreates this target. Approving whatever the path
+            // resolves to now would send a target this check never read.
+            ensure!(
+                std::fs::read_link(path).is_ok_and(|current| current == *target),
+                "the workspace link changed while it was being planned ({})",
+                path.display()
+            );
+            let named = if target.is_absolute() {
+                target.clone()
+            } else {
+                path.parent().unwrap_or(path).join(target)
+            };
+            ensure!(
+                std::fs::canonicalize(&named).is_ok(),
+                "the workspace reads a link that does not resolve here ({})",
+                path.display()
+            );
+            ensure!(
+                resolved.is_inside(path, roots.iter().copied())
+                    && resolved.is_inside(&named, roots.iter().copied()),
+                "the workspace reads a file through a link out of the checkout ({})",
+                path.display()
+            );
         }
     }
     for directory in &searched.any_kind {
@@ -1270,16 +1323,50 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
     })
 }
 
-/// Whether the package being compiled is one Cargo downloaded: from a
-/// registry or a git repository.
-fn is_downloaded_package() -> bool {
+/// Whether the package being compiled may be described to a server: one
+/// Cargo downloaded, or one whose sources are in this workspace.
+fn is_sendable_package() -> bool {
     let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from) else {
         return false;
     };
+    is_downloaded_manifest(&manifest_dir) || workspace_containing(&manifest_dir).is_some()
+}
+
+/// Whether `manifest_dir` is a package Cargo downloaded: from a registry or
+/// a git repository.
+fn is_downloaded_manifest(manifest_dir: &Path) -> bool {
     cargo_home().is_some_and(|home| {
         manifest_dir.starts_with(home.join("registry/src"))
             || manifest_dir.starts_with(home.join("git/checkouts"))
     })
+}
+
+/// The workspace root, when this package is one of its members.
+///
+/// Compared both as spelled and after resolving links, because Cargo and the
+/// session do not always name the same path the same way.
+fn workspace_containing(manifest_dir: &Path) -> Option<PathBuf> {
+    let root = std::env::var_os(crate::session::WORKSPACE_ROOT_ENV).map(PathBuf::from)?;
+    if !root.is_absolute() || !manifest_dir.is_absolute() {
+        return None;
+    }
+    if manifest_dir.starts_with(&root) {
+        return Some(root);
+    }
+    let real_root = std::fs::canonicalize(&root).ok()?;
+    let real_manifest = std::fs::canonicalize(manifest_dir).ok()?;
+    real_manifest.starts_with(&real_root).then_some(root)
+}
+
+/// Where this compilation's sources are read from, and whether that is the
+/// workspace rather than a package Cargo downloaded.
+fn compilation_sources(manifest_dir: &Path) -> Result<(PathBuf, bool)> {
+    if is_downloaded_manifest(manifest_dir) {
+        return Ok((source_root(manifest_dir), false));
+    }
+    let root = workspace_containing(manifest_dir)
+        .ok_or_else(|| eyre!("the package is neither downloaded nor in the workspace"))?;
+    Ok((root, true))
 }
 
 fn cargo_home() -> Option<PathBuf> {
@@ -1360,6 +1447,25 @@ impl Described {
                 .sources
                 .iter()
                 .all(|source| fetched(source) || generated(source))
+    }
+
+    /// Whether this is a crate of the workspace: it has sources under
+    /// `workspace`, and the only others are downloaded sources or files its
+    /// own build script generated. A crate that also reads a path outside
+    /// both is not, and none of its files are sent.
+    pub(super) fn is_in_workspace(&self, workspace: &Path, downloaded: &[PathBuf]) -> bool {
+        let fetched = |source: &Path| downloaded.iter().any(|root| source.starts_with(root));
+        let local = |source: &Path| source.starts_with(workspace);
+        let generated = |source: &Path| {
+            self.out_dir
+                .as_deref()
+                .is_some_and(|out_dir| source.starts_with(out_dir))
+        };
+        self.sources.iter().any(|source| local(source))
+            && self
+                .sources
+                .iter()
+                .all(|source| local(source) || fetched(source) || generated(source))
     }
 }
 
@@ -1570,6 +1676,9 @@ impl Inputs {
         // `src/../README.md` is how rustc records an `include_str!` of a
         // file beside `src`. The sandbox holds it where that leads.
         let path = normalized(&path);
+        if withheld_input(&path) {
+            return Ok(());
+        }
         ensure!(is_plain(&path), "{} is not a plain path", path.display());
         #[cfg(unix)]
         let executable = {
@@ -1593,8 +1702,9 @@ impl Inputs {
     }
 
     /// Everything under `directory`, except version-control data, other
-    /// checkouts nested in it, and build output.
-    fn tree(&mut self, directory: &Path, top: bool) -> Result<()> {
+    /// checkouts nested in it, build output, and `skip` when that path is
+    /// inside it.
+    fn tree(&mut self, directory: &Path, top: bool, skip: Option<&Path>) -> Result<()> {
         if !top && (directory.join("CACHEDIR.TAG").exists() || directory.join(".git").exists()) {
             return Ok(());
         }
@@ -1606,6 +1716,9 @@ impl Inputs {
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
+            if skip.is_some_and(|skip| path == skip) {
+                continue;
+            }
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 let skipped = entry
@@ -1613,11 +1726,13 @@ impl Inputs {
                     .to_str()
                     .is_some_and(|name| SKIPPED_DIRECTORIES.contains(&name));
                 if !skipped {
-                    self.tree(&path, false)?;
+                    self.tree(&path, false, skip)?;
                 }
             } else if kind.is_symlink() {
-                self.symlinks
-                    .insert(path.clone(), std::fs::read_link(&path)?);
+                if !withheld_input(&path) {
+                    self.symlinks
+                        .insert(path.clone(), std::fs::read_link(&path)?);
+                }
             } else if kind.is_file() {
                 self.file(path, &entry.metadata()?)?;
             }
@@ -1717,6 +1832,128 @@ fn environment() -> (Vec<(String, String)>, BTreeSet<String>) {
     (sent, withheld)
 }
 
+/// Whether this path, or the file a link leads to, has a credential-like name.
+/// A link named as an ordinary file can still lead to a withheld file, and
+/// following it would send that file's bytes.
+pub(super) fn withheld_input(path: &Path) -> bool {
+    is_withheld_file(path)
+        || (std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+            && std::fs::canonicalize(path).is_ok_and(|target| is_withheld_file(&target)))
+}
+
+/// Whether a file name looks like a credential. The compiler may still read
+/// it; that compilation then stays on the building machine.
+pub(super) fn is_withheld_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env" || lower.starts_with(".env.") {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519" | ".netrc" | ".npmrc"
+    ) {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "API_KEY",
+        "PRIVATE_KEY",
+    ]
+    .iter()
+    .any(|mark| upper.contains(mark))
+        || upper.ends_with("_KEY")
+        || upper.ends_with(".PEM")
+        || upper.ends_with(".KEY")
+}
+
+/// Open a planned input only while its content is still a regular file inside
+/// the directories this compilation may send.
+///
+/// Planning records the path Cargo named. A search directory or a dependency
+/// source may name that file through a link, and the digest is the target's.
+pub(super) fn open_planned_input(path: &Path, roots: &[PathBuf]) -> Result<std::fs::File> {
+    let metadata = std::fs::symlink_metadata(path)
+        .wrap_err_with(|| format!("failed to read {}", path.display()))?;
+    let kind = metadata.file_type();
+    ensure!(
+        kind.is_file() || kind.is_symlink(),
+        "{} is no longer a regular file",
+        path.display()
+    );
+    let mut resolved = Resolved::default();
+    ensure!(
+        resolved.is_inside(path, roots),
+        "{} is no longer inside what may be sent",
+        path.display()
+    );
+    if kind.is_symlink() {
+        let target = std::fs::canonicalize(path)
+            .wrap_err_with(|| format!("failed to read {}", path.display()))?;
+        ensure!(
+            !is_withheld_file(&target),
+            "{} leads to a file that is not sent to build servers",
+            path.display()
+        );
+        ensure!(
+            std::fs::symlink_metadata(&target)
+                .wrap_err_with(|| format!("failed to read {}", path.display()))?
+                .file_type()
+                .is_file(),
+            "{} is no longer a regular file",
+            path.display()
+        );
+        ensure!(
+            resolved.is_inside(&target, roots),
+            "{} is no longer inside what may be sent",
+            path.display()
+        );
+    }
+    std::fs::File::open(path).wrap_err_with(|| format!("failed to read {}", path.display()))
+}
+
+/// Copy the opened input and accept it only when the copy still has the
+/// digest that was offered. The copy is what gets sent.
+fn snapshot_planned_input(
+    file: &mut std::fs::File,
+    path: &Path,
+    expected: &CacheDigest,
+) -> Result<std::fs::File> {
+    let mut snapshot = tempfile::tempfile()
+        .wrap_err_with(|| format!("failed to hold {} while it is sent", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        snapshot.write_all(&buffer[..read])?;
+        size += read as u64;
+        ensure!(
+            size <= expected.size,
+            "{} changed while it was being sent",
+            path.display()
+        );
+    }
+    ensure!(
+        size == expected.size && hasher.finalize().to_hex().as_str() == expected.hash,
+        "{} changed while it was being sent",
+        path.display()
+    );
+    snapshot.seek(SeekFrom::Start(0))?;
+    Ok(snapshot)
+}
+
 fn is_withheld(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     LOCAL_VARIABLES.contains(&name)
@@ -1740,6 +1977,21 @@ fn is_withheld(name: &str) -> bool {
 ///
 /// A file that cannot be read says nothing about what the crate read, and
 /// that is a failure too.
+/// Fail if the crate read a file whose name looks like a credential.
+fn reads_no_withheld_files(dep_info: &Path) -> Result<()> {
+    let text = std::fs::read(dep_info)
+        .wrap_err_with(|| format!("{} could not be read", dep_info.display()))?;
+    let text = String::from_utf8_lossy(&text);
+    for source in dep_info_sources(&text) {
+        ensure!(
+            !withheld_input(&source),
+            "the crate reads {}, which is not sent to build servers",
+            source.display()
+        );
+    }
+    Ok(())
+}
+
 fn reads_nothing_withheld(dep_info: &Path, withheld: &BTreeSet<String>) -> Result<()> {
     let text = std::fs::read(dep_info)
         .wrap_err_with(|| format!("{} could not be read", dep_info.display()))?;

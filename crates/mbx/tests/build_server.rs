@@ -24,8 +24,9 @@ fn sandbox_works() -> bool {
 }
 
 /// An application with one dependency that sits where Cargo unpacks registry
-/// packages, because only downloaded packages are sent to a server. The
-/// dependency includes a file from beside `src`, as real crates do.
+/// packages. The dependency includes a file from beside `src`, as real
+/// crates do. The application itself is a binary, which stays on this
+/// machine.
 fn fixture(root: &Path) -> PathBuf {
     let dependency = root.join("cargo-home/registry/src/test-index/served-0.1.0");
     std::fs::create_dir_all(dependency.join("src")).unwrap();
@@ -111,6 +112,318 @@ fn sent(root: &Path) -> Vec<serde_json::Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+/// A workspace whose library includes a file from beside its member.
+fn workspace_library(root: &Path) -> PathBuf {
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(workspace.join("member/src")).unwrap();
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"member\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.join("note.txt"), "from the workspace\n").unwrap();
+    std::fs::write(
+        workspace.join("member/Cargo.toml"),
+        "[package]\nname='member'\nversion='0.0.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("member/src/lib.rs"),
+        "pub const NOTE: &str = include_str!(\"../../note.txt\");\n\
+         pub fn answer() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(workspace.join("member/src")).unwrap();
+    // The library is the package's only target. A binary would be linked
+    // here, and this test is about the library compilation.
+    workspace
+}
+
+#[test]
+fn a_workspace_library_compiles_on_a_build_server_and_the_build_uses_its_output() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let workspace = workspace_library(&root);
+    let server = server_command(&root);
+    // Release, because a local development build compiles a workspace crate
+    // with incremental state, and incremental compilations stay local.
+    let build = mbx(&root, &workspace, &server)
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let records = sent(&root);
+    let member: Vec<_> = records
+        .iter()
+        .filter(|record| record["crate_name"] == "member")
+        .collect();
+    assert_eq!(member.len(), 1, "{records:?}");
+    assert_eq!(member[0]["outcome"], "remote", "{records:?}");
+    assert!(member[0]["sent"].as_u64().unwrap() >= 2, "{records:?}");
+    // The file the library includes from outside its own directory went too.
+    let held = Command::new("grep")
+        .args(["-rl", "from the workspace"])
+        .arg(root.join("server-cache/build-server/inputs"))
+        .output()
+        .unwrap();
+    assert!(held.status.success() && !held.stdout.is_empty(), "{held:?}");
+}
+
+#[test]
+fn a_linked_dependency_source_is_sent_to_the_build_server() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let application = fixture(&root);
+    let dependency = root.join("cargo-home/registry/src/test-index/served-0.1.0");
+    std::fs::write(dependency.join("shared.txt"), "linked source\n").unwrap();
+    std::os::unix::fs::symlink("shared.txt", dependency.join("note.txt")).unwrap();
+    std::fs::write(
+        dependency.join("src/lib.rs"),
+        "pub const README: &str = include_str!(\"../note.txt\");\n\
+         pub fn answer() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    let server = server_command(&root);
+    let build = mbx(&root, &application, &server)
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let records = sent(&root);
+    let served: Vec<_> = records
+        .iter()
+        .filter(|record| record["crate_name"] == "served")
+        .collect();
+    assert_eq!(served.len(), 1, "{records:?}");
+    assert_eq!(served[0]["outcome"], "remote", "{records:?}");
+    let held = Command::new("grep")
+        .args(["-rl", "linked source"])
+        .arg(root.join("server-cache/build-server/inputs"))
+        .output()
+        .unwrap();
+    assert!(held.status.success() && !held.stdout.is_empty(), "{held:?}");
+}
+
+#[test]
+fn a_link_to_a_credential_file_is_not_stored_on_the_build_server() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let application = fixture(&root);
+    let dependency = root.join("cargo-home/registry/src/test-index/served-0.1.0");
+    std::fs::write(
+        dependency.join(".env"),
+        "BUILD_SERVER_SECRET=alias-do-not-send\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(".env", dependency.join("note.txt")).unwrap();
+    std::fs::write(
+        dependency.join("src/lib.rs"),
+        "pub const README: &str = include_str!(\"../note.txt\");\n\
+         pub fn answer() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    let server = server_command(&root);
+    let build = mbx(&root, &application, &server)
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let held = Command::new("grep")
+        .args(["-rl", "alias-do-not-send"])
+        .arg(root.join("server-cache/build-server/inputs"))
+        .output()
+        .unwrap();
+    assert!(
+        !held.status.success() || held.stdout.is_empty(),
+        "credential bytes reached the server through a link: {held:?}"
+    );
+}
+
+#[test]
+fn a_workspace_credential_file_is_not_stored_on_the_build_server() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let workspace = workspace_library(&root);
+    std::fs::write(workspace.join(".env"), "BUILD_SERVER_SECRET=do-not-send\n").unwrap();
+    let server = server_command(&root);
+    let build = mbx(&root, &workspace, &server)
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let records = sent(&root);
+    let member: Vec<_> = records
+        .iter()
+        .filter(|record| record["crate_name"] == "member")
+        .collect();
+    assert_eq!(member.len(), 1, "{records:?}");
+    assert_eq!(member[0]["outcome"], "remote", "{records:?}");
+    let held = Command::new("grep")
+        .args(["-rl", "do-not-send"])
+        .arg(root.join("server-cache/build-server/inputs"))
+        .output()
+        .unwrap();
+    assert!(
+        !held.status.success() || held.stdout.is_empty(),
+        "credential file was stored on the server: {held:?}"
+    );
+}
+
+#[test]
+fn a_workspace_link_that_does_not_resolve_keeps_the_library_here() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let workspace = workspace_library(&root);
+    std::os::unix::fs::symlink("missing-target", workspace.join("dangling")).unwrap();
+    let server = server_command(&root);
+    let build = mbx(&root, &workspace, &server)
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let records = sent(&root);
+    assert!(
+        records
+            .iter()
+            .any(|record| { record["crate_name"] == "member" && record["outcome"] != "remote" }),
+        "{records:?}"
+    );
+}
+
+#[test]
+fn a_development_build_keeps_a_workspace_library_here() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let workspace = workspace_library(&root);
+    let server = server_command(&root);
+    let build = mbx(&root, &workspace, &server)
+        .args(["build"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let records = sent(&root);
+    assert!(
+        records
+            .iter()
+            .all(|record| record["crate_name"] != "member"),
+        "{records:?}"
+    );
+}
+
+#[test]
+fn a_workspace_library_that_depends_on_a_path_outside_the_workspace_compiles_here() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let workspace = workspace_library(&root);
+    let outside = root.join("outside");
+    std::fs::create_dir_all(outside.join("src")).unwrap();
+    std::fs::write(
+        outside.join("Cargo.toml"),
+        "[package]\nname='outside'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        outside.join("src/lib.rs"),
+        "pub fn mark() -> &'static str { \"outside the workspace\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("member/Cargo.toml"),
+        format!(
+            "[package]\nname='member'\nversion='0.0.0'\nedition='2021'\n\n\
+             [dependencies]\noutside = {{ path = {outside:?} }}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("member/src/lib.rs"),
+        "pub const NOTE: &str = include_str!(\"../../note.txt\");\n\
+         pub fn answer() -> &'static str { outside::mark() }\n",
+    )
+    .unwrap();
+    let server = server_command(&root);
+    let build = mbx(&root, &workspace, &server)
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let records = sent(&root);
+    let member = records
+        .iter()
+        .find(|record| record["crate_name"] == "member")
+        .unwrap_or_else(|| panic!("member was not offered: {records:?}"));
+    assert!(
+        member["outcome"]
+            .as_str()
+            .unwrap()
+            .contains("a crate Cargo did not download"),
+        "{member}"
+    );
+    let held = Command::new("grep")
+        .args(["-rl", "outside the workspace"])
+        .arg(root.join("server-cache"))
+        .output()
+        .unwrap();
+    assert_eq!(held.status.code(), Some(1), "{held:?}");
+    assert!(held.stdout.is_empty(), "{held:?}");
 }
 
 #[test]

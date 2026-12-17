@@ -46,26 +46,48 @@ from its own scheduler, exactly like a compilation started there.
 
 ## What is sent
 
-Library crates Cargo downloaded, from a registry or a git repository, that
-compile without incremental state. In practice that is a project's
-dependencies, in every profile. A workspace's own crates, binaries, tests,
-proc macros, build scripts and Clippy runs compile on the building machine.
+Library crates that compile without incremental state: ones Cargo
+downloaded, from a registry or a git repository, and the workspace's own
+crates. In practice that is a project's dependencies, in every profile, and
+its own libraries in a release build. A local development build compiles
+each workspace crate with private incremental state from the first time
+that checkout compiles it, and those compilations stay on the building
+machine. CI turns on [`shared_incremental`](/configuration#shared-incremental)
+by default, so a CI build keeps a workspace library here while that library
+compiles with shared incremental state. Set `shared_incremental = false`, or
+`MBX_SHARED_INCREMENTAL=0`, when a CI build should offer those libraries even
+then. A library that compiles without that state can still be offered: one
+whose incremental state is past its budget, and an optimized release compile
+for which mbx does not add incremental state. Binaries, tests, proc
+macros, build scripts and Clippy runs compile on the building machine too.
 So does anything compiled for the building machine's own CPU with
 `-C target-cpu=native`, which on a server would mean the server's CPU.
 
-A downloaded crate also stays on the building machine when anything it
-depends on, directly or through another crate, is not a downloaded crate
-itself: one replaced with a local path by `[patch]`, for example. The
-compiler reads the sources of the crates it depends on, and mbx sends source
-files only from packages Cargo downloaded and from what their build scripts
-generated. A source file that is a symbolic link out of those keeps the
-compilation on the building machine too. So does a build script that adds a
-library search directory of no particular kind (`cargo::rustc-link-search`
-without `native=`) holding Rust libraries, since the compiler would read
-crates there that mbx knows nothing about.
+A crate also stays on the building machine when anything it depends on,
+directly or through another crate, is neither a downloaded crate nor a crate
+of this workspace: one replaced with a path outside the workspace by
+`[patch]`, for example. The compiler reads the sources of the crates it
+depends on, and mbx sends source files only from packages Cargo downloaded,
+from the workspace, and from what their build scripts generated. A source
+file that is a symbolic link out of those keeps the compilation on the
+building machine too. So does a build script that adds a library search
+directory of no particular kind (`cargo::rustc-link-search` without
+`native=`) holding Rust libraries, since the compiler would read crates
+there that mbx knows nothing about.
 
-For each compilation mbx sends the package's sources, the metadata of the
-crates it depends on and their sources, and the output of its build script.
+For a downloaded crate mbx sends that package's sources. For a workspace
+crate it sends the workspace, except the target directory: Cargo names that
+directory through the checkout, and the artifacts in it are sent at those
+paths. Files the compiler never reads are included, because a crate can
+`include_str!` a file the plan cannot name in advance. Files whose names
+look like credentials are left out, the same way those environment
+variables are. A link is left out too when the file it leads to has such
+a name. A crate that reads one of those files is compiled on the
+building machine instead. A link whose target cannot be read here is left
+unsent as well, and that compilation stays here. In either case it also
+sends the metadata of the crates the compilation depends on and their
+sources, and the output of its build script.
+
 Files are sent by content, each of them once, and the server keeps them for
 fourteen days after their last use in `build-server/inputs` under its cache
 directory. The compiler runs in a sandbox that puts those files at the paths
@@ -128,9 +150,9 @@ and `<server>.stderr` has whatever `ssh` printed.
   proc macros a compilation loads must run on the server.
 - Cargo older than 1.100 keeps every crate of a build in one directory, where
   mbx cannot tell which of them a compilation depends on. Once that directory
-  holds one of the workspace's own crates, later compilations stay on the
-  building machine. A build into an empty target directory still sends its
-  dependencies until the first workspace crate is compiled.
+  holds a crate whose sources are neither downloaded nor in the workspace,
+  later compilations stay on the building machine. A build into an empty
+  target directory still sends its dependencies until that crate is compiled.
 - A proc macro that reads an environment variable itself, without telling the
   compiler, is not noticed. If the variable is one that is not sent, the
   macro runs on the server as if it were unset.

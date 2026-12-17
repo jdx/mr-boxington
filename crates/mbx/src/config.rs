@@ -354,11 +354,19 @@ pub(crate) struct RawConfig {
     /// A server that is unreachable, busy, or lacks the toolchain is skipped
     /// and the compilation runs here, so a server can never fail a build.
     ///
-    /// Only library crates that Cargo downloaded, from a registry or a git
-    /// repository, are sent: a project's dependencies, in any profile. The
-    /// workspace's own crates, binaries, tests, proc macros, build scripts,
-    /// and Clippy runs compile here. The scheduler must be enabled
-    /// (`scheduler.enabled`).
+    /// Library crates are sent: ones Cargo downloaded, from a registry or a
+    /// git repository, and the workspace's own crates, in any profile, when
+    /// they compile without incremental state. A local development build
+    /// compiles a workspace crate with that state, so those compiles stay
+    /// here; a release build does not. CI turns on `shared_incremental` by
+    /// default, so a CI build keeps a workspace crate here while that crate
+    /// compiles with shared incremental state. Set `shared_incremental = false`,
+    /// or `MBX_SHARED_INCREMENTAL=0`, when those libraries should be offered
+    /// even then. A unit that compiles without that state can still be
+    /// offered: one whose incremental state is past its budget, and an
+    /// optimized release compile for which mbx does not add incremental
+    /// state. Binaries, tests, proc macros, build scripts, and Clippy runs
+    /// compile here. The scheduler must be enabled (`scheduler.enabled`).
     #[usage(env = "MBX_BUILD_SERVERS", parse = "list_by_comma")]
     build_servers: Option<Vec<String>>,
     /// Store compiler outputs by hard link when the filesystem cannot clone them.

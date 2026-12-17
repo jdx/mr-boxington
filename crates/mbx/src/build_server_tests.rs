@@ -242,6 +242,49 @@ fn a_crate_counts_as_downloaded_only_when_all_it_was_compiled_from_is() {
 
 #[cfg(unix)]
 #[test]
+fn a_workspace_crate_is_sendable_when_its_sources_stay_in_the_checkout() {
+    let downloaded = [PathBuf::from("/home/u/.cargo/registry/src")];
+    let workspace = Path::new("/home/u/project");
+    let registry = "/home/u/.cargo/registry/src/index/served-1.0.0";
+
+    assert!(
+        described(
+            "/t/libmember.rmeta: /home/u/project/member/src/lib.rs /home/u/project/README.md\n"
+        )
+        .is_in_workspace(workspace, &downloaded)
+    );
+    // A file a dependency's macro expanded from, named beside the crate's own.
+    assert!(
+        described(&format!(
+            "/t/libmember.rmeta: /home/u/project/member/src/lib.rs {registry}/src/lib.rs\n"
+        ))
+        .is_in_workspace(workspace, &downloaded)
+    );
+    let generated = "/cache/out-dirs/v1/abcd";
+    assert!(
+        described(&format!(
+            "/t/libmember.rmeta: /home/u/project/member/src/lib.rs {generated}/bindings.rs\n\n\
+             # env-dep:OUT_DIR={generated}\n"
+        ))
+        .is_in_workspace(workspace, &downloaded)
+    );
+    // A path dependency outside the workspace.
+    assert!(
+        !described(
+            "/t/libmember.rmeta: /home/u/project/member/src/lib.rs /home/u/other/src/lib.rs\n"
+        )
+        .is_in_workspace(workspace, &downloaded)
+    );
+    assert!(!described("").is_in_workspace(workspace, &downloaded));
+    // A downloaded crate is not a workspace crate.
+    assert!(
+        !described(&format!("/t/x.rmeta: {registry}/src/lib.rs\n"))
+            .is_in_workspace(workspace, &downloaded)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn a_source_that_a_link_leads_out_of_its_package_is_not_inside_it() {
     use std::os::unix::fs::symlink;
     let root = tempfile::tempdir().unwrap();
@@ -278,6 +321,16 @@ fn a_source_that_a_link_leads_out_of_its_package_is_not_inside_it() {
         &root.join("linked-registry/src/index/served-1.0.0/src/lib.rs"),
         &linked
     ));
+}
+
+#[test]
+fn credential_file_names_are_withheld_from_a_build_server() {
+    assert!(client::is_withheld_file(Path::new("/project/.env")));
+    assert!(client::is_withheld_file(Path::new("/project/.env.local")));
+    assert!(client::is_withheld_file(Path::new("/project/id_ed25519")));
+    assert!(client::is_withheld_file(Path::new("/project/deploy.pem")));
+    assert!(!client::is_withheld_file(Path::new("/project/note.txt")));
+    assert!(!client::is_withheld_file(Path::new("/project/src/lib.rs")));
 }
 
 #[test]
@@ -361,6 +414,63 @@ fn answer(directory: &Path, dep_info: &str) -> (Vec<u8>, Vec<std::path::PathBuf>
     };
     write_message(&mut stream, &Message::Exit(finished), &[]).unwrap();
     (stream, outputs, announcement)
+}
+
+#[test]
+fn metadata_of_a_crate_that_read_a_withheld_file_is_never_announced() {
+    let directory = tempfile::tempdir().unwrap();
+    let (stream, outputs, _) = answer(directory.path(), "libdemo.rmeta: src/lib.rs .env\n");
+    let (handed, rejection, announced) = client::captured(
+        &stream,
+        &outputs,
+        &outputs[0],
+        &std::collections::BTreeSet::new(),
+    );
+    assert!(handed.is_empty(), "{}", String::from_utf8_lossy(&handed));
+    assert!(
+        rejection
+            .unwrap()
+            .contains("the crate reads .env, which is not sent to build servers")
+    );
+    assert!(!announced);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_planned_link_inside_the_send_roots_can_be_opened() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    std::fs::write(root.join("shared.txt"), "shared\n").unwrap();
+    std::os::unix::fs::symlink("shared.txt", root.join("note.txt")).unwrap();
+    let mut file =
+        client::open_planned_input(&root.join("note.txt"), std::slice::from_ref(&root)).unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut file, &mut text).unwrap();
+    assert_eq!(text, "shared\n");
+
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "secret\n").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("secret.txt"), root.join("secret.txt")).unwrap();
+    let error = client::open_planned_input(&root.join("secret.txt"), std::slice::from_ref(&root))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("is no longer inside what may be sent"),
+        "{error:#}"
+    );
+
+    std::fs::write(root.join(".env"), "secret\n").unwrap();
+    std::os::unix::fs::symlink(".env", root.join("config.txt")).unwrap();
+    assert!(client::withheld_input(&root.join("config.txt")));
+    let error = client::open_planned_input(&root.join("config.txt"), std::slice::from_ref(&root))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("leads to a file that is not sent to build servers"),
+        "{error:#}"
+    );
 }
 
 #[test]
