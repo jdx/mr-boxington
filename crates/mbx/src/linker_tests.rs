@@ -864,3 +864,12 @@ fn absolute_tools_dir() -> PathBuf {
         "/vs/VC/Tools/MSVC/14.44.35207"
     })
 }
+
+#[test]
+fn rust_lld_is_recognized_by_its_file_stem() {
+    assert!(is_rust_lld(Path::new("rust-lld.exe")));
+    assert!(is_rust_lld(Path::new(r"C:\tools\RUST-LLD.EXE")));
+    assert!(is_rust_lld(Path::new("rust-lld")));
+    assert!(!is_rust_lld(Path::new("lld-link.exe")));
+    assert!(!is_rust_lld(Path::new("rust-lld-wrapper.exe")));
+}
