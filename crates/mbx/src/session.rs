@@ -2394,13 +2394,11 @@ fn run_transparent_rustc(
         drop(compiler);
         match waited {
             Ok(status) => {
-                let granted_cpu = permit
-                    .as_ref()
-                    .and_then(crate::scheduler::Permit::granted_cpu);
+                let own_permit = permit.is_some();
                 drop(permit);
                 if let Some(demand) = &demand {
                     crate::scheduler::record_compiler_memory(demand, &status);
-                    crate::scheduler::record_compiler_cpu(demand, &status, run, granted_cpu);
+                    crate::scheduler::record_compiler_cpu(demand, &status, run, own_permit);
                 }
                 if let Some(objects) = objects {
                     objects.remove_superseded(&status);

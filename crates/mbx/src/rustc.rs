@@ -996,9 +996,7 @@ fn compile_cached(
             run_compiler(&mut retry, false, eligible, &[])
         });
         let retry_run = retry_run.finish();
-        let granted_cpu = permit
-            .as_ref()
-            .and_then(crate::scheduler::Permit::granted_cpu);
+        let own_permit = permit.is_some();
         drop(permit);
         let final_output = match &retried {
             Ok(result) if result.status.success() || result.status.code().is_none() => result,
@@ -1023,7 +1021,7 @@ fn compile_cached(
                 &retry_demand,
                 &retried.status,
                 retry_run,
-                granted_cpu,
+                own_permit,
             );
         }
         session::record_compiler_invocation_with_metadata(
@@ -1075,15 +1073,13 @@ fn compile_cached(
     }
     // Released before the outputs are read back and published: hashing and
     // storing cost I/O, not the CPU and memory the permit stands for.
-    let granted_cpu = permit
-        .as_ref()
-        .and_then(crate::scheduler::Permit::granted_cpu);
+    let own_permit = permit.is_some();
     drop(permit);
     // What ran elsewhere used no memory or cores here, and the server keeps
     // its own record; this process's children were only the connection.
     if !ran_remotely {
         crate::scheduler::record_compiler_memory(&demand, &output.status);
-        crate::scheduler::record_compiler_cpu(&demand, &output.status, local_run, granted_cpu);
+        crate::scheduler::record_compiler_cpu(&demand, &output.status, local_run, own_permit);
     }
     let timing = CompileTiming {
         cpu_ns: compiler_cpu_ns,
@@ -1664,6 +1660,7 @@ fn run_compiler_deferring(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    crate::scheduler::note_compiler_spawned();
     if let Some(action) = &mut action {
         action.started();
     }
@@ -1970,12 +1967,10 @@ fn compile_execution_only_build_script(
     let output = run_compiler(&mut command, forwarded, false, &portable.mappings)
         .wrap_err("failed to execute rustc")?;
     let run = run.finish();
-    let granted_cpu = permit
-        .as_ref()
-        .and_then(crate::scheduler::Permit::granted_cpu);
+    let own_permit = permit.is_some();
     drop(permit);
     crate::scheduler::record_compiler_memory(&demand, &output.status);
-    crate::scheduler::record_compiler_cpu(&demand, &output.status, run, granted_cpu);
+    crate::scheduler::record_compiler_cpu(&demand, &output.status, run, own_permit);
     session::record_compiler_invocation_with_metadata(
         "bypass",
         Some(invocation.crate_name()),

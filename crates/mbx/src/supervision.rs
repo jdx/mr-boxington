@@ -104,6 +104,7 @@ pub(crate) fn output(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
+    crate::scheduler::note_compiler_spawned();
     if let Some(action) = &mut action {
         action.started();
     }

@@ -646,11 +646,17 @@ fn compilers_are_charged_the_cores_they_were_measured_using() {
         }
         assert_eq!(cores(&compile()), 1);
         assert!(
-            !read_ledger(&pool.ledger_path()).cpus.contains_key(&key),
+            !read_ledger(&pool.ledger_path())
+                .compiler_cpus
+                .contains_key(&key),
             "a mode back at one core is forgotten"
         );
         pool.record_compiler_cpu(&key, 1).unwrap();
-        assert!(!read_ledger(&pool.ledger_path()).cpus.contains_key(&key));
+        assert!(
+            !read_ledger(&pool.ledger_path())
+                .compiler_cpus
+                .contains_key(&key)
+        );
     }
 
     // Without a memory budget a compile's admission reads no history.
@@ -659,6 +665,22 @@ fn compilers_are_charged_the_cores_they_were_measured_using() {
     pool.record_compiler_cpu(&compile.cpu_key().unwrap(), 6)
         .unwrap();
     assert_eq!(pool.demand_vector(&compile).resources.cpu, 1);
+}
+
+/// Compile modes are remembered apart from test binaries, so a pool full of
+/// compile modes cannot evict what a test suite was measured using.
+#[test]
+fn compiler_cores_are_kept_apart_from_test_cores() {
+    let directory = tempfile::tempdir().unwrap();
+    let pool = pool_at(directory.path(), 8, 1 << 30);
+    pool.record_cpu("suite [test]", 1).unwrap();
+    for crate_index in 0..=MAX_LEDGER_ENTRIES {
+        pool.record_compiler_cpu(&format!("crate{crate_index} [compile]"), 4)
+            .unwrap();
+    }
+    let ledger = read_ledger(&pool.ledger_path());
+    assert_eq!(ledger.cpus.get("suite [test]"), Some(&1));
+    assert_eq!(ledger.compiler_cpus.len(), MAX_LEDGER_ENTRIES);
 }
 
 /// Only a compile beneath another compiler's permit for the same build counts
