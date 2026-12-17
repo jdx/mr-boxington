@@ -52,7 +52,7 @@ impl StallBudget {
     }
 
     /// Wait out a pause a throttled answer started.
-    async fn wait_out_pause(&self) -> Result<()> {
+    pub(crate) async fn wait_out_pause(&self) -> Result<()> {
         loop {
             let until = *self.pause_until.lock().unwrap_or_else(|e| e.into_inner());
             let Some(wait) = until.and_then(|until| until.checked_duration_since(Instant::now()))
@@ -227,5 +227,29 @@ mod tests {
         assert!(outcome.is_err());
         assert!(budget.abandoned());
         assert!(budget.attempt(async { Ok(()) }).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn throttled_answers_do_not_use_up_the_ordinary_retries() {
+        let mut budget = StallBudget::new("uploads");
+        budget.set_budget(Duration::from_secs(60));
+        let url: url::Url = "https://registry.test/v2/".parse().unwrap();
+        let calls = std::sync::atomic::AtomicU32::new(0);
+
+        let result = crate::retry_async_within(Some(&budget), "PUT", &url, 1, || async {
+            budget
+                .attempt(async {
+                    if calls.fetch_add(1, Ordering::Relaxed) < 3 {
+                        Err(throttled(None))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await
+        })
+        .await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
     }
 }

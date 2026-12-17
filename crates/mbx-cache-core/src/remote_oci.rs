@@ -1060,6 +1060,12 @@ impl OciRemoteCache {
     }
 
     async fn registry_request_body(&self, call: RegistryCall<'_>) -> Result<reqwest::Response> {
+        // An upload runs several requests inside one attempt, so the pause a
+        // 429 started has to be honoured before each of them, not only
+        // before the first.
+        if call.method != reqwest::Method::GET {
+            self.write_stall.wait_out_pause().await?;
+        }
         self.ensure_bearer().await?;
         let request = self.authorize(self.request_with_body(&call).await?).await?;
         let response = match call.timer {

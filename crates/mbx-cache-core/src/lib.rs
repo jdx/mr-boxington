@@ -1043,6 +1043,9 @@ pub(crate) fn is_transient(error: &eyre::Report) -> bool {
     })
 }
 
+/// Most retries one request spends on 429s once its ordinary retries are used.
+const MAX_THROTTLED_RETRIES: u32 = 100;
+
 async fn retry_async<F, Fut, T>(verb: &str, url: &Url, retries: i64, operation: F) -> Result<T>
 where
     F: FnMut() -> Fut,
@@ -1072,13 +1075,23 @@ where
     let mut delays = retry_delays(retries);
     let mut attempt = 1;
     let mut failed_attempt = None;
+    let mut throttled_retries = 0u32;
     loop {
         let started_at = Instant::now();
         match operation().await {
             Ok(value) => return Ok(value),
             Err(error) if is_transient(&error) => {
-                let Some(delay) = delays.next() else {
-                    return Err(error);
+                // A throttling registry is busy, not failing: its pauses are
+                // bounded by the stall budget's throttle allowance, so they do
+                // not use up the retries meant for ordinary failures.
+                let throttled = budget.is_some() && is_registry_throttled(&error);
+                throttled_retries += u32::from(throttled);
+                let delay = match delays.next() {
+                    Some(delay) => delay,
+                    None if throttled && throttled_retries <= MAX_THROTTLED_RETRIES => {
+                        Duration::from_millis(200)
+                    }
+                    None => return Err(error),
                 };
                 let requested = requested_retry_wait(&error);
                 if let (Some(budget), Some(wait)) = (budget, requested)
