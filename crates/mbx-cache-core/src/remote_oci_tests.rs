@@ -19,6 +19,7 @@ struct Registry {
     hang_upload_start: AtomicBool,
     foreign_realm: AtomicBool,
     token_realm: Mutex<Option<String>>,
+    placeholder_scope: AtomicBool,
     upload_location: Mutex<Option<String>>,
 }
 
@@ -35,6 +36,7 @@ impl Registry {
             hang_upload_start: AtomicBool::new(false),
             foreign_realm: AtomicBool::new(false),
             token_realm: Mutex::new(None),
+            placeholder_scope: AtomicBool::new(false),
             upload_location: Mutex::new(None),
         })
     }
@@ -71,6 +73,16 @@ impl Registry {
         }
     }
 
+    fn challenge_header(&self, realm: &str) -> String {
+        if self.placeholder_scope.load(Ordering::Relaxed) {
+            format!(
+                "Bearer realm=\"{realm}\",service=\"test\",scope=\"repository:user/image:pull\""
+            )
+        } else {
+            format!("Bearer realm=\"{realm}\",service=\"test\"")
+        }
+    }
+
     fn respond(&self, headers: &str, body: &[u8], realm: &str) -> Vec<u8> {
         let mut lines = headers.lines();
         let request = lines.next().unwrap_or_default();
@@ -92,10 +104,7 @@ impl Registry {
             } else {
                 response(
                     401,
-                    &[(
-                        "WWW-Authenticate",
-                        &format!("Bearer realm=\"{challenge_realm}\",service=\"test\""),
-                    )],
+                    &[("WWW-Authenticate", &self.challenge_header(&challenge_realm))],
                     b"",
                 )
             };
@@ -128,6 +137,12 @@ impl Registry {
             if !basic {
                 return response(401, &[], b"denied");
             }
+            if self.placeholder_scope.load(Ordering::Relaxed)
+                && (target.contains("repository%3Auser%2Fimage")
+                    || target.contains("repository:user/image"))
+            {
+                return response(403, &[], b"placeholder scope");
+            }
             return response(
                 200,
                 &[("Content-Type", "application/json")],
@@ -138,10 +153,7 @@ impl Registry {
             let challenge_realm = self.challenge_realm(realm);
             return response(
                 401,
-                &[(
-                    "WWW-Authenticate",
-                    &format!("Bearer realm=\"{challenge_realm}\",service=\"test\""),
-                )],
+                &[("WWW-Authenticate", &self.challenge_header(&challenge_realm))],
                 b"",
             );
         }
@@ -556,6 +568,42 @@ async fn a_token_realm_on_another_host_can_issue_a_bearer() {
     let url = serve_with_realm(registry).await;
     let store = OciRemoteCache::new(config(&url, Some("secret"))).unwrap();
     store.check_connection().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_placeholder_root_scope_does_not_block_the_configured_repository() {
+    let registry = Registry::new();
+    registry.placeholder_scope.store(true, Ordering::Relaxed);
+    let url = serve_with_realm(registry).await;
+    let store = OciRemoteCache::new(config(&url, Some("secret"))).unwrap();
+    store.check_connection().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tag_whose_layer_is_gone_is_published_again() {
+    let registry = Registry::new();
+    let url = serve_with_realm(Arc::clone(&registry)).await;
+    let store = OciRemoteCache::new(config(&url, Some("secret"))).unwrap();
+    let contents = b"repair me";
+    let digest = CacheDigest::blake3(contents);
+    store
+        .put_blob(&BlobUpload {
+            digest: digest.clone(),
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+    registry.blobs.lock().unwrap().clear();
+    store
+        .put_blob(&BlobUpload {
+            digest: digest.clone(),
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let restored = store.get_blob_file(&digest, staging.path()).await.unwrap();
+    assert_eq!(std::fs::read(restored.path()).unwrap(), contents);
 }
 
 #[tokio::test]

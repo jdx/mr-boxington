@@ -355,18 +355,18 @@ pub(crate) fn remote_client_with(
     else {
         return Ok(None);
     };
-    if url
-        .get(..4)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("oci:"))
-    {
-        reject_oci_parent_segments(url)?;
-    }
     let url: Url = url.parse().wrap_err("invalid remote cache URL")?;
     let namespace = namespace(config)?;
     if url.scheme() == "s3" {
         return s3_client(config, &url, namespace, aws).map(Some);
     }
     if url.scheme() == "oci" {
+        if url_has_control_characters(config) {
+            bail!("an oci:// remote cache URL must not contain control characters");
+        }
+        if let Some(raw) = config.remote.url.as_deref().map(str::trim) {
+            reject_oci_parent_segments(raw)?;
+        }
         return oci_client(config, &url, namespace).map(Some);
     }
     if config.remote.s3_endpoint.is_some()
@@ -391,6 +391,14 @@ pub(crate) fn remote_client_with(
         .with_read_stall_budget(config.http.read_stall_budget)
         .with_write_stall_budget(config.http.write_stall_budget),
     ))
+}
+
+fn url_has_control_characters(config: &Config) -> bool {
+    config
+        .remote
+        .url
+        .as_deref()
+        .is_some_and(|raw| raw.chars().any(char::is_control))
 }
 
 /// The namespace, which isolates one project's cache and is always required.
@@ -963,6 +971,7 @@ mod tests {
             "oci://ghcr.io/acme/../other",
             "OCI://ghcr.io/acme/../other",
             "oci://ghcr.io/acme/%2e%2e/other",
+            "o\tci://ghcr.io/acme/../other",
         ] {
             let refusal = refusal(
                 RemoteSettings {
@@ -973,7 +982,10 @@ mod tests {
                 },
                 AwsEnvironment::default(),
             );
-            assert!(refusal.contains("repository"), "{url}: {refusal}");
+            assert!(
+                refusal.contains("repository") || refusal.contains("control characters"),
+                "{url:?}: {refusal}"
+            );
         }
     }
 

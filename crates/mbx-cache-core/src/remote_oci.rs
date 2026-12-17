@@ -517,7 +517,10 @@ impl OciRemoteCache {
 
     async fn publish_blob(&self, upload: &BlobUpload) -> Result<()> {
         self.require_token()?;
-        if self.tag_exists(ObjectKind::Blob, &upload.digest).await? {
+        if self
+            .published_layer_present(ObjectKind::Blob, &upload.digest)
+            .await?
+        {
             return Ok(());
         }
         let layer = match &upload.source {
@@ -649,25 +652,19 @@ impl OciRemoteCache {
         .await
     }
 
-    async fn tag_exists(&self, kind: ObjectKind, digest: &CacheDigest) -> Result<bool> {
-        let tag = self.tag(kind, digest)?;
-        let url = self.repo_url(&format!("manifests/{tag}"))?;
-        let response = self
-            .registry_request(
-                &self.client,
-                reqwest::Method::HEAD,
-                &url,
-                MANIFEST_MEDIA_TYPE,
-                None,
-            )
-            .await?;
-        match response.status() {
-            StatusCode::OK => Ok(true),
-            StatusCode::NOT_FOUND => Ok(false),
-            _ => Err(FailedRequest::read(response, self.upload_idle_timeout)
-                .await
-                .report("check", &url)),
-        }
+    /// Whether the tag exists and still names a layer the registry holds.
+    async fn published_layer_present(
+        &self,
+        kind: ObjectKind,
+        digest: &CacheDigest,
+    ) -> Result<bool> {
+        let Some(manifest) = self.fetch_manifest(kind, digest).await? else {
+            return Ok(false);
+        };
+        let Some(layer) = manifest.layers.first() else {
+            return Ok(false);
+        };
+        self.blob_exists(&layer.digest).await
     }
 
     async fn fetch_manifest(
@@ -849,7 +846,7 @@ impl OciRemoteCache {
         replace: bool,
     ) -> Result<()> {
         self.require_token()?;
-        if !replace && self.tag_exists(kind, digest).await? {
+        if !replace && self.published_layer_present(kind, digest).await? {
             return Ok(());
         }
         self.publish_layer(bytes).await?;
@@ -1151,7 +1148,10 @@ impl OciRemoteCache {
         validate_registry(&challenge.realm).map_err(|_| {
             eyre!("the OCI registry authentication challenge named a realm that is not HTTPS")
         })?;
-        let scope = challenge.scope.unwrap_or_else(|| self.scope());
+        // The registry root often challenges with a placeholder repository.
+        // This client only ever reads or writes the configured repository, so
+        // the token request uses that scope rather than the root challenge.
+        let scope = self.scope();
         let mut token_url = challenge.realm;
         {
             let mut query = token_url.query_pairs_mut();
@@ -1296,6 +1296,9 @@ struct TokenResponse {
 struct BearerChallenge {
     realm: Url,
     service: Option<String>,
+    /// Parsed so a quoted scope can contain commas. Token requests use the
+    /// configured repository scope instead of the challenge's placeholder.
+    #[allow(dead_code)]
     scope: Option<String>,
 }
 
