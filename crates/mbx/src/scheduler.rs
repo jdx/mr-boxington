@@ -5065,7 +5065,44 @@ fn scheduler_snapshot(
                     None
                 }
             });
-            let charge_bytes = (bytes_per_permit > 0).then_some(charge).flatten();
+            // What admission charges: the cores a compile mode or link was
+            // measured using, once a memory budget lets it read them.
+            // Without one, a native link keeps its floor, which admission
+            // requests whatever the capacity.
+            let charge_cpu = predictable.then(|| {
+                if bytes_per_permit > 0 && (mode.is_some() || kind == "link") {
+                    ledger
+                        .compiler_cpus
+                        .get(key)
+                        .map_or(1, |cores| (*cores).min(capacity))
+                } else if bytes_per_permit == 0 && kind == "link" {
+                    LINK_WEIGHT
+                } else {
+                    1
+                }
+            });
+            // With a memory budget, the weight and memory admission charges,
+            // as `Pool::demand_vector` works them out: memory that was not
+            // measured covers every permit the charge takes, cores included.
+            let (charge_permits, charge_bytes) = match charge_cpu {
+                Some(cpu) if bytes_per_permit > 0 => {
+                    let weight = charge
+                        .map_or(1, |bytes| bytes.div_ceil(bytes_per_permit))
+                        .max(cpu)
+                        .clamp(1, capacity);
+                    let bytes = if charge.is_none()
+                        || matches!(source, "unmeasured" | "default" | "link-floor")
+                    {
+                        charge
+                            .unwrap_or(0)
+                            .max(weight.saturating_mul(bytes_per_permit))
+                    } else {
+                        charge.unwrap_or(0)
+                    };
+                    (Some(weight), Some(bytes))
+                }
+                _ => (None, None),
+            };
             SchedulerEntry {
                 key: key.clone(),
                 recorded_peak_bytes: ledger.crates.get(key).copied().unwrap_or(0),
@@ -5075,24 +5112,8 @@ fn scheduler_snapshot(
                 bound_bytes: estimate.map(|e| e.bound),
                 q: estimate.map(|e| e.q),
                 charge_bytes,
-                // What admission charges: the cores a compile mode or link
-                // was measured using, once a memory budget lets it read them.
-                // Without one, a native link keeps its floor, which admission
-                // requests whatever the capacity.
-                charge_cpu: predictable.then(|| {
-                    if bytes_per_permit > 0 && (mode.is_some() || kind == "link") {
-                        ledger
-                            .compiler_cpus
-                            .get(key)
-                            .map_or(1, |cores| (*cores).min(capacity))
-                    } else if bytes_per_permit == 0 && kind == "link" {
-                        LINK_WEIGHT
-                    } else {
-                        1
-                    }
-                }),
-                charge_permits: charge_bytes
-                    .map(|bytes| bytes.div_ceil(bytes_per_permit).clamp(1, capacity)),
+                charge_cpu,
+                charge_permits,
                 source: if bytes_per_permit == 0 && predictable {
                     "CPU-only"
                 } else {

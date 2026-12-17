@@ -2611,11 +2611,25 @@ fn scheduler_stats_list_compile_modes_known_only_for_their_cores() {
     };
     assert_eq!(charge(1 << 30), Some(Some(8)));
     assert_eq!(charge(0), Some(Some(1)));
-    let text = scheduler_snapshot(directory.path(), 8, 1 << 30, true).text();
-    assert!(text.contains(&format!("{key}: ")), "{text}");
+    // The report shows the whole charge admission gives it: with nothing
+    // measured, memory covers every permit its cores take.
+    let admitted = pool
+        .demand_vector(&Demand::new("wide", false).with_link_profile(&[]))
+        .resources;
+    let snapshot = scheduler_snapshot(directory.path(), 8, 1 << 30, true);
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.key == key)
+        .unwrap();
+    assert_eq!(entry.charge_cpu, Some(admitted.cpu));
+    assert_eq!(entry.charge_bytes, Some(admitted.memory_bytes));
+    assert_eq!(entry.charge_permits, Some(8));
+    let text = snapshot.text();
+    let expected = format!("charge=8 cores + {}", crate::stats::size(8 << 30));
     assert!(
         text.lines()
-            .any(|line| line.contains(&format!("{key}: ")) && line.contains("charge=8 cores")),
+            .any(|line| line.contains(&format!("{key}: ")) && line.contains(&expected)),
         "{text}"
     );
 
