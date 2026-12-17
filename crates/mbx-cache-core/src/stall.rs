@@ -134,10 +134,15 @@ impl StallBudget {
     /// Sleep out a pause without failing when uploads were abandoned, for
     /// reads that share the pause but outlive the uploads.
     pub(crate) async fn pause_remaining(&self) -> Result<()> {
-        while !self.abandoned() {
+        // Checked first, so a lookup past its deadline stops even when
+        // uploads were abandoned and there is no pause left to wait out.
+        let check = || {
             LOOKUP_DEADLINE
                 .try_with(LookupDeadline::check)
-                .unwrap_or(Ok(()))?;
+                .unwrap_or(Ok(()))
+        };
+        check()?;
+        while !self.abandoned() {
             let until = *self.pause_until.lock().unwrap_or_else(|e| e.into_inner());
             let Some(wait) = until.and_then(|until| until.checked_duration_since(Instant::now()))
             else {
@@ -147,9 +152,7 @@ impl StallBudget {
             let slice = wait.min(Duration::from_secs(1));
             tokio::time::sleep(slice).await;
             note_paused(slice);
-            LOOKUP_DEADLINE
-                .try_with(LookupDeadline::check)
-                .unwrap_or(Ok(()))?;
+            check()?;
         }
         Ok(())
     }
@@ -389,5 +392,22 @@ mod tests {
 
         assert!(outcome.is_err());
         assert!(started_at.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn the_lookup_deadline_still_applies_after_uploads_are_abandoned() {
+        let mut budget = StallBudget::new("uploads");
+        budget.set_budget(Duration::from_secs(1));
+        budget.throttled(Some(Duration::from_secs(3600)));
+        assert!(budget.abandoned());
+        let deadline = LookupDeadline::new(Duration::ZERO);
+        deadline.note_throttled();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let outcome = LOOKUP_DEADLINE
+            .scope(deadline, async { budget.pause_remaining().await })
+            .await;
+
+        assert!(outcome.is_err());
     }
 }
