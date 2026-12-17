@@ -963,6 +963,16 @@ pub fn is_remote_throttled(error: &eyre::Report) -> bool {
 
 /// Whether an OCI registry answered 429. Only registries pause every request
 /// on it; S3 keeps its per-request retry accounting.
+/// Whether the error came from an OCI registry, not S3 or the cache server.
+pub(crate) fn is_registry_error(error: &eyre::Report) -> bool {
+    error.chain().any(|source| {
+        matches!(
+            source.downcast_ref::<TransientRequest>(),
+            Some(TransientRequest::Registry { .. })
+        )
+    })
+}
+
 pub(crate) fn is_registry_throttled(error: &eyre::Report) -> bool {
     error.chain().any(|source| {
         matches!(
@@ -1147,7 +1157,7 @@ where
                 // A request with no upload budget to abandon (a read) bounds its
                 // own throttle waits: one wait is capped, and so is their total.
                 let unbounded = budget.is_none_or(stall::StallBudget::is_unlimited);
-                let delay = if extend_throttled && unbounded {
+                let delay = if extend_throttled && unbounded && is_registry_error(&error) {
                     let delay = delay.min(MAX_UNBUDGETED_THROTTLE_WAIT);
                     throttled_wait += delay;
                     if throttled_wait > MAX_UNBUDGETED_THROTTLE_TOTAL {
