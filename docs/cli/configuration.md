@@ -316,7 +316,7 @@ It also caps each whole request mbx makes to download a managed linker.
 
 Wall-clock time a build may lose to failed reads from the remote cache.
 
-Once it is spent, the build stops reading from the remote and compiles instead. `0` keeps reading however long it takes. Applies to cache servers and `s3://` remotes alike.
+Once it is spent, the build stops reading from the remote and compiles instead. `0` keeps reading however long it takes. Applies to cache servers, `s3://` remotes, and `oci://` remotes alike.
 
 ### `http.retries`
 
@@ -344,7 +344,7 @@ A response must begin within this time of its request starting. After that, the 
 
 Wall-clock time a build may lose to failed uploads to the remote cache.
 
-Each failed attempt (a timeout, a refused connection, a 5xx) counts against it, including the attempts of uploads already in flight. Once it is spent, the build stops uploading and finishes without the remote, so a remote that is down costs about one timeout instead of one per uploaded object. `0` keeps uploading however long it takes. Applies to cache servers and `s3://` remotes alike.
+Each failed attempt (a timeout, a refused connection, a 5xx) counts against it, including the attempts of uploads already in flight. Once it is spent, the build stops uploading and finishes without the remote, so a remote that is down costs about one timeout instead of one per uploaded object. `0` keeps uploading however long it takes. Applies to cache servers, `s3://` remotes, and `oci://` remotes alike.
 
 ### `incremental`
 
@@ -448,7 +448,7 @@ Required when `remote.url` is set.
 
 GitHub Actions OIDC token audience for authenticating to a cache server.
 
-GitHub Actions only; the job needs `id-token: write`. An `s3://` remote refuses it.
+GitHub Actions only; the job needs `id-token: write`. An `s3://` or `oci://` remote refuses it.
 
 ### `remote.s3_conditional_writes`
 
@@ -498,7 +498,7 @@ S3 region; Cloudflare R2 uses `auto`.
 
 Bearer token for a cache server.
 
-An `s3://` remote refuses it. Takes precedence over `remote.token_file` and `remote.oidc_audience`.
+An `s3://` remote refuses it. An `oci://` remote uses it as the registry token. Takes precedence over `remote.token_file` and `remote.oidc_audience`.
 
 ### `remote.token_file`
 
@@ -508,7 +508,7 @@ An `s3://` remote refuses it. Takes precedence over `remote.token_file` and `rem
 
 File containing a bearer token for a cache server.
 
-An `s3://` remote refuses it. `remote.token` takes precedence over it, and it takes precedence over `remote.oidc_audience`.
+An `s3://` remote refuses it. An `oci://` remote uses it as the registry token. `remote.token` takes precedence over it, and it takes precedence over `remote.oidc_audience`.
 
 ### `remote.trust_writes`
 
@@ -528,7 +528,7 @@ For CI systems mbx does not detect, such as Buildkite or Jenkins. Set it only fr
 
 Remote cache URL; its scheme selects the backend.
 
-Use `https://` for an mbx cache server or `s3://bucket[/prefix]` for an S3-compatible bucket. mbx refuses the `remote.s3_*` settings with any other scheme.
+Use `https://` for an mbx cache server, `s3://bucket[/prefix]` for an S3-compatible bucket, or `oci://registry/repository` for an OCI registry. mbx refuses the `remote.s3_*` settings with any other scheme.
 
 ### `restore_hardlink`
 

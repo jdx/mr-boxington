@@ -626,9 +626,9 @@ struct RawScheduler {
 struct RawRemote {
     /// Remote cache URL; its scheme selects the backend.
     ///
-    /// Use `https://` for an mbx cache server or `s3://bucket[/prefix]` for an
-    /// S3-compatible bucket. mbx refuses the `remote.s3_*` settings with any
-    /// other scheme.
+    /// Use `https://` for an mbx cache server, `s3://bucket[/prefix]` for an
+    /// S3-compatible bucket, or `oci://registry/repository` for an OCI registry.
+    /// mbx refuses the `remote.s3_*` settings with any other scheme.
     #[usage(env = "MBX_REMOTE_URL", ty = "url")]
     url: Option<String>,
     /// Namespace that isolates one project's cache, such as `acme/backend`.
@@ -638,20 +638,21 @@ struct RawRemote {
     namespace: Option<String>,
     /// Bearer token for a cache server.
     ///
-    /// An `s3://` remote refuses it. Takes precedence over `remote.token_file`
-    /// and `remote.oidc_audience`.
+    /// An `s3://` remote refuses it. An `oci://` remote uses it as the registry
+    /// token. Takes precedence over `remote.token_file` and `remote.oidc_audience`.
     #[usage(env = "MBX_REMOTE_TOKEN")]
     token: Option<String>,
     /// File containing a bearer token for a cache server.
     ///
-    /// An `s3://` remote refuses it. `remote.token` takes precedence over it,
-    /// and it takes precedence over `remote.oidc_audience`.
+    /// An `s3://` remote refuses it. An `oci://` remote uses it as the registry
+    /// token. `remote.token` takes precedence over it, and it takes precedence
+    /// over `remote.oidc_audience`.
     #[usage(env = "MBX_REMOTE_TOKEN_FILE")]
     token_file: Option<PathBuf>,
     /// GitHub Actions OIDC token audience for authenticating to a cache server.
     ///
-    /// GitHub Actions only; the job needs `id-token: write`. An `s3://` remote
-    /// refuses it.
+    /// GitHub Actions only; the job needs `id-token: write`. An `s3://` or
+    /// `oci://` remote refuses it.
     #[usage(env = "MBX_REMOTE_OIDC_AUDIENCE")]
     oidc_audience: Option<String>,
     /// Remote access mode.
@@ -934,7 +935,7 @@ struct RawHttp {
     ///
     /// Once it is spent, the build stops reading from the remote and compiles
     /// instead. `0` keeps reading however long it takes. Applies to cache
-    /// servers and `s3://` remotes alike.
+    /// servers, `s3://` remotes, and `oci://` remotes alike.
     #[usage(env = "MBX_HTTP_READ_STALL_BUDGET", default = "90s", ty = "duration")]
     read_stall_budget: String,
     /// Wall-clock time a build may lose to failed uploads to the remote cache.
@@ -944,7 +945,7 @@ struct RawHttp {
     /// is spent, the build stops uploading and finishes without the remote, so
     /// a remote that is down costs about one timeout instead of one per
     /// uploaded object. `0` keeps uploading however long it takes. Applies to
-    /// cache servers and `s3://` remotes alike.
+    /// cache servers, `s3://` remotes, and `oci://` remotes alike.
     #[usage(env = "MBX_HTTP_WRITE_STALL_BUDGET", default = "30s", ty = "duration")]
     write_stall_budget: String,
     /// How many times to retry a remote cache request after a transient failure.

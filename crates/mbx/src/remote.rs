@@ -1,15 +1,16 @@
 //! Turning remote cache configuration into a client.
 //!
 //! The URL's scheme picks the backend: `https` reaches a cache server speaking
-//! the mbx protocol, and `s3` reaches an object store directly. Both are built
-//! here so that a build and `mbx doctor` cannot disagree about what a given
-//! configuration means.
+//! the mbx protocol, `s3` reaches an object store directly, and `oci` reaches
+//! an OCI registry. All three are built here so that a build and `mbx doctor`
+//! cannot disagree about what a given configuration means.
 
 use crate::config::Config;
 use eyre::{Context as _, Result, bail};
 use mbx_cache_core::{
-    InstanceRoleCredentials, RemoteCacheClient, RemoteCacheConfig, S3ConditionalWrites,
-    S3Credentials, S3RemoteCacheConfig,
+    InstanceRoleCredentials, OciRemoteCacheConfig, RemoteCacheClient, RemoteCacheConfig,
+    S3ConditionalWrites, S3Credentials, S3RemoteCacheConfig, parse_oci_url,
+    reject_oci_parent_segments,
 };
 use std::time::{Duration, SystemTime};
 use url::Url;
@@ -42,6 +43,10 @@ pub enum CredentialOrigin {
     Environment,
     /// The EC2 instance role, renewed before this instant.
     InstanceRole { expires_at: SystemTime },
+    /// A registry token, named by the source that supplied it.
+    RegistryToken { source: &'static str },
+    /// No registry token. A public repository can still be read.
+    AnonymousRegistry,
 }
 
 impl CredentialOrigin {
@@ -57,6 +62,10 @@ impl CredentialOrigin {
                     ),
                     Err(_) => "EC2 instance role, credentials have expired".to_string(),
                 }
+            }
+            Self::RegistryToken { source } => format!("registry token from {source}"),
+            Self::AnonymousRegistry => {
+                "no registry token; a public repository can be read".to_string()
             }
         }
     }
@@ -250,13 +259,17 @@ pub async fn connect(config: &Config) -> Result<Option<ConnectedRemote>> {
         aws.use_instance_role(config.remote.s3_region.is_none())
             .await;
     }
-    let credentials = match (&aws.credentials, &aws.instance_role) {
-        _ if !is_s3 => None,
-        (_, Some((_, expires_at))) => Some(CredentialOrigin::InstanceRole {
-            expires_at: *expires_at,
-        }),
-        (Some(_), None) => Some(CredentialOrigin::Environment),
-        (None, None) => None,
+    let credentials = if is_oci_remote(config) {
+        Some(oci_credential_origin(config)?)
+    } else {
+        match (&aws.credentials, &aws.instance_role) {
+            _ if !is_s3 => None,
+            (_, Some((_, expires_at))) => Some(CredentialOrigin::InstanceRole {
+                expires_at: *expires_at,
+            }),
+            (Some(_), None) => Some(CredentialOrigin::Environment),
+            (None, None) => None,
+        }
     };
     Ok(
         remote_client_with(config, aws)?.map(|client| ConnectedRemote {
@@ -269,12 +282,20 @@ pub async fn connect(config: &Config) -> Result<Option<ConnectedRemote>> {
 /// Whether the URL names an object store. Read from the parsed URL, which
 /// lowercases the scheme, so this agrees with how the client is built.
 fn is_s3_remote(config: &Config) -> bool {
+    remote_scheme(config).is_some_and(|scheme| scheme == "s3")
+}
+
+fn is_oci_remote(config: &Config) -> bool {
+    remote_scheme(config).is_some_and(|scheme| scheme == "oci")
+}
+
+fn remote_scheme(config: &Config) -> Option<String> {
     config
         .remote
         .url
         .as_deref()
         .and_then(|url| url.trim().parse::<Url>().ok())
-        .is_some_and(|url| url.scheme() == "s3")
+        .map(|url| url.scheme().to_string())
 }
 
 impl AwsEnvironment {
@@ -339,6 +360,15 @@ pub(crate) fn remote_client_with(
     if url.scheme() == "s3" {
         return s3_client(config, &url, namespace, aws).map(Some);
     }
+    if url.scheme() == "oci" {
+        if url_has_control_characters(config) {
+            bail!("an oci:// remote cache URL must not contain control characters");
+        }
+        if let Some(raw) = config.remote.url.as_deref().map(str::trim) {
+            reject_oci_parent_segments(raw)?;
+        }
+        return oci_client(config, &url, namespace).map(Some);
+    }
     if config.remote.s3_endpoint.is_some()
         || config.remote.s3_region.is_some()
         || config.remote.s3_force_path_style.is_some()
@@ -363,6 +393,15 @@ pub(crate) fn remote_client_with(
     ))
 }
 
+fn url_has_control_characters(config: &Config) -> bool {
+    config
+        .remote
+        .url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|raw| raw.chars().any(char::is_control))
+}
+
 /// The namespace, which isolates one project's cache and is always required.
 fn namespace(config: &Config) -> Result<String> {
     config
@@ -373,6 +412,90 @@ fn namespace(config: &Config) -> Result<String> {
         .filter(|namespace| !namespace.is_empty())
         .map(str::to_string)
         .ok_or_else(|| eyre::eyre!("a remote cache namespace is required when a URL is set"))
+}
+
+/// Build a client for `oci://registry/repository`.
+fn oci_client(config: &Config, url: &Url, namespace: String) -> Result<RemoteCacheClient> {
+    if config.remote.oidc_audience.is_some() {
+        bail!(
+            "an oci:// remote cache authenticates with a registry token; \
+             remove remote.oidc_audience and set MBX_REMOTE_TOKEN, or GITHUB_TOKEN on GitHub Actions"
+        );
+    }
+    if config.remote.s3_endpoint.is_some()
+        || config.remote.s3_region.is_some()
+        || config.remote.s3_force_path_style.is_some()
+        || config.remote.s3_conditional_writes != S3ConditionalWrites::default()
+    {
+        bail!("remote.s3_* settings apply to an s3:// remote cache URL, but remote.url is {url}");
+    }
+    let (registry, repository) = parse_oci_url(url)?;
+    let (token, _) = oci_token(config)?;
+    Ok(RemoteCacheClient::new_oci(OciRemoteCacheConfig {
+        registry,
+        repository,
+        namespace,
+        token,
+        connect_timeout: config.http.timeout,
+        read_timeout: config.http.timeout,
+        download_timeout: config.http.download_timeout,
+        retries: config.http.retries,
+    })?
+    .with_read_stall_budget(config.http.read_stall_budget)
+    .with_write_stall_budget(config.http.write_stall_budget))
+}
+
+fn oci_credential_origin(config: &Config) -> Result<CredentialOrigin> {
+    Ok(oci_token(config)?.1)
+}
+
+/// The registry token and where it came from.
+///
+/// `remote.token` wins, then the token file, then `GITHUB_TOKEN`. With none of
+/// those, the client reads anonymously, which a public repository allows.
+fn oci_token(config: &Config) -> Result<(Option<String>, CredentialOrigin)> {
+    if let Some(token) = config
+        .remote
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        return Ok((
+            Some(token.to_string()),
+            CredentialOrigin::RegistryToken {
+                source: "MBX_REMOTE_TOKEN",
+            },
+        ));
+    }
+    if let Some(path) = &config.remote.token_file {
+        let token = std::fs::read_to_string(path).wrap_err_with(|| {
+            format!("failed to read remote cache token file {}", path.display())
+        })?;
+        let token = token.trim();
+        if token.is_empty() {
+            bail!("remote cache token file {} is empty", path.display());
+        }
+        return Ok((
+            Some(token.to_string()),
+            CredentialOrigin::RegistryToken {
+                source: "MBX_REMOTE_TOKEN_FILE",
+            },
+        ));
+    }
+    if let Some(token) = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+    {
+        return Ok((
+            Some(token),
+            CredentialOrigin::RegistryToken {
+                source: "GITHUB_TOKEN",
+            },
+        ));
+    }
+    Ok((None, CredentialOrigin::AnonymousRegistry))
 }
 
 /// Build a client for `s3://bucket[/prefix]`.
@@ -821,6 +944,81 @@ mod tests {
         assert!(is_s3_remote(&config("  s3://cache-bucket ")));
         assert!(!is_s3_remote(&config("https://cache.example")));
         assert!(!is_s3_remote(&Config::for_test(std::path::Path::new("."))));
+        assert!(is_oci_remote(&config("oci://ghcr.io/acme/cache")));
+        assert!(is_oci_remote(&config("OCI://ghcr.io/acme/cache")));
+        assert!(!is_oci_remote(&config("https://cache.example")));
+    }
+
+    #[test]
+    fn an_oci_url_builds_a_registry_client_without_aws_credentials() {
+        assert!(
+            client(
+                RemoteSettings {
+                    url: Some("oci://ghcr.io/acme/cache".into()),
+                    namespace: Some("acme".into()),
+                    token: Some("registry-token".into()),
+                    ..RemoteSettings::default()
+                },
+                AwsEnvironment::default(),
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn an_oci_url_with_parent_segments_is_refused() {
+        for url in [
+            "oci://ghcr.io/acme/../other",
+            "OCI://ghcr.io/acme/../other",
+            "oci://ghcr.io/acme/%2e%2e/other",
+            "o\tci://ghcr.io/acme/../other",
+        ] {
+            let refusal = refusal(
+                RemoteSettings {
+                    url: Some(url.into()),
+                    namespace: Some("acme".into()),
+                    token: Some("registry-token".into()),
+                    ..RemoteSettings::default()
+                },
+                AwsEnvironment::default(),
+            );
+            assert!(
+                refusal.contains("repository") || refusal.contains("control characters"),
+                "{url:?}: {refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_oci_url_with_a_trailing_newline_still_builds_a_client() {
+        assert!(
+            client(
+                RemoteSettings {
+                    url: Some("oci://ghcr.io/acme/cache\n".into()),
+                    namespace: Some("acme".into()),
+                    token: Some("registry-token".into()),
+                    ..RemoteSettings::default()
+                },
+                AwsEnvironment::default(),
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn an_oci_remote_refuses_a_cache_server_oidc_audience() {
+        let refusal = refusal(
+            RemoteSettings {
+                url: Some("oci://ghcr.io/acme/cache".into()),
+                namespace: Some("acme".into()),
+                oidc_audience: Some("https://cache.example.com".into()),
+                ..RemoteSettings::default()
+            },
+            AwsEnvironment::default(),
+        );
+        assert!(refusal.contains("registry token"), "{refusal}");
     }
 
     #[tokio::test]

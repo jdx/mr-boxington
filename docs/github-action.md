@@ -8,9 +8,10 @@ installs or reuses mbx and configures caching for the job. Its `backend` input
 chooses where the cache lives:
 
 - `github`, the default, uses GitHub Actions cache. Start here.
-- `remote` points mbx at a [cache server](#cache-server) or an
-  [S3-compatible bucket](#s3-compatible-bucket). Use it when you need object
-  sharing across runners.
+- `remote` points mbx at a [cache server](#cache-server), an
+  [S3-compatible bucket](#s3-compatible-bucket), or an
+  [OCI registry](#oci-registry). Use it when you need object sharing across
+  runners.
 - `local` keeps mbx's cache directory on the runner and never restores or
   saves it, which suits persistent runners.
 
@@ -309,6 +310,36 @@ mbx still refuses to publish from a pull request. A bucket has no server to
 authorize anything, so make IAM agree: scope the role's trust policy to the
 branches allowed to assume it, and give pull request jobs a role that can only
 read. See [Who may publish](/remote-cache#who-may-publish).
+
+## OCI registry
+
+A registry needs nothing running. On GitHub Actions, export `GITHUB_TOKEN`
+into the job and grant `packages: write` so later `mbx` steps can publish.
+The action's `github-token` input installs mbx; it is not exported to those
+steps. A public package can be read without a token, so a fork pull request
+can restore it.
+
+```yaml
+permissions:
+  contents: read
+  packages: write
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+steps:
+  - uses: actions/checkout@v7
+  - uses: jdx/mr-boxington-action@v1
+    with:
+      backend: remote
+      remote-url: oci://ghcr.io/acme/app-cache
+      namespace: acme/backend
+  - run: mbx build --workspace --all-features
+```
+
+The first push creates a private package. Make it public before jobs that have
+no token should restore from it. mbx still refuses to publish from a pull
+request. See [Configure an OCI registry](/remote-cache#configure-an-oci-registry).
 
 ## Parallel Cargo steps
 

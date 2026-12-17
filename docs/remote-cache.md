@@ -1,5 +1,5 @@
 ---
-description: Connect mbx to a cache server or S3-compatible bucket and understand authentication and write policy.
+description: Connect mbx to a cache server, an S3-compatible bucket, or an OCI registry, and understand authentication and write policy.
 ---
 # Remote cache
 
@@ -10,13 +10,15 @@ completed actions from it.
 
 Choose a **cache server** for server-side authorization and optional batch
 transfers, compression, and compilation deduplication. Choose an
-**S3-compatible bucket** to use object storage directly. The URL scheme
-selects the backend.
+**S3-compatible bucket** to use object storage directly. Choose an
+**OCI registry** when the cache should live in a registry such as `ghcr.io`.
+The URL scheme selects the backend.
 
 | Backend | Use it when | Credentials |
 | --- | --- | --- |
 | [Cache server](#configure-a-server) | You want server-side grants and negotiated transfer extensions | Bearer token or GitHub OIDC |
 | [S3-compatible bucket](#configure-an-s3-compatible-bucket) | You already operate object storage | AWS credential variables or an EC2 instance role |
+| [OCI registry](#configure-an-oci-registry) | You want the cache in a registry, including a public `ghcr.io` package | Registry token, `GITHUB_TOKEN`, or anonymous reads of a public repository |
 | [GitHub Actions cache](/github-action#github-actions-cache) | You want managed archive storage for GitHub jobs | Handled by the action |
 
 Put `[remote]` settings in your [global configuration](/configuration), or use
@@ -48,7 +50,8 @@ Avoid long-lived secrets in pull request workflows. On GitHub Actions, OIDC
 requires `id-token: write` permission.
 
 These settings are specific to cache servers. For an `s3://` URL, use the
-[AWS credential variables](#configure-an-s3-compatible-bucket) instead.
+[AWS credential variables](#configure-an-s3-compatible-bucket) instead. For an
+`oci://` URL, use a [registry token](#configure-an-oci-registry).
 
 ## Configure an S3-compatible bucket
 
@@ -227,6 +230,87 @@ the bucket directly. Enforce the same restriction in your storage permissions.
 Scope the write credential to the builds you trust. On GitHub Actions, restrict
 the role's trust policy to the branches that may assume it, and give pull
 request jobs a read-only role.
+
+## Configure an OCI registry
+
+```toml
+[remote]
+url = "oci://ghcr.io/acme/app-cache"
+namespace = "acme/backend"
+mode = "read-write"
+```
+
+The host is the registry and the path is the repository. `oci://ghcr.io/acme/app-cache`
+talks to `https://ghcr.io`. A loopback registry may use plain HTTP, which is how
+a local registry is reached in tests. Any other registry is reached over HTTPS.
+
+mbx stores each blob and action result as a one-layer artifact under a tag made
+from the namespace and the mbx digest. The task action manifest is the one tag
+that is updated in place. A lookup reads the tag and fetches the layer. The
+registry names blobs by SHA-256; that digest is the transport name. After the
+download, mbx verifies a blob against its own digest. An action result is
+checked against the action it names and the layer's SHA-256; the action digest
+identifies the action, not the result JSON.
+
+A registry does not coordinate in-flight compilations, answer batched lookups,
+stream blob packs, or negotiate compression. mbx asks for none of them and
+falls back to one request per object, the same requests it makes against a
+bucket. Restoring a large workspace therefore takes more registry requests than
+a cache server that batches them.
+
+### Authenticate to the registry
+
+mbx takes a registry token from the first of these that is set:
+
+1. `MBX_REMOTE_TOKEN`, or `remote.token`
+2. `MBX_REMOTE_TOKEN_FILE`, or `remote.token_file`
+3. `GITHUB_TOKEN`
+
+With none of them, mbx reads anonymously. A public repository allows that.
+Publishing needs a token. On GitHub Actions, grant the job `packages: write`
+and export the workflow token into the build environment:
+
+```yaml
+permissions:
+  contents: read
+  packages: write
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+```
+
+`packages: write` lets that token push to a package linked to the repository.
+It does not put `GITHUB_TOKEN` in the environment by itself, and the cache
+action uses its `github-token` input to install mbx rather than exporting that
+token for later build steps. A fork pull request receives a read-only token, so
+it can restore a public package and cannot publish. That matches the
+[read and write policy](#read-and-write-policy).
+
+A package created by the first push is private. Make it public before fork
+jobs, or any other reader without a token, should restore from it. Public
+`ghcr.io` packages can be pulled without an account.
+
+`remote.oidc_audience` is refused for an `oci://` URL. The registry token is
+the credential, and GitHub OIDC is the cache server's login.
+
+### What a registry does not do
+
+mbx never deletes from a registry. `ghcr.io` has no retention setting of its
+own. Old package versions stay until something deletes them, and deleting a
+version lets the registry drop blobs that no remaining version references.
+A scheduled workflow can delete old versions through the Packages API. A
+public package version that has more than 5,000 downloads cannot be deleted
+without GitHub Support, so remove versions while they are still young.
+
+A registry can accept a manifest write and ignore `If-Match` and
+`If-None-Match`. mbx therefore re-reads the task action manifest and merges
+into it just before each update. Two updates that land within one round trip
+can still lose each other's predictions, which costs prefetch coverage on
+later builds.
+
+Like a bucket, a registry stores what it is given. mbx verifies every blob it
+downloads against the digest in the action result. A corrupted upload fails
+that check and the build compiles the work again.
 
 ## Read and write policy
 
@@ -452,7 +536,7 @@ compiles locally. Lookups of action results and task manifests are small and
 are not covered: they go on until the remote is found unreachable. Successful
 downloads do not count against the budget, even when slow. Set it to `0` to
 disable this session-wide limit while retaining the per-download deadline. The
-budget applies to cache servers and `s3://` remotes alike.
+budget applies to cache servers, `s3://` remotes, and `oci://` remotes alike.
 
 Uploads have a matching limit, `MBX_HTTP_WRITE_STALL_BUDGET` (30 seconds by
 default). Each failed transient attempt (a timeout, a refused connection, a 5xx
@@ -462,7 +546,7 @@ the build without the remote, so a server that is down costs about one timeout
 instead of one per uploaded object. Other 4xx rejections do not count, and
 neither does an `s3://` remote's `409` for two writers racing on one key. Set it
 to `0` to keep uploading however long failures take. Like the read budget, it
-applies to cache servers and `s3://` remotes alike. With an `s3://` remote, a
+applies to cache servers, `s3://` remotes, and `oci://` remotes alike. With an `s3://` remote, a
 `503 SlowDown` answer counts too, and so does any wait the store asks for in
 `Retry-After` before the next attempt, so a bucket that throttles every upload
 for long enough stops them for the rest of the build. Raise the budget or set
@@ -497,6 +581,6 @@ not as a slow response.
 
 Only failed connections count. A miss, an error response such as a 500, or one
 slow request comes from a server that is there and never marks the remote
-unreachable. This applies to cache servers and `s3://` remotes and has no
+unreachable. This applies to cache servers, `s3://` remotes, and `oci://` remotes and has no
 setting. The build summary reports how much was skipped; see
 [Remote failure](/cache-results#remote-failure).

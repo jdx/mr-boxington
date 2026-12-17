@@ -321,7 +321,7 @@ keep = ["~/src/app"]     # never collected for age or size
 evict_first = [".claude/worktrees"]  # collected first when over budget
 
 [remote]
-url = "https://cache.example.com"  # or "s3://bucket/prefix"
+url = "https://cache.example.com"  # or "s3://bucket/prefix" or "oci://ghcr.io/owner/name"
 namespace = "acme/backend"
 mode = "read-write"
 # s3_endpoint = "https://<account>.r2.cloudflarestorage.com"
