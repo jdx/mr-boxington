@@ -324,6 +324,16 @@ fn a_source_that_a_link_leads_out_of_its_package_is_not_inside_it() {
 }
 
 #[test]
+fn credential_file_names_are_withheld_from_a_build_server() {
+    assert!(client::is_withheld_file(Path::new("/project/.env")));
+    assert!(client::is_withheld_file(Path::new("/project/.env.local")));
+    assert!(client::is_withheld_file(Path::new("/project/id_ed25519")));
+    assert!(client::is_withheld_file(Path::new("/project/deploy.pem")));
+    assert!(!client::is_withheld_file(Path::new("/project/note.txt")));
+    assert!(!client::is_withheld_file(Path::new("/project/src/lib.rs")));
+}
+
+#[test]
 fn a_search_directory_with_no_kind_holds_native_libraries() {
     let arguments: Vec<String> = [
         "-L",

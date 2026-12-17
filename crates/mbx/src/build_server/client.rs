@@ -15,7 +15,7 @@ use mbx_cache_core::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -817,9 +817,15 @@ impl Accepted {
             let path = by_digest
                 .get(digest.hash.as_str())
                 .ok_or_else(|| eyre!("the server asked for an input that was not offered"))?;
-            let mut file = std::fs::File::open(path)?;
+            let mut file = open_planned_input(path, &plan.execute.roots)?;
             ensure!(
                 file.metadata()?.len() == digest.size,
+                "{} changed while it was being sent",
+                path.display()
+            );
+            let actual = digest_open_file(&mut file)?;
+            ensure!(
+                actual.hash == digest.hash && actual.size == digest.size,
                 "{} changed while it was being sent",
                 path.display()
             );
@@ -874,6 +880,7 @@ impl Accepted {
                 ))
         );
         reads_nothing_withheld(request.dep_info, &plan.withheld)?;
+        reads_no_withheld_files(request.dep_info)?;
         // A server that could not find an output leaves it out, and says the
         // compiler succeeded all the same. What is at that path here is then
         // whatever an earlier build left, or nothing.
@@ -1187,13 +1194,16 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
             roots.push(out_dir);
         }
         for path in inputs.symlinks.keys() {
-            if std::fs::canonicalize(path).is_ok() {
-                ensure!(
-                    resolved.is_inside(path, roots.iter().copied()),
-                    "the workspace reads a file through a link out of the checkout ({})",
-                    path.display()
-                );
-            }
+            ensure!(
+                std::fs::canonicalize(path).is_ok(),
+                "the workspace reads a link that does not resolve here ({})",
+                path.display()
+            );
+            ensure!(
+                resolved.is_inside(path, roots.iter().copied()),
+                "the workspace reads a file through a link out of the checkout ({})",
+                path.display()
+            );
         }
     }
     for directory in &searched.any_kind {
@@ -1653,6 +1663,9 @@ impl Inputs {
         // `src/../README.md` is how rustc records an `include_str!` of a
         // file beside `src`. The sandbox holds it where that leads.
         let path = normalized(&path);
+        if is_withheld_file(&path) {
+            return Ok(());
+        }
         ensure!(is_plain(&path), "{} is not a plain path", path.display());
         #[cfg(unix)]
         let executable = {
@@ -1703,8 +1716,10 @@ impl Inputs {
                     self.tree(&path, false, skip)?;
                 }
             } else if kind.is_symlink() {
-                self.symlinks
-                    .insert(path.clone(), std::fs::read_link(&path)?);
+                if !is_withheld_file(&path) {
+                    self.symlinks
+                        .insert(path.clone(), std::fs::read_link(&path)?);
+                }
             } else if kind.is_file() {
                 self.file(path, &entry.metadata()?)?;
             }
@@ -1804,6 +1819,70 @@ fn environment() -> (Vec<(String, String)>, BTreeSet<String>) {
     (sent, withheld)
 }
 
+/// Whether a file name looks like a credential. The compiler may still read
+/// it; that compilation then stays on the building machine.
+pub(super) fn is_withheld_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env" || lower.starts_with(".env.") {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519" | ".netrc" | ".npmrc"
+    ) {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "API_KEY",
+        "PRIVATE_KEY",
+    ]
+    .iter()
+    .any(|mark| upper.contains(mark))
+        || upper.ends_with("_KEY")
+        || upper.ends_with(".PEM")
+        || upper.ends_with(".KEY")
+}
+
+/// Open a planned input only while it is still a regular file inside the
+/// directories this compilation may send.
+fn open_planned_input(path: &Path, roots: &[PathBuf]) -> Result<std::fs::File> {
+    let metadata = std::fs::symlink_metadata(path)
+        .wrap_err_with(|| format!("failed to read {}", path.display()))?;
+    ensure!(
+        metadata.file_type().is_file(),
+        "{} is no longer a regular file",
+        path.display()
+    );
+    let mut resolved = Resolved::default();
+    ensure!(
+        resolved.is_inside(path, roots),
+        "{} is no longer inside what may be sent",
+        path.display()
+    );
+    std::fs::File::open(path).wrap_err_with(|| format!("failed to read {}", path.display()))
+}
+
+/// Hash the file this handle already opened, then rewind it for sending.
+fn digest_open_file(file: &mut std::fs::File) -> Result<CacheDigest> {
+    let mut hasher = blake3::Hasher::new();
+    let size = std::io::copy(file, &mut hasher)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(CacheDigest {
+        algorithm: "blake3".into(),
+        hash: hasher.finalize().to_hex().to_string(),
+        size,
+    })
+}
+
 fn is_withheld(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     LOCAL_VARIABLES.contains(&name)
@@ -1827,6 +1906,21 @@ fn is_withheld(name: &str) -> bool {
 ///
 /// A file that cannot be read says nothing about what the crate read, and
 /// that is a failure too.
+/// Fail if the crate read a file whose name looks like a credential.
+fn reads_no_withheld_files(dep_info: &Path) -> Result<()> {
+    let text = std::fs::read(dep_info)
+        .wrap_err_with(|| format!("{} could not be read", dep_info.display()))?;
+    let text = String::from_utf8_lossy(&text);
+    for source in dep_info_sources(&text) {
+        ensure!(
+            !is_withheld_file(&source),
+            "the crate reads {}, which is not sent to build servers",
+            source.display()
+        );
+    }
+    Ok(())
+}
+
 fn reads_nothing_withheld(dep_info: &Path, withheld: &BTreeSet<String>) -> Result<()> {
     let text = std::fs::read(dep_info)
         .wrap_err_with(|| format!("{} could not be read", dep_info.display()))?;

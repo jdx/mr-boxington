@@ -49,11 +49,16 @@ from its own scheduler, exactly like a compilation started there.
 Library crates that compile without incremental state: ones Cargo
 downloaded, from a registry or a git repository, and the workspace's own
 crates. In practice that is a project's dependencies, in every profile, and
-its own libraries in a release build or in CI. A local development build
-compiles each workspace crate with private incremental state from the first
-time that checkout compiles it, and those compilations stay on the building
-machine. Binaries, tests, proc macros, build scripts and Clippy runs compile
-there too. So does anything compiled for the building machine's own CPU with
+its own libraries in a release build. A local development build compiles
+each workspace crate with private incremental state from the first time
+that checkout compiles it, and those compilations stay on the building
+machine. CI turns on [`shared_incremental`](/configuration#shared-incremental)
+by default, so a CI build does the same and keeps those libraries here.
+Set `shared_incremental = false`, or `MBX_SHARED_INCREMENTAL=0`, when a CI
+build should offer them. A unit whose incremental state is past its budget
+compiles without that state and can still be offered. Binaries, tests, proc
+macros, build scripts and Clippy runs compile on the building machine too.
+So does anything compiled for the building machine's own CPU with
 `-C target-cpu=native`, which on a server would mean the server's CPU.
 
 A crate also stays on the building machine when anything it depends on,
@@ -71,9 +76,14 @@ there that mbx knows nothing about.
 For a downloaded crate mbx sends that package's sources. For a workspace
 crate it sends the workspace, except the target directory: Cargo names that
 directory through the checkout, and the artifacts in it are sent at those
-paths. In either case it also sends the metadata of the crates the
-compilation depends on and their sources, and the output of its build
-script.
+paths. Files the compiler never reads are included, because a crate can
+`include_str!` a file the plan cannot name in advance. Files whose names
+look like credentials are left out, the same way those environment
+variables are. A crate that reads one of those files is compiled on the
+building machine instead. A link whose target cannot be read here is left
+unsent as well, and that compilation stays here. In either case it also
+sends the metadata of the crates the compilation depends on and their
+sources, and the output of its build script.
 
 Files are sent by content, each of them once, and the server keeps them for
 fourteen days after their last use in `build-server/inputs` under its cache

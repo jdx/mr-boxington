@@ -180,6 +180,73 @@ fn a_workspace_library_compiles_on_a_build_server_and_the_build_uses_its_output(
 }
 
 #[test]
+fn a_workspace_credential_file_is_not_stored_on_the_build_server() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let workspace = workspace_library(&root);
+    std::fs::write(workspace.join(".env"), "BUILD_SERVER_SECRET=do-not-send\n").unwrap();
+    let server = server_command(&root);
+    let build = mbx(&root, &workspace, &server)
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let records = sent(&root);
+    let member: Vec<_> = records
+        .iter()
+        .filter(|record| record["crate_name"] == "member")
+        .collect();
+    assert_eq!(member.len(), 1, "{records:?}");
+    assert_eq!(member[0]["outcome"], "remote", "{records:?}");
+    let held = Command::new("grep")
+        .args(["-rl", "do-not-send"])
+        .arg(root.join("server-cache/build-server/inputs"))
+        .output()
+        .unwrap();
+    assert!(
+        !held.status.success() || held.stdout.is_empty(),
+        "credential file was stored on the server: {held:?}"
+    );
+}
+
+#[test]
+fn a_workspace_link_that_does_not_resolve_keeps_the_library_here() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let workspace = workspace_library(&root);
+    std::os::unix::fs::symlink("missing-target", workspace.join("dangling")).unwrap();
+    let server = server_command(&root);
+    let build = mbx(&root, &workspace, &server)
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let records = sent(&root);
+    assert!(
+        records
+            .iter()
+            .any(|record| { record["crate_name"] == "member" && record["outcome"] != "remote" }),
+        "{records:?}"
+    );
+}
+
+#[test]
 fn a_development_build_keeps_a_workspace_library_here() {
     if !sandbox_works() {
         eprintln!("skipped: bubblewrap cannot create a sandbox here");
