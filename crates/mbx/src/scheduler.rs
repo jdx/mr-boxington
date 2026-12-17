@@ -2750,15 +2750,24 @@ pub(crate) fn record_compiler_memory(demand: &Demand, status: &ExitStatus) {
     pool.note_compilation(demand, status);
 }
 
-/// When this process last started a compiler. The process that runs a
-/// compiler may first set up its supervision, which can wait on other
-/// builds; a [`CompilerRun`] begun before that measures wall time from here.
+/// When this process last started a compiler, and when that compiler last
+/// exited. Supervision is set up before the compiler starts, which can wait
+/// on other builds, and torn down after it exits; a [`CompilerRun`] measures
+/// wall time between these two instead, so neither counts as time it ran.
 static COMPILER_SPAWNED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+static COMPILER_EXITED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 /// Note that a compiler process has just been started.
 pub(crate) fn note_compiler_spawned() {
     if let Ok(mut spawned) = COMPILER_SPAWNED.lock() {
         *spawned = Some(Instant::now());
+    }
+}
+
+/// Note that the compiler this process started has just exited.
+pub(crate) fn note_compiler_exited() {
+    if let Ok(mut exited) = COMPILER_EXITED.lock() {
+        *exited = Some(Instant::now());
     }
 }
 
@@ -2786,7 +2795,10 @@ impl CompilerRun {
         let began = spawned
             .filter(|spawned| *spawned > self.started)
             .unwrap_or(self.started);
-        let wall = began.elapsed();
+        let exited = COMPILER_EXITED.lock().ok().and_then(|exited| *exited);
+        let wall = exited
+            .filter(|exited| *exited > began)
+            .map_or_else(|| began.elapsed(), |exited| exited - began);
         let cpu = child_cpu_time()?.saturating_sub(self.cpu_before?);
         Some((cpu, wall))
     }

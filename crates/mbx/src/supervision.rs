@@ -108,7 +108,10 @@ pub(crate) fn output(
     if let Some(action) = &mut action {
         action.started();
     }
-    child.wait_with_output()
+    // Noted before `action` is dropped, which tears supervision down.
+    let output = child.wait_with_output();
+    crate::scheduler::note_compiler_exited();
+    output
 }
 
 fn key(bytes: &[u8]) -> String {

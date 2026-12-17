@@ -1675,6 +1675,7 @@ fn run_compiler_deferring(
     });
     let stderr = forward_stream_deferring(stderr, stderr_sink, mappings, defer);
     let status = child.wait()?;
+    crate::scheduler::note_compiler_exited();
     let stdout = stdout
         .join()
         .map_err(|_| std::io::Error::other("the compiler's stdout reader panicked"))??;
