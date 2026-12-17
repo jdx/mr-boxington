@@ -680,17 +680,11 @@ impl OciRemoteCache {
         )
         .await
         .map_err(|_| {
-            // Transient, so a repair that reads the current record is retried
-            // by its own write retries instead of failing for good, and
-            // throttled, so that retry is not charged to the upload budget:
-            // the registry, not a failing remote, held the lookup up.
-            eyre::Report::new(TransientRequest::Registry {
-                throttled: true,
-                retry_after: None,
-            })
-            .wrap_err(format!(
-                "lookup of {url} still throttled after {LOOKUP_THROTTLE_DEADLINE:?}"
-            ))
+            // Not transient: retrying would give every attempt a fresh deadline,
+            // and charging it to the upload budget would blame the uploads for
+            // time the lookup lost. A repair that hits it fails once and is
+            // retried by a later build.
+            eyre!("lookup of {url} still throttled after {LOOKUP_THROTTLE_DEADLINE:?}")
         })?
     }
 
