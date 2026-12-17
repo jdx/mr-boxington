@@ -712,7 +712,7 @@ fn relative_linker_searches_key_the_identity_by_working_directory() {
 
     const CHILD: &str = "MBX_TEST_LINKER_DIRECTORY_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        assert!(identity_for(None, None, OsStr::new("rustc")).is_err());
+        assert!(identity_for(None, None, OsStr::new("rustc"), None).is_err());
         return;
     }
     if which::which("cc").is_err() {

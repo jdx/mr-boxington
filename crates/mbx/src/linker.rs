@@ -121,6 +121,7 @@ pub(crate) fn identity_for(
     override_linker: Option<&Path>,
     fuse_ld: Option<&str>,
     rustc: &OsStr,
+    sysroot: Option<&str>,
 ) -> Result<LinkerIdentity> {
     if fuse_ld.is_some() && cfg!(windows) {
         bail!("a `-fuse-ld` selection with a Windows linker is not one mbx can identify");
@@ -146,7 +147,7 @@ pub(crate) fn identity_for(
         // named without a directory, so the bundled `rust-lld` wins over one
         // on PATH, and the one recorded must be the one that will run.
         let bundled = (cfg!(windows) && is_rust_lld(linker) && is_bare_name(linker))
-            .then(|| bundled_rust_lld(linker, rustc))
+            .then(|| bundled_rust_lld(linker, rustc, sysroot))
             .flatten();
         match bundled {
             Some(found) => found,
@@ -541,9 +542,13 @@ fn is_bare_name(linker: &Path) -> bool {
 /// its own tool directory to the linker's search path, so a bare `rust-lld`
 /// works for Cargo and has to be found the same way here. Asked of the
 /// compiler that is compiling, never of whichever `rustc` PATH names.
-fn bundled_rust_lld(linker: &Path, rustc: &OsStr) -> Option<PathBuf> {
+fn bundled_rust_lld(linker: &Path, rustc: &OsStr, sysroot: Option<&str>) -> Option<PathBuf> {
     let rustc = Path::new(rustc);
-    let sysroot = run(rustc, &["--print", "sysroot"]).ok()?;
+    // An explicit `--sysroot` is searched instead of the compiler's own.
+    let sysroot = match sysroot {
+        Some(sysroot) => sysroot.to_owned(),
+        None => run(rustc, &["--print", "sysroot"]).ok()?,
+    };
     let report = run(rustc, &["-vV"]).ok()?;
     let host = report
         .lines()
