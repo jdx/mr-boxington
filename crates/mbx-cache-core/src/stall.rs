@@ -77,6 +77,12 @@ impl StallBudget {
         }
     }
 
+    /// A request that was not throttled finished: the next 429 starts the
+    /// backoff over.
+    pub(crate) fn succeeded(&self) {
+        self.throttle_streak.store(0, Ordering::Relaxed);
+    }
+
     /// Sleep out a pause without failing when uploads were abandoned, for
     /// reads that share the pause but outlive the uploads.
     pub(crate) async fn pause_remaining(&self) {

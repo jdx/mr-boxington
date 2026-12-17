@@ -413,17 +413,45 @@ impl OciRemoteCache {
         .await
     }
 
+    /// Run a lookup that shares the uploads' pause: it waits the pause out
+    /// before each attempt, retries 429s without spending its ordinary
+    /// retries, and gives up as a whole after [`LOOKUP_THROTTLE_DEADLINE`].
+    /// A lookup holds a transfer permit and a compile may be waiting on it,
+    /// and a miss only costs a local build, so pauses are bounded too. It is a
+    /// read, so it stays available after uploads are abandoned.
+    async fn throttled_lookup<T, F, Fut>(&self, url: &Url, attempt: F) -> Result<T>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let result = tokio::time::timeout(
+            LOOKUP_THROTTLE_DEADLINE,
+            retry_async_throttled("GET", url, self.retries, || async {
+                self.write_stall.pause_remaining().await;
+                attempt().await
+            }),
+        )
+        .await
+        .map_err(|_| {
+            // Not transient: retrying would give every attempt a fresh deadline,
+            // and charging it to the upload budget would blame the uploads for
+            // time the lookup lost. A repair that hits it fails once and is
+            // retried by a later build.
+            eyre!("lookup of {url} still throttled after {LOOKUP_THROTTLE_DEADLINE:?}")
+        })?;
+        if result.is_ok() {
+            self.write_stall.succeeded();
+        }
+        result
+    }
+
     pub(crate) async fn get_action_manifest(
         &self,
         key: &CacheDigest,
     ) -> Result<Option<RemoteActionManifest>> {
         let tag = self.tag(ObjectKind::ActionManifest, key)?;
         let url = self.repo_url(&format!("manifests/{tag}"))?;
-        // The manifest read before a write shares the uploads' pause, so a 429
-        // here waits it out instead of spending the ordinary retries. It is a
-        // read, so it stays available after uploads are abandoned.
-        retry_async_throttled("GET", &url, self.retries, || async {
-            self.write_stall.pause_remaining().await;
+        self.throttled_lookup(&url, || async {
             let response = self
                 .registry_request(
                     &self.client,
@@ -665,27 +693,9 @@ impl OciRemoteCache {
         if matches!(kind, ObjectKind::Blob) {
             return retry_async("GET", &url, self.retries, attempt).await;
         }
-        // Action results are looked up while uploads are being published, so
-        // they wait out the uploads' pause and retry 429s without spending
-        // their ordinary retries. Blob reads keep the ordinary retries.
-        // A lookup holds a transfer permit and a compile may be waiting on it,
-        // and a miss only costs a local build, so its whole throttle wait,
-        // pauses included, is bounded.
-        tokio::time::timeout(
-            LOOKUP_THROTTLE_DEADLINE,
-            retry_async_throttled("GET", &url, self.retries, || async {
-                self.write_stall.pause_remaining().await;
-                attempt().await
-            }),
-        )
-        .await
-        .map_err(|_| {
-            // Not transient: retrying would give every attempt a fresh deadline,
-            // and charging it to the upload budget would blame the uploads for
-            // time the lookup lost. A repair that hits it fails once and is
-            // retried by a later build.
-            eyre!("lookup of {url} still throttled after {LOOKUP_THROTTLE_DEADLINE:?}")
-        })?
+        // Action results are looked up while uploads are being published.
+        // Blob reads keep the ordinary retries.
+        self.throttled_lookup(&url, attempt).await
     }
 
     /// Whether the tag exists and still names a layer the registry holds.
