@@ -132,6 +132,14 @@ pub(crate) struct OciRemoteCache {
 }
 
 impl OciRemoteCache {
+    fn validate_registry_origin(&self, url: &Url) -> Result<()> {
+        if url.origin() == self.registry.origin() {
+            validate_registry(url)
+        } else {
+            bail!("an OCI registry upload must stay on the registry host");
+        }
+    }
+
     pub(crate) fn new(config: OciRemoteCacheConfig) -> Result<Self> {
         validate_registry(&config.registry)?;
         validate_repository(&config.repository)?;
@@ -418,10 +426,7 @@ impl OciRemoteCache {
             }
             let etag = manifest_etag(response.headers())?;
             let manifest = read_manifest(response).await?;
-            let bytes = self.fetch_layer(&manifest).await?;
-            if bytes.len() as u64 > MAX_REMOTE_JSON_BYTES {
-                bail!("remote action manifest is larger than the JSON limit");
-            }
+            let bytes = self.fetch_layer(&manifest, MAX_REMOTE_JSON_BYTES).await?;
             Ok(Some(RemoteActionManifest { bytes, etag }))
         })
         .await
@@ -442,10 +447,12 @@ impl OciRemoteCache {
                 if self.conditionals_disabled.load(Ordering::Relaxed) {
                     return Ok(ManifestPutOutcome::ConditionsUnsupported);
                 }
+                let existed = self.tag_exists(ObjectKind::ActionManifest, key).await?;
                 self.publish_layer(&body).await?;
                 self.ensure_config().await?;
                 let manifest = artifact_manifest(&self.namespace, "action-manifest", &body);
                 let mut request_headers = vec![(CONTENT_TYPE, MANIFEST_MEDIA_TYPE.to_string())];
+                let create_only = expected_etag.is_none();
                 match &expected_etag {
                     Some(etag) => {
                         request_headers.push((IF_MATCH, quoted_etag(etag)?.to_str()?.to_string()))
@@ -463,6 +470,9 @@ impl OciRemoteCache {
                     .await?;
                 let status = response.status();
                 if status.is_success() {
+                    if (create_only && existed) || (!create_only && !existed) {
+                        return Ok(ManifestPutOutcome::ConditionsUnsupported);
+                    }
                     return Ok(ManifestPutOutcome::Stored);
                 }
                 if status == StatusCode::PRECONDITION_FAILED {
@@ -655,7 +665,8 @@ impl OciRemoteCache {
             let Some(manifest) = self.fetch_manifest(kind, digest).await? else {
                 return Ok(None);
             };
-            Ok(Some(self.fetch_layer(&manifest).await?))
+            let limit = layer_byte_limit(kind, digest)?;
+            Ok(Some(self.fetch_layer(&manifest, limit).await?))
         })
         .await
     }
@@ -716,7 +727,18 @@ impl OciRemoteCache {
         Ok(Some(manifest))
     }
 
-    async fn open_layer(&self, layer: &ArtifactLayer) -> Result<(reqwest::Response, Url)> {
+    async fn open_layer(
+        &self,
+        layer: &ArtifactLayer,
+        max_bytes: u64,
+    ) -> Result<(reqwest::Response, Url)> {
+        if layer.size > max_bytes {
+            bail!(
+                "OCI blob declared {} bytes, over the {} byte limit",
+                layer.size,
+                max_bytes
+            );
+        }
         let url = self.repo_url(&format!("blobs/{}", layer.digest))?;
         let mut response = self
             .registry_request(
@@ -756,16 +778,16 @@ impl OciRemoteCache {
         Ok((response, url))
     }
 
-    async fn fetch_layer(&self, manifest: &ArtifactManifest) -> Result<Vec<u8>> {
+    async fn fetch_layer(&self, manifest: &ArtifactManifest, max_bytes: u64) -> Result<Vec<u8>> {
         let layer = manifest
             .layers
             .first()
             .ok_or_else(|| eyre!("OCI cache manifest has no layer"))?;
-        let (mut response, _) = self.open_layer(layer).await?;
+        let (mut response, _) = self.open_layer(layer, max_bytes).await?;
         let mut bytes = Vec::new();
         let mut hasher = Sha256::new();
         while let Some(chunk) = response.chunk().await? {
-            if bytes.len() as u64 + chunk.len() as u64 > layer.size.max(MAX_REMOTE_BLOB_BYTES) {
+            if bytes.len() as u64 + chunk.len() as u64 > max_bytes {
                 bail!("OCI blob exceeded the size named by its manifest");
             }
             hasher.update(&chunk);
@@ -794,7 +816,7 @@ impl OciRemoteCache {
         if layer.size != digest.size {
             bail!("OCI blob size does not match its digest");
         }
-        let (mut response, _) = self.open_layer(layer).await?;
+        let (mut response, _) = self.open_layer(layer, digest.size).await?;
         std::fs::create_dir_all(staging_dir)?;
         let temporary = crate::shared_tempfile_builder().tempfile_in(staging_dir)?;
         let mut output = tokio::fs::File::from_std(temporary.reopen()?);
@@ -926,7 +948,7 @@ impl OciRemoteCache {
         let start = self.repo_url("blobs/uploads/")?;
         let response = self
             .registry_request(
-                &self.upload_client,
+                &self.client,
                 reqwest::Method::POST,
                 &start,
                 LAYER_MEDIA_TYPE,
@@ -945,6 +967,7 @@ impl OciRemoteCache {
             .ok_or_else(|| eyre!("OCI blob upload from {start} returned no Location"))?;
         let mut upload = start.join(location)?;
         upload.query_pairs_mut().append_pair("digest", digest);
+        self.validate_registry_origin(&upload)?;
         let length = match body {
             RegistryBody::Bytes(bytes) => bytes.len() as u64,
             RegistryBody::Path(path) => tokio::fs::metadata(path).await?.len(),
@@ -1151,6 +1174,22 @@ fn kind_name(kind: ObjectKind) -> &'static str {
         ObjectKind::Blob => "blob",
         ObjectKind::ActionResult => "action-result",
         ObjectKind::ActionManifest => "action-manifest",
+    }
+}
+
+fn layer_byte_limit(kind: ObjectKind, digest: &CacheDigest) -> Result<u64> {
+    match kind {
+        ObjectKind::Blob => {
+            if digest.size > MAX_REMOTE_BLOB_BYTES {
+                bail!(
+                    "remote cache blob declared {} bytes, over the {} byte limit",
+                    digest.size,
+                    MAX_REMOTE_BLOB_BYTES
+                );
+            }
+            Ok(digest.size)
+        }
+        ObjectKind::ActionResult | ObjectKind::ActionManifest => Ok(MAX_REMOTE_JSON_BYTES),
     }
 }
 
