@@ -544,30 +544,37 @@ fn is_bare_name(linker: &Path) -> bool {
 /// compiler that is compiling, never of whichever `rustc` PATH names.
 fn bundled_rust_lld(linker: &Path, rustc: &OsStr, sysroot: Option<&Path>) -> Option<PathBuf> {
     let rustc = Path::new(rustc);
-    // An explicit `--sysroot` is searched instead of the compiler's own.
-    let sysroot = match sysroot {
-        Some(sysroot) => sysroot.to_path_buf(),
-        None => PathBuf::from(run(rustc, &["--print", "sysroot"]).ok()?),
-    };
     let report = run(rustc, &["-vV"]).ok()?;
     let host = report
         .lines()
-        .find_map(|line| line.strip_prefix("host: "))?;
+        .find_map(|line| line.strip_prefix("host: "))?
+        .trim()
+        .to_owned();
     let mut name = linker.file_name()?.to_owned();
     // Windows adds `.exe` to a program named without an extension.
     if linker.extension().is_none() {
         name.push(".exe");
     }
-    let candidate = sysroot
-        .join("lib")
-        .join("rustlib")
-        .join(host.trim())
-        .join("bin")
-        .join(name);
-    // Absolute, because the identity is recorded under this path and a
-    // relative one means a different file in every package directory.
-    let candidate = std::path::absolute(candidate).ok()?;
-    candidate.is_file().then_some(candidate)
+    let in_sysroot = |sysroot: &Path| {
+        // Absolute, because the identity is recorded under this path and a
+        // relative one means a different file in every package directory.
+        let candidate = std::path::absolute(
+            sysroot
+                .join("lib")
+                .join("rustlib")
+                .join(&host)
+                .join("bin")
+                .join(&name),
+        )
+        .ok()?;
+        candidate.is_file().then_some(candidate)
+    };
+    // rustc searches an explicit `--sysroot` first and then its own, so the
+    // compiler's is asked only when the explicit one does not supply it.
+    sysroot.and_then(in_sysroot).or_else(|| {
+        let default = run(rustc, &["--print", "sysroot"]).ok()?;
+        in_sysroot(Path::new(&default))
+    })
 }
 
 /// Bind a Windows link to the MSVC/LLVM linker, toolset, SDK, and CRT import

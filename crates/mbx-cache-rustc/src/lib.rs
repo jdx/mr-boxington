@@ -597,12 +597,16 @@ impl RustcInvocation {
     /// Linker selected with `-C linker`, if the invocation overrides rustc's
     /// platform default.
     pub fn linker_override(&self) -> Option<&Path> {
-        self.arguments.iter().find_map(|argument| {
-            let Argument::Plain(value) = argument else {
-                return None;
-            };
-            value.strip_prefix("--codegen=linker=").map(Path::new)
-        })
+        // The last one wins, as in rustc.
+        self.arguments
+            .iter()
+            .filter_map(|argument| {
+                let Argument::Plain(value) = argument else {
+                    return None;
+                };
+                value.strip_prefix("--codegen=linker=").map(Path::new)
+            })
+            .next_back()
     }
 
     /// Explicit `--sysroot`, read from the parsed arguments so one given in a
