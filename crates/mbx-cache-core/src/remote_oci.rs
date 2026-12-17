@@ -1151,14 +1151,6 @@ impl OciRemoteCache {
         validate_registry(&challenge.realm).map_err(|_| {
             eyre!("the OCI registry authentication challenge named a realm that is not HTTPS")
         })?;
-        if self.token.is_some()
-            && (challenge.realm.host_str() != self.registry.host_str()
-                || challenge.realm.port_or_known_default() != self.registry.port_or_known_default())
-        {
-            bail!(
-                "the OCI registry authentication challenge named a token service on another host"
-            );
-        }
         let scope = challenge.scope.unwrap_or_else(|| self.scope());
         let mut token_url = challenge.realm;
         {

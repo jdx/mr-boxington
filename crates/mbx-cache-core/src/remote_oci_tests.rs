@@ -18,6 +18,7 @@ struct Registry {
     inflate_layer_size: AtomicBool,
     hang_upload_start: AtomicBool,
     foreign_realm: AtomicBool,
+    token_realm: Mutex<Option<String>>,
     upload_location: Mutex<Option<String>>,
 }
 
@@ -33,6 +34,7 @@ impl Registry {
             inflate_layer_size: AtomicBool::new(false),
             hang_upload_start: AtomicBool::new(false),
             foreign_realm: AtomicBool::new(false),
+            token_realm: Mutex::new(None),
             upload_location: Mutex::new(None),
         })
     }
@@ -58,6 +60,17 @@ fn content_length(headers: &str) -> usize {
 }
 
 impl Registry {
+    fn challenge_realm(&self, realm: &str) -> String {
+        if let Some(token_realm) = self.token_realm.lock().unwrap().clone() {
+            return token_realm;
+        }
+        if self.foreign_realm.load(Ordering::Relaxed) {
+            "https://tokens.example/token".to_string()
+        } else {
+            realm.to_string()
+        }
+    }
+
     fn respond(&self, headers: &str, body: &[u8], realm: &str) -> Vec<u8> {
         let mut lines = headers.lines();
         let request = lines.next().unwrap_or_default();
@@ -73,11 +86,7 @@ impl Registry {
         });
 
         if path == "/v2/" || path == "/v2" {
-            let challenge_realm = if self.foreign_realm.load(Ordering::Relaxed) {
-                "https://tokens.example/token"
-            } else {
-                realm
-            };
+            let challenge_realm = self.challenge_realm(realm);
             return if authorized {
                 response(200, &[], b"")
             } else {
@@ -126,11 +135,7 @@ impl Registry {
             );
         }
         if !authorized {
-            let challenge_realm = if self.foreign_realm.load(Ordering::Relaxed) {
-                "https://tokens.example/token"
-            } else {
-                realm
-            };
+            let challenge_realm = self.challenge_realm(realm);
             return response(
                 401,
                 &[(
@@ -544,13 +549,24 @@ async fn a_spent_read_budget_still_allows_manifest_lookups() {
 }
 
 #[tokio::test]
-async fn a_token_realm_on_another_host_is_refused() {
+async fn a_token_realm_on_another_host_can_issue_a_bearer() {
+    let token_realm = serve_token_realm().await;
+    let registry = Registry::new();
+    *registry.token_realm.lock().unwrap() = Some(token_realm);
+    let url = serve_with_realm(registry).await;
+    let store = OciRemoteCache::new(config(&url, Some("secret"))).unwrap();
+    store.check_connection().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_plaintext_token_realm_is_refused() {
     let registry = Registry::new();
     registry.foreign_realm.store(true, Ordering::Relaxed);
+    *registry.token_realm.lock().unwrap() = Some("http://tokens.example/token".to_string());
     let url = serve_with_realm(registry).await;
     let store = OciRemoteCache::new(config(&url, Some("secret"))).unwrap();
     let error = store.check_connection().await.unwrap_err();
-    assert!(error.to_string().contains("another host"));
+    assert!(error.to_string().contains("HTTPS"), "{error:#}");
 }
 
 #[tokio::test]
@@ -589,6 +605,56 @@ async fn publishing_without_a_token_is_refused() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("registry token"));
+}
+
+async fn serve_token_realm() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0; 64 * 1024];
+                let mut filled = 0;
+                loop {
+                    let read = stream.read(&mut buf[filled..]).await.unwrap_or(0);
+                    if read == 0 {
+                        return;
+                    }
+                    filled += read;
+                    if let Some(end) = find_headers(&buf[..filled]) {
+                        let headers = String::from_utf8_lossy(&buf[..end]);
+                        let length = content_length(&headers);
+                        if filled >= end + length {
+                            let basic = headers.lines().any(|line| {
+                                line.split_once(':').is_some_and(|(name, value)| {
+                                    name.eq_ignore_ascii_case("authorization")
+                                        && value.trim().starts_with("Basic ")
+                                })
+                            });
+                            let response = if basic {
+                                response(
+                                    200,
+                                    &[("Content-Type", "application/json")],
+                                    br#"{"token":"registry-token"}"#,
+                                )
+                            } else {
+                                response(401, &[], b"denied")
+                            };
+                            let _ = stream.write_all(&response).await;
+                            return;
+                        }
+                    }
+                    if filled == buf.len() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    format!("http://{addr}/token")
 }
 
 async fn serve_with_realm(registry: Arc<Registry>) -> String {
