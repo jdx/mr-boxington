@@ -606,6 +606,21 @@ async fn a_tag_whose_layer_is_gone_is_published_again() {
     assert_eq!(std::fs::read(restored.path()).unwrap(), contents);
 }
 
+#[test]
+fn a_remote_registry_cannot_send_credentials_to_loopback() {
+    let registry: Url = "https://ghcr.io/".parse().unwrap();
+    let http_realm: Url = "http://127.0.0.1:9/token".parse().unwrap();
+    let error = validate_token_realm(&registry, &http_realm).unwrap_err();
+    assert!(error.to_string().contains("HTTPS"), "{error:#}");
+
+    let https_realm: Url = "https://127.0.0.1/token".parse().unwrap();
+    let error = validate_token_realm(&registry, &https_realm).unwrap_err();
+    assert!(error.to_string().contains("loopback"), "{error:#}");
+
+    let local: Url = "http://127.0.0.1:5000/".parse().unwrap();
+    validate_token_realm(&local, &http_realm).unwrap();
+}
+
 #[tokio::test]
 async fn a_plaintext_token_realm_is_refused() {
     let registry = Registry::new();

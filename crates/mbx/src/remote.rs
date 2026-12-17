@@ -398,6 +398,7 @@ fn url_has_control_characters(config: &Config) -> bool {
         .remote
         .url
         .as_deref()
+        .map(str::trim)
         .is_some_and(|raw| raw.chars().any(char::is_control))
 }
 
@@ -987,6 +988,23 @@ mod tests {
                 "{url:?}: {refusal}"
             );
         }
+    }
+
+    #[test]
+    fn an_oci_url_with_a_trailing_newline_still_builds_a_client() {
+        assert!(
+            client(
+                RemoteSettings {
+                    url: Some("oci://ghcr.io/acme/cache\n".into()),
+                    namespace: Some("acme".into()),
+                    token: Some("registry-token".into()),
+                    ..RemoteSettings::default()
+                },
+                AwsEnvironment::default(),
+            )
+            .unwrap()
+            .is_some()
+        );
     }
 
     #[test]

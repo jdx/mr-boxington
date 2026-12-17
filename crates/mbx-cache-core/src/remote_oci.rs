@@ -1145,9 +1145,7 @@ impl OciRemoteCache {
                 eyre!("the OCI registry asked for authentication without a challenge")
             })?;
         let challenge = BearerChallenge::parse(challenge)?;
-        validate_registry(&challenge.realm).map_err(|_| {
-            eyre!("the OCI registry authentication challenge named a realm that is not HTTPS")
-        })?;
+        validate_token_realm(&self.registry, &challenge.realm)?;
         // The registry root often challenges with a placeholder repository.
         // This client only ever reads or writes the configured repository, so
         // the token request uses that scope rather than the root challenge.
@@ -1396,6 +1394,20 @@ fn manifest_etag(headers: &reqwest::header::HeaderMap) -> Result<String> {
         .filter(|value| !value.is_empty() && value.len() <= crate::MAX_ETAG_BYTES)
         .ok_or_else(|| eyre!("OCI manifest response is missing an ETag"))?;
     Ok(digest.to_string())
+}
+
+fn validate_token_realm(registry: &Url, realm: &Url) -> Result<()> {
+    validate_registry(realm).map_err(|_| {
+        eyre!("the OCI registry authentication challenge named a realm that is not HTTPS")
+    })?;
+    let registry_is_loopback = registry.host_str().is_some_and(is_loopback_host);
+    if realm.scheme() == "http" && !registry_is_loopback {
+        bail!("a remote OCI registry must name an HTTPS token realm");
+    }
+    if realm.host_str().is_some_and(is_loopback_host) && !registry_is_loopback {
+        bail!("a remote OCI registry must not name a loopback token realm");
+    }
+    Ok(())
 }
 
 fn validate_registry(registry: &Url) -> Result<()> {
