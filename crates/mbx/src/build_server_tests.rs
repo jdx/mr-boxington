@@ -417,6 +417,51 @@ fn answer(directory: &Path, dep_info: &str) -> (Vec<u8>, Vec<std::path::PathBuf>
 }
 
 #[test]
+fn metadata_of_a_crate_that_read_a_withheld_file_is_never_announced() {
+    let directory = tempfile::tempdir().unwrap();
+    let (stream, outputs, _) = answer(directory.path(), "libdemo.rmeta: src/lib.rs .env\n");
+    let (handed, rejection, announced) = client::captured(
+        &stream,
+        &outputs,
+        &outputs[0],
+        &std::collections::BTreeSet::new(),
+    );
+    assert!(handed.is_empty(), "{}", String::from_utf8_lossy(&handed));
+    assert!(
+        rejection
+            .unwrap()
+            .contains("the crate reads .env, which is not sent to build servers")
+    );
+    assert!(!announced);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_planned_link_inside_the_send_roots_can_be_opened() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    std::fs::write(root.join("shared.txt"), "shared\n").unwrap();
+    std::os::unix::fs::symlink("shared.txt", root.join("note.txt")).unwrap();
+    let mut file =
+        client::open_planned_input(&root.join("note.txt"), std::slice::from_ref(&root)).unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut file, &mut text).unwrap();
+    assert_eq!(text, "shared\n");
+
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "secret\n").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("secret.txt"), root.join("secret.txt")).unwrap();
+    let error = client::open_planned_input(&root.join("secret.txt"), std::slice::from_ref(&root))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("is no longer inside what may be sent"),
+        "{error:#}"
+    );
+}
+
+#[test]
 fn metadata_of_a_crate_that_read_a_withheld_variable_is_never_announced() {
     let withheld = std::collections::BTreeSet::from(["HOME".to_string()]);
     let directory = tempfile::tempdir().unwrap();

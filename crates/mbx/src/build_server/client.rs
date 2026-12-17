@@ -823,12 +823,10 @@ impl Accepted {
                 "{} changed while it was being sent",
                 path.display()
             );
-            let actual = digest_open_file(&mut file)?;
-            ensure!(
-                actual.hash == digest.hash && actual.size == digest.size,
-                "{} changed while it was being sent",
-                path.display()
-            );
+            // The bytes sent are a snapshot of the handle that was checked.
+            // Hashing the live file and then reading it again would disclose a
+            // concurrent write the server later rejects.
+            let mut snapshot = snapshot_planned_input(&mut file, path, &digest)?;
             record.sent += 1;
             record.sent_bytes += digest.size;
             write_message_from(
@@ -836,7 +834,7 @@ impl Accepted {
                 &Message::Blob {
                     digest: digest.clone(),
                 },
-                &mut file,
+                &mut snapshot,
                 digest.size,
             )?;
         }
@@ -943,6 +941,8 @@ impl<R: Read> Read for Diagnostics<'_, R> {
                                 ));
                             }
                             reads_nothing_withheld(&self.dep_info, self.withheld)
+                                .map_err(std::io::Error::other)?;
+                            reads_no_withheld_files(&self.dep_info)
                                 .map_err(std::io::Error::other)?;
                             self.checked = true;
                         }
@@ -1193,14 +1193,27 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
         if let Some(out_dir) = &out_dir {
             roots.push(out_dir);
         }
-        for path in inputs.symlinks.keys() {
+        for (path, target) in &inputs.symlinks {
+            // The worker recreates this target. Approving whatever the path
+            // resolves to now would send a target this check never read.
             ensure!(
-                std::fs::canonicalize(path).is_ok(),
+                std::fs::read_link(path).is_ok_and(|current| current == *target),
+                "the workspace link changed while it was being planned ({})",
+                path.display()
+            );
+            let named = if target.is_absolute() {
+                target.clone()
+            } else {
+                path.parent().unwrap_or(path).join(target)
+            };
+            ensure!(
+                std::fs::canonicalize(&named).is_ok(),
                 "the workspace reads a link that does not resolve here ({})",
                 path.display()
             );
             ensure!(
-                resolved.is_inside(path, roots.iter().copied()),
+                resolved.is_inside(path, roots.iter().copied())
+                    && resolved.is_inside(&named, roots.iter().copied()),
                 "the workspace reads a file through a link out of the checkout ({})",
                 path.display()
             );
@@ -1852,13 +1865,17 @@ pub(super) fn is_withheld_file(path: &Path) -> bool {
         || upper.ends_with(".KEY")
 }
 
-/// Open a planned input only while it is still a regular file inside the
-/// directories this compilation may send.
-fn open_planned_input(path: &Path, roots: &[PathBuf]) -> Result<std::fs::File> {
+/// Open a planned input only while its content is still a regular file inside
+/// the directories this compilation may send.
+///
+/// Planning records the path Cargo named. A search directory or a dependency
+/// source may name that file through a link, and the digest is the target's.
+pub(super) fn open_planned_input(path: &Path, roots: &[PathBuf]) -> Result<std::fs::File> {
     let metadata = std::fs::symlink_metadata(path)
         .wrap_err_with(|| format!("failed to read {}", path.display()))?;
+    let kind = metadata.file_type();
     ensure!(
-        metadata.file_type().is_file(),
+        kind.is_file() || kind.is_symlink(),
         "{} is no longer a regular file",
         path.display()
     );
@@ -1868,19 +1885,59 @@ fn open_planned_input(path: &Path, roots: &[PathBuf]) -> Result<std::fs::File> {
         "{} is no longer inside what may be sent",
         path.display()
     );
+    if kind.is_symlink() {
+        let target = std::fs::canonicalize(path)
+            .wrap_err_with(|| format!("failed to read {}", path.display()))?;
+        ensure!(
+            std::fs::symlink_metadata(&target)
+                .wrap_err_with(|| format!("failed to read {}", path.display()))?
+                .file_type()
+                .is_file(),
+            "{} is no longer a regular file",
+            path.display()
+        );
+        ensure!(
+            resolved.is_inside(&target, roots),
+            "{} is no longer inside what may be sent",
+            path.display()
+        );
+    }
     std::fs::File::open(path).wrap_err_with(|| format!("failed to read {}", path.display()))
 }
 
-/// Hash the file this handle already opened, then rewind it for sending.
-fn digest_open_file(file: &mut std::fs::File) -> Result<CacheDigest> {
+/// Copy the opened input and accept it only when the copy still has the
+/// digest that was offered. The copy is what gets sent.
+fn snapshot_planned_input(
+    file: &mut std::fs::File,
+    path: &Path,
+    expected: &CacheDigest,
+) -> Result<std::fs::File> {
+    let mut snapshot = tempfile::tempfile()
+        .wrap_err_with(|| format!("failed to hold {} while it is sent", path.display()))?;
     let mut hasher = blake3::Hasher::new();
-    let size = std::io::copy(file, &mut hasher)?;
-    file.seek(SeekFrom::Start(0))?;
-    Ok(CacheDigest {
-        algorithm: "blake3".into(),
-        hash: hasher.finalize().to_hex().to_string(),
-        size,
-    })
+    let mut buffer = vec![0; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        snapshot.write_all(&buffer[..read])?;
+        size += read as u64;
+        ensure!(
+            size <= expected.size,
+            "{} changed while it was being sent",
+            path.display()
+        );
+    }
+    ensure!(
+        size == expected.size && hasher.finalize().to_hex().as_str() == expected.hash,
+        "{} changed while it was being sent",
+        path.display()
+    );
+    snapshot.seek(SeekFrom::Start(0))?;
+    Ok(snapshot)
 }
 
 fn is_withheld(name: &str) -> bool {

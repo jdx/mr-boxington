@@ -180,6 +180,49 @@ fn a_workspace_library_compiles_on_a_build_server_and_the_build_uses_its_output(
 }
 
 #[test]
+fn a_linked_dependency_source_is_sent_to_the_build_server() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let application = fixture(&root);
+    let dependency = root.join("cargo-home/registry/src/test-index/served-0.1.0");
+    std::fs::write(dependency.join("shared.txt"), "linked source\n").unwrap();
+    std::os::unix::fs::symlink("shared.txt", dependency.join("note.txt")).unwrap();
+    std::fs::write(
+        dependency.join("src/lib.rs"),
+        "pub const README: &str = include_str!(\"../note.txt\");\n\
+         pub fn answer() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    let server = server_command(&root);
+    let build = mbx(&root, &application, &server)
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let records = sent(&root);
+    let served: Vec<_> = records
+        .iter()
+        .filter(|record| record["crate_name"] == "served")
+        .collect();
+    assert_eq!(served.len(), 1, "{records:?}");
+    assert_eq!(served[0]["outcome"], "remote", "{records:?}");
+    let held = Command::new("grep")
+        .args(["-rl", "linked source"])
+        .arg(root.join("server-cache/build-server/inputs"))
+        .output()
+        .unwrap();
+    assert!(held.status.success() && !held.stdout.is_empty(), "{held:?}");
+}
+
+#[test]
 fn a_workspace_credential_file_is_not_stored_on_the_build_server() {
     if !sandbox_works() {
         eprintln!("skipped: bubblewrap cannot create a sandbox here");

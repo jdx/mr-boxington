@@ -53,10 +53,12 @@ its own libraries in a release build. A local development build compiles
 each workspace crate with private incremental state from the first time
 that checkout compiles it, and those compilations stay on the building
 machine. CI turns on [`shared_incremental`](/configuration#shared-incremental)
-by default, so a CI build does the same and keeps those libraries here.
-Set `shared_incremental = false`, or `MBX_SHARED_INCREMENTAL=0`, when a CI
-build should offer them. A unit whose incremental state is past its budget
-compiles without that state and can still be offered. Binaries, tests, proc
+by default, so a CI build keeps a workspace library here while that library
+compiles with shared incremental state. Set `shared_incremental = false`, or
+`MBX_SHARED_INCREMENTAL=0`, when a CI build should offer those libraries even
+then. A library that compiles without that state can still be offered: one
+whose incremental state is past its budget, and an optimized release compile
+for which mbx does not add incremental state. Binaries, tests, proc
 macros, build scripts and Clippy runs compile on the building machine too.
 So does anything compiled for the building machine's own CPU with
 `-C target-cpu=native`, which on a server would mean the server's CPU.
