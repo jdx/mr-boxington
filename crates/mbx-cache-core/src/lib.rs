@@ -1168,7 +1168,12 @@ where
                     if left.is_zero() {
                         break;
                     }
-                    tokio::time::sleep(left.min(Duration::from_secs(1))).await;
+                    let slice = left.min(Duration::from_secs(1));
+                    tokio::time::sleep(slice).await;
+                    if throttled {
+                        // Waiting on a registry is not time it cost an attempt.
+                        stall::note_paused(slice);
+                    }
                     if let Some(budget) = budget {
                         budget.check()?;
                     }

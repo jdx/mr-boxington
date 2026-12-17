@@ -19,7 +19,7 @@ tokio::task_local! {
     static PAUSED: std::cell::Cell<Duration>;
 }
 
-fn note_paused(waited: Duration) {
+pub(crate) fn note_paused(waited: Duration) {
     let _ = PAUSED.try_with(|paused| paused.set(paused.get() + waited));
 }
 

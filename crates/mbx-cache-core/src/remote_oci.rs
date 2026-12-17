@@ -643,7 +643,7 @@ impl OciRemoteCache {
     ) -> Result<Option<Vec<u8>>> {
         let tag = self.tag(kind, digest)?;
         let url = self.repo_url(&format!("manifests/{tag}"))?;
-        retry_async("GET", &url, self.retries, || async {
+        let attempt = || async {
             let Some(manifest) = self.fetch_manifest(kind, digest).await? else {
                 return Ok(None);
             };
@@ -656,6 +656,16 @@ impl OciRemoteCache {
                 }
                 None => Ok(None),
             }
+        };
+        if matches!(kind, ObjectKind::Blob) {
+            return retry_async("GET", &url, self.retries, attempt).await;
+        }
+        // Action results are looked up while uploads are being published, so
+        // they wait out the uploads' pause and retry 429s without spending
+        // their ordinary retries. Blob reads keep the ordinary retries.
+        retry_async_throttled("GET", &url, self.retries, || async {
+            self.write_stall.pause_remaining().await;
+            attempt().await
         })
         .await
     }
