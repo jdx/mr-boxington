@@ -6,12 +6,22 @@
 //! budget the session stops making that kind of request and builds locally.
 //! The cache server, an S3 bucket, and an OCI registry share this.
 
-use crate::{is_registry_throttled, is_transient, is_write_conflict, requested_retry_wait};
+use crate::{is_registry_throttled, is_transient, is_write_conflict};
 use eyre::{Result, bail};
 use log::warn;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+tokio::task_local! {
+    /// Time the running attempt spent waiting out a throttle pause, which is
+    /// not time lost to a failing remote.
+    static PAUSED: std::cell::Cell<Duration>;
+}
+
+fn note_paused(waited: Duration) {
+    let _ = PAUSED.try_with(|paused| paused.set(paused.get() + waited));
+}
 
 /// Wall clock a session may lose to failed requests of one kind before it
 /// stops making them.
@@ -60,7 +70,9 @@ impl StallBudget {
                 return self.check();
             };
             // Sliced, so a session that gives up does not sleep out a long pause.
-            tokio::time::sleep(wait.min(Duration::from_secs(1))).await;
+            let slice = wait.min(Duration::from_secs(1));
+            tokio::time::sleep(slice).await;
+            note_paused(slice);
             self.check()?;
         }
     }
@@ -73,6 +85,7 @@ impl StallBudget {
             until.and_then(|until| until.checked_duration_since(Instant::now()))
         } {
             tokio::time::sleep(wait).await;
+            note_paused(wait);
         }
     }
 
@@ -173,21 +186,28 @@ impl StallBudget {
     pub(crate) async fn attempt<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
         self.wait_out_pause().await?;
         let started_at = Instant::now();
-        let result = attempt.await;
+        let (result, paused) = PAUSED
+            .scope(std::cell::Cell::new(Duration::ZERO), async {
+                let result = attempt.await;
+                (result, PAUSED.with(std::cell::Cell::get))
+            })
+            .await;
         if result.is_ok() {
             self.throttle_streak.store(0, Ordering::Relaxed);
         }
         if let Err(error) = &result
             && is_registry_throttled(error)
         {
-            // Busy, not broken: slow down instead of spending the stall budget.
-            self.throttled(requested_retry_wait(error));
+            // Busy, not broken. The response that said so already started the
+            // pause (once, where it was read), so only stop if uploads were
+            // abandoned meanwhile.
             self.check()?;
         } else if let Err(error) = &result
             && is_transient(error)
             && !is_write_conflict(error)
         {
-            self.charge(started_at.elapsed());
+            // Time spent waiting out a pause is not time the remote lost us.
+            self.charge(started_at.elapsed().saturating_sub(paused));
             // The charge that spends the budget ends the retries too, rather
             // than leaving `retry_async` to back off and find out next attempt.
             self.check()?;
@@ -214,7 +234,10 @@ mod tests {
         budget.set_budget(Duration::from_secs(1));
 
         let first: Result<()> = budget
-            .attempt(async { Err(throttled(Some(Duration::from_secs(1)))) })
+            .attempt(async {
+                budget.throttled(Some(Duration::from_secs(1)));
+                Err(throttled(Some(Duration::from_secs(1))))
+            })
             .await;
         assert!(first.is_err());
 
@@ -233,7 +256,10 @@ mod tests {
         budget.set_budget(Duration::from_secs(1));
 
         let outcome: Result<()> = budget
-            .attempt(async { Err(throttled(Some(Duration::from_secs(3600)))) })
+            .attempt(async {
+                budget.throttled(Some(Duration::from_secs(3600)));
+                Err(throttled(Some(Duration::from_secs(3600))))
+            })
             .await;
         assert!(outcome.is_err());
         assert!(budget.abandoned());
@@ -251,6 +277,7 @@ mod tests {
             budget
                 .attempt(async {
                     if calls.fetch_add(1, Ordering::Relaxed) < 3 {
+                        budget.throttled(None);
                         Err(throttled(None))
                     } else {
                         Ok(())

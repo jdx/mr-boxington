@@ -956,15 +956,19 @@ impl OciRemoteCache {
         // Wait out a pause before the start deadline begins: a registry that
         // asked for a break must not make the wait look like a stalled upload.
         self.write_stall.wait_out_pause().await?;
+        let accept = [(reqwest::header::ACCEPT, LAYER_MEDIA_TYPE.to_string())];
         let response = tokio::time::timeout(
             self.upload_idle_timeout,
-            self.registry_request(
-                &self.client,
-                reqwest::Method::POST,
-                &start,
-                LAYER_MEDIA_TYPE,
-                None,
-            ),
+            self.registry_request_body(RegistryCall {
+                client: &self.client,
+                method: reqwest::Method::POST,
+                url: &start,
+                headers: &accept,
+                body: RegistryBody::None,
+                length: None,
+                timer: None,
+                gated: false,
+            }),
         )
         .await
         .map_err(|_| {
@@ -1004,6 +1008,7 @@ impl OciRemoteCache {
             body,
             length: Some(length),
             timer: Some(&timer),
+            gated: true,
         };
         let response = if self.upload_stays_on_registry(&upload) {
             self.registry_request_body(call).await?
@@ -1011,7 +1016,9 @@ impl OciRemoteCache {
             // A delegated upload URL is authorized by the registry's Location.
             // The registry bearer stays on the registry.
             let request = self.request_with_body(&call).await?;
-            timer.bound(self.reachability.send(request)).await?
+            let response = timer.bound(self.reachability.send(request)).await?;
+            self.note_throttle(&response);
+            response
         };
         if response.status().is_success() {
             return Ok(());
@@ -1071,6 +1078,7 @@ impl OciRemoteCache {
             body,
             length,
             timer: None,
+            gated: true,
         })
         .await
     }
@@ -1079,7 +1087,7 @@ impl OciRemoteCache {
         // An upload runs several requests inside one attempt, so the pause a
         // 429 started has to be honoured before each of them, not only
         // before the first.
-        if call.method != reqwest::Method::GET {
+        if call.gated && call.method != reqwest::Method::GET {
             self.write_stall.wait_out_pause().await?;
         }
         self.ensure_bearer().await?;
@@ -1088,18 +1096,7 @@ impl OciRemoteCache {
             Some(timer) => timer.bound(self.reachability.send(request)).await?,
             None => self.reachability.send(request).await?,
         };
-        if response.status() == StatusCode::TOO_MANY_REQUESTS && call.method == reqwest::Method::GET
-        {
-            // Writes start the pause from their attempt. A read that is
-            // throttled, such as the manifest read before a write, starts it
-            // here so the uploads back off too.
-            let retry_after = response
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(parse_retry_after);
-            self.write_stall.throttled(retry_after);
-        }
+        self.note_throttle(&response);
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
@@ -1112,6 +1109,20 @@ impl OciRemoteCache {
             Some(timer) => timer.bound(self.reachability.send(request)).await,
             None => self.reachability.send(request).await,
         }
+    }
+
+    /// Start the shared pause when the registry answers 429. Every response
+    /// is recorded here, once, wherever its error later surfaces.
+    fn note_throttle(&self, response: &reqwest::Response) {
+        if response.status() != StatusCode::TOO_MANY_REQUESTS {
+            return;
+        }
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_retry_after);
+        self.write_stall.throttled(retry_after);
     }
 
     async fn request_with_body(&self, call: &RegistryCall<'_>) -> Result<reqwest::RequestBuilder> {
@@ -1304,6 +1315,9 @@ struct RegistryCall<'a> {
     body: RegistryBody<'a>,
     length: Option<u64>,
     timer: Option<&'a UploadTimer>,
+    /// Whether to wait out the shared pause first. A caller that already did,
+    /// and then bounds the request with a deadline, turns it off.
+    gated: bool,
 }
 
 #[derive(Deserialize)]
