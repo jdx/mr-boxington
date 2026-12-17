@@ -2611,6 +2611,13 @@ fn scheduler_stats_list_compile_modes_known_only_for_their_cores() {
     };
     assert_eq!(charge(1 << 30), Some(Some(8)));
     assert_eq!(charge(0), Some(Some(1)));
+    let text = scheduler_snapshot(directory.path(), 8, 1 << 30, true).text();
+    assert!(text.contains(&format!("{key}: ")), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.contains(&format!("{key}: ")) && line.contains("charge=8 cores")),
+        "{text}"
+    );
 
     // A link known only for its cores keeps its floor without a memory budget,
     // as admission charges it.

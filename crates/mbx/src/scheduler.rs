@@ -5127,10 +5127,15 @@ impl SchedulerReport {
             }
         )];
         for e in &self.entries {
-            let charge = e.charge_bytes.zip(e.charge_cpu).map_or_else(
-                || "see admission".to_owned(),
-                |(bytes, cpu)| format!("{cpu} cores + {}", crate::stats::size(bytes)),
-            );
+            // A known CPU charge is shown even with no memory prediction,
+            // as when a compile mode is remembered only for its cores.
+            let charge = match (e.charge_cpu, e.charge_bytes) {
+                (Some(cpu), Some(bytes)) => {
+                    format!("{cpu} cores + {}", crate::stats::size(bytes))
+                }
+                (Some(cpu), None) => format!("{cpu} cores"),
+                (None, _) => "see admission".to_owned(),
+            };
             let source = if e.source == "see admission" {
                 String::new()
             } else {
