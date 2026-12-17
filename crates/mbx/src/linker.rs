@@ -624,12 +624,19 @@ fn probe_windows(linker: &Path) -> Result<LinkerIdentity> {
             linker.display()
         );
     }
-    let linker_version = linker_report
+    let mut linker_version = linker_report
         .lines()
         .find(|line| !line.trim().is_empty())
         .unwrap_or_default()
         .trim()
         .to_owned();
+    // A version line does not tell two builds of `rust-lld` apart, and a
+    // copy can be replaced in place, so its bytes join the identity.
+    if is_rust_lld {
+        let digest = CacheDigest::blake3_file(linker)
+            .wrap_err_with(|| format!("failed to hash the linker {}", linker.display()))?;
+        linker_version = format!("{linker_version}; content={digest:?}");
+    }
     let cl =
         msvc_tool("cl.exe").wrap_err("failed to find `cl.exe` for the MSVC toolchain identity")?;
     let compiler_version = run_allowing_status(&cl, &["/Bv"])?;
