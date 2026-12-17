@@ -508,7 +508,39 @@ async fn an_upload_start_that_never_answers_times_out() {
         .await
         .unwrap_err();
     assert!(started.elapsed() < Duration::from_secs(5));
-    assert!(!error.to_string().is_empty());
+    assert!(
+        crate::is_transient(&error),
+        "an upload start that never answers should be retried and charged: {error:#}"
+    );
+}
+
+#[tokio::test]
+async fn a_spent_read_budget_still_allows_manifest_lookups() {
+    let registry = Registry::new();
+    let url = serve_with_realm(registry).await;
+    let mut store = OciRemoteCache::new(config(&url, Some("secret"))).unwrap();
+    let key = CacheDigest::blake3(b"task");
+    store
+        .put_action_manifest_unconditionally(&key, || async { Ok(b"{\"version\":1}".to_vec()) })
+        .await
+        .unwrap();
+
+    store.set_read_stall_budget(Duration::from_nanos(1));
+    let missing = CacheDigest::blake3(b"missing blob");
+    let staging = tempfile::tempdir().unwrap();
+    let first = store
+        .get_blob_file(&missing, staging.path())
+        .await
+        .unwrap_err();
+    assert!(!first.to_string().is_empty());
+    let error = store
+        .get_blob_file(&missing, staging.path())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("abandoned"), "{error:#}");
+
+    let manifest = store.get_action_manifest(&key).await.unwrap().unwrap();
+    assert_eq!(manifest.bytes, b"{\"version\":1}");
 }
 
 #[tokio::test]

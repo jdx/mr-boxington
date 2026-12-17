@@ -360,10 +360,10 @@ impl OciRemoteCache {
         &self,
         action: &CacheDigest,
     ) -> Result<Option<RemoteActionResult>> {
-        let Some(bytes) = self
-            .read_with_budget(self.fetch_object(ObjectKind::ActionResult, action))
-            .await?
-        else {
+        // Action results and task manifests stay readable after failed blob
+        // downloads spend the read budget. Those lookups repair records and
+        // merge predictions, and the other backends leave them outside it.
+        let Some(bytes) = self.fetch_object(ObjectKind::ActionResult, action).await? else {
             return Ok(None);
         };
         if bytes.len() as u64 > MAX_REMOTE_JSON_BYTES {
@@ -417,7 +417,7 @@ impl OciRemoteCache {
     ) -> Result<Option<RemoteActionManifest>> {
         let tag = self.tag(ObjectKind::ActionManifest, key)?;
         let url = self.repo_url(&format!("manifests/{tag}"))?;
-        self.read_with_budget(retry_async("GET", &url, self.retries, || async {
+        retry_async("GET", &url, self.retries, || async {
             let response = self
                 .registry_request(
                     &self.client,
@@ -441,7 +441,7 @@ impl OciRemoteCache {
                 return Ok(None);
             };
             Ok(Some(RemoteActionManifest { bytes, etag }))
-        }))
+        })
         .await
     }
 
@@ -940,6 +940,9 @@ impl OciRemoteCache {
 
     async fn upload_blob(&self, digest: &str, body: RegistryBody<'_>) -> Result<()> {
         let start = self.repo_url("blobs/uploads/")?;
+        // Bearer setup keeps its own request timeouts. The upload-start
+        // deadline covers only the POST that returns the upload Location.
+        self.ensure_bearer().await?;
         let response = tokio::time::timeout(
             self.upload_idle_timeout,
             self.registry_request(
@@ -952,10 +955,13 @@ impl OciRemoteCache {
         )
         .await
         .map_err(|_| {
-            eyre!(
+            eyre::Report::new(TransientRequest::Other(
+                "the upload start stopped making progress",
+            ))
+            .wrap_err(format!(
                 "OCI blob upload start from {start} exceeded its {:?} budget",
                 self.upload_idle_timeout
-            )
+            ))
         })??;
         if response.status() != StatusCode::ACCEPTED && !response.status().is_success() {
             return Err(FailedRequest::read(response, self.upload_idle_timeout)
