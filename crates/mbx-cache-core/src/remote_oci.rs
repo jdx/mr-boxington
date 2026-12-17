@@ -433,15 +433,7 @@ impl OciRemoteCache {
         // lookup, not the whole read: a healthy download that keeps making
         // progress is not what it is for.
         let first_throttled = Mutex::new(None::<Instant>);
-        let result = retry_async_throttled("GET", url, self.retries, || async {
-            let first = *first_throttled.lock().unwrap();
-            if first.is_some_and(|first| first.elapsed() > deadline) {
-                // Not transient: retrying would give every attempt a fresh
-                // deadline, and charging it to the upload budget would blame the
-                // uploads for time the lookup lost. A repair that hits it fails
-                // once and is retried by a later build.
-                return Err(eyre!("lookup of {url} still throttled after {deadline:?}"));
-            }
+        let lookup = retry_async_throttled("GET", url, self.retries, || async {
             self.write_stall.pause_remaining().await;
             let outcome = attempt().await;
             if let Err(error) = &outcome
@@ -453,8 +445,31 @@ impl OciRemoteCache {
                     .get_or_insert_with(Instant::now);
             }
             outcome
-        })
-        .await;
+        });
+        // Armed by the first 429 and checked while the lookup sleeps, so a
+        // retry sleep or pause already underway cannot outlast the deadline.
+        let expired = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let first = *first_throttled.lock().unwrap();
+                if first.is_some_and(|first| first.elapsed() > deadline) {
+                    return;
+                }
+            }
+        };
+        let result =
+            match futures_util::future::select(std::pin::pin!(lookup), std::pin::pin!(expired))
+                .await
+            {
+                futures_util::future::Either::Left((result, _)) => result,
+                // Not transient: retrying would give every attempt a fresh
+                // deadline, and charging it to the upload budget would blame the
+                // uploads for time the lookup lost. A repair that hits it fails
+                // once and is retried by a later build.
+                futures_util::future::Either::Right(((), _)) => {
+                    Err(eyre!("lookup of {url} still throttled after {deadline:?}"))
+                }
+            };
         if result.is_ok() {
             self.write_stall.succeeded();
         }
