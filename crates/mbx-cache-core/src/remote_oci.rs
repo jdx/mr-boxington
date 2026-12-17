@@ -429,21 +429,32 @@ impl OciRemoteCache {
         F: Fn() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let result = tokio::time::timeout(
-            deadline,
-            retry_async_throttled("GET", url, self.retries, || async {
-                self.write_stall.pause_remaining().await;
-                attempt().await
-            }),
-        )
-        .await
-        .map_err(|_| {
-            // Not transient: retrying would give every attempt a fresh deadline,
-            // and charging it to the upload budget would blame the uploads for
-            // time the lookup lost. A repair that hits it fails once and is
-            // retried by a later build.
-            eyre!("lookup of {url} still throttled after {deadline:?}")
-        })?;
+        // The deadline bounds the time since the registry first throttled this
+        // lookup, not the whole read: a healthy download that keeps making
+        // progress is not what it is for.
+        let first_throttled = Mutex::new(None::<Instant>);
+        let result = retry_async_throttled("GET", url, self.retries, || async {
+            let first = *first_throttled.lock().unwrap();
+            if first.is_some_and(|first| first.elapsed() > deadline) {
+                // Not transient: retrying would give every attempt a fresh
+                // deadline, and charging it to the upload budget would blame the
+                // uploads for time the lookup lost. A repair that hits it fails
+                // once and is retried by a later build.
+                return Err(eyre!("lookup of {url} still throttled after {deadline:?}"));
+            }
+            self.write_stall.pause_remaining().await;
+            let outcome = attempt().await;
+            if let Err(error) = &outcome
+                && crate::is_registry_throttled(error)
+            {
+                first_throttled
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(Instant::now);
+            }
+            outcome
+        })
+        .await;
         if result.is_ok() {
             self.write_stall.succeeded();
         }
