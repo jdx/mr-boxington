@@ -105,6 +105,14 @@ impl StallBudget {
             .min(MAX_THROTTLE_PAUSE);
         let jitter = 0.75 + rand::random::<f64>() * 0.5;
         let pause = requested.unwrap_or_default().max(backoff.mul_f64(jitter));
+        // With no budget there is no allowance to abandon uploads at, so a
+        // registry's request is the only thing that could hold waiters, and
+        // it is capped instead.
+        let pause = if self.budget.is_zero() {
+            pause.min(MAX_THROTTLE_PAUSE)
+        } else {
+            pause
+        };
         let target = Instant::now() + pause;
         let extension = {
             let mut until = self.pause_until.lock().unwrap_or_else(|e| e.into_inner());
@@ -297,5 +305,14 @@ mod tests {
 
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(calls.load(Ordering::Relaxed), 4);
+    }
+
+    #[tokio::test]
+    async fn without_a_budget_a_long_retry_after_is_capped() {
+        let budget = StallBudget::new("uploads");
+        budget.throttled(Some(Duration::from_secs(3600)));
+        let until = budget.pause_until.lock().unwrap().unwrap();
+        assert!(until <= Instant::now() + MAX_THROTTLE_PAUSE + Duration::from_secs(1));
+        assert!(!budget.abandoned());
     }
 }
