@@ -14,7 +14,7 @@
 //! not implement them.
 
 use crate::reachability::Reachability;
-use crate::stall::StallBudget;
+use crate::stall::{LOOKUP_DEADLINE, LookupDeadline, StallBudget};
 use crate::upload_timer::{UploadTimer, diagnostic_chunk};
 use crate::{
     BlobPackReceipt, BlobSource, BlobUpload, CacheDigest, MAX_REMOTE_BLOB_BYTES,
@@ -431,52 +431,24 @@ impl OciRemoteCache {
     {
         // The deadline bounds the time since the registry first throttled this
         // lookup, not the whole read: a healthy download that keeps making
-        // progress is not what it is for.
-        let first_throttled = Mutex::new(None::<Instant>);
-        // The deadline ends waits, never a request on the wire: cancelling one
-        // just after a wait would fail a lookup the registry could now answer.
-        let in_request = AtomicBool::new(false);
-        let lookup = retry_async_throttled("GET", url, self.retries, || async {
-            self.write_stall.pause_remaining().await;
-            in_request.store(true, Ordering::Relaxed);
-            let outcome = attempt().await;
-            in_request.store(false, Ordering::Relaxed);
-            if let Err(error) = &outcome
-                && crate::is_registry_throttled(error)
-            {
-                first_throttled
-                    .lock()
-                    .unwrap()
-                    .get_or_insert_with(Instant::now);
-            }
-            outcome
-        });
-        // Armed by the first 429 and checked while the lookup sleeps, so a
-        // retry sleep or pause already underway cannot outlast the deadline.
-        let expired = async {
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                let first = *first_throttled.lock().unwrap();
-                if first.is_some_and(|first| first.elapsed() > deadline)
-                    && !in_request.load(Ordering::Relaxed)
-                {
-                    return;
-                }
-            }
-        };
-        let result =
-            match futures_util::future::select(std::pin::pin!(lookup), std::pin::pin!(expired))
+        // progress is not what it is for. It is checked before every wait and
+        // attempt, so it ends waits and never a request on the wire.
+        let limit = LookupDeadline::new(deadline);
+        let result = LOOKUP_DEADLINE
+            .scope(limit, async {
+                retry_async_throttled("GET", url, self.retries, || async {
+                    self.write_stall.pause_remaining().await?;
+                    let outcome = attempt().await;
+                    if let Err(error) = &outcome
+                        && crate::is_registry_throttled(error)
+                    {
+                        LOOKUP_DEADLINE.with(LookupDeadline::note_throttled);
+                    }
+                    outcome
+                })
                 .await
-            {
-                futures_util::future::Either::Left((result, _)) => result,
-                // Not transient: retrying would give every attempt a fresh
-                // deadline, and charging it to the upload budget would blame the
-                // uploads for time the lookup lost. A repair that hits it fails
-                // once and is retried by a later build.
-                futures_util::future::Either::Right(((), _)) => {
-                    Err(eyre!("lookup of {url} still throttled after {deadline:?}"))
-                }
-            };
+            })
+            .await;
         if result.is_ok() {
             self.write_stall.succeeded();
         }
@@ -515,7 +487,7 @@ impl OciRemoteCache {
             }
             let etag = manifest_etag(response.headers())?;
             let manifest = read_manifest(response).await?;
-            self.write_stall.pause_remaining().await;
+            self.write_stall.pause_remaining().await?;
             let Some(bytes) = self.fetch_layer(&manifest, MAX_REMOTE_JSON_BYTES).await? else {
                 return Ok(None);
             };
@@ -723,7 +695,7 @@ impl OciRemoteCache {
             };
             let limit = layer_byte_limit(kind, digest)?;
             if !matches!(kind, ObjectKind::Blob) {
-                self.write_stall.pause_remaining().await;
+                self.write_stall.pause_remaining().await?;
             }
             match self.fetch_layer(&manifest, limit).await? {
                 Some(bytes) => Ok(Some(bytes)),

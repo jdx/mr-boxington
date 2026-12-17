@@ -23,6 +23,49 @@ pub(crate) fn note_paused(waited: Duration) {
     let _ = PAUSED.try_with(|paused| paused.set(paused.get() + waited));
 }
 
+tokio::task_local! {
+    /// The deadline of the lookup running on this task, if any.
+    pub(crate) static LOOKUP_DEADLINE: LookupDeadline;
+}
+
+/// How long a lookup may wait on a throttling registry, counted from the
+/// first 429 it sees.
+pub(crate) struct LookupDeadline {
+    limit: Duration,
+    first_throttled: Mutex<Option<Instant>>,
+}
+
+impl LookupDeadline {
+    pub(crate) fn new(limit: Duration) -> Self {
+        Self {
+            limit,
+            first_throttled: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn note_throttled(&self) {
+        self.first_throttled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Instant::now);
+    }
+
+    /// Not transient: retrying would give every attempt a fresh deadline, and
+    /// charging it to the upload budget would blame the uploads for time the
+    /// lookup lost. A repair that hits it fails once and is retried by a later
+    /// build.
+    pub(crate) fn check(&self) -> Result<()> {
+        let first = *self
+            .first_throttled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if first.is_some_and(|first| first.elapsed() > self.limit) {
+            bail!("lookup still throttled after {:?}", self.limit);
+        }
+        Ok(())
+    }
+}
+
 /// Wall clock a session may lose to failed requests of one kind before it
 /// stops making them.
 pub(crate) struct StallBudget {
@@ -90,20 +133,25 @@ impl StallBudget {
 
     /// Sleep out a pause without failing when uploads were abandoned, for
     /// reads that share the pause but outlive the uploads.
-    pub(crate) async fn pause_remaining(&self) {
-        // A pause longer than the throttle allowance abandons uploads and
-        // clears itself, so what is left to wait out is within that allowance.
+    pub(crate) async fn pause_remaining(&self) -> Result<()> {
         while !self.abandoned() {
+            LOOKUP_DEADLINE
+                .try_with(LookupDeadline::check)
+                .unwrap_or(Ok(()))?;
             let until = *self.pause_until.lock().unwrap_or_else(|e| e.into_inner());
             let Some(wait) = until.and_then(|until| until.checked_duration_since(Instant::now()))
             else {
-                return;
+                return Ok(());
             };
-            // Sliced, so giving up on uploads ends the wait.
+            // Sliced, so giving up on uploads or the lookup deadline ends the wait.
             let slice = wait.min(Duration::from_secs(1));
             tokio::time::sleep(slice).await;
             note_paused(slice);
+            LOOKUP_DEADLINE
+                .try_with(LookupDeadline::check)
+                .unwrap_or(Ok(()))?;
         }
+        Ok(())
     }
 
     /// The remote answered 429: pause every request of this kind. The pause
@@ -325,5 +373,21 @@ mod tests {
         let until = budget.pause_until.lock().unwrap().unwrap();
         assert!(until <= Instant::now() + MAX_THROTTLE_PAUSE + Duration::from_secs(1));
         assert!(!budget.abandoned());
+    }
+
+    #[tokio::test]
+    async fn the_lookup_deadline_ends_a_wait_on_the_pause() {
+        let budget = StallBudget::new("uploads");
+        budget.throttled(Some(Duration::from_secs(20)));
+        let deadline = LookupDeadline::new(Duration::from_millis(1500));
+        deadline.note_throttled();
+
+        let started_at = Instant::now();
+        let outcome = LOOKUP_DEADLINE
+            .scope(deadline, async { budget.pause_remaining().await })
+            .await;
+
+        assert!(outcome.is_err());
+        assert!(started_at.elapsed() < Duration::from_secs(10));
     }
 }
