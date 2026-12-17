@@ -433,9 +433,14 @@ impl OciRemoteCache {
         // lookup, not the whole read: a healthy download that keeps making
         // progress is not what it is for.
         let first_throttled = Mutex::new(None::<Instant>);
+        // The deadline ends waits, never a request on the wire: cancelling one
+        // just after a wait would fail a lookup the registry could now answer.
+        let in_request = AtomicBool::new(false);
         let lookup = retry_async_throttled("GET", url, self.retries, || async {
             self.write_stall.pause_remaining().await;
+            in_request.store(true, Ordering::Relaxed);
             let outcome = attempt().await;
+            in_request.store(false, Ordering::Relaxed);
             if let Err(error) = &outcome
                 && crate::is_registry_throttled(error)
             {
@@ -452,7 +457,9 @@ impl OciRemoteCache {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let first = *first_throttled.lock().unwrap();
-                if first.is_some_and(|first| first.elapsed() > deadline) {
+                if first.is_some_and(|first| first.elapsed() > deadline)
+                    && !in_request.load(Ordering::Relaxed)
+                {
                     return;
                 }
             }
