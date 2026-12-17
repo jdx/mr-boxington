@@ -19,7 +19,7 @@ use crate::upload_timer::{UploadTimer, diagnostic_chunk};
 use crate::{
     BlobPackReceipt, BlobSource, BlobUpload, CacheDigest, MAX_REMOTE_BLOB_BYTES,
     MAX_REMOTE_JSON_BYTES, ManifestPutOutcome, RemoteActionManifest, RemoteActionResult,
-    RemoteBlobPack, TransientRequest, parse_strong_etag, quoted_etag, read_bounded_json,
+    RemoteBlobAbsent, RemoteBlobPack, TransientRequest, parse_strong_etag, read_bounded_json,
     retry_async, retry_async_within,
 };
 use base64::Engine as _;
@@ -27,8 +27,8 @@ use eyre::{Result, bail, eyre};
 use log::warn;
 use reqwest::StatusCode;
 use reqwest::header::{
-    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION,
-    RETRY_AFTER, WWW_AUTHENTICATE,
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, LOCATION, RANGE, RETRY_AFTER,
+    WWW_AUTHENTICATE,
 };
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -132,12 +132,8 @@ pub(crate) struct OciRemoteCache {
 }
 
 impl OciRemoteCache {
-    fn validate_registry_origin(&self, url: &Url) -> Result<()> {
-        if url.origin() == self.registry.origin() {
-            validate_registry(url)
-        } else {
-            bail!("an OCI registry upload must stay on the registry host");
-        }
+    fn upload_stays_on_registry(&self, url: &Url) -> bool {
+        url.origin() == self.registry.origin()
     }
 
     pub(crate) fn new(config: OciRemoteCacheConfig) -> Result<Self> {
@@ -200,6 +196,16 @@ impl OciRemoteCache {
 
     async fn write_attempt<T>(&self, attempt: impl Future<Output = Result<T>>) -> Result<T> {
         self.write_stall.attempt(attempt).await
+    }
+
+    async fn read_with_budget<T>(&self, read: impl Future<Output = Result<T>>) -> Result<T> {
+        self.read_stall.check()?;
+        let started_at = Instant::now();
+        let result = read.await;
+        if result.is_err() {
+            self.read_stall.charge(started_at.elapsed());
+        }
+        result
     }
 
     fn tag(&self, kind: ObjectKind, digest: &CacheDigest) -> Result<String> {
@@ -298,9 +304,11 @@ impl OciRemoteCache {
             );
         }
         let bytes = self
-            .fetch_object(ObjectKind::Blob, digest)
+            .read_with_budget(self.fetch_object(ObjectKind::Blob, digest))
             .await?
-            .ok_or_else(|| eyre!("remote cache blob {} is absent", digest.hash))?;
+            .ok_or_else(|| {
+                eyre!("remote cache blob {} is absent", digest.hash).wrap_err(RemoteBlobAbsent)
+            })?;
         if !digest.matches_bytes(&bytes)? {
             bail!("remote cache blob failed digest verification");
         }
@@ -352,7 +360,10 @@ impl OciRemoteCache {
         &self,
         action: &CacheDigest,
     ) -> Result<Option<RemoteActionResult>> {
-        let Some(bytes) = self.fetch_object(ObjectKind::ActionResult, action).await? else {
+        let Some(bytes) = self
+            .read_with_budget(self.fetch_object(ObjectKind::ActionResult, action))
+            .await?
+        else {
             return Ok(None);
         };
         if bytes.len() as u64 > MAX_REMOTE_JSON_BYTES {
@@ -406,7 +417,7 @@ impl OciRemoteCache {
     ) -> Result<Option<RemoteActionManifest>> {
         let tag = self.tag(ObjectKind::ActionManifest, key)?;
         let url = self.repo_url(&format!("manifests/{tag}"))?;
-        retry_async("GET", &url, self.retries, || async {
+        self.read_with_budget(retry_async("GET", &url, self.retries, || async {
             let response = self
                 .registry_request(
                     &self.client,
@@ -426,70 +437,29 @@ impl OciRemoteCache {
             }
             let etag = manifest_etag(response.headers())?;
             let manifest = read_manifest(response).await?;
-            let bytes = self.fetch_layer(&manifest, MAX_REMOTE_JSON_BYTES).await?;
+            let Some(bytes) = self.fetch_layer(&manifest, MAX_REMOTE_JSON_BYTES).await? else {
+                return Ok(None);
+            };
             Ok(Some(RemoteActionManifest { bytes, etag }))
-        })
+        }))
         .await
     }
 
     pub(crate) async fn put_action_manifest(
         &self,
-        key: &CacheDigest,
-        bytes: &[u8],
-        expected_etag: Option<&str>,
+        _key: &CacheDigest,
+        _bytes: &[u8],
+        _expected_etag: Option<&str>,
     ) -> Result<ManifestPutOutcome> {
-        let tag = self.tag(ObjectKind::ActionManifest, key)?;
-        let url = self.repo_url(&format!("manifests/{tag}"))?;
-        let body = bytes.to_vec();
-        let expected_etag = expected_etag.map(str::to_string);
-        retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
-            self.write_attempt(async {
-                if self.conditionals_disabled.load(Ordering::Relaxed) {
-                    return Ok(ManifestPutOutcome::ConditionsUnsupported);
-                }
-                let existed = self.tag_exists(ObjectKind::ActionManifest, key).await?;
-                self.publish_layer(&body).await?;
-                self.ensure_config().await?;
-                let manifest = artifact_manifest(&self.namespace, "action-manifest", &body);
-                let mut request_headers = vec![(CONTENT_TYPE, MANIFEST_MEDIA_TYPE.to_string())];
-                let create_only = expected_etag.is_none();
-                match &expected_etag {
-                    Some(etag) => {
-                        request_headers.push((IF_MATCH, quoted_etag(etag)?.to_str()?.to_string()))
-                    }
-                    None => request_headers.push((IF_NONE_MATCH, "*".to_string())),
-                }
-                let response = self
-                    .registry_request_headers(
-                        &self.client,
-                        reqwest::Method::PUT,
-                        &url,
-                        &request_headers,
-                        Some(&manifest),
-                    )
-                    .await?;
-                let status = response.status();
-                if status.is_success() {
-                    if (create_only && existed) || (!create_only && !existed) {
-                        return Ok(ManifestPutOutcome::ConditionsUnsupported);
-                    }
-                    return Ok(ManifestPutOutcome::Stored);
-                }
-                if status == StatusCode::PRECONDITION_FAILED {
-                    return Ok(ManifestPutOutcome::PreconditionFailed);
-                }
-                let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
-                if failure.conditions_unsupported() {
-                    return Ok(ManifestPutOutcome::ConditionsUnsupported);
-                }
-                Err(failure.report("update", &url))
-            })
-        })
-        .await
+        // A registry can accept the PUT and ignore If-Match or If-None-Match.
+        // A later read cannot tell that from a write nobody raced, and the
+        // overwrite has already replaced the newer manifest. The caller
+        // re-reads and merges immediately before an unconditional write.
+        Ok(ManifestPutOutcome::ConditionsUnsupported)
     }
 
     pub(crate) fn manifest_writes_are_conditional(&self) -> bool {
-        !self.conditionals_disabled.load(Ordering::Relaxed)
+        false
     }
 
     pub(crate) async fn put_action_manifest_unconditionally<F, Fut>(
@@ -526,10 +496,11 @@ impl OciRemoteCache {
         .await??;
         if !self.conditionals_disabled.swap(true, Ordering::Relaxed) {
             warn!(
-                "the OCI registry does not implement conditional manifest writes; \
-                 continuing without them. Blobs and action results are content-addressed, so \
-                 this is safe; concurrent task manifest updates can now lose predictions, \
-                 which costs prefetch coverage on later builds"
+                "OCI task manifests are updated by re-reading and merging just before each write; \
+                 a registry can ignore conditional headers and still accept the write. \
+                 Blobs and action results are content-addressed, so this is safe; \
+                 concurrent task manifest updates can lose predictions, which costs prefetch \
+                 coverage on later builds"
             );
         }
         Ok(())
@@ -666,7 +637,14 @@ impl OciRemoteCache {
                 return Ok(None);
             };
             let limit = layer_byte_limit(kind, digest)?;
-            Ok(Some(self.fetch_layer(&manifest, limit).await?))
+            match self.fetch_layer(&manifest, limit).await? {
+                Some(bytes) => Ok(Some(bytes)),
+                None if matches!(kind, ObjectKind::Blob) => {
+                    Err(eyre!("remote cache blob {} is absent", digest.hash)
+                        .wrap_err(RemoteBlobAbsent))
+                }
+                None => Ok(None),
+            }
         })
         .await
     }
@@ -731,7 +709,7 @@ impl OciRemoteCache {
         &self,
         layer: &ArtifactLayer,
         max_bytes: u64,
-    ) -> Result<(reqwest::Response, Url)> {
+    ) -> Result<Option<(reqwest::Response, Url)>> {
         if layer.size > max_bytes {
             bail!(
                 "OCI blob declared {} bytes, over the {} byte limit",
@@ -770,24 +748,34 @@ impl OciRemoteCache {
                 .send(self.client.get(current.clone()))
                 .await?;
         }
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         if !response.status().is_success() {
             return Err(FailedRequest::read(response, self.upload_idle_timeout)
                 .await
                 .report("read", &url));
         }
-        Ok((response, url))
+        Ok(Some((response, url)))
     }
 
-    async fn fetch_layer(&self, manifest: &ArtifactManifest, max_bytes: u64) -> Result<Vec<u8>> {
+    async fn fetch_layer(
+        &self,
+        manifest: &ArtifactManifest,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>> {
         let layer = manifest
             .layers
             .first()
             .ok_or_else(|| eyre!("OCI cache manifest has no layer"))?;
-        let (mut response, _) = self.open_layer(layer, max_bytes).await?;
+        let Some((mut response, _)) = self.open_layer(layer, max_bytes).await? else {
+            return Ok(None);
+        };
         let mut bytes = Vec::new();
         let mut hasher = Sha256::new();
+        let limit = layer.size.min(max_bytes);
         while let Some(chunk) = response.chunk().await? {
-            if bytes.len() as u64 + chunk.len() as u64 > max_bytes {
+            if bytes.len() as u64 + chunk.len() as u64 > limit {
                 bail!("OCI blob exceeded the size named by its manifest");
             }
             hasher.update(&chunk);
@@ -800,7 +788,7 @@ impl OciRemoteCache {
         if digest != layer.digest {
             bail!("OCI blob failed SHA-256 verification");
         }
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 
     async fn write_layer_file(
@@ -816,7 +804,11 @@ impl OciRemoteCache {
         if layer.size != digest.size {
             bail!("OCI blob size does not match its digest");
         }
-        let (mut response, _) = self.open_layer(layer, digest.size).await?;
+        let Some((mut response, _)) = self.open_layer(layer, digest.size).await? else {
+            return Err(
+                eyre!("remote cache blob {} is absent", digest.hash).wrap_err(RemoteBlobAbsent)
+            );
+        };
         std::fs::create_dir_all(staging_dir)?;
         let temporary = crate::shared_tempfile_builder().tempfile_in(staging_dir)?;
         let mut output = tokio::fs::File::from_std(temporary.reopen()?);
@@ -927,16 +919,18 @@ impl OciRemoteCache {
                 .ok_or_else(|| eyre!("OCI blob redirect from {url} has no Location"))?;
             current = current.join(location)?;
             validate_blob_redirect(&current)?;
-            // Storage hosts authorize the redirect itself. A GET is used here
+            // Storage hosts authorize the redirect itself. A ranged GET is used
             // because some of them answer HEAD with a redirect and GET with the
-            // object.
+            // object. The range keeps that probe from downloading the blob.
             response = self
                 .reachability
-                .send(self.client.get(current.clone()))
+                .send(self.client.get(current.clone()).header(RANGE, "bytes=0-0"))
                 .await?;
         }
         match response.status() {
-            StatusCode::OK => Ok(true),
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE => {
+                Ok(true)
+            }
             StatusCode::NOT_FOUND => Ok(false),
             _ => Err(FailedRequest::read(response, self.upload_idle_timeout)
                 .await
@@ -946,15 +940,23 @@ impl OciRemoteCache {
 
     async fn upload_blob(&self, digest: &str, body: RegistryBody<'_>) -> Result<()> {
         let start = self.repo_url("blobs/uploads/")?;
-        let response = self
-            .registry_request(
+        let response = tokio::time::timeout(
+            self.upload_idle_timeout,
+            self.registry_request(
                 &self.client,
                 reqwest::Method::POST,
                 &start,
                 LAYER_MEDIA_TYPE,
                 None,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            eyre!(
+                "OCI blob upload start from {start} exceeded its {:?} budget",
+                self.upload_idle_timeout
             )
-            .await?;
+        })??;
         if response.status() != StatusCode::ACCEPTED && !response.status().is_success() {
             return Err(FailedRequest::read(response, self.upload_idle_timeout)
                 .await
@@ -967,7 +969,7 @@ impl OciRemoteCache {
             .ok_or_else(|| eyre!("OCI blob upload from {start} returned no Location"))?;
         let mut upload = start.join(location)?;
         upload.query_pairs_mut().append_pair("digest", digest);
-        self.validate_registry_origin(&upload)?;
+        validate_blob_redirect(&upload)?;
         let length = match body {
             RegistryBody::Bytes(bytes) => bytes.len() as u64,
             RegistryBody::Path(path) => tokio::fs::metadata(path).await?.len(),
@@ -975,17 +977,23 @@ impl OciRemoteCache {
         };
         let timer = UploadTimer::new(self.upload_idle_timeout);
         let headers = [(CONTENT_TYPE, "application/octet-stream".to_string())];
-        let response = self
-            .registry_request_body(RegistryCall {
-                client: &self.upload_client,
-                method: reqwest::Method::PUT,
-                url: &upload,
-                headers: &headers,
-                body,
-                length: Some(length),
-                timer: Some(&timer),
-            })
-            .await?;
+        let call = RegistryCall {
+            client: &self.upload_client,
+            method: reqwest::Method::PUT,
+            url: &upload,
+            headers: &headers,
+            body,
+            length: Some(length),
+            timer: Some(&timer),
+        };
+        let response = if self.upload_stays_on_registry(&upload) {
+            self.registry_request_body(call).await?
+        } else {
+            // A delegated upload URL is authorized by the registry's Location.
+            // The registry bearer stays on the registry.
+            let request = self.request_with_body(&call).await?;
+            timer.bound(self.reachability.send(request)).await?
+        };
         if response.status().is_success() {
             return Ok(());
         }
@@ -1137,6 +1145,14 @@ impl OciRemoteCache {
         validate_registry(&challenge.realm).map_err(|_| {
             eyre!("the OCI registry authentication challenge named a realm that is not HTTPS")
         })?;
+        if self.token.is_some()
+            && (challenge.realm.host_str() != self.registry.host_str()
+                || challenge.realm.port_or_known_default() != self.registry.port_or_known_default())
+        {
+            bail!(
+                "the OCI registry authentication challenge named a token service on another host"
+            );
+        }
         let scope = challenge.scope.unwrap_or_else(|| self.scope());
         let mut token_url = challenge.realm;
         {
@@ -1396,6 +1412,8 @@ fn validate_repository(repository: &str) -> Result<()> {
     let valid = !repository.is_empty()
         && repository.split('/').all(|part| {
             !part.is_empty()
+                && part != "."
+                && part != ".."
                 && part.bytes().all(|byte| {
                     byte.is_ascii_lowercase()
                         || byte.is_ascii_digit()
@@ -1443,9 +1461,14 @@ impl FailedRequest {
                 .and_then(parse_retry_after),
             _ => None,
         };
+        let deadline = Instant::now() + idle;
         let mut body = Vec::new();
         while body.len() < MAX_ERROR_BODY_BYTES {
-            let Some(chunk) = diagnostic_chunk(&mut response, idle).await else {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let Some(chunk) = diagnostic_chunk(&mut response, remaining).await else {
                 break;
             };
             body.extend_from_slice(&chunk);
@@ -1454,13 +1477,6 @@ impl FailedRequest {
             status,
             retry_after,
         }
-    }
-
-    fn conditions_unsupported(&self) -> bool {
-        matches!(
-            self.status,
-            StatusCode::BAD_REQUEST | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
-        )
     }
 
     fn is_retryable(&self) -> bool {
@@ -1488,6 +1504,19 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
     }
     let when = httpdate::parse_http_date(value).ok()?;
     when.duration_since(SystemTime::now()).ok()
+}
+
+/// Reject `.` and `..` before a URL parser folds them into another repository.
+pub fn reject_oci_parent_segments(raw: &str) -> Result<()> {
+    let path = raw.split_once("://").map(|(_, rest)| rest).unwrap_or(raw);
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    for segment in path.split('/') {
+        let decoded = segment.replace("%2e", ".").replace("%2E", ".");
+        if decoded == "." || decoded == ".." {
+            bail!("an oci:// remote cache URL must name a repository such as owner/name");
+        }
+    }
+    Ok(())
 }
 
 /// Split `oci://registry/repository` into the registry origin and repository.

@@ -1,6 +1,7 @@
 use super::*;
 use crate::BlobUpload;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -11,6 +12,13 @@ struct Registry {
     blobs: Mutex<HashMap<String, Vec<u8>>>,
     manifests: Mutex<HashMap<String, (Vec<u8>, String)>>,
     token: &'static str,
+    redirect_blobs: AtomicBool,
+    ranged_gets: Mutex<usize>,
+    blob_gets: Mutex<usize>,
+    inflate_layer_size: AtomicBool,
+    hang_upload_start: AtomicBool,
+    foreign_realm: AtomicBool,
+    upload_location: Mutex<Option<String>>,
 }
 
 impl Registry {
@@ -19,6 +27,13 @@ impl Registry {
             blobs: Mutex::new(HashMap::new()),
             manifests: Mutex::new(HashMap::new()),
             token: "registry-token",
+            redirect_blobs: AtomicBool::new(false),
+            ranged_gets: Mutex::new(0),
+            blob_gets: Mutex::new(0),
+            inflate_layer_size: AtomicBool::new(false),
+            hang_upload_start: AtomicBool::new(false),
+            foreign_realm: AtomicBool::new(false),
+            upload_location: Mutex::new(None),
         })
     }
 }
@@ -58,6 +73,11 @@ impl Registry {
         });
 
         if path == "/v2/" || path == "/v2" {
+            let challenge_realm = if self.foreign_realm.load(Ordering::Relaxed) {
+                "https://tokens.example/token"
+            } else {
+                realm
+            };
             return if authorized {
                 response(200, &[], b"")
             } else {
@@ -65,11 +85,30 @@ impl Registry {
                     401,
                     &[(
                         "WWW-Authenticate",
-                        &format!("Bearer realm=\"{realm}\",service=\"test\""),
+                        &format!("Bearer realm=\"{challenge_realm}\",service=\"test\""),
                     )],
                     b"",
                 )
             };
+        }
+        if let Some(digest) = path.strip_prefix("/storage/") {
+            let digest = digest.replace("%3A", ":").replace("%3a", ":");
+            let blobs = self.blobs.lock().unwrap();
+            let Some(bytes) = blobs.get(&digest) else {
+                return response(404, &[], b"");
+            };
+            if headers.lines().any(|line| {
+                line.split_once(':')
+                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case("range"))
+            }) {
+                *self.ranged_gets.lock().unwrap() += 1;
+                return response(
+                    206,
+                    &[("Content-Range", &format!("bytes 0-0/{}", bytes.len()))],
+                    bytes.get(..1).unwrap_or(b""),
+                );
+            }
+            return response(200, &[], bytes);
         }
         if path == "/token" {
             let basic = headers.lines().any(|line| {
@@ -87,17 +126,28 @@ impl Registry {
             );
         }
         if !authorized {
+            let challenge_realm = if self.foreign_realm.load(Ordering::Relaxed) {
+                "https://tokens.example/token"
+            } else {
+                realm
+            };
             return response(
                 401,
                 &[(
                     "WWW-Authenticate",
-                    &format!("Bearer realm=\"{realm}\",service=\"test\""),
+                    &format!("Bearer realm=\"{challenge_realm}\",service=\"test\""),
                 )],
                 b"",
             );
         }
         if method == "POST" && path.ends_with("/blobs/uploads/") {
-            return response(202, &[("Location", "/upload/1")], b"");
+            let location = self
+                .upload_location
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "/upload/1".to_string());
+            return response(202, &[("Location", &location)], b"");
         }
         if method == "PUT" && path.starts_with("/upload/") {
             let digest = target
@@ -110,10 +160,18 @@ impl Registry {
             return response(201, &[], b"");
         }
         if let Some(digest) = path.strip_prefix("/v2/acme/cache/blobs/") {
+            if self.redirect_blobs.load(Ordering::Relaxed) {
+                return response(307, &[("Location", &format!("/storage/{digest}"))], b"");
+            }
             let blobs = self.blobs.lock().unwrap();
             return match blobs.get(digest) {
                 Some(_) if method == "HEAD" => response(200, &[], b""),
-                Some(bytes) => response(200, &[], bytes),
+                Some(bytes) => {
+                    if method == "GET" {
+                        *self.blob_gets.lock().unwrap() += 1;
+                    }
+                    response(200, &[], bytes)
+                }
                 None => response(404, &[], b""),
             };
         }
@@ -121,14 +179,22 @@ impl Registry {
             let mut manifests = self.manifests.lock().unwrap();
             return match method {
                 "GET" | "HEAD" => match manifests.get(reference) {
-                    Some((bytes, digest)) => response(
-                        200,
-                        &[
-                            ("Content-Type", MANIFEST_MEDIA_TYPE),
-                            ("Docker-Content-Digest", digest),
-                        ],
-                        if method == "HEAD" { b"" } else { bytes },
-                    ),
+                    Some((bytes, digest)) => {
+                        let body =
+                            if self.inflate_layer_size.load(Ordering::Relaxed) && method == "GET" {
+                                inflate_layer_size(bytes)
+                            } else {
+                                bytes.clone()
+                            };
+                        response(
+                            200,
+                            &[
+                                ("Content-Type", MANIFEST_MEDIA_TYPE),
+                                ("Docker-Content-Digest", digest),
+                            ],
+                            if method == "HEAD" { b"" } else { &body },
+                        )
+                    }
                     None => response(404, &[], b""),
                 },
                 "PUT" => {
@@ -166,6 +232,8 @@ fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
         200 => "OK",
         201 => "Created",
         202 => "Accepted",
+        206 => "Partial Content",
+        307 => "Temporary Redirect",
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -183,6 +251,12 @@ fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
     let mut bytes = out.into_bytes();
     bytes.extend_from_slice(body);
     bytes
+}
+
+fn inflate_layer_size(bytes: &[u8]) -> Vec<u8> {
+    let mut manifest: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    manifest["layers"][0]["size"] = serde_json::json!(MAX_REMOTE_JSON_BYTES + 1);
+    serde_json::to_vec(&manifest).unwrap()
 }
 
 fn config(registry: &str, token: Option<&str>) -> OciRemoteCacheConfig {
@@ -223,6 +297,14 @@ fn an_oci_url_names_the_registry_and_repository() {
         parse_oci_url(&"oci://127.0.0.1:5000/acme/cache".parse().unwrap()).unwrap();
     assert_eq!(registry.as_str(), "http://127.0.0.1:5000/");
     assert_eq!(repository, "acme/cache");
+
+    let error = reject_oci_parent_segments("oci://ghcr.io/acme/../other").unwrap_err();
+    assert!(error.to_string().contains("repository"));
+    // Parsing folds `..` into the parent, so the raw URL is what has to be checked.
+    let (registry, repository) =
+        parse_oci_url(&"oci://ghcr.io/acme/../other".parse().unwrap()).unwrap();
+    assert_eq!(registry.as_str(), "https://ghcr.io/");
+    assert_eq!(repository, "other");
 }
 
 #[tokio::test]
@@ -276,6 +358,192 @@ async fn a_missing_action_result_is_a_miss() {
 }
 
 #[tokio::test]
+async fn an_oversized_layer_is_rejected_before_the_blob_is_downloaded() {
+    let registry = Registry::new();
+    let url = serve_with_realm(Arc::clone(&registry)).await;
+    let store = OciRemoteCache::new(config(&url, Some("secret"))).unwrap();
+    let contents = b"small object";
+    let digest = CacheDigest::blake3(contents);
+    store
+        .put_blob(&BlobUpload {
+            digest: digest.clone(),
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+    registry.inflate_layer_size.store(true, Ordering::Relaxed);
+    let staging = tempfile::tempdir().unwrap();
+    let error = store
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("size") || error.to_string().contains("over the"),
+        "{error:#}"
+    );
+    assert_eq!(*registry.blob_gets.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_missing_layer_is_recorded_as_absent() {
+    let registry = Registry::new();
+    let url = serve_with_realm(Arc::clone(&registry)).await;
+    let store = OciRemoteCache::new(config(&url, Some("secret"))).unwrap();
+    let contents = b"vanishing object";
+    let digest = CacheDigest::blake3(contents);
+    store
+        .put_blob(&BlobUpload {
+            digest: digest.clone(),
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+    registry.blobs.lock().unwrap().clear();
+    let staging = tempfile::tempdir().unwrap();
+    let error = store
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap_err();
+    assert!(error.downcast_ref::<RemoteBlobAbsent>().is_some());
+}
+
+#[tokio::test]
+async fn a_redirected_existence_check_asks_for_one_byte() {
+    let registry = Registry::new();
+    registry.redirect_blobs.store(true, Ordering::Relaxed);
+    let url = serve_with_realm(Arc::clone(&registry)).await;
+    let store = OciRemoteCache::new(config(&url, Some("secret"))).unwrap();
+    let contents = b"redirected object";
+    store
+        .put_blob(&BlobUpload {
+            digest: CacheDigest::blake3(contents),
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+    // A new client has not latched the empty config blob, so its next publish
+    // checks a blob the registry already holds.
+    let fresh = OciRemoteCache::new(config(&url, Some("secret"))).unwrap();
+    let later = b"another redirected object";
+    fresh
+        .put_blob(&BlobUpload {
+            digest: CacheDigest::blake3(later),
+            source: BlobSource::Bytes(later.to_vec()),
+        })
+        .await
+        .unwrap();
+    assert!(*registry.ranged_gets.lock().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn a_delegated_upload_does_not_receive_the_registry_token() {
+    let storage = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let storage_addr = storage.local_addr().unwrap();
+    let saw_authorization = Arc::new(Mutex::new(false));
+    let saw = Arc::clone(&saw_authorization);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = storage.accept().await else {
+                return;
+            };
+            let saw = Arc::clone(&saw);
+            tokio::spawn(async move {
+                let mut buf = vec![0; 64 * 1024];
+                let mut filled = 0;
+                loop {
+                    let read = stream.read(&mut buf[filled..]).await.unwrap_or(0);
+                    if read == 0 {
+                        return;
+                    }
+                    filled += read;
+                    if let Some(end) = find_headers(&buf[..filled]) {
+                        let headers = String::from_utf8_lossy(&buf[..end]);
+                        if headers.lines().any(|line| {
+                            line.split_once(':')
+                                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                        }) {
+                            *saw.lock().unwrap() = true;
+                        }
+                        let length = content_length(&headers);
+                        if filled >= end + length {
+                            let _ = stream.write_all(&response(201, &[], b"")).await;
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let registry = Registry::new();
+    *registry.upload_location.lock().unwrap() = Some(format!("http://{storage_addr}/upload/1"));
+    let url = serve_with_realm(Arc::clone(&registry)).await;
+    let store = OciRemoteCache::new(config(&url, Some("secret"))).unwrap();
+    let contents = b"delegated object";
+    store
+        .put_blob(&BlobUpload {
+            digest: CacheDigest::blake3(contents),
+            source: BlobSource::Bytes(contents.to_vec()),
+        })
+        .await
+        .unwrap();
+    assert!(!*saw_authorization.lock().unwrap());
+    assert!(registry.blobs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_upload_start_that_never_answers_times_out() {
+    let registry = Registry::new();
+    registry.hang_upload_start.store(true, Ordering::Relaxed);
+    let url = serve_with_realm(registry).await;
+    let mut settings = config(&url, Some("secret"));
+    settings.read_timeout = Duration::from_millis(200);
+    let store = OciRemoteCache::new(settings).unwrap();
+    let started = std::time::Instant::now();
+    let error = store
+        .put_blob(&BlobUpload {
+            digest: CacheDigest::blake3(b"late"),
+            source: BlobSource::Bytes(b"late".to_vec()),
+        })
+        .await
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!error.to_string().is_empty());
+}
+
+#[tokio::test]
+async fn a_token_realm_on_another_host_is_refused() {
+    let registry = Registry::new();
+    registry.foreign_realm.store(true, Ordering::Relaxed);
+    let url = serve_with_realm(registry).await;
+    let store = OciRemoteCache::new(config(&url, Some("secret"))).unwrap();
+    let error = store.check_connection().await.unwrap_err();
+    assert!(error.to_string().contains("another host"));
+}
+
+#[tokio::test]
+async fn a_task_manifest_is_written_without_conditional_headers() {
+    let registry = Registry::new();
+    let url = serve_with_realm(registry).await;
+    let store = OciRemoteCache::new(config(&url, Some("secret"))).unwrap();
+    let key = CacheDigest::blake3(b"task");
+    assert!(!store.manifest_writes_are_conditional());
+    assert_eq!(
+        store
+            .put_action_manifest(&key, b"{\"version\":1}", None)
+            .await
+            .unwrap(),
+        ManifestPutOutcome::ConditionsUnsupported
+    );
+    store
+        .put_action_manifest_unconditionally(&key, || async { Ok(b"{\"version\":1}".to_vec()) })
+        .await
+        .unwrap();
+    let manifest = store.get_action_manifest(&key).await.unwrap().unwrap();
+    assert_eq!(manifest.bytes, b"{\"version\":1}");
+}
+
+#[tokio::test]
 async fn publishing_without_a_token_is_refused() {
     let registry = Registry::new();
     let url = serve_with_realm(registry).await;
@@ -315,6 +583,14 @@ async fn serve_with_realm(registry: Arc<Registry>) -> String {
                         let headers = String::from_utf8_lossy(&buf[..end]).into_owned();
                         let length = content_length(&headers);
                         if filled >= end + length {
+                            let request = headers.lines().next().unwrap_or_default();
+                            if registry.hang_upload_start.load(Ordering::Relaxed)
+                                && request.starts_with("POST ")
+                                && request.contains("/blobs/uploads/")
+                            {
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                return;
+                            }
                             let body = buf[end..end + length].to_vec();
                             let response = registry.respond(&headers, &body, &realm);
                             let _ = stream.write_all(&response).await;

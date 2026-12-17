@@ -97,7 +97,7 @@ use remote_http::HttpRemoteCache;
 pub use remote_http::fuzz_decode_blob_pack;
 pub(crate) use remote_http::{BlobPackLimits, blob_pack_chunk};
 use remote_oci::OciRemoteCache;
-pub use remote_oci::{OciRemoteCacheConfig, parse_oci_url};
+pub use remote_oci::{OciRemoteCacheConfig, parse_oci_url, reject_oci_parent_segments};
 use remote_s3::S3RemoteCache;
 pub use remote_s3::{S3ConditionalWrites, S3RemoteCacheConfig};
 pub use shared_file::{clone_or_copy, open_shared_lock, shared_tempfile_builder};

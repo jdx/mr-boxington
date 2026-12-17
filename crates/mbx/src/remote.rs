@@ -10,6 +10,7 @@ use eyre::{Context as _, Result, bail};
 use mbx_cache_core::{
     InstanceRoleCredentials, OciRemoteCacheConfig, RemoteCacheClient, RemoteCacheConfig,
     S3ConditionalWrites, S3Credentials, S3RemoteCacheConfig, parse_oci_url,
+    reject_oci_parent_segments,
 };
 use std::time::{Duration, SystemTime};
 use url::Url;
@@ -354,6 +355,12 @@ pub(crate) fn remote_client_with(
     else {
         return Ok(None);
     };
+    if url
+        .get(..4)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("oci:"))
+    {
+        reject_oci_parent_segments(url)?;
+    }
     let url: Url = url.parse().wrap_err("invalid remote cache URL")?;
     let namespace = namespace(config)?;
     if url.scheme() == "s3" {
@@ -948,6 +955,26 @@ mod tests {
             .unwrap()
             .is_some()
         );
+    }
+
+    #[test]
+    fn an_oci_url_with_parent_segments_is_refused() {
+        for url in [
+            "oci://ghcr.io/acme/../other",
+            "OCI://ghcr.io/acme/../other",
+            "oci://ghcr.io/acme/%2e%2e/other",
+        ] {
+            let refusal = refusal(
+                RemoteSettings {
+                    url: Some(url.into()),
+                    namespace: Some("acme".into()),
+                    token: Some("registry-token".into()),
+                    ..RemoteSettings::default()
+                },
+                AwsEnvironment::default(),
+            );
+            assert!(refusal.contains("repository"), "{url}: {refusal}");
+        }
     }
 
     #[test]

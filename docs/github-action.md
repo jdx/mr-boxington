@@ -313,14 +313,19 @@ read. See [Who may publish](/remote-cache#who-may-publish).
 
 ## OCI registry
 
-A registry needs nothing running. On GitHub Actions, `GITHUB_TOKEN` is the
-registry credential when the job grants `packages: write`. A public package can
-be read without a token, so a fork pull request can restore it.
+A registry needs nothing running. On GitHub Actions, export `GITHUB_TOKEN`
+into the job and grant `packages: write` so later `mbx` steps can publish.
+The action's `github-token` input installs mbx; it is not exported to those
+steps. A public package can be read without a token, so a fork pull request
+can restore it.
 
 ```yaml
 permissions:
   contents: read
   packages: write
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
 steps:
   - uses: actions/checkout@v7

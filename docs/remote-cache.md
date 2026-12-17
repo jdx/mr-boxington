@@ -246,10 +246,11 @@ a local registry is reached in tests. Any other registry is reached over HTTPS.
 
 mbx stores each blob and action result as a one-layer artifact under a tag made
 from the namespace and the mbx digest. The task action manifest is the one tag
-that is updated in place. A lookup reads the tag, fetches the layer, and checks
-the bytes against the mbx digest. The registry names blobs by SHA-256; that
-digest is the transport name, and mbx still verifies its own digest after the
-download.
+that is updated in place. A lookup reads the tag and fetches the layer. The
+registry names blobs by SHA-256; that digest is the transport name. After the
+download, mbx verifies a blob against its own digest. An action result is
+checked against the action it names and the layer's SHA-256; the action digest
+identifies the action, not the result JSON.
 
 A registry does not coordinate in-flight compilations, answer batched lookups,
 stream blob packs, or negotiate compression. mbx asks for none of them and
@@ -267,9 +268,22 @@ mbx takes a registry token from the first of these that is set:
 
 With none of them, mbx reads anonymously. A public repository allows that.
 Publishing needs a token. On GitHub Actions, grant the job `packages: write`
-and the workflow's `GITHUB_TOKEN` can push to a package linked to that
-repository. A fork pull request receives a read-only token, so it can restore
-a public package and cannot publish. That matches the
+and export the workflow token into the build environment:
+
+```yaml
+permissions:
+  contents: read
+  packages: write
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+```
+
+`packages: write` lets that token push to a package linked to the repository.
+It does not put `GITHUB_TOKEN` in the environment by itself, and the cache
+action uses its `github-token` input to install mbx rather than exporting that
+token for later build steps. A fork pull request receives a read-only token, so
+it can restore a public package and cannot publish. That matches the
 [read and write policy](#read-and-write-policy).
 
 A package created by the first push is private. Make it public before fork
@@ -288,11 +302,11 @@ A scheduled workflow can delete old versions through the Packages API. A
 public package version that has more than 5,000 downloads cannot be deleted
 without GitHub Support, so remove versions while they are still young.
 
-Conditional manifest writes depend on the registry honoring `If-Match` and
-`If-None-Match`. When a registry ignores or rejects those headers, mbx says so
-once and continues by re-reading the manifest and merging just before each
-update. Two updates that land within one round trip can still lose each
-other's predictions, which costs prefetch coverage on later builds.
+A registry can accept a manifest write and ignore `If-Match` and
+`If-None-Match`. mbx therefore re-reads the task action manifest and merges
+into it just before each update. Two updates that land within one round trip
+can still lose each other's predictions, which costs prefetch coverage on
+later builds.
 
 Like a bucket, a registry stores what it is given. mbx verifies every blob it
 downloads against the digest in the action result. A corrupted upload fails
