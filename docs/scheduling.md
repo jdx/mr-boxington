@@ -57,9 +57,22 @@ limit instead, because sibling cgroups under that parent share it. Each
 container also has its own CPU and memory ceilings, described below.
 Reserving CPUs does not reduce the memory budget.
 
-A request must fit both budgets. CPU charges follow the compiler's thread
-count, or a test's learned core use. Memory charges use predicted bytes from
-past measurements. A compile predicted to use 24 GiB on one core therefore
+A request must fit both budgets. CPU charges follow the cores a compiler or
+test binary was measured keeping busy: CPU time over wall time, rounded to the
+nearest core. An unmeasured compile is charged one core. rustc compiles a
+crate's codegen units on as many threads as its build's jobserver allows, and
+every concurrent build has a jobserver of its own, so a large crate can keep
+several cores busy. A compile mode measured that way is charged for them the
+next time it compiles; the charge rises to a higher reading at once and falls
+by one core per lower one, so a cold compile's width survives the light
+incremental ones between them. Only the compiler's own run is measured, not a
+build server's attempt before it or the wait for a permit. Compiles shorter
+than two seconds, failed ones, ones a [build server](/build-servers) ran, and
+ones nested inside another compiler's permit are not measured, and Windows,
+which does not report the CPU time of finished child processes, measures none.
+Without a memory budget, CPU learning is off: other compiles stay at one core,
+while native links keep their two-core floor. Memory charges use predicted
+bytes from past measurements. A compile predicted to use 24 GiB on one core therefore
 leaves other cores available for work that fits the remaining memory.
 Each budget allows an oversize request when no running request consumes that
 resource: an oversize memory request still needs CPU room, and an oversize

@@ -930,6 +930,7 @@ fn compile_cached(
         }
     }
     let ran_remotely = remote.is_some();
+    let local_run = crate::scheduler::CompilerRun::start();
     let cpu_before = crate::scheduler::child_cpu_time();
     let (output, remote_cpu_ns) = match remote {
         Some((output, cpu_ns)) => (output, Some(cpu_ns)),
@@ -955,6 +956,7 @@ fn compile_cached(
             (output, None)
         }
     };
+    let local_run = local_run.finish();
     // This process reaped rustc, and rustc reaped its linker, so the growth of
     // the children's total is the compiler process tree's. A build server
     // reports the same for the compiler it ran.
@@ -989,9 +991,12 @@ fn compile_cached(
         if let Some(permit) = &permit {
             permit.mark_held(&mut retry);
         }
+        let retry_run = crate::scheduler::CompilerRun::start();
         let retried = crate::phase_timing::measure("compiler", || {
             run_compiler(&mut retry, false, eligible, &[])
         });
+        let retry_run = retry_run.finish();
+        let own_permit = permit.is_some();
         drop(permit);
         let final_output = match &retried {
             Ok(result) if result.status.success() || result.status.code().is_none() => result,
@@ -1000,6 +1005,25 @@ fn compile_cached(
             _ => &output,
         };
         crate::scheduler::record_compiler_memory(&demand, &final_output.status);
+        // Only the retry's own run is timed; the attempt it replaced failed.
+        // It ran Cargo's arguments without mbx's incremental flag, so its
+        // cores belong to that compile mode, not the one admitted.
+        if let Ok(retried) = &retried {
+            let (retry_demand, _) = compiler_demand(
+                invocation.crate_name(),
+                invocation.links_natively(),
+                rustc,
+                cargo_arguments,
+                None,
+                wrapper_argument,
+            );
+            crate::scheduler::record_compiler_cpu(
+                &retry_demand,
+                &retried.status,
+                retry_run,
+                own_permit,
+            );
+        }
         session::record_compiler_invocation_with_metadata(
             "bypass",
             Some(invocation.crate_name()),
@@ -1049,11 +1073,13 @@ fn compile_cached(
     }
     // Released before the outputs are read back and published: hashing and
     // storing cost I/O, not the CPU and memory the permit stands for.
+    let own_permit = permit.is_some();
     drop(permit);
-    // What ran elsewhere used no memory here, and the server keeps its own
-    // record; this process's children were only the connection.
+    // What ran elsewhere used no memory or cores here, and the server keeps
+    // its own record; this process's children were only the connection.
     if !ran_remotely {
         crate::scheduler::record_compiler_memory(&demand, &output.status);
+        crate::scheduler::record_compiler_cpu(&demand, &output.status, local_run, own_permit);
     }
     let timing = CompileTiming {
         cpu_ns: compiler_cpu_ns,
@@ -1634,6 +1660,7 @@ fn run_compiler_deferring(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    crate::scheduler::note_compiler_spawned();
     if let Some(action) = &mut action {
         action.started();
     }
@@ -1648,6 +1675,7 @@ fn run_compiler_deferring(
     });
     let stderr = forward_stream_deferring(stderr, stderr_sink, mappings, defer);
     let status = child.wait()?;
+    crate::scheduler::note_compiler_exited();
     let stdout = stdout
         .join()
         .map_err(|_| std::io::Error::other("the compiler's stdout reader panicked"))??;
@@ -1936,10 +1964,14 @@ fn compile_execution_only_build_script(
         &profile_arguments(arguments),
         working_dir,
     );
+    let run = crate::scheduler::CompilerRun::start();
     let output = run_compiler(&mut command, forwarded, false, &portable.mappings)
         .wrap_err("failed to execute rustc")?;
+    let run = run.finish();
+    let own_permit = permit.is_some();
     drop(permit);
     crate::scheduler::record_compiler_memory(&demand, &output.status);
+    crate::scheduler::record_compiler_cpu(&demand, &output.status, run, own_permit);
     session::record_compiler_invocation_with_metadata(
         "bypass",
         Some(invocation.crate_name()),

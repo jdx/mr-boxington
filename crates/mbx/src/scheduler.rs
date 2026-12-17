@@ -161,6 +161,11 @@ const MAX_FLIGHT_PAYLOAD: usize = 4 * 1024 * 1024;
 const LEDGER_VERSION: u8 = 1;
 /// Most crates the ledger retains; the smallest are dropped first.
 const MAX_LEDGER_ENTRIES: usize = 1024;
+
+/// A compile shorter than this is too brief for its CPU time over its wall
+/// time to say how many cores it keeps busy: process start-up and the final
+/// write dominate it.
+const MIN_COMPILER_CPU_SAMPLE: Duration = Duration::from_secs(2);
 /// Link measurements the window keeps, newest last.
 ///
 /// Small on purpose: it stands for what *this* machine's links cost lately,
@@ -325,7 +330,9 @@ pub(crate) struct Demand {
     /// how many threads it will really use.
     threads: Option<u64>,
     /// Whether the ledger's record of cores this process kept busy replaces
-    /// `threads`. Only test binaries are measured; a compiler is one thread.
+    /// `threads`, which test binaries state loosely or not at all. A compiler
+    /// starts at one thread and is charged more once it has been measured
+    /// keeping more busy; see [`Demand::cpu_key`].
     learns_cpu: bool,
     /// The code-generation settings of a link, which key its window of recent
     /// measurements: a release link's peaks must not stand in for a dev
@@ -416,6 +423,23 @@ impl Demand {
             ));
         }
         demand
+    }
+
+    /// What a compiler's measured cores are remembered under: its compile
+    /// mode, or for a link its link profile. `None` for a test binary, which
+    /// is remembered under its name instead.
+    ///
+    /// rustc compiles a crate's codegen units on as many threads as Cargo's
+    /// jobserver hands it, and each build has a jobserver of its own, so one
+    /// large crate can keep many cores busy while the pool counts one.
+    fn cpu_key(&self) -> Option<String> {
+        if self.learns_cpu {
+            return None;
+        }
+        match &self.compile_mode {
+            Some(mode) => Some(mode.clone()),
+            None => self.links.then(|| ledger_key(&self.name, true)),
+        }
     }
 
     #[cfg(test)]
@@ -2394,6 +2418,11 @@ struct MemoryLedger {
     /// Average cores each test binary kept busy, by demand name.
     #[serde(default)]
     cpus: BTreeMap<String, u64>,
+    /// Cores each compile mode or link profile was measured keeping busy,
+    /// when more than one. Kept apart from `cpus`, with its own cap, so that
+    /// compilations can never evict what test binaries were measured using.
+    #[serde(default)]
+    compiler_cpus: BTreeMap<String, u64>,
     /// Recent link measurements by code-generation profile, newest last.
     #[serde(default)]
     profile_link_peaks: BTreeMap<String, Vec<u64>>,
@@ -2425,6 +2454,7 @@ impl Default for MemoryLedger {
             crates: BTreeMap::new(),
             link_peaks: Vec::new(),
             cpus: BTreeMap::new(),
+            compiler_cpus: BTreeMap::new(),
             profile_link_peaks: BTreeMap::new(),
             compile_samples: BTreeMap::new(),
             memory_windows: BTreeMap::new(),
@@ -2718,6 +2748,97 @@ pub(crate) fn record_compiler_memory(demand: &Demand, status: &ExitStatus) {
         return;
     };
     pool.note_compilation(demand, status);
+}
+
+/// When this process last started a compiler, and when that compiler last
+/// exited. Supervision is set up before the compiler starts, which can wait
+/// on other builds, and torn down after it exits; a [`CompilerRun`] measures
+/// wall time between these two instead, so neither counts as time it ran.
+static COMPILER_SPAWNED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+static COMPILER_EXITED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// Note that a compiler process has just been started.
+pub(crate) fn note_compiler_spawned() {
+    if let Ok(mut spawned) = COMPILER_SPAWNED.lock() {
+        *spawned = Some(Instant::now());
+    }
+}
+
+/// Note that the compiler this process started has just exited.
+pub(crate) fn note_compiler_exited() {
+    if let Ok(mut exited) = COMPILER_EXITED.lock() {
+        *exited = Some(Instant::now());
+    }
+}
+
+/// The CPU time and wall time of one compiler run on this machine, both
+/// measured from when the compiler starts, so that neither a build server's
+/// attempt, the wait for a permit, nor supervision setup counts as time it
+/// ran.
+pub(crate) struct CompilerRun {
+    cpu_before: Option<Duration>,
+    started: Instant,
+}
+
+impl CompilerRun {
+    pub(crate) fn start() -> Self {
+        Self {
+            cpu_before: child_cpu_time(),
+            started: Instant::now(),
+        }
+    }
+
+    /// CPU time of the children reaped since the run started, and how long
+    /// the compiler ran. `None` where CPU time cannot be measured.
+    pub(crate) fn finish(&self) -> Option<(Duration, Duration)> {
+        let spawned = COMPILER_SPAWNED.lock().ok().and_then(|spawned| *spawned);
+        let began = spawned
+            .filter(|spawned| *spawned > self.started)
+            .unwrap_or(self.started);
+        let exited = COMPILER_EXITED.lock().ok().and_then(|exited| *exited);
+        let wall = exited
+            .filter(|exited| *exited > began)
+            .map_or_else(|| began.elapsed(), |exited| exited - began);
+        let cpu = child_cpu_time()?.saturating_sub(self.cpu_before?);
+        Some((cpu, wall))
+    }
+}
+
+/// Record the cores a compiler that ran here kept busy, for its next
+/// admission. `own_permit` says whether the compile held a permit of its own.
+///
+/// A compile nested inside another compiler's permit records nothing: the
+/// process that holds the permit reaps it and counts its CPU time. One that
+/// ran unscheduled because admission failed is recorded like any other.
+pub(crate) fn record_compiler_cpu(
+    demand: &Demand,
+    status: &ExitStatus,
+    run: Option<(Duration, Duration)>,
+    own_permit: bool,
+) {
+    let Some((cpu, wall)) = run else {
+        return;
+    };
+    if !status.success() || !demand.count_compile_samples || wall < MIN_COMPILER_CPU_SAMPLE {
+        return;
+    }
+    let (Some(pool), Some(key)) = (pool(), demand.cpu_key()) else {
+        return;
+    };
+    // Without a memory budget a compile's admission reads no history, so
+    // there is nothing to record for it.
+    if pool.bytes_per_permit == 0 {
+        return;
+    }
+    if !own_permit
+        && pool.permit_held_by_enclosing(std::env::var(SCHED_PERMIT_HELD_ENV).ok().as_deref())
+    {
+        return;
+    }
+    let cores = average_cores(cpu, wall);
+    if let Err(error) = pool.record_compiler_cpu(&key, cores) {
+        debug!("compiler CPU use was not recorded: {error:#}");
+    }
 }
 
 /// Record what a finished test binary or nextest test cost, for its next
@@ -3059,6 +3180,15 @@ impl Pool {
         }
     }
 
+    /// Whether `held`, the build an enclosing compiler says it holds a permit
+    /// for, is this pool's build: then a compile beneath it asks for no permit
+    /// of its own.
+    fn permit_held_by_enclosing(&self, held: Option<&str>) -> bool {
+        self.build
+            .as_ref()
+            .is_some_and(|(build, _)| held == Some(build.as_str()))
+    }
+
     /// `held` is the build an enclosing compiler says it holds a permit for.
     fn admit_unless_held(&self, demand: &Demand, held: Option<&str>) -> Option<Permit> {
         match self.admit_spilling::<std::convert::Infallible>(demand, held, None) {
@@ -3073,9 +3203,7 @@ impl Pool {
         held: Option<&str>,
         mut spill: Option<&mut dyn FnMut(Duration) -> Option<S>>,
     ) -> Admission<S> {
-        if let Some((build, _)) = &self.build
-            && held == Some(build.as_str())
-        {
+        if self.permit_held_by_enclosing(held) {
             debug!(
                 "an enclosing compiler already holds this build's permit; not asking for another ({})",
                 demand.name
@@ -3411,7 +3539,8 @@ impl Pool {
 
     fn admission_plan(&self, demand: &Demand, cache: &mut Option<LedgerCache>) -> Plan {
         // Nextest uses separate per-test history. CPU-only compilers have no
-        // ledger prediction, while test binaries may still need learned cores.
+        // ledger prediction, and do not read it for learned cores either,
+        // while test binaries may still need learned cores.
         if demand.per_test.is_some() || (self.bytes_per_permit == 0 && !demand.learns_cpu) {
             return self.demand_vector_with_ledger(demand, &MemoryLedger::default());
         }
@@ -3475,11 +3604,16 @@ impl Pool {
         }
         // What a test binary was measured using beats what it said or what
         // its harness would default to: libtest starts a thread per CPU
-        // whether or not the tests keep them busy.
-        let learned = demand
-            .learns_cpu
-            .then(|| ledger.cpus.get(&demand.name).copied())
-            .flatten();
+        // whether or not the tests keep them busy. A compiler measured
+        // keeping more than one core busy is charged for what it kept busy.
+        let learned = if demand.learns_cpu {
+            ledger.cpus.get(&demand.name).copied()
+        } else {
+            demand
+                .cpu_key()
+                .and_then(|key| ledger.compiler_cpus.get(&key).copied())
+                .map(|cores| cores.min(self.domain_capacity))
+        };
         let threads = learned
             .or(demand.threads)
             .unwrap_or_else(|| self.domain_capacity.div_ceil(2))
@@ -4387,6 +4521,65 @@ impl Pool {
     }
 }
 
+impl Pool {
+    /// Move a compile mode's recorded cores toward a new reading: up to it at
+    /// once, and down from it one core per lower reading.
+    ///
+    /// Unlike a test suite's, a compiler's reading is not a ceiling. The same
+    /// mode compiles a whole crate cold and a one-line edit incrementally, and
+    /// a crate's codegen parallelism falls when the machine is busy because
+    /// its jobserver hands out fewer tokens. Rising at once charges a heavy
+    /// compile its full width the next time; falling slowly keeps one light
+    /// reading from undoing that, while a mode that has really narrowed still
+    /// gives its cores back. A mode back at one core is forgotten.
+    fn record_compiler_cpu(&self, key: &str, cores: u64) -> Result<()> {
+        // What the reading moves the record to, or `None` for no change. The
+        // record decides, never the permit: a permit's cores are clamped to
+        // its domain, so a one-core grant does not show that nothing wider is
+        // remembered.
+        let change = |ledger: &MemoryLedger| {
+            let known = ledger.compiler_cpus.get(key).copied();
+            let next = match known {
+                Some(known) if cores < known => known - 1,
+                _ => cores,
+            };
+            (known != Some(next) && (known.is_some() || next > 1)).then_some(next)
+        };
+        let path = self.ledger_path();
+        // Most compilations are one core wide and remembered as nothing, so
+        // they look without taking the lock.
+        if change(&read_ledger(&path)).is_none() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&self.dir)
+            .wrap_err_with(|| format!("failed to create {}", self.dir.display()))?;
+        let mut lock = fslock::LockFile::open(&self.dir.join(LEDGER_LOCK))?;
+        lock.lock()?;
+        let mut ledger = read_ledger(&path);
+        let Some(next) = change(&ledger) else {
+            return Ok(());
+        };
+        ledger.version = LEDGER_VERSION;
+        if next <= 1 {
+            ledger.compiler_cpus.remove(key);
+        } else {
+            ledger.compiler_cpus.insert(key.to_string(), next);
+            while ledger.compiler_cpus.len() > MAX_LEDGER_ENTRIES {
+                let smallest = ledger
+                    .compiler_cpus
+                    .iter()
+                    .min_by_key(|(_, cores)| **cores)
+                    .map(|(name, _)| name.clone())
+                    .expect("an overfull ledger has entries");
+                ledger.compiler_cpus.remove(&smallest);
+            }
+        }
+        let mut contents = serde_json::to_vec(&ledger)?;
+        contents.push(b'\n');
+        crate::util::write_advisory(&path, &contents)
+    }
+}
+
 /// What one crate's memory is remembered under.
 ///
 /// A link and a metadata-only compile of the same crate are different
@@ -4822,10 +5015,13 @@ fn scheduler_snapshot(
             }
         }
     }
+    // Every key admission could charge from history, including a compile
+    // mode remembered only for the cores it keeps busy.
     let keys: std::collections::BTreeSet<_> = ledger
         .crates
         .keys()
         .chain(ledger.memory_windows.keys())
+        .chain(ledger.compiler_cpus.keys())
         .chain(
             activity
                 .iter()
@@ -4869,7 +5065,44 @@ fn scheduler_snapshot(
                     None
                 }
             });
-            let charge_bytes = (bytes_per_permit > 0).then_some(charge).flatten();
+            // What admission charges: the cores a compile mode or link was
+            // measured using, once a memory budget lets it read them.
+            // Without one, a native link keeps its floor, which admission
+            // requests whatever the capacity.
+            let charge_cpu = predictable.then(|| {
+                if bytes_per_permit > 0 && (mode.is_some() || kind == "link") {
+                    ledger
+                        .compiler_cpus
+                        .get(key)
+                        .map_or(1, |cores| (*cores).min(capacity))
+                } else if bytes_per_permit == 0 && kind == "link" {
+                    LINK_WEIGHT
+                } else {
+                    1
+                }
+            });
+            // With a memory budget, the weight and memory admission charges,
+            // as `Pool::demand_vector` works them out: memory that was not
+            // measured covers every permit the charge takes, cores included.
+            let (charge_permits, charge_bytes) = match charge_cpu {
+                Some(cpu) if bytes_per_permit > 0 => {
+                    let weight = charge
+                        .map_or(1, |bytes| bytes.div_ceil(bytes_per_permit))
+                        .max(cpu)
+                        .clamp(1, capacity);
+                    let bytes = if charge.is_none()
+                        || matches!(source, "unmeasured" | "default" | "link-floor")
+                    {
+                        charge
+                            .unwrap_or(0)
+                            .max(weight.saturating_mul(bytes_per_permit))
+                    } else {
+                        charge.unwrap_or(0)
+                    };
+                    (Some(weight), Some(bytes))
+                }
+                _ => (None, None),
+            };
             SchedulerEntry {
                 key: key.clone(),
                 recorded_peak_bytes: ledger.crates.get(key).copied().unwrap_or(0),
@@ -4879,9 +5112,8 @@ fn scheduler_snapshot(
                 bound_bytes: estimate.map(|e| e.bound),
                 q: estimate.map(|e| e.q),
                 charge_bytes,
-                charge_cpu: predictable.then_some(1),
-                charge_permits: charge_bytes
-                    .map(|bytes| bytes.div_ceil(bytes_per_permit).clamp(1, capacity)),
+                charge_cpu,
+                charge_permits,
                 source: if bytes_per_permit == 0 && predictable {
                     "CPU-only"
                 } else {
@@ -4916,10 +5148,15 @@ impl SchedulerReport {
             }
         )];
         for e in &self.entries {
-            let charge = e.charge_bytes.zip(e.charge_cpu).map_or_else(
-                || "see admission".to_owned(),
-                |(bytes, cpu)| format!("{cpu} cores + {}", crate::stats::size(bytes)),
-            );
+            // A known CPU charge is shown even with no memory prediction,
+            // as when a compile mode is remembered only for its cores.
+            let charge = match (e.charge_cpu, e.charge_bytes) {
+                (Some(cpu), Some(bytes)) => {
+                    format!("{cpu} cores + {}", crate::stats::size(bytes))
+                }
+                (Some(cpu), None) => format!("{cpu} cores"),
+                (None, _) => "see admission".to_owned(),
+            };
             let source = if e.source == "see admission" {
                 String::new()
             } else {
