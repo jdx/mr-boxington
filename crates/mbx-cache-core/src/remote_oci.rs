@@ -57,6 +57,8 @@ const EMPTY_CONFIG_DIGEST: &str =
 /// Media type of the layer that holds the mbx object.
 const LAYER_MEDIA_TYPE: &str = "application/vnd.mbx.object.v1";
 /// Bytes of an error body read before giving up on a diagnosis.
+/// The longest an action-result lookup waits out a throttling registry.
+const LOOKUP_THROTTLE_DEADLINE: Duration = Duration::from_secs(60);
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 /// Redirects followed while fetching one blob.
 const MAX_BLOB_REDIRECTS: usize = 4;
@@ -648,6 +650,9 @@ impl OciRemoteCache {
                 return Ok(None);
             };
             let limit = layer_byte_limit(kind, digest)?;
+            if !matches!(kind, ObjectKind::Blob) {
+                self.write_stall.pause_remaining().await;
+            }
             match self.fetch_layer(&manifest, limit).await? {
                 Some(bytes) => Ok(Some(bytes)),
                 None if matches!(kind, ObjectKind::Blob) => {
@@ -663,11 +668,22 @@ impl OciRemoteCache {
         // Action results are looked up while uploads are being published, so
         // they wait out the uploads' pause and retry 429s without spending
         // their ordinary retries. Blob reads keep the ordinary retries.
-        retry_async_throttled("GET", &url, self.retries, || async {
-            self.write_stall.pause_remaining().await;
-            attempt().await
-        })
+        // A lookup holds a transfer permit and a compile may be waiting on it,
+        // and a miss only costs a local build, so its whole throttle wait,
+        // pauses included, is bounded.
+        tokio::time::timeout(
+            LOOKUP_THROTTLE_DEADLINE,
+            retry_async_throttled("GET", &url, self.retries, || async {
+                self.write_stall.pause_remaining().await;
+                attempt().await
+            }),
+        )
         .await
+        .map_err(|_| {
+            eyre!(
+                "the registry kept throttling the lookup of {url} for {LOOKUP_THROTTLE_DEADLINE:?}"
+            )
+        })?
     }
 
     /// Whether the tag exists and still names a layer the registry holds.
