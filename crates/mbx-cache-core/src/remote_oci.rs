@@ -417,31 +417,41 @@ impl OciRemoteCache {
     ) -> Result<Option<RemoteActionManifest>> {
         let tag = self.tag(ObjectKind::ActionManifest, key)?;
         let url = self.repo_url(&format!("manifests/{tag}"))?;
-        retry_async("GET", &url, self.retries, || async {
-            let response = self
-                .registry_request(
-                    &self.client,
-                    reqwest::Method::GET,
-                    &url,
-                    MANIFEST_MEDIA_TYPE,
-                    None,
-                )
-                .await?;
-            if response.status() == StatusCode::NOT_FOUND {
-                return Ok(None);
-            }
-            if !response.status().is_success() {
-                return Err(FailedRequest::read(response, self.upload_idle_timeout)
-                    .await
-                    .report("read", &url));
-            }
-            let etag = manifest_etag(response.headers())?;
-            let manifest = read_manifest(response).await?;
-            let Some(bytes) = self.fetch_layer(&manifest, MAX_REMOTE_JSON_BYTES).await? else {
-                return Ok(None);
-            };
-            Ok(Some(RemoteActionManifest { bytes, etag }))
-        })
+        // The manifest read before a write shares the uploads' pause and their
+        // throttle allowance, so a 429 here waits it out instead of spending
+        // the ordinary retries.
+        retry_async_within(
+            Some(&self.write_stall),
+            "GET",
+            &url,
+            self.retries,
+            || async {
+                self.write_stall.pause_remaining().await;
+                let response = self
+                    .registry_request(
+                        &self.client,
+                        reqwest::Method::GET,
+                        &url,
+                        MANIFEST_MEDIA_TYPE,
+                        None,
+                    )
+                    .await?;
+                if response.status() == StatusCode::NOT_FOUND {
+                    return Ok(None);
+                }
+                if !response.status().is_success() {
+                    return Err(FailedRequest::read(response, self.upload_idle_timeout)
+                        .await
+                        .report("read", &url));
+                }
+                let etag = manifest_etag(response.headers())?;
+                let manifest = read_manifest(response).await?;
+                let Some(bytes) = self.fetch_layer(&manifest, MAX_REMOTE_JSON_BYTES).await? else {
+                    return Ok(None);
+                };
+                Ok(Some(RemoteActionManifest { bytes, etag }))
+            },
+        )
         .await
     }
 
@@ -943,6 +953,9 @@ impl OciRemoteCache {
         // Bearer setup keeps its own request timeouts. The upload-start
         // deadline covers only the POST that returns the upload Location.
         self.ensure_bearer().await?;
+        // Wait out a pause before the start deadline begins: a registry that
+        // asked for a break must not make the wait look like a stalled upload.
+        self.write_stall.wait_out_pause().await?;
         let response = tokio::time::timeout(
             self.upload_idle_timeout,
             self.registry_request(

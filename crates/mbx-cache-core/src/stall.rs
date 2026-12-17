@@ -65,6 +65,17 @@ impl StallBudget {
         }
     }
 
+    /// Sleep out a pause without failing when uploads were abandoned, for
+    /// reads that share the pause but outlive the uploads.
+    pub(crate) async fn pause_remaining(&self) {
+        while let Some(wait) = {
+            let until = *self.pause_until.lock().unwrap_or_else(|e| e.into_inner());
+            until.and_then(|until| until.checked_duration_since(Instant::now()))
+        } {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
     /// The remote answered 429: pause every request of this kind. The pause
     /// grows with consecutive throttled answers, honours `Retry-After`, and is
     /// charged to a separate, larger budget than failed requests are.
