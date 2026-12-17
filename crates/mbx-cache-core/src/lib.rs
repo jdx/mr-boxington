@@ -1109,7 +1109,19 @@ where
                     "HTTP {verb} {url} attempt {attempt} failed after {:?} (transient): {error}; retrying in {delay:?}",
                     started_at.elapsed()
                 );
-                tokio::time::sleep(delay).await;
+                // Sliced, so a session whose uploads were abandoned meanwhile
+                // does not sleep out a long `Retry-After`.
+                let wake = Instant::now() + delay;
+                loop {
+                    let left = wake.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    tokio::time::sleep(left.min(Duration::from_secs(1))).await;
+                    if let Some(budget) = budget {
+                        budget.check()?;
+                    }
+                }
                 attempt += 1;
                 failed_attempt = Some(error);
             }

@@ -481,6 +481,9 @@ impl OciRemoteCache {
             self.retries,
             || async {
                 self.write_stall.check()?;
+                // The read that rebuilds the manifest is a GET, which the
+                // pause does not gate, so wait it out here.
+                self.write_stall.wait_out_pause().await?;
                 let body = match manifest().await {
                     Ok(body) => body,
                     Err(error) => return Ok(Err(error)),
@@ -1072,6 +1075,18 @@ impl OciRemoteCache {
             Some(timer) => timer.bound(self.reachability.send(request)).await?,
             None => self.reachability.send(request).await?,
         };
+        if response.status() == StatusCode::TOO_MANY_REQUESTS && call.method == reqwest::Method::GET
+        {
+            // Writes start the pause from their attempt. A read that is
+            // throttled, such as the manifest read before a write, starts it
+            // here so the uploads back off too.
+            let retry_after = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_retry_after);
+            self.write_stall.throttled(retry_after);
+        }
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
         }

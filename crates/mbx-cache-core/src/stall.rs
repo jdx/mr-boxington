@@ -68,7 +68,7 @@ impl StallBudget {
     /// The remote answered 429: pause every request of this kind. The pause
     /// grows with consecutive throttled answers, honours `Retry-After`, and is
     /// charged to a separate, larger budget than failed requests are.
-    fn throttled(&self, requested: Option<Duration>) {
+    pub(crate) fn throttled(&self, requested: Option<Duration>) {
         let streak = self.throttle_streak.fetch_add(1, Ordering::Relaxed).min(8);
         let backoff = MIN_THROTTLE_PAUSE
             .saturating_mul(1 << streak)
