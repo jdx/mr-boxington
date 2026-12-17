@@ -5077,12 +5077,15 @@ fn scheduler_snapshot(
                 charge_bytes,
                 // What admission charges: the cores a compile mode or link
                 // was measured using, once a memory budget lets it read them.
+                // Without one, a native link keeps its floor.
                 charge_cpu: predictable.then(|| {
                     if bytes_per_permit > 0 && (mode.is_some() || kind == "link") {
                         ledger
                             .compiler_cpus
                             .get(key)
                             .map_or(1, |cores| (*cores).min(capacity))
+                    } else if bytes_per_permit == 0 && kind == "link" {
+                        LINK_WEIGHT.min(capacity)
                     } else {
                         1
                     }

@@ -2611,6 +2611,30 @@ fn scheduler_stats_list_compile_modes_known_only_for_their_cores() {
     };
     assert_eq!(charge(1 << 30), Some(Some(8)));
     assert_eq!(charge(0), Some(Some(1)));
+
+    // A link known only for its cores keeps its floor without a memory budget,
+    // as admission charges it.
+    let link = Demand::new("wide", true)
+        .with_link_profile(&[])
+        .cpu_key()
+        .unwrap();
+    pool.record_compiler_cpu(&link, 3).unwrap();
+    let link_charge = |bytes_per_permit| {
+        scheduler_snapshot(directory.path(), 8, bytes_per_permit, true)
+            .entries
+            .into_iter()
+            .find(|entry| entry.key == link)
+            .map(|entry| entry.charge_cpu)
+    };
+    assert_eq!(link_charge(1 << 30), Some(Some(3)));
+    assert_eq!(link_charge(0), Some(Some(LINK_WEIGHT)));
+    assert_eq!(
+        pool_at(directory.path(), 8, 0)
+            .demand_vector(&Demand::new("wide", true).with_link_profile(&[]))
+            .resources
+            .cpu,
+        LINK_WEIGHT
+    );
 }
 
 #[test]
