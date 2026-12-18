@@ -1847,6 +1847,15 @@ impl<'a> Parser<'a> {
                     self.parsed.push(Argument::Plain(format!("-Z{option}")));
                     return Ok(());
                 }
+                // Cargo passes this when `CARGO_TERM_HYPERLINKS` or
+                // `term.hyperlinks` is on. It only changes how diagnostics
+                // are rendered, but stable rustc rejects it, so it stays in
+                // the key: an invocation rustc would refuse must not share
+                // an entry with one it accepts.
+                "terminal-urls=yes" | "terminal-urls=no" | "terminal-urls=auto" => {
+                    self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                    return Ok(());
+                }
                 "threads" | "threads=" => {
                     return Err(BypassReason::MissingValue("-Zthreads".into()));
                 }
