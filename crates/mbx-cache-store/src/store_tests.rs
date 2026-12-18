@@ -109,6 +109,41 @@ fn record_build_in_group(
 }
 
 #[test]
+fn gc_drops_receipts_of_deleted_workspaces_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let live = directory.path().join("live");
+    let gone = directory.path().join("gone");
+    std::fs::create_dir_all(&live).unwrap();
+    let identity = "b".repeat(64);
+    let prediction = ActionPrediction {
+        invocation: CacheDigest::blake3(b"invocation"),
+        action: CacheDigest::blake3(b"action"),
+        adapter: "rustc".into(),
+        payload: "{}".into(),
+    };
+    for workspace in [&live, &gone] {
+        record_build_receipt(
+            &store,
+            &CacheDigest::blake3(b"run").hash,
+            &identity,
+            workspace,
+            None,
+            vec![prediction.clone()],
+        )
+        .unwrap();
+        record_restored_predictions(&store, workspace, &[]).unwrap();
+    }
+
+    gc(&store, u64::MAX).unwrap();
+
+    assert!(latest_receipt_path(&store, &live).exists());
+    assert!(restored_predictions_path(&store, &live).exists());
+    assert!(!latest_receipt_path(&store, &gone).exists());
+    assert!(!restored_predictions_path(&store, &gone).exists());
+}
+
+#[test]
 fn an_identical_receipt_is_left_standing() {
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path();

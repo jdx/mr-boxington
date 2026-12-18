@@ -1070,6 +1070,46 @@ fn recalled_cargo_roots(
 // Version 4 also records workspace membership alongside storage roots.
 const PROBE_RECORD_VERSION: u8 = 4;
 
+/// Remove remembered probe answers whose workspace is gone.
+///
+/// `workspace_is_live` says whether a checkout still exists; it should answer
+/// `true` whenever that is uncertain. A record is dropped only when its
+/// workspace root or the directory the probe ran in is reported absent, since
+/// it can then never be recalled again. Unreadable records are left alone.
+/// Returns how many records were removed, or would be with `dry_run`.
+pub fn prune_probe_records(
+    cache: &Path,
+    workspace_is_live: impl Fn(&Path) -> bool,
+    dry_run: bool,
+) -> u64 {
+    let Ok(listing) = std::fs::read_dir(cache.join("cargo-roots").join("v1")) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in listing.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let Some(record) = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ProbeRecord>(&bytes).ok())
+        else {
+            continue;
+        };
+        if record.version != PROBE_RECORD_VERSION || record.workspace_root.as_os_str().is_empty() {
+            continue;
+        }
+        if workspace_is_live(&record.workspace_root) && workspace_is_live(&record.key.working_dir) {
+            continue;
+        }
+        if dry_run || std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Everything a probe's answer was a function of, and the answer.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct ProbeRecord {
@@ -2798,6 +2838,50 @@ mod tests {
         assert_eq!(resolve(), after);
         assert_eq!(resolve(), after);
         assert_eq!(probes(&log), 3);
+    }
+
+    #[test]
+    fn probe_records_of_missing_workspaces_are_pruned() {
+        let cache = tempfile::tempdir().unwrap();
+        let directory = cache.path().join("cargo-roots").join("v1");
+        std::fs::create_dir_all(&directory).unwrap();
+        let write = |name: &str, root: &str| {
+            let record = ProbeRecord {
+                version: PROBE_RECORD_VERSION,
+                key: ProbeKey {
+                    cargo: "cargo".into(),
+                    arguments: Vec::new(),
+                    working_dir: root.into(),
+                    target_dir_env: None,
+                    build_target_dir_env: None,
+                    build_dir_env: None,
+                    target_dir_argument: None,
+                    cargo_home: None,
+                },
+                pins: Vec::new(),
+                path: PathBuf::new(),
+                observed_at: None,
+                workspace_root: root.into(),
+                target_dir: PathBuf::new(),
+                build_dir: None,
+                workspace_members: None,
+            };
+            let path = directory.join(name);
+            std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+            path
+        };
+        let gone = write("gone.json", "/gone");
+        let kept = write("kept.json", "/kept");
+        let foreign = directory.join("foreign.json");
+        std::fs::write(&foreign, b"not a record").unwrap();
+        let live = |path: &Path| path != Path::new("/gone");
+
+        assert_eq!(prune_probe_records(cache.path(), live, true), 1);
+        assert!(gone.exists(), "a dry run removes nothing");
+        assert_eq!(prune_probe_records(cache.path(), live, false), 1);
+        assert!(!gone.exists());
+        assert!(kept.exists());
+        assert!(foreign.exists(), "files mbx cannot read are left alone");
     }
 
     #[test]

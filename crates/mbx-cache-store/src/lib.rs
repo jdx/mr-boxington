@@ -2413,6 +2413,43 @@ fn gc_with_mode(
     .map(|outcome| outcome.collected)
 }
 
+/// Drop the per-checkout receipts and restored-target records of workspaces
+/// that are definitely gone. Nothing can build there again, so neither can be
+/// read; left alone they gather one file per disposable worktree path.
+fn prune_workspace_receipts(store: &Path) {
+    let receipts = store.join(BUILD_RECEIPTS_DIR);
+    for (directory, owner) in [
+        (
+            receipts.join("checkouts"),
+            (|bytes: &[u8]| {
+                serde_json::from_slice::<BuildReceipt>(bytes)
+                    .ok()
+                    .map(|receipt| receipt.workspace_root)
+            }) as fn(&[u8]) -> Option<PathBuf>,
+        ),
+        (receipts.join("restored"), |bytes: &[u8]| {
+            serde_json::from_slice::<RestoredPredictions>(bytes)
+                .ok()
+                .map(|restored| restored.workspace_root)
+        }),
+    ] {
+        let Ok(files) = walk_files(&directory) else {
+            continue;
+        };
+        for file in files {
+            let Some(root) = std::fs::read(&file.path)
+                .ok()
+                .and_then(|bytes| owner(&bytes))
+            else {
+                continue;
+            };
+            if !checkout_is_live_on(store, &root) {
+                let _ = remove(&file.path);
+            }
+        }
+    }
+}
+
 fn collect(
     store: &Path,
     max_bytes: u64,
@@ -2457,6 +2494,10 @@ fn collect(
         if !dry_run && let Some(parent) = path.parent() {
             let _ = std::fs::remove_dir(parent);
         }
+    }
+
+    if !dry_run {
+        prune_workspace_receipts(store);
     }
 
     let manifests = prune_task_manifests(store, &checkouts.live_identities, dry_run);
