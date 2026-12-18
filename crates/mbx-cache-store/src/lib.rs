@@ -2465,11 +2465,15 @@ fn prune_workspace_receipts(store: &Path) {
             continue;
         };
         let receipt_age = now.saturating_sub(Duration::from_nanos(receipt.completed_nanos));
-        let file_age = std::fs::metadata(&path)
+        // A receipt whose file date cannot be read is left alone.
+        let Some(file_age) = std::fs::metadata(&path)
             .and_then(|metadata| metadata.modified())
             .ok()
             .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-            .map_or(receipt_age, |modified| now.saturating_sub(modified));
+            .map(|modified| now.saturating_sub(modified))
+        else {
+            continue;
+        };
         if receipt_age.min(file_age) <= PENDING_EXPORT_GRACE
             || checkout_is_live_on(store, &receipt.workspace_root)
         {
