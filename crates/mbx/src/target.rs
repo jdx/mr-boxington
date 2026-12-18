@@ -426,7 +426,8 @@ fn open_gated_lock(path: &Path, wait: bool) -> std::io::Result<Option<OpenedLock
     // A directory this process cannot create the coordination file in is one
     // it cannot create a lock file in either, so a lock opened without the
     // gate is one whose directory no other process can have gated for it. An
-    // existing coordination file is used even when it can only be read.
+    // existing coordination file is used even when it can only be read, and one
+    // that cannot be opened at all fails the open.
     let gate_path = parent.unwrap_or(Path::new(".")).join(COORDINATION);
     let gate = std::fs::OpenOptions::new()
         .read(true)
@@ -435,8 +436,14 @@ fn open_gated_lock(path: &Path, wait: bool) -> std::io::Result<Option<OpenedLock
         .truncate(false)
         .open(&gate_path)
         // One this process may read but not write still takes a lock.
-        .or_else(|_| std::fs::File::open(&gate_path))
-        .ok();
+        .or_else(|_| std::fs::File::open(&gate_path));
+    let gate = match gate {
+        Ok(gate) => Some(gate),
+        // A coordination file that exists and cannot be opened may still be
+        // taken by a collector that can, so no lock is opened without it.
+        Err(error) if std::fs::symlink_metadata(&gate_path).is_ok() => return Err(error),
+        Err(_) => None,
+    };
     if let Some(gate) = &gate {
         if wait {
             gate.lock_shared()?;
