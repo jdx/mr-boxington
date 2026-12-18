@@ -109,11 +109,12 @@ fn record_build_in_group(
 }
 
 #[test]
-fn gc_drops_receipts_of_deleted_workspaces_only() {
+fn gc_drops_old_receipts_of_deleted_workspaces_only() {
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path().join("store");
     let live = directory.path().join("live");
     let gone = directory.path().join("gone");
+    let fresh = directory.path().join("fresh");
     std::fs::create_dir_all(&live).unwrap();
     let identity = "b".repeat(64);
     let prediction = ActionPrediction {
@@ -122,7 +123,7 @@ fn gc_drops_receipts_of_deleted_workspaces_only() {
         adapter: "rustc".into(),
         payload: "{}".into(),
     };
-    for workspace in [&live, &gone] {
+    for workspace in [&live, &gone, &fresh] {
         record_build_receipt(
             &store,
             &CacheDigest::blake3(b"run").hash,
@@ -132,15 +133,42 @@ fn gc_drops_receipts_of_deleted_workspaces_only() {
             vec![prediction.clone()],
         )
         .unwrap();
-        record_restored_predictions(&store, workspace, &[]).unwrap();
     }
+    // Backdate all but the one that just built, as if from yesterday.
+    let backdate = |workspace: &Path, version: u8| {
+        let path = latest_receipt_path(&store, workspace);
+        let mut receipt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        receipt["completed_nanos"] = 1_000_000_000u64.into();
+        receipt["version"] = version.into();
+        std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    };
+    backdate(&live, 1);
+    backdate(&gone, 1);
+    let unsupported = directory.path().join("unsupported");
+    record_build_receipt(
+        &store,
+        &CacheDigest::blake3(b"run").hash,
+        &identity,
+        &unsupported,
+        None,
+        vec![prediction],
+    )
+    .unwrap();
+    backdate(&unsupported, 99);
 
     gc(&store, u64::MAX).unwrap();
 
     assert!(latest_receipt_path(&store, &live).exists());
-    assert!(restored_predictions_path(&store, &live).exists());
     assert!(!latest_receipt_path(&store, &gone).exists());
-    assert!(!restored_predictions_path(&store, &gone).exists());
+    assert!(
+        latest_receipt_path(&store, &fresh).exists(),
+        "a receipt still within the export grace stays"
+    );
+    assert!(
+        latest_receipt_path(&store, &unsupported).exists(),
+        "a record of another version is left alone"
+    );
 }
 
 #[test]

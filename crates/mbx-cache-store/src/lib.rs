@@ -2413,39 +2413,39 @@ fn gc_with_mode(
     .map(|outcome| outcome.collected)
 }
 
-/// Drop the per-checkout receipts and restored-target records of workspaces
-/// that are definitely gone. Nothing can build there again, so neither can be
-/// read; left alone they gather one file per disposable worktree path.
+/// Drop the latest-build receipt of each workspace that is definitely gone.
+/// Nothing can build there again, so it can never be exported; left alone it
+/// gathers one file per disposable worktree path.
+///
+/// Only receipts older than [`PENDING_EXPORT_GRACE`] go, and each is read again
+/// after the workspace is judged absent and removed only if unchanged. A
+/// workspace path that comes back and builds in between writes a new receipt,
+/// which this then leaves alone. Records of another version are not touched.
+/// Restored-target records stay as they are: they exist to serve a checkout
+/// that may return.
 fn prune_workspace_receipts(store: &Path) {
-    let receipts = store.join(BUILD_RECEIPTS_DIR);
-    for (directory, owner) in [
-        (
-            receipts.join("checkouts"),
-            (|bytes: &[u8]| {
-                serde_json::from_slice::<BuildReceipt>(bytes)
-                    .ok()
-                    .map(|receipt| receipt.workspace_root)
-            }) as fn(&[u8]) -> Option<PathBuf>,
-        ),
-        (receipts.join("restored"), |bytes: &[u8]| {
-            serde_json::from_slice::<RestoredPredictions>(bytes)
-                .ok()
-                .map(|restored| restored.workspace_root)
-        }),
-    ] {
-        let Ok(files) = walk_files(&directory) else {
+    let Ok(listing) = std::fs::read_dir(store.join(BUILD_RECEIPTS_DIR).join("checkouts")) else {
+        return;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    for path in listing.flatten().map(|entry| entry.path()) {
+        let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        for file in files {
-            let Some(root) = std::fs::read(&file.path)
-                .ok()
-                .and_then(|bytes| owner(&bytes))
-            else {
-                continue;
-            };
-            if !checkout_is_live_on(store, &root) {
-                let _ = remove(&file.path);
-            }
+        let Some(receipt) = read_build_receipt(&path) else {
+            continue;
+        };
+        let age = now.saturating_sub(u128::from(receipt.completed_nanos));
+        if age <= PENDING_EXPORT_GRACE.as_nanos()
+            || checkout_is_live_on(store, &receipt.workspace_root)
+        {
+            continue;
+        }
+        if std::fs::read(&path).is_ok_and(|again| again == bytes) {
+            let _ = remove(&path);
         }
     }
 }
