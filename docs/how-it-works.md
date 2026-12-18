@@ -217,8 +217,8 @@ summary counts it as `already in place`, and the report as
 `reused_output_files` and `reused_output_bytes`.
 
 `mbx doctor` reports which method (reflink, hard link, or copy) restores to a
-given target directory will use. On Windows, a hard link in that report means
-a copy, since restores there never hard link.
+given target directory will use. On Windows, restores never hard link, so
+where cloning fails the report warns that every restored byte is copied.
 
 ### Hard-linked outputs
 

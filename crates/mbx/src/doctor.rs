@@ -67,10 +67,34 @@ impl Check {
     /// the report says which of the two this location gets, and says plainly
     /// when it gets neither.
     fn and_then_link(self, cache_dir: &Path, target_dir: &Path, hardlink: bool) -> Self {
+        self.and_then_link_on(cache_dir, target_dir, hardlink, cfg!(windows))
+    }
+
+    /// [`Self::and_then_link`] with the platform passed in, so the Windows
+    /// answer can be tested anywhere.
+    ///
+    /// Windows never hard links a restored output, so a successful link probe
+    /// there says nothing about what a restore does: it copies.
+    fn and_then_link_on(
+        self,
+        cache_dir: &Path,
+        target_dir: &Path,
+        hardlink: bool,
+        windows: bool,
+    ) -> Self {
         if self.severity == Severity::Pass {
             return self;
         }
         let layout = format!("{} -> {}", cache_dir.display(), target_dir.display());
+        if windows {
+            return Check::warn(
+                "restore",
+                format!(
+                    "{layout}: cannot clone, and Windows never hard links restores; every restored byte is copied (the clone probe said: {})",
+                    self.detail
+                ),
+            );
+        }
         if !hardlink {
             return Check::warn(
                 "restore",
@@ -1401,6 +1425,25 @@ mod tests {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn windows_warns_that_restores_copy_when_cloning_fails() {
+        let cache = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        for hardlink in [true, false] {
+            let failed = reflink_check_with(cache.path(), target.path(), |_, _| {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            });
+            let result = failed.and_then_link_on(cache.path(), target.path(), hardlink, true);
+            assert_eq!(result.severity, Severity::Warn);
+            assert!(result.detail.contains("Windows never hard links"));
+            assert!(result.detail.contains("every restored byte is copied"));
+            assert!(result.detail.contains("permission denied"));
+        }
+        let passed = Check::pass("restore", "cloning is supported");
+        let result = passed.and_then_link_on(cache.path(), target.path(), true, true);
+        assert_eq!(result.severity, Severity::Pass);
+    }
 
     #[test]
     fn probe_crosses_from_cache_into_target_and_cleans_up() {
