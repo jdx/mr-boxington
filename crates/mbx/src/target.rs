@@ -29,9 +29,13 @@
 //! without waiting, before they move a directory aside, so a view in use is
 //! never removed. The file sits beside the directory for the same reason as
 //! the record, and because Windows refuses to rename a directory while a file
-//! inside it is open. It is never deleted: a command may have opened it but
-//! not yet locked it, and unlinking it then would let that command lock a file
-//! nobody else can find. Cargo's own `.cargo-lock` and the record refresh at
+//! inside it is open. Unlinking it while a command has opened it but not yet
+//! locked it would let that command lock a file nobody else can find, so every
+//! command holds `<root>/v1/.coordination` shared from before it opens a lock
+//! file until it has locked it. Collection removes the lock file of a view
+//! whose directory and record are both gone only while holding that file
+//! exclusively, and only after taking the lock file itself exclusively
+//! ([`prune_unused_locks`]). Cargo's own `.cargo-lock` and the record refresh at
 //! placement still count as in use, for a build that runs Cargo directly
 //! through the `target` link and so takes no lease. A program started from
 //! `target/` by hand takes none either; a budget collection finds it by
@@ -325,10 +329,14 @@ impl ViewLease {
 
     /// Take a shared lock on the lock file at `path`, waiting for it.
     pub(crate) fn share(path: &Path) -> Result<Self> {
-        let file =
-            open_view_lock(path).wrap_err_with(|| format!("could not open {}", path.display()))?;
-        file.lock_shared()
-            .wrap_err_with(|| format!("could not lock {}", path.display()))?;
+        let opened =
+            open_gated_lock(path).wrap_err_with(|| format!("could not open {}", path.display()))?;
+        let locked = opened
+            .file
+            .lock_shared()
+            .wrap_err_with(|| format!("could not lock {}", path.display()));
+        let file = opened.finish();
+        locked?;
         Ok(Self { _file: file })
     }
 
@@ -377,20 +385,127 @@ fn view_lock_path(directory: &Path) -> PathBuf {
     directory.with_extension("lock")
 }
 
+/// Name of the file that coordinates opening lock files with removing them.
+/// It has no extension, so nothing listing `.lock` files mistakes it for one.
+const COORDINATION: &str = ".coordination";
+
+/// A lock file opened for use, with the coordination lock held shared until
+/// the lease on it has been taken (or given up on).
+struct OpenedLock {
+    file: std::fs::File,
+    gate: std::fs::File,
+}
+
+impl OpenedLock {
+    /// The lock file, once the caller has locked it or failed to.
+    fn finish(self) -> std::fs::File {
+        let _ = self.gate.unlock();
+        self.file
+    }
+}
+
 /// Open a view's lock file, creating it and its parent when missing.
+///
+/// Holds the directory's coordination file shared while it does, and hands it
+/// back for the caller to release once its lock is taken: collection removes
+/// an unused lock file only with that file held exclusively, so a file opened
+/// here is never unlinked before it is locked.
 ///
 /// Never truncated: the file holds nothing, and on Windows a write to a file
 /// another process has locked fails.
-fn open_view_lock(path: &Path) -> std::io::Result<std::fs::File> {
-    if let Some(parent) = path.parent() {
+fn open_gated_lock(path: &Path) -> std::io::Result<OpenedLock> {
+    let parent = path.parent();
+    if let Some(parent) = parent {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::OpenOptions::new()
+    let gate = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(path)
+        .open(parent.unwrap_or(Path::new(".")).join(COORDINATION))?;
+    gate.lock_shared()?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    Ok(OpenedLock { file, gate })
+}
+
+/// [`open_gated_lock`] for a caller that does not lock the file: the gate is
+/// let go at once.
+#[cfg(test)]
+fn open_view_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    open_gated_lock(path).map(OpenedLock::finish)
+}
+
+/// Remove the lock files of managed targets that no longer exist.
+///
+/// A lock file is unused when neither the view directory nor its record is
+/// there. Each is removed with the coordination file held exclusively and the
+/// lock file itself taken exclusively, both without waiting: anything else
+/// holding either, or an error, leaves the file for the next sweep.
+pub(crate) fn prune_unused_locks(root: &Path) {
+    let directory = views_root(root);
+    let Ok(listing) = std::fs::read_dir(&directory) else {
+        return;
+    };
+    let candidates: Vec<PathBuf> = listing
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "lock"))
+        .filter(|path| view_is_absent(path))
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let Ok(gate) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(COORDINATION))
+    else {
+        return;
+    };
+    if gate.try_lock().is_err() {
+        return;
+    }
+    for path in candidates {
+        // Judged again now that no command can be opening a lock file.
+        if !view_is_absent(&path) {
+            continue;
+        }
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+        else {
+            continue;
+        };
+        if file.try_lock().is_err() {
+            continue;
+        }
+        // Closed before the unlink: Windows may not remove an open file.
+        let _ = file.unlock();
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+    let _ = gate.unlock();
+}
+
+/// Whether the view a lock file belongs to has neither directory nor record.
+fn view_is_absent(lock: &Path) -> bool {
+    let view = lock.with_extension("");
+    matches!(
+        std::fs::symlink_metadata(&view),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) && matches!(
+        std::fs::symlink_metadata(lock.with_extension("json")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 /// Take a view's lease exclusively, without waiting.
@@ -405,8 +520,8 @@ fn try_reserve_view(directory: &Path) -> Option<ViewLease> {
 /// [`try_reserve_view`] for the lease of `directory` kept in the lock file at
 /// `path`.
 pub(crate) fn try_reserve_lock(path: &Path, directory: &Path) -> Option<ViewLease> {
-    let file = match open_view_lock(path) {
-        Ok(file) => file,
+    let opened = match open_gated_lock(path) {
+        Ok(opened) => opened,
         Err(error) => {
             log::warn!(
                 "could not tell whether {} is in use: {error}",
@@ -415,7 +530,9 @@ pub(crate) fn try_reserve_lock(path: &Path, directory: &Path) -> Option<ViewLeas
             return None;
         }
     };
-    match file.try_lock() {
+    let locked = opened.file.try_lock();
+    let file = opened.finish();
+    match locked {
         Ok(()) => Some(ViewLease { _file: file }),
         Err(std::fs::TryLockError::WouldBlock) => None,
         Err(std::fs::TryLockError::Error(error)) => {
@@ -1665,7 +1782,7 @@ pub(crate) fn collect_by(
     dry_run: bool,
 ) -> Result<CollectionOutcome> {
     let now = now_secs();
-    collect_with(
+    let outcome = collect_with(
         root,
         max_bytes,
         max_age,
@@ -1679,7 +1796,11 @@ pub(crate) fn collect_by(
         || {},
         |_| {},
         || {},
-    )
+    );
+    if !dry_run {
+        prune_unused_locks(root);
+    }
+    outcome
 }
 
 /// [`collect`] with the sweep's clock, and with hooks where a build can
