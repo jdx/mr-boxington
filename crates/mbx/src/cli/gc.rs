@@ -205,6 +205,7 @@ pub(super) fn run(
     if !dry_run {
         crate::scheduler::prune_flights(&config.cache_dir);
         crate::scheduler::prune_test_history(&config.cache_dir);
+        prune_probe_records(config);
     }
     // The stale-compiler pass runs first and deletes for real, so a budget
     // sweep that fails afterwards must still get credit for what it freed.
@@ -833,6 +834,16 @@ pub(super) fn sweep_store(config: &Config, retention: &RetentionSettings) -> Swe
 }
 
 /// Run every collection belonging to one automatic sweep.
+/// Forget remembered Cargo lookups for checkouts that no longer exist.
+fn prune_probe_records(config: &Config) {
+    let store = config.store_dir();
+    mbx_cache_cargo::prune_probe_records(
+        &config.cache_dir,
+        |path| store::checkout_is_live_on(&store, path),
+        false,
+    );
+}
+
 fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> Sweep {
     #[cfg(test)]
     if std::env::var_os("MBX_TEST_SWEEP_BODY").is_some() {
@@ -861,6 +872,7 @@ fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> Sweep {
     let store_budget = store_budget(retention, config.gc.max_bytes, non_store_bytes);
     crate::scheduler::prune_flights(&config.cache_dir);
     crate::scheduler::prune_test_history(&config.cache_dir);
+    prune_probe_records(config);
     let selection = store::CompilerSelection {
         max_age: retention.rustc_max_age,
         release: None,

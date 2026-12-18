@@ -109,6 +109,107 @@ fn record_build_in_group(
 }
 
 #[test]
+fn gc_drops_old_receipts_of_deleted_workspaces_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let live = directory.path().join("live");
+    let gone = directory.path().join("gone");
+    let fresh = directory.path().join("fresh");
+    std::fs::create_dir_all(&live).unwrap();
+    let identity = "b".repeat(64);
+    let prediction = ActionPrediction {
+        invocation: CacheDigest::blake3(b"invocation"),
+        action: CacheDigest::blake3(b"action"),
+        adapter: "rustc".into(),
+        payload: "{}".into(),
+    };
+    for workspace in [&live, &gone, &fresh] {
+        record_build_receipt(
+            &store,
+            &CacheDigest::blake3(b"run").hash,
+            &identity,
+            workspace,
+            None,
+            vec![prediction.clone()],
+        )
+        .unwrap();
+    }
+    // Backdate all but the one that just built, as if from yesterday.
+    let backdate = |workspace: &Path, version: u8| {
+        let path = latest_receipt_path(&store, workspace);
+        let mut receipt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        receipt["completed_nanos"] = 1_000_000_000u64.into();
+        receipt["version"] = version.into();
+        std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let long_ago = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+        crate::filetime_compat::set_file_times(&path, long_ago, long_ago).unwrap();
+    };
+    backdate(&live, 1);
+    backdate(&gone, 1);
+    let unsupported = directory.path().join("unsupported");
+    record_build_receipt(
+        &store,
+        &CacheDigest::blake3(b"run").hash,
+        &identity,
+        &unsupported,
+        None,
+        vec![prediction],
+    )
+    .unwrap();
+    backdate(&unsupported, 99);
+    // An identical rebuild leaves the receipt old but refreshes the record.
+    let rebuilt = directory.path().join("rebuilt");
+    record_build_receipt(
+        &store,
+        &CacheDigest::blake3(b"run").hash,
+        &identity,
+        &rebuilt,
+        None,
+        vec![ActionPrediction {
+            invocation: CacheDigest::blake3(b"invocation"),
+            action: CacheDigest::blake3(b"action"),
+            adapter: "rustc".into(),
+            payload: "{}".into(),
+        }],
+    )
+    .unwrap();
+    // Only the date inside is old, as after an identical rebuild, which
+    // touches the file instead of rewriting it.
+    let path = latest_receipt_path(&store, &rebuilt);
+    let mut receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    receipt["completed_nanos"] = 1_000_000_000u64.into();
+    std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let stray = store.join("build-receipts/v1/checkouts/notes.json");
+    std::fs::copy(latest_receipt_path(&store, &gone), &stray).unwrap();
+
+    gc(&store, u64::MAX).unwrap();
+    gc(&store, u64::MAX).unwrap();
+
+    assert!(latest_receipt_path(&store, &live).exists());
+    assert!(!latest_receipt_path(&store, &gone).exists());
+    assert!(
+        latest_receipt_path(&store, &fresh).exists(),
+        "a receipt still within the export grace stays"
+    );
+    assert!(
+        latest_receipt_path(&store, &rebuilt).exists(),
+        "a receipt touched by a recent identical build stays"
+    );
+    assert!(
+        latest_receipt_path(&store, &gone)
+            .parent()
+            .unwrap()
+            .exists()
+    );
+    assert!(
+        latest_receipt_path(&store, &unsupported).exists(),
+        "a record of another version is left alone"
+    );
+}
+
+#[test]
 fn an_identical_receipt_is_left_standing() {
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path();
@@ -144,7 +245,9 @@ fn an_identical_receipt_is_left_standing() {
     )
     .unwrap();
     let kept = std::fs::metadata(&path).unwrap();
-    assert_eq!(kept.modified().unwrap(), written.modified().unwrap());
+    // The file is touched so pruning can tell when the checkout last built.
+    assert!(kept.modified().unwrap() >= written.modified().unwrap());
+    assert_eq!(kept.len(), written.len());
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
