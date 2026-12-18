@@ -2953,6 +2953,25 @@ fn native_links_are_admitted_only_when_the_caller_models_them() {
     assert!(RustcInvocation::parse_with(&binary, native_links()).is_ok());
 }
 
+/// A `harness = false` test target is compiled with `--cfg test` but neither
+/// `--test` nor `--crate-type`, so rustc builds a plain binary. It links like
+/// any other executable and must not be mistaken for something unlinkable.
+#[test]
+fn a_harnessless_test_binary_is_a_native_link() {
+    let harnessless = args(&[
+        "--crate-name=acceptance",
+        "--emit=dep-info,link",
+        "--cfg",
+        "test",
+        "tests/acceptance.rs",
+    ]);
+    assert_eq!(
+        RustcInvocation::parse(&harnessless),
+        Err(BypassReason::UnsupportedCrateType("bin".into()))
+    );
+    assert!(RustcInvocation::parse_with(&harnessless, native_links()).is_ok());
+}
+
 /// A linked program has the host executable extension, and its executable bit
 /// is part of what the cache promises to restore.
 #[test]

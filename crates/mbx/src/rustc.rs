@@ -4015,17 +4015,40 @@ fn with_oso_prefix(arguments: &[OsString], cache_links: bool) -> Cow<'_, [OsStri
     // Direct object paths use rustc's output spelling while archive paths are
     // canonicalized by ld64. Give both the same spelling so one prefix covers
     // them. This still writes through Cargo's target symlink to the same files.
-    let native_output = arguments.iter().enumerate().any(|(index, argument)| {
-        argument == "--test"
-            || matches!(
-                argument.to_str(),
-                Some("--crate-type=bin" | "--crate-type=proc-macro")
-            )
-            || (argument == "--crate-type"
-                && arguments
-                    .get(index + 1)
-                    .is_some_and(|value| matches!(value.to_str(), Some("bin" | "proc-macro"))))
+    // No crate type at all is rustc's default `bin`, as for `harness = false`.
+    let names_crate_type = arguments.iter().any(|argument| {
+        argument == "--crate-type"
+            || argument
+                .to_str()
+                .is_some_and(|argument| argument.starts_with("--crate-type="))
     });
+    // A metadata-only check of such a unit links nothing, so it keeps its spelling.
+    // rustc combines repeated `--emit` flags; with none it emits `link`.
+    let mut emit_kinds = Vec::new();
+    for (index, argument) in arguments.iter().enumerate() {
+        let kinds = if argument == "--emit" {
+            arguments.get(index + 1).and_then(|kinds| kinds.to_str())
+        } else {
+            argument.to_str().and_then(|a| a.strip_prefix("--emit="))
+        };
+        emit_kinds.extend(kinds.into_iter().flat_map(|kinds| kinds.split(',')));
+    }
+    let emits_link = emit_kinds.is_empty()
+        || emit_kinds
+            .iter()
+            .any(|emit| emit.split('=').next() == Some("link"));
+    let native_output = (!names_crate_type && emits_link)
+        || arguments.iter().enumerate().any(|(index, argument)| {
+            argument == "--test"
+                || matches!(
+                    argument.to_str(),
+                    Some("--crate-type=bin" | "--crate-type=proc-macro")
+                )
+                || (argument == "--crate-type"
+                    && arguments
+                        .get(index + 1)
+                        .is_some_and(|value| matches!(value.to_str(), Some("bin" | "proc-macro"))))
+        });
     if native_output && let Ok(output) = std::fs::canonicalize(&out_dir) {
         for index in 0..extended.len() {
             if extended[index] == "--out-dir" {
