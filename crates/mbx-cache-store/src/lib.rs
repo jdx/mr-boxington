@@ -2427,19 +2427,26 @@ fn gc_with_mode(
 /// in the instant between is not protected, and loses only a receipt the next
 /// build there writes again. Names and records of another version are not
 /// touched. Restored-target records stay as they are: they serve a checkout
-/// that may return. Returns the workspaces whose checkout records must not be
-/// collected yet because their build date could not be copied.
-fn prune_workspace_receipts(store: &Path) -> HashSet<PathBuf> {
+/// that may return. Returns the keys of the workspaces whose checkout records
+/// must not be collected yet because their build date could not be carried
+/// over or their receipt could not be read, or `None` when no record may be
+/// collected because the dates could not be listed.
+fn prune_workspace_receipts(store: &Path) -> Option<HashSet<String>> {
     let mut keep_records = HashSet::new();
-    let Ok(listing) = std::fs::read_dir(store.join(BUILD_RECEIPTS_DIR).join("checkouts")) else {
-        return keep_records;
+    let listing = match std::fs::read_dir(store.join(BUILD_RECEIPTS_DIR).join("checkouts")) {
+        Ok(listing) => listing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(keep_records),
+        Err(_) => return None,
     };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let mut built: BTreeMap<PathBuf, u64> = BTreeMap::new();
-    for record in walk_files(&store.join(CHECKOUTS_DIR))
-        .unwrap_or_default()
+    // Dates that cannot all be read are not dates: nothing is judged by them.
+    let Ok(records) = walk_files(&store.join(CHECKOUTS_DIR)) else {
+        return None;
+    };
+    for record in records
         .iter()
         .filter_map(|entry| read_checkout_record(&entry.path))
     {
@@ -2458,10 +2465,19 @@ fn prune_workspace_receipts(store: &Path) -> HashSet<PathBuf> {
         if !named_for_a_workspace {
             continue;
         }
+        // A receipt that cannot be read cannot be dated or judged; the
+        // records that would date it stay.
+        let key = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default()
+            .to_owned();
         let Ok(bytes) = std::fs::read(&path) else {
+            keep_records.insert(key);
             continue;
         };
         let Some(receipt) = read_build_receipt(&path) else {
+            keep_records.insert(key);
             continue;
         };
         let receipt_age = now.saturating_sub(Duration::from_nanos(receipt.completed_nanos));
@@ -2487,7 +2503,7 @@ fn prune_workspace_receipts(store: &Path) -> HashSet<PathBuf> {
             // A receipt this process may not touch (another user's, in a
             // shared cache) cannot carry the date, so its records stay.
             if stamped.is_err() && record_age <= PENDING_EXPORT_GRACE {
-                keep_records.insert(receipt.workspace_root.clone());
+                keep_records.insert(key);
             }
         }
         let age = [Some(receipt_age), Some(file_age), record_age]
@@ -2504,7 +2520,7 @@ fn prune_workspace_receipts(store: &Path) -> HashSet<PathBuf> {
             let _ = remove(&path);
         }
     }
-    keep_records
+    Some(keep_records)
 }
 
 fn collect(
@@ -2543,16 +2559,19 @@ fn collect(
     // last sweep stops protecting its artifacts during this one.
     let checkouts = scan_checkouts(store)?;
     // Before the stale records go, which date the last build of each checkout.
+    // `None`: the dates could not be had, so no record is collected yet.
     let keep_records = if dry_run {
-        HashSet::new()
+        Some(HashSet::new())
     } else {
         prune_workspace_receipts(store)
     };
     for path in &checkouts.stale_records {
-        if !keep_records.is_empty()
-            && read_checkout_record(path)
-                .is_some_and(|record| keep_records.contains(&record.workspace_root))
-        {
+        let kept = keep_records.as_ref().is_none_or(|keep| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| keep.contains(stem))
+        });
+        if kept && !dry_run {
             continue;
         }
         if dry_run || matches!(remove(path)?, Removal::Removed) {
