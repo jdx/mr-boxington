@@ -4015,17 +4015,25 @@ fn with_oso_prefix(arguments: &[OsString], cache_links: bool) -> Cow<'_, [OsStri
     // Direct object paths use rustc's output spelling while archive paths are
     // canonicalized by ld64. Give both the same spelling so one prefix covers
     // them. This still writes through Cargo's target symlink to the same files.
-    let native_output = arguments.iter().enumerate().any(|(index, argument)| {
-        argument == "--test"
-            || matches!(
-                argument.to_str(),
-                Some("--crate-type=bin" | "--crate-type=proc-macro")
-            )
-            || (argument == "--crate-type"
-                && arguments
-                    .get(index + 1)
-                    .is_some_and(|value| matches!(value.to_str(), Some("bin" | "proc-macro"))))
+    // No crate type at all is rustc's default `bin`, as for `harness = false`.
+    let names_crate_type = arguments.iter().any(|argument| {
+        argument == "--crate-type"
+            || argument
+                .to_str()
+                .is_some_and(|argument| argument.starts_with("--crate-type="))
     });
+    let native_output = !names_crate_type
+        || arguments.iter().enumerate().any(|(index, argument)| {
+            argument == "--test"
+                || matches!(
+                    argument.to_str(),
+                    Some("--crate-type=bin" | "--crate-type=proc-macro")
+                )
+                || (argument == "--crate-type"
+                    && arguments
+                        .get(index + 1)
+                        .is_some_and(|value| matches!(value.to_str(), Some("bin" | "proc-macro"))))
+        });
     if native_output && let Ok(output) = std::fs::canonicalize(&out_dir) {
         for index in 0..extended.len() {
             if extended[index] == "--out-dir" {
