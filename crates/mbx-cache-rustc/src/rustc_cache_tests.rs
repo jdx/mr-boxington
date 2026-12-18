@@ -4301,25 +4301,18 @@ fn diagnostic_width_is_never_keyed() {
 }
 
 #[test]
-fn terminal_urls_are_never_keyed() {
+fn terminal_urls_are_modeled_but_stay_keyed() {
     let plain = width_action_with(None, &[], &[]);
-    for extra in [
-        &["-Zterminal-urls=yes"][..],
-        &["-Zterminal-urls=no"],
-        &["-Zterminal-urls=auto"],
-        &["-Z", "terminal-urls=yes"],
-        &["-Zunstable-options", "-Zterminal-urls=yes"],
-    ] {
-        let action = width_action_with(None, &[], extra);
-        if extra.contains(&"-Zunstable-options") {
-            assert_eq!(
-                action.digest,
-                width_action_with(None, &[], &["-Zunstable-options"]).digest
-            );
-        } else {
-            assert_eq!(plain.digest, action.digest, "{extra:?}");
-        }
-    }
+    let yes = width_action_with(None, &[], &["-Zterminal-urls=yes"]);
+    assert_ne!(plain.digest, yes.digest);
+    assert_eq!(
+        yes.digest,
+        width_action_with(None, &[], &["-Z", "terminal-urls=yes"]).digest
+    );
+    assert_ne!(
+        yes.digest,
+        width_action_with(None, &[], &["-Zterminal-urls=no"]).digest
+    );
 }
 
 #[test]
