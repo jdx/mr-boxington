@@ -1691,3 +1691,92 @@ fn has_outputs(path: &std::path::Path) -> bool {
     }
     std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
 }
+
+#[test]
+fn unused_lock_files_are_pruned_but_not_those_still_wanted() {
+    if !in_own_process(
+        module_path!(),
+        "unused_lock_files_are_pruned_but_not_those_still_wanted",
+    ) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let views = views_root(root.path());
+    std::fs::create_dir_all(&views).unwrap();
+    let name = |tag: &str| tag.repeat(64);
+    let lock = |tag: &str| views.join(format!("{}.lock", name(tag)));
+    for tag in ["a", "b", "c", "d"] {
+        std::fs::write(lock(tag), b"").unwrap();
+    }
+    // `b` still has its directory, `c` its record, and `d` is in use.
+    std::fs::create_dir(views.join(name("b"))).unwrap();
+    std::fs::write(views.join(format!("{}.json", name("c"))), b"{}").unwrap();
+    let held = ViewLease::share(&lock("d")).unwrap();
+
+    prune_unused_locks(root.path());
+
+    assert!(!lock("a").exists());
+    assert!(lock("b").exists());
+    assert!(lock("c").exists());
+    assert!(lock("d").exists());
+    drop(held);
+}
+
+#[test]
+fn a_lock_file_opened_but_not_yet_locked_survives_pruning() {
+    if !in_own_process(
+        module_path!(),
+        "a_lock_file_opened_but_not_yet_locked_survives_pruning",
+    ) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let workspace = Path::new("/workspace/gone");
+    let lock = view_lock_path(&view_dir(root.path(), workspace));
+
+    // A command has opened the file and not locked it yet.
+    let opened = open_gated_lock(&lock, true).unwrap().unwrap();
+    prune_unused_locks(root.path());
+    assert!(lock.exists(), "a file opened for locking must stay");
+    let locked = opened.file.try_lock_shared();
+    let file = opened.finish();
+    locked.unwrap();
+    let lease = ViewLease { _file: file };
+    #[cfg(unix)]
+    assert!(lease.is_at(&lock));
+    drop(lease);
+
+    // Once it is released, the unused file goes and a rebuild makes a new one.
+    prune_unused_locks(root.path());
+    assert!(!lock.exists());
+    let lease = ViewLease::acquire(root.path(), workspace).unwrap();
+    assert!(lock.exists());
+    drop(lease);
+}
+
+#[test]
+fn a_reservation_does_not_wait_for_a_pruning_sweep() {
+    if !in_own_process(
+        module_path!(),
+        "a_reservation_does_not_wait_for_a_pruning_sweep",
+    ) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let workspace = Path::new("/workspace/busy");
+    let directory = view_dir(root.path(), workspace);
+    std::fs::create_dir_all(views_root(root.path())).unwrap();
+    let gate = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(views_root(root.path()).join(COORDINATION))
+        .unwrap();
+    gate.lock().unwrap();
+
+    assert!(try_reserve_view(&directory).is_none());
+
+    gate.unlock().unwrap();
+    assert!(try_reserve_view(&directory).is_some());
+}
