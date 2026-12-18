@@ -2417,11 +2417,14 @@ fn gc_with_mode(
 /// Nothing can build there again, so it can never be exported; left alone it
 /// gathers one file per disposable worktree path.
 ///
-/// Only receipts older than [`PENDING_EXPORT_GRACE`] go, and each is read again
-/// after the workspace is judged absent and removed only if unchanged. A
-/// workspace path that comes back and builds in between writes a new receipt,
-/// which this then leaves alone. Records of another version are not touched.
-/// Restored-target records stay as they are: they exist to serve a checkout
+/// A receipt is not rewritten by a build that changes nothing, so its own
+/// date does not say when the checkout last built. The checkout records do:
+/// every build refreshes them. The newer of the two must be older than
+/// [`PENDING_EXPORT_GRACE`], and the receipt is read again and the workspace
+/// judged again just before it is removed. A path that comes back and builds
+/// in the instant between is not protected, and loses only a receipt the next
+/// build there writes again. Names and records of another version are not
+/// touched. Restored-target records stay as they are: they serve a checkout
 /// that may return.
 fn prune_workspace_receipts(store: &Path) {
     let Ok(listing) = std::fs::read_dir(store.join(BUILD_RECEIPTS_DIR).join("checkouts")) else {
@@ -2429,22 +2432,45 @@ fn prune_workspace_receipts(store: &Path) {
     };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
         .unwrap_or_default();
+    let mut built: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    for record in walk_files(&store.join(CHECKOUTS_DIR))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|entry| read_checkout_record(&entry.path))
+    {
+        let newest = built.entry(record.workspace_root).or_default();
+        *newest = (*newest).max(record.updated_secs);
+    }
     for path in listing.flatten().map(|entry| entry.path()) {
+        let named_for_a_workspace = path.extension().is_some_and(|kind| kind == "json")
+            && path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| {
+                    stem.len() == workspace_key(Path::new("")).len()
+                        && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+                });
+        if !named_for_a_workspace {
+            continue;
+        }
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
         let Some(receipt) = read_build_receipt(&path) else {
             continue;
         };
-        let age = now.saturating_sub(u128::from(receipt.completed_nanos));
-        if age <= PENDING_EXPORT_GRACE.as_nanos()
-            || checkout_is_live_on(store, &receipt.workspace_root)
-        {
+        let receipt_age = now.saturating_sub(Duration::from_nanos(receipt.completed_nanos));
+        let age = built
+            .get(&receipt.workspace_root)
+            .map(|updated| now.saturating_sub(Duration::from_secs(*updated)))
+            .map_or(receipt_age, |record_age| record_age.min(receipt_age));
+        if age <= PENDING_EXPORT_GRACE || checkout_is_live_on(store, &receipt.workspace_root) {
             continue;
         }
-        if std::fs::read(&path).is_ok_and(|again| again == bytes) {
+        if std::fs::read(&path).is_ok_and(|again| again == bytes)
+            && !checkout_is_live_on(store, &receipt.workspace_root)
+        {
             let _ = remove(&path);
         }
     }
@@ -2485,6 +2511,10 @@ fn collect(
     // Prune before deciding what is rooted, so a checkout deleted since the
     // last sweep stops protecting its artifacts during this one.
     let checkouts = scan_checkouts(store)?;
+    // Before the stale records go, which date the last build of each checkout.
+    if !dry_run {
+        prune_workspace_receipts(store);
+    }
     for path in &checkouts.stale_records {
         if dry_run || matches!(remove(path)?, Removal::Removed) {
             outcome.removed_checkout_records += 1;
@@ -2494,10 +2524,6 @@ fn collect(
         if !dry_run && let Some(parent) = path.parent() {
             let _ = std::fs::remove_dir(parent);
         }
-    }
-
-    if !dry_run {
-        prune_workspace_receipts(store);
     }
 
     let manifests = prune_task_manifests(store, &checkouts.live_identities, dry_run);

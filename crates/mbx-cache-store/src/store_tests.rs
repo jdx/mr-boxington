@@ -156,6 +156,26 @@ fn gc_drops_old_receipts_of_deleted_workspaces_only() {
     )
     .unwrap();
     backdate(&unsupported, 99);
+    // An identical rebuild leaves the receipt old but refreshes the record.
+    let rebuilt = directory.path().join("rebuilt");
+    record_build_receipt(
+        &store,
+        &CacheDigest::blake3(b"run").hash,
+        &identity,
+        &rebuilt,
+        None,
+        vec![ActionPrediction {
+            invocation: CacheDigest::blake3(b"invocation"),
+            action: CacheDigest::blake3(b"action"),
+            adapter: "rustc".into(),
+            payload: "{}".into(),
+        }],
+    )
+    .unwrap();
+    backdate(&rebuilt, 1);
+    record_checkout(&store, &identity, &rebuilt, &rebuilt).unwrap();
+    let stray = store.join("build-receipts/v1/checkouts/notes.json");
+    std::fs::copy(latest_receipt_path(&store, &gone), &stray).unwrap();
 
     gc(&store, u64::MAX).unwrap();
 
@@ -164,6 +184,16 @@ fn gc_drops_old_receipts_of_deleted_workspaces_only() {
     assert!(
         latest_receipt_path(&store, &fresh).exists(),
         "a receipt still within the export grace stays"
+    );
+    assert!(
+        latest_receipt_path(&store, &rebuilt).exists(),
+        "a recent build keeps a receipt that was not rewritten"
+    );
+    assert!(
+        latest_receipt_path(&store, &gone)
+            .parent()
+            .unwrap()
+            .exists()
     );
     assert!(
         latest_receipt_path(&store, &unsupported).exists(),
