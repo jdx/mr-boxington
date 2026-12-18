@@ -248,6 +248,12 @@ pub fn record_build_receipt(
                 && latest.predictions == predictions
         })
     {
+        // The receipt stands, but its file dates the last build for pruning.
+        // Best effort: a receipt this process may not touch keeps its date.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(latest_receipt_path(store, workspace_root))
+            .and_then(|file| file.set_modified(SystemTime::now()));
         return Ok(());
     }
     let mut lock = lock_receipts(store, workspace_root)?;
@@ -2417,43 +2423,25 @@ fn gc_with_mode(
 /// Nothing can build there again, so it can never be exported; left alone it
 /// gathers one file per disposable worktree path.
 ///
-/// A receipt is not rewritten by a build that changes nothing, so its own
-/// date does not say when the checkout last built. The checkout records do:
-/// every build refreshes them, and the newest is copied onto the receipt
-/// file's modification time before the records are collected. The newest of
-/// these dates must be older than
-/// [`PENDING_EXPORT_GRACE`], and the receipt is read again and the workspace
-/// judged again just before it is removed. A path that comes back and builds
-/// in the instant between is not protected, and loses only a receipt the next
-/// build there writes again. Names and records of another version are not
-/// touched. Restored-target records stay as they are: they serve a checkout
-/// that may return. Returns the keys of the workspaces whose checkout records
-/// must not be collected yet because their build date could not be carried
-/// over or their receipt could not be read, or `None` when no record may be
-/// collected because the dates could not be listed.
-fn prune_workspace_receipts(store: &Path) -> Option<HashSet<String>> {
-    let mut keep_records = HashSet::new();
-    let listing = match std::fs::read_dir(store.join(BUILD_RECEIPTS_DIR).join("checkouts")) {
-        Ok(listing) => listing,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(keep_records),
-        Err(_) => return None,
+/// A build that changes nothing leaves its receipt standing but refreshes the
+/// file's modification time (see [`record_build_receipt`]), so that time says
+/// when the checkout last built. A receipt must be older than
+/// [`PENDING_EXPORT_GRACE`] by both it and the receipt's own date, and is read
+/// again and the workspace judged again just before it is removed. A path that
+/// comes back and builds in the instant between is not protected, and loses
+/// only a receipt the next build there writes again. Only regular files named
+/// for a workspace are read, and records of another version are not touched.
+/// Restored-target records stay as they are: they serve a checkout that may
+/// return.
+fn prune_workspace_receipts(store: &Path) {
+    let Ok(listing) = std::fs::read_dir(store.join(BUILD_RECEIPTS_DIR).join("checkouts")) else {
+        return;
     };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let mut built: BTreeMap<PathBuf, u64> = BTreeMap::new();
-    // Dates that cannot all be read are not dates: nothing is judged by them.
-    let Ok(records) = walk_files(&store.join(CHECKOUTS_DIR)) else {
-        return None;
-    };
-    for record in records
-        .iter()
-        .filter_map(|entry| read_checkout_record(&entry.path))
-    {
-        let newest = built.entry(record.workspace_root).or_default();
-        *newest = (*newest).max(record.updated_secs);
-    }
-    for path in listing.flatten().map(|entry| entry.path()) {
+    for entry in listing.flatten() {
+        let path = entry.path();
         let named_for_a_workspace = path.extension().is_some_and(|kind| kind == "json")
             && path
                 .file_stem()
@@ -2462,22 +2450,14 @@ fn prune_workspace_receipts(store: &Path) -> Option<HashSet<String>> {
                     stem.len() == workspace_key(Path::new("")).len()
                         && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
                 });
-        if !named_for_a_workspace {
+        // Not a pipe or a link, which reading would follow or wait on.
+        if !named_for_a_workspace || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
-        // A receipt that cannot be read cannot be dated or judged; the
-        // records that would date it stay.
-        let key = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or_default()
-            .to_owned();
         let Ok(bytes) = std::fs::read(&path) else {
-            keep_records.insert(key);
             continue;
         };
         let Some(receipt) = read_build_receipt(&path) else {
-            keep_records.insert(key);
             continue;
         };
         let receipt_age = now.saturating_sub(Duration::from_nanos(receipt.completed_nanos));
@@ -2486,32 +2466,9 @@ fn prune_workspace_receipts(store: &Path) -> Option<HashSet<String>> {
             .ok()
             .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
             .map_or(receipt_age, |modified| now.saturating_sub(modified));
-        let record_age = built
-            .get(&receipt.workspace_root)
-            .map(|updated| now.saturating_sub(Duration::from_secs(*updated)));
-        // The records go in this sweep, so the date of the last build moves
-        // to the receipt file's own modification time, where the next sweep
-        // finds it.
-        if let Some(record_age) = record_age
-            && record_age < file_age
-            && !checkout_is_live_on(store, &receipt.workspace_root)
+        if receipt_age.min(file_age) <= PENDING_EXPORT_GRACE
+            || checkout_is_live_on(store, &receipt.workspace_root)
         {
-            let stamped = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .and_then(|file| file.set_modified(UNIX_EPOCH + now - record_age));
-            // A receipt this process may not touch (another user's, in a
-            // shared cache) cannot carry the date, so its records stay.
-            if stamped.is_err() && record_age <= PENDING_EXPORT_GRACE {
-                keep_records.insert(key);
-            }
-        }
-        let age = [Some(receipt_age), Some(file_age), record_age]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(receipt_age);
-        if age <= PENDING_EXPORT_GRACE || checkout_is_live_on(store, &receipt.workspace_root) {
             continue;
         }
         if std::fs::read(&path).is_ok_and(|again| again == bytes)
@@ -2520,7 +2477,6 @@ fn prune_workspace_receipts(store: &Path) -> Option<HashSet<String>> {
             let _ = remove(&path);
         }
     }
-    Some(keep_records)
 }
 
 fn collect(
@@ -2559,21 +2515,10 @@ fn collect(
     // last sweep stops protecting its artifacts during this one.
     let checkouts = scan_checkouts(store)?;
     // Before the stale records go, which date the last build of each checkout.
-    // `None`: the dates could not be had, so no record is collected yet.
-    let keep_records = if dry_run {
-        Some(HashSet::new())
-    } else {
-        prune_workspace_receipts(store)
-    };
+    if !dry_run {
+        prune_workspace_receipts(store);
+    }
     for path in &checkouts.stale_records {
-        let kept = keep_records.as_ref().is_none_or(|keep| {
-            path.file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| keep.contains(stem))
-        });
-        if kept && !dry_run {
-            continue;
-        }
         if dry_run || matches!(remove(path)?, Removal::Removed) {
             outcome.removed_checkout_records += 1;
         }

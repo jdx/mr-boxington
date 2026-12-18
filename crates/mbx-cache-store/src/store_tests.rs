@@ -174,13 +174,17 @@ fn gc_drops_old_receipts_of_deleted_workspaces_only() {
         }],
     )
     .unwrap();
-    backdate(&rebuilt, 1);
-    record_checkout(&store, &identity, &rebuilt, &rebuilt).unwrap();
+    // Only the date inside is old, as after an identical rebuild, which
+    // touches the file instead of rewriting it.
+    let path = latest_receipt_path(&store, &rebuilt);
+    let mut receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    receipt["completed_nanos"] = 1_000_000_000u64.into();
+    std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
     let stray = store.join("build-receipts/v1/checkouts/notes.json");
     std::fs::copy(latest_receipt_path(&store, &gone), &stray).unwrap();
 
     gc(&store, u64::MAX).unwrap();
-    // The records are gone after the first sweep; the build date is not.
     gc(&store, u64::MAX).unwrap();
 
     assert!(latest_receipt_path(&store, &live).exists());
@@ -191,7 +195,7 @@ fn gc_drops_old_receipts_of_deleted_workspaces_only() {
     );
     assert!(
         latest_receipt_path(&store, &rebuilt).exists(),
-        "a recent build keeps a receipt that was not rewritten"
+        "a receipt touched by a recent identical build stays"
     );
     assert!(
         latest_receipt_path(&store, &gone)
@@ -241,7 +245,9 @@ fn an_identical_receipt_is_left_standing() {
     )
     .unwrap();
     let kept = std::fs::metadata(&path).unwrap();
-    assert_eq!(kept.modified().unwrap(), written.modified().unwrap());
+    // The file is touched so pruning can tell when the checkout last built.
+    assert!(kept.modified().unwrap() >= written.modified().unwrap());
+    assert_eq!(kept.len(), written.len());
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
