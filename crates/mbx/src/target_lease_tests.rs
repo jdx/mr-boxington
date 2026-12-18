@@ -1735,7 +1735,7 @@ fn a_lock_file_opened_but_not_yet_locked_survives_pruning() {
     let lock = view_lock_path(&view_dir(root.path(), workspace));
 
     // A command has opened the file and not locked it yet.
-    let opened = open_gated_lock(&lock).unwrap();
+    let opened = open_gated_lock(&lock, true).unwrap().unwrap();
     prune_unused_locks(root.path());
     assert!(lock.exists(), "a file opened for locking must stay");
     let locked = opened.file.try_lock_shared();
@@ -1752,4 +1752,31 @@ fn a_lock_file_opened_but_not_yet_locked_survives_pruning() {
     let lease = ViewLease::acquire(root.path(), workspace).unwrap();
     assert!(lock.exists());
     drop(lease);
+}
+
+#[test]
+fn a_reservation_does_not_wait_for_a_pruning_sweep() {
+    if !in_own_process(
+        module_path!(),
+        "a_reservation_does_not_wait_for_a_pruning_sweep",
+    ) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let workspace = Path::new("/workspace/busy");
+    let directory = view_dir(root.path(), workspace);
+    std::fs::create_dir_all(views_root(root.path())).unwrap();
+    let gate = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(views_root(root.path()).join(COORDINATION))
+        .unwrap();
+    gate.lock().unwrap();
+
+    assert!(try_reserve_view(&directory).is_none());
+
+    gate.unlock().unwrap();
+    assert!(try_reserve_view(&directory).is_some());
 }

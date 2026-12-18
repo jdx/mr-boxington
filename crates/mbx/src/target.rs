@@ -329,8 +329,9 @@ impl ViewLease {
 
     /// Take a shared lock on the lock file at `path`, waiting for it.
     pub(crate) fn share(path: &Path) -> Result<Self> {
-        let opened =
-            open_gated_lock(path).wrap_err_with(|| format!("could not open {}", path.display()))?;
+        let opened = open_gated_lock(path, true)
+            .wrap_err_with(|| format!("could not open {}", path.display()))?
+            .expect("waited for the gate");
         let locked = opened
             .file
             .lock_shared()
@@ -393,13 +394,17 @@ const COORDINATION: &str = ".coordination";
 /// the lease on it has been taken (or given up on).
 struct OpenedLock {
     file: std::fs::File,
-    gate: std::fs::File,
+    /// Absent when the coordination file could not be had; see
+    /// [`open_gated_lock`].
+    gate: Option<std::fs::File>,
 }
 
 impl OpenedLock {
     /// The lock file, once the caller has locked it or failed to.
     fn finish(self) -> std::fs::File {
-        let _ = self.gate.unlock();
+        if let Some(gate) = &self.gate {
+            let _ = gate.unlock();
+        }
         self.file
     }
 }
@@ -413,32 +418,48 @@ impl OpenedLock {
 ///
 /// Never truncated: the file holds nothing, and on Windows a write to a file
 /// another process has locked fails.
-fn open_gated_lock(path: &Path) -> std::io::Result<OpenedLock> {
+fn open_gated_lock(path: &Path, wait: bool) -> std::io::Result<Option<OpenedLock>> {
     let parent = path.parent();
     if let Some(parent) = parent {
         std::fs::create_dir_all(parent)?;
     }
+    // A root that will not hold the coordination file cannot have unused
+    // locks pruned either, since collection needs the same file, so a lock
+    // opened without it is never unlinked from under its opener.
     let gate = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(parent.unwrap_or(Path::new(".")).join(COORDINATION))?;
-    gate.lock_shared()?;
+        .open(parent.unwrap_or(Path::new(".")).join(COORDINATION))
+        .ok();
+    if let Some(gate) = &gate {
+        if wait {
+            gate.lock_shared()?;
+        } else {
+            match gate.try_lock_shared() {
+                Ok(()) => {}
+                // A sweep is removing lock files. A caller that does not wait
+                // for the view does not wait for that either.
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
+    }
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)?;
-    Ok(OpenedLock { file, gate })
+    Ok(Some(OpenedLock { file, gate }))
 }
 
 /// [`open_gated_lock`] for a caller that does not lock the file: the gate is
 /// let go at once.
 #[cfg(test)]
 fn open_view_lock(path: &Path) -> std::io::Result<std::fs::File> {
-    open_gated_lock(path).map(OpenedLock::finish)
+    open_gated_lock(path, true).map(|opened| opened.expect("waited for").finish())
 }
 
 /// Remove the lock files of managed targets that no longer exist.
@@ -520,8 +541,10 @@ fn try_reserve_view(directory: &Path) -> Option<ViewLease> {
 /// [`try_reserve_view`] for the lease of `directory` kept in the lock file at
 /// `path`.
 pub(crate) fn try_reserve_lock(path: &Path, directory: &Path) -> Option<ViewLease> {
-    let opened = match open_gated_lock(path) {
-        Ok(opened) => opened,
+    let opened = match open_gated_lock(path, false) {
+        Ok(Some(opened)) => opened,
+        // A sweep is pruning lock files; the view is left alone this time.
+        Ok(None) => return None,
         Err(error) => {
             log::warn!(
                 "could not tell whether {} is in use: {error}",
