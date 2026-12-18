@@ -4022,7 +4022,20 @@ fn with_oso_prefix(arguments: &[OsString], cache_links: bool) -> Cow<'_, [OsStri
                 .to_str()
                 .is_some_and(|argument| argument.starts_with("--crate-type="))
     });
-    let native_output = !names_crate_type
+    // A metadata-only check of such a unit links nothing, so it keeps its spelling.
+    let emits_link = arguments.iter().enumerate().all(|(index, argument)| {
+        let kinds = if argument == "--emit" {
+            arguments.get(index + 1).and_then(|kinds| kinds.to_str())
+        } else {
+            argument.to_str().and_then(|a| a.strip_prefix("--emit="))
+        };
+        kinds.is_none_or(|kinds| {
+            kinds
+                .split(',')
+                .any(|emit| emit.split('=').next() == Some("link"))
+        })
+    });
+    let native_output = (!names_crate_type && emits_link)
         || arguments.iter().enumerate().any(|(index, argument)| {
             argument == "--test"
                 || matches!(
