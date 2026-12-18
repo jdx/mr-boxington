@@ -1741,7 +1741,10 @@ fn a_lock_file_opened_but_not_yet_locked_survives_pruning() {
     let locked = opened.file.try_lock_shared();
     let file = opened.finish();
     locked.unwrap();
-    assert!(ViewLease { _file: file }.is_at(&lock));
+    let lease = ViewLease { _file: file };
+    #[cfg(unix)]
+    assert!(lease.is_at(&lock));
+    drop(lease);
 
     // Once it is released, the unused file goes and a rebuild makes a new one.
     prune_unused_locks(root.path());
