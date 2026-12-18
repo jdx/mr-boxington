@@ -90,7 +90,8 @@ impl Check {
             return Check::warn(
                 "restore",
                 format!(
-                    "{layout}: cannot clone, and Windows never hard links restores; every restored byte is copied (put the cache and the target on one Dev Drive to clone)"
+                    "{layout}: cannot clone, and Windows never hard links restores; every restored byte is copied (the clone probe said: {})",
+                    self.detail
                 ),
             );
         }
@@ -203,26 +204,6 @@ async fn check(config: &Config, toolchain: Option<&str>) -> Vec<Check> {
             "cleanup rules that go by when a unit was last used are skipped",
         ));
     }
-    #[test]
-    fn windows_warns_that_restores_copy_when_cloning_fails() {
-        let cache = tempfile::tempdir().unwrap();
-        let target = tempfile::tempdir().unwrap();
-        for hardlink in [true, false] {
-            let result = Check::warn("restore", "cannot clone").and_then_link_on(
-                cache.path(),
-                target.path(),
-                hardlink,
-                true,
-            );
-            assert_eq!(result.severity, Severity::Warn);
-            assert!(result.detail.contains("Windows never hard links"));
-            assert!(result.detail.contains("every restored byte is copied"));
-        }
-        let passed = Check::pass("restore", "cloning is supported");
-        let result = passed.and_then_link_on(cache.path(), target.path(), true, true);
-        assert_eq!(result.severity, Severity::Pass);
-    }
-
     #[cfg(unix)]
     checks.push(session_check());
     checks.push(Check::pass(
@@ -1444,6 +1425,25 @@ mod tests {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn windows_warns_that_restores_copy_when_cloning_fails() {
+        let cache = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        for hardlink in [true, false] {
+            let failed = reflink_check_with(cache.path(), target.path(), |_, _| {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            });
+            let result = failed.and_then_link_on(cache.path(), target.path(), hardlink, true);
+            assert_eq!(result.severity, Severity::Warn);
+            assert!(result.detail.contains("Windows never hard links"));
+            assert!(result.detail.contains("every restored byte is copied"));
+            assert!(result.detail.contains("permission denied"));
+        }
+        let passed = Check::pass("restore", "cloning is supported");
+        let result = passed.and_then_link_on(cache.path(), target.path(), true, true);
+        assert_eq!(result.severity, Severity::Pass);
+    }
 
     #[test]
     fn probe_crosses_from_cache_into_target_and_cleans_up() {
