@@ -245,7 +245,7 @@ Even on a host mbx can describe, a link bypasses when it:
   without one links for the host, and that is the only linker mbx identifies
 
 A `-C linker` override is identified rather than refused when its file name is
-`clang` or `clang++` (on Windows, `link.exe` or `lld-link`). Any other
+`clang` or `clang++` (on Windows, `link.exe`, `lld-link`, or rustc's bundled `rust-lld`). Any other
 `-C linker` bypasses. On Linux and macOS, mbx also models
 `-C link-arg=-fuse-ld=<name>`: it resolves the `ld.<name>` the driver would
 run, or takes an absolute path as given, and puts that linker's path and

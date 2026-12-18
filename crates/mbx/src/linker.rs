@@ -120,6 +120,8 @@ fn file_probes() -> FileProbes {
 pub(crate) fn identity_for(
     override_linker: Option<&Path>,
     fuse_ld: Option<&str>,
+    rustc: &OsStr,
+    sysroot: Option<&Path>,
 ) -> Result<LinkerIdentity> {
     if fuse_ld.is_some() && cfg!(windows) {
         bail!("a `-fuse-ld` selection with a Windows linker is not one mbx can identify");
@@ -133,7 +135,7 @@ pub(crate) fn identity_for(
         let recognized = if cfg!(windows) {
             matches!(
                 name.as_str(),
-                "link" | "link.exe" | "lld-link" | "lld-link.exe"
+                "link" | "link.exe" | "lld-link" | "lld-link.exe" | "rust-lld" | "rust-lld.exe"
             )
         } else {
             matches!(name.as_str(), "clang" | "clang++")
@@ -141,8 +143,19 @@ pub(crate) fn identity_for(
         if !recognized {
             bail!("the selected linker is not one mbx can identify");
         }
-        which::which(linker)
-            .wrap_err_with(|| format!("failed to find linker `{}`", linker.display()))?
+        // rustc puts its own tool directories ahead of PATH for a linker
+        // named without a directory, so the bundled `rust-lld` wins over one
+        // on PATH, and the one recorded must be the one that will run.
+        let bundled = if cfg!(windows) && is_rust_lld(linker) && is_bare_name(linker) {
+            bundled_rust_lld(linker, rustc, sysroot)?
+        } else {
+            None
+        };
+        match bundled {
+            Some(found) => found,
+            None => which::which(linker)
+                .wrap_err_with(|| format!("failed to find linker `{}`", linker.display()))?,
+        }
     } else if cfg!(windows) {
         msvc_tool("link.exe").wrap_err("failed to find the linker `link.exe`")?
     } else {
@@ -514,26 +527,116 @@ fn probe(
     Ok((identity, pins))
 }
 
+/// Whether `linker` names the `rust-lld` that ships with rustc.
+fn is_rust_lld(linker: &Path) -> bool {
+    linker
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("rust-lld"))
+}
+
+/// Whether a linker is named without any directory.
+fn is_bare_name(linker: &Path) -> bool {
+    linker.components().count() == 1
+}
+
+/// Find the `rust-lld` that `rustc` ships, which is not on PATH: rustc adds
+/// its own tool directory to the linker's search path, so a bare `rust-lld`
+/// works for Cargo and has to be found the same way here. Asked of the
+/// compiler that is compiling, never of whichever `rustc` PATH names.
+fn bundled_rust_lld(
+    linker: &Path,
+    rustc: &OsStr,
+    sysroot: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    let rustc = Path::new(rustc);
+    // A question the compiler cannot answer is not the same as a linker it
+    // does not ship: only the second lets PATH be searched, since in the
+    // first the linker rustc runs is unknown and no identity can vouch for it.
+    let report = run(rustc, &["-vV"]).wrap_err("could not ask rustc for its host")?;
+    let host = report
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .ok_or_else(|| eyre::eyre!("rustc did not report its host"))?
+        .trim()
+        .to_owned();
+    let Some(file_name) = linker.file_name() else {
+        return Ok(None);
+    };
+    let mut name = file_name.to_owned();
+    // Windows adds `.exe` to a program named without an extension.
+    if linker.extension().is_none() {
+        name.push(".exe");
+    }
+    let in_sysroot = |sysroot: &Path| -> Option<PathBuf> {
+        // Absolute, because the identity is recorded under this path and a
+        // relative one means a different file in every package directory.
+        let candidate = std::path::absolute(
+            sysroot
+                .join("lib")
+                .join("rustlib")
+                .join(&host)
+                .join("bin")
+                .join(&name),
+        )
+        .ok()?;
+        candidate.is_file().then_some(candidate)
+    };
+    // rustc searches an explicit `--sysroot` first and then its own, so the
+    // compiler's is asked only when the explicit one does not supply it.
+    if let Some(found) = sysroot.and_then(in_sysroot) {
+        return Ok(Some(found));
+    }
+    let default =
+        run(rustc, &["--print", "sysroot"]).wrap_err("could not ask rustc for its sysroot")?;
+    Ok(in_sysroot(Path::new(&default)))
+}
+
 /// Bind a Windows link to the MSVC/LLVM linker, toolset, SDK, and CRT import
 /// libraries selected by the developer environment.
 fn probe_windows(linker: &Path) -> Result<LinkerIdentity> {
-    let is_lld = linker
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.to_ascii_lowercase().starts_with("lld-link"));
-    let linker_report = run_allowing_status(linker, if is_lld { &["--version"] } else { &["/?"] })?;
+    let is_rust_lld = is_rust_lld(linker);
+    let is_lld = is_rust_lld
+        || linker
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.to_ascii_lowercase().starts_with("lld-link"));
+    // The generic `rust-lld` driver refuses `--version` until it is told which
+    // linker to act as.
+    let probe_arguments: &[&str] = if is_rust_lld {
+        &["-flavor", "link", "--version"]
+    } else if is_lld {
+        &["--version"]
+    } else {
+        &["/?"]
+    };
+    // The generic LLD driver must answer successfully: a failure's first
+    // diagnostic line is not a version, and two linkers failing alike would
+    // share an identity.
+    let linker_report = if is_rust_lld {
+        run(linker, probe_arguments)?
+    } else {
+        run_allowing_status(linker, probe_arguments)?
+    };
     if !is_lld && !linker_report.contains("Microsoft (R) Incremental Linker") {
         bail!(
             "{} is not the MSVC linker, so the link cannot be identified",
             linker.display()
         );
     }
-    let linker_version = linker_report
+    let mut linker_version = linker_report
         .lines()
         .find(|line| !line.trim().is_empty())
         .unwrap_or_default()
         .trim()
         .to_owned();
+    // A version line does not tell two builds of `rust-lld` apart, and a
+    // copy can be replaced in place, so its bytes join the identity.
+    if is_rust_lld {
+        let digest = CacheDigest::blake3_file(linker)
+            .wrap_err_with(|| format!("failed to hash the linker {}", linker.display()))?;
+        linker_version = format!("{linker_version}; content={digest:?}");
+    }
     let cl =
         msvc_tool("cl.exe").wrap_err("failed to find `cl.exe` for the MSVC toolchain identity")?;
     let compiler_version = run_allowing_status(&cl, &["/Bv"])?;

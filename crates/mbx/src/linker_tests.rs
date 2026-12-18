@@ -712,7 +712,7 @@ fn relative_linker_searches_key_the_identity_by_working_directory() {
 
     const CHILD: &str = "MBX_TEST_LINKER_DIRECTORY_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        assert!(identity_for(None, None).is_err());
+        assert!(identity_for(None, None, OsStr::new("rustc"), None).is_err());
         return;
     }
     if which::which("cc").is_err() {
@@ -863,4 +863,20 @@ fn absolute_tools_dir() -> PathBuf {
     } else {
         "/vs/VC/Tools/MSVC/14.44.35207"
     })
+}
+
+#[test]
+fn rust_lld_is_recognized_by_its_file_stem() {
+    assert!(is_rust_lld(Path::new("rust-lld.exe")));
+    assert!(is_rust_lld(Path::new("RUST-LLD.EXE")));
+    assert!(is_rust_lld(Path::new("rust-lld")));
+    assert!(!is_rust_lld(Path::new("lld-link.exe")));
+    assert!(!is_rust_lld(Path::new("rust-lld-wrapper.exe")));
+}
+
+#[test]
+fn a_linker_is_bare_only_without_a_directory() {
+    assert!(is_bare_name(Path::new("rust-lld.exe")));
+    assert!(is_bare_name(Path::new("rust-lld")));
+    assert!(!is_bare_name(Path::new("tools/rust-lld.exe")));
 }
