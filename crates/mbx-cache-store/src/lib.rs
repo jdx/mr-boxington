@@ -2419,7 +2419,9 @@ fn gc_with_mode(
 ///
 /// A receipt is not rewritten by a build that changes nothing, so its own
 /// date does not say when the checkout last built. The checkout records do:
-/// every build refreshes them. The newer of the two must be older than
+/// every build refreshes them, and the newest is copied onto the receipt
+/// file's modification time before the records are collected. The newest of
+/// these dates must be older than
 /// [`PENDING_EXPORT_GRACE`], and the receipt is read again and the workspace
 /// judged again just before it is removed. A path that comes back and builds
 /// in the instant between is not protected, and loses only a receipt the next
@@ -2461,10 +2463,31 @@ fn prune_workspace_receipts(store: &Path) {
             continue;
         };
         let receipt_age = now.saturating_sub(Duration::from_nanos(receipt.completed_nanos));
-        let age = built
+        let file_age = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .map_or(receipt_age, |modified| now.saturating_sub(modified));
+        let record_age = built
             .get(&receipt.workspace_root)
-            .map(|updated| now.saturating_sub(Duration::from_secs(*updated)))
-            .map_or(receipt_age, |record_age| record_age.min(receipt_age));
+            .map(|updated| now.saturating_sub(Duration::from_secs(*updated)));
+        // The records go in this sweep, so the date of the last build moves
+        // to the receipt file's own modification time, where the next sweep
+        // finds it.
+        if let Some(record_age) = record_age
+            && record_age < file_age
+            && !checkout_is_live_on(store, &receipt.workspace_root)
+        {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(UNIX_EPOCH + now - record_age));
+        }
+        let age = [Some(receipt_age), Some(file_age), record_age]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(receipt_age);
         if age <= PENDING_EXPORT_GRACE || checkout_is_live_on(store, &receipt.workspace_root) {
             continue;
         }

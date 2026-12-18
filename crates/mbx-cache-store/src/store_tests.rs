@@ -142,6 +142,8 @@ fn gc_drops_old_receipts_of_deleted_workspaces_only() {
         receipt["completed_nanos"] = 1_000_000_000u64.into();
         receipt["version"] = version.into();
         std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let long_ago = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+        crate::filetime_compat::set_file_times(&path, long_ago, long_ago).unwrap();
     };
     backdate(&live, 1);
     backdate(&gone, 1);
@@ -177,6 +179,8 @@ fn gc_drops_old_receipts_of_deleted_workspaces_only() {
     let stray = store.join("build-receipts/v1/checkouts/notes.json");
     std::fs::copy(latest_receipt_path(&store, &gone), &stray).unwrap();
 
+    gc(&store, u64::MAX).unwrap();
+    // The records are gone after the first sweep; the build date is not.
     gc(&store, u64::MAX).unwrap();
 
     assert!(latest_receipt_path(&store, &live).exists());
