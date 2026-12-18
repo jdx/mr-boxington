@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0](https://github.com/jdx/mr-boxington/compare/v2.2.0...v2.3.0) - 2026-12-18
+
+### Added
+
+- *(build-server)* compile queued workspace libraries on another machine ([#1205](https://github.com/jdx/mr-boxington/pull/1205))
+- *(cache)* store the remote cache in an OCI registry ([#1206](https://github.com/jdx/mr-boxington/pull/1206))
+
+### Fixed
+
+- *(doctor)* warn on Windows that restores copy where cloning fails ([#1231](https://github.com/jdx/mr-boxington/pull/1231))
+- *(cache)* treat a harness = false test target as a native link ([#1229](https://github.com/jdx/mr-boxington/pull/1229))
+- *(gc)* remove lock files of deleted managed targets ([#1219](https://github.com/jdx/mr-boxington/pull/1219))
+- *(gc)* remove lookup records and build receipts of deleted workspaces ([#1218](https://github.com/jdx/mr-boxington/pull/1218))
+- *(cache)* cache native links that use rustc's bundled rust-lld on Windows ([#1210](https://github.com/jdx/mr-boxington/pull/1210))
+- *(scheduler)* charge compiles for the cores their codegen keeps busy ([#1204](https://github.com/jdx/mr-boxington/pull/1204))
+- *(cache)* say when a toolchain change is why nothing was looked up ([#1202](https://github.com/jdx/mr-boxington/pull/1202))
+- *(rustdoc)* stop cold mbx doc runs failing on the search index ([#1196](https://github.com/jdx/mr-boxington/pull/1196))
+- *(rustdoc)* key documentation only on what rustdoc reads ([#1192](https://github.com/jdx/mr-boxington/pull/1192))
+- *(cache)* keep shared S3 blobs from expiring early and miss quietly when one is gone ([#1190](https://github.com/jdx/mr-boxington/pull/1190))
+- *(cache)* key build-script environment values by digest ([#1193](https://github.com/jdx/mr-boxington/pull/1193))
+- stop restores in one checkout from recompiling another ([#1191](https://github.com/jdx/mr-boxington/pull/1191))
+
+### Other
+
+- stop a build-server note test failing on slow Windows runners ([#1230](https://github.com/jdx/mr-boxington/pull/1230))
+- *(rustdoc)* stop mbx doc rebuilding the search index once per crate ([#1199](https://github.com/jdx/mr-boxington/pull/1199))
+
+### Security
+
+- *(cache)* keep unshown environment values out of stored incremental state ([#1197](https://github.com/jdx/mr-boxington/pull/1197))
+- *(cache)* keep rustc environment values out of descriptors and dep-info ([#1195](https://github.com/jdx/mr-boxington/pull/1195))
+
 ## [2.2.0](https://github.com/jdx/mr-boxington/compare/v2.1.0...v2.2.0) - 2026-12-16
 
 ### Added

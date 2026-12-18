@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.2](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.25.1...mbx-cache-core-v0.25.2) - 2026-12-18
+
+### Added
+
+- *(cache)* store the remote cache in an OCI registry ([#1206](https://github.com/jdx/mr-boxington/pull/1206))
+
+### Fixed
+
+- *(cache)* back off and keep uploading when an OCI registry answers 429 ([#1207](https://github.com/jdx/mr-boxington/pull/1207))
+- *(cache)* say when a toolchain change is why nothing was looked up ([#1202](https://github.com/jdx/mr-boxington/pull/1202))
+- *(cache)* keep shared S3 blobs from expiring early and miss quietly when one is gone ([#1190](https://github.com/jdx/mr-boxington/pull/1190))
+
 ## [0.25.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.25.0...mbx-cache-core-v0.25.1) - 2026-12-16
 
 ### Fixed

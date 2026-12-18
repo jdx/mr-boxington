@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.2](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.25.1...mbx-cache-rustc-v0.25.2) - 2026-12-18
+
+### Added
+
+- *(cache)* store the remote cache in an OCI registry ([#1206](https://github.com/jdx/mr-boxington/pull/1206))
+
+### Fixed
+
+- *(cache)* treat a harness = false test target as a native link ([#1229](https://github.com/jdx/mr-boxington/pull/1229))
+- *(cache)* cache rustc builds when Cargo terminal hyperlinks are on ([#1217](https://github.com/jdx/mr-boxington/pull/1217))
+- *(cache)* cache native links that use rustc's bundled rust-lld on Windows ([#1210](https://github.com/jdx/mr-boxington/pull/1210))
+
+### Security
+
+- *(cache)* keep rustc environment values out of descriptors and dep-info ([#1195](https://github.com/jdx/mr-boxington/pull/1195))
+
 ## [0.25.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.24.1...mbx-cache-rustc-v0.25.0) - 2026-12-14
 
 ### Added
