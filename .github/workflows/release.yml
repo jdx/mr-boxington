@@ -148,7 +148,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: rustup target add "$TARGET"
 
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         if: matrix.cross
         with:
           tool: cross
@@ -473,7 +473,7 @@ jobs:
           POWERSHELL
           pwsh -NoProfile -NonInteractive -File completion-syntax-check.ps1
           gh release upload "$TAG" mbx.usage.kdl mbx.bash mbx.zsh mbx.fish mbx.powershell --repo "$REPO" --clobber
-      - uses: jdx/packslip@85105b1b987eb6f1e7c90e8a7bb84ac204370749 # v1.11.6
+      - uses: jdx/packslip@512beebdbf8d4ecd2e60b4b4376909abcb49c609 # v1.12.0
         with:
           tag: ${{ inputs.tag }}
           commit: ${{ needs.source.outputs.commit }}
