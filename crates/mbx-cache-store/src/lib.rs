@@ -249,12 +249,16 @@ pub fn record_build_receipt(
         })
     {
         // The receipt stands, but its file dates the last build for pruning.
-        // Best effort: a receipt this process may not touch keeps its date.
-        let _ = std::fs::OpenOptions::new()
+        // One this process may not touch (another user's, in a shared cache)
+        // is written again below instead, which replaces the file.
+        if std::fs::OpenOptions::new()
             .write(true)
             .open(latest_receipt_path(store, workspace_root))
-            .and_then(|file| file.set_modified(SystemTime::now()));
-        return Ok(());
+            .and_then(|file| file.set_modified(SystemTime::now()))
+            .is_ok()
+        {
+            return Ok(());
+        }
     }
     let mut lock = lock_receipts(store, workspace_root)?;
     lock.lock()?;
