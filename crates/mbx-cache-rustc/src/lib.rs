@@ -2585,7 +2585,7 @@ impl Parser<'_> {
             // metadata alone, and reading that as a link would send it looking
             // for a linker identity and refusing flags no linker ever saw.
             && self.emits.iter().any(|emit| emit.kind == "link")
-            && ((self.test && self.crate_types.is_empty())
+            && (self.crate_types.is_empty()
                 || matches!(self.crate_types.as_slice(), [kind] if matches!(kind.as_str(), "bin" | "proc-macro"))
                 || (cfg!(target_os = "linux")
                     && matches!(self.crate_types.as_slice(), [kind] if kind == "cdylib")))
