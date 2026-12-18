@@ -2427,10 +2427,12 @@ fn gc_with_mode(
 /// in the instant between is not protected, and loses only a receipt the next
 /// build there writes again. Names and records of another version are not
 /// touched. Restored-target records stay as they are: they serve a checkout
-/// that may return.
-fn prune_workspace_receipts(store: &Path) {
+/// that may return. Returns the workspaces whose checkout records must not be
+/// collected yet because their build date could not be copied.
+fn prune_workspace_receipts(store: &Path) -> HashSet<PathBuf> {
+    let mut keep_records = HashSet::new();
     let Ok(listing) = std::fs::read_dir(store.join(BUILD_RECEIPTS_DIR).join("checkouts")) else {
-        return;
+        return keep_records;
     };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2478,10 +2480,15 @@ fn prune_workspace_receipts(store: &Path) {
             && record_age < file_age
             && !checkout_is_live_on(store, &receipt.workspace_root)
         {
-            let _ = std::fs::OpenOptions::new()
+            let stamped = std::fs::OpenOptions::new()
                 .write(true)
                 .open(&path)
                 .and_then(|file| file.set_modified(UNIX_EPOCH + now - record_age));
+            // A receipt this process may not touch (another user's, in a
+            // shared cache) cannot carry the date, so its records stay.
+            if stamped.is_err() && record_age <= PENDING_EXPORT_GRACE {
+                keep_records.insert(receipt.workspace_root.clone());
+            }
         }
         let age = [Some(receipt_age), Some(file_age), record_age]
             .into_iter()
@@ -2497,6 +2504,7 @@ fn prune_workspace_receipts(store: &Path) {
             let _ = remove(&path);
         }
     }
+    keep_records
 }
 
 fn collect(
@@ -2535,10 +2543,18 @@ fn collect(
     // last sweep stops protecting its artifacts during this one.
     let checkouts = scan_checkouts(store)?;
     // Before the stale records go, which date the last build of each checkout.
-    if !dry_run {
-        prune_workspace_receipts(store);
-    }
+    let keep_records = if dry_run {
+        HashSet::new()
+    } else {
+        prune_workspace_receipts(store)
+    };
     for path in &checkouts.stale_records {
+        if !keep_records.is_empty()
+            && read_checkout_record(path)
+                .is_some_and(|record| keep_records.contains(&record.workspace_root))
+        {
+            continue;
+        }
         if dry_run || matches!(remove(path)?, Removal::Removed) {
             outcome.removed_checkout_records += 1;
         }
