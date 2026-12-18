@@ -115,7 +115,7 @@ release and checks it against that release's `SHA256SUMS`. If mbx fails to start
 because a Visual C++ runtime DLL is missing, install the runtime Scoop suggests
 with `scoop bucket add extras` followed by
 `scoop install extras/vcredist2022`. Adding a bucket needs Git, so run
-`scoop install git` first if Git is not installed.
+`scoop install --no-update-scoop git` first if Git is not installed.
 
 You can now run `mbx build` in a Rust workspace. To make plain `cargo` commands
 use mbx too, run [`mbx setup`](/setup#standalone-setup).
@@ -271,7 +271,7 @@ Upgrade the same way you installed:
 
 - With mise, update the `mr-boxington` version.
 - With Cargo, rerun `cargo install mbx --locked`.
-- With Scoop, run `scoop update mr-boxington`. To
+- With Scoop, run `scoop update`, then `scoop update mr-boxington`. To
   uninstall, first turn off automatic wrapping as described below, then run
   `scoop uninstall mr-boxington`.
 - With a release archive, rerun your platform's snippet from
