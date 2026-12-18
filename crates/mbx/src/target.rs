@@ -423,15 +423,19 @@ fn open_gated_lock(path: &Path, wait: bool) -> std::io::Result<Option<OpenedLock
     if let Some(parent) = parent {
         std::fs::create_dir_all(parent)?;
     }
-    // A root that will not hold the coordination file cannot have unused
-    // locks pruned either, since collection needs the same file, so a lock
-    // opened without it is never unlinked from under its opener.
+    // A directory this process cannot create the coordination file in is one
+    // it cannot create a lock file in either, so a lock opened without the
+    // gate is one whose directory no other process can have gated for it. An
+    // existing coordination file is used even when it can only be read.
+    let gate_path = parent.unwrap_or(Path::new(".")).join(COORDINATION);
     let gate = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(parent.unwrap_or(Path::new(".")).join(COORDINATION))
+        .open(&gate_path)
+        // One this process may read but not write still takes a lock.
+        .or_else(|_| std::fs::File::open(&gate_path))
         .ok();
     if let Some(gate) = &gate {
         if wait {
