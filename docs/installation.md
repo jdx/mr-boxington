@@ -113,7 +113,8 @@ The Scoop package is maintained in
 not in this repository. It installs the Windows archive from each GitHub
 release and checks it against that release's `SHA256SUMS`. If mbx fails to start
 because a Visual C++ runtime DLL is missing, install the runtime Scoop suggests
-with `scoop install extras/vcredist2022`.
+with `scoop bucket add extras` followed by
+`scoop install extras/vcredist2022`.
 
 You can now run `mbx build` in a Rust workspace. To make plain `cargo` commands
 use mbx too, run [`mbx setup`](/setup#standalone-setup).
