@@ -738,10 +738,12 @@ fn a_note_about_a_server_is_lengthened_but_never_cut_short() {
     assert!(!client::set_hint(&note, Duration::from_millis(500), "busy"));
     assert_eq!(std::fs::read_to_string(&note).unwrap(), slow);
     // The other way round, the longer one replaces the shorter, and is not
-    // news: a note was in force.
+    // news: a note was in force. The shorter one lasts minutes, not the half
+    // second a busy server really gets, so a slow machine cannot let it run
+    // out between the two calls.
     let other = state.path().join("hints").join(server_slug("otherbox"));
-    assert!(client::set_hint(&other, Duration::from_millis(500), "busy"));
-    assert!(!client::set_hint(&other, Duration::from_secs(60), "slow"));
+    assert!(client::set_hint(&other, Duration::from_secs(600), "busy"));
+    assert!(!client::set_hint(&other, Duration::from_secs(3600), "slow"));
     assert!(std::fs::read_to_string(&other).unwrap().ends_with(" slow"));
     // One that has run out is replaced by anything.
     assert!(client::set_hint(
