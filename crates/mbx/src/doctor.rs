@@ -67,10 +67,33 @@ impl Check {
     /// the report says which of the two this location gets, and says plainly
     /// when it gets neither.
     fn and_then_link(self, cache_dir: &Path, target_dir: &Path, hardlink: bool) -> Self {
+        self.and_then_link_on(cache_dir, target_dir, hardlink, cfg!(windows))
+    }
+
+    /// [`Self::and_then_link`] with the platform passed in, so the Windows
+    /// answer can be tested anywhere.
+    ///
+    /// Windows never hard links a restored output, so a successful link probe
+    /// there says nothing about what a restore does: it copies.
+    fn and_then_link_on(
+        self,
+        cache_dir: &Path,
+        target_dir: &Path,
+        hardlink: bool,
+        windows: bool,
+    ) -> Self {
         if self.severity == Severity::Pass {
             return self;
         }
         let layout = format!("{} -> {}", cache_dir.display(), target_dir.display());
+        if windows {
+            return Check::warn(
+                "restore",
+                format!(
+                    "{layout}: cannot clone, and Windows never hard links restores; every restored byte is copied (put the cache and the target on one Dev Drive to clone)"
+                ),
+            );
+        }
         if !hardlink {
             return Check::warn(
                 "restore",
@@ -180,6 +203,26 @@ async fn check(config: &Config, toolchain: Option<&str>) -> Vec<Check> {
             "cleanup rules that go by when a unit was last used are skipped",
         ));
     }
+    #[test]
+    fn windows_warns_that_restores_copy_when_cloning_fails() {
+        let cache = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        for hardlink in [true, false] {
+            let result = Check::warn("restore", "cannot clone").and_then_link_on(
+                cache.path(),
+                target.path(),
+                hardlink,
+                true,
+            );
+            assert_eq!(result.severity, Severity::Warn);
+            assert!(result.detail.contains("Windows never hard links"));
+            assert!(result.detail.contains("every restored byte is copied"));
+        }
+        let passed = Check::pass("restore", "cloning is supported");
+        let result = passed.and_then_link_on(cache.path(), target.path(), true, true);
+        assert_eq!(result.severity, Severity::Pass);
+    }
+
     #[cfg(unix)]
     checks.push(session_check());
     checks.push(Check::pass(
