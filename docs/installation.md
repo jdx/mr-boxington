@@ -271,7 +271,7 @@ Upgrade the same way you installed:
 
 - With mise, update the `mr-boxington` version.
 - With Cargo, rerun `cargo install mbx --locked`.
-- With Scoop, run `scoop update`, then `scoop update mr-boxington`. To
+- With Scoop, run `scoop update mr-boxington`. To
   uninstall, first turn off automatic wrapping as described below, then run
   `scoop uninstall mr-boxington`.
 - With a release archive, rerun your platform's snippet from
