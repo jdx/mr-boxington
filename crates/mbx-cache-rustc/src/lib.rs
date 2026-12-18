@@ -1696,6 +1696,14 @@ impl<'a> Parser<'a> {
         if valid {
             self.parsed.retain(|argument| widths(argument).is_none());
         }
+        // `-Zterminal-urls` only turns diagnostic file paths into terminal
+        // hyperlinks, so it is dropped from the key like the width.
+        self.parsed.retain(|argument| {
+            !matches!(argument, Argument::Plain(value) if matches!(
+                value.as_str(),
+                "-Zterminal-urls=yes" | "-Zterminal-urls=no" | "-Zterminal-urls=auto"
+            ))
+        });
     }
 
     fn parse_long(&mut self, value: &str) -> Result<(), BypassReason> {
@@ -1844,6 +1852,14 @@ impl<'a> Parser<'a> {
                 // Selects a distinct unwind-table encoding. Preserve the
                 // exact value in the action key; reject other spellings.
                 "use-sync-unwind=yes" | "use-sync-unwind=no" => {
+                    self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                    return Ok(());
+                }
+                // Cargo passes this when `CARGO_TERM_HYPERLINKS` or
+                // `term.hyperlinks` is on. It only changes how diagnostics
+                // are rendered; `drop_unobservable_diagnostic_width` removes
+                // it from the key.
+                "terminal-urls=yes" | "terminal-urls=no" | "terminal-urls=auto" => {
                     self.parsed.push(Argument::Plain(format!("-Z{option}")));
                     return Ok(());
                 }

@@ -4301,6 +4301,28 @@ fn diagnostic_width_is_never_keyed() {
 }
 
 #[test]
+fn terminal_urls_are_never_keyed() {
+    let plain = width_action_with(None, &[], &[]);
+    for extra in [
+        &["-Zterminal-urls=yes"][..],
+        &["-Zterminal-urls=no"],
+        &["-Zterminal-urls=auto"],
+        &["-Z", "terminal-urls=yes"],
+        &["-Zunstable-options", "-Zterminal-urls=yes"],
+    ] {
+        let action = width_action_with(None, &[], extra);
+        if extra.contains(&"-Zunstable-options") {
+            assert_eq!(
+                action.digest,
+                width_action_with(None, &[], &["-Zunstable-options"]).digest
+            );
+        } else {
+            assert_eq!(plain.digest, action.digest, "{extra:?}");
+        }
+    }
+}
+
+#[test]
 fn malformed_diagnostic_width_stays_keyed() {
     let piped = width_action_with(None, &[], &[]);
     for extra in [
