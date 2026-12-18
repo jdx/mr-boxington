@@ -1,5 +1,5 @@
 ---
-description: Install mbx with mise, Cargo, Nix, or verified release archives on Linux, macOS, and Windows.
+description: Install mbx with mise, Cargo, Nix, Scoop, or verified release archives on Linux, macOS, and Windows.
 ---
 # Installation
 
@@ -97,6 +97,28 @@ Cargo wrapper first on `PATH`, so plain `cargo build`, `cargo test`, and
 other build commands use mbx automatically. The wrapper lives in
 `libexec/mbx/cargo`, separate from the package's `bin` directory, so adding
 the package alone does not change how Cargo runs.
+
+## Scoop
+
+On Windows x86-64 and ARM64, install mbx from the `main` bucket of
+[Scoop](https://scoop.sh):
+
+```powershell
+scoop install mr-boxington
+mbx --version
+```
+
+The Scoop package is maintained in
+[ScoopInstaller/Main](https://github.com/ScoopInstaller/Main/blob/master/bucket/mr-boxington.json),
+not in this repository. It installs the Windows archive from each GitHub
+release and checks it against that release's `SHA256SUMS`. If mbx fails to start
+because a Visual C++ runtime DLL is missing, install the runtime Scoop suggests
+with `scoop bucket add extras` followed by
+`scoop install extras/vcredist2022`. Adding a bucket needs Git, so run
+`scoop install --no-update-scoop git` first if Git is not installed.
+
+You can now run `mbx build` in a Rust workspace. To make plain `cargo` commands
+use mbx too, run [`mbx setup`](/setup#standalone-setup).
 
 ## Release archives
 
@@ -249,6 +271,9 @@ Upgrade the same way you installed:
 
 - With mise, update the `mr-boxington` version.
 - With Cargo, rerun `cargo install mbx --locked`.
+- With Scoop, run `scoop update`, then `scoop update mr-boxington`. To
+  uninstall, first turn off automatic wrapping as described below, then run
+  `scoop uninstall mr-boxington`.
 - With a release archive, rerun your platform's snippet from
   [Release archives](#release-archives). It verifies the new archive and
   extracts it over the old binary.
