@@ -1818,7 +1818,25 @@ fn resolves_to_git_metadata(path: &Path) -> bool {
         path.components()
             .any(|component| component.as_os_str() == ".git")
     };
-    has_dot_git(path) && std::fs::canonicalize(path).is_ok_and(|real| has_dot_git(&real))
+    has_dot_git(path)
+        && std::fs::canonicalize(path).is_ok_and(|real| has_dot_git(&real))
+        && !symlink_from_dot_git(path)
+}
+
+/// Whether the `.git` component or any component below it is a symlink, so a
+/// link in the middle of a watched path cannot lead out of git metadata.
+fn symlink_from_dot_git(path: &Path) -> bool {
+    let mut prefix = PathBuf::new();
+    let mut inside = false;
+    for component in path.components() {
+        prefix.push(component);
+        inside = inside || component.as_os_str() == ".git";
+        if inside && std::fs::symlink_metadata(&prefix).is_ok_and(|metadata| metadata.is_symlink())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a rustc invocation can run no proc macro, so nothing it executes
@@ -4557,6 +4575,29 @@ mod tests {
             std::fs::write(
                 out_dir.parent().unwrap().join("output"),
                 "cargo:rerun-if-changed=fixtures/repo/HEAD\n",
+            )
+            .unwrap();
+            CompilationInputs::read(&out_dir, package.path(), true)
+                .unwrap()
+                .input
+                .digest
+        };
+        assert_ne!(key("one"), key("two"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_in_the_middle_of_a_watched_git_path_keeps_its_referent_keyed() {
+        let key = |data: &str| {
+            let (package, _) = git_checkout("", "r", "", true);
+            let other = package.path().join(".git/other");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("HEAD"), data).unwrap();
+            std::os::unix::fs::symlink("../other", package.path().join(".git/logs/link")).unwrap();
+            let out_dir = package.path().join("target/debug/build/fixture/out");
+            std::fs::write(
+                out_dir.parent().unwrap().join("output"),
+                "cargo:rerun-if-changed=.git/logs/link/HEAD\n",
             )
             .unwrap();
             CompilationInputs::read(&out_dir, package.path(), true)
