@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.0](https://github.com/jdx/mr-boxington/compare/v2.4.0...v2.5.0) - 2026-12-19
+
+### Added
+
+- *(incremental)* keep state for opt-level 1 compiles on rustc 1.100 ([#1253](https://github.com/jdx/mr-boxington/pull/1253))
+
+### Other
+
+- run lint and tests in parallel jobs and shard the slowest tests ([#1249](https://github.com/jdx/mr-boxington/pull/1249))
+
 ## [2.4.0](https://github.com/jdx/mr-boxington/compare/v2.3.0...v2.4.0) - 2026-12-19
 
 ### Added
