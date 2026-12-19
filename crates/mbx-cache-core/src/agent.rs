@@ -481,6 +481,7 @@ pub struct CacheAgent {
     /// Digests of files shims hashed or wrote this session, keyed by scope and
     /// path, each entry standing while its recorded identity matches the disk.
     file_digests: Arc<Mutex<BTreeMap<(FileDigestScope, PathBuf), RecordedFileDigest>>>,
+    file_digests_recorded: Arc<AtomicBool>,
     /// Per-identity flights that make concurrent cold lookups share one read.
     file_digest_locks: Arc<Mutex<FileDigestFlights>>,
     file_digest_permits: Arc<tokio::sync::Semaphore>,
@@ -1130,6 +1131,7 @@ impl CacheAgent {
             progress_busy: Arc::default(),
             space_refusal_reported: Arc::default(),
             file_digests: Arc::new(Mutex::new(BTreeMap::new())),
+            file_digests_recorded: Arc::default(),
             file_digest_locks: Arc::new(Mutex::new(BTreeMap::new())),
             file_digest_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FILE_DIGESTS)),
             blob_verification_permits: Arc::new(tokio::sync::Semaphore::new(
@@ -3658,6 +3660,7 @@ impl CacheAgent {
                 break;
             }
             ledger.insert((scope, entry.file.path.clone()), entry);
+            self.file_digests_recorded.store(true, Ordering::Relaxed);
         }
         Ok(AgentResponse::FileDigestsRecorded)
     }
@@ -3701,6 +3704,12 @@ impl CacheAgent {
             }
         }
         seeded
+    }
+
+    /// Whether this session recorded any file digests beyond the initial seed,
+    /// including replacements of existing records.
+    pub fn has_recorded_file_digests(&self) -> bool {
+        self.file_digests_recorded.load(Ordering::Relaxed)
     }
 
     /// Everything the file-digest ledger holds, for a later session to start

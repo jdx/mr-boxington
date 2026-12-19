@@ -8632,6 +8632,28 @@ async fn file_digest_records_are_validated() {
     );
 }
 
+#[test]
+fn file_digest_ledger_needs_saving_only_after_recording() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent = CacheAgent::new(directory.path(), "test-version");
+    let scope = FileDigestScope::Content;
+    let record = |len| RecordedFileDigest {
+        file: ledger_identity("work/libdep.rlib", len, 21),
+        digest: ledger_digest(len),
+    };
+    assert!(!agent.has_recorded_file_digests());
+    assert_eq!(agent.seed_file_digests(vec![(scope, record(7))]), 1);
+    agent.record_file_digests(scope, vec![]).unwrap();
+    assert!(!agent.has_recorded_file_digests());
+
+    agent
+        .clone()
+        .record_file_digests(scope, vec![record(8)])
+        .unwrap();
+    assert!(agent.has_recorded_file_digests());
+    assert_eq!(agent.file_digests(), vec![(scope, record(8))]);
+}
+
 /// A seeded ledger answers like one this session filled, drops what it cannot
 /// vouch for, and never overrides what this session recorded itself.
 #[test]
@@ -8690,6 +8712,7 @@ fn seeded_file_digests_answer_lookups_and_yield_to_this_sessions_records() {
         (FileDigestScope::Content, relative),
     ]);
     assert_eq!(seeded, 1, "only the cc entry was new and valid");
+    assert!(agent.has_recorded_file_digests());
 
     let AgentResponse::FileDigests { digests } = agent
         .find_file_digests(FileDigestScope::Content, vec![identity.clone()])

@@ -442,6 +442,36 @@ async fn a_wrapper_the_session_runs_inside_does_not_defer_the_build() {
 }
 
 #[tokio::test]
+async fn idle_session_leaves_a_concurrent_digest_ledger_write_untouched() {
+    let cache = tempfile::tempdir().unwrap();
+    let session_dir = tempfile::tempdir().unwrap();
+    let session = CacheSession::start(session_dir.path(), &test_config(cache.path()))
+        .await
+        .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut values = BTreeMap::new();
+    session
+        .begin(
+            workspace.path(),
+            &workspace.path().join("target"),
+            &["check".to_string()],
+            &mut values,
+        )
+        .await;
+    let root = Path::new(&values[INCREMENTAL_ROOT_ENV]);
+    crate::digest_ledger::save(root, Vec::new(), None).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(crate::digest_ledger::path(root))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let stamp = crate::digest_ledger::stamp(root).unwrap();
+    session.finish().await.unwrap();
+    assert_eq!(crate::digest_ledger::stamp(root), Some(stamp));
+}
+
+#[tokio::test]
 async fn failed_incremental_recording_replaces_an_inherited_root() {
     let cache = tempfile::tempdir().unwrap();
     // A file where the checkout-state directory belongs makes `touch` fail.

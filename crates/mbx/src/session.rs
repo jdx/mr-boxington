@@ -1052,7 +1052,9 @@ impl CacheSession {
         // Saved after the shims are done and before the summary, so the next
         // session in this checkout starts from everything this one hashed.
         // Best-effort like the ledger itself.
-        if let Some(ledger_dir) = self.ledger_dir.lock().unwrap().take() {
+        if let Some(ledger_dir) = self.ledger_dir.lock().unwrap().take()
+            && self.agent.has_recorded_file_digests()
+        {
             let stamp = self.ledger_stamp.lock().unwrap().take();
             match crate::digest_ledger::save(&ledger_dir, self.agent.file_digests(), stamp) {
                 Ok(count) => debug!("file-digest ledger saved with {count} entries"),
