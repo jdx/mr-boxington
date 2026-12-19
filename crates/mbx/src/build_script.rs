@@ -585,8 +585,18 @@ fn begin_archive_dates() -> bool {
     }
     let earlier = crate::ar::has_rewritten_archive(Path::new(&out_dir));
     if crate::ar::mark_pending(Path::new(&out_dir)).is_err() {
-        // Without a record of what is pending, nothing vouches for the run.
-        crate::ar::remove_record(Path::new(&out_dir));
+        // A record that names rewritten archives is history to keep, as it
+        // stands; any other would only vouch for a run that is starting.
+        let keeps_history = matches!(
+            crate::ar::read_record(Path::new(&out_dir)),
+            Some((
+                crate::ar::DateState::Rewritten | crate::ar::DateState::Pending,
+                _
+            ))
+        );
+        if !keeps_history {
+            crate::ar::remove_record(Path::new(&out_dir));
+        }
     }
     earlier
 }
@@ -611,13 +621,20 @@ fn settle_archive_dates(out_dir: &Path, earlier_rewritten: bool) -> bool {
             }
             Err(error) => {
                 // Some archives may already be rewritten: the record stays
-                // pending, naming every archive, so a later run knows.
-                let names: Vec<String> = crate::ar::archives_in(out_dir)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|archive| crate::ar::relative_name(out_dir, archive))
-                    .collect();
-                let _ = crate::ar::write_record(out_dir, crate::ar::DateState::Pending, &names);
+                // pending, naming every archive it knew and every one found,
+                // so a later run knows. If they cannot be listed, the record
+                // as `begin_archive_dates` left it is not overwritten.
+                if let Ok(found) = crate::ar::archives_in(out_dir) {
+                    let mut names: std::collections::BTreeSet<String> = found
+                        .iter()
+                        .map(|archive| crate::ar::relative_name(out_dir, archive))
+                        .collect();
+                    if let Some((_, earlier)) = crate::ar::read_record(out_dir) {
+                        names.extend(earlier);
+                    }
+                    let names: Vec<String> = names.into_iter().collect();
+                    let _ = crate::ar::write_record(out_dir, crate::ar::DateState::Pending, &names);
+                }
                 session::report_shim_warning(&format!(
                     "archive member dates were not rewritten, so the build-script result is not cached: {error}"
                 ));
