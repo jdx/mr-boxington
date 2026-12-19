@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.2](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.25.1...mbx-cache-cc-v0.25.2) - 2026-12-18
+
+### Added
+
+- *(cache)* store the remote cache in an OCI registry ([#1206](https://github.com/jdx/mr-boxington/pull/1206))
+
 ## [0.25.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.25.0...mbx-cache-cc-v0.25.1) - 2026-12-16
 
 ### Other
