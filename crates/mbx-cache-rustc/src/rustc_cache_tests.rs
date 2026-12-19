@@ -3524,26 +3524,37 @@ fn linked_proc_macro_uses_the_native_link_tier() {
     .unwrap();
 
     assert!(invocation.links_natively());
+    let mut expected = vec![
+        absolute(&[
+            "workspace",
+            "target",
+            "debug",
+            "deps",
+            &format!(
+                "{}widget{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            ),
+        ]),
+        absolute(&["workspace", "target", "debug", "deps", "libwidget.rmeta"]),
+    ];
+    // rustc's MSVC linker always writes a PDB beside the library.
+    if cfg!(target_env = "msvc") {
+        expected.push(absolute(&[
+            "workspace",
+            "target",
+            "debug",
+            "deps",
+            "widget.pdb",
+        ]));
+    }
     assert_eq!(
         invocation.outputs(&absolute(&["workspace"])).unwrap().files,
-        [
-            absolute(&[
-                "workspace",
-                "target",
-                "debug",
-                "deps",
-                &format!(
-                    "{}widget{}",
-                    std::env::consts::DLL_PREFIX,
-                    std::env::consts::DLL_SUFFIX
-                ),
-            ]),
-            absolute(&["workspace", "target", "debug", "deps", "libwidget.rmeta"]),
-        ]
-        .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>()
+        expected
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
     );
 }
 
