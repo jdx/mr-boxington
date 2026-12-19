@@ -407,9 +407,14 @@ fn msvc_maps_the_shared_workspace_root_after_out_dir() {
     let portable = Portable::from_values(&mappings, CcCompilerFamily::Msvc, values);
     let flags = map_flags(&portable);
     assert_eq!(flags.len(), 2, "{flags:?}");
-    assert!(flags.iter().all(|flag| flag.starts_with("/pathmap:")));
-    assert!(flags[0].contains("out"), "{flags:?}");
-    assert!(!flags[1].contains("out"), "{flags:?}");
+    assert!(
+        flags[0].starts_with(&format!("/pathmap:{out}=")),
+        "{flags:?}"
+    );
+    assert!(
+        flags[1].starts_with(&format!("/pathmap:{root}=")),
+        "{flags:?}"
+    );
 }
 
 /// GCC and Clang apply the last matching map, so the root goes first.
@@ -424,13 +429,10 @@ fn gcc_and_clang_map_the_shared_workspace_root_before_more_specific_directories(
         assert_eq!(values, [root.clone(), out.clone()]);
         let flags = map_flags(&Portable::from_values(&mappings, family, values));
         assert_eq!(flags.len(), 2, "{flags:?}");
-        assert!(
-            flags
-                .iter()
-                .all(|flag| flag.starts_with("-fdebug-prefix-map="))
-        );
-        assert!(!flags[0].contains("out"), "{flags:?}");
-        assert!(flags[1].contains("out"), "{flags:?}");
+        let root_flag = format!("-fdebug-prefix-map={root}=");
+        let out_flag = format!("-fdebug-prefix-map={out}=");
+        assert!(flags[0].starts_with(&root_flag), "{flags:?}");
+        assert!(flags[1].starts_with(&out_flag), "{flags:?}");
     }
 }
 
