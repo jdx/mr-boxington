@@ -2297,9 +2297,24 @@ fn bypassed_library_incremental_gate_keeps_safe_and_rejects_optimized_invocation
     assert!(!bypassed_library_incremental_is_enabled(
         false, &arguments, true, false
     ));
-    // A compiler that builds each session from scratch lifts the refusal.
-    assert!(bypassed_library_incremental_is_enabled(
+    // `-Copt-level=3` keeps the refusal even on a compiler that builds each
+    // session from scratch; opt-level 1 does not.
+    assert!(!bypassed_library_incremental_is_enabled(
         true, &arguments, true, false
+    ));
+    let development = [
+        "--crate-type=staticlib",
+        "--crate-name=library",
+        "-Copt-level=1",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect::<Vec<_>>();
+    assert!(bypassed_library_incremental_is_enabled(
+        true,
+        &development,
+        true,
+        false
     ));
 
     let safe = [
@@ -2986,6 +3001,12 @@ fn fresh_incremental_sessions_lift_the_local_thinlto_guard() {
         .collect();
     assert!(!mbx_incremental_is_safe(&optimized, false));
     assert!(mbx_incremental_is_safe(&optimized, true));
+    // Higher levels are release-like and keep the refusal on every compiler.
+    for level in ["2", "3", "s", "z"] {
+        let arguments = vec![OsString::from(format!("-Copt-level={level}"))];
+        assert!(!mbx_incremental_is_safe(&arguments, true), "{level}");
+    }
+    assert!(!mbx_incremental_is_safe(&[OsString::from("-O")], true));
     // Explicit and linker-plugin LTO stay refused whatever the compiler.
     for flag in ["-Clto=thin", "-Clto", "-Clinker-plugin-lto"] {
         let arguments = vec![OsString::from("-Copt-level=1"), OsString::from(flag)];

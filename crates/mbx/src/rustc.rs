@@ -2455,7 +2455,8 @@ fn private_incremental_flag(directory: &Path) -> OsString {
 /// `-C lto=n|no|off|false` and `codegen-units=1` avoid this mode.
 /// `fresh_sessions` says the compiler builds each session directory from
 /// scratch (see [`release_builds_sessions_from_scratch`]), which removes the
-/// restriction.
+/// restriction at opt-level 1, the level of a development profile. Higher
+/// levels keep it.
 ///
 /// Linker-plugin LTO is refused too: rustc then writes LLVM bitcode for the
 /// linker to optimize, a mode never tested with private state.
@@ -2559,7 +2560,10 @@ fn mbx_incremental_unsafe_reason(
     }
     let optimized = opt_level.as_deref().is_some_and(|level| level != "0");
     let multiple_codegen_units = codegen_units.as_deref() != Some("1");
-    (!fresh_sessions && optimized && lto.is_none() && multiple_codegen_units)
+    // Only opt-level 1 is lifted: a higher level is a release-like build, which
+    // keeps its results shared rather than private.
+    let lifted = fresh_sessions && opt_level.as_deref() == Some("1");
+    (!lifted && optimized && lto.is_none() && multiple_codegen_units)
         .then_some("optimized compile with local ThinLTO")
 }
 

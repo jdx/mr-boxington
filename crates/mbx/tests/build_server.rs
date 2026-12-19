@@ -154,9 +154,6 @@ fn a_workspace_library_compiles_on_a_build_server_and_the_build_uses_its_output(
     // Release, because a local development build compiles a workspace crate
     // with incremental state, and incremental compilations stay local.
     let build = mbx(&root, &workspace, &server)
-        // rustc 1.100 and later keep private state even for a release build,
-        // and a compilation with private state stays local.
-        .env("MBX_LEARNED_INCREMENTAL", "0")
         .args(["build", "--release"])
         .output()
         .unwrap();
@@ -202,9 +199,6 @@ fn a_linked_dependency_source_is_sent_to_the_build_server() {
     .unwrap();
     let server = server_command(&root);
     let build = mbx(&root, &application, &server)
-        // rustc 1.100 and later keep private state even for a release build,
-        // and a compilation with private state stays local.
-        .env("MBX_LEARNED_INCREMENTAL", "0")
         .args(["build", "--release"])
         .output()
         .unwrap();
@@ -252,9 +246,6 @@ fn a_link_to_a_credential_file_is_not_stored_on_the_build_server() {
     .unwrap();
     let server = server_command(&root);
     let build = mbx(&root, &application, &server)
-        // rustc 1.100 and later keep private state even for a release build,
-        // and a compilation with private state stays local.
-        .env("MBX_LEARNED_INCREMENTAL", "0")
         .args(["build", "--release"])
         .output()
         .unwrap();
@@ -286,9 +277,6 @@ fn a_workspace_credential_file_is_not_stored_on_the_build_server() {
     std::fs::write(workspace.join(".env"), "BUILD_SERVER_SECRET=do-not-send\n").unwrap();
     let server = server_command(&root);
     let build = mbx(&root, &workspace, &server)
-        // rustc 1.100 and later keep private state even for a release build,
-        // and a compilation with private state stays local.
-        .env("MBX_LEARNED_INCREMENTAL", "0")
         .args(["build", "--release"])
         .output()
         .unwrap();
@@ -327,9 +315,6 @@ fn a_workspace_link_that_does_not_resolve_keeps_the_library_here() {
     std::os::unix::fs::symlink("missing-target", workspace.join("dangling")).unwrap();
     let server = server_command(&root);
     let build = mbx(&root, &workspace, &server)
-        // rustc 1.100 and later keep private state even for a release build,
-        // and a compilation with private state stays local.
-        .env("MBX_LEARNED_INCREMENTAL", "0")
         .args(["build", "--release"])
         .output()
         .unwrap();
@@ -412,9 +397,6 @@ fn a_workspace_library_that_depends_on_a_path_outside_the_workspace_compiles_her
     .unwrap();
     let server = server_command(&root);
     let build = mbx(&root, &workspace, &server)
-        // rustc 1.100 and later keep private state even for a release build,
-        // and a compilation with private state stays local.
-        .env("MBX_LEARNED_INCREMENTAL", "0")
         .args(["build", "--release"])
         .output()
         .unwrap();
@@ -457,9 +439,6 @@ fn a_dependency_compiles_on_a_build_server_and_the_build_uses_its_output() {
     // Release, because a path dependency is compiled incrementally in the
     // development profile and incremental compilations stay local.
     let build = mbx(&root, &application, &server)
-        // rustc 1.100 and later keep private state even for a release build,
-        // and a compilation with private state stays local.
-        .env("MBX_LEARNED_INCREMENTAL", "0")
         .args(["build", "--release"])
         .output()
         .unwrap();
@@ -502,9 +481,6 @@ fn a_server_that_cannot_be_reached_is_reported_once_and_the_build_succeeds() {
     let root = root.path().canonicalize().unwrap();
     let application = fixture(&root);
     let build = mbx(&root, &application, "exit 7")
-        // rustc 1.100 and later keep private state even for a release build,
-        // and a compilation with private state stays local.
-        .env("MBX_LEARNED_INCREMENTAL", "0")
         .args(["build", "--release"])
         .output()
         .unwrap();
@@ -540,9 +516,6 @@ fn a_server_that_fails_after_accepting_leaves_the_compilation_to_this_machine() 
     std::fs::write(root.join("server-cache/build-server/inputs"), "").unwrap();
     let server = server_command(&root);
     let build = mbx(&root, &application, &server)
-        // rustc 1.100 and later keep private state even for a release build,
-        // and a compilation with private state stays local.
-        .env("MBX_LEARNED_INCREMENTAL", "0")
         .args(["build", "--release"])
         .output()
         .unwrap();
@@ -582,9 +555,6 @@ fn a_crate_that_reads_a_variable_the_server_is_not_given_compiles_here() {
     // The name looks like a credential, so it is not sent.
     let build = mbx(&root, &application, &server)
         .env("SERVED_API_TOKEN", "kept")
-        // rustc 1.100 and later keep private state even for a release build,
-        // and a compilation with private state stays local.
-        .env("MBX_LEARNED_INCREMENTAL", "0")
         .args(["build", "--release"])
         .output()
         .unwrap();
@@ -728,9 +698,6 @@ fn a_server_that_never_answers_is_given_up_on_and_the_build_succeeds() {
     let silent = "sleep 45; true";
     let started = std::time::Instant::now();
     let build = mbx(&root, &application, silent)
-        // rustc 1.100 and later keep private state even for a release build,
-        // and a compilation with private state stays local.
-        .env("MBX_LEARNED_INCREMENTAL", "0")
         .args(["build", "--release"])
         .output()
         .unwrap();
@@ -768,9 +735,6 @@ fn a_server_that_answers_slowly_is_used_once_and_then_left_alone() {
     let server = server_command(&root);
     // A server with so much to do that it takes four seconds to answer.
     let build = mbx(&root, &application, &format!("sleep 4; {server}"))
-        // rustc 1.100 and later keep private state even for a release build,
-        // and a compilation with private state stays local.
-        .env("MBX_LEARNED_INCREMENTAL", "0")
         .args(["build", "--release"])
         .output()
         .unwrap();
@@ -794,9 +758,6 @@ fn a_server_that_answers_slowly_is_used_once_and_then_left_alone() {
     // the next compilation does not pay for finding out again.
     let again = mbx(&root, &application, &server)
         .env("RUSTFLAGS", "--cfg again")
-        // rustc 1.100 and later keep private state even for a release build,
-        // and a compilation with private state stays local.
-        .env("MBX_LEARNED_INCREMENTAL", "0")
         .args(["build", "--release"])
         .output()
         .unwrap();
@@ -857,9 +818,6 @@ fn a_compilation_offered_first_waits_for_the_ssh_connection_being_opened() {
         .env_remove("MBX_BUILD_SERVER_COMMAND")
         // Run by `sh`, not as a program, so it need not be executable.
         .env("MBX_BUILD_SERVER_SSH", format!("sh {}", stand_in.display()))
-        // rustc 1.100 and later keep private state even for a release build,
-        // and a compilation with private state stays local.
-        .env("MBX_LEARNED_INCREMENTAL", "0")
         .args(["build", "--release"])
         .output()
         .unwrap();

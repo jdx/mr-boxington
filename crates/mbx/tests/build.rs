@@ -2217,8 +2217,8 @@ fn incremental_checkouts(cache: &Path) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
-/// Whether the `rustc` on PATH is 1.100 stable or beta, or newer: the first
-/// to build each incremental session from scratch.
+/// Whether the compiler Cargo would pick for the fixtures is 1.100 stable or
+/// beta, or newer: the first to build each incremental session from scratch.
 fn host_rustc_builds_sessions_from_scratch() -> bool {
     // Cargo's order: `RUSTC`, then `CARGO_BUILD_RUSTC`, then `rustc`.
     // A toolchain's Cargo comes with its own rustc, which mbx then selects,
@@ -2706,8 +2706,8 @@ fn a_changed_build_script_environment_value_counts_as_an_edit() {
 
 #[test]
 fn learned_incremental_skips_local_thin_lto_and_keeps_safe_profiles() {
-    // rustc 1.100 builds each session from scratch, so local ThinLTO is no
-    // longer a reason to refuse state.
+    // rustc 1.100 builds each session from scratch, which lifts the refusal at
+    // opt-level 1 only.
     let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     let store = tempfile::tempdir().unwrap();
     let reports = tempfile::tempdir().unwrap();
@@ -2781,9 +2781,7 @@ fn learned_incremental_skips_local_thin_lto_and_keeps_safe_profiles() {
         &["build", "--profile", "measure", "--offline"],
         &[("MBX_LEARNED_INCREMENTAL", "1")],
     );
-    if !fresh_sessions {
-        assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
-    }
+    assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
 }
 
 #[test]
@@ -2804,9 +2802,7 @@ fn eager_incremental_skips_optimized_compiles() {
         &reports.path().join("eager-optimized.json"),
         &[("MBX_EAGER_INCREMENTAL", "1")],
     );
-    if !host_rustc_builds_sessions_from_scratch() {
-        assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
-    }
+    assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
 }
 
 #[test]
@@ -2814,10 +2810,10 @@ fn response_file_profiles_follow_incremental_safety_gates() {
     let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     for (mode, level, expected) in [
         ("MBX_LEARNED_INCREMENTAL", "0", true),
-        ("MBX_LEARNED_INCREMENTAL", "1", false),
+        ("MBX_LEARNED_INCREMENTAL", "1", fresh_sessions),
         ("MBX_LEARNED_INCREMENTAL", "3", false),
         ("MBX_EAGER_INCREMENTAL", "0", true),
-        ("MBX_EAGER_INCREMENTAL", "1", false),
+        ("MBX_EAGER_INCREMENTAL", "1", fresh_sessions),
         ("MBX_EAGER_INCREMENTAL", "3", false),
     ] {
         let store = tempfile::tempdir().unwrap();
@@ -2848,7 +2844,7 @@ fn response_file_profiles_follow_incremental_safety_gates() {
         );
         assert_eq!(
             compiled_incrementally(&stats) > 0,
-            expected || fresh_sessions,
+            expected,
             "{mode} opt{level}: {stats}\n{stderr}"
         );
     }
@@ -6323,13 +6319,7 @@ fn environment_values_are_kept_out_of_descriptors_and_dep_info() {
             store.path(),
             &reports.path().join(report),
             &["build", "--release", "--offline"],
-            &[
-                ("MBX_TEST_SECRET", value),
-                ("MBX_SHARED_INCREMENTAL", "0"),
-                // A release build keeps private state on rustc 1.100 and
-                // later, which would bypass the cache this test reads.
-                ("MBX_LEARNED_INCREMENTAL", "0"),
-            ],
+            &[("MBX_TEST_SECRET", value), ("MBX_SHARED_INCREMENTAL", "0")],
         )
         .0
     };

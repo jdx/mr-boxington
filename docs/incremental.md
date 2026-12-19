@@ -31,18 +31,20 @@ compilation as `incremental`. A crate outside the workspace, such as a path
 dependency in another directory, keeps no state until three consecutive misses
 with changed sources.
 
-mbx does not add incremental state to compiles that use LTO. With rustc older
-than 1.100 it also adds none to compiles optimized at any opt-level above 0
-(1, 2, 3, `s`, or `z`). Above opt-level 0, rustc runs local ThinLTO across a
-crate's codegen units, and before 1.100 it rewrote files of the previous,
-finished incremental session in place. A build interrupted partway could leave
-state whose rlibs do not link. Cargo compiles opt-level 1 dev profiles
-incrementally itself; mbx does not add to that. With those older compilers, in
-a Cargo profile, `lto = "off"` or `codegen-units = 1` turns local ThinLTO off,
-so those compiles stay eligible at any opt-level. `lto = false`, Cargo's
-default, does not turn it off. rustc 1.100 and later builds each session from
-scratch and no longer rewrites the previous one, so optimized compiles are
-eligible there whatever the profile says about local ThinLTO.
+mbx does not add incremental state to compiles that use LTO, or to compiles
+optimized at any opt-level above 0 (1, 2, 3, `s`, or `z`). Above opt-level 0,
+rustc runs local ThinLTO across a crate's codegen units, and before 1.100 it
+rewrote files of the previous, finished incremental session in place. A build
+interrupted partway could leave state whose rlibs do not link. In a Cargo
+profile, `lto = "off"` or `codegen-units = 1` turns local ThinLTO off, so those
+compiles stay eligible at any opt-level. `lto = false`, Cargo's default, does
+not turn it off.
+
+rustc 1.100 and later builds each session from scratch and no longer rewrites
+the previous one. There mbx also adds state at opt-level 1, the level of a
+typical development profile, whatever the profile says about local ThinLTO.
+Opt-levels 2, 3, `s` and `z` keep the limit on every compiler, so release
+builds keep sharing their results instead of keeping private state.
 
 The trigger is a source change, or a changed value of an environment variable
 the crate reads with `env!` or `option_env!`, such as one its build script sets
@@ -344,10 +346,10 @@ Restored state helps only where rustc would have reused it locally:
 - Only compiles that keep state carry any: those the
   [optimization and LTO limits](#learned-incremental-reuse) leave eligible.
   mbx keeps no state for a compile that asks for LTO in any form other than
-  `lto = "off"`, including linker-plugin LTO (`-C linker-plugin-lto`). With
-  rustc older than 1.100 it also keeps none for an optimized compile that would
-  run local ThinLTO, which is any opt-level above 0 unless `lto = "off"` or
-  `codegen-units = 1` is set.
+  `lto = "off"`, including linker-plugin LTO (`-C linker-plugin-lto`). It also
+  keeps none for an optimized compile that would run local ThinLTO, which is
+  any opt-level above 0 unless `lto = "off"` or `codegen-units = 1` is set. The
+  exception is opt-level 1 on rustc 1.100 and later.
 - rustc tracks the files a crate reads through `include_bytes!`,
   `include_str!`, and its modules, but not files an assembler directive such as
   `.incbin` or `.include` inside `global_asm!` or `asm!` reads. When such a

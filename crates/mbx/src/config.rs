@@ -272,12 +272,12 @@ pub(crate) struct RawConfig {
     /// consecutive misses with changed sources. Off in CI (`CI` set to `1`, `true`, or `yes`), while
     /// `incremental` or `eager_incremental` is in effect, and for compilations
     /// selected for verification by `MBX_VERIFY` or `verify_sample_rate`.
-    /// Not used for compiles that use LTO. Before rustc 1.100 it is also not
-    /// used at any opt-level above 0 (1, 2, 3, `s`, or `z`), where rustc's
-    /// incremental local ThinLTO can produce rlibs that do not link; a profile
-    /// with `lto = "off"` or `codegen-units = 1` stays eligible there, and
-    /// Cargo's default `lto = false` does not. rustc 1.100 and later no longer
-    /// has that problem, so those compiles are eligible.
+    /// Not used for compiles that use LTO or are optimized at any opt-level
+    /// above 0 (1, 2, 3, `s`, or `z`), where rustc's incremental local ThinLTO
+    /// can produce rlibs that do not link. A profile with `lto = "off"` or
+    /// `codegen-units = 1` stays eligible; Cargo's default `lto = false` does
+    /// not, except at opt-level 1 on rustc 1.100 and later, which no longer
+    /// rewrites the previous session in place.
     #[usage(
         key = "learned_incremental",
         env = "MBX_LEARNED_INCREMENTAL",
@@ -359,10 +359,7 @@ pub(crate) struct RawConfig {
     /// git repository, and the workspace's own crates, in any profile, when
     /// they compile without incremental state. A local development build
     /// compiles a workspace crate with that state, so those compiles stay
-    /// here; a release build does not with rustc older than 1.100. From 1.100
-    /// on, a release build's workspace crates also get private state under
-    /// `learned_incremental`, which is on locally, so they stay here too; set
-    /// `learned_incremental = false` to offer them. CI turns on `shared_incremental` by
+    /// here; a release build does not. CI turns on `shared_incremental` by
     /// default, so a CI build keeps a workspace crate here while that crate
     /// compiles with shared incremental state. Set `shared_incremental = false`,
     /// or `MBX_SHARED_INCREMENTAL=0`, when those libraries should be offered
