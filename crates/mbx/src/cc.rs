@@ -637,6 +637,36 @@ fn write_caller_depfile<'a>(invocation: &CcInvocation, files: impl Iterator<Item
     }
 }
 
+/// The workspace root, when `share_workspace_root` asks for checkouts to share
+/// objects. The working directory and `OUT_DIR` can lie inside it.
+fn shared_workspace_root() -> Option<String> {
+    session::share_workspace_root_requested()
+        .then(|| session_path(session::WORKSPACE_ROOT_ENV))
+        .flatten()
+        .and_then(|root| root.to_str().map(str::to_owned))
+}
+
+/// Place the workspace root among the more specific directories.
+///
+/// The compilers disagree on which map wins when several match a path:
+/// `cl.exe` applies the first `/pathmap`, GCC and Clang the last
+/// `-fdebug-prefix-map`. The root contains the other directories, so it goes
+/// where it loses: last for `cl.exe`, first for the others.
+fn ordered_with_workspace_root(
+    family: CcCompilerFamily,
+    root: Option<String>,
+    mut values: Vec<String>,
+) -> Vec<String> {
+    if let Some(root) = root {
+        if family.is_msvc() {
+            values.push(root);
+        } else {
+            values.insert(0, root);
+        }
+    }
+    values
+}
+
 /// The environment values whose absolute paths a compilation is made
 /// independent of, and the check that says it really was.
 ///
@@ -659,6 +689,10 @@ fn write_caller_depfile<'a>(invocation: &CcInvocation, files: impl Iterator<Item
 /// `-fdebug-prefix-map` rather than `-ffile-prefix-map`: the latter also
 /// rewrites `__FILE__`, which a C program can print or assert on, and
 /// changing what a program says at runtime is not this cache's business.
+///
+/// With `share_workspace_root` the workspace root is mapped too, so objects
+/// built from two checkouts of one commit match. `cl.exe`'s `/pathmap` also
+/// rewrites `__FILE__` there; that is the cost of the setting.
 struct Portable {
     /// Flags appended to the real compiler invocation, one per value.
     arguments: Vec<OsString>,
@@ -686,7 +720,7 @@ impl Portable {
         // This working-directory remap is for GCC/Clang debug objects. For
         // MSVC the compiler records the `-Fo` path, not its working
         // directory, so only OUT_DIR is mapped.
-        let values = working_dir
+        let values: Vec<String> = working_dir
             .to_str()
             .map(str::to_owned)
             .into_iter()
@@ -697,7 +731,9 @@ impl Portable {
                     .iter()
                     .filter(|_| session::share_out_dir_requested())
                     .filter_map(|name| std::env::var(name).ok()),
-            );
+            )
+            .collect();
+        let values = ordered_with_workspace_root(family, shared_workspace_root(), values);
         Self::from_values(mappings, family, values)
     }
 

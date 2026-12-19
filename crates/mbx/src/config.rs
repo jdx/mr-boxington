@@ -309,8 +309,10 @@ pub(crate) struct RawConfig {
     ///
     /// A crate rebuilt in a second checkout then comes out byte-identical, so
     /// its dependents still share. Source paths in debug information and panic
-    /// messages name a placeholder instead. This may also be set in workspace
-    /// `.mbx.toml`; the environment variable wins.
+    /// messages name a placeholder instead. C and C++ that build scripts
+    /// compile are mapped too: with `cl.exe` that also rewrites `__FILE__`,
+    /// while GCC and Clang leave `__FILE__` alone. This may also be set in
+    /// workspace `.mbx.toml`; the environment variable wins.
     #[usage(env = "MBX_SHARE_WORKSPACE_ROOT", default = false)]
     share_workspace_root: bool,
     /// Restore cached outputs by hard link when the filesystem cannot clone them.

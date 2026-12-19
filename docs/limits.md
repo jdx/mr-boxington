@@ -657,6 +657,14 @@ source paths under the workspace are recorded as the placeholder in debug
 information, `file!()`, and panic locations, which is why the setting is off
 by default.
 
+The same map applies to C and C++ that build scripts compile (for example
+through the `cc` crate). With `cl.exe`, mbx adds `/pathmap:<root>=${workspace}`,
+which also rewrites `__FILE__`, so a failed `assert` prints `${workspace}\...`
+instead of the real path; this keeps the object, and the lambda names `cl.exe`
+derives from source paths, identical in every checkout. With GCC and Clang, mbx
+adds `-fdebug-prefix-map`, which does not touch `__FILE__`: debug information
+is shared, but an object that expands `__FILE__` stays tied to its checkout.
+
 Builds with `-C instrument-coverage` (for example `cargo llvm-cov`) are the
 exception. The coverage mapping records absolute source paths that `llvm-cov`
 reads back, so a restored artifact would report another checkout's files. Each

@@ -382,6 +382,71 @@ fn the_msvc_out_dir_map_is_spelled_with_backslashes_only() {
     assert!(portable.values.contains(&mixed), "{:?}", portable.values);
 }
 
+fn map_flags(portable: &Portable) -> Vec<String> {
+    portable
+        .arguments
+        .iter()
+        .map(|flag| flag.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// `cl.exe` applies the first matching `/pathmap`, so the root goes last.
+#[cfg(windows)]
+#[test]
+fn msvc_maps_the_shared_workspace_root_after_out_dir() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_str().unwrap().to_owned();
+    let out = directory.path().join("out").to_str().unwrap().to_owned();
+    let mappings = [PathMapping::new(directory.path(), "workspace")];
+    let values = ordered_with_workspace_root(
+        CcCompilerFamily::Msvc,
+        Some(root.clone()),
+        vec![out.clone()],
+    );
+    assert_eq!(values, [out, root]);
+    let portable = Portable::from_values(&mappings, CcCompilerFamily::Msvc, values);
+    let flags = map_flags(&portable);
+    assert_eq!(flags.len(), 2, "{flags:?}");
+    assert!(flags.iter().all(|flag| flag.starts_with("/pathmap:")));
+    assert!(flags[0].contains("out"), "{flags:?}");
+    assert!(!flags[1].contains("out"), "{flags:?}");
+}
+
+/// GCC and Clang apply the last matching map, so the root goes first.
+#[test]
+fn gcc_and_clang_map_the_shared_workspace_root_before_more_specific_directories() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_str().unwrap().to_owned();
+    let out = directory.path().join("out").to_str().unwrap().to_owned();
+    let mappings = [PathMapping::new(directory.path(), "workspace")];
+    for family in [CcCompilerFamily::Gcc, CcCompilerFamily::Clang] {
+        let values = ordered_with_workspace_root(family, Some(root.clone()), vec![out.clone()]);
+        assert_eq!(values, [root.clone(), out.clone()]);
+        let flags = map_flags(&Portable::from_values(&mappings, family, values));
+        assert_eq!(flags.len(), 2, "{flags:?}");
+        assert!(
+            flags
+                .iter()
+                .all(|flag| flag.starts_with("-fdebug-prefix-map="))
+        );
+        assert!(!flags[0].contains("out"), "{flags:?}");
+        assert!(flags[1].contains("out"), "{flags:?}");
+    }
+}
+
+/// Without `share_workspace_root` there is no root to add.
+#[test]
+fn no_workspace_root_leaves_the_order_alone() {
+    let values = vec!["/a".to_owned(), "/b".to_owned()];
+    {
+        let family = CcCompilerFamily::Gcc;
+        assert_eq!(
+            ordered_with_workspace_root(family, None, values.clone()),
+            values
+        );
+    }
+}
+
 /// PWD and OUT_DIR can repeat the working directory without changing the key.
 #[test]
 fn duplicate_portable_paths_do_not_change_compiler_arguments() {
