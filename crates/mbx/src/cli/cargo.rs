@@ -445,7 +445,7 @@ fn cargo_with_settings_bypass_log_and_roots(
         };
     // Chosen after placement, because it is a directory inside the managed
     // view: a build that could not place `target/` has nowhere to put one.
-    let check_lane = check_lane(config, &roots, &placement, &cargo, &working_dir, arguments);
+    let check_lane = check_lane(config, &roots, &placement, &working_dir, &expanded);
     let lane_arguments = check_lane
         .as_ref()
         .map(|lane| lane_cargo_arguments(arguments, lane));
@@ -1047,31 +1047,25 @@ pub(super) fn check_lane(
     config: &Config,
     roots: &Roots,
     placement: &TargetViewPlacement,
-    cargo: &std::ffi::OsStr,
     working_dir: &Path,
-    arguments: &[String],
+    expanded: &[String],
 ) -> Option<PathBuf> {
     let separate_build_dir = roots
         .build_dir
         .as_deref()
         .is_some_and(|build_dir| *build_dir != *roots.target_dir);
     // The cheap questions first: this runs on every command.
-    if !(config.target.lanes
+    (config.target.lanes
         && placement.directory.is_some()
         && !roots.target_dir_requested
         && !separate_build_dir
-        && roots.target_dir == roots.workspace_root.join("target"))
-        || build_dir_configured(working_dir, arguments)
-    {
-        return None;
-    }
-    // What Cargo will run, not what was typed: an alias can name a target of
-    // its own, which the roots probe never sees.
-    let expanded = super::cargo_invocation::expanded_arguments(cargo, arguments)?;
-    (matches!(
-        super::launch::cargo_subcommand(&expanded),
-        Some("check" | "clippy")
-    ) && !target_dir_named_in(&expanded))
+        && roots.target_dir == roots.workspace_root.join("target")
+        && matches!(
+            super::launch::cargo_subcommand(expanded),
+            Some("check" | "clippy")
+        )
+        && !target_dir_named_in(expanded)
+        && !build_dir_configured(working_dir, expanded))
     .then(|| roots.workspace_root.join(super::CHECK_LANE_TARGET_DIR))
 }
 

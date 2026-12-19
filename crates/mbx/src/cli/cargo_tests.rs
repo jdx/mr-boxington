@@ -662,14 +662,7 @@ fn lane(
     placement: &TargetViewPlacement,
     arguments: &[String],
 ) -> Option<PathBuf> {
-    check_lane(
-        config,
-        roots,
-        placement,
-        std::ffi::OsStr::new("cargo"),
-        working_dir,
-        arguments,
-    )
+    check_lane(config, roots, placement, working_dir, arguments)
 }
 
 fn arguments(arguments: &[&str]) -> Vec<String> {
