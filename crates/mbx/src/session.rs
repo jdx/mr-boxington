@@ -742,11 +742,22 @@ impl CacheSession {
         // ordinary state of a Windows machine whose `cc` crate still finds
         // MSVC on its own. Which one it finds depends on the compiler this
         // build selected, which only `begin` knows.
+        // A build that named only a cross compiler has shims for that and none
+        // for the host, which is the same state for this purpose.
         let msvc_shims = match &self.cc_shims {
             None if self.cc_enabled => self.msvc_shims(command, environment),
+            Some(existing)
+                if self.cc_enabled && existing.cc.is_none() && existing.cxx.is_none() =>
+            {
+                self.msvc_shims(command, environment).map(|mut shims| {
+                    shims.targeted = existing.targeted.clone();
+                    shims
+                })
+            }
             _ => None,
         };
-        if let Some(shims) = self.cc_shims.as_ref().or(msvc_shims.as_ref()) {
+        let shims = msvc_shims.as_ref().or(self.cc_shims.as_ref());
+        if let Some(shims) = shims {
             // Select CMake from the final per-build environment, just as we
             // do for compilers. Do this before injecting compiler shims: if
             // installing the CMake adapter fails, leave native builds plain
@@ -846,10 +857,14 @@ impl CacheSession {
             // capture cross compiles too, and these shims wrap the *host*
             // compiler -- a `cargo build --target` would silently build target
             // objects with the host driver.
-            None => shims.apply_host(environment),
+            None => {
+                shims.apply_host(environment);
+                // Only where the host shims are in use: a build that chose its
+                // own compiler must not be given this one's search paths.
+                shims.apply_msvc(environment);
+            }
         }
         shims.apply_targeted(environment);
-        shims.apply_msvc(environment);
         // Each targeted shim finds the compiler it stands in for through this
         // map, keyed by the name it is invoked under -- the same mechanism the
         // standalone shims use.

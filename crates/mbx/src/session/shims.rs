@@ -27,6 +27,7 @@ pub(super) struct CcShims {
 }
 
 /// A compiler a cross build asked for by name, and the shim standing in for it.
+#[derive(Clone)]
 pub(super) struct TargetedCompiler {
     /// The `cc` crate variable that named it, such as `CC_aarch64-linux-musl`.
     pub(super) variable: String,

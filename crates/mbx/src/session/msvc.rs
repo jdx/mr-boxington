@@ -108,6 +108,17 @@ impl MsvcEnvironment {
         }
     }
 
+    /// Set only the roots on a command whose own `INCLUDE`, `LIB` and `PATH`
+    /// are already a toolset's: the compile cache still needs them to tell
+    /// system headers from the build's own.
+    pub(crate) fn apply_roots_to_command(&self, command: &mut Command) {
+        let roots = Self {
+            lists: BTreeMap::new(),
+            ..self.clone()
+        };
+        roots.apply_to_command(command);
+    }
+
     /// Set the variables on a command that will run the compiler.
     pub(crate) fn apply_to_command(&self, command: &mut Command) {
         for (name, value) in self.variables(|name| std::env::var_os(name)) {
@@ -195,7 +206,13 @@ fn from_tool(
                 .insert(name, value.to_string_lossy().into_owned());
         }
     }
-    let include = found.lists.get("INCLUDE").cloned().unwrap_or_default();
+    // Every header directory the finder lists, not only the ones it added: a
+    // toolset or SDK already in the inherited `INCLUDE` still names its roots.
+    let include = env
+        .iter()
+        .find(|(name, _)| name == "INCLUDE")
+        .map(|(_, value)| std::env::split_paths(value).collect::<Vec<_>>())
+        .unwrap_or_default();
     for (variable, root) in roots(compiler, &include) {
         found.values.insert(variable.into(), root);
     }
@@ -363,6 +380,25 @@ mod tests {
         );
         assert_eq!(get("VCINSTALLDIR").unwrap().1, os("/vs/VC/"));
         assert!(get("WindowsSdkDir").is_none());
+    }
+
+    #[test]
+    fn roots_come_from_headers_the_environment_already_lists() {
+        let include = std::env::join_paths([
+            "/vs/VC/Tools/MSVC/1/include",
+            "/kits/Windows Kits/10/Include/10.0.1/ucrt",
+        ])
+        .unwrap();
+        let inherited = |name: &str| (name == "INCLUDE").then(|| include.clone());
+        let found = from_tool(
+            Path::new("/vs/VC/Tools/MSVC/1/bin/Hostx64/x64/cl.exe"),
+            &[(os("INCLUDE"), include.clone())],
+            inherited,
+        )
+        .unwrap();
+        assert!(!found.lists.contains_key("INCLUDE"));
+        assert!(found.values.contains_key("VCINSTALLDIR"));
+        assert!(found.values.contains_key("UniversalCRTSdkDir"));
     }
 
     #[test]
