@@ -132,6 +132,247 @@ fn key_for(value: &OsStr) -> String {
     }
 }
 
+/// The file beside a build script's `OUT_DIR` that says what its archives'
+/// member dates are, for [`crate::target_seed`] to read.
+pub(crate) const DATE_RECORD: &str = ".mbx-archive-dates";
+
+const ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
+const HEADER_LENGTH: u64 = 60;
+const DATE_OFFSET: u64 = 16;
+const DATE_LENGTH: usize = 12;
+/// What `lib /Brepro` writes in every member's date field.
+const BREPRO_DATE: &[u8; DATE_LENGTH] = b"-1          ";
+
+/// The `CARGO_CFG_TARGET_ENV` of an MSVC target, whose `lib.exe` ignores
+/// `ZERO_AR_DATE`.
+pub(crate) fn is_msvc_target(target_env: Option<&str>) -> bool {
+    target_env == Some("msvc")
+}
+
+/// Whether mbx rewrites the member dates of a build script's archives.
+///
+/// The same policy as `ZERO_AR_DATE` ([`normalizes`]), for the targets whose
+/// archiver does not read that variable.
+pub(crate) fn rewrites_dates(
+    mode: ArDeterminism,
+    profile: Option<&str>,
+    zero_ar_date_set: bool,
+    target_env: Option<&str>,
+) -> bool {
+    is_msvc_target(target_env) && normalizes(mode, profile, zero_ar_date_set)
+}
+
+/// The archives below `directory`: regular files that begin with the `ar`
+/// magic. A thin archive has another magic and is left alone.
+pub(crate) fn archives_in(directory: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    use std::io::Read;
+
+    let mut pending = vec![directory.to_path_buf()];
+    let mut found = Vec::new();
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                let mut magic = [0; 8];
+                let mut file = std::fs::File::open(entry.path())?;
+                if file.read_exact(&mut magic).is_ok() && &magic == ARCHIVE_MAGIC {
+                    found.push(entry.path());
+                }
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// The offsets of every member header's date field, reading only the headers.
+fn date_offsets(file: &mut std::fs::File) -> std::io::Result<Vec<(u64, bool)>> {
+    use std::io::{Error, ErrorKind, Read, Seek, SeekFrom};
+
+    let length = file.metadata()?.len();
+    let invalid = |what: &str| Error::new(ErrorKind::InvalidData, format!("archive {what}"));
+    let mut position = ARCHIVE_MAGIC.len() as u64;
+    let mut offsets = Vec::new();
+    while position < length {
+        if position + HEADER_LENGTH > length {
+            return Err(invalid("ends inside a member header"));
+        }
+        file.seek(SeekFrom::Start(position))?;
+        let mut header = [0; HEADER_LENGTH as usize];
+        file.read_exact(&mut header)?;
+        if &header[58..60] != b"`\n" {
+            return Err(invalid("has a malformed member header"));
+        }
+        let size: u64 = std::str::from_utf8(&header[48..58])
+            .ok()
+            .and_then(|size| size.trim().parse().ok())
+            .ok_or_else(|| invalid("has an unreadable member size"))?;
+        let date = &header[DATE_OFFSET as usize..DATE_OFFSET as usize + DATE_LENGTH];
+        offsets.push((position + DATE_OFFSET, date == BREPRO_DATE));
+        position = position
+            .checked_add(HEADER_LENGTH + size + (size & 1))
+            .ok_or_else(|| invalid("has an oversized member"))?;
+    }
+    Ok(offsets)
+}
+
+/// Whether every member of the archive at `path` carries the date
+/// `lib /Brepro` writes.
+pub(crate) fn dates_are_reproducible(path: &std::path::Path) -> std::io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    Ok(date_offsets(&mut file)?.iter().all(|(_, done)| *done))
+}
+
+/// Write `lib /Brepro`'s date into every member of the archive at `path`.
+/// Returns whether anything changed.
+///
+/// The file is replaced through a copy and a rename, never written in place:
+/// it may be a hard link to a file in the store, whose bytes must stay as
+/// they were published.
+pub(crate) fn rewrite_member_dates(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let mut file = std::fs::File::open(path)?;
+    let pending: Vec<u64> = date_offsets(&mut file)?
+        .into_iter()
+        .filter_map(|(offset, done)| (!done).then_some(offset))
+        .collect();
+    drop(file);
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    let directory = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("archive has no parent directory"))?;
+    let temporary = tempfile::NamedTempFile::new_in(directory)?.into_temp_path();
+    // `copy` keeps the permissions of the original.
+    std::fs::copy(path, &temporary)?;
+    let mut copy = std::fs::OpenOptions::new().write(true).open(&temporary)?;
+    for offset in pending {
+        copy.seek(SeekFrom::Start(offset))?;
+        copy.write_all(BREPRO_DATE)?;
+    }
+    copy.sync_all()?;
+    drop(copy);
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(true)
+}
+
+/// Rewrite every archive below `out_dir`; the paths of the archives found,
+/// relative to it.
+pub(crate) fn rewrite_out_dir(out_dir: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for archive in archives_in(out_dir)? {
+        rewrite_member_dates(&archive)?;
+        names.push(relative_name(out_dir, &archive));
+    }
+    Ok(names)
+}
+
+pub(crate) fn relative_name(root: &std::path::Path, path: &std::path::Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// What a build script's archives carry, as [`DATE_RECORD`] says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DateState {
+    /// Rewritten to the date `lib /Brepro` writes.
+    Rewritten,
+    /// Left as the archive tool made them.
+    Kept,
+}
+
+/// The record file for a run whose `OUT_DIR` is `out_dir`.
+pub(crate) fn record_path(out_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    Some(out_dir.parent()?.join(DATE_RECORD))
+}
+
+pub(crate) fn write_record(
+    out_dir: &std::path::Path,
+    state: DateState,
+    archives: &[String],
+) -> std::io::Result<()> {
+    let path = record_path(out_dir)
+        .ok_or_else(|| std::io::Error::other("OUT_DIR has no parent directory"))?;
+    let mut text = String::from(match state {
+        DateState::Rewritten => "rewritten\n",
+        DateState::Kept => "kept\n",
+    });
+    for archive in archives {
+        text.push_str(archive);
+        text.push('\n');
+    }
+    let directory = path.parent().unwrap_or(out_dir);
+    let temporary = tempfile::NamedTempFile::new_in(directory)?;
+    std::fs::write(temporary.path(), text)?;
+    temporary
+        .persist(path)
+        .map(|_| ())
+        .map_err(|error| error.error)
+}
+
+pub(crate) fn remove_record(out_dir: &std::path::Path) {
+    if let Some(path) = record_path(out_dir) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The record beside `out_dir`: its state and archive names, or `None` when
+/// there is none or it is not one mbx wrote.
+pub(crate) fn read_record(out_dir: &std::path::Path) -> Option<(DateState, Vec<String>)> {
+    let text = std::fs::read_to_string(record_path(out_dir)?).ok()?;
+    let mut lines = text.lines();
+    let state = match lines.next()? {
+        "rewritten" => DateState::Rewritten,
+        "kept" => DateState::Kept,
+        _ => return None,
+    };
+    Some((state, lines.map(str::to_owned).collect()))
+}
+
+/// Whether an earlier run's rewritten archive is still in `out_dir`, which a
+/// run that does not rewrite must not publish as though it had made it.
+pub(crate) fn has_rewritten_archive(out_dir: &std::path::Path) -> bool {
+    let Some((DateState::Rewritten, archives)) = read_record(out_dir) else {
+        return false;
+    };
+    archives.iter().any(|name| {
+        let path = out_dir.join(name);
+        // Unreadable is treated as still there: the safe answer is not to publish.
+        path.exists() && dates_are_reproducible(&path).unwrap_or(true)
+    })
+}
+
+/// Whether the finished run at `out_dir` carries the dates `expected` says.
+///
+/// An `OUT_DIR` without archives carries none either way. Otherwise a record
+/// must exist and agree, and a "rewritten" one is checked against every
+/// archive, since a file may have been replaced since it was written.
+pub(crate) fn run_carries(out_dir: &std::path::Path, expected: DateState) -> bool {
+    let Ok(archives) = archives_in(out_dir) else {
+        return false;
+    };
+    if archives.is_empty() {
+        return true;
+    }
+    match read_record(out_dir) {
+        Some((state, _)) if state == expected => {}
+        _ => return false,
+    }
+    expected == DateState::Kept
+        || archives
+            .iter()
+            .all(|archive| dates_are_reproducible(archive).unwrap_or(false))
+}
+
 /// Whether this host's archive tools stamp a timestamp mbx would normalize.
 ///
 /// Answered by running the tools rather than by assuming from the platform:
@@ -237,7 +478,7 @@ fn probe_inner() -> std::io::Result<bool> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -413,5 +654,149 @@ mod tests {
         ] {
             assert_eq!(ArDeterminism::parse(mode.as_str()), mode);
         }
+    }
+
+    /// An archive with one member per `(date, payload)`, as `lib.exe` writes it.
+    pub(crate) fn archive(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut bytes = ARCHIVE_MAGIC.to_vec();
+        for (index, (date, payload)) in members.iter().enumerate() {
+            bytes.extend(format!("{:<16}", format!("m{index}.obj/")).bytes());
+            bytes.extend(format!("{date:<12}").bytes());
+            bytes.extend(b"            0       ");
+            bytes.extend(format!("{:<10}", payload.len()).bytes());
+            bytes.extend(b"`\n");
+            bytes.extend(*payload);
+            if payload.len() % 2 == 1 {
+                bytes.push(b'\n');
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn member_dates_become_the_date_lib_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("a.lib");
+        // An odd-sized member makes the next header start after padding.
+        std::fs::write(
+            &path,
+            archive(&[("1700000000", b"abc"), ("1700000001", b"defg"), ("-1", b"")]),
+        )
+        .unwrap();
+        assert!(!dates_are_reproducible(&path).unwrap());
+        assert!(rewrite_member_dates(&path).unwrap());
+        assert!(dates_are_reproducible(&path).unwrap());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            archive(&[("-1", b"abc"), ("-1", b"defg"), ("-1", b"")])
+        );
+        assert!(!rewrite_member_dates(&path).unwrap(), "nothing left to do");
+    }
+
+    #[test]
+    fn a_rewrite_leaves_a_hard_link_to_the_original_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let stored = directory.path().join("stored");
+        let linked = directory.path().join("linked.lib");
+        let original = archive(&[("1700000000", b"payload")]);
+        std::fs::write(&stored, &original).unwrap();
+        std::fs::hard_link(&stored, &linked).unwrap();
+        assert!(rewrite_member_dates(&linked).unwrap());
+        assert_eq!(std::fs::read(&stored).unwrap(), original);
+        assert!(dates_are_reproducible(&linked).unwrap());
+        let leftovers = std::fs::read_dir(directory.path()).unwrap().count();
+        assert_eq!(leftovers, 2, "no temporary file is left behind");
+    }
+
+    #[test]
+    fn a_damaged_archive_is_an_error_and_stays_as_it_was() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("a.lib");
+        let mut bytes = archive(&[("1700000000", b"abcd")]);
+        bytes.truncate(bytes.len() - 2);
+        // The member claims more bytes than the file has, which is fine to
+        // read headers past, but a cut header is not.
+        bytes.truncate(8 + 30);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(rewrite_member_dates(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let mut bad = archive(&[("1700000000", b"abcd")]);
+        bad[8 + 58] = b'x';
+        std::fs::write(&path, &bad).unwrap();
+        assert!(rewrite_member_dates(&path).is_err());
+    }
+
+    #[test]
+    fn only_archives_are_found_and_thin_ones_are_not() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("sub")).unwrap();
+        std::fs::write(directory.path().join("sub/a.lib"), archive(&[("1", b"x")])).unwrap();
+        std::fs::write(directory.path().join("thin.lib"), b"!<thin>\nrest").unwrap();
+        std::fs::write(directory.path().join("tiny"), b"x").unwrap();
+        std::fs::write(directory.path().join("bindings.rs"), b"fn main() {}").unwrap();
+        let found = rewrite_out_dir(directory.path()).unwrap();
+        assert_eq!(found, ["sub/a.lib"]);
+    }
+
+    #[test]
+    fn only_msvc_targets_under_the_policy_are_rewritten() {
+        use ArDeterminism::{Always, Auto, Off};
+        let rewrites = |mode, profile, set, env| rewrites_dates(mode, profile, set, env);
+        assert!(rewrites(Auto, Some("debug"), false, Some("msvc")));
+        assert!(!rewrites(Auto, Some("release"), false, Some("msvc")));
+        assert!(rewrites(Always, Some("release"), false, Some("msvc")));
+        assert!(!rewrites(Off, Some("debug"), false, Some("msvc")));
+        assert!(
+            !rewrites(Auto, Some("debug"), true, Some("msvc")),
+            "a ZERO_AR_DATE you set wins"
+        );
+        assert!(!rewrites(Auto, Some("debug"), false, Some("gnu")));
+        assert!(!rewrites(Auto, Some("debug"), false, None));
+    }
+
+    #[test]
+    fn a_run_that_did_not_rewrite_notices_an_earlier_rewritten_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let path = out.join("a.lib");
+        std::fs::write(&path, archive(&[("1700000000", b"x")])).unwrap();
+        assert!(!has_rewritten_archive(&out), "no record, nothing to notice");
+        let names = rewrite_out_dir(&out).unwrap();
+        write_record(&out, DateState::Rewritten, &names).unwrap();
+        assert!(has_rewritten_archive(&out));
+        // The script ran again and `lib.exe` made a new, stamped archive.
+        std::fs::write(&path, archive(&[("1700000009", b"x")])).unwrap();
+        assert!(!has_rewritten_archive(&out));
+    }
+
+    #[test]
+    fn a_record_is_trusted_only_when_it_agrees_with_the_archives() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        assert!(
+            run_carries(&out, DateState::Rewritten),
+            "no archives, nothing to carry"
+        );
+        let path = out.join("a.lib");
+        std::fs::write(&path, archive(&[("1700000000", b"x")])).unwrap();
+        assert!(
+            !run_carries(&out, DateState::Kept),
+            "an archive without a record"
+        );
+        write_record(&out, DateState::Kept, &[]).unwrap();
+        assert!(run_carries(&out, DateState::Kept));
+        assert!(!run_carries(&out, DateState::Rewritten));
+        let names = rewrite_out_dir(&out).unwrap();
+        write_record(&out, DateState::Rewritten, &names).unwrap();
+        assert!(run_carries(&out, DateState::Rewritten));
+        assert!(!run_carries(&out, DateState::Kept));
+        // A record that says rewritten does not outlive a replaced archive.
+        std::fs::write(&path, archive(&[("1700000000", b"x")])).unwrap();
+        assert!(!run_carries(&out, DateState::Rewritten));
+        // Nor does one with a state mbx does not know.
+        std::fs::write(record_path(&out).unwrap(), "elsewhere\n").unwrap();
+        assert_eq!(read_record(&out), None);
     }
 }

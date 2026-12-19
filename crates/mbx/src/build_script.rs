@@ -53,6 +53,11 @@ struct Invocation<'a> {
 
 #[derive(Debug, Serialize)]
 struct Action<'a> {
+    /// `brepro` for a script whose archives mbx rewrites to the member date
+    /// `lib /Brepro` writes, which the script's own output does not show.
+    /// Absent from every other key, which stays as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_dates: Option<&'static str>,
     /// The `ZERO_AR_DATE` the script will read, so a change of archive policy
     /// is a different entry instead of a stale restore. See [`crate::ar`].
     archive_timestamps: Option<&'a str>,
@@ -555,6 +560,83 @@ fn archive_timestamp_key() -> Option<String> {
     crate::ar::effective_zero_ar_date(ar_mode(), ar_profile().as_deref(), inherited.as_deref())
 }
 
+fn target_env() -> Option<String> {
+    std::env::var("CARGO_CFG_TARGET_ENV").ok()
+}
+
+/// Whether mbx rewrites the member dates of this script's archives.
+fn rewrites_archive_dates() -> bool {
+    crate::ar::rewrites_dates(
+        ar_mode(),
+        ar_profile().as_deref(),
+        std::env::var_os(crate::ar::ZERO_AR_DATE).is_some(),
+        target_env().as_deref(),
+    )
+}
+
+/// Bring `out_dir`'s archives and the record beside it in line with the
+/// policy after a script ran. Returns whether the run may be published.
+fn settle_archive_dates(out_dir: &Path) -> bool {
+    if !crate::ar::is_msvc_target(target_env().as_deref()) {
+        return true;
+    }
+    if rewrites_archive_dates() {
+        return match crate::ar::rewrite_out_dir(out_dir) {
+            Ok(archives) => {
+                if let Err(error) =
+                    crate::ar::write_record(out_dir, crate::ar::DateState::Rewritten, &archives)
+                {
+                    // Seeding trusts only a record, so none is safe.
+                    crate::ar::remove_record(out_dir);
+                    log::debug!("archive-date record was not written: {error}");
+                }
+                true
+            }
+            Err(error) => {
+                crate::ar::remove_record(out_dir);
+                session::report_shim_warning(&format!(
+                    "archive member dates were not rewritten, so the build-script result is not cached: {error}"
+                ));
+                record_bypass("build-script-archive-dates");
+                false
+            }
+        };
+    }
+    // An earlier run's rewritten archive that this run left alone would be
+    // published under a key that says nothing was rewritten.
+    if crate::ar::has_rewritten_archive(out_dir) {
+        record_bypass("build-script-archive-dates");
+        return false;
+    }
+    if let Err(error) = crate::ar::write_record(out_dir, crate::ar::DateState::Kept, &[]) {
+        crate::ar::remove_record(out_dir);
+        log::debug!("archive-date record was not written: {error}");
+    }
+    true
+}
+
+/// Record what a restored result's archives carry, which its key decided.
+fn record_restored_archive_dates(out_dir: &Path) {
+    if !crate::ar::is_msvc_target(target_env().as_deref()) {
+        return;
+    }
+    let result = if rewrites_archive_dates() {
+        crate::ar::archives_in(out_dir).and_then(|archives| {
+            let names: Vec<String> = archives
+                .iter()
+                .map(|archive| crate::ar::relative_name(out_dir, archive))
+                .collect();
+            crate::ar::write_record(out_dir, crate::ar::DateState::Rewritten, &names)
+        })
+    } else {
+        crate::ar::write_record(out_dir, crate::ar::DateState::Kept, &[])
+    };
+    if let Err(error) = result {
+        crate::ar::remove_record(out_dir);
+        log::debug!("archive-date record was not written: {error}");
+    }
+}
+
 /// Time this build-script run as its own unit, until the returned guard drops.
 ///
 /// Held by the shim around both the cached run and the uncached fallback, so
@@ -622,6 +704,9 @@ pub(crate) fn run() -> Result<ExitCode> {
         // script republishes it, where bypassing would leave it broken.
         match restore(&action, &action_bytes, &prediction) {
             Ok(Some(restored)) => {
+                if let Some(out_dir) = std::env::var_os("OUT_DIR") {
+                    record_restored_archive_dates(Path::new(&out_dir));
+                }
                 record_action_hit(&action, restored.stats, &stats_label());
                 replay_bytes(&restored.stdout, &restored.stderr)?;
                 // A grouped export follows this run's receipt rather than the
@@ -670,7 +755,12 @@ pub(crate) fn run() -> Result<ExitCode> {
         return Ok(crate::materialize::exit_code(output.status));
     }
 
+    let publishable =
+        std::env::var_os("OUT_DIR").is_none_or(|out_dir| settle_archive_dates(Path::new(&out_dir)));
     let caching = (|| -> Result<()> {
+        if !publishable {
+            return Ok(());
+        }
         let CheckoutHead::Read(commit) = &head else {
             record_bypass("build-script-unreadable-head");
             return Ok(());
@@ -1209,6 +1299,7 @@ fn build_action(
         .unwrap_or_default();
     let archive_timestamps = archive_timestamp_key();
     let bytes = canonical_json(&Action {
+        archive_dates: rewrites_archive_dates().then_some("brepro"),
         archive_timestamps: archive_timestamps.as_deref(),
         binary_action,
         cargo_environment: &cargo_environment,

@@ -377,6 +377,28 @@ zeros instead. The [`ar_determinism`](/configuration#ar-determinism) setting
 - `always` covers those builds too.
 - `off` leaves the archive tools alone.
 
+MSVC's `lib.exe` stamps the current time into every archive member and ignores
+`ZERO_AR_DATE`, so a build script that archives C code with `cc` hands Cargo a
+new archive on every run, even when each object was restored. For MSVC targets,
+mbx therefore rewrites the member dates of the archives in a build script's
+`OUT_DIR` to the `-1` that `lib /Brepro` writes, under the same `ar_determinism`
+policy and the same rule that a `ZERO_AR_DATE` you set yourself wins. Only the
+member headers are read and changed, and the file is replaced through a copy so
+the cache's copy keeps its bytes. The policy is part of the build script's key.
+A run whose rewrite fails is not cached, and neither is a run that does not
+rewrite while an archive an earlier run rewrote is still in `OUT_DIR`. mbx
+leaves a `.mbx-archive-dates` file beside `OUT_DIR` that says which it did.
+
+When a new checkout starts from another checkout's build, a finished build
+script run is copied only if that file says its archives carry the dates this
+build's policy would make, checked against the archives themselves. This counts
+a `ZERO_AR_DATE` in the environment, in a `--config` argument, or anywhere in
+the Cargo configuration files that apply. A build in a custom profile (neither
+`debug` nor `release`) copies no run that has archives, because its `PROFILE`
+cannot be told from the directory name. Copied build-script launchers on
+Windows also bring the donor's mbx, so they start mbx rather than running the
+script directly.
+
 A `ZERO_AR_DATE` you set yourself always wins. mbx sets the variable through
 its build-script wrapper, so the setting has no effect on build scripts
 compiled while
