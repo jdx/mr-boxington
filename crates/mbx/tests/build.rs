@@ -11704,7 +11704,9 @@ fn an_msvc_executable_linking_a_build_script_resource_is_keyed_by_its_content() 
         );
         if checkout == "second" {
             assert!(
-                count(&stats, "hits") > 0 && count(&stats, "misses") == 0,
+                count(&stats, "hits") > 0
+                    && count(&stats, "misses") == 0
+                    && count(&stats, "unconsulted") == 0,
                 "the second checkout was not answered from the cache: {stats}"
             );
         } else if checkout == "third" {

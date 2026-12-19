@@ -4070,11 +4070,11 @@ fn a_compiled_resource_link_argument_is_a_required_input_on_msvc() {
 #[cfg(target_env = "msvc")]
 #[test]
 fn a_compiled_resource_is_keyed_by_content_and_not_by_checkout() {
-    let key = |checkout: &str, contents: &str| {
+    let key = |checkout: &str, icon: &str| {
         let directory = tempfile::tempdir().unwrap();
         let resource = directory.path().join("out").join("viewer_res.res");
         std::fs::create_dir_all(resource.parent().unwrap()).unwrap();
-        write_compiled_resource(&resource, "icon");
+        write_compiled_resource(&resource, icon);
         let resource_text = resource.to_str().unwrap().to_owned();
         let invocation = RustcInvocation::parse_with(
             &args(&[
@@ -4088,7 +4088,11 @@ fn a_compiled_resource_is_keyed_by_content_and_not_by_checkout() {
             native_links(),
         )
         .unwrap();
-        let mut context = context(&[("src/main.rs", "source"), (&resource_text, contents)]);
+        let mut context = context(&[("src/main.rs", "source")]);
+        context.inputs.push(ActionInput {
+            path: resource.clone(),
+            digest: CacheDigest::blake3(&std::fs::read(&resource).unwrap()),
+        });
         context
             .path_mappings
             .push(PathMapping::new(directory.path().join("out"), "out_dir"));
@@ -4107,6 +4111,52 @@ fn a_compiled_resource_is_keyed_by_content_and_not_by_checkout() {
 
     assert_eq!(key("first", "icon"), key("second", "icon"));
     assert_ne!(key("first", "icon"), key("third", "other icon"));
+}
+
+/// The file is read again when the key is built: one swapped for an archive
+/// after the parse, or changed since it was hashed, bypasses.
+#[cfg(target_env = "msvc")]
+#[test]
+fn a_resource_replaced_after_parsing_bypasses() {
+    let directory = tempfile::tempdir().unwrap();
+    let resource = directory.path().join("viewer_res.res");
+    write_compiled_resource(&resource, "icon");
+    let resource_text = resource.to_str().unwrap().to_owned();
+    let invocation = RustcInvocation::parse_with(
+        &args(&[
+            "--crate-name=viewer",
+            "--crate-type=bin",
+            "--emit=dep-info,link",
+            "--out-dir=target/debug/deps",
+            &format!("-Clink-arg={resource_text}"),
+            "src/main.rs",
+        ]),
+        native_links(),
+    )
+    .unwrap();
+    let keyed = |digest_of: &[u8]| {
+        let mut context = context(&[("src/main.rs", "source")]);
+        context.inputs.push(ActionInput {
+            path: resource.clone(),
+            digest: CacheDigest::blake3(digest_of),
+        });
+        context
+            .path_mappings
+            .push(PathMapping::new(directory.path(), "out_dir"));
+        invocation.action_linked_by(context, Some(test_linker()))
+    };
+    assert!(keyed(&std::fs::read(&resource).unwrap()).is_ok());
+    // Hashed bytes that are not the file's.
+    assert!(matches!(
+        keyed(b"something else"),
+        Err(BypassReason::UnmodeledLinkArgument(_))
+    ));
+    // The file turned into an archive after the parse.
+    std::fs::write(&resource, b"!<arch>\nlong enough to be read as an archive").unwrap();
+    assert!(matches!(
+        keyed(&std::fs::read(&resource).unwrap()),
+        Err(BypassReason::UnmodeledLinkArgument(_))
+    ));
 }
 
 /// The grammar behind that: a number after `/STACK:` and `/Brepro`, with the

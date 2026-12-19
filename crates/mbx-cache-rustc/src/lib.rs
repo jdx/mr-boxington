@@ -2984,6 +2984,11 @@ fn is_compiled_resource(path: &Path) -> bool {
     if !named_like_one {
         return false;
     }
+    // Only a regular file is ever opened: a named pipe or an unresponsive
+    // network path must not stall classification.
+    if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
     let mut header = [0u8; 32];
     std::fs::File::open(path)
         .and_then(|mut file| file.read_exact(&mut header))
@@ -3176,6 +3181,7 @@ impl<'a> ActionBuilder<'a> {
         if let Some(missing) = required.iter().find(|path| !inputs.contains_key(*path)) {
             return Err(BypassReason::MissingRequiredInput(missing.clone()));
         }
+        self.check_link_resources_are_the_hashed_files(&inputs)?;
         let inputs = inputs
             .into_iter()
             .map(|(path, digest)| InputDescriptor { path, digest })
@@ -3237,6 +3243,33 @@ impl<'a> ActionBuilder<'a> {
             arguments,
             required_inputs,
         })
+    }
+
+    /// A resource link argument was judged to be a resource when it was
+    /// parsed, and the key hashes whatever the file holds when the inputs are
+    /// snapshotted. Between the two it could be replaced by an archive whose
+    /// `/DEFAULTLIB:` directives name libraries the key never sees. So the
+    /// file is read again here: it must still start like a resource and hash
+    /// to the digest the key holds.
+    fn check_link_resources_are_the_hashed_files(
+        &self,
+        inputs: &BTreeMap<String, CacheDigest>,
+    ) -> Result<(), BypassReason> {
+        for argument in &self.invocation.arguments {
+            let Argument::LinkResource(path) = argument else {
+                continue;
+            };
+            let unmodeled = || BypassReason::UnmodeledLinkArgument(path.display().to_string());
+            let keyed = inputs
+                .get(&self.normalize_input_path(path)?)
+                .ok_or_else(|| BypassReason::MissingRequiredInput(path.display().to_string()))?;
+            let bytes =
+                std::fs::read(self.context.working_dir.join(path)).map_err(|_| unmodeled())?;
+            if !bytes.starts_with(&EMPTY_RESOURCE_ENTRY) || CacheDigest::blake3(&bytes) != *keyed {
+                return Err(unmodeled());
+            }
+        }
+        Ok(())
     }
 
     fn validate_mappings(&self) -> Result<(), BypassReason> {
