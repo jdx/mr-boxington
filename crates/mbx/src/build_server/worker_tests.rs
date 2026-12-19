@@ -135,6 +135,7 @@ fn offer(rustc: &str) -> Offer {
         host: "x86_64-unknown-linux-gnu".into(),
         rust_src: false,
         arguments: Vec::new(),
+        target_refusals: true,
     }
 }
 
@@ -152,7 +153,8 @@ fn only_the_rustc_of_a_toolchain_is_asked_its_version() {
     ] {
         let reason = toolchain_for(&offer(rustc), state.path())
             .err()
-            .unwrap_or_else(|| panic!("{rustc} was taken for a compiler"));
+            .unwrap_or_else(|| panic!("{rustc} was taken for a compiler"))
+            .reason;
         assert!(
             reason.contains("is not the `bin/rustc` of a toolchain")
                 || reason.contains("is not inside a toolchain"),
@@ -160,9 +162,14 @@ fn only_the_rustc_of_a_toolchain_is_asked_its_version() {
         );
     }
     // A well-formed path gets as far as looking for the compiler it names.
-    let reason = toolchain_for(&offer("/no/such/toolchain/bin/rustc"), state.path())
+    let refusal = toolchain_for(&offer("/no/such/toolchain/bin/rustc"), state.path())
         .err()
         .unwrap();
+    assert!(
+        !refusal.target,
+        "a missing compiler is refused whatever the target"
+    );
+    let reason = refusal.reason;
     assert!(
         reason.contains("no Rust toolchain installed there"),
         "{reason}"
@@ -193,13 +200,30 @@ fn a_toolchain_without_the_targets_standard_library_is_refused() {
         vec!["--target=x86_64-pc-windows-gnu".to_owned()],
     ] {
         offer.arguments = arguments;
-        let reason = toolchain_for(&offer, state.path()).err().unwrap();
+        let refusal = toolchain_for(&offer, state.path()).err().unwrap();
+        assert!(refusal.target);
+        let reason = refusal.reason;
         assert!(
             reason.contains("no standard library for `x86_64-pc-windows-gnu`")
                 && reason.contains("rustup target add x86_64-pc-windows-gnu"),
             "{reason}"
         );
     }
+
+    // A client that would take this refusal for one of the whole compiler
+    // is not refused: it finds out as it did before, from the compiler.
+    offer.target_refusals = false;
+    assert!(toolchain_for(&offer, state.path()).is_ok());
+    offer.target_refusals = true;
+
+    // `-Zbuild-std` brings its own `core` and `std`.
+    let target = offer.arguments.clone();
+    offer.arguments.extend([
+        "--extern".to_owned(),
+        "noprelude:core=/target/deps/libcore-0123.rlib".to_owned(),
+    ]);
+    assert!(toolchain_for(&offer, state.path()).is_ok());
+    offer.arguments = target;
 
     std::fs::create_dir_all(
         toolchain

@@ -148,6 +148,7 @@ impl Candidate {
                 host,
                 rust_src,
                 arguments,
+                target_refusals: true,
             },
         })
     }
@@ -185,19 +186,22 @@ impl Candidate {
         for server in &self.servers {
             let slug = server_slug(server);
             let general = self.state.join("hints").join(&slug);
-            // A server refuses a compiler for its version, its sources or its
-            // target, so what it refused is all three: a server without the
-            // standard library for one target still takes the host's.
-            let refused = format!(
+            let compiler = self.state.join("hints").join(format!(
+                "{slug}-{}",
+                &blake3::hash(self.offer.compiler.as_bytes()).to_hex()[..8]
+            ));
+            // A server without the standard library for one target still
+            // takes the compiler's others, so that refusal is kept apart.
+            let for_target = format!(
                 "{}\0{}",
                 self.offer.compiler,
                 target_of(&self.offer.arguments).unwrap_or(&self.offer.host)
             );
-            let compiler = self.state.join("hints").join(format!(
+            let target = self.state.join("hints").join(format!(
                 "{slug}-{}",
-                &blake3::hash(refused.as_bytes()).to_hex()[..8]
+                &blake3::hash(for_target.as_bytes()).to_hex()[..8]
             ));
-            if hint_active(&general) || hint_active(&compiler) {
+            if hint_active(&general) || hint_active(&compiler) || hint_active(&target) {
                 continue;
             }
             let Some((slot, lock)) = self.take_slot(&slug) else {
@@ -234,8 +238,9 @@ impl Candidate {
                     set_hint(&general, BUSY_FOR, "busy");
                     answered_in(&self.state, server, took);
                 }
-                Ok(Some((Answer::Refused(reason), _))) => {
-                    if set_hint(&compiler, REFUSED_FOR, &reason) {
+                Ok(Some((Answer::Refused(reason, only_target), _))) => {
+                    let refused = if only_target { &target } else { &compiler };
+                    if set_hint(refused, REFUSED_FOR, &reason) {
                         crate::session::report_shim_warning(&format!(
                             "build server {server} cannot compile for this build: {reason}"
                         ));
@@ -537,7 +542,8 @@ pub(super) fn is_portable(arguments: &[String]) -> bool {
 enum Answer {
     Accepted,
     Busy,
-    Refused(String),
+    /// Why, and whether only for this compilation's target.
+    Refused(String, bool),
 }
 
 /// A running `mbx build-server` and the streams to it.
@@ -670,14 +676,17 @@ impl Connection {
             bail!("the server did not answer with a hello");
         };
         if protocol != PROTOCOL {
-            return Ok(Answer::Refused(format!(
-                "mbx {version} there speaks build-server protocol {protocol} and this mbx speaks {PROTOCOL}; install the same mbx on both"
-            )));
+            return Ok(Answer::Refused(
+                format!(
+                    "mbx {version} there speaks build-server protocol {protocol} and this mbx speaks {PROTOCOL}; install the same mbx on both"
+                ),
+                false,
+            ));
         }
         match read_message(&mut self.reader)?.0 {
             Message::Accepted => Ok(Answer::Accepted),
             Message::Busy => Ok(Answer::Busy),
-            Message::Refused { reason } => Ok(Answer::Refused(reason)),
+            Message::Refused { reason, target } => Ok(Answer::Refused(reason, target)),
             _ => bail!("the server answered an offer with something else"),
         }
     }
@@ -2090,6 +2099,27 @@ struct Record {
     server_error: Option<String>,
 }
 
+/// `text` without the escape sequences a terminal colors it with.
+fn strip_ansi(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        if character != '\u{1b}' {
+            plain.push(character);
+            continue;
+        }
+        // CSI: `ESC [`, parameters, and a final byte from `@` to `~`.
+        if characters.next() == Some('[') {
+            for code in characters.by_ref() {
+                if ('@'..='~').contains(&code) {
+                    break;
+                }
+            }
+        }
+    }
+    plain
+}
+
 /// The longest error [`Record`] keeps.
 const SERVER_ERROR_CHARS: usize = 500;
 
@@ -2101,7 +2131,7 @@ pub(super) fn first_error(stderr: &[u8]) -> Option<String> {
         level: String,
         message: String,
     }
-    let text = String::from_utf8_lossy(stderr);
+    let text = strip_ansi(&String::from_utf8_lossy(stderr));
     let error = text
         .lines()
         .find_map(|line| {

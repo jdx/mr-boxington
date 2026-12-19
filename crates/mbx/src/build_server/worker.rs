@@ -91,13 +91,18 @@ pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
         bail!("the client did not send an offer");
     };
     let refusal = match toolchain_for(&offer, &state) {
-        Ok(toolchain) => sandbox_available(&state).err().map_or(Ok(toolchain), Err),
-        Err(reason) => Err(reason),
+        Ok(toolchain) => sandbox_available(&state)
+            .map_err(|reason| Refusal {
+                reason,
+                target: false,
+            })
+            .map(|()| toolchain),
+        Err(refusal) => Err(refusal),
     };
     let toolchain = match refusal {
         Ok(toolchain) => toolchain,
-        Err(reason) => {
-            write_message(&mut writer, &Message::Refused { reason }, &[])?;
+        Err(Refusal { reason, target }) => {
+            write_message(&mut writer, &Message::Refused { reason, target }, &[])?;
             return Ok(ExitCode::SUCCESS);
         }
     };
@@ -187,9 +192,27 @@ struct Toolchain {
     hide_rust_src: bool,
 }
 
+/// Why a server will not take a compilation.
+#[derive(Debug)]
+struct Refusal {
+    reason: String,
+    /// Only for the compilation's target: the compiler is here, and takes
+    /// compilations for other targets.
+    target: bool,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            target: false,
+        }
+    }
+}
+
 /// Find the client's compiler here: at the same path, or as any installed
 /// rustup toolchain that reports the same version, commit and host.
-fn toolchain_for(offer: &Offer, state: &Path) -> Result<Toolchain, String> {
+fn toolchain_for(offer: &Offer, state: &Path) -> Result<Toolchain, Refusal> {
     let client = offer
         .rustc
         .parent()
@@ -204,7 +227,8 @@ fn toolchain_for(offer: &Offer, state: &Path) -> Result<Toolchain, String> {
         return Err(format!(
             "{} is not the `bin/rustc` of a toolchain",
             offer.rustc.display()
-        ));
+        )
+        .into());
     }
     let mut candidates = vec![client.to_path_buf()];
     let rustup = std::env::var_os("RUSTUP_HOME")
@@ -219,8 +243,16 @@ fn toolchain_for(offer: &Offer, state: &Path) -> Result<Toolchain, String> {
     }
     // A toolchain of the right version without the standard library for the
     // client's target cannot compile for it: its compiler fails at once on a
-    // missing `core` or `std`, and the client compiles again itself.
-    let target = target_of(&offer.arguments);
+    // missing `core` or `std`, and the client compiles again itself. A
+    // client that would take a refusal for this target as one for the whole
+    // compiler is left to that, as before; so is a compilation that brings
+    // its own `core` and `std` (Cargo's `-Zbuild-std` passes them as
+    // `noprelude:` externs).
+    let builds_std = offer
+        .arguments
+        .iter()
+        .any(|argument| argument.starts_with("noprelude:"));
+    let target = target_of(&offer.arguments).filter(|_| offer.target_refusals && !builds_std);
     let library = target.and_then(target_library);
     let mut lacks_sources = false;
     let mut lacks_target = false;
@@ -253,12 +285,16 @@ fn toolchain_for(offer: &Offer, state: &Path) -> Result<Toolchain, String> {
             hide_rust_src: has_sources && !offer.rust_src,
         });
     }
-    Err(if lacks_target && let Some(target) = target {
-        format!(
-            "the toolchain for `{}` there has no standard library for `{target}`; run `rustup target add {target}` for it there",
-            offer.compiler
-        )
-    } else if lacks_sources {
+    if lacks_target && let Some(target) = target {
+        return Err(Refusal {
+            reason: format!(
+                "the toolchain for `{}` there has no standard library for `{target}`; run `rustup target add {target}` for it there",
+                offer.compiler
+            ),
+            target: true,
+        });
+    }
+    Err(if lacks_sources {
         format!(
             "the toolchain for `{}` there has no `rust-src` component and this machine's has; run `rustup component add rust-src` for it there",
             offer.compiler
@@ -268,7 +304,8 @@ fn toolchain_for(offer: &Offer, state: &Path) -> Result<Toolchain, String> {
             "no Rust toolchain installed there is `{}` for {}",
             offer.compiler, offer.host
         )
-    })
+    }
+    .into())
 }
 
 /// `rustc -vV` for a compiler here, remembered for as long as its file is

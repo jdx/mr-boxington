@@ -70,6 +70,11 @@ pub(crate) struct Offer {
     /// the server's compiler must find them exactly when the client's would.
     pub(crate) rust_src: bool,
     pub(crate) arguments: Vec<String>,
+    /// The client remembers a refusal for one target apart from one for the
+    /// whole compiler. A server tells a client that does not about a missing
+    /// target only by the compilation failing, as older servers do.
+    #[serde(default)]
+    pub(crate) target_refusals: bool,
 }
 
 /// Whether `rustc` is spelled as the compiler of a toolchain: an absolute
@@ -216,7 +221,12 @@ pub(crate) enum Message {
     /// Server: not now.
     Busy,
     /// Server: never, for the stated reason (no such compiler, no sandbox).
-    Refused { reason: String },
+    /// `target` when only the compilation's target is missing there.
+    Refused {
+        reason: String,
+        #[serde(default)]
+        target: bool,
+    },
     /// Client: the accepted compilation's inputs and command.
     Execute(Box<Execute>),
     /// Server: the input digests it does not hold.
