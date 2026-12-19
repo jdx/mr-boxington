@@ -1229,6 +1229,7 @@ fn seed_target_view(
         return;
     }
     let unit_donor = seed_units(
+        config,
         cargo,
         workspace_root,
         view,
@@ -1247,7 +1248,9 @@ fn seed_target_view(
 
 /// Copy registry build units from the first of `donors` that has them, and
 /// return that checkout.
+#[allow(clippy::too_many_arguments)]
 fn seed_units(
+    config: &Config,
     cargo: &std::ffi::OsStr,
     workspace_root: &Path,
     view: &Path,
@@ -1281,7 +1284,9 @@ fn seed_units(
     if !supported {
         return None;
     }
-    let outcome = crate::target_seed::seed(view, lane, profiles, &packages, donors);
+    let dates =
+        crate::target_seed::DatePolicy::detect(&config.ar_determinism, workspace_root, arguments);
+    let outcome = crate::target_seed::seed(view, lane, profiles, &packages, donors, dates);
     if let Some(donor) = &outcome.donor {
         crate::session::note(&format!(
             "mbx[target]: copied {} registry build units from {}",

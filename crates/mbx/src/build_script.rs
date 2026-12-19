@@ -53,6 +53,11 @@ struct Invocation<'a> {
 
 #[derive(Debug, Serialize)]
 struct Action<'a> {
+    /// `brepro` for a script whose archives mbx rewrites to the member date
+    /// `lib /Brepro` writes, which the script's own output does not show.
+    /// Absent from every other key, which stays as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_dates: Option<&'static str>,
     /// The `ZERO_AR_DATE` the script will read, so a change of archive policy
     /// is a different entry instead of a stale restore. See [`crate::ar`].
     archive_timestamps: Option<&'a str>,
@@ -502,7 +507,7 @@ fn install_embedded_launcher(mbx: &Path, executable: &Path) -> std::io::Result<(
 /// Pin `mbx` at `destination` by hard link, which Windows does not scan
 /// again, or by a copy when the two are on different volumes.
 #[cfg(mbx_build_script_launcher)]
-fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {
     let parent = destination
         .parent()
         .ok_or_else(|| std::io::Error::other("pinned shim has no parent directory"))?;
@@ -555,6 +560,138 @@ fn archive_timestamp_key() -> Option<String> {
     crate::ar::effective_zero_ar_date(ar_mode(), ar_profile().as_deref(), inherited.as_deref())
 }
 
+fn target_env() -> Option<String> {
+    std::env::var("CARGO_CFG_TARGET_ENV").ok()
+}
+
+/// Whether mbx rewrites the member dates of this script's archives.
+fn rewrites_archive_dates() -> bool {
+    crate::ar::rewrites_dates(
+        ar_mode(),
+        ar_profile().as_deref(),
+        std::env::var_os(crate::ar::ZERO_AR_DATE).is_some(),
+        target_env().as_deref(),
+    )
+}
+
+/// Before a script runs: whether an archive an earlier run rewrote is in its
+/// `OUT_DIR`, and the record of that run is cleared.
+fn begin_archive_dates() -> bool {
+    let Some(out_dir) = std::env::var_os("OUT_DIR") else {
+        return false;
+    };
+    if !crate::ar::is_msvc_target(target_env().as_deref()) {
+        return false;
+    }
+    let earlier = crate::ar::has_rewritten_archive(Path::new(&out_dir));
+    if crate::ar::mark_pending(Path::new(&out_dir)).is_err() {
+        // A record that names rewritten archives is history to keep, as it
+        // stands; any other would only vouch for a run that is starting.
+        let keeps_history = matches!(
+            crate::ar::read_record(Path::new(&out_dir)),
+            Some((
+                crate::ar::DateState::Rewritten | crate::ar::DateState::Pending,
+                _
+            ))
+        );
+        if !keeps_history {
+            crate::ar::remove_record(Path::new(&out_dir));
+        } else {
+            // The record could not be marked, so it still stands while the
+            // script runs. Nothing from this run is published, and seeding
+            // checks a `rewritten` record against the archives themselves.
+            return true;
+        }
+    }
+    earlier
+}
+
+/// Bring `out_dir`'s archives and the record beside it in line with the
+/// policy after a script ran. Returns whether the run may be published.
+fn settle_archive_dates(out_dir: &Path, earlier_rewritten: bool) -> bool {
+    if !crate::ar::is_msvc_target(target_env().as_deref()) {
+        return true;
+    }
+    if rewrites_archive_dates() {
+        return match crate::ar::rewrite_out_dir(out_dir) {
+            Ok(archives) => {
+                if let Err(error) =
+                    crate::ar::write_record(out_dir, crate::ar::DateState::Rewritten, &archives)
+                {
+                    // Seeding trusts only a record, so none is safe.
+                    crate::ar::remove_record(out_dir);
+                    log::debug!("archive-date record was not written: {error}");
+                }
+                true
+            }
+            Err(error) => {
+                // Some archives may already be rewritten: the record stays
+                // pending, naming every archive it knew and every one found,
+                // so a later run knows. If they cannot be listed, the record
+                // as `begin_archive_dates` left it is not overwritten.
+                if let Ok(found) = crate::ar::archives_in(out_dir) {
+                    let mut names: std::collections::BTreeSet<String> = found
+                        .iter()
+                        .map(|archive| crate::ar::relative_name(out_dir, archive))
+                        .collect();
+                    if let Some((_, earlier)) = crate::ar::read_record(out_dir) {
+                        names.extend(earlier);
+                    }
+                    let names: Vec<String> = names.into_iter().collect();
+                    let _ = crate::ar::write_record(out_dir, crate::ar::DateState::Pending, &names);
+                }
+                session::report_shim_warning(&format!(
+                    "archive member dates were not rewritten, so the build-script result is not cached: {error}"
+                ));
+                record_bypass("build-script-archive-dates");
+                false
+            }
+        };
+    }
+    // An earlier run's rewritten archive that this run left alone would be
+    // published under a key that says nothing was rewritten.
+    if earlier_rewritten {
+        // The record is kept, so the next run knows the same until the
+        // script replaces those archives.
+        if let Ok(archives) = crate::ar::archives_in(out_dir) {
+            let names: Vec<String> = archives
+                .iter()
+                .map(|archive| crate::ar::relative_name(out_dir, archive))
+                .collect();
+            let _ = crate::ar::write_record(out_dir, crate::ar::DateState::Rewritten, &names);
+        }
+        record_bypass("build-script-archive-dates");
+        return false;
+    }
+    if let Err(error) = crate::ar::write_record(out_dir, crate::ar::DateState::Kept, &[]) {
+        crate::ar::remove_record(out_dir);
+        log::debug!("archive-date record was not written: {error}");
+    }
+    true
+}
+
+/// Record what a restored result's archives carry, which its key decided.
+fn record_restored_archive_dates(out_dir: &Path) {
+    if !crate::ar::is_msvc_target(target_env().as_deref()) {
+        return;
+    }
+    let result = if rewrites_archive_dates() {
+        crate::ar::archives_in(out_dir).and_then(|archives| {
+            let names: Vec<String> = archives
+                .iter()
+                .map(|archive| crate::ar::relative_name(out_dir, archive))
+                .collect();
+            crate::ar::write_record(out_dir, crate::ar::DateState::Rewritten, &names)
+        })
+    } else {
+        crate::ar::write_record(out_dir, crate::ar::DateState::Kept, &[])
+    };
+    if let Err(error) = result {
+        crate::ar::remove_record(out_dir);
+        log::debug!("archive-date record was not written: {error}");
+    }
+}
+
 /// Time this build-script run as its own unit, until the returned guard drops.
 ///
 /// Held by the shim around both the cached run and the uncached fallback, so
@@ -582,8 +719,22 @@ pub(crate) fn run_real() -> ExitCode {
     command.args(session::build_script_arguments());
     command.env_remove(session::BUILD_SCRIPT_SHIM_PATH_ENV);
     apply_ar_determinism(&mut command);
+    // Only where an mbx session supplies the policy: plain Cargo does not load
+    // a saved `ar_determinism`, and must not rewrite under the default.
+    let in_session = std::env::var_os(session::AR_DETERMINISM_ENV).is_some();
+    let earlier_rewritten = in_session && begin_archive_dates();
     match command.status() {
-        Ok(status) => crate::materialize::exit_code(status),
+        Ok(status) => {
+            // Nothing is published here, but the archives the script made
+            // still get the dates the cache would give them.
+            if in_session
+                && status.success()
+                && let Some(out_dir) = std::env::var_os("OUT_DIR")
+            {
+                settle_archive_dates(Path::new(&out_dir), earlier_rewritten);
+            }
+            crate::materialize::exit_code(status)
+        }
         Err(error) => {
             eprintln!("mbx[error]: failed to execute the build script: {error}");
             ExitCode::FAILURE
@@ -622,6 +773,9 @@ pub(crate) fn run() -> Result<ExitCode> {
         // script republishes it, where bypassing would leave it broken.
         match restore(&action, &action_bytes, &prediction) {
             Ok(Some(restored)) => {
+                if let Some(out_dir) = std::env::var_os("OUT_DIR") {
+                    record_restored_archive_dates(Path::new(&out_dir));
+                }
                 record_action_hit(&action, restored.stats, &stats_label());
                 replay_bytes(&restored.stdout, &restored.stderr)?;
                 // A grouped export follows this run's receipt rather than the
@@ -651,6 +805,9 @@ pub(crate) fn run() -> Result<ExitCode> {
         let _ = session::request_agent(&requests);
     }
 
+    // Whatever the last run recorded no longer holds once this one starts: a
+    // script that dies half way must not leave a record that vouches for it.
+    let earlier_rewritten = begin_archive_dates();
     let mut command = Command::new(&real);
     command.args(session::build_script_arguments());
     command.env_remove(session::BUILD_SCRIPT_SHIM_PATH_ENV);
@@ -670,7 +827,12 @@ pub(crate) fn run() -> Result<ExitCode> {
         return Ok(crate::materialize::exit_code(output.status));
     }
 
+    let publishable = std::env::var_os("OUT_DIR")
+        .is_none_or(|out_dir| settle_archive_dates(Path::new(&out_dir), earlier_rewritten));
     let caching = (|| -> Result<()> {
+        if !publishable {
+            return Ok(());
+        }
         let CheckoutHead::Read(commit) = &head else {
             record_bypass("build-script-unreadable-head");
             return Ok(());
@@ -1209,6 +1371,7 @@ fn build_action(
         .unwrap_or_default();
     let archive_timestamps = archive_timestamp_key();
     let bytes = canonical_json(&Action {
+        archive_dates: rewrites_archive_dates().then_some("brepro"),
         archive_timestamps: archive_timestamps.as_deref(),
         binary_action,
         cargo_environment: &cargo_environment,
