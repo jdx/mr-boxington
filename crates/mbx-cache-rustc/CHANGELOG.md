@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.3](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.25.2...mbx-cache-rustc-v0.25.3) - 2026-12-19
+
+### Added
+
+- *(cache)* cache Windows executables that export symbols with /EXPORT: ([#1240](https://github.com/jdx/mr-boxington/pull/1240))
+
+### Fixed
+
+- *(cache-rustc)* cache compiles that pass -Znext-solver=no ([#1247](https://github.com/jdx/mr-boxington/pull/1247))
+- *(cache)* restore the PDB of an MSVC link built without debuginfo ([#1246](https://github.com/jdx/mr-boxington/pull/1246))
+
 ## [0.25.2](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.25.1...mbx-cache-rustc-v0.25.2) - 2026-12-18
 
 ### Added
