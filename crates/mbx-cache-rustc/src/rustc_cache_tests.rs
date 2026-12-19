@@ -4064,6 +4064,51 @@ fn a_compiled_resource_link_argument_is_a_required_input_on_msvc() {
     ));
 }
 
+/// Only the resource differs between these actions: the invocation, the source
+/// and the linker are the same, so the key must follow its content, and two
+/// checkouts holding the same resource must agree on it.
+#[cfg(target_env = "msvc")]
+#[test]
+fn a_compiled_resource_is_keyed_by_content_and_not_by_checkout() {
+    let key = |checkout: &str, contents: &str| {
+        let directory = tempfile::tempdir().unwrap();
+        let resource = directory.path().join("out").join("viewer_res.res");
+        std::fs::create_dir_all(resource.parent().unwrap()).unwrap();
+        write_compiled_resource(&resource, "icon");
+        let resource_text = resource.to_str().unwrap().to_owned();
+        let invocation = RustcInvocation::parse_with(
+            &args(&[
+                "--crate-name=viewer",
+                "--crate-type=bin",
+                "--emit=dep-info,link",
+                "--out-dir=target/debug/deps",
+                &format!("-Clink-arg={resource_text}"),
+                "src/main.rs",
+            ]),
+            native_links(),
+        )
+        .unwrap();
+        let mut context = context(&[("src/main.rs", "source"), (&resource_text, contents)]);
+        context
+            .path_mappings
+            .push(PathMapping::new(directory.path().join("out"), "out_dir"));
+        let action = invocation
+            .action_linked_by(context, Some(test_linker()))
+            .unwrap();
+        // The checkout's own directory never reaches the key.
+        let json = String::from_utf8(action.bytes).unwrap();
+        assert!(
+            !json.contains(directory.path().to_str().unwrap()),
+            "{checkout}: {json}"
+        );
+        assert!(json.contains("${out_dir}"), "{checkout}: {json}");
+        action.digest
+    };
+
+    assert_eq!(key("first", "icon"), key("second", "icon"));
+    assert_ne!(key("first", "icon"), key("third", "other icon"));
+}
+
 /// The grammar behind that: a number after `/STACK:` and `/Brepro`, with the
 /// case and the `-` spelling the linker itself accepts.
 #[test]
