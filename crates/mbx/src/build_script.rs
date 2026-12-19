@@ -507,7 +507,7 @@ fn install_embedded_launcher(mbx: &Path, executable: &Path) -> std::io::Result<(
 /// Pin `mbx` at `destination` by hard link, which Windows does not scan
 /// again, or by a copy when the two are on different volumes.
 #[cfg(mbx_build_script_launcher)]
-fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {
     let parent = destination
         .parent()
         .ok_or_else(|| std::io::Error::other("pinned shim has no parent directory"))?;
