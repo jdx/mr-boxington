@@ -596,6 +596,11 @@ fn begin_archive_dates() -> bool {
         );
         if !keeps_history {
             crate::ar::remove_record(Path::new(&out_dir));
+        } else {
+            // The record could not be marked, so it still stands while the
+            // script runs. Nothing from this run is published, and seeding
+            // checks a `rewritten` record against the archives themselves.
+            return true;
         }
     }
     earlier
