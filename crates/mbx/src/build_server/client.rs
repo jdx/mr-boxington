@@ -4,8 +4,8 @@
 use super::{
     COMMAND_ENV, Execute, Finished, InputFile, Message, Offer, PROTOCOL, RUST_SRC, SERVERS_ENV,
     SSH_ENV, Watch, Watched, artifact_path, is_toolchain_compiler, millis, never_waiting,
-    read_message, read_payload, read_payload_into, server_slug, servers_from, with_heartbeat,
-    write_message, write_message_from,
+    read_message, read_payload, read_payload_into, server_slug, servers_from, target_of,
+    with_heartbeat, write_message, write_message_from,
 };
 use eyre::{Result, WrapErr, bail, ensure, eyre};
 use mbx_cache_core::{
@@ -185,9 +185,17 @@ impl Candidate {
         for server in &self.servers {
             let slug = server_slug(server);
             let general = self.state.join("hints").join(&slug);
+            // A server refuses a compiler for its version, its sources or its
+            // target, so what it refused is all three: a server without the
+            // standard library for one target still takes the host's.
+            let refused = format!(
+                "{}\0{}",
+                self.offer.compiler,
+                target_of(&self.offer.arguments).unwrap_or(&self.offer.host)
+            );
             let compiler = self.state.join("hints").join(format!(
                 "{slug}-{}",
-                &blake3::hash(self.offer.compiler.as_bytes()).to_hex()[..8]
+                &blake3::hash(refused.as_bytes()).to_hex()[..8]
             ));
             if hint_active(&general) || hint_active(&compiler) {
                 continue;
@@ -867,7 +875,12 @@ impl Accepted {
         record.compile_ms = finished.compile_ns / 1_000_000;
         // A compiler error and a file this client failed to send look the
         // same from here, so neither is reported: the compilation runs again
-        // locally and that run's diagnostics are the ones shown.
+        // locally and that run's diagnostics are the ones shown. The log keeps
+        // the server's first error, so that a server failing what this
+        // machine compiles is found from it afterwards.
+        if finished.code != Some(0) {
+            record.server_error = first_error(&stderr);
+        }
         ensure!(
             finished.code == Some(0),
             "the compiler failed on the server ({})",
@@ -2072,6 +2085,38 @@ struct Record {
     compile_ms: u64,
     received_bytes: u64,
     total_ms: u64,
+    /// The first error the compiler reported on the server, when it failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_error: Option<String>,
+}
+
+/// The longest error [`Record`] keeps.
+const SERVER_ERROR_CHARS: usize = 500;
+
+/// The first error in a compiler's standard error, which holds JSON
+/// diagnostics when Cargo asked for them and plain text otherwise.
+pub(super) fn first_error(stderr: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Diagnostic {
+        level: String,
+        message: String,
+    }
+    let text = String::from_utf8_lossy(stderr);
+    let error = text
+        .lines()
+        .find_map(|line| {
+            serde_json::from_str::<Diagnostic>(line)
+                .ok()
+                .filter(|diagnostic| diagnostic.level.starts_with("error"))
+                .map(|diagnostic| diagnostic.message)
+        })
+        .or_else(|| {
+            text.lines()
+                .find(|line| line.starts_with("error"))
+                .or_else(|| text.lines().find(|line| !line.trim().is_empty()))
+                .map(str::to_owned)
+        })?;
+    Some(error.chars().take(SERVER_ERROR_CHARS).collect())
 }
 
 impl Record {

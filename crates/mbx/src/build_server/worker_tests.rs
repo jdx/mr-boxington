@@ -170,6 +170,51 @@ fn only_the_rustc_of_a_toolchain_is_asked_its_version() {
 }
 
 #[test]
+fn a_toolchain_without_the_targets_standard_library_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = tempfile::tempdir().unwrap();
+    let toolchain = tempfile::tempdir().unwrap();
+    let rustc = toolchain.path().join("bin/rustc");
+    std::fs::create_dir_all(rustc.parent().unwrap()).unwrap();
+    std::fs::write(
+        &rustc,
+        "#!/bin/sh\necho 'rustc 0.0.0 (a test compiler)'\necho 'host: x86_64-unknown-linux-gnu'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut offer = offer(rustc.to_str().unwrap());
+    offer.compiler = "rustc 0.0.0 (a test compiler)".into();
+
+    // For its host it needs no other target.
+    assert!(toolchain_for(&offer, state.path()).is_ok());
+
+    for arguments in [
+        vec!["--target".to_owned(), "x86_64-pc-windows-gnu".to_owned()],
+        vec!["--target=x86_64-pc-windows-gnu".to_owned()],
+    ] {
+        offer.arguments = arguments;
+        let reason = toolchain_for(&offer, state.path()).err().unwrap();
+        assert!(
+            reason.contains("no standard library for `x86_64-pc-windows-gnu`")
+                && reason.contains("rustup target add x86_64-pc-windows-gnu"),
+            "{reason}"
+        );
+    }
+
+    std::fs::create_dir_all(
+        toolchain
+            .path()
+            .join("lib/rustlib/x86_64-pc-windows-gnu/lib"),
+    )
+    .unwrap();
+    assert!(toolchain_for(&offer, state.path()).is_ok());
+
+    // A target specification file is no toolchain's to hold.
+    offer.arguments = vec!["--target".into(), "/specs/custom.json".into()];
+    assert!(toolchain_for(&offer, state.path()).is_ok());
+}
+
+#[test]
 fn a_compiler_is_killed_once_a_write_to_the_client_runs_out_of_time() {
     use std::os::unix::process::ExitStatusExt;
     // A client that is alive and reads nothing: its end stays open.

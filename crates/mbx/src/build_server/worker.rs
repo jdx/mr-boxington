@@ -6,8 +6,8 @@
 
 use super::{
     Execute, Finished, Message, Offer, PROTOCOL, RUST_SRC, Watch, Watched, artifact_path,
-    compiler_version, is_toolchain_compiler, never_waiting, read_message, with_heartbeat,
-    write_message, write_message_from,
+    compiler_version, is_toolchain_compiler, never_waiting, read_message, target_library,
+    target_of, with_heartbeat, write_message, write_message_from,
 };
 use crate::config::Config;
 use crate::scheduler::{Admission, Demand};
@@ -217,7 +217,13 @@ fn toolchain_for(offer: &Offer, state: &Path) -> Result<Toolchain, String> {
         installed.sort();
         candidates.extend(installed);
     }
+    // A toolchain of the right version without the standard library for the
+    // client's target cannot compile for it: its compiler fails at once on a
+    // missing `core` or `std`, and the client compiles again itself.
+    let target = target_of(&offer.arguments);
+    let library = target.and_then(target_library);
     let mut lacks_sources = false;
+    let mut lacks_target = false;
     for candidate in candidates {
         let Some(verbose) = verbose_version(&candidate.join(program), state) else {
             continue;
@@ -234,13 +240,25 @@ fn toolchain_for(offer: &Offer, state: &Path) -> Result<Toolchain, String> {
             lacks_sources = true;
             continue;
         }
+        if library
+            .as_ref()
+            .is_some_and(|library| !candidate.join(library).is_dir())
+        {
+            lacks_target = true;
+            continue;
+        }
         return Ok(Toolchain {
             server: candidate,
             client: client.to_path_buf(),
             hide_rust_src: has_sources && !offer.rust_src,
         });
     }
-    Err(if lacks_sources {
+    Err(if lacks_target && let Some(target) = target {
+        format!(
+            "the toolchain for `{}` there has no standard library for `{target}`; run `rustup target add {target}` for it there",
+            offer.compiler
+        )
+    } else if lacks_sources {
         format!(
             "the toolchain for `{}` there has no `rust-src` component and this machine's has; run `rustup component add rust-src` for it there",
             offer.compiler

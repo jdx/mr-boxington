@@ -983,3 +983,53 @@ fn a_shared_connection_that_stays_behind_is_replaced() {
     assert!(!transport.stalled().exists());
     assert!(eventually(|| transport.calls().len() == 1));
 }
+
+#[test]
+fn the_target_is_read_from_either_spelling_of_the_flag() {
+    let arguments = |list: &[&str]| list.iter().map(|one| one.to_string()).collect::<Vec<_>>();
+    assert_eq!(target_of(&arguments(&["--crate-name", "demo"])), None);
+    assert_eq!(
+        target_of(&arguments(&["--target", "wasm32-unknown-unknown"])),
+        Some("wasm32-unknown-unknown")
+    );
+    assert_eq!(
+        target_of(&arguments(&["--target=x86_64-pc-windows-gnu"])),
+        Some("x86_64-pc-windows-gnu")
+    );
+    assert_eq!(
+        target_library("x86_64-pc-windows-gnu"),
+        Some(Path::new("lib/rustlib/x86_64-pc-windows-gnu/lib").to_path_buf())
+    );
+    // A specification file, or anything that would leave the toolchain.
+    assert_eq!(target_library("/specs/custom.json"), None);
+    assert_eq!(target_library("custom.json"), None);
+    assert_eq!(target_library(".."), None);
+    assert_eq!(target_library(""), None);
+}
+
+#[test]
+fn the_first_compiler_error_is_kept_for_the_log() {
+    let json = concat!(
+        r#"{"$message_type":"diagnostic","message":"unused import","level":"warning"}"#,
+        "\n",
+        r#"{"$message_type":"diagnostic","message":"can't find crate for `core`","level":"error"}"#,
+        "\n",
+        r#"{"$message_type":"diagnostic","message":"aborting due to 1 previous error","level":"error"}"#,
+        "\n",
+    );
+    assert_eq!(
+        client::first_error(json.as_bytes()).as_deref(),
+        Some("can't find crate for `core`")
+    );
+    let text = "warning: unused\nerror[E0463]: can't find crate for `core`\n";
+    assert_eq!(
+        client::first_error(text.as_bytes()).as_deref(),
+        Some("error[E0463]: can't find crate for `core`")
+    );
+    assert_eq!(client::first_error(b""), None);
+    let long = format!("error: {}", "x".repeat(2000));
+    assert_eq!(
+        client::first_error(long.as_bytes()).map(|kept| kept.chars().count()),
+        Some(500)
+    );
+}
