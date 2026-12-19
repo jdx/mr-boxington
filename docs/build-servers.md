@@ -61,7 +61,9 @@ private incremental state under
 [`learned_incremental`](/configuration#learned-incremental), which keeps them
 on the building machine; set `learned_incremental = false`, or
 `MBX_LEARNED_INCREMENTAL=0`, to offer them, and turn off
-[`eager_incremental`](/configuration#eager-incremental) too if it is on. A local development build compiles
+[`eager_incremental`](/configuration#eager-incremental) too if it is on, and
+`shared_incremental` if it is set locally, since either keeps them here as
+well. A local development build compiles
 each workspace crate with private incremental state from the first time
 that checkout compiles it, and those compilations stay on the building
 machine. CI turns on [`shared_incremental`](/configuration#shared-incremental)
