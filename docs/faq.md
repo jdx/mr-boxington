@@ -63,6 +63,22 @@ other than Clippy's `clippy-driver` the same way for workspace crates: it
 defers to the wrapper and does not cache those compilations. See
 [Migrate from rust-cache or sccache](/cookbook/migrate#from-sccache).
 
+## Can I keep a `rustc-wrapper` that does something other than cache? {#keep-a-rustc-wrapper}
+
+Yes, if it runs its first argument with the arguments after it, as every
+`RUSTC_WRAPPER` program does. A wrapper that limits how many heavy compilations
+run at once on a machine is an example. Set
+[`wrap_existing_wrapper`](/cli/configuration#wrap-existing-wrapper)
+(`MBX_WRAP_EXISTING_WRAPPER=1`, or `wrap_existing_wrapper = true` in
+`.mbx.toml`) and mbx stops deferring: Cargo still runs mbx's compiler shim, and
+the shim runs `<your wrapper> <mbx shim> <rustc> <arguments>`. Your wrapper
+keeps its place in front of every compilation, so a lock or slot it holds stays
+held while mbx restores or compiles behind it, and the compilation is cached.
+The wrapper also runs for a cache hit and for the compiler queries Cargo makes,
+and each compilation starts one more process. It is off by default, and it does
+not apply to `RUSTC_WORKSPACE_WRAPPER`. Do not use it with sccache, which
+caches too.
+
 ## Can I use mbx together with blaze? {#can-i-use-mbx-together-with-ra-jit}
 
 Yes. [blaze](https://github.com/indexable-inc/blaze), formerly ra-jit, sets

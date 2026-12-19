@@ -1273,3 +1273,65 @@ fn cli_clippy_driver_is_cached_and_not_exported_to_tests() {
         "the clippy-driver compile was not reused: {stats}"
     );
 }
+
+/// With `MBX_WRAP_EXISTING_WRAPPER=1`, a project's own `rustc-wrapper` keeps
+/// its place in front of every compilation and mbx caches behind it: the second
+/// build is answered from the cache, and the wrapper still ran for it.
+#[test]
+fn a_configured_wrapper_runs_in_front_of_the_cache_when_asked() {
+    let _build_lock = build_lock();
+    let fixture = Fixture::new();
+    // A build-slot gate: it waits (here, not at all) and then runs its first
+    // argument with the rest. It adds nothing to the compiler's arguments.
+    let gate = fixture.root.join("gate-wrapper");
+    std::fs::write(
+        &gate,
+        "#!/bin/sh\nfor argument in \"$@\"; do\n    case \"$argument\" in\n        --crate-name) printf 'gate:compile\\n' >> \"$MBX_TEST_WRAPPER_LOG\"; break ;;\n    esac\ndone\nprintf 'gate:argv0=%s\\n' \"$1\" >> \"$MBX_TEST_WRAPPER_LOG\"\nexec \"$@\"\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&gate).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&gate, permissions).unwrap();
+    fixture.write_project_config(&Fixture::config(Some(&gate), None));
+    let cache = fixture.root.join("shared-cache");
+    let wrap = OsString::from("1");
+    let environment = [("MBX_WRAP_EXISTING_WRAPPER", wrap.as_os_str())];
+
+    let first = fixture.build_with_cache(true, "first", &[], &environment, None, Some(&cache));
+    let first_stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "{first_stderr}");
+    assert!(
+        !first_stderr.contains("deferring to it"),
+        "the wrapper was deferred to: {first_stderr}"
+    );
+    assert!(
+        fixture.wrapper_compiled("gate"),
+        "{}",
+        fixture.wrapper_log()
+    );
+    // The compiler the wrapper runs is the shim, which then runs rustc.
+    assert!(
+        fixture
+            .wrapper_log()
+            .lines()
+            .any(|line| line.starts_with("gate:argv0=") && line.contains("mbx-rustc")),
+        "{}",
+        fixture.wrapper_log()
+    );
+    let output = fixture.binary_output("first");
+
+    fixture.clear_wrapper_log();
+    let second = fixture.build_with_cache(true, "second", &[], &environment, None, Some(&cache));
+    let second_stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(second.status.success(), "{second_stderr}");
+    assert!(
+        fixture.wrapper_compiled("gate"),
+        "a cache hit still passes through the wrapper: {}",
+        fixture.wrapper_log()
+    );
+    assert!(
+        second_stderr.contains("1 hit") || second_stderr.contains("2 hits"),
+        "the second build was not answered from the cache: {second_stderr}"
+    );
+    assert_eq!(fixture.binary_output("second"), output);
+}

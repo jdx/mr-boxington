@@ -458,6 +458,21 @@ pub(crate) struct RawConfig {
     /// compiler shim itself.
     #[usage(env = "MBX_FORWARD_COMPILER_NOTIFICATIONS", default = true)]
     forward_compiler_notifications: bool,
+    /// Cache inside a `rustc-wrapper` the project already sets.
+    ///
+    /// By default mbx defers to a wrapper that is already configured
+    /// (`build.rustc-wrapper`, `RUSTC_WRAPPER`, or `CARGO_BUILD_RUSTC_WRAPPER`),
+    /// because it may do more than cache, and that build is not cached. With
+    /// this on, Cargo still runs mbx's shim, and the shim runs
+    /// `<your wrapper> <mbx shim> <rustc> <arguments>`: your wrapper keeps
+    /// its place (a lock or build slot it holds stays held while mbx restores
+    /// or compiles) and the compilation is cached inside it. The wrapper must
+    /// run its first argument with the remaining ones, as `RUSTC_WRAPPER`
+    /// programs do. It also runs for the compiler queries Cargo makes, and a
+    /// cache hit still passes through it. This may also be set in workspace
+    /// `.mbx.toml`; the environment variable wins.
+    #[usage(env = "MBX_WRAP_EXISTING_WRAPPER", default = false)]
+    wrap_existing_wrapper: bool,
     /// Send dev builds typed as plain `cargo` through blaze.
     ///
     /// When the Cargo shim receives `cargo build`, `run`, `test`, or `check`
@@ -1047,6 +1062,8 @@ pub struct Config {
     /// which the shim would otherwise delay until publication finished. The
     /// bytes are still captured for the cache entry and for verification.
     pub forward_compiler_notifications: bool,
+    /// Cache inside a project's own `rustc-wrapper` instead of deferring to it.
+    pub wrap_existing_wrapper: bool,
     pub remote: RemoteSettings,
     pub http: HttpSettings,
     pub gc: GcSettings,
@@ -1119,6 +1136,7 @@ impl Config {
             cc_store_path_specific: true,
             ar_determinism: "auto".into(),
             forward_compiler_notifications: true,
+            wrap_existing_wrapper: false,
             remote: Default::default(),
             http: Default::default(),
             gc: Default::default(),
@@ -1895,6 +1913,7 @@ impl Config {
             cc_store_path_specific: raw.cc_store_path_specific,
             ar_determinism: raw.ar_determinism,
             forward_compiler_notifications: raw.forward_compiler_notifications,
+            wrap_existing_wrapper: raw.wrap_existing_wrapper,
             remote: RemoteSettings {
                 url: raw.remote.url,
                 namespace: raw.remote.namespace,

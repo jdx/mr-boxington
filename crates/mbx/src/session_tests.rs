@@ -288,6 +288,7 @@ fn test_config(cache_dir: &Path) -> Config {
         cc: false,
         cc_store_path_specific: true,
         forward_compiler_notifications: true,
+        wrap_existing_wrapper: false,
         remote: Default::default(),
         http: Default::default(),
         gc: Default::default(),
@@ -402,6 +403,39 @@ async fn session_environment_directs_cargo_at_the_shim() {
     assert!(!values.contains_key("CARGO_INCREMENTAL"));
     assert_eq!(values.get(VERIFY_ENV).unwrap(), "0");
     assert_eq!(values.get(BUILD_SCRIPT_EXECUTION_ENV).unwrap(), "0");
+
+    session.finish().await.unwrap();
+}
+
+/// Asked to cache inside the project's wrapper, a session still carries that
+/// wrapper to the shim, but no longer treats the build as one that caches
+/// nothing: Cargo's incremental setting is handled as in any cached build.
+#[tokio::test]
+async fn a_wrapper_the_session_runs_inside_does_not_defer_the_build() {
+    let cache = tempfile::tempdir().unwrap();
+    let session_dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        wrap_existing_wrapper: true,
+        ..test_config(cache.path())
+    };
+    let session = CacheSession::start(session_dir.path(), &config)
+        .await
+        .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut values = BTreeMap::from([("RUSTC_WRAPPER".into(), "existing".into())]);
+    let run = session
+        .begin(
+            workspace.path(),
+            &workspace.path().join("target"),
+            &["build".to_string()],
+            &mut values,
+        )
+        .await;
+
+    assert!(run.is_some());
+    assert_eq!(values.get(PREVIOUS_RUSTC_WRAPPER_ENV).unwrap(), "existing");
+    assert_eq!(values.get(WRAP_EXISTING_WRAPPER_ENV).unwrap(), "1");
+    assert_eq!(values.get("CARGO_INCREMENTAL").unwrap(), "0");
 
     session.finish().await.unwrap();
 }

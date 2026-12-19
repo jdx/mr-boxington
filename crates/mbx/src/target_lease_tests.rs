@@ -92,6 +92,7 @@ fn lease_test_config(root: &Path, views: bool) -> Config {
         cc: false,
         cc_store_path_specific: true,
         forward_compiler_notifications: true,
+        wrap_existing_wrapper: false,
         remote: Default::default(),
         http: Default::default(),
         gc: Default::default(),

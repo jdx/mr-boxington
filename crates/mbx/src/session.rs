@@ -108,6 +108,9 @@ pub(crate) const STORE_HARDLINK_ENV: &str = "MBX_SESSION_STORE_HARDLINK";
 pub(crate) const SHARE_WORKSPACE_ROOT_ENV: &str = "MBX_SHARE_WORKSPACE_ROOT";
 pub(crate) const BUILD_SCRIPT_EXECUTION_ENV: &str = "MBX_BUILD_SCRIPT_EXECUTION";
 pub(crate) const FORWARD_COMPILER_NOTIFICATIONS_ENV: &str = "MBX_FORWARD_COMPILER_NOTIFICATIONS";
+/// Set to `1` when the shim should run inside a wrapper the project already
+/// configured instead of deferring to it.
+pub(crate) const WRAP_EXISTING_WRAPPER_ENV: &str = "MBX_WRAP_EXISTING_WRAPPER";
 pub(crate) const BUILD_SCRIPT_SHIM_PATH_ENV: &str = "MBX_BUILD_SCRIPT_SHIM_PATH";
 pub(crate) const AR_DETERMINISM_ENV: &str = "MBX_AR_DETERMINISM";
 pub(crate) const EAGER_INCREMENTAL_ENV: &str = "MBX_SESSION_EAGER_INCREMENTAL";
@@ -285,6 +288,7 @@ pub struct CacheSession {
     cc_store_path_specific: bool,
     build_script_execution: bool,
     forward_compiler_notifications: bool,
+    wrap_existing_wrapper: bool,
     agent: CacheAgent,
     /// The stream `mbx tui` watches, when event recording is on.
     events: Option<EventStream>,
@@ -464,6 +468,7 @@ impl CacheSession {
             cc_store_path_specific: config.cc_store_path_specific,
             build_script_execution: config.build_script_execution,
             forward_compiler_notifications: config.forward_compiler_notifications,
+            wrap_existing_wrapper: config.wrap_existing_wrapper,
             agent,
             events,
             scheduler_env: crate::scheduler::session_environment_with_jobs(config, cargo_jobs),
@@ -663,6 +668,10 @@ impl CacheSession {
             }
             .into(),
         );
+        environment.insert(
+            WRAP_EXISTING_WRAPPER_ENV.into(),
+            if self.wrap_existing_wrapper { "1" } else { "0" }.into(),
+        );
         for (name, value) in &self.scheduler_env {
             environment.insert(name.clone(), value.clone());
         }
@@ -673,13 +682,19 @@ impl CacheSession {
         if let Some(previous) = environment.insert("RUSTC_WRAPPER".into(), shim.clone())
             && previous != shim
         {
-            deferring_to_wrapper = true;
-            // The shim defers to a wrapper that was already configured rather
-            // than compiling around it, since that wrapper may do more than
-            // cache. Say so, because the alternative is a silent no-op.
-            warn!(
-                "RUSTC_WRAPPER is already set to {previous}; deferring to it, so this build is not cached"
-            );
+            if self.wrap_existing_wrapper {
+                // The shim runs inside that wrapper and caches there.
+                log::debug!("RUSTC_WRAPPER is already set to {previous}; caching inside it");
+            } else {
+                deferring_to_wrapper = true;
+                // The shim defers to a wrapper that was already configured
+                // rather than compiling around it, since that wrapper may do
+                // more than cache. Say so, because the alternative is a
+                // silent no-op.
+                warn!(
+                    "RUSTC_WRAPPER is already set to {previous}; deferring to it, so this build is not cached"
+                );
+            }
             environment.insert(PREVIOUS_RUSTC_WRAPPER_ENV.into(), previous);
         }
         if let Some(previous) = environment.get("RUSTC_WORKSPACE_WRAPPER") {
@@ -2017,6 +2032,11 @@ pub fn run_rustc_shim() -> ExitCode {
     // Cargo captures the wrapper's stderr as compiler output. Keep mbx's own
     // diagnostics out of that stream; the session agent owns their display.
     reserve_stderr_for_compiler();
+    // Before anything reads the arguments: the project's wrapper comes first,
+    // and the call it makes back into this shim is the one that caches.
+    if let Some(wrapper) = wrapper_to_run_inside() {
+        return run_inside_wrapper(wrapper);
+    }
     let mut arguments = std::env::args_os().skip(1);
     let Some(rustc) = arguments.next() else {
         report_shim_error("the rustc shim expected the rustc executable as its first argument");
@@ -2092,6 +2112,64 @@ pub fn run_rustc_shim() -> ExitCode {
         bypassed,
         opaque_workspace_wrapper,
     )
+}
+
+/// The wrapper this shim should run inside, when the session was asked to
+/// cache inside the project's own `rustc-wrapper` (`wrap_existing_wrapper`).
+///
+/// The call the wrapper makes back to this shim carries no
+/// `MBX_PREVIOUS_RUSTC_WRAPPER`, so it finds nothing to run inside and
+/// compiles or restores as an unwrapped shim does.
+fn wrapper_to_run_inside() -> Option<OsString> {
+    std::env::var_os(WRAP_EXISTING_WRAPPER_ENV).filter(|value| value == "1")?;
+    std::env::var_os(PREVIOUS_RUSTC_WRAPPER_ENV).filter(|wrapper| !wrapper.is_empty())
+}
+
+/// Run `<wrapper> <this shim> <arguments>`: Cargo's call with the project's
+/// wrapper in front, so a gate that waits and then runs its first argument
+/// holds its place while the shim behind it restores or compiles.
+fn run_inside_wrapper(wrapper: OsString) -> ExitCode {
+    let mut arguments = std::env::args_os();
+    let Some(shim) = arguments.next() else {
+        report_shim_error("the rustc shim could not tell what its own path is");
+        return ExitCode::from(1);
+    };
+    let mut command = Command::new(wrapper);
+    command.arg(shim).args(arguments);
+    // What tells the next call it is the inner one. The workspace wrapper stays
+    // in place: it is how that call recognizes Cargo's nested argument list.
+    command.env_remove(PREVIOUS_RUSTC_WRAPPER_ENV);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+
+        let error = command.exec();
+        report_shim_error(&format!(
+            "the rustc shim failed to run the wrapper: {error}"
+        ));
+        ExitCode::from(1)
+    }
+    #[cfg(windows)]
+    {
+        match command.status() {
+            Ok(status) => {
+                // SAFETY: this process only passes the wrapper's answer on.
+                // ExitProcess keeps Windows exception codes, which stable
+                // Rust's ExitCode cannot carry.
+                unsafe {
+                    windows_sys::Win32::System::Threading::ExitProcess(
+                        status.code().unwrap_or(1) as u32
+                    )
+                }
+            }
+            Err(error) => {
+                report_shim_error(&format!(
+                    "the rustc shim failed to run the wrapper: {error}"
+                ));
+                ExitCode::from(1)
+            }
+        }
+    }
 }
 
 /// Explicit Cargo targets must not affect host build scripts or proc macros.
