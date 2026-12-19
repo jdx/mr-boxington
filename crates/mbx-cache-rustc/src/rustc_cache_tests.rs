@@ -3035,6 +3035,35 @@ fn a_debug_native_program_caches_its_pdb() {
     );
 }
 
+/// rustc's MSVC linker passes `/DEBUG` whatever `-C debuginfo` says, so a link
+/// with debug info off still writes a PDB, and a restore has to bring it back
+/// with the program or leave another link's PDB beside it.
+#[cfg(target_env = "msvc")]
+#[test]
+fn a_native_program_without_debuginfo_caches_its_pdb() {
+    let working_dir = workspace();
+    let invocation = RustcInvocation::parse_with(
+        &args(&[
+            "--crate-name=widget",
+            "--test",
+            "--emit=dep-info,link",
+            "--out-dir=target/debug/deps",
+            "-Cdebuginfo=0",
+            "src/lib.rs",
+        ]),
+        native_links(),
+    )
+    .unwrap();
+
+    let outputs = invocation.outputs(&working_dir).unwrap();
+    assert!(
+        outputs
+            .files
+            .iter()
+            .any(|path| path.extension().is_some_and(|ext| ext == "pdb"))
+    );
+}
+
 /// rustc without `--target` links for the host by construction, which is the
 /// only linker this adapter can identify. Naming the host triple explicitly is
 /// not the same statement, so it is not assumed to be one.
