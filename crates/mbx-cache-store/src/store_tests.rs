@@ -2628,7 +2628,12 @@ fn evicts_rooted_objects_the_latest_build_did_not_use_before_ones_it_did() {
         &[only_earlier.clone(), shared.clone()],
     );
     let latest_action = store_result(&store, "latest action", std::slice::from_ref(&shared));
-    record_build(&store, &identity, &earlier, std::slice::from_ref(&earlier_action));
+    record_build(
+        &store,
+        &identity,
+        &earlier,
+        std::slice::from_ref(&earlier_action),
+    );
     // The manifest keeps every invocation either build predicted, so both
     // actions stay rooted while the latest checkout lives.
     record_build(
