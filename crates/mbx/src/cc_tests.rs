@@ -373,7 +373,7 @@ fn a_caller_policy_for_the_timestamp_warning_is_kept() {
         arguments: vec![OsString::from("/pathmap:C:\\w\\out=${target}")],
         values: Vec::new(),
     };
-    for policy in ["/we5048", "/w15048", "/wd5048", "-WE5048"] {
+    for policy in ["/we5048", "/w15048", "/wd5048", "/wo5048", "-WE5048"] {
         let arguments = vec![
             OsString::from("/experimental:deterministic"),
             OsString::from(policy),
