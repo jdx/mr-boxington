@@ -17,8 +17,9 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  # Share one bootstrap build and tool setup for the host Linux checks.
-  linux:
+  # Lint, policy, and documentation checks. They share no state with the Linux
+  # tests below, so the two jobs run side by side instead of one after the other.
+  lint:
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
     timeout-minutes: 20
     steps:
@@ -74,10 +75,33 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories
-      - name: Run lint, build, tests, and documentation checks
+      - name: Run lint and documentation checks
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: mise run ci
+        run: |
+          mise run lint ::: check:docs ::: check:links
+
+  # Build and test on the host Linux target; musl, macOS, and Windows follow below.
+  linux:
+    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          minimum_release_age: 0s
+      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+        with:
+          cache: rust
+      - name: Install Rust test target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Run build and tests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: mise run test
 
   test:
     strategy:
@@ -157,12 +181,6 @@ jobs:
           target_flags=()
           [[ -n "$TARGET" ]] && target_flags+=(--target "$TARGET")
           ./target/mbx-bootstrap/mbx${{ runner.os == 'Windows' && '.exe' || '' }} test --workspace "${target_flags[@]}"
-      # The Linux job lints with a different Rust and compiles out the
-      # `#[cfg(windows)]` code, so Windows-only lints surface only here.
-      - name: Lint on Windows
-        if: runner.os == 'Windows'
-        shell: bash
-        run: ./target/mbx-bootstrap/mbx.exe clippy --workspace --all-features --all-targets -- -D warnings
       - name: Run Bats behavioral tests
         if: runner.os != 'Windows'
         env:
@@ -170,10 +188,26 @@ jobs:
           # mise installs mbx from GitHub during the setup tests; anonymous
           # requests share the runner's 60-per-hour rate limit.
           MISE_GITHUB_TOKEN: ${{ github.token }}
-        run: test/bats/bin/bats test
+        run: test/bats/bin/bats --jobs 4 --parallel-binary-name rush test
       - name: Windows end-to-end tests
         if: runner.os == 'Windows'
         run: pwsh e2e-win/run.ps1
+
+  # The Linux lint job uses a different Rust and compiles out the
+  # `#[cfg(windows)]` code, so Windows-only lints surface only here. It is its
+  # own job so it runs beside the Windows tests rather than after them.
+  lint-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
   compatibility:
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
@@ -258,6 +292,8 @@ jobs:
     needs:
       - compatibility
       - fuzz
+      - lint
+      - lint-windows
       - linux
       - nightly
       - test
@@ -270,6 +306,8 @@ jobs:
       - name: Check job results
         if: |
           needs.fuzz.result != 'success' ||
+          needs.lint.result != 'success' ||
+          needs.lint-windows.result != 'success' ||
           needs.linux.result != 'success' ||
           needs.compatibility.result != 'success' ||
           needs.nightly.result != 'success' ||
