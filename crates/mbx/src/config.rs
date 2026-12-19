@@ -272,11 +272,12 @@ pub(crate) struct RawConfig {
     /// consecutive misses with changed sources. Off in CI (`CI` set to `1`, `true`, or `yes`), while
     /// `incremental` or `eager_incremental` is in effect, and for compilations
     /// selected for verification by `MBX_VERIFY` or `verify_sample_rate`.
-    /// Not used for compiles that use LTO or are optimized at any opt-level
-    /// above 0 (1, 2, 3, `s`, or `z`), where rustc's incremental local ThinLTO
-    /// can produce rlibs that do not link. A profile with `lto = "off"` or
-    /// `codegen-units = 1` stays eligible; Cargo's default `lto = false` does
-    /// not.
+    /// Not used for compiles that use LTO. Before rustc 1.100 it is also not
+    /// used at any opt-level above 0 (1, 2, 3, `s`, or `z`), where rustc's
+    /// incremental local ThinLTO can produce rlibs that do not link; a profile
+    /// with `lto = "off"` or `codegen-units = 1` stays eligible there, and
+    /// Cargo's default `lto = false` does not. rustc 1.100 and later no longer
+    /// has that problem, so those compiles are eligible.
     #[usage(
         key = "learned_incremental",
         env = "MBX_LEARNED_INCREMENTAL",

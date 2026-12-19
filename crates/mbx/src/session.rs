@@ -2399,7 +2399,7 @@ fn run_transparent_rustc(
     // placeholder name `___` alongside `--print`, and compile nothing.
     let is_query = is_compiler_query(described);
     let (incremental_flag, incremental_state) = bypassed
-        .and_then(|bypass| crate::rustc::bypassed_library_incremental(described, bypass))
+        .and_then(|bypass| crate::rustc::bypassed_library_incremental(&rustc, described, bypass))
         .map_or((None, None), |(flag, state)| (Some(flag), state));
     let demand = crate_name.as_deref().filter(|_| !is_query).map(|name| {
         transparent_compiler_demand(
