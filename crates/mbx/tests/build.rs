@@ -2305,6 +2305,46 @@ fn local_thin_lto_links_without_mbx_incremental() {
 }
 
 #[test]
+fn an_edit_in_a_new_module_survives_a_target_wipe_and_revert() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let root = project.path();
+    write_project(root);
+    std::fs::write(
+        root.join("src/main.rs"),
+        "fn main() { println!(\"{}\", fixture::double(3)); }\n",
+    )
+    .unwrap();
+    let check = |stage: &str, expected: &str| {
+        let stats = build(root, store.path(), &reports.path().join(stage));
+        let binary = root.join(format!(
+            "target/debug/fixture{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let output = Command::new(binary).output().unwrap();
+        assert!(output.status.success(), "{stage}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{stage}");
+        stats
+    };
+    check("cold.json", "6\n");
+    let module = root.join("src/factor.rs");
+    std::fs::write(&module, "pub const VALUE: u32 = 4;\n").unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "mod factor; pub fn double(x: u32) -> u32 { x * factor::VALUE }\n",
+    )
+    .unwrap();
+    let edited = check("added.json", "12\n");
+    assert!(compiled_incrementally(&edited) > 0, "{edited}");
+    wipe_target(root);
+    std::fs::write(&module, "pub const VALUE: u32 = 5;\n").unwrap();
+    check("changed.json", "15\n");
+    std::fs::write(&module, "pub const VALUE: u32 = 4;\n").unwrap();
+    check("reverted.json", "12\n");
+}
+
+#[test]
 fn learned_private_dependents_reuse_state_after_the_target_is_removed() {
     let store = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
