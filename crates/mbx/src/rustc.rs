@@ -295,6 +295,7 @@ fn compile_cached(
                 crate::build_script::CompilationInputs::for_package(
                     Path::new(out_dir),
                     Path::new(&manifest_dir),
+                    crate::build_script::cannot_run_proc_macro(scanned),
                 )
             })
             .transpose()?

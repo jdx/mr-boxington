@@ -11685,3 +11685,130 @@ fn an_msvc_executable_with_exports_is_restored_with_its_side_files() {
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1");
     }
 }
+
+/// Two clones of one commit whose `ver` library's build script watches the
+/// checkout's reflog, which every clone writes for itself. Returns the second
+/// clone's statistics after the first has filled the shared cache.
+fn build_two_clones_watching_the_reflog(ver_takes_an_extern: bool) -> serde_json::Value {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let origin = root.path().join("origin");
+    std::fs::create_dir_all(origin.join("ver/src")).unwrap();
+    std::fs::create_dir_all(origin.join("app/src")).unwrap();
+    std::fs::create_dir_all(origin.join("helper/src")).unwrap();
+    std::fs::write(
+        origin.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"ver\", \"app\", \"helper\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    let manifest = |name: &str, dependencies: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dependencies}"
+        )
+    };
+    let helper_dependency = if ver_takes_an_extern {
+        "helper = { path = \"../helper\" }\n"
+    } else {
+        ""
+    };
+    std::fs::write(
+        origin.join("ver/Cargo.toml"),
+        manifest("ver", helper_dependency),
+    )
+    .unwrap();
+    std::fs::write(origin.join("helper/Cargo.toml"), manifest("helper", "")).unwrap();
+    std::fs::write(origin.join("helper/src/lib.rs"), "pub fn help() {}\n").unwrap();
+    std::fs::write(
+        origin.join("app/Cargo.toml"),
+        manifest("app", "ver = { path = \"../ver\" }\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        origin.join("ver/build.rs"),
+        r#"fn main() {
+    let root = std::path::Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    println!("cargo:rerun-if-changed={}/.git/HEAD", root.display());
+    println!("cargo:rerun-if-changed={}/.git/logs/HEAD", root.display());
+    println!("cargo:rustc-env=VERSION=1.0.0");
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        origin.join("ver/src/lib.rs"),
+        "pub fn version() -> &'static str { env!(\"VERSION\") }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        origin.join("app/src/lib.rs"),
+        "pub fn show() -> &'static str { ver::version() }\n",
+    )
+    .unwrap();
+    std::fs::write(origin.join(".gitignore"), "target\n").unwrap();
+    generate_lockfile(&origin);
+    fixture_git(&origin, &["init", "-q", "-b", "main"]);
+    fixture_git(&origin, &["add", "-A"]);
+    fixture_git(&origin, &["commit", "-q", "-m", "initial"]);
+    let settings = [("MBX_SHARE_WORKSPACE_ROOT", "1")];
+    let mut second = None;
+    for name in ["a", "b"] {
+        let clone = root.path().join(name);
+        fixture_git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        // Each clone's reflog is its own.
+        let reflog = clone.join(".git/logs/HEAD");
+        let mut text = std::fs::read_to_string(&reflog).unwrap_or_default();
+        text.push_str(&format!("checkout of clone {name}\n"));
+        std::fs::create_dir_all(reflog.parent().unwrap()).unwrap();
+        std::fs::write(&reflog, text).unwrap();
+        let (stats, stderr) = build_with(
+            &clone,
+            store.path(),
+            &reports.path().join(format!("{name}.json")),
+            &settings,
+        );
+        if name == "b" {
+            let _ = stderr;
+            second = Some(stats);
+        }
+    }
+    second.unwrap()
+}
+
+/// A library that takes no extern and builds only as a library cannot run a
+/// proc macro, so a reflog that differs per clone no longer splits its key.
+#[test]
+fn clones_with_different_reflogs_share_a_library_that_can_run_no_proc_macro() {
+    let stats = build_two_clones_watching_the_reflog(false);
+    // The only miss is the build script's own compile, which reads the
+    // checkout's manifest directory.
+    assert_eq!(
+        count(&stats, "misses"),
+        1,
+        "`ver` and the crate built on it should hit in the second clone: {stats}"
+    );
+    assert!(count(&stats, "hits") >= 4, "{stats}");
+}
+
+/// With an `--extern` the library might run a proc macro that reads the
+/// reflog, so the reflog stays in its key and the second clone recompiles it.
+#[test]
+fn clones_with_different_reflogs_do_not_share_a_library_that_takes_an_extern() {
+    let stats = build_two_clones_watching_the_reflog(true);
+    let slow = stats["slow_compilations"].to_string();
+    assert!(
+        slow.contains("\"ver\""),
+        "`ver` should be recompiled in the second clone: {stats}"
+    );
+}
