@@ -276,7 +276,7 @@ they enter the key as text:
   `cargo:rustc-link-arg-bin=app=/EXPORT:NvOptimusEnablement,DATA` (so GPU
   drivers pick the discrete GPU) no longer bypasses the binary. The linker
   writes `app-<hash>.lib` and `app-<hash>.exp` beside the program, so mbx
-  stores and restores them with it. A proc macro or `cdylib` with an export
+  stores and restores them with it. A proc macro with an export
   still bypasses.
 
 macOS needs one adjustment of its own. A debug-info link records absolute

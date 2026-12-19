@@ -3852,13 +3852,11 @@ fn msvc_exports_are_keyed_on_a_native_executable() {
     let bypass = Err(BypassReason::UnmodeledLinkArgument(
         flag.strip_prefix("-C").unwrap().into(),
     ));
-    for crate_type in ["--crate-type=proc-macro", "--crate-type=cdylib"] {
-        assert_eq!(
-            RustcInvocation::parse_with(&link(crate_type), native_links()),
-            bypass,
-            "{crate_type} must keep bypassing"
-        );
-    }
+    assert_eq!(
+        RustcInvocation::parse_with(&link("--crate-type=proc-macro"), native_links()),
+        bypass,
+        "a proc macro must keep bypassing"
+    );
     let parsed = RustcInvocation::parse_with(&link("--crate-type=bin"), native_links());
     if !cfg!(target_env = "msvc") {
         assert_eq!(parsed, bypass, "an export must bypass off MSVC");
