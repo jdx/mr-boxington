@@ -70,6 +70,11 @@ pub(crate) struct Offer {
     /// the server's compiler must find them exactly when the client's would.
     pub(crate) rust_src: bool,
     pub(crate) arguments: Vec<String>,
+    /// The client remembers a refusal for one target apart from one for the
+    /// whole compiler. A server tells a client that does not about a missing
+    /// target only by the compilation failing, as older servers do.
+    #[serde(default)]
+    pub(crate) target_refusals: bool,
 }
 
 /// Whether `rustc` is spelled as the compiler of a toolchain: an absolute
@@ -87,6 +92,49 @@ pub(crate) fn is_toolchain_compiler(rustc: &Path) -> bool {
 
 /// Where a toolchain keeps the standard library's sources, when it has them.
 pub(crate) const RUST_SRC: &str = "lib/rustlib/src/rust/library";
+
+/// The target a compiler's command line builds for, when it names one.
+/// Without `--target` a compiler builds for its host.
+pub(crate) fn target_of(arguments: &[String]) -> Option<&str> {
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        if argument == "--target" {
+            return arguments.next().map(String::as_str);
+        }
+        if let Some(target) = argument.strip_prefix("--target=") {
+            return Some(target);
+        }
+    }
+    None
+}
+
+/// Whether a compiler's command line brings its own `core` and `std`, as
+/// Cargo's `-Zbuild-std` passes them: as `noprelude` externs, among other
+/// modifiers (`noprelude,nounused:core=…`). Such a compilation needs no
+/// standard library installed for its target.
+pub(crate) fn builds_std(arguments: &[String]) -> bool {
+    arguments.iter().any(|argument| {
+        argument
+            .split_once(':')
+            .is_some_and(|(modifiers, _)| modifiers.split(',').any(|one| one == "noprelude"))
+    })
+}
+
+/// Where a toolchain keeps the standard library it links for `target`, when a
+/// target named by its triple is installed. `None` for a target given as the
+/// path of a target specification, which no toolchain holds.
+// Only a server looks for another toolchain's targets, and servers are Linux.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn target_library(target: &str) -> Option<PathBuf> {
+    let triple = !target.is_empty()
+        && !target.ends_with(".json")
+        && target.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
+        && target != "."
+        && target != "..";
+    triple.then(|| Path::new("lib/rustlib").join(target).join("lib"))
+}
 
 /// The lines of `rustc -vV` that say which compiler build this is.
 // Only a server reads another compiler's version, and servers are Linux.
@@ -185,7 +233,12 @@ pub(crate) enum Message {
     /// Server: not now.
     Busy,
     /// Server: never, for the stated reason (no such compiler, no sandbox).
-    Refused { reason: String },
+    /// `target` when only the compilation's target is missing there.
+    Refused {
+        reason: String,
+        #[serde(default)]
+        target: bool,
+    },
     /// Client: the accepted compilation's inputs and command.
     Execute(Box<Execute>),
     /// Server: the input digests it does not hold.

@@ -135,6 +135,7 @@ fn offer(rustc: &str) -> Offer {
         host: "x86_64-unknown-linux-gnu".into(),
         rust_src: false,
         arguments: Vec::new(),
+        target_refusals: true,
     }
 }
 
@@ -152,7 +153,8 @@ fn only_the_rustc_of_a_toolchain_is_asked_its_version() {
     ] {
         let reason = toolchain_for(&offer(rustc), state.path())
             .err()
-            .unwrap_or_else(|| panic!("{rustc} was taken for a compiler"));
+            .unwrap_or_else(|| panic!("{rustc} was taken for a compiler"))
+            .reason;
         assert!(
             reason.contains("is not the `bin/rustc` of a toolchain")
                 || reason.contains("is not inside a toolchain"),
@@ -160,13 +162,85 @@ fn only_the_rustc_of_a_toolchain_is_asked_its_version() {
         );
     }
     // A well-formed path gets as far as looking for the compiler it names.
-    let reason = toolchain_for(&offer("/no/such/toolchain/bin/rustc"), state.path())
+    let refusal = toolchain_for(&offer("/no/such/toolchain/bin/rustc"), state.path())
         .err()
         .unwrap();
+    assert!(
+        !refusal.target,
+        "a missing compiler is refused whatever the target"
+    );
+    let reason = refusal.reason;
     assert!(
         reason.contains("no Rust toolchain installed there"),
         "{reason}"
     );
+}
+
+#[test]
+fn a_toolchain_without_the_targets_standard_library_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = tempfile::tempdir().unwrap();
+    let toolchain = tempfile::tempdir().unwrap();
+    let rustc = toolchain.path().join("bin/rustc");
+    std::fs::create_dir_all(rustc.parent().unwrap()).unwrap();
+    std::fs::write(
+        &rustc,
+        "#!/bin/sh\necho 'rustc 0.0.0 (a test compiler)'\necho 'host: x86_64-unknown-linux-gnu'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut offer = offer(rustc.to_str().unwrap());
+    offer.compiler = "rustc 0.0.0 (a test compiler)".into();
+
+    // For its host it needs no other target.
+    assert!(toolchain_for(&offer, state.path()).is_ok());
+
+    for arguments in [
+        vec!["--target".to_owned(), "x86_64-pc-windows-gnu".to_owned()],
+        vec!["--target=x86_64-pc-windows-gnu".to_owned()],
+    ] {
+        offer.arguments = arguments;
+        let refusal = toolchain_for(&offer, state.path()).err().unwrap();
+        assert!(refusal.target);
+        let reason = refusal.reason;
+        assert!(
+            reason.contains("no standard library for `x86_64-pc-windows-gnu`")
+                && reason.contains("rustup target add x86_64-pc-windows-gnu"),
+            "{reason}"
+        );
+    }
+
+    // A client that would take this refusal for one of the whole compiler
+    // is not refused: it finds out as it did before, from the compiler.
+    offer.target_refusals = false;
+    assert!(toolchain_for(&offer, state.path()).is_ok());
+    offer.target_refusals = true;
+
+    // `-Zbuild-std` brings its own `core` and `std`.
+    let target = offer.arguments.clone();
+    for external in [
+        "noprelude:core=/target/deps/libcore-0123.rlib",
+        "noprelude,nounused:core=/target/deps/libcore-0123.rlib",
+    ] {
+        offer.arguments = target.clone();
+        offer
+            .arguments
+            .extend(["--extern".to_owned(), external.to_owned()]);
+        assert!(toolchain_for(&offer, state.path()).is_ok(), "{external}");
+    }
+    offer.arguments = target;
+
+    std::fs::create_dir_all(
+        toolchain
+            .path()
+            .join("lib/rustlib/x86_64-pc-windows-gnu/lib"),
+    )
+    .unwrap();
+    assert!(toolchain_for(&offer, state.path()).is_ok());
+
+    // A target specification file is no toolchain's to hold.
+    offer.arguments = vec!["--target".into(), "/specs/custom.json".into()];
+    assert!(toolchain_for(&offer, state.path()).is_ok());
 }
 
 #[test]

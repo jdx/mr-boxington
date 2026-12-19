@@ -37,7 +37,8 @@ The server must:
   (`bwrap`), and allow it to create unprivileged user namespaces;
 - have the same Rust toolchain installed with rustup: the same release and
   commit, with the `rust-src` component if the building machine's toolchain
-  has it. The toolchain's name and location on the server do not matter.
+  has it, and with each target you cross-compile for added
+  (`rustup target add`). The toolchain's name and location on the server do not matter.
   The compiler has to be a toolchain's own `bin/rustc`, as rustup installs
   it: a compiler under another name compiles on the building machine.
 
@@ -112,10 +113,14 @@ instead, before Cargo is told anything about the server's attempt.
 
 A server can never fail a build. If it is unreachable, has no free slot, lacks
 the toolchain, or the compilation fails there for any reason, the compilation
-runs on the building machine as if no server were configured. mbx warns once
+runs on the building machine as if no server were configured. When a
+compilation fails on a server, the first error it reported there is kept in
+the `server_error` field of `build-server/client/log/compilations.jsonl`
+under the cache directory. mbx warns once
 when a server cannot be reached or refuses a toolchain, and then leaves it
-alone for a while: a minute when unreachable, ten minutes for a toolchain it
-does not have. Finding out that a server is unreachable holds up no
+alone for a while: a minute when unreachable, ten minutes for a toolchain or
+target it does not have. A refused target leaves the server's other targets
+in use. Finding out that a server is unreachable holds up no
 compilation either: the attempt to connect runs in the background and is
 given up after five seconds. A server that is connected and silent counts as
 unreachable:

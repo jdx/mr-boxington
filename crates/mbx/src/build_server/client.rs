@@ -3,9 +3,9 @@
 
 use super::{
     COMMAND_ENV, Execute, Finished, InputFile, Message, Offer, PROTOCOL, RUST_SRC, SERVERS_ENV,
-    SSH_ENV, Watch, Watched, artifact_path, is_toolchain_compiler, millis, never_waiting,
-    read_message, read_payload, read_payload_into, server_slug, servers_from, with_heartbeat,
-    write_message, write_message_from,
+    SSH_ENV, Watch, Watched, artifact_path, builds_std, is_toolchain_compiler, millis,
+    never_waiting, read_message, read_payload, read_payload_into, server_slug, servers_from,
+    target_of, with_heartbeat, write_message, write_message_from,
 };
 use eyre::{Result, WrapErr, bail, ensure, eyre};
 use mbx_cache_core::{
@@ -148,6 +148,7 @@ impl Candidate {
                 host,
                 rust_src,
                 arguments,
+                target_refusals: true,
             },
         })
     }
@@ -189,7 +190,21 @@ impl Candidate {
                 "{slug}-{}",
                 &blake3::hash(self.offer.compiler.as_bytes()).to_hex()[..8]
             ));
-            if hint_active(&general) || hint_active(&compiler) {
+            // A server without the standard library for one target still
+            // takes the compiler's others, so that refusal is kept apart.
+            let for_target = format!(
+                "{}\0{}",
+                self.offer.compiler,
+                target_of(&self.offer.arguments).unwrap_or(&self.offer.host)
+            );
+            let target = self.state.join("hints").join(format!(
+                "{slug}-{}",
+                &blake3::hash(for_target.as_bytes()).to_hex()[..8]
+            ));
+            // A compilation that brings its own standard library is not
+            // refused for a missing one.
+            let refused_target = !builds_std(&self.offer.arguments) && hint_active(&target);
+            if hint_active(&general) || hint_active(&compiler) || refused_target {
                 continue;
             }
             let Some((slot, lock)) = self.take_slot(&slug) else {
@@ -226,8 +241,9 @@ impl Candidate {
                     set_hint(&general, BUSY_FOR, "busy");
                     answered_in(&self.state, server, took);
                 }
-                Ok(Some((Answer::Refused(reason), _))) => {
-                    if set_hint(&compiler, REFUSED_FOR, &reason) {
+                Ok(Some((Answer::Refused(reason, only_target), _))) => {
+                    let refused = if only_target { &target } else { &compiler };
+                    if set_hint(refused, REFUSED_FOR, &reason) {
                         crate::session::report_shim_warning(&format!(
                             "build server {server} cannot compile for this build: {reason}"
                         ));
@@ -529,7 +545,8 @@ pub(super) fn is_portable(arguments: &[String]) -> bool {
 enum Answer {
     Accepted,
     Busy,
-    Refused(String),
+    /// Why, and whether only for this compilation's target.
+    Refused(String, bool),
 }
 
 /// A running `mbx build-server` and the streams to it.
@@ -662,14 +679,17 @@ impl Connection {
             bail!("the server did not answer with a hello");
         };
         if protocol != PROTOCOL {
-            return Ok(Answer::Refused(format!(
-                "mbx {version} there speaks build-server protocol {protocol} and this mbx speaks {PROTOCOL}; install the same mbx on both"
-            )));
+            return Ok(Answer::Refused(
+                format!(
+                    "mbx {version} there speaks build-server protocol {protocol} and this mbx speaks {PROTOCOL}; install the same mbx on both"
+                ),
+                false,
+            ));
         }
         match read_message(&mut self.reader)?.0 {
             Message::Accepted => Ok(Answer::Accepted),
             Message::Busy => Ok(Answer::Busy),
-            Message::Refused { reason } => Ok(Answer::Refused(reason)),
+            Message::Refused { reason, target } => Ok(Answer::Refused(reason, target)),
             _ => bail!("the server answered an offer with something else"),
         }
     }
@@ -867,7 +887,12 @@ impl Accepted {
         record.compile_ms = finished.compile_ns / 1_000_000;
         // A compiler error and a file this client failed to send look the
         // same from here, so neither is reported: the compilation runs again
-        // locally and that run's diagnostics are the ones shown.
+        // locally and that run's diagnostics are the ones shown. The log keeps
+        // the server's first error, so that a server failing what this
+        // machine compiles is found from it afterwards.
+        if finished.code != Some(0) {
+            record.server_error = first_error(&stderr);
+        }
         ensure!(
             finished.code == Some(0),
             "the compiler failed on the server ({})",
@@ -2080,6 +2105,65 @@ struct Record {
     compile_ms: u64,
     received_bytes: u64,
     total_ms: u64,
+    /// The first error the compiler reported on the server, when it failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_error: Option<String>,
+}
+
+/// `text` without the escape sequences a terminal colors it with.
+fn strip_ansi(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        if character != '\u{1b}' {
+            plain.push(character);
+            continue;
+        }
+        // CSI: `ESC [`, parameters, and a final byte from `@` to `~`.
+        if characters.next() == Some('[') {
+            for code in characters.by_ref() {
+                if ('@'..='~').contains(&code) {
+                    break;
+                }
+            }
+        }
+    }
+    plain
+}
+
+/// The longest error [`Record`] keeps.
+const SERVER_ERROR_CHARS: usize = 500;
+
+/// The first error in a compiler's standard error, which holds JSON
+/// diagnostics when Cargo asked for them and plain text otherwise.
+pub(super) fn first_error(stderr: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Diagnostic {
+        level: String,
+        message: String,
+    }
+    let text = strip_ansi(&String::from_utf8_lossy(stderr));
+    let error = text
+        .lines()
+        .find_map(|line| {
+            serde_json::from_str::<Diagnostic>(line)
+                .ok()
+                .filter(|diagnostic| diagnostic.level.starts_with("error"))
+                .map(|diagnostic| diagnostic.message)
+        })
+        .or_else(|| {
+            text.lines()
+                .find(|line| line.starts_with("error"))
+                .or_else(|| text.lines().find(|line| !line.trim().is_empty()))
+                .map(str::to_owned)
+        })?;
+    // A JSON message can carry color codes of its own, escaped until decoded.
+    Some(
+        strip_ansi(&error)
+            .chars()
+            .take(SERVER_ERROR_CHARS)
+            .collect(),
+    )
 }
 
 impl Record {
