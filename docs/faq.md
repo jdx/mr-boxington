@@ -63,6 +63,36 @@ other than Clippy's `clippy-driver` the same way for workspace crates: it
 defers to the wrapper and does not cache those compilations. See
 [Migrate from rust-cache or sccache](/cookbook/migrate#from-sccache).
 
+## Can I keep a `rustc-wrapper` that does something other than cache? {#keep-a-rustc-wrapper}
+
+Yes, if it runs its first argument with the arguments after it, as every
+`RUSTC_WRAPPER` program does, and passes its environment on to that program:
+mbx's shim reads its session from the environment, including the marker that
+keeps a compilation off build servers and out of scheduler cgroup supervision. A wrapper that limits how many heavy compilations
+run at once on a machine is an example. Set
+[`wrap_existing_wrapper`](/configuration#wrap-existing-wrapper)
+(`MBX_WRAP_EXISTING_WRAPPER=1`, or `wrap_existing_wrapper = true` in
+`.mbx.toml`) and mbx stops deferring: Cargo still runs mbx's compiler shim, and
+the shim runs `<your wrapper> <mbx shim> <rustc> <arguments>`. Your wrapper
+keeps its place in front of every compilation, so a lock or slot it holds stays
+held while mbx restores or compiles behind it, and the compilation is cached.
+The wrapper also runs for a cache hit and for the compiler queries Cargo makes,
+and each compilation starts one more process. A compilation that runs inside
+your wrapper is never offered to a [build server](/build-servers), because the
+wrapper's controls apply on this machine. It is off by default, and it does
+not apply to `RUSTC_WORKSPACE_WRAPPER`. It covers a wrapper named in a Cargo
+config file or in `RUSTC_WRAPPER`; one passed on the command line with
+`--config build.rustc-wrapper=...` makes mbx run Cargo without its cache, as it
+does without this setting. Do not use it with sccache, which
+caches too.
+
+Turn it on for every build that shares the wrapper's lock and mbx's scheduler
+pool, or for none. Without the setting, a compilation takes a scheduler permit
+and then waits for your wrapper; with it, the wrapper holds its slot and the
+compilation waits for a permit behind it. If both kinds of build run at once and
+the pool is full, each can hold what the other is waiting for. mbx cannot see
+the wrapper's lock, so it cannot break that wait for you.
+
 ## Can I use mbx together with blaze? {#can-i-use-mbx-together-with-ra-jit}
 
 Yes. [blaze](https://github.com/indexable-inc/blaze), formerly ra-jit, sets

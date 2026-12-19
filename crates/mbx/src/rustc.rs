@@ -799,6 +799,9 @@ fn compile_cached(
         && !learned.engaged()
         && incremental_flag.is_none()
         && wrapper_argument.is_none()
+        // A wrapper the project runs this inside has controls (a lock, a
+        // memory limit) that a build server would not honor.
+        && !session::inside_project_wrapper()
         && unit_kind.as_deref() == Some("lib"))
     .then(|| build_server_candidate(rustc, &arguments, invocation.crate_name()))
     .flatten();
@@ -885,8 +888,12 @@ fn compile_cached(
         &profile_arguments(&arguments),
         &working_dir,
     );
-    let eligible =
-        wrapper_argument.is_none() && !invocation.crate_name().starts_with("build_script_");
+    // A compiler under the project's own wrapper stays where that wrapper put
+    // it: supervision would move it into another cgroup, out of any limit the
+    // wrapper set.
+    let eligible = wrapper_argument.is_none()
+        && !session::inside_project_wrapper()
+        && !invocation.crate_name().starts_with("build_script_");
     // A build server that accepted this compilation runs it now. Whatever
     // goes wrong there, the compilation runs here instead and the build never
     // learns of it.

@@ -862,3 +862,13 @@ Compile and consult the cache, then compare outputs.
 - **Set with:** `MBX_VERIFY_SAMPLE_RATE`
 
 Percentage of compilation identities to verify (0–100), selected deterministically.
+
+### `wrap_existing_wrapper`
+
+- **Type:** `bool`
+- **Default:** `false`
+- **Set with:** `MBX_WRAP_EXISTING_WRAPPER`
+
+Cache inside a `rustc-wrapper` the project already sets.
+
+By default mbx defers to a wrapper that is already configured (`build.rustc-wrapper`, `RUSTC_WRAPPER`, or `CARGO_BUILD_RUSTC_WRAPPER`), because it may do more than cache, and that build is not cached. With this on, Cargo still runs mbx's shim, and the shim runs `<your wrapper> <mbx shim> <rustc> <arguments>`: your wrapper keeps its place (a lock or build slot it holds stays held while mbx restores or compiles) and the compilation is cached inside it. The wrapper must run its first argument with the remaining ones, as `RUSTC_WRAPPER` programs do. It also runs for the compiler queries Cargo makes, and a cache hit still passes through it. This may also be set in workspace `.mbx.toml`; the environment variable wins.
