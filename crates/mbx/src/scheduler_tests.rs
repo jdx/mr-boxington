@@ -6026,6 +6026,20 @@ fn a_request_that_would_fill_the_machine_is_offered_before_it_starts() {
 }
 
 #[test]
+fn a_one_core_machine_starts_its_own_compile_without_offering_it() {
+    let dir = tempfile::tempdir().unwrap();
+    // A quarter of one core is no core, so nothing is kept free.
+    let pool = pool_at(dir.path(), 1, 0);
+    let mut offers = 0;
+    let admission = pool.admit_or_offload(&Demand::new("only", false), &mut |_| {
+        offers += 1;
+        Some(())
+    });
+    assert!(matches!(admission, Admission::Local(Some(_))));
+    assert_eq!(offers, 0);
+}
+
+#[test]
 fn a_request_nobody_takes_waits_for_a_local_slot() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool_at(dir.path(), 1, 0);

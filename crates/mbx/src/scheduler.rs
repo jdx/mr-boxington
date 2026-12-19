@@ -3256,9 +3256,10 @@ impl Pool {
         let mut spill_delay = SPILL_RETRY_INITIAL;
         let mut next_spill: Option<Instant> = None;
         // Only the first attempt keeps room free: a request it refuses is
-        // offered elsewhere once, and then asks here like any other.
+        // offered elsewhere once, and then asks here like any other. A machine
+        // whose quarter is less than a core keeps nothing.
         if keep_free && spill.is_some() {
-            state.keep_free = (self.effective_budget().cpu / OFFLOAD_RESERVE_DIVISOR).max(1);
+            state.keep_free = self.effective_budget().cpu / OFFLOAD_RESERVE_DIVISOR;
         }
         loop {
             // Polls can run every 2 ms. Reuse the plan until history reloads;
@@ -4061,7 +4062,9 @@ impl Pool {
             }
             return Ok(None);
         }
-        if state.keep_free > 0 {
+        // Nothing running here means nothing waits on the room kept free, so
+        // an idle machine starts the compilation itself.
+        if state.keep_free > 0 && !live.is_empty() {
             let after = scope_used(live.iter()).cpu.saturating_add(resources.cpu);
             if budget.cpu.saturating_sub(after) < state.keep_free {
                 state.kept_free = true;
