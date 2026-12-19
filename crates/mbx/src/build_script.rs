@@ -584,7 +584,10 @@ fn begin_archive_dates() -> bool {
         return false;
     }
     let earlier = crate::ar::has_rewritten_archive(Path::new(&out_dir));
-    crate::ar::remove_record(Path::new(&out_dir));
+    if crate::ar::mark_pending(Path::new(&out_dir)).is_err() {
+        // Without a record of what is pending, nothing vouches for the run.
+        crate::ar::remove_record(Path::new(&out_dir));
+    }
     earlier
 }
 
@@ -607,7 +610,14 @@ fn settle_archive_dates(out_dir: &Path, earlier_rewritten: bool) -> bool {
                 true
             }
             Err(error) => {
-                crate::ar::remove_record(out_dir);
+                // Some archives may already be rewritten: the record stays
+                // pending, naming every archive, so a later run knows.
+                let names: Vec<String> = crate::ar::archives_in(out_dir)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|archive| crate::ar::relative_name(out_dir, archive))
+                    .collect();
+                let _ = crate::ar::write_record(out_dir, crate::ar::DateState::Pending, &names);
                 session::report_shim_warning(&format!(
                     "archive member dates were not rewritten, so the build-script result is not cached: {error}"
                 ));
@@ -687,8 +697,18 @@ pub(crate) fn run_real() -> ExitCode {
     command.args(session::build_script_arguments());
     command.env_remove(session::BUILD_SCRIPT_SHIM_PATH_ENV);
     apply_ar_determinism(&mut command);
+    let earlier_rewritten = begin_archive_dates();
     match command.status() {
-        Ok(status) => crate::materialize::exit_code(status),
+        Ok(status) => {
+            // Nothing is published here, but the archives the script made
+            // still get the dates the cache would give them.
+            if status.success()
+                && let Some(out_dir) = std::env::var_os("OUT_DIR")
+            {
+                settle_archive_dates(Path::new(&out_dir), earlier_rewritten);
+            }
+            crate::materialize::exit_code(status)
+        }
         Err(error) => {
             eprintln!("mbx[error]: failed to execute the build script: {error}");
             ExitCode::FAILURE

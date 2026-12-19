@@ -14,7 +14,7 @@ fn seed(
         profiles,
         packages,
         donors,
-        DatePolicy::new(crate::ar::ArDeterminism::Off, true),
+        DatePolicy::new(crate::ar::ArDeterminism::Off, ZeroArDate::Set),
     )
 }
 
@@ -822,7 +822,7 @@ fn a_lane_is_seeded_from_the_same_lane_in_the_donor() {
         &[PathBuf::from("debug")],
         &registry(),
         &[donor(from.path())],
-        DatePolicy::new(crate::ar::ArDeterminism::Off, true),
+        DatePolicy::new(crate::ar::ArDeterminism::Off, ZeroArDate::Set),
     );
 
     assert_eq!(outcome.units, 1);
@@ -1486,6 +1486,7 @@ fn a_lane_takes_the_compiler_record_of_the_same_lane() {
     );
 }
 
+#[cfg(any(unix, mbx_build_script_launcher))]
 #[test]
 fn a_launcher_trailer_pins_the_donors_binary_in_the_receiving_profile() {
     use crate::build_script_launcher as launcher;
@@ -1542,7 +1543,14 @@ fn a_launcher_trailer_pins_the_donors_binary_in_the_receiving_profile() {
 }
 
 fn msvc_policy(set: bool) -> DatePolicy {
-    DatePolicy::new(crate::ar::ArDeterminism::Auto, set)
+    DatePolicy::new(
+        crate::ar::ArDeterminism::Auto,
+        if set {
+            ZeroArDate::Set
+        } else {
+            ZeroArDate::Unset
+        },
+    )
 }
 
 #[test]
@@ -1563,7 +1571,7 @@ fn the_expected_dates_follow_the_receiving_policy() {
         DateExpectation::State(Kept)
     );
     assert_eq!(
-        DatePolicy::new(crate::ar::ArDeterminism::Always, false).expectation(release),
+        DatePolicy::new(crate::ar::ArDeterminism::Always, ZeroArDate::Unset).expectation(release),
         DateExpectation::State(Rewritten)
     );
     assert_eq!(
@@ -1608,26 +1616,51 @@ fn zero_ar_date_counts_from_the_environment_config_and_arguments() {
     let workspace = tempfile::tempdir().unwrap();
     let detect = |arguments: &[&str]| {
         let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
-        DatePolicy::detect("auto", workspace.path(), &arguments).zero_ar_date_set
+        DatePolicy::detect("auto", workspace.path(), &arguments).zero_ar_date
     };
     // The process environment is shared with other tests, so only the
     // configuration sources are exercised here.
     if std::env::var_os(crate::ar::ZERO_AR_DATE).is_some() {
         return;
     }
-    assert!(!detect(&["build"]));
-    assert!(detect(&["build", "--config", "env.ZERO_AR_DATE=\"1\""]));
-    assert!(detect(&["build", "--config=env.ZERO_AR_DATE=\"1\""]));
+    assert_ne!(detect(&["build"]), ZeroArDate::Set);
+    // A mention is not known to be a setting.
+    let uncertain = ZeroArDate::Uncertain;
+    assert_eq!(
+        detect(&["build", "--config", "env.ZERO_AR_DATE=\"1\""]),
+        uncertain
+    );
+    assert_eq!(
+        detect(&["build", "--config=env.ZERO_AR_DATE=\"1\""]),
+        uncertain
+    );
     let extra = workspace.path().join("extra.toml");
     std::fs::write(&extra, "[env]\nZERO_AR_DATE = \"1\"\n").unwrap();
-    assert!(detect(&["build", "--config", extra.to_str().unwrap()]));
+    assert_eq!(
+        detect(&["build", "--config", extra.to_str().unwrap()]),
+        uncertain
+    );
+    std::fs::write(&extra, "include = [\"more.toml\"]\n").unwrap();
+    assert_eq!(
+        detect(&["build", "--config", extra.to_str().unwrap()]),
+        uncertain
+    );
     std::fs::create_dir(workspace.path().join(".cargo")).unwrap();
     std::fs::write(
         workspace.path().join(".cargo/config.toml"),
         "[env]\nZERO_AR_DATE = \"1\"\n",
     )
     .unwrap();
-    assert!(detect(&["build"]));
+    assert_eq!(detect(&["build"]), uncertain);
+}
+
+#[test]
+fn an_uncertain_policy_copies_no_run_with_archives() {
+    let policy = DatePolicy::new(crate::ar::ArDeterminism::Auto, ZeroArDate::Uncertain);
+    assert_eq!(
+        policy.expectation(Path::new("x86_64-pc-windows-msvc/debug")),
+        DateExpectation::Unknown
+    );
 }
 
 #[test]
@@ -1657,7 +1690,7 @@ fn seeding_copies_a_run_with_archives_only_under_a_matching_record() {
             std::slice::from_ref(&profile),
             &registry(),
             &[donor(from.path())],
-            DatePolicy::new(crate::ar::ArDeterminism::Auto, false),
+            DatePolicy::new(crate::ar::ArDeterminism::Auto, ZeroArDate::Unset),
         )
     };
     let copied = |to: &Path, hash: &str| {

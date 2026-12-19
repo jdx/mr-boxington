@@ -288,6 +288,11 @@ pub(crate) enum DateState {
     Rewritten,
     /// Left as the archive tool made them.
     Kept,
+    /// A script is running, or died after it started: whatever is in
+    /// `OUT_DIR` may or may not have been rewritten. The archives named are
+    /// the ones an earlier run rewrote, kept so that history survives a
+    /// failed run. Never trusted for seeding.
+    Pending,
 }
 
 /// The record file for a run whose `OUT_DIR` is `out_dir`.
@@ -305,6 +310,7 @@ pub(crate) fn write_record(
     let mut text = String::from(match state {
         DateState::Rewritten => "rewritten\n",
         DateState::Kept => "kept\n",
+        DateState::Pending => "pending\n",
     });
     for archive in archives {
         text.push_str(archive);
@@ -317,6 +323,16 @@ pub(crate) fn write_record(
         .persist(path)
         .map(|_| ())
         .map_err(|error| error.error)
+}
+
+/// Mark the record as pending before a script runs, keeping the names of
+/// archives an earlier run rewrote.
+pub(crate) fn mark_pending(out_dir: &std::path::Path) -> std::io::Result<()> {
+    let archives = match read_record(out_dir) {
+        Some((DateState::Rewritten | DateState::Pending, archives)) => archives,
+        _ => Vec::new(),
+    };
+    write_record(out_dir, DateState::Pending, &archives)
 }
 
 pub(crate) fn remove_record(out_dir: &std::path::Path) {
@@ -333,6 +349,7 @@ pub(crate) fn read_record(out_dir: &std::path::Path) -> Option<(DateState, Vec<S
     let state = match lines.next()? {
         "rewritten" => DateState::Rewritten,
         "kept" => DateState::Kept,
+        "pending" => DateState::Pending,
         _ => return None,
     };
     Some((state, lines.map(str::to_owned).collect()))
@@ -341,7 +358,7 @@ pub(crate) fn read_record(out_dir: &std::path::Path) -> Option<(DateState, Vec<S
 /// Whether an earlier run's rewritten archive is still in `out_dir`, which a
 /// run that does not rewrite must not publish as though it had made it.
 pub(crate) fn has_rewritten_archive(out_dir: &std::path::Path) -> bool {
-    let Some((DateState::Rewritten, archives)) = read_record(out_dir) else {
+    let Some((DateState::Rewritten | DateState::Pending, archives)) = read_record(out_dir) else {
         return false;
     };
     archives.iter().any(|name| {
@@ -798,5 +815,28 @@ pub(crate) mod tests {
         // Nor does one with a state mbx does not know.
         std::fs::write(record_path(&out).unwrap(), "elsewhere\n").unwrap();
         assert_eq!(read_record(&out), None);
+    }
+
+    #[test]
+    fn a_failed_run_keeps_what_an_earlier_run_rewrote() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("a.lib"), archive(&[("1700000000", b"x")])).unwrap();
+        let names = rewrite_out_dir(&out).unwrap();
+        write_record(&out, DateState::Rewritten, &names).unwrap();
+        // A script starts and dies, leaving the archive where it was.
+        mark_pending(&out).unwrap();
+        assert!(has_rewritten_archive(&out));
+        assert!(
+            !run_carries(&out, DateState::Rewritten),
+            "pending is not trusted"
+        );
+        assert!(!run_carries(&out, DateState::Kept));
+        mark_pending(&out).unwrap();
+        assert!(
+            has_rewritten_archive(&out),
+            "a second failed run still knows"
+        );
     }
 }

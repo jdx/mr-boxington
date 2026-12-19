@@ -1031,15 +1031,22 @@ impl DateExpectation {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DatePolicy {
     mode: crate::ar::ArDeterminism,
-    zero_ar_date_set: bool,
+    zero_ar_date: ZeroArDate,
+}
+
+/// Whether build scripts find `ZERO_AR_DATE` set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZeroArDate {
+    Unset,
+    Set,
+    /// Cargo's configuration mentions it, or includes files that could, and
+    /// the text does not say whether it is a setting.
+    Uncertain,
 }
 
 impl DatePolicy {
-    pub(crate) fn new(mode: crate::ar::ArDeterminism, zero_ar_date_set: bool) -> Self {
-        Self {
-            mode,
-            zero_ar_date_set,
-        }
+    pub(crate) fn new(mode: crate::ar::ArDeterminism, zero_ar_date: ZeroArDate) -> Self {
+        Self { mode, zero_ar_date }
     }
 
     /// The policy a Cargo run with `arguments` in `workspace_root` applies.
@@ -1047,11 +1054,22 @@ impl DatePolicy {
     /// `ZERO_AR_DATE` counts when it is in the environment, in a `--config`
     /// argument or a config file it names, or anywhere in the Cargo
     /// configuration files that apply to the workspace. The configuration is
-    /// searched as text, so a mention that is not a setting counts too: that
-    /// only keeps a unit from being copied.
+    /// searched as text; a mention, or an `include`, that may or may not be a
+    /// setting makes the policy uncertain, and no run with archives is copied.
     pub(crate) fn detect(mode: &str, workspace_root: &Path, arguments: &[String]) -> Self {
-        let mentions = |text: &str| text.contains(crate::ar::ZERO_AR_DATE);
-        let mut set = std::env::var_os(crate::ar::ZERO_AR_DATE).is_some();
+        // A mention, or an `include` that could bring one in, is not known to
+        // be a setting, and the policy it would pick is the opposite of the
+        // one without it, so either makes the answer uncertain.
+        let uncertain = |text: &str| {
+            text.contains(crate::ar::ZERO_AR_DATE)
+                || text.lines().any(|line| {
+                    line.trim_start()
+                        .strip_prefix("include")
+                        .is_some_and(|rest| rest.trim_start().starts_with('='))
+                })
+        };
+        let mut maybe = false;
+        let set = std::env::var_os(crate::ar::ZERO_AR_DATE).is_some();
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
             let value = if argument == "--config" {
@@ -1060,8 +1078,8 @@ impl DatePolicy {
                 argument.strip_prefix("--config=")
             };
             if let Some(value) = value {
-                set |= mentions(value)
-                    || std::fs::read_to_string(value).is_ok_and(|text| mentions(&text));
+                maybe |= uncertain(value)
+                    || std::fs::read_to_string(value).is_ok_and(|text| uncertain(&text));
             }
         }
         let mut directories: Vec<PathBuf> = workspace_root
@@ -1071,11 +1089,18 @@ impl DatePolicy {
         directories.extend(cargo_home());
         for directory in directories {
             for name in ["config.toml", "config"] {
-                set |=
-                    std::fs::read_to_string(directory.join(name)).is_ok_and(|text| mentions(&text));
+                maybe |= std::fs::read_to_string(directory.join(name))
+                    .is_ok_and(|text| uncertain(&text));
             }
         }
-        Self::new(crate::ar::ArDeterminism::parse(mode), set)
+        let zero_ar_date = if set {
+            ZeroArDate::Set
+        } else if maybe {
+            ZeroArDate::Uncertain
+        } else {
+            ZeroArDate::Unset
+        };
+        Self::new(crate::ar::ArDeterminism::parse(mode), zero_ar_date)
     }
 
     /// What a profile directory, relative to the target directory, should
@@ -1099,9 +1124,12 @@ impl DatePolicy {
         let Some(name) = name else {
             return DateExpectation::Unknown;
         };
+        if self.zero_ar_date == ZeroArDate::Uncertain {
+            return DateExpectation::Unknown;
+        }
+        let set = self.zero_ar_date == ZeroArDate::Set;
         DateExpectation::State(
-            if crate::ar::rewrites_dates(self.mode, Some(name), self.zero_ar_date_set, Some("msvc"))
-            {
+            if crate::ar::rewrites_dates(self.mode, Some(name), set, Some("msvc")) {
                 crate::ar::DateState::Rewritten
             } else {
                 crate::ar::DateState::Kept
@@ -1124,7 +1152,7 @@ fn cargo_home() -> Option<PathBuf> {
 /// than running its build script directly. Fails when the donor does not have
 /// the binary either; the unit is then not copied and Cargo compiles the
 /// build script here instead.
-#[cfg(any(test, mbx_build_script_launcher))]
+#[cfg(any(all(test, unix), mbx_build_script_launcher))]
 fn pin_trailer_launchers(
     directory: &Path,
     profile: &Path,
