@@ -629,11 +629,13 @@ impl RustcInvocation {
         })
     }
 
-    /// Whether this invocation links an executable with an `/EXPORT:` option,
-    /// which leaves `NAME.lib` and `NAME.exp` next to the program.
+    /// Whether this invocation links an executable with `link.exe` and an
+    /// `/EXPORT:` option, which leaves `NAME.lib` and `NAME.exp` next to the
+    /// program.
     fn exports_from_msvc_executable(&self) -> bool {
         cfg!(target_env = "msvc")
             && self.link_output == LinkOutput::NativeExecutable
+            && linker_writes_msvc_exports(&self.arguments)
             && self.arguments.iter().any(|argument| {
                 let Argument::Plain(value) = argument else {
                     return false;
@@ -2572,7 +2574,13 @@ impl Parser<'_> {
                 && !(name == "link-arg"
                     && (elf_keyword_is_modeled(link_output, value)
                         || linker_thread_count_is_modeled(link_output, value)))
-                && !msvc_options_are_modeled(link_output, name, value))
+                && !msvc_options_are_modeled(
+                    link_output,
+                    name,
+                    value,
+                    link_output == LinkOutput::NativeExecutable
+                        && linker_writes_msvc_exports(&self.parsed),
+                ))
             .then_some(option)
         })
     }
@@ -2850,18 +2858,19 @@ fn linker_thread_count_is_modeled(link_output: LinkOutput, value: &str) -> bool 
 /// compiled against it misses too.
 ///
 /// Only spellings whose grammar is closed are listed: a number after
-/// `/STACK:`, `/Brepro`, which makes the link reproducible, and, for an
-/// executable, a symbol named by `/EXPORT:`. Anything else (`/DEF:`,
+/// `/STACK:`, `/Brepro`, which makes the link reproducible, and, where
+/// `exports_are_modeled`, a symbol named by `/EXPORT:`. Anything else (`/DEF:`,
 /// `/MANIFESTINPUT:`, `/LIBPATH:`, a bare file name) can name a file the key
 /// never hashes, so it still bypasses.
-fn msvc_options_are_modeled(link_output: LinkOutput, name: &str, value: &str) -> bool {
-    // An export names a symbol, but it makes the linker write an import
-    // library and an export file beside the program. Only an executable's
-    // outputs list them (see `msvc_export_side_outputs`), so only an
-    // executable may carry one.
+fn msvc_options_are_modeled(
+    link_output: LinkOutput,
+    name: &str,
+    value: &str,
+    exports_are_modeled: bool,
+) -> bool {
     let reads_no_file = |option: &str| {
         msvc_option_reads_no_file(option)
-            || (link_output == LinkOutput::NativeExecutable && msvc_export_reads_no_file(option))
+            || (exports_are_modeled && msvc_export_reads_no_file(option))
     };
     cfg!(target_env = "msvc")
         && matches!(
@@ -2880,6 +2889,34 @@ fn msvc_options_are_modeled(link_output: LinkOutput, name: &str, value: &str) ->
             }
             _ => false,
         }
+}
+
+/// Whether the linker for these arguments is Microsoft's `link.exe`, which
+/// writes `NAME.lib` and `NAME.exp` beside a program that exports symbols.
+///
+/// `lld-link` writes the import library and no export file, so an export is
+/// modeled for `link.exe` alone: that is the linker the side outputs were
+/// observed from. A `-C linker` other than `link` or `link.exe`, or a
+/// `linker-flavor` other than `msvc`, keeps bypassing.
+fn linker_writes_msvc_exports(arguments: &[Argument]) -> bool {
+    let codegen = |prefix: &str| {
+        arguments
+            .iter()
+            .filter_map(|argument| match argument {
+                Argument::Plain(value) => value.strip_prefix(prefix),
+                _ => None,
+            })
+            .next_back()
+    };
+    codegen("--codegen=linker-flavor=").is_none_or(|flavor| flavor == "msvc")
+        && codegen("--codegen=linker=").is_none_or(|linker| {
+            Path::new(linker)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.eq_ignore_ascii_case("link") || name.eq_ignore_ascii_case("link.exe")
+                })
+        })
 }
 
 /// `/EXPORT:entryname[=internalname][,@ordinal[,NONAME]][,DATA|PRIVATE]`.

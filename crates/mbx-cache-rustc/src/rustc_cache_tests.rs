@@ -3857,6 +3857,21 @@ fn msvc_exports_are_keyed_on_a_native_executable() {
         bypass,
         "a proc macro must keep bypassing"
     );
+    // `lld-link` writes an import library and no export file, so only
+    // `link.exe` is modeled; any other linker keeps bypassing.
+    for linker in [
+        "-Clinker=lld-link",
+        "-Clinker=rust-lld.exe",
+        "-Clinker-flavor=lld-link",
+    ] {
+        let mut arguments = link("--crate-type=bin");
+        arguments.insert(0, linker.into());
+        assert_eq!(
+            RustcInvocation::parse_with(&arguments, native_links()),
+            bypass,
+            "{linker} must keep bypassing"
+        );
+    }
     let parsed = RustcInvocation::parse_with(&link("--crate-type=bin"), native_links());
     if !cfg!(target_env = "msvc") {
         assert_eq!(parsed, bypass, "an export must bypass off MSVC");
