@@ -137,7 +137,6 @@ fn a_parent_path_does_not_cover_a_directory_that_escapes_through_dot_dot() {
     );
 }
 
-#[cfg(unix)]
 /// `/I` keeps the caller's spelling and `/sourceDependencies` reports lower
 /// case, so one directory arrives under two. Which spelling a run saw first
 /// must not decide the manifest it keys, or publication and replay disagree.
@@ -159,6 +158,7 @@ fn spellings_of_one_windows_directory_share_one_manifest_in_any_order() {
     assert_eq!(nested, [caller]);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_parent_manifest_does_not_claim_a_directory_reached_through_a_symlink() {
     use std::os::unix::fs::symlink;
