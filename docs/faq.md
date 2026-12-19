@@ -80,7 +80,10 @@ The wrapper also runs for a cache hit and for the compiler queries Cargo makes,
 and each compilation starts one more process. A compilation that runs inside
 your wrapper is never offered to a [build server](/build-servers), because the
 wrapper's controls apply on this machine. It is off by default, and it does
-not apply to `RUSTC_WORKSPACE_WRAPPER`. Do not use it with sccache, which
+not apply to `RUSTC_WORKSPACE_WRAPPER`. It covers a wrapper named in a Cargo
+config file or in `RUSTC_WRAPPER`; one passed on the command line with
+`--config build.rustc-wrapper=...` makes mbx run Cargo without its cache, as it
+does without this setting. Do not use it with sccache, which
 caches too.
 
 Turn it on for every build that shares the wrapper's lock and mbx's scheduler
