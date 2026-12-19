@@ -67,6 +67,35 @@ A script that declares an empty `rerun-if-changed` path, or one inside its own
 time. mbx keeps that contract: the script runs on every build and is recorded
 as a `build-script-always-rerun` bypass.
 
+A package's own rustc compilations are also keyed on the contents of every
+path its script declares with `cargo:rerun-if-changed`, because a proc macro can
+read a declared file without recording it in dep-info. One narrow exception
+exists for git metadata, such as a script that watches `.git/HEAD` and
+`.git/logs/HEAD` to refresh an embedded version: a checkout's reflog differs in
+every clone, which would otherwise keep two clones of one commit from sharing
+the library. A compilation that can run no proc macro keys a watched git path
+by its declared path, not its contents. It can run none when all of these hold:
+
+- it takes no `--extern` at all, since any extern may re-export a proc macro;
+- it has no `-L` path rustc loads crates from. Only `dependency=`, `native=` and
+  `framework=` search paths are allowed, not a plain path or `all=` or `crate=`;
+- it builds only `lib` or `rlib`, since a link argument can name a watched file;
+- it has no `--sysroot`, whose libraries can include a proc macro.
+
+Only a path inside a `.git` entry qualifies, both as spelled and as resolved; a
+bare repository elsewhere, a path with a symlink at or below its `.git`, a
+watched directory holding a symlink, and a path
+that cannot be resolved keep their contents in the key.
+
+Every other declaration is keyed as before: other watched paths by contents,
+the implicit package tree of a script that declares nothing, declared
+`rerun-if-env-changed` values, and the always-changing empty declaration. The
+build script's own compile, and the crates that depend on the library, are not
+affected by the exception. One gap remains: a library that embeds git metadata
+through an assembler directive, such as `.incbin` in `global_asm!`, reads a
+file no dep-info records. If its script watches that file, it can reuse a
+result built from another clone's copy.
+
 Many scripts read the commit with `git rev-parse HEAD` without declaring git
 metadata as an input. Plain Cargo still reruns them in a fresh checkout, so
 mbx checks every run's output for the commit checked out around the package:
@@ -376,6 +405,35 @@ zeros instead. The [`ar_determinism`](/configuration#ar-determinism) setting
   byte-for-byte as the toolchain made them.
 - `always` covers those builds too.
 - `off` leaves the archive tools alone.
+
+MSVC's `lib.exe` stamps the current time into every archive member and ignores
+`ZERO_AR_DATE`, so a build script that archives C code with `cc` hands Cargo a
+new archive on every run, even when each object was restored. For MSVC targets,
+mbx therefore rewrites the member dates of the archives in a build script's
+`OUT_DIR` to the `-1` that `lib /Brepro` writes, under the same `ar_determinism`
+policy and the same rule that a `ZERO_AR_DATE` you set yourself wins. Only the
+member headers are read and changed, and the file is replaced through a copy so
+the cache's copy keeps its bytes. The policy is part of the build script's key.
+A run whose rewrite fails is not cached, and neither is a run that does not
+rewrite while an archive an earlier run rewrote is still in `OUT_DIR`. mbx
+leaves a `.mbx-archive-dates` file beside `OUT_DIR` that says which it did:
+`rewritten`, `kept`, or `pending`. A script that is running, or died, leaves it
+`pending` with the names of archives an earlier run rewrote, so a failed run
+does not make those archives look untouched. A pending record is never used for
+copying. The uncached path rewrites the dates too, but publishes nothing.
+
+When a new checkout starts from another checkout's build, a finished build
+script run is copied only if that file says its archives carry the dates this
+build's policy would make, checked against the archives themselves. A
+`ZERO_AR_DATE` in the environment counts as set. The Cargo configuration files
+that apply, and `--config` arguments, are searched as text: a mention of
+`ZERO_AR_DATE`, or an `include` key, makes the policy uncertain, and no run that
+has archives is copied then, since the text does not say whether it is a
+setting. A build in a custom profile (neither `debug` nor `release`) copies no
+run that has archives either, because its `PROFILE` cannot be told from the
+directory name. Copied build-script launchers on
+Windows also bring the donor's mbx, so they start mbx rather than running the
+script directly.
 
 A `ZERO_AR_DATE` you set yourself always wins. mbx sets the variable through
 its build-script wrapper, so the setting has no effect on build scripts

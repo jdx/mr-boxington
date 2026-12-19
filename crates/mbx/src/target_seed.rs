@@ -156,6 +156,7 @@ pub(crate) fn seed(
     profiles: &[PathBuf],
     packages: &BTreeSet<String>,
     donors: &[Donor],
+    dates: DatePolicy,
 ) -> SeedOutcome {
     let mut outcome = SeedOutcome::default();
     let Some(host) = profiles.first() else {
@@ -193,7 +194,13 @@ pub(crate) fn seed(
             if !has_units(&source.join("build")) {
                 continue;
             }
-            match seed_profile(donor, &source, &destination, packages) {
+            match seed_profile(
+                donor,
+                &source,
+                &destination,
+                packages,
+                dates.expectation(&profile),
+            ) {
                 Ok(Copied::Units(0) | Copied::Busy) => {}
                 Ok(Copied::Units(units)) => {
                     outcome.units += units;
@@ -326,6 +333,7 @@ fn seed_profile(
     source: &Path,
     destination: &Path,
     packages: &BTreeSet<String>,
+    dates: DateExpectation,
 ) -> std::io::Result<Copied> {
     let Some(_source_lock) = try_lock(&source.join(".cargo-lock"))? else {
         return Ok(Copied::Busy);
@@ -375,7 +383,7 @@ fn seed_profile(
             let Some(hash) = unit.file_name() else {
                 continue;
             };
-            match copy_unit(&unit, source, destination, name, hash, donor) {
+            match copy_unit(&unit, source, destination, name, hash, donor, dates) {
                 Ok(()) => units += 1,
                 Err(error) => log::debug!("did not copy {}: {error}", unit.display()),
             }
@@ -401,12 +409,21 @@ fn try_lock(path: &Path) -> std::io::Result<Option<fslock::LockFile>> {
 /// cannot be pinned, leaves no unit behind whose build script cannot start.
 fn copy_unit(
     unit: &Path,
-    #[cfg_attr(not(unix), allow(unused_variables))] donor_profile: &Path,
+    #[cfg_attr(not(any(unix, mbx_build_script_launcher)), allow(unused_variables))]
+    donor_profile: &Path,
     profile: &Path,
     package: &str,
     hash: &std::ffi::OsStr,
     donor: &Donor,
+    dates: DateExpectation,
 ) -> std::io::Result<()> {
+    // Only a finished build-script run has archives its script made; a
+    // compiled unit's `out` holds `.rlib` files, which are archives too.
+    if unit.join("run").is_dir() && !dates.accepts(&unit.join("out")) {
+        return Err(std::io::Error::other(
+            "its archives do not carry the member dates this build would make",
+        ));
+    }
     if let Some(path) = foreign_path_in_output(unit, donor) {
         return Err(std::io::Error::other(format!(
             "its build-script output names {path}"
@@ -427,6 +444,8 @@ fn copy_unit(
         #[cfg(unix)]
         // The unit ends up at `build/<package>/<hash>` below the profile.
         retarget_launchers(&staging, profile, 3, Some(donor_profile))?;
+        #[cfg(all(not(unix), mbx_build_script_launcher))]
+        pin_trailer_launchers(&staging, profile, donor_profile, "mbx.exe")?;
         std::fs::create_dir_all(profile.join("build").join(package))?;
         std::fs::rename(&staging, &final_path)
     });
@@ -985,3 +1004,207 @@ fn subdirectories(directory: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 #[path = "target_seed_tests.rs"]
 mod tests;
+
+/// What a seeded build script's archives have to carry, for the build that
+/// receives the unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DateExpectation {
+    /// The target is not MSVC, whose archiver mbx rewrites no dates for.
+    NotApplicable,
+    /// The policy cannot be told from the profile directory's name.
+    Unknown,
+    State(crate::ar::DateState),
+}
+
+impl DateExpectation {
+    /// Whether the finished run with `out_dir` may be copied.
+    fn accepts(self, out_dir: &Path) -> bool {
+        match self {
+            Self::NotApplicable => true,
+            Self::Unknown => crate::ar::archives_in(out_dir).is_ok_and(|found| found.is_empty()),
+            Self::State(state) => crate::ar::run_carries(out_dir, state),
+        }
+    }
+}
+
+/// The archive-date policy of the build that seeds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DatePolicy {
+    mode: crate::ar::ArDeterminism,
+    zero_ar_date: ZeroArDate,
+}
+
+/// Whether build scripts find `ZERO_AR_DATE` set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZeroArDate {
+    Unset,
+    Set,
+    /// Cargo's configuration mentions it, or includes files that could, and
+    /// the text does not say whether it is a setting.
+    Uncertain,
+}
+
+impl DatePolicy {
+    pub(crate) fn new(mode: crate::ar::ArDeterminism, zero_ar_date: ZeroArDate) -> Self {
+        Self { mode, zero_ar_date }
+    }
+
+    /// The policy a Cargo run with `arguments` in `workspace_root` applies.
+    ///
+    /// `ZERO_AR_DATE` counts when it is in the environment, in a `--config`
+    /// argument or a config file it names, or anywhere in the Cargo
+    /// configuration files that apply to the workspace. The configuration is
+    /// searched as text; a mention, or an `include`, that may or may not be a
+    /// setting makes the policy uncertain, and no run with archives is copied.
+    pub(crate) fn detect(mode: &str, workspace_root: &Path, arguments: &[String]) -> Self {
+        // A mention, or an `include` that could bring one in, is not known to
+        // be a setting, and the policy it would pick is the opposite of the
+        // one without it, so either makes the answer uncertain.
+        let uncertain = |text: &str| {
+            text.contains(crate::ar::ZERO_AR_DATE)
+                || text.lines().any(|line| {
+                    line.trim_start()
+                        .strip_prefix("include")
+                        .is_some_and(|rest| rest.trim_start().starts_with('='))
+                })
+        };
+        let mut maybe = false;
+        let set = std::env::var_os(crate::ar::ZERO_AR_DATE).is_some();
+        let mut arguments = arguments.iter();
+        while let Some(argument) = arguments.next() {
+            let value = if argument == "--config" {
+                arguments.next().map(String::as_str)
+            } else {
+                argument.strip_prefix("--config=")
+            };
+            if let Some(value) = value {
+                maybe |= uncertain(value)
+                    || std::fs::read_to_string(value).is_ok_and(|text| uncertain(&text));
+            }
+        }
+        let mut directories: Vec<PathBuf> = workspace_root
+            .ancestors()
+            .map(|directory| directory.join(".cargo"))
+            .collect();
+        directories.extend(cargo_home());
+        for directory in directories {
+            for name in ["config.toml", "config"] {
+                maybe |= std::fs::read_to_string(directory.join(name))
+                    .is_ok_and(|text| uncertain(&text));
+            }
+        }
+        let zero_ar_date = if set {
+            ZeroArDate::Set
+        } else if maybe {
+            ZeroArDate::Uncertain
+        } else {
+            ZeroArDate::Unset
+        };
+        Self::new(crate::ar::ArDeterminism::parse(mode), zero_ar_date)
+    }
+
+    /// What a profile directory, relative to the target directory, should
+    /// carry. `PROFILE` is `release` for `release` and `debug` for `debug`;
+    /// any other directory belongs to a custom profile whose parent is not
+    /// known here.
+    fn expectation(self, profile: &Path) -> DateExpectation {
+        let components: Vec<_> = profile.components().collect();
+        let msvc = match components.as_slice() {
+            [_] => cfg!(target_env = "msvc"),
+            [triple, ..] => triple.as_os_str().to_string_lossy().ends_with("-msvc"),
+            [] => false,
+        };
+        if !msvc {
+            return DateExpectation::NotApplicable;
+        }
+        let name = profile
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| matches!(*name, "debug" | "release"));
+        let Some(name) = name else {
+            return DateExpectation::Unknown;
+        };
+        if self.zero_ar_date == ZeroArDate::Uncertain {
+            return DateExpectation::Unknown;
+        }
+        let set = self.zero_ar_date == ZeroArDate::Set;
+        DateExpectation::State(
+            if crate::ar::rewrites_dates(self.mode, Some(name), set, Some("msvc")) {
+                crate::ar::DateState::Rewritten
+            } else {
+                crate::ar::DateState::Kept
+            },
+        )
+    }
+}
+
+fn cargo_home() -> Option<PathBuf> {
+    std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+            Some(Path::new(&home).join(".cargo"))
+        })
+}
+
+/// Pin in `profile`, from `donor_profile`, the mbx that each launcher below
+/// `directory` names in its trailer, so a copied launcher starts mbx rather
+/// than running its build script directly. Fails when the donor does not have
+/// the binary either; the unit is then not copied and Cargo compiles the
+/// build script here instead.
+#[cfg(any(all(test, unix), mbx_build_script_launcher))]
+fn pin_trailer_launchers(
+    directory: &Path,
+    profile: &Path,
+    donor_profile: &Path,
+    binary: &str,
+) -> std::io::Result<()> {
+    use crate::build_script_launcher as launcher;
+    use std::io::{Read, Seek, SeekFrom};
+
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            pin_trailer_launchers(&path, profile, donor_profile, binary)?;
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !kind.is_file()
+            || !(name.starts_with("build-script-") || name.starts_with("build_script_"))
+            || name.ends_with(launcher::REAL_SUFFIX)
+        {
+            continue;
+        }
+        let mut file = std::fs::File::open(&path)?;
+        let length = file.metadata()?.len();
+        let Some(start) = length.checked_sub(launcher::TRAILER_LENGTH as u64) else {
+            continue;
+        };
+        file.seek(SeekFrom::Start(start))?;
+        let mut trailer = [0; launcher::TRAILER_LENGTH];
+        file.read_exact(&mut trailer)?;
+        let Some(identity) = launcher::trailer_identity(&trailer) else {
+            // A complete mbx at the script's path needs no pinned binary.
+            continue;
+        };
+        let pinned = Path::new(launcher::SHIMS_DIRECTORY)
+            .join(identity)
+            .join(binary);
+        let destination = profile.join(&pinned);
+        if destination.is_file() {
+            continue;
+        }
+        let installed =
+            crate::build_script::install_pinned_binary(&donor_profile.join(&pinned), &destination);
+        if installed.is_err() {
+            for directory in destination.ancestors().skip(1).take(2) {
+                let _ = std::fs::remove_dir(directory);
+            }
+            return installed;
+        }
+    }
+    Ok(())
+}

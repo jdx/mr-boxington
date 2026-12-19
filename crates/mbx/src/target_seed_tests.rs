@@ -8,7 +8,14 @@ fn seed(
     packages: &BTreeSet<String>,
     donors: &[Donor],
 ) -> SeedOutcome {
-    super::seed(view, Path::new(""), profiles, packages, donors)
+    super::seed(
+        view,
+        Path::new(""),
+        profiles,
+        packages,
+        donors,
+        DatePolicy::new(crate::ar::ArDeterminism::Off, ZeroArDate::Set),
+    )
 }
 
 const LOCKFILE: &str = r#"
@@ -815,6 +822,7 @@ fn a_lane_is_seeded_from_the_same_lane_in_the_donor() {
         &[PathBuf::from("debug")],
         &registry(),
         &[donor(from.path())],
+        DatePolicy::new(crate::ar::ArDeterminism::Off, ZeroArDate::Set),
     );
 
     assert_eq!(outcome.units, 1);
@@ -1476,4 +1484,233 @@ fn a_lane_takes_the_compiler_record_of_the_same_lane() {
         !to.path().join(COMPILER_RECORD).exists(),
         "a lane's build should leave the build's own record alone"
     );
+}
+
+#[cfg(any(unix, mbx_build_script_launcher))]
+#[test]
+fn a_launcher_trailer_pins_the_donors_binary_in_the_receiving_profile() {
+    use crate::build_script_launcher as launcher;
+    let donor_profile = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let identity = "0123456789abcdef";
+    let pinned = donor_profile
+        .path()
+        .join(launcher::SHIMS_DIRECTORY)
+        .join(identity);
+    std::fs::create_dir_all(&pinned).unwrap();
+    std::fs::write(pinned.join("mbx.exe"), b"donor mbx").unwrap();
+    let mut bytes = b"launcher program".to_vec();
+    bytes.extend(launcher::trailer(identity).unwrap());
+    std::fs::create_dir_all(staging.path().join("out")).unwrap();
+    std::fs::write(staging.path().join("out/build-script-build.exe"), bytes).unwrap();
+    // The preserved script and a complete mbx copy name no binary.
+    std::fs::write(
+        staging.path().join("out/build_script_build-1.exe.mbx-real"),
+        b"real",
+    )
+    .unwrap();
+    std::fs::write(
+        staging.path().join("out/build-script-other.exe"),
+        b"mbx itself",
+    )
+    .unwrap();
+
+    pin_trailer_launchers(
+        staging.path(),
+        profile.path(),
+        donor_profile.path(),
+        "mbx.exe",
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(
+            profile
+                .path()
+                .join(launcher::SHIMS_DIRECTORY)
+                .join(identity)
+                .join("mbx.exe")
+        )
+        .unwrap(),
+        b"donor mbx"
+    );
+
+    // A donor that no longer has the binary leaves the unit uncopied.
+    let empty = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    assert!(pin_trailer_launchers(staging.path(), other.path(), empty.path(), "mbx.exe").is_err());
+    assert!(!other.path().join(launcher::SHIMS_DIRECTORY).exists());
+}
+
+fn msvc_policy(set: bool) -> DatePolicy {
+    DatePolicy::new(
+        crate::ar::ArDeterminism::Auto,
+        if set {
+            ZeroArDate::Set
+        } else {
+            ZeroArDate::Unset
+        },
+    )
+}
+
+#[test]
+fn the_expected_dates_follow_the_receiving_policy() {
+    use crate::ar::DateState::{Kept, Rewritten};
+    let debug = Path::new("x86_64-pc-windows-msvc/debug");
+    let release = Path::new("x86_64-pc-windows-msvc/release");
+    assert_eq!(
+        msvc_policy(false).expectation(debug),
+        DateExpectation::State(Rewritten)
+    );
+    assert_eq!(
+        msvc_policy(false).expectation(release),
+        DateExpectation::State(Kept)
+    );
+    assert_eq!(
+        msvc_policy(true).expectation(debug),
+        DateExpectation::State(Kept)
+    );
+    assert_eq!(
+        DatePolicy::new(crate::ar::ArDeterminism::Always, ZeroArDate::Unset).expectation(release),
+        DateExpectation::State(Rewritten)
+    );
+    assert_eq!(
+        msvc_policy(false).expectation(Path::new("x86_64-pc-windows-msvc/custom")),
+        DateExpectation::Unknown
+    );
+    assert_eq!(
+        msvc_policy(false).expectation(Path::new("x86_64-unknown-linux-gnu/debug")),
+        DateExpectation::NotApplicable
+    );
+}
+
+#[test]
+fn a_unit_with_archives_is_copied_only_when_its_record_agrees() {
+    use crate::ar::DateState::{Kept, Rewritten};
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    assert!(
+        DateExpectation::Unknown.accepts(&out),
+        "no archives to disagree"
+    );
+    std::fs::write(
+        out.join("a.lib"),
+        crate::ar::tests::archive(&[("1700000000", b"x")]),
+    )
+    .unwrap();
+    assert!(DateExpectation::NotApplicable.accepts(&out));
+    assert!(!DateExpectation::Unknown.accepts(&out));
+    assert!(
+        !DateExpectation::State(Rewritten).accepts(&out),
+        "no record"
+    );
+    let names = crate::ar::rewrite_out_dir(&out).unwrap();
+    crate::ar::write_record(&out, Rewritten, &names).unwrap();
+    assert!(DateExpectation::State(Rewritten).accepts(&out));
+    assert!(!DateExpectation::State(Kept).accepts(&out));
+}
+
+#[test]
+fn zero_ar_date_counts_from_the_environment_config_and_arguments() {
+    let workspace = tempfile::tempdir().unwrap();
+    let detect = |arguments: &[&str]| {
+        let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+        DatePolicy::detect("auto", workspace.path(), &arguments).zero_ar_date
+    };
+    // The process environment is shared with other tests, so only the
+    // configuration sources are exercised here.
+    if std::env::var_os(crate::ar::ZERO_AR_DATE).is_some() {
+        return;
+    }
+    assert_ne!(detect(&["build"]), ZeroArDate::Set);
+    // A mention is not known to be a setting.
+    let uncertain = ZeroArDate::Uncertain;
+    assert_eq!(
+        detect(&["build", "--config", "env.ZERO_AR_DATE=\"1\""]),
+        uncertain
+    );
+    assert_eq!(
+        detect(&["build", "--config=env.ZERO_AR_DATE=\"1\""]),
+        uncertain
+    );
+    let extra = workspace.path().join("extra.toml");
+    std::fs::write(&extra, "[env]\nZERO_AR_DATE = \"1\"\n").unwrap();
+    assert_eq!(
+        detect(&["build", "--config", extra.to_str().unwrap()]),
+        uncertain
+    );
+    std::fs::write(&extra, "include = [\"more.toml\"]\n").unwrap();
+    assert_eq!(
+        detect(&["build", "--config", extra.to_str().unwrap()]),
+        uncertain
+    );
+    std::fs::create_dir(workspace.path().join(".cargo")).unwrap();
+    std::fs::write(
+        workspace.path().join(".cargo/config.toml"),
+        "[env]\nZERO_AR_DATE = \"1\"\n",
+    )
+    .unwrap();
+    assert_eq!(detect(&["build"]), uncertain);
+}
+
+#[test]
+fn an_uncertain_policy_copies_no_run_with_archives() {
+    let policy = DatePolicy::new(crate::ar::ArDeterminism::Auto, ZeroArDate::Uncertain);
+    assert_eq!(
+        policy.expectation(Path::new("x86_64-pc-windows-msvc/debug")),
+        DateExpectation::Unknown
+    );
+}
+
+#[test]
+fn seeding_copies_a_run_with_archives_only_under_a_matching_record() {
+    let from = tempfile::tempdir().unwrap();
+    let profile = PathBuf::from("x86_64-pc-windows-msvc/debug");
+    let donor_profile = from.path().join(&profile);
+    // A compiled unit's `out` holds an `.rlib`, which is an archive too, and
+    // is not a build-script run.
+    let compiled = unit(&donor_profile, "serde", "aaaaaaaaaaaaaaaa");
+    std::fs::write(
+        compiled.join("out/libx.rlib.a"),
+        crate::ar::tests::archive(&[("1700000000", b"x")]),
+    )
+    .unwrap();
+    let run = unit(&donor_profile, "serde", "bbbbbbbbbbbbbbbb");
+    std::fs::create_dir_all(run.join("run")).unwrap();
+    std::fs::write(
+        run.join("out/foo.lib"),
+        crate::ar::tests::archive(&[("1700000000", b"x")]),
+    )
+    .unwrap();
+    let seed_into = |to: &Path| {
+        super::seed(
+            to,
+            Path::new(""),
+            std::slice::from_ref(&profile),
+            &registry(),
+            &[donor(from.path())],
+            DatePolicy::new(crate::ar::ArDeterminism::Auto, ZeroArDate::Unset),
+        )
+    };
+    let copied = |to: &Path, hash: &str| {
+        to.join(&profile)
+            .join("build/serde")
+            .join(hash)
+            .join("fingerprint")
+            .is_dir()
+    };
+
+    // The run has no record, so only the compiled unit comes across.
+    let first = tempfile::tempdir().unwrap();
+    assert_eq!(seed_into(first.path()).units, 1);
+    assert!(copied(first.path(), "aaaaaaaaaaaaaaaa"));
+    assert!(!copied(first.path(), "bbbbbbbbbbbbbbbb"));
+
+    // Rewritten dates under a policy that rewrites are copied.
+    let names = crate::ar::rewrite_out_dir(&run.join("out")).unwrap();
+    crate::ar::write_record(&run.join("out"), crate::ar::DateState::Rewritten, &names).unwrap();
+    let second = tempfile::tempdir().unwrap();
+    assert_eq!(seed_into(second.path()).units, 2);
+    assert!(copied(second.path(), "bbbbbbbbbbbbbbbb"));
 }
