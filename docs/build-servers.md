@@ -7,7 +7,7 @@ machine on the same network that has cores to spare.
 
 A compilation is sent when it would otherwise wait for a
 [scheduler](/scheduling) slot here, or when starting it here would leave less
-than a quarter of this machine's cores free, and only if the server has a slot
+than a quarter of the cores mbx may use here free (a container's own, when it has fewer), and only if the server has a slot
 free at that moment. That quarter is kept for the work that always stays here:
 links and incremental compilations of your own crates. While a compilation
 would leave that quarter free, or nothing else is running here, it stays

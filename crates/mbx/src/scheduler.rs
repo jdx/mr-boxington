@@ -4069,20 +4069,33 @@ impl Pool {
         }
         // Nothing running here means nothing waits on the room kept free, so
         // an idle machine starts the compilation itself.
-        // The room is a quarter of the budget this admission uses, rounded
-        // up, but never all of it: a one-core machine keeps nothing, even
-        // beside a permit that gave all of its cores back.
-        let keep_free = if state.keep_room {
-            budget
-                .cpu
+        // The room is a quarter of each budget this admission uses: the
+        // pool's and, in a container with fewer cores, the container's. It is
+        // rounded up, but never all of a budget: a one-core budget keeps
+        // nothing, even beside a permit that gave all of its cores back. A
+        // scope with nothing running keeps nothing either.
+        let short_of_room = |cpu: u64, used: u64, running: bool| {
+            let keep = cpu
                 .div_ceil(OFFLOAD_RESERVE_DIVISOR)
-                .min(budget.cpu.saturating_sub(1))
-        } else {
-            0
+                .min(cpu.saturating_sub(1));
+            running && keep > 0 && cpu.saturating_sub(used.saturating_add(resources.cpu)) < keep
         };
-        if keep_free > 0 && !live.is_empty() {
-            let after = scope_used(live.iter()).cpu.saturating_add(resources.cpu);
-            if budget.cpu.saturating_sub(after) < keep_free {
+        if state.keep_room {
+            let domain = request.domain_budget().cpu;
+            let in_domain = live.iter().any(|lease| {
+                lease
+                    .domain
+                    .as_deref()
+                    .is_none_or(|id| id == request.domain)
+            });
+            if short_of_room(budget.cpu, scope_used(live.iter()).cpu, !live.is_empty())
+                || (domain < budget.cpu
+                    && short_of_room(
+                        domain,
+                        domain_used(&live, &request.domain, request.cpus_outside_affinity).cpu,
+                        in_domain,
+                    ))
+            {
                 state.kept_free = true;
                 return Ok(None);
             }

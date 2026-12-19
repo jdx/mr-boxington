@@ -6080,6 +6080,27 @@ fn a_request_refused_for_a_full_pool_waits_like_any_other() {
 }
 
 #[test]
+fn a_container_keeps_a_quarter_of_its_own_cores_free() {
+    let dir = tempfile::tempdir().unwrap();
+    // Four cores of a 32-core pool: three compiles leave one of the four
+    // free, so the fourth is offered though the pool has 28 to spare.
+    let mut pool = pool_at(dir.path(), 32, 0);
+    pool.pressure_domain = "container";
+    pool.domain_capacity = 4;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let Admission::Local(Some(permit)) =
+            pool.admit_or_offload(&Demand::new("early", false), &mut |_| Some(()))
+        else {
+            panic!("a request that leaves a quarter of the container free must run locally");
+        };
+        held.push(permit);
+    }
+    let admission = pool.admit_or_offload(&Demand::new("fourth", false), &mut |_| Some("taken"));
+    assert!(matches!(admission, Admission::Spilled("taken")));
+}
+
+#[test]
 fn a_one_core_machine_starts_its_own_compile_without_offering_it() {
     let dir = tempfile::tempdir().unwrap();
     // A quarter of one core is no core, so nothing is kept free.
