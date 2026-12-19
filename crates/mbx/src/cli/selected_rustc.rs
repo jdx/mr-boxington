@@ -42,7 +42,7 @@ pub(crate) fn host_triple(
     };
     let program = match env("RUSTC") {
         Some(program) => program,
-        None => match configured_rustc(working_dir, arguments) {
+        None => match configured_rustc(working_dir, arguments, environment) {
             Configured::Unresolvable => return None,
             Configured::Program(program) => program,
             Configured::No => "rustc".into(),
@@ -71,7 +71,11 @@ fn host_from_version_output(output: &str) -> Option<String> {
         .map(|host| host.trim().to_owned())
 }
 
-fn configured_rustc(working_dir: &Path, arguments: &[String]) -> Configured {
+fn configured_rustc(
+    working_dir: &Path,
+    arguments: &[String],
+    environment: &BTreeMap<String, String>,
+) -> Configured {
     let mut configured = None;
     let mut remaining = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(argument) = remaining.next() {
@@ -112,7 +116,10 @@ fn configured_rustc(working_dir: &Path, arguments: &[String]) -> Configured {
     let directory = invocation_dir(working_dir, arguments);
     // `cargo-config2` does not follow `include`, and an included file can
     // name the compiler.
-    if config_files_include_others(&directory) {
+    if config_files_include_others(
+        &directory,
+        super::launch::cargo_home_for(&directory, environment).as_deref(),
+    ) {
         return Configured::Unresolvable;
     }
     match cargo_config2::Config::load_with_cwd(directory) {
@@ -126,18 +133,15 @@ fn configured_rustc(working_dir: &Path, arguments: &[String]) -> Configured {
 
 /// Whether a Cargo configuration file that applies in `directory` has an
 /// `include` key: the ones in it and above it, and the one in `CARGO_HOME`.
-fn config_files_include_others(directory: &Path) -> bool {
+fn config_files_include_others(directory: &Path, home: Option<&Path>) -> bool {
     let mut files = Vec::new();
     for ancestor in directory.ancestors() {
         for name in ["config.toml", "config"] {
             files.push(ancestor.join(".cargo").join(name));
         }
     }
-    let home = std::env::var_os("CARGO_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".cargo")));
     for name in ["config.toml", "config"] {
-        files.extend(home.iter().map(|home| home.join(name)));
+        files.extend(home.map(|home| home.join(name)));
     }
     files.iter().any(|file| {
         std::fs::read_to_string(file)
@@ -172,6 +176,7 @@ mod tests {
             configured_rustc(
                 directory.path(),
                 &arguments(&["build", "--config", "build.rustc='/opt/rustc'"]),
+                &BTreeMap::new(),
             ),
             Configured::Program("/opt/rustc".into())
         );
@@ -179,6 +184,7 @@ mod tests {
             configured_rustc(
                 directory.path(),
                 &arguments(&["build", "--config=build.rustc=\"/opt/other\""]),
+                &BTreeMap::new(),
             ),
             Configured::Program("/opt/other".into())
         );
@@ -189,7 +195,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         for value in ["extra.toml", "include='extra.toml'"] {
             assert_eq!(
-                configured_rustc(directory.path(), &arguments(&["build", "--config", value])),
+                configured_rustc(
+                    directory.path(),
+                    &arguments(&["build", "--config", value]),
+                    &BTreeMap::new(),
+                ),
                 Configured::Unresolvable,
                 "{value}"
             );
@@ -206,7 +216,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            configured_rustc(directory.path(), &arguments(&["build"])),
+            configured_rustc(directory.path(), &arguments(&["build"]), &BTreeMap::new()),
+            Configured::Unresolvable
+        );
+    }
+
+    #[test]
+    fn an_include_in_cargo_home_is_not_resolved() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "include = \"gnu.toml\"\n").unwrap();
+        let environment =
+            BTreeMap::from([("CARGO_HOME".to_string(), home.path().display().to_string())]);
+        assert_eq!(
+            configured_rustc(directory.path(), &arguments(&["build"]), &environment),
             Configured::Unresolvable
         );
     }
@@ -221,7 +244,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            configured_rustc(directory.path(), &arguments(&["build"])),
+            configured_rustc(directory.path(), &arguments(&["build"]), &BTreeMap::new()),
             Configured::Program("/opt/from-file".into())
         );
     }

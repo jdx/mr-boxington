@@ -324,6 +324,12 @@ fn effective_environment(overlay: &BTreeMap<String, String>) -> Environment {
     environment
 }
 
+/// Cargo's home for an invocation in `cwd`, as Cargo reads it from the
+/// process environment overlaid with `overlay`.
+pub(super) fn cargo_home_for(cwd: &Path, overlay: &BTreeMap<String, String>) -> Option<PathBuf> {
+    cargo_home(cwd, &effective_environment(overlay))
+}
+
 fn cargo_home(cwd: &Path, environment: &Environment) -> Option<PathBuf> {
     if let Some(home) = environment
         .get(OsStr::new("CARGO_HOME"))
