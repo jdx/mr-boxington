@@ -2920,15 +2920,17 @@ impl<'a> MsvcParser<'a> {
 /// would otherwise put the time of the compilation into an object that is
 /// then served to every later build. Token pasting (`##`, or `%:%:`) can
 /// spell one of those names without writing it, so a definition that pastes
-/// is refused as well. The bypass names the definition.
+/// is refused as well. The bypass names the macro being defined and leaves its
+/// value out, since a definition can carry text that should not reach logs.
 fn reject_hidden_timestamp(definition: &str) -> Result<(), CcBypassReason> {
     const SPELLINGS: [&str; 5] = ["__DATE__", "__TIME__", "__TIMESTAMP__", "##", "%:%:"];
     if SPELLINGS
         .iter()
         .any(|spelling| definition.contains(spelling))
     {
+        let name = definition.split(['=', '(']).next().unwrap_or_default();
         return Err(CcBypassReason::EmbeddedTimestampMacro(PathBuf::from(
-            definition,
+            format!("definition of {name}"),
         )));
     }
     Ok(())
