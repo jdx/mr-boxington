@@ -1032,6 +1032,12 @@ fn the_first_compiler_error_is_kept_for_the_log() {
         client::first_error(colored.as_bytes()).as_deref(),
         Some("error[E0463]: can't find crate for `core`")
     );
+    let colored_json =
+        r#"{"message":"\u001b[31mcan't find crate for `core`\u001b[0m","level":"error"}"#;
+    assert_eq!(
+        client::first_error(colored_json.as_bytes()).as_deref(),
+        Some("can't find crate for `core`")
+    );
     assert_eq!(client::first_error(b""), None);
     let long = format!("error: {}", "x".repeat(2000));
     assert_eq!(

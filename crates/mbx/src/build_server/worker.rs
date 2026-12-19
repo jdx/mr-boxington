@@ -6,8 +6,8 @@
 
 use super::{
     Execute, Finished, Message, Offer, PROTOCOL, RUST_SRC, Watch, Watched, artifact_path,
-    compiler_version, is_toolchain_compiler, never_waiting, read_message, target_library,
-    target_of, with_heartbeat, write_message, write_message_from,
+    builds_std, compiler_version, is_toolchain_compiler, never_waiting, read_message,
+    target_library, target_of, with_heartbeat, write_message, write_message_from,
 };
 use crate::config::Config;
 use crate::scheduler::{Admission, Demand};
@@ -248,12 +248,8 @@ fn toolchain_for(offer: &Offer, state: &Path) -> Result<Toolchain, Refusal> {
     // compiler is left to that, as before; so is a compilation that brings
     // its own `core` and `std` (Cargo's `-Zbuild-std` passes them as
     // `noprelude` externs, among other modifiers: `noprelude,nounused:core=`).
-    let builds_std = offer.arguments.iter().any(|argument| {
-        argument
-            .split_once(':')
-            .is_some_and(|(modifiers, _)| modifiers.split(',').any(|one| one == "noprelude"))
-    });
-    let target = target_of(&offer.arguments).filter(|_| offer.target_refusals && !builds_std);
+    let target = target_of(&offer.arguments)
+        .filter(|_| offer.target_refusals && !builds_std(&offer.arguments));
     let library = target.and_then(target_library);
     let mut lacks_sources = false;
     let mut lacks_target = false;

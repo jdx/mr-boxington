@@ -108,6 +108,18 @@ pub(crate) fn target_of(arguments: &[String]) -> Option<&str> {
     None
 }
 
+/// Whether a compiler's command line brings its own `core` and `std`, as
+/// Cargo's `-Zbuild-std` passes them: as `noprelude` externs, among other
+/// modifiers (`noprelude,nounused:core=…`). Such a compilation needs no
+/// standard library installed for its target.
+pub(crate) fn builds_std(arguments: &[String]) -> bool {
+    arguments.iter().any(|argument| {
+        argument
+            .split_once(':')
+            .is_some_and(|(modifiers, _)| modifiers.split(',').any(|one| one == "noprelude"))
+    })
+}
+
 /// Where a toolchain keeps the standard library it links for `target`, when a
 /// target named by its triple is installed. `None` for a target given as the
 /// path of a target specification, which no toolchain holds.

@@ -3,9 +3,9 @@
 
 use super::{
     COMMAND_ENV, Execute, Finished, InputFile, Message, Offer, PROTOCOL, RUST_SRC, SERVERS_ENV,
-    SSH_ENV, Watch, Watched, artifact_path, is_toolchain_compiler, millis, never_waiting,
-    read_message, read_payload, read_payload_into, server_slug, servers_from, target_of,
-    with_heartbeat, write_message, write_message_from,
+    SSH_ENV, Watch, Watched, artifact_path, builds_std, is_toolchain_compiler, millis,
+    never_waiting, read_message, read_payload, read_payload_into, server_slug, servers_from,
+    target_of, with_heartbeat, write_message, write_message_from,
 };
 use eyre::{Result, WrapErr, bail, ensure, eyre};
 use mbx_cache_core::{
@@ -201,7 +201,10 @@ impl Candidate {
                 "{slug}-{}",
                 &blake3::hash(for_target.as_bytes()).to_hex()[..8]
             ));
-            if hint_active(&general) || hint_active(&compiler) || hint_active(&target) {
+            // A compilation that brings its own standard library is not
+            // refused for a missing one.
+            let refused_target = !builds_std(&self.offer.arguments) && hint_active(&target);
+            if hint_active(&general) || hint_active(&compiler) || refused_target {
                 continue;
             }
             let Some((slot, lock)) = self.take_slot(&slug) else {
@@ -2146,7 +2149,13 @@ pub(super) fn first_error(stderr: &[u8]) -> Option<String> {
                 .or_else(|| text.lines().find(|line| !line.trim().is_empty()))
                 .map(str::to_owned)
         })?;
-    Some(error.chars().take(SERVER_ERROR_CHARS).collect())
+    // A JSON message can carry color codes of its own, escaped until decoded.
+    Some(
+        strip_ansi(&error)
+            .chars()
+            .take(SERVER_ERROR_CHARS)
+            .collect(),
+    )
 }
 
 impl Record {
