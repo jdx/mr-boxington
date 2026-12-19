@@ -2483,10 +2483,14 @@ fn release_builds_sessions_from_scratch(rustc_version: &str) -> bool {
         return false;
     };
     let (numbers, channel) = release.split_once('-').unwrap_or((release, ""));
-    let mut parts = numbers.split('.').map(str::parse::<u64>);
-    let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else {
+    let parts = numbers
+        .split('.')
+        .map(str::parse::<u64>)
+        .collect::<Vec<_>>();
+    let [Ok(major), Ok(minor), Ok(_patch)] = parts.as_slice() else {
         return false;
     };
+    let (major, minor) = (*major, *minor);
     match (major, minor) {
         (1, 100) => channel.is_empty() || channel.starts_with("beta"),
         (1, minor) => minor > 100,

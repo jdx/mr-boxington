@@ -3011,6 +3011,9 @@ fn only_compilers_with_fresh_sessions_are_recognized() {
         "rustc 1.100.0-dev",
         "rustc 1.9.0 (abc 2020-01-01)",
         "rustc nonsense",
+        "rustc 1.100 (abc 2026-12-01)",
+        "rustc 1.100.invalid (abc 2026-12-01)",
+        "rustc 1.100.0foo (abc 2026-12-01)",
         "",
     ] {
         assert!(!release_builds_sessions_from_scratch(version), "{version}");
