@@ -1027,6 +1027,34 @@ fn validates_exact_rustc_output_set() {
 }
 
 #[test]
+fn split_dwarf_only_accepts_unique_sidecars_for_the_linked_unit() {
+    let root = tempfile::tempdir().unwrap();
+    let mut outputs = test_outputs(root.path());
+    outputs.files = vec![outputs.directory.join("demo-abc123")];
+    let mut file = test_file("demo-abc123");
+    file.executable = true;
+    let mut directory = test_output_directory(file);
+    assert!(validated_outputs_with_dwarf(directory.clone(), &outputs, true).is_err());
+    let valid = "demo-abc123.demo.0123456789abcdef-cgu.0.rcgu.dwo";
+    for other in [
+        "../demo-abc123.demo.rcgu.dwo",
+        "demo-abc123../outside.rcgu.dwo",
+        "other-abc123.demo.rcgu.dwo",
+        "demo-abc123..rcgu.dwo",
+    ] {
+        let mut invalid = directory.clone();
+        invalid.files.push(test_file(other));
+        invalid.files.push(test_file(valid));
+        assert!(validated_outputs_with_dwarf(invalid, &outputs, true).is_err());
+    }
+    directory.files.push(test_file(valid));
+    assert!(validated_outputs(directory.clone(), &outputs).is_err());
+    assert!(validated_outputs_with_dwarf(directory.clone(), &outputs, true).is_ok());
+    directory.files.push(test_file(valid));
+    assert!(validated_outputs_with_dwarf(directory, &outputs, true).is_err());
+}
+
+#[test]
 fn rejects_cached_output_path_traversal() {
     let root = tempfile::tempdir().unwrap();
     let outputs = test_outputs(root.path());
@@ -2587,9 +2615,14 @@ fn only_outputs_nobody_addresses_may_be_restored_by_link() {
         assert!(!output_may_be_linked(kind, &outputs, program), "{kind:?}");
     }
     // An object is read by path, and rustc may write one of its name again.
-    let object = Path::new("/target/debug/deps/demo.1.rcgu.o");
-    for kind in [Some("test"), Some("build-script"), Some("lib"), None] {
-        assert!(!output_may_be_linked(kind, &outputs, object), "{kind:?}");
+    for object in ["demo.1.rcgu.o", "demo.1.rcgu.dwo"] {
+        let path = outputs.directory.join(object);
+        for kind in [Some("test"), Some("build-script"), Some("lib"), None] {
+            assert!(
+                !output_may_be_linked(kind, &outputs, &path),
+                "{kind:?} {object}"
+            );
+        }
     }
 }
 

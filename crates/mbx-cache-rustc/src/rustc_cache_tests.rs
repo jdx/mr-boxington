@@ -2969,6 +2969,76 @@ fn native_links() -> ParseOptions {
     ParseOptions::caching_native_links(true)
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn split_dwarf_requires_a_remapped_unit_directory_and_sidecar_support() {
+    let command = |scope: &str, mapping: &str, out: &str| {
+        args(&[
+            "--test",
+            "--crate-name=demo",
+            "--emit=dep-info,link",
+            "-Csplit-debuginfo=unpacked",
+            "--out-dir",
+            out,
+            "--remap-path-scope",
+            scope,
+            "--remap-path-prefix",
+            mapping,
+            "src/lib.rs",
+        ])
+    };
+    let out = "/t/debug/build/demo/0123/out";
+    let mapping = "/t=/cargo/build-dir";
+    let valid = command("all", mapping, out);
+    assert!(RustcInvocation::parse_with(&valid, native_links()).is_err());
+    assert!(
+        RustcInvocation::parse_with_split_dwarf(&valid, native_links())
+            .unwrap()
+            .has_split_dwarf()
+    );
+    for invalid in [
+        command("object", mapping, out),
+        command("all", "/elsewhere=/cargo/build-dir", out),
+        command("all", mapping, "/t/debug/deps"),
+    ] {
+        assert!(RustcInvocation::parse_with_split_dwarf(&invalid, native_links()).is_err());
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn split_dwarf_keys_the_profile_relative_to_the_remapped_root() {
+    let keyed = |root: &str, profile: &str| {
+        let invocation = RustcInvocation::parse_with_split_dwarf(
+            &args(&[
+                "--test",
+                "--crate-name=demo",
+                "--emit=dep-info,link",
+                "-Csplit-debuginfo=unpacked",
+                &format!("--out-dir={root}/{profile}/build/demo/0123/out"),
+                "--remap-path-scope=all",
+                &format!("--remap-path-prefix={root}=/cargo/build-dir"),
+                "src/lib.rs",
+            ]),
+            native_links(),
+        )
+        .unwrap();
+        let mut context = context(&[("src/lib.rs", "source")]);
+        context.path_mappings[0] = PathMapping::new(root, "target");
+        context.path_mappings.insert(
+            0,
+            PathMapping::new(Path::new(root).join(profile), "profile"),
+        );
+        invocation
+            .action_linked_by(context, Some(test_linker()))
+            .unwrap()
+            .digest
+    };
+    let debug = keyed("/a", "debug");
+    assert_eq!(debug, keyed("/b", "debug"));
+    assert_ne!(debug, keyed("/a", "custom"));
+}
+
 /// Off, a native link stays outside the cacheable tier exactly as before: the
 /// option is what admits it, never the invocation alone.
 #[test]
