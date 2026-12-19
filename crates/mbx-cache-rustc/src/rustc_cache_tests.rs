@@ -2292,6 +2292,41 @@ fn models_parallel_frontend_options_in_the_action_key() {
         RustcInvocation::parse(&args(&["-Zuse-sync-unwind=true", "src/lib.rs"])),
         Err(BypassReason::UnknownFlag("-Zuse-sync-unwind=true".into()))
     );
+
+    let old_solver = invocation(&["-Znext-solver=no"]);
+    assert_eq!(old_solver, invocation(&["-Z", "next-solver=no"]));
+    assert_ne!(
+        key(old_solver),
+        key(invocation(&["-Znext-solver=globally"]))
+    );
+    assert_eq!(
+        RustcInvocation::parse(&args(&["-Znext-solver=maybe", "src/lib.rs"])),
+        Err(BypassReason::UnknownFlag("-Znext-solver=maybe".into()))
+    );
+
+    let bare = invocation(&["-Znext-solver"]);
+    assert_eq!(bare, invocation(&["-Z", "next-solver"]));
+    let coherence = invocation(&["-Znext-solver=coherence"]);
+    assert_eq!(coherence, invocation(&["-Z", "next-solver=coherence"]));
+    let keys = [
+        key(bare),
+        key(coherence),
+        key(invocation(&["-Znext-solver=no"])),
+        key(invocation(&["-Znext-solver=globally"])),
+    ];
+    for (i, left) in keys.iter().enumerate() {
+        for right in &keys[i + 1..] {
+            assert_ne!(left, right);
+        }
+    }
+    for spelling in [&["-Znext-solver="][..], &["-Z", "next-solver="]] {
+        let mut arguments = spelling.to_vec();
+        arguments.push("src/lib.rs");
+        assert_eq!(
+            RustcInvocation::parse(&args(&arguments)),
+            Err(BypassReason::MissingValue("-Znext-solver".into()))
+        );
+    }
 }
 
 #[test]
