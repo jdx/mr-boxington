@@ -75,7 +75,9 @@ the shim runs `<your wrapper> <mbx shim> <rustc> <arguments>`. Your wrapper
 keeps its place in front of every compilation, so a lock or slot it holds stays
 held while mbx restores or compiles behind it, and the compilation is cached.
 The wrapper also runs for a cache hit and for the compiler queries Cargo makes,
-and each compilation starts one more process. It is off by default, and it does
+and each compilation starts one more process. A compilation that runs inside
+your wrapper is never offered to a [build server](/build-servers), because the
+wrapper's controls apply on this machine. It is off by default, and it does
 not apply to `RUSTC_WORKSPACE_WRAPPER`. Do not use it with sccache, which
 caches too.
 

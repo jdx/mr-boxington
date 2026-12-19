@@ -111,6 +111,10 @@ pub(crate) const FORWARD_COMPILER_NOTIFICATIONS_ENV: &str = "MBX_FORWARD_COMPILE
 /// Set to `1` when the shim should run inside a wrapper the project already
 /// configured instead of deferring to it.
 pub(crate) const WRAP_EXISTING_WRAPPER_ENV: &str = "MBX_WRAP_EXISTING_WRAPPER";
+/// Set to `1` on the call the shim makes through the project's own wrapper.
+/// The shim behind it caches there, but does not send the compilation to a
+/// build server: the wrapper's controls run on this machine, not on that one.
+pub(crate) const INSIDE_PROJECT_WRAPPER_ENV: &str = "MBX_INSIDE_PROJECT_WRAPPER";
 pub(crate) const BUILD_SCRIPT_SHIM_PATH_ENV: &str = "MBX_BUILD_SCRIPT_SHIM_PATH";
 pub(crate) const AR_DETERMINISM_ENV: &str = "MBX_AR_DETERMINISM";
 pub(crate) const EAGER_INCREMENTAL_ENV: &str = "MBX_SESSION_EAGER_INCREMENTAL";
@@ -2139,6 +2143,7 @@ fn run_inside_wrapper(wrapper: OsString) -> ExitCode {
     // What tells the next call it is the inner one. The workspace wrapper stays
     // in place: it is how that call recognizes Cargo's nested argument list.
     command.env_remove(PREVIOUS_RUSTC_WRAPPER_ENV);
+    command.env(INSIDE_PROJECT_WRAPPER_ENV, "1");
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -2855,6 +2860,12 @@ pub(crate) fn share_out_dir_requested() -> bool {
 pub(crate) fn share_workspace_root_requested() -> bool {
     std::env::var_os(SHARE_WORKSPACE_ROOT_ENV)
         .is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+/// Whether this shim was started by the project's own `rustc-wrapper` (see
+/// `wrap_existing_wrapper`), so a compilation stays on this machine.
+pub(crate) fn inside_project_wrapper() -> bool {
+    std::env::var_os(INSIDE_PROJECT_WRAPPER_ENV).is_some_and(|value| value == "1")
 }
 
 /// Whether the shim forwards the compiler's output as it arrives. Unlike the

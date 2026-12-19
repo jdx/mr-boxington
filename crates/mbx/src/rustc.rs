@@ -799,6 +799,9 @@ fn compile_cached(
         && !learned.engaged()
         && incremental_flag.is_none()
         && wrapper_argument.is_none()
+        // A wrapper the project runs this inside has controls (a lock, a
+        // memory limit) that a build server would not honor.
+        && !session::inside_project_wrapper()
         && unit_kind.as_deref() == Some("lib"))
     .then(|| build_server_candidate(rustc, &arguments, invocation.crate_name()))
     .flatten();

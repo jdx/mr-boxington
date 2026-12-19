@@ -1289,7 +1289,7 @@ fn a_configured_wrapper_runs_in_front_of_the_cache_when_asked() {
         // `compile` is logged only for a real compilation: Cargo's compiler
         // queries (`--print`, `-vV`) go through the gate too, and counting
         // them would let a gate that only ever saw queries pass.
-        "#!/bin/sh\ncompile=0\nquery=0\nfor argument in \"$@\"; do\n    case \"$argument\" in\n        --crate-name) compile=1 ;;\n        --print|--print=*|-vV|--version) query=1 ;;\n    esac\ndone\nif [ \"$compile\" = 1 ] && [ \"$query\" = 0 ]; then printf 'gate:compile\\n' >> \"$MBX_TEST_WRAPPER_LOG\"; fi\nprintf 'gate:argv0=%s\\n' \"$1\" >> \"$MBX_TEST_WRAPPER_LOG\"\nexec \"$@\"\n",
+        "#!/bin/sh\ncompile=0\nquery=0\nfor argument in \"$@\"; do\n    case \"$argument\" in\n        --crate-name) compile=1 ;;\n        --print|--print=*|-vV|--version) query=1 ;;\n    esac\ndone\nif [ \"$compile\" = 1 ] && [ \"$query\" = 0 ]; then printf 'gate:compile\\n' >> \"$MBX_TEST_WRAPPER_LOG\"; fi\nprintf 'gate:argv0=%s\\n' \"$1\" >> \"$MBX_TEST_WRAPPER_LOG\"\nprintf 'gate:inside=%s\\n' \"$MBX_INSIDE_PROJECT_WRAPPER\" >> \"$MBX_TEST_WRAPPER_LOG\"\nexec \"$@\"\n",
     )
     .unwrap();
     let mut permissions = std::fs::metadata(&gate).unwrap().permissions();
@@ -1318,6 +1318,15 @@ fn a_configured_wrapper_runs_in_front_of_the_cache_when_asked() {
             .wrapper_log()
             .lines()
             .any(|line| line.starts_with("gate:argv0=") && line.contains("mbx-rustc")),
+        "{}",
+        fixture.wrapper_log()
+    );
+    // The shim behind the wrapper is told so, and keeps the compilation here.
+    assert!(
+        fixture
+            .wrapper_log()
+            .lines()
+            .any(|line| line == "gate:inside=1"),
         "{}",
         fixture.wrapper_log()
     );
