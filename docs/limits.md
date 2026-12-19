@@ -82,6 +82,10 @@ by its declared path, not its contents. It can run none when all of these hold:
 - it builds only `lib` or `rlib`, since a link argument can name a watched file;
 - it has no `--sysroot`, whose libraries can include a proc macro.
 
+Only a path inside a `.git` entry qualifies, both as spelled and as resolved; a
+bare repository elsewhere, a watched directory holding a symlink, and a path
+that cannot be resolved keep their contents in the key.
+
 Every other declaration is keyed as before: other watched paths by contents,
 the implicit package tree of a script that declares nothing, declared
 `rerun-if-env-changed` values, and the always-changing empty declaration. The

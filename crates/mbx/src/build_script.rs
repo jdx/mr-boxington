@@ -1388,7 +1388,12 @@ impl CompilationInputs {
                     0,
                 )?;
                 let name = normalize_environment_value(path, &self.mappings);
-                if may_skip && resolves_to_git_metadata(&self.manifest_dir.join(path)) {
+                // A symlink below the path can reach an ordinary file outside git
+                // metadata, which stays in the key by contents.
+                if may_skip
+                    && !tree.holds_symlink()
+                    && resolves_to_git_metadata(&self.manifest_dir.join(path))
+                {
                     // Cargo reruns a script on every build for a path through
                     // a file, so that case keeps failing as it always did.
                     if tree.blocked_by_file() {
@@ -1610,6 +1615,15 @@ impl InputTree {
         )
     }
 
+    /// Whether any entry in the tree is a symlink.
+    fn holds_symlink(&self) -> bool {
+        match self {
+            Self::Symlink { .. } => true,
+            Self::Directory(children) => children.values().any(Self::holds_symlink),
+            Self::Missing | Self::BlockedByFile | Self::File(_) => false,
+        }
+    }
+
     /// What kind of thing the root is, for a key that leaves out contents.
     fn shape(&self) -> &'static str {
         match self {
@@ -1794,12 +1808,17 @@ fn is_git_metadata(path: &Path) -> bool {
         })
 }
 
-/// Whether a declared path is git metadata by its spelling and by where it
-/// actually resolves, so `.git/../data.txt` or a symlink out of a `.git`
+/// Whether a declared path lies inside a `.git` entry by its spelling and by
+/// where it actually resolves, deliberately narrower than [`is_git_metadata`],
+/// whose bare-repository shape also matches ordinary fixture directories, so `.git/../data.txt` or a symlink out of a `.git`
 /// directory keeps its contents in the key. A path that cannot be resolved
 /// is not skipped.
 fn resolves_to_git_metadata(path: &Path) -> bool {
-    is_git_metadata(path) && std::fs::canonicalize(path).is_ok_and(|real| is_git_metadata(&real))
+    let has_dot_git = |path: &Path| {
+        path.components()
+            .any(|component| component.as_os_str() == ".git")
+    };
+    has_dot_git(path) && std::fs::canonicalize(path).is_ok_and(|real| has_dot_git(&real))
 }
 
 /// Whether a rustc invocation can run no proc macro, so nothing it executes
@@ -4499,6 +4518,53 @@ mod tests {
         let before = CompilationInputs::read(&out_dir, &alias, true).unwrap();
         std::fs::write(real.join("data.txt"), "two").unwrap();
         assert!(before.verify().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_below_a_watched_git_directory_keeps_its_referent_keyed() {
+        let key = |data: &str| {
+            let (package, _) = git_checkout("", "r", "", true);
+            std::fs::write(package.path().join("data.txt"), data).unwrap();
+            std::os::unix::fs::symlink(
+                package.path().join("data.txt"),
+                package.path().join(".git/logs/link"),
+            )
+            .unwrap();
+            let out_dir = package.path().join("target/debug/build/fixture/out");
+            std::fs::write(
+                out_dir.parent().unwrap().join("output"),
+                "cargo:rerun-if-changed=.git/logs\n",
+            )
+            .unwrap();
+            CompilationInputs::read(&out_dir, package.path(), true)
+                .unwrap()
+                .input
+                .digest
+        };
+        assert_ne!(key("one"), key("two"));
+    }
+
+    #[test]
+    fn a_bare_shaped_directory_that_is_not_dot_git_keeps_its_contents_keyed() {
+        let key = |data: &str| {
+            let (package, _) = git_checkout("", "r", "", true);
+            let fixture = package.path().join("fixtures/repo");
+            std::fs::create_dir_all(fixture.join("objects")).unwrap();
+            std::fs::create_dir_all(fixture.join("refs")).unwrap();
+            std::fs::write(fixture.join("HEAD"), data).unwrap();
+            let out_dir = package.path().join("target/debug/build/fixture/out");
+            std::fs::write(
+                out_dir.parent().unwrap().join("output"),
+                "cargo:rerun-if-changed=fixtures/repo/HEAD\n",
+            )
+            .unwrap();
+            CompilationInputs::read(&out_dir, package.path(), true)
+                .unwrap()
+                .input
+                .digest
+        };
+        assert_ne!(key("one"), key("two"));
     }
 
     fn arguments(list: &[&str]) -> Vec<OsString> {
