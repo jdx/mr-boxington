@@ -574,9 +574,23 @@ fn rewrites_archive_dates() -> bool {
     )
 }
 
+/// Before a script runs: whether an archive an earlier run rewrote is in its
+/// `OUT_DIR`, and the record of that run is cleared.
+fn begin_archive_dates() -> bool {
+    let Some(out_dir) = std::env::var_os("OUT_DIR") else {
+        return false;
+    };
+    if !crate::ar::is_msvc_target(target_env().as_deref()) {
+        return false;
+    }
+    let earlier = crate::ar::has_rewritten_archive(Path::new(&out_dir));
+    crate::ar::remove_record(Path::new(&out_dir));
+    earlier
+}
+
 /// Bring `out_dir`'s archives and the record beside it in line with the
 /// policy after a script ran. Returns whether the run may be published.
-fn settle_archive_dates(out_dir: &Path) -> bool {
+fn settle_archive_dates(out_dir: &Path, earlier_rewritten: bool) -> bool {
     if !crate::ar::is_msvc_target(target_env().as_deref()) {
         return true;
     }
@@ -604,7 +618,16 @@ fn settle_archive_dates(out_dir: &Path) -> bool {
     }
     // An earlier run's rewritten archive that this run left alone would be
     // published under a key that says nothing was rewritten.
-    if crate::ar::has_rewritten_archive(out_dir) {
+    if earlier_rewritten {
+        // The record is kept, so the next run knows the same until the
+        // script replaces those archives.
+        if let Ok(archives) = crate::ar::archives_in(out_dir) {
+            let names: Vec<String> = archives
+                .iter()
+                .map(|archive| crate::ar::relative_name(out_dir, archive))
+                .collect();
+            let _ = crate::ar::write_record(out_dir, crate::ar::DateState::Rewritten, &names);
+        }
         record_bypass("build-script-archive-dates");
         return false;
     }
@@ -736,6 +759,9 @@ pub(crate) fn run() -> Result<ExitCode> {
         let _ = session::request_agent(&requests);
     }
 
+    // Whatever the last run recorded no longer holds once this one starts: a
+    // script that dies half way must not leave a record that vouches for it.
+    let earlier_rewritten = begin_archive_dates();
     let mut command = Command::new(&real);
     command.args(session::build_script_arguments());
     command.env_remove(session::BUILD_SCRIPT_SHIM_PATH_ENV);
@@ -755,8 +781,8 @@ pub(crate) fn run() -> Result<ExitCode> {
         return Ok(crate::materialize::exit_code(output.status));
     }
 
-    let publishable =
-        std::env::var_os("OUT_DIR").is_none_or(|out_dir| settle_archive_dates(Path::new(&out_dir)));
+    let publishable = std::env::var_os("OUT_DIR")
+        .is_none_or(|out_dir| settle_archive_dates(Path::new(&out_dir), earlier_rewritten));
     let caching = (|| -> Result<()> {
         if !publishable {
             return Ok(());
