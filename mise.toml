@@ -54,13 +54,13 @@ run_windows = "pwsh -NoProfile -Command \"Write-Output 'PTY integration coverage
 [tasks."test:e2e"]
 description = "Run platform behavioral tests"
 depends = ["build"]
-run = "MBX_BIN=$PWD/target/mbx-bootstrap/mbx bats --jobs 4 test"
+run = "MBX_BIN=$PWD/target/mbx-bootstrap/mbx bats --jobs 4 --parallel-binary-name rush test"
 run_windows = "pwsh -NoProfile e2e-win/run.ps1"
 
 [tasks."test:bats"]
 description = "Run behavioral tests"
 depends = ["build"]
-run = "MBX_BIN=$PWD/target/mbx-bootstrap/mbx bats --jobs 4 test"
+run = "MBX_BIN=$PWD/target/mbx-bootstrap/mbx bats --jobs 4 --parallel-binary-name rush test"
 
 [tasks.format]
 depends = ["bootstrap"]
