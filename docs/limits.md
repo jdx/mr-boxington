@@ -79,7 +79,8 @@ by its declared path, not its contents. It can run none when all of these hold:
 - it takes no `--extern` at all, since any extern may re-export a proc macro;
 - it has no `-L` path rustc loads crates from. Only `dependency=`, `native=` and
   `framework=` search paths are allowed, not a plain path or `all=` or `crate=`;
-- it builds only `lib` or `rlib`, since a link argument can name a watched file.
+- it builds only `lib` or `rlib`, since a link argument can name a watched file;
+- it has no `--sysroot`, whose libraries can include a proc macro.
 
 Every other declaration is keyed as before: other watched paths by contents,
 the implicit package tree of a script that declares nothing, declared

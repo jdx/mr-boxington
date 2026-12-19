@@ -1383,7 +1383,7 @@ impl CompilationInputs {
                     0,
                 )?;
                 let name = normalize_environment_value(path, &self.mappings);
-                if may_skip && is_git_metadata(&self.manifest_dir.join(path)) {
+                if may_skip && resolves_to_git_metadata(&self.manifest_dir.join(path)) {
                     // Cargo reruns a script on every build for a path through
                     // a file, so that case keeps failing as it always did.
                     if tree.blocked_by_file() {
@@ -1789,6 +1789,14 @@ fn is_git_metadata(path: &Path) -> bool {
         })
 }
 
+/// Whether a declared path is git metadata by its spelling and by where it
+/// actually resolves, so `.git/../data.txt` or a symlink out of a `.git`
+/// directory keeps its contents in the key. A path that cannot be resolved
+/// is not skipped.
+fn resolves_to_git_metadata(path: &Path) -> bool {
+    is_git_metadata(path) && std::fs::canonicalize(path).is_ok_and(|real| is_git_metadata(&real))
+}
+
 /// Whether a rustc invocation can run no proc macro, so nothing it executes
 /// can read a watched git file that dep-info does not record.
 ///
@@ -1797,7 +1805,8 @@ fn is_git_metadata(path: &Path) -> bool {
 /// `dependency=`, `native=` and `framework=` (a plain, `all=` or `crate=` path
 /// lets `extern crate` find a proc macro); and an explicit crate type list of
 /// only `lib` and `rlib`, since a linked output can name a watched file in a
-/// link argument. Anything this cannot read with certainty counts as capable.
+/// link argument; and no `--sysroot`, whose libraries can include a proc
+/// macro. Anything this cannot read with certainty counts as capable.
 pub(crate) fn cannot_run_proc_macro(arguments: &[OsString]) -> bool {
     let mut crate_types = 0;
     let mut index = 0;
@@ -1817,6 +1826,9 @@ pub(crate) fn cannot_run_proc_macro(arguments: &[OsString]) -> bool {
             }
         };
         if argument == "--extern" || argument.starts_with("--extern=") {
+            return false;
+        } else if argument == "--sysroot" || argument.starts_with("--sysroot=") {
+            // A custom sysroot can hold a proc macro rustc loads by name.
             return false;
         } else if argument.starts_with('@') {
             // An argument file that was not expanded may hold anything.
@@ -4443,6 +4455,23 @@ mod tests {
         assert!(before.verify().is_err());
     }
 
+    #[test]
+    fn a_watch_spelled_into_git_metadata_but_resolving_elsewhere_keeps_its_contents() {
+        let key = |data: &str| {
+            let (package, _) = git_checkout("", "r", "", true);
+            std::fs::write(package.path().join("data.txt"), data).unwrap();
+            let out_dir = package.path().join("target/debug/build/fixture/out");
+            std::fs::write(
+                out_dir.parent().unwrap().join("output"),
+                "cargo:rerun-if-changed=.git/../data.txt\n",
+            )
+            .unwrap();
+            let inputs = CompilationInputs::read(&out_dir, package.path(), true).unwrap();
+            inputs.input.digest
+        };
+        assert_ne!(key("one"), key("two"));
+    }
+
     fn arguments(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
     }
@@ -4474,6 +4503,8 @@ mod tests {
             &["--crate-type=staticlib"],
             &["--crate-type", "proc-macro"],
             &["--crate-type", "lib", "--crate-type", "bin"],
+            &["--crate-type", "lib", "--sysroot", "/s"],
+            &["--crate-type", "lib", "--sysroot=/s"],
             &["--edition=2021"],
             &["--crate-type", "lib", "@args.txt"],
         ];
