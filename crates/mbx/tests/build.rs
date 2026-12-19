@@ -11603,20 +11603,17 @@ fn an_msvc_executable_with_exports_is_restored_with_its_side_files() {
         .unwrap();
         generate_lockfile(&project);
         let targets = project.join("target");
-        let mut command = mbx_command();
-        command
-            .current_dir(&project)
-            .env_remove("RUSTC_WRAPPER")
-            .env_remove("RUSTC_WORKSPACE_WRAPPER")
-            .env("MBX_CACHE_DIR", &cache)
-            .args(["build", "--offline"]);
-        let output = output_within(&mut command, std::time::Duration::from_secs(300));
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert!(output.status.success(), "{stderr}");
+        let (stats, stderr) = cargo_with(
+            &project,
+            &cache,
+            &directory.path().join(format!("{checkout}.json")),
+            &["build", "--offline"],
+            &[("CARGO_TARGET_DIR", targets.to_str().unwrap())],
+        );
         if checkout == "second" {
             assert!(
-                stderr.contains(" 0 misses") && !stderr.contains(" 0 hits"),
-                "the second checkout was not answered from the cache: {stderr}"
+                count(&stats, "hits") > 0 && count(&stats, "misses") == 0,
+                "the second checkout was not answered from the cache: {stats}"
             );
         }
         // `link.exe` writes both next to the program, and a restore must too.
