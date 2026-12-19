@@ -67,6 +67,29 @@ A script that declares an empty `rerun-if-changed` path, or one inside its own
 time. mbx keeps that contract: the script runs on every build and is recorded
 as a `build-script-always-rerun` bypass.
 
+A package's own rustc compilations are also keyed on the contents of every
+path its script declares with `cargo:rerun-if-changed`, because a proc macro can
+read a declared file without recording it in dep-info. One narrow exception
+exists for git metadata, such as a script that watches `.git/HEAD` and
+`.git/logs/HEAD` to refresh an embedded version: a checkout's reflog differs in
+every clone, which would otherwise keep two clones of one commit from sharing
+the library. A compilation that can run no proc macro keys a watched git path
+by its declared path, not its contents. It can run none when all of these hold:
+
+- it takes no `--extern` at all, since any extern may re-export a proc macro;
+- it has no `-L` path rustc loads crates from. Only `dependency=`, `native=` and
+  `framework=` search paths are allowed, not a plain path or `all=` or `crate=`;
+- it builds only `lib` or `rlib`, since a link argument can name a watched file.
+
+Every other declaration is keyed as before: other watched paths by contents,
+the implicit package tree of a script that declares nothing, declared
+`rerun-if-env-changed` values, and the always-changing empty declaration. The
+build script's own compile, and the crates that depend on the library, are not
+affected by the exception. One gap remains: a library that embeds git metadata
+through an assembler directive, such as `.incbin` in `global_asm!`, reads a
+file no dep-info records. If its script watches that file, it can reuse a
+result built from another clone's copy.
+
 Many scripts read the commit with `git rev-parse HEAD` without declaring git
 metadata as an input. Plain Cargo still reruns them in a fresh checkout, so
 mbx checks every run's output for the commit checked out around the package:
