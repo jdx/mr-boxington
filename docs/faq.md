@@ -79,6 +79,13 @@ and each compilation starts one more process. It is off by default, and it does
 not apply to `RUSTC_WORKSPACE_WRAPPER`. Do not use it with sccache, which
 caches too.
 
+Turn it on for every build that shares the wrapper's lock and mbx's scheduler
+pool, or for none. Without the setting, a compilation takes a scheduler permit
+and then waits for your wrapper; with it, the wrapper holds its slot and the
+compilation waits for a permit behind it. If both kinds of build run at once and
+the pool is full, each can hold what the other is waiting for. mbx cannot see
+the wrapper's lock, so it cannot break that wait for you.
+
 ## Can I use mbx together with blaze? {#can-i-use-mbx-together-with-ra-jit}
 
 Yes. [blaze](https://github.com/indexable-inc/blaze), formerly ra-jit, sets
