@@ -218,11 +218,16 @@ fn a_toolchain_without_the_targets_standard_library_is_refused() {
 
     // `-Zbuild-std` brings its own `core` and `std`.
     let target = offer.arguments.clone();
-    offer.arguments.extend([
-        "--extern".to_owned(),
-        "noprelude:core=/target/deps/libcore-0123.rlib".to_owned(),
-    ]);
-    assert!(toolchain_for(&offer, state.path()).is_ok());
+    for external in [
+        "noprelude:core=/target/deps/libcore-0123.rlib",
+        "noprelude,nounused:core=/target/deps/libcore-0123.rlib",
+    ] {
+        offer.arguments = target.clone();
+        offer
+            .arguments
+            .extend(["--extern".to_owned(), external.to_owned()]);
+        assert!(toolchain_for(&offer, state.path()).is_ok(), "{external}");
+    }
     offer.arguments = target;
 
     std::fs::create_dir_all(

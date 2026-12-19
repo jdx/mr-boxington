@@ -247,11 +247,12 @@ fn toolchain_for(offer: &Offer, state: &Path) -> Result<Toolchain, Refusal> {
     // client that would take a refusal for this target as one for the whole
     // compiler is left to that, as before; so is a compilation that brings
     // its own `core` and `std` (Cargo's `-Zbuild-std` passes them as
-    // `noprelude:` externs).
-    let builds_std = offer
-        .arguments
-        .iter()
-        .any(|argument| argument.starts_with("noprelude:"));
+    // `noprelude` externs, among other modifiers: `noprelude,nounused:core=`).
+    let builds_std = offer.arguments.iter().any(|argument| {
+        argument
+            .split_once(':')
+            .is_some_and(|(modifiers, _)| modifiers.split(',').any(|one| one == "noprelude"))
+    });
     let target = target_of(&offer.arguments).filter(|_| offer.target_refusals && !builds_std);
     let library = target.and_then(target_library);
     let mut lacks_sources = false;
