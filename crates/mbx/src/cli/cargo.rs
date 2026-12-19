@@ -588,9 +588,16 @@ fn cargo_with_settings_bypass_log_and_roots(
     // anything, which is all an early return or an interrupt should do.
     let mut compiler_warm =
         crate::compiler_warm::start(config, rustc.as_deref(), session_dir.path());
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // Cargo owns compiler parallelism. Local session workers serve shim IPC,
+    // with file hashing on Tokio's separate blocking pool.
+    if config.remote.url.is_none()
+        && config.build_servers.is_empty()
+        && std::env::var_os("TOKIO_WORKER_THREADS").is_none()
+    {
+        runtime.worker_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(2)));
+    }
+    let runtime = runtime.enable_all().build()?;
 
     // Compared once Cargo is done, so a lockfile that changed underneath the
     // build is not taken for the one it compiled.
