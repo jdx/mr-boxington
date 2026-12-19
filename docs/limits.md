@@ -488,7 +488,9 @@ With `-E` and `-MD`/`-MMD`, an explicit `-MF` is required. Without it, GCC gives
 On Windows, `cl.exe` ignores `/pathmap` unless it is also run with
 `/experimental:deterministic`, so when mbx maps a build script's `OUT_DIR` it
 passes both, plus `/wd5048` so a `/WX` build that uses `__DATE__` still
-compiles (that compilation is not cached). The mapped `OUT_DIR` is spelled
+compiles (that compilation is not cached). A `/we5048`, `/w15048` or
+`/wd5048` of your own is kept as you wrote it, so `/we5048` still fails a
+compile that expands a timestamp macro. The mapped `OUT_DIR` is spelled
 with backslashes only, because `cl.exe` does not match a forward slash. The
 include directories in the key are folded by case, since `/sourceDependencies`
 reports headers in lower case while `/I` keeps the caller's spelling; two
