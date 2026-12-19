@@ -13,18 +13,7 @@ local linters = new Mapping<String, Step> {
         fix = "cargo clippy --release --workspace --all-features --all-targets --fix --allow-dirty --allow-staged -- -D warnings"
     }
     // lints GitHub Actions workflows, composite actions and Dependabot config (jdx/arbitre)
-    ["arbitre"] {
-        glob = List(".github/workflows/*.yml", ".github/workflows/*.yaml", "action.yml", "action.yaml", ".github/actions/**/action.yml", ".github/actions/**/action.yaml", ".github/dependabot.yml", ".github/dependabot.yaml")
-        batch = true
-        check = new CommandSpec {
-            command = "arbitre {{ files }}"
-            effect = "read"
-        }
-        fix = new CommandSpec {
-            command = "arbitre --fix {{ files }}"
-            effect = "write"
-        }
-    }
+    ["arbitre"] = Builtins.arbitre
 }
 
 hooks {
