@@ -582,6 +582,11 @@ fn minimal_manifest_directories(directories: BTreeSet<PathBuf>) -> Vec<PathBuf> 
                     .components()
                     .count(),
             )
+            .then_with(|| {
+                folded_directory(left_normalized.as_deref().unwrap_or(left)).cmp(&folded_directory(
+                    right_normalized.as_deref().unwrap_or(right),
+                ))
+            })
             .then_with(|| left_normalized.cmp(right_normalized))
             .then_with(|| left.cmp(right))
     });
@@ -591,7 +596,10 @@ fn minimal_manifest_directories(directories: BTreeSet<PathBuf>) -> Vec<PathBuf> 
         if !minimal
             .iter()
             .any(|(_, ancestor)| match (ancestor, &normalized) {
-                (Some(ancestor), Some(normalized)) => manifest_covers(ancestor, normalized),
+                (Some(ancestor), Some(normalized)) => {
+                    manifest_covers(ancestor, normalized)
+                        || spelled_differently_covers(ancestor, normalized)
+                }
                 _ => false,
             })
         {
@@ -602,6 +610,47 @@ fn minimal_manifest_directories(directories: BTreeSet<PathBuf>) -> Vec<PathBuf> 
         .into_iter()
         .map(|(directory, _)| directory)
         .collect()
+}
+
+/// A directory as it orders among its peers.
+///
+/// `cl /sourceDependencies` reports the headers it read in lower case while
+/// `/I` keeps the caller's spelling, so the same directory reaches the set
+/// as `Include` and `include` and which one a run saw first must not decide
+/// the order. Windows folds case; everywhere else spellings are distinct
+/// directories and stay as they are.
+fn folded_directory(directory: &Path) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(directory.to_string_lossy().to_lowercase())
+    } else {
+        directory.to_path_buf()
+    }
+}
+
+/// Whether `ancestor` covers `descendant` although the two spell a shared
+/// prefix with different case.
+///
+/// Two spellings are one directory only when the filesystem resolves them to
+/// the same place: a case-sensitive directory keeps `Include` and `include`
+/// apart, and nothing is merged on a platform that does not fold case.
+fn spelled_differently_covers(ancestor: &Path, descendant: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    if !folded_directory(descendant).starts_with(folded_directory(ancestor)) {
+        return false;
+    }
+    // The same components, spelled the way the ancestor spells its own.
+    let depth = ancestor.components().count();
+    let mut respelled = ancestor.to_path_buf();
+    respelled.extend(descendant.components().skip(depth));
+    let (Ok(respelled_place), Ok(descendant_place)) = (
+        std::fs::canonicalize(&respelled),
+        std::fs::canonicalize(descendant),
+    ) else {
+        return false;
+    };
+    respelled_place == descendant_place && manifest_covers(ancestor, &respelled)
 }
 
 /// Lexical parent removal is safe only when the removed directory exists and

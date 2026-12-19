@@ -2556,6 +2556,9 @@ impl<'a> Parser<'a> {
         {
             let flag = &value[..2];
             let definition = self.take_value(flag, Some(rest))?;
+            if flag == "-D" {
+                reject_hidden_timestamp(&definition)?;
+            }
             self.parsed
                 .push(Argument::Plain(format!("{flag}{definition}")));
             return Ok(());
@@ -2846,6 +2849,9 @@ impl<'a> MsvcParser<'a> {
         }
         if matches!(option, "D" | "U") {
             let definition = self.value(value, "")?;
+            if option == "D" {
+                reject_hidden_timestamp(&definition)?;
+            }
             self.parsed
                 .push(Argument::Plain(format!("/{option}{definition}")));
             return Ok(());
@@ -2853,6 +2859,9 @@ impl<'a> MsvcParser<'a> {
         // Definitions and the ordinary code-generation/diagnostic switches
         // produced by cc-rs are self-contained text and can be keyed verbatim.
         let definition = option.starts_with('D') || option.starts_with('U');
+        if let Some(definition) = option.strip_prefix('D') {
+            reject_hidden_timestamp(definition)?;
+        }
         let warning = matches!(lower.as_str(), "wall" | "wx" | "wx-")
             || lower
                 .strip_prefix('w')
@@ -2886,6 +2895,7 @@ impl<'a> MsvcParser<'a> {
                 lower.as_str(),
                 "nologo"
                     | "brepro"
+                    | "experimental:deterministic"
                     | "bigobj"
                     | "utf-8"
                     | "permissive-"
@@ -2901,6 +2911,34 @@ impl<'a> MsvcParser<'a> {
         }
         Err(CcBypassReason::UnknownFlag(value.into()))
     }
+}
+
+/// Refuse a command-line definition that can expand to the compile time.
+///
+/// Input files are scanned for `__DATE__`, `__TIME__` and `__TIMESTAMP__`, but
+/// a definition on the command line is not a file, so `-DBUILT=__DATE__`
+/// would otherwise put the time of the compilation into an object that is
+/// then served to every later build. Token pasting (`##`, or `%:%:`) can
+/// spell one of those names without writing it, so a definition that pastes
+/// is refused as well. The bypass names the macro being defined and leaves its
+/// value out, since a definition can carry text that should not reach logs.
+fn reject_hidden_timestamp(definition: &str) -> Result<(), CcBypassReason> {
+    const SPELLINGS: [&str; 5] = ["__DATE__", "__TIME__", "__TIMESTAMP__", "##", "%:%:"];
+    if SPELLINGS
+        .iter()
+        .any(|spelling| definition.contains(spelling))
+    {
+        // Only the leading identifier: `=`, `(` and MSVC's `#` all end the name,
+        // and whatever follows is the value.
+        let end = definition
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(definition.len());
+        let name = &definition[..end];
+        return Err(CcBypassReason::EmbeddedTimestampMacro(PathBuf::from(
+            format!("definition of {name}"),
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
