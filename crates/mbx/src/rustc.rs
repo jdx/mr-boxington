@@ -113,15 +113,18 @@ impl LearnedPlan {
     /// recording its sources would make the retry that follows -- with nothing
     /// edited in between -- look like a crate that had settled, and drop it
     /// back to compiling from scratch.
-    fn record_compiled(&self) {
+    fn record_compiled(&self, dep_info: Option<String>) -> bool {
         let Some((path, sources)) = &self.record else {
-            return;
+            return false;
         };
-        if let Err(error) = write_churn_state(path, sources, self.streak) {
+        let included = dep_info.is_some();
+        if let Err(error) = write_churn_state(path, sources, self.streak, dep_info) {
             session::report_shim_warning(&format!(
                 "churn was not recorded for this crate: {error:#}"
             ));
+            return false;
         }
+        included
     }
 
     /// Whether this compilation actually carries incremental state. A hot unit
@@ -1263,7 +1266,21 @@ fn compile_cached(
         return Ok(exit_code(output.status));
     }
     let mut compiler_input_invalid = false;
+    let mut dep_info_saved = false;
     if output.status.success() {
+        // A successful edit can replace the unit's churn and dep-info together.
+        // Never attach dep-info to a different unit or a non-workspace record.
+        let mut record_compiled = || {
+            let dep_info = learned.record.as_ref().and_then(|(path, _)| {
+                if learned_enabled && dep_info_record(&compilation, &outputs).as_ref() == Some(path)
+                {
+                    std::fs::read_to_string(&outputs.dep_info).ok()
+                } else {
+                    None
+                }
+            });
+            dep_info_saved = learned.record_compiled(dep_info);
+        };
         // A private artifact is never published, and its inputs were
         // already fingerprinted while checking whether the manifest still
         // predicts them. Reuse that discovery to validate the result without
@@ -1288,7 +1305,7 @@ fn compile_cached(
                         input_snapshots,
                     )?;
                     discovered.verify()?;
-                    learned.record_compiled();
+                    record_compiled();
                     Ok(None)
                 })()
             } else {
@@ -1325,7 +1342,7 @@ fn compile_cached(
                         input_snapshots,
                     )?;
                     discovered.verify()?;
-                    learned.record_compiled();
+                    record_compiled();
                     if learned_enabled
                         && learned.record.is_none()
                         && source_is_in_workspace(&compilation)
@@ -1443,7 +1460,7 @@ fn compile_cached(
         }
         Ok(ExitCode::FAILURE)
     } else {
-        if learned_enabled && output.status.success() {
+        if learned_enabled && output.status.success() && !dep_info_saved {
             save_dep_info(&compilation, &outputs);
         }
         // Forwarded output already reached Cargo while rustc ran, so a
@@ -2959,7 +2976,7 @@ fn record_compiled_without_action_key(
     )?;
     discovered.verify_not_modified_since_with_snapshots(started, snapshots)?;
     discovered.verify()?;
-    learned.record_compiled();
+    learned.record_compiled(None);
     if learned.record.is_none() {
         record_learned_baseline(compilation, &discovered);
     }
@@ -3207,7 +3224,7 @@ fn record_learned_baseline(compilation: &Compilation<'_>, discovered: &Discovere
         {
             return Ok(());
         }
-        write_churn_state(&path, &sources, 0)
+        write_churn_state(&path, &sources, 0, None)
     })();
     if let Err(error) = recorded {
         session::report_shim_warning(&format!("initial churn state was not recorded: {error:#}"));
@@ -3393,7 +3410,12 @@ fn read_churn_state(path: &Path) -> Option<ChurnState> {
         .filter(|state| state.version == CHURN_STATE_VERSION)
 }
 
-fn write_churn_state(path: &Path, sources: &CacheDigest, streak: u32) -> Result<()> {
+fn write_churn_state(
+    path: &Path,
+    sources: &CacheDigest,
+    streak: u32,
+    dep_info: Option<String>,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .wrap_err("failed to create the incremental state directory")?;
@@ -3402,7 +3424,8 @@ fn write_churn_state(path: &Path, sources: &CacheDigest, streak: u32) -> Result<
         version: CHURN_STATE_VERSION,
         sources: sources.key(),
         streak,
-        dep_info: read_churn_state(path).and_then(|previous| previous.dep_info),
+        dep_info: dep_info
+            .or_else(|| read_churn_state(path).and_then(|previous| previous.dep_info)),
     };
     crate::util::write_advisory(path, &serde_json::to_vec(&state)?)
         .wrap_err("failed to record what this crate last compiled")

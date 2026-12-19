@@ -412,11 +412,31 @@ fn rewriting_a_churn_record_keeps_the_dep_info_it_carries() {
     state.dep_info = Some("out/p: src/main.rs\n".to_owned());
     std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
 
-    write_churn_state(&path, &CacheDigest::blake3(b"after"), 1).unwrap();
+    write_churn_state(&path, &CacheDigest::blake3(b"after"), 1, None).unwrap();
 
     let rewritten = read_churn_state(&path).unwrap();
     assert_eq!(rewritten.dep_info.as_deref(), Some("out/p: src/main.rs\n"));
     assert_ne!(rewritten.sources, state.sources);
+}
+
+#[test]
+fn recording_an_edit_replaces_the_dep_info_alongside_its_source_digest() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("unit.json");
+    let sources = CacheDigest::blake3(b"changed");
+    let plan = LearnedPlan {
+        record: Some((path.clone(), sources.clone())),
+        streak: 2,
+        ..Default::default()
+    };
+    let dep_info = "out/p: src/main.rs src/added.rs\n";
+    assert!(plan.record_compiled(Some(dep_info.into())));
+    let state = read_churn_state(&path).unwrap();
+    assert_eq!(state.sources, sources.key());
+    assert_eq!(state.streak, 2);
+    assert_eq!(state.dep_info.as_deref(), Some(dep_info));
+    assert!(!plan.record_compiled(None));
+    assert_eq!(read_churn_state(&path).unwrap().dep_info, state.dep_info);
 }
 
 #[test]
@@ -535,7 +555,7 @@ fn an_unreadable_record_is_no_record() {
     let path = directory.path().join("state.json");
     let sources = CacheDigest::blake3(b"sources");
 
-    write_churn_state(&path, &sources, 2).unwrap();
+    write_churn_state(&path, &sources, 2, None).unwrap();
     assert_eq!(read_churn_state(&path).unwrap().streak, 2);
 
     std::fs::write(&path, br#"{"version":99,"sources":"x","streak":3}"#).unwrap();
