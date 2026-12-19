@@ -2928,7 +2928,12 @@ fn reject_hidden_timestamp(definition: &str) -> Result<(), CcBypassReason> {
         .iter()
         .any(|spelling| definition.contains(spelling))
     {
-        let name = definition.split(['=', '(']).next().unwrap_or_default();
+        // Only the leading identifier: `=`, `(` and MSVC's `#` all end the name,
+        // and whatever follows is the value.
+        let end = definition
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(definition.len());
+        let name = &definition[..end];
         return Err(CcBypassReason::EmbeddedTimestampMacro(PathBuf::from(
             format!("definition of {name}"),
         )));

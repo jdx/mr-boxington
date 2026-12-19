@@ -1531,6 +1531,22 @@ fn msvc_deterministic_mode_flags_are_admitted() {
     CcInvocation::parse_msvc(&arguments).expect("deterministic mode is admitted");
 }
 
+/// The bypass message names the macro and never carries its value, whichever
+/// separator the compiler accepts between them.
+#[test]
+fn a_refused_definition_reports_its_name_and_not_its_value() {
+    for definition in [
+        "BUILT=secret__DATE__",
+        "BUILT#secret__DATE__",
+        "BUILT(a)=secret##a",
+    ] {
+        let msvc = argv(&["/D", definition, "/Foout.obj", "/c", "a.c"]);
+        let message = CcInvocation::parse_msvc(&msvc).unwrap_err().to_string();
+        assert!(message.contains("BUILT"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+    }
+}
+
 #[test]
 fn ordinary_definitions_are_still_admitted() {
     let gcc = argv(&["-DFEATURE=1", "-UOTHER", "-c", "-o", "out.o", "a.c"]);
