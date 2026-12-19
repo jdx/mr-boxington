@@ -2896,8 +2896,9 @@ fn msvc_options_are_modeled(
 ///
 /// `lld-link` writes the import library and no export file, so an export is
 /// modeled for `link.exe` alone: that is the linker the side outputs were
-/// observed from. A `-C linker` other than `link` or `link.exe`, or a
-/// `linker-flavor` other than `msvc`, keeps bypassing.
+/// observed from. A `-C linker` other than `link` or `link.exe` keeps
+/// bypassing. Every explicit `linker-flavor` is declined before outputs are
+/// asked for; the check here only keeps this function true by itself.
 fn linker_writes_msvc_exports(arguments: &[Argument]) -> bool {
     let codegen = |prefix: &str| {
         arguments

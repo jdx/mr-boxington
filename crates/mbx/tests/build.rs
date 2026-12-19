@@ -11610,6 +11610,12 @@ fn an_msvc_executable_with_exports_is_restored_with_its_side_files() {
             &["build", "--offline"],
             &[("CARGO_TARGET_DIR", targets.to_str().unwrap())],
         );
+        // The link itself must be modeled in both checkouts: a bypass counts as
+        // neither a hit nor a miss, so the counts below cannot show it.
+        assert!(
+            stats["bypasses"].get("unmodeled-link-argument").is_none(),
+            "{checkout}: the export link bypassed the cache: {stats}"
+        );
         if checkout == "second" {
             assert!(
                 count(&stats, "hits") > 0 && count(&stats, "misses") == 0,

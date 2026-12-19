@@ -278,8 +278,9 @@ they enter the key as text:
   writes `app-<hash>.lib` and `app-<hash>.exp` beside the program, so mbx
   stores and restores them with it. A proc macro with an export still
   bypasses, and so does any link through another linker (`-C linker=lld-link`
-  or `rust-lld`, or a `linker-flavor` other than `msvc`): `lld-link` writes
-  the import library but no export file.
+  or `rust-lld`): `lld-link` writes the import library but no export file.
+  Any explicit `-C linker-flavor`, including `msvc`, bypasses every native
+  link, exports or not.
 
 macOS needs one adjustment of its own. A debug-info link records absolute
 object paths and their timestamps in the binary's debug map, so mbx passes
