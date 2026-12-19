@@ -304,3 +304,41 @@ fn inputs_are_not_received_from_a_client_that_stopped_taking_output() {
     let error = input.read_exact(&mut first).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
 }
+
+#[test]
+fn a_missing_sandbox_is_reported_ahead_of_a_missing_target() {
+    let missing_target = || {
+        Err(Refusal {
+            reason: "no standard library for `x86_64-pc-windows-gnu`".into(),
+            target: true,
+        })
+    };
+    // Both missing: the sandbox, which covers every target, is reported.
+    let refusal = admissible(missing_target(), || Err("no bwrap".into()))
+        .err()
+        .unwrap();
+    assert_eq!(refusal.reason, "no bwrap");
+    assert!(!refusal.target);
+    // Only the target missing: that refusal stands.
+    let refusal = admissible(missing_target(), || Ok(())).err().unwrap();
+    assert!(refusal.target);
+    assert!(refusal.reason.contains("x86_64-pc-windows-gnu"));
+    // A refusal of the whole compiler needs no sandbox check.
+    let refusal = admissible(Err("no such compiler".to_owned().into()), || {
+        panic!("the sandbox was probed for a compiler that is not here")
+    })
+    .err()
+    .unwrap();
+    assert!(!refusal.target);
+    // A usable toolchain still needs the sandbox.
+    let toolchain = || Toolchain {
+        server: "/t".into(),
+        client: "/t".into(),
+        hide_rust_src: false,
+    };
+    let refusal = admissible(Ok(toolchain()), || Err("no bwrap".into()))
+        .err()
+        .unwrap();
+    assert!(!refusal.target);
+    assert!(admissible(Ok(toolchain()), || Ok(())).is_ok());
+}
