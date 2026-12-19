@@ -63,7 +63,8 @@ jobs:
           deps_changed=true
           if [ "$EVENT_NAME" = "pull_request" ]; then
             deps_changed=false
-            if git diff --name-only "$BASE_SHA...$HEAD_SHA" | grep -qE '(^|/)(Cargo\.lock|Cargo\.toml|deny\.toml)$'; then
+            changed=$(git diff --name-only "$BASE_SHA...$HEAD_SHA")
+            if grep -qE '(^|/)(Cargo\.lock|Cargo\.toml|deny\.toml)$' <<<"$changed"; then
               deps_changed=true
             fi
           fi
@@ -88,17 +89,15 @@ jobs:
           - os: windows-latest
             runner: windows-latest
           # Every Linux binary a release ships is musl, while the Linux job
-          # above builds gnu. Without these, the shipped configuration would
+          # above builds gnu. Without this, the shipped configuration would
           # reach users having only ever run `--version`. File locks, unix sockets,
           # and the reflink ioctls are where a musl-only divergence would hide.
-          # Both release architectures have a native runner, so a static musl
-          # binary needs no emulation to build or run its own test suite.
+          # Only x86_64 runs here: the aarch64 musl job took about 20 minutes
+          # against 5 for x86_64 and set the length of the whole workflow, and
+          # macOS arm64 already covers the aarch64 code paths.
           - os: ubuntu-latest
             runner: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
             target: x86_64-unknown-linux-musl
-          - os: ubuntu-24.04-arm
-            runner: namespace-profile-endev-linux-arm64;overrides.cache-tag=cache
-            target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
