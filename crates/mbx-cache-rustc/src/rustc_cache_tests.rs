@@ -2998,7 +2998,12 @@ fn a_native_program_uses_the_host_executable_name() {
 
     let outputs = invocation.outputs(&working_dir).unwrap();
 
-    assert_eq!(outputs.files, vec![linked.clone()]);
+    // rustc's MSVC linker always writes a PDB beside the program.
+    let mut expected = vec![linked.clone()];
+    if cfg!(target_env = "msvc") {
+        expected.push(linked.with_extension("pdb"));
+    }
+    assert_eq!(outputs.files, expected);
     assert!(outputs.is_executable(&linked));
     assert!(invocation.links_natively());
 }
