@@ -2436,6 +2436,7 @@ fn run_transparent_rustc(
     }
     #[cfg(unix)]
     let eligible = permit.is_some()
+        && !inside_project_wrapper()
         && std::env::var_os(PREVIOUS_RUSTC_WRAPPER_ENV).is_none()
         && std::env::var_os(PREVIOUS_RUSTC_WORKSPACE_WRAPPER_ENV).is_none()
         && crate_name

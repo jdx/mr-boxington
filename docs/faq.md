@@ -66,7 +66,9 @@ defers to the wrapper and does not cache those compilations. See
 ## Can I keep a `rustc-wrapper` that does something other than cache? {#keep-a-rustc-wrapper}
 
 Yes, if it runs its first argument with the arguments after it, as every
-`RUSTC_WRAPPER` program does. A wrapper that limits how many heavy compilations
+`RUSTC_WRAPPER` program does, and passes its environment on to that program:
+mbx's shim reads its session from the environment, including the marker that
+keeps a compilation off build servers and out of scheduler cgroup supervision. A wrapper that limits how many heavy compilations
 run at once on a machine is an example. Set
 [`wrap_existing_wrapper`](/configuration#wrap-existing-wrapper)
 (`MBX_WRAP_EXISTING_WRAPPER=1`, or `wrap_existing_wrapper = true` in
