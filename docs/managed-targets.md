@@ -788,11 +788,17 @@ is always bounded. To stop creating managed targets, see
 
 ### Collection is approximate
 
-Object eviction prefers abandoned checkout data and then the objects builds
-used longest ago. mbx records a use when a build restores an object, at most
-once a day per object, so the order is to the day and does not depend on the
-filesystem's access-time settings. A poor choice costs a recompile, not
-correctness.
+Object eviction prefers abandoned checkout data, then data that live checkouts
+built before, and keeps longest the objects the most recent build of each live
+checkout used. That last class comes from the build's own record of what it
+compiled or restored, which lives in the cache directory. It holds after the
+whole cache directory is saved and restored as an archive, but not after
+`mbx cache export` and `mbx cache import`: an exported bundle does not carry
+that record, so the class stays empty until the next build that compiles or
+restores something. Within each class the objects builds used longest ago go
+first. mbx records a use when a build restores an object, at most once a day
+per object, so that order is to the day and does not depend on the
+filesystem's access-time settings. A poor choice costs a recompile, not correctness.
 
 The action-store budget covers action objects and results. Prediction data,
 checkout records, and temporary downloads add overhead.

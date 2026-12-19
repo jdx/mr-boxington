@@ -2111,14 +2111,15 @@ fn checkout_record_path(store: &Path, identity: &str, workspace_root: &Path) -> 
 /// Objects no live checkout can reach are evicted first, so deleting a worktree
 /// releases what only that worktree needed. Compilations of a registry package
 /// version that no live checkout's `Cargo.lock` names count as unreachable too,
-/// though a manifest still predicts them. Within each class eviction is
-/// least-recently-used by access time, falling back to modification time. A
-/// build that restores a result sets the access time of the result and every
-/// object it names itself, at most once a day, rather than trusting reads to:
-/// APFS, `noatime` and large Windows volumes do not refresh it on a read. So
-/// the order is right to the day, and an object nothing has restored since it
-/// was written ranks by its write. Evicting a live object costs a recompile,
-/// never correctness.
+/// though a manifest still predicts them. Objects the latest build of a live
+/// checkout used, as its build receipt names them, are evicted last of all.
+/// Within each class eviction is least-recently-used by access time, falling
+/// back to modification time. A build that restores a result sets the access
+/// time of the result and every object it names itself, at most once a day,
+/// rather than trusting reads to: APFS, `noatime` and large Windows volumes do
+/// not refresh it on a read. So the order is right to the day, and an object
+/// nothing has restored since it was written ranks by its write. Evicting a
+/// live object costs a recompile, never correctness.
 pub fn gc(store: &Path, max_bytes: u64) -> Result<GcOutcome> {
     gc_with_mode(
         store,
@@ -2552,7 +2553,11 @@ fn collect(
         // it is computed only when something is actually about to be evicted.
         // Under budget a sweep stays a directory walk and nothing more.
         let locked = LockedPackages::read(&checkouts.live_claims);
-        let mut rooted = rooted_objects(store, &checkouts.live_identities, &locked)?;
+        let latest_actions = latest_build_actions(store, &checkouts.live_claims, &locked);
+        let latest = rooted_action_objects(store, latest_actions.iter().cloned());
+        let mut rooted =
+            rooted_objects(store, &checkouts.live_identities, &locked, &latest_actions)?;
+        rooted.extend(latest.iter().cloned());
         // A grouped CI export deliberately retains the exact actions from
         // every command in the job. Later commands can replace the current
         // task-manifest prediction for the same invocation, but the earlier
@@ -2597,10 +2602,21 @@ fn collect(
                 });
             }
         }
-        // `false` sorts first, so unrooted objects go before rooted ones and
-        // each class goes oldest-first. A store with no records at all roots
-        // nothing and this is exactly the LRU it was before.
-        objects.sort_by_cached_key(|entry| (rooted.contains(&entry.path), entry.used));
+        // `false` sorts first, so unrooted objects go before rooted ones,
+        // rooted ones before those a live checkout's latest build used, and
+        // each class goes oldest-first. The last class does not rest on
+        // access times: a build that re-stores an object another build wrote,
+        // a use within a day of the last recorded one, and a cache restored
+        // from an archive all leave the time where it was. A store with no
+        // records at all roots nothing and this is exactly the LRU it was
+        // before.
+        objects.sort_by_cached_key(|entry| {
+            (
+                rooted.contains(&entry.path),
+                latest.contains(&entry.path),
+                entry.used,
+            )
+        });
         let evicted = evict_objects(&objects, &rooted, live_bytes, max_bytes, |path| {
             if dry_run {
                 virtually_removed.insert(path.to_path_buf());
@@ -3661,6 +3677,38 @@ fn same_filesystem(
     false
 }
 
+/// The actions the most recent build of each live checkout completed, as its
+/// receipt names them, less any a lockfile has since moved past.
+///
+/// A receipt names hits and fresh compilations alike, so it says what that
+/// build used whether or not restoring anything recorded the use. A build
+/// that compiled nothing leaves the receipt before it standing, which still
+/// names what the checkout's target holds.
+fn latest_build_actions(
+    store: &Path,
+    claims: &[(String, PathBuf)],
+    locked: &LockedPackages,
+) -> BTreeSet<CacheDigest> {
+    let workspaces = claims
+        .iter()
+        .map(|(_, workspace_root)| workspace_root)
+        .collect::<BTreeSet<_>>();
+    let mut actions = BTreeSet::new();
+    for workspace_root in workspaces {
+        let Some(receipt) = read_build_receipt(&latest_receipt_path(store, workspace_root))
+            .filter(|receipt| receipt.workspace_root == *workspace_root)
+        else {
+            continue;
+        };
+        for prediction in receipt.predictions {
+            if !locked.supersedes(&receipt.identity, &prediction) {
+                actions.insert(prediction.action);
+            }
+        }
+    }
+    actions
+}
+
 /// CAS paths reachable from the builds that live checkouts still depend on.
 ///
 /// Recursing into output trees is the point: the descriptor blobs are tiny and
@@ -3671,10 +3719,13 @@ fn same_filesystem(
 ///
 /// A prediction for a registry version no live lockfile names roots nothing,
 /// though a live manifest still holds it.
+///
+/// Actions in `already` are skipped: the caller roots their closures itself.
 fn rooted_objects(
     store: &Path,
     identities: &BTreeSet<String>,
     locked: &LockedPackages,
+    already: &BTreeSet<CacheDigest>,
 ) -> Result<HashSet<PathBuf>> {
     let mut actions = BTreeSet::new();
     for identity in identities {
@@ -3690,7 +3741,10 @@ fn rooted_objects(
         for prediction in predictions {
             // Identities share most of their actions; one already rooted
             // need not have its payload read again.
-            if !actions.contains(&prediction.action) && !locked.supersedes(identity, &prediction) {
+            if !actions.contains(&prediction.action)
+                && !already.contains(&prediction.action)
+                && !locked.supersedes(identity, &prediction)
+            {
                 actions.insert(prediction.action);
             }
         }
