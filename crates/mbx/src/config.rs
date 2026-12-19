@@ -359,7 +359,10 @@ pub(crate) struct RawConfig {
     /// git repository, and the workspace's own crates, in any profile, when
     /// they compile without incremental state. A local development build
     /// compiles a workspace crate with that state, so those compiles stay
-    /// here; a release build does not. CI turns on `shared_incremental` by
+    /// here; a release build does not with rustc older than 1.100. From 1.100
+    /// on, a release build's workspace crates also get private state under
+    /// `learned_incremental`, which is on locally, so they stay here too; set
+    /// `learned_incremental = false` to offer them. CI turns on `shared_incremental` by
     /// default, so a CI build keeps a workspace crate here while that crate
     /// compiles with shared incremental state. Set `shared_incremental = false`,
     /// or `MBX_SHARED_INCREMENTAL=0`, when those libraries should be offered

@@ -2221,8 +2221,16 @@ fn incremental_checkouts(cache: &Path) -> Vec<(PathBuf, PathBuf)> {
 /// to build each incremental session from scratch.
 fn host_rustc_builds_sessions_from_scratch() -> bool {
     // Cargo's order: `RUSTC`, then `CARGO_BUILD_RUSTC`, then `rustc`.
+    // A toolchain's Cargo comes with its own rustc, which mbx then selects.
+    let beside_cargo = std::env::var_os("CARGO")
+        .map(PathBuf::from)
+        .and_then(|cargo| {
+            let rustc = cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+            rustc.is_file().then(|| rustc.into_os_string())
+        });
     let compiler = std::env::var_os("RUSTC")
         .or_else(|| std::env::var_os("CARGO_BUILD_RUSTC"))
+        .or(beside_cargo)
         .unwrap_or_else(|| "rustc".into());
     let output = Command::new(compiler).arg("-vV").output().unwrap();
     let text = String::from_utf8(output.stdout).unwrap();

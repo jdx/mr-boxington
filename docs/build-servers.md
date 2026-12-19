@@ -55,7 +55,12 @@ from its own scheduler, exactly like a compilation started there.
 Library crates that compile without incremental state: ones Cargo
 downloaded, from a registry or a git repository, and the workspace's own
 crates. In practice that is a project's dependencies, in every profile, and
-its own libraries in a release build. A local development build compiles
+its own libraries in a release build with rustc older than 1.100. From
+rustc 1.100 on, a local release build also compiles workspace libraries with
+private incremental state under
+[`learned_incremental`](/configuration#learned-incremental), which keeps them
+on the building machine; set `learned_incremental = false`, or
+`MBX_LEARNED_INCREMENTAL=0`, to offer them. A local development build compiles
 each workspace crate with private incremental state from the first time
 that checkout compiles it, and those compilations stay on the building
 machine. CI turns on [`shared_incremental`](/configuration#shared-incremental)
@@ -64,7 +69,8 @@ compiles with shared incremental state. Set `shared_incremental = false`, or
 `MBX_SHARED_INCREMENTAL=0`, when a CI build should offer those libraries even
 then. A library that compiles without that state can still be offered: one
 whose incremental state is past its budget, and an optimized release compile
-for which mbx does not add incremental state. Binaries, tests, proc
+for which mbx does not add incremental state (rustc older than 1.100, or any
+LTO). Binaries, tests, proc
 macros, build scripts and Clippy runs compile on the building machine too.
 So does anything compiled for the building machine's own CPU with
 `-C target-cpu=native`, which on a server would mean the server's CPU.
