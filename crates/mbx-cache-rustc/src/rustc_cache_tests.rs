@@ -3971,6 +3971,99 @@ fn msvc_exports_are_keyed_on_a_native_executable() {
     }
 }
 
+/// What a build script that embeds an icon (`winresource`, `embed-resource`)
+/// hands the linker, written the way `rc.exe` writes it.
+fn write_compiled_resource(path: &Path, marker: &str) {
+    let mut bytes = EMPTY_RESOURCE_ENTRY.to_vec();
+    bytes.extend_from_slice(marker.as_bytes());
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn only_a_file_starting_with_the_empty_resource_entry_is_a_compiled_resource() {
+    let directory = tempfile::tempdir().unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = directory.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let resource = directory.path().join("app_res.res");
+    write_compiled_resource(&resource, "icon");
+    assert!(is_compiled_resource(&resource));
+    // `embed-resource` names the same data `.lib`.
+    let library = directory.path().join("app.LIB");
+    write_compiled_resource(&library, "icon");
+    assert!(is_compiled_resource(&library));
+    // An object or an archive can carry `/DEFAULTLIB:` directives.
+    assert!(!is_compiled_resource(&write(
+        "real.lib",
+        b"!<arch>\nrest of an archive, long enough"
+    )));
+    assert!(!is_compiled_resource(&write(
+        "text.res",
+        b"not a resource, but longer than a header"
+    )));
+    assert!(!is_compiled_resource(&write(
+        "short.res",
+        &EMPTY_RESOURCE_ENTRY[..31]
+    )));
+    let object = directory.path().join("app.obj");
+    write_compiled_resource(&object, "icon");
+    assert!(!is_compiled_resource(&object), "only .res and .lib qualify");
+    assert!(!is_compiled_resource(&directory.path().join("missing.res")));
+}
+
+/// A resource handed to an MSVC link is a required input, keyed by content,
+/// and nothing else that names a file is. Off MSVC it still bypasses.
+#[test]
+fn a_compiled_resource_link_argument_is_a_required_input_on_msvc() {
+    let directory = tempfile::tempdir().unwrap();
+    let resource = directory.path().join("viewer_res.res");
+    write_compiled_resource(&resource, "icon");
+    let text = directory.path().join("notes.res");
+    std::fs::write(&text, "text").unwrap();
+    let link = |path: &Path| {
+        args(&[
+            "--crate-name=viewer",
+            "--crate-type=bin",
+            "--emit=dep-info,link",
+            "--out-dir=target/debug/deps",
+            &format!("-Clink-arg={}", path.display()),
+            "src/main.rs",
+        ])
+    };
+    let parsed = RustcInvocation::parse_with(&link(&resource), native_links());
+    if !cfg!(target_env = "msvc") {
+        assert!(matches!(
+            parsed,
+            Err(BypassReason::UnmodeledLinkArgument(_))
+        ));
+        return;
+    }
+    let parsed = parsed.unwrap();
+    assert!(parsed.links_natively());
+    assert!(parsed.required_inputs_in(&workspace()).contains(&resource));
+    assert!(matches!(
+        RustcInvocation::parse_with(&link(&text), native_links()),
+        Err(BypassReason::UnmodeledLinkArgument(_))
+    ));
+    // A relative path is never modeled.
+    assert!(matches!(
+        RustcInvocation::parse_with(
+            &args(&[
+                "--crate-name=viewer",
+                "--crate-type=bin",
+                "--emit=dep-info,link",
+                "--out-dir=target/debug/deps",
+                "-Clink-arg=out/viewer_res.res",
+                "src/main.rs",
+            ]),
+            native_links()
+        ),
+        Err(BypassReason::UnmodeledLinkArgument(_))
+    ));
+}
+
 /// The grammar behind that: a number after `/STACK:` and `/Brepro`, with the
 /// case and the `-` spelling the linker itself accepts.
 #[test]

@@ -442,6 +442,11 @@ enum Argument {
     /// directory as an `LC_RPATH` load command and never searches it while
     /// linking. The text is therefore the whole input and is keyed as written.
     Rpath(String),
+    /// A `-C link-arg` that is the absolute path of a compiled Windows
+    /// resource (`rc.exe` output) handed to an MSVC link. The path normalizes
+    /// like every other path in the key and the file's content is a required
+    /// input, the way an `--extern` artifact is.
+    LinkResource(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2385,7 +2390,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn classify(&self) -> Result<LinkOutput, BypassReason> {
+    fn classify(&mut self) -> Result<LinkOutput, BypassReason> {
         // A compilation that emits no `link` produces exactly what an rlib's
         // metadata emit does -- dep-info and `lib<name>.rmeta` -- whatever it
         // calls its crate type. `cargo check` and clippy compile every binary
@@ -2465,6 +2470,16 @@ impl<'a> Parser<'a> {
         // grammar. Where nothing links there is nothing to tell apart: an rlib
         // or an rmeta is produced without a linker invocation, so the option is
         // inert and the key carries its text like any other codegen option.
+        if cfg!(target_env = "msvc")
+            && matches!(
+                link_output,
+                LinkOutput::NativeExecutable
+                    | LinkOutput::NativeProcMacro
+                    | LinkOutput::NativeSharedLibrary
+            )
+        {
+            self.model_link_resources();
+        }
         if link_output != LinkOutput::Library
             && let Some(option) = self.first_link_argument(link_output)
         {
@@ -2587,6 +2602,36 @@ impl<'a> Parser<'a> {
 }
 
 impl Parser<'_> {
+    /// Model each `-C link-arg` that names a compiled Windows resource.
+    ///
+    /// A build script that embeds an icon or a version block (`winresource`,
+    /// `embed-resource`) runs `rc.exe` into `OUT_DIR` and prints the result as
+    /// a link argument. The text names a file the key would never hash, but
+    /// here the file is known: an absolute path to data the linker only copies
+    /// into `.rsrc`. It is keyed by content like an `--extern` artifact, and
+    /// its path normalizes, so a second checkout finds the same action.
+    ///
+    /// Only a resource qualifies, recognized by the empty entry `rc.exe`
+    /// starts every one with. An object or an archive can carry `/DEFAULTLIB:`
+    /// directives that pull in libraries the key does not see, so those, like
+    /// every other path, stay unmodeled and the link bypasses.
+    fn model_link_resources(&mut self) {
+        for index in 0..self.parsed.len() {
+            let Argument::Plain(value) = &self.parsed[index] else {
+                continue;
+            };
+            let Some(path) = value.strip_prefix("--codegen=link-arg=") else {
+                continue;
+            };
+            let path = PathBuf::from(path);
+            if !path.is_absolute() || !is_compiled_resource(&path) {
+                continue;
+            }
+            self.required_inputs.push(path.clone());
+            self.parsed[index] = Argument::LinkResource(path);
+        }
+    }
+
     /// The first `-C link-arg` or `-C link-args` option in the invocation,
     /// rendered as it appears in the action key.
     fn first_link_argument(&self, link_output: LinkOutput) -> Option<&str> {
@@ -2917,6 +2962,35 @@ fn msvc_options_are_modeled(
         }
 }
 
+/// The 32 bytes every `.res` file starts with: an empty resource entry with a
+/// 32-byte header and numeric type and name zero. `rc.exe` writes it first, and
+/// `link.exe` uses it to tell a resource from an object.
+const EMPTY_RESOURCE_ENTRY: [u8; 32] = [
+    0, 0, 0, 0, 0x20, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0,
+];
+
+/// Whether `path` is a compiled Windows resource: a regular file named `.res`,
+/// or `.lib` as `embed-resource` names it, that starts with the empty entry.
+fn is_compiled_resource(path: &Path) -> bool {
+    use std::io::Read;
+
+    let named_like_one = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("res") || extension.eq_ignore_ascii_case("lib")
+        });
+    if !named_like_one {
+        return false;
+    }
+    let mut header = [0u8; 32];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && header == EMPTY_RESOURCE_ENTRY
+}
+
 /// Whether the linker for these arguments is Microsoft's `link.exe`, which
 /// writes `NAME.lib` and `NAME.exp` beside a program that exports symbols.
 ///
@@ -3243,6 +3317,10 @@ impl<'a> ActionBuilder<'a> {
             Argument::FuseLd(selection) => Ok(format!("--codegen=link-arg=-fuse-ld={selection}")),
             // Keyed as written: the directory is only recorded in the output.
             Argument::Rpath(directory) => Ok(format!("--codegen=link-arg=-Wl,-rpath,{directory}")),
+            Argument::LinkResource(path) => Ok(format!(
+                "--codegen=link-arg={}",
+                self.normalize_file_path(path)?
+            )),
         }
     }
 
