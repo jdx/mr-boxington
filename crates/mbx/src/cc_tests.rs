@@ -355,10 +355,44 @@ fn duplicate_portable_paths_do_not_change_compiler_arguments() {
             family,
             [root.clone(), root.clone(), child.clone(), child.clone()],
         );
-        assert_eq!(unique.arguments.len(), 2);
+        // Two path maps, and for MSVC the two flags that make it honor them.
+        assert_eq!(unique.arguments.len(), if family.is_msvc() { 4 } else { 2 });
         assert_eq!(repeated.arguments, unique.arguments);
         assert_eq!(repeated.values, unique.values);
     }
+}
+
+/// `cl.exe` compiles one commit to different bytes in two checkouts unless it
+/// is told to keep the time and the paths out of the object: `/Brepro` for the
+/// COFF timestamp, and `/pathmap` with `/experimental:deterministic` for the
+/// checkout's directory. All three go on the real command line, once, and only
+/// when there is a path to map.
+#[cfg(windows)]
+#[test]
+fn msvc_compiles_are_asked_for_deterministic_objects() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_str().unwrap().to_owned();
+    let mappings = [PathMapping::new(directory.path(), "workspace")];
+    let portable = Portable::from_values(&mappings, CcCompilerFamily::Msvc, [root.clone()]);
+    let flags: Vec<_> = portable
+        .arguments
+        .iter()
+        .map(|flag| flag.to_string_lossy().into_owned())
+        .collect();
+    assert!(flags[0].starts_with("/pathmap:"), "{flags:?}");
+    assert_eq!(&flags[1..], ["/Brepro", "/experimental:deterministic"]);
+
+    // Nothing to map, nothing to ask for.
+    let none = Portable::from_values(&mappings, CcCompilerFamily::Msvc, Vec::<String>::new());
+    assert!(none.arguments.is_empty());
+
+    // Other families never see the MSVC spellings.
+    let gcc = Portable::from_values(&mappings, CcCompilerFamily::Gcc, [root]);
+    assert!(
+        gcc.arguments
+            .iter()
+            .all(|flag| !flag.to_string_lossy().starts_with('/'))
+    );
 }
 
 #[test]

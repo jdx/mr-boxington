@@ -1472,6 +1472,21 @@ fn parses_a_typical_msvc_cc_crate_invocation() {
     );
 }
 
+/// The flags mbx adds to make `cl.exe` write the same object in every checkout
+/// are keyed like any the caller passed.
+#[test]
+fn msvc_deterministic_object_flags_are_admitted() {
+    let arguments = argv(&[
+        "/Brepro",
+        "/experimental:deterministic",
+        "/pathmap:C:\\checkout=/workspace",
+        "/Foout.obj",
+        "/c",
+        "a.c",
+    ]);
+    CcInvocation::parse_msvc(&arguments).expect("deterministic-object flags are admitted");
+}
+
 #[test]
 fn msvc_processor_and_floating_point_flags_are_admitted() {
     for flag in ["/favor:AMD64", "/fp:precise", "/fp:fast"] {

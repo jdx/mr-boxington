@@ -26,6 +26,14 @@ pub(crate) const ZERO_AR_DATE: &str = "ZERO_AR_DATE";
 /// Cargo sets this for every build script it runs.
 pub(crate) const PROFILE: &str = "PROFILE";
 
+/// The variable `lib.exe` reads extra options from, as `link.exe` reads
+/// `_LINK_`. It does not read `ZERO_AR_DATE`: Microsoft's archiver stamps the
+/// time into every member header, and `/Brepro` is how it is told not to.
+pub(crate) const MSVC_LIB_OPTIONS: &str = "_LIB_";
+
+/// What mbx puts in [`MSVC_LIB_OPTIONS`].
+pub(crate) const MSVC_LIB_REPRODUCIBLE: &str = "/Brepro";
+
 /// When mbx normalizes native archive timestamps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ArDeterminism {
@@ -83,6 +91,34 @@ pub(crate) fn normalizes(mode: ArDeterminism, profile: Option<&str>, already_set
         ArDeterminism::Off => false,
         ArDeterminism::Always => true,
         ArDeterminism::Auto => profile != Some("release"),
+    }
+}
+
+/// Whether mbx should ask `lib.exe` for reproducible archives in a build
+/// script. Only on Windows, under the same policy as `ZERO_AR_DATE`, and not
+/// when the environment already carries `_LIB_`: options the user set win.
+pub(crate) fn normalizes_msvc_archives(
+    mode: ArDeterminism,
+    profile: Option<&str>,
+    already_set: bool,
+) -> bool {
+    cfg!(windows) && normalizes(mode, profile, already_set)
+}
+
+/// The `_LIB_` a build script will actually see, for its cache key, spelled
+/// as [`effective_zero_ar_date`] spells `ZERO_AR_DATE`.
+pub(crate) fn effective_msvc_lib_options(
+    mode: ArDeterminism,
+    profile: Option<&str>,
+    inherited: Option<&OsStr>,
+) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    match inherited {
+        Some(value) => Some(key_for(value)),
+        None => normalizes_msvc_archives(mode, profile, false)
+            .then(|| key_for(OsStr::new(MSVC_LIB_REPRODUCIBLE))),
     }
 }
 
@@ -412,6 +448,50 @@ mod tests {
             ArDeterminism::Off,
         ] {
             assert_eq!(ArDeterminism::parse(mode.as_str()), mode);
+        }
+    }
+}
+
+#[cfg(test)]
+mod msvc_tests {
+    use super::*;
+
+    /// `lib.exe` reads `_LIB_`, so the policy sets it on Windows only, and
+    /// never over a value the user chose.
+    #[test]
+    fn lib_exe_is_asked_for_reproducible_archives_like_the_other_tools() {
+        for (mode, profile, inherited, expected) in [
+            (ArDeterminism::Auto, Some("dev"), false, true),
+            (ArDeterminism::Auto, None, false, true),
+            (ArDeterminism::Auto, Some("release"), false, false),
+            (ArDeterminism::Always, Some("release"), false, true),
+            (ArDeterminism::Off, Some("dev"), false, false),
+            (ArDeterminism::Auto, Some("dev"), true, false),
+        ] {
+            assert_eq!(
+                normalizes_msvc_archives(mode, profile, inherited),
+                expected && cfg!(windows),
+                "{mode:?} {profile:?} inherited={inherited}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_build_scripts_lib_options_key_follows_what_it_will_see() {
+        let normalized = effective_msvc_lib_options(ArDeterminism::Auto, Some("dev"), None);
+        let released = effective_msvc_lib_options(ArDeterminism::Auto, Some("release"), None);
+        let inherited = effective_msvc_lib_options(
+            ArDeterminism::Auto,
+            Some("dev"),
+            Some(OsStr::new("/NOLOGO")),
+        );
+        if cfg!(windows) {
+            assert_eq!(normalized.as_deref(), Some("text:/Brepro"));
+            assert_eq!(released, None);
+            assert_eq!(inherited.as_deref(), Some("text:/NOLOGO"));
+        } else {
+            // Nothing reads the variable elsewhere, so it never enters a key.
+            assert_eq!((normalized, released, inherited), (None, None, None));
         }
     }
 }

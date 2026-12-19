@@ -398,8 +398,20 @@ built from two checkouts differ even when the sources are identical.
 A C or C++ object compiled with debug information records the directory the
 compiler ran in. For GCC and Clang, mbx passes `-fdebug-prefix-map` for that
 directory, so the object records a placeholder instead and matches a fresh
-compilation here. An MSVC object keeps the real directory; like any C or C++
-object that still embeds a checkout path, it is reused only at that path.
+compilation here.
+
+`cl.exe` also stamps the compile time into every object, so two compilations of
+the same source differ even in one directory. For MSVC, mbx passes `/Brepro`
+(no timestamp), `/experimental:deterministic`, and `/pathmap` for the
+directories it normalizes in the key, so objects built in two checkouts of one
+commit are identical and the Rust crates that link them can hit. Unlike
+`-fdebug-prefix-map`, `/pathmap` also changes what `__FILE__` expands to in the
+object, to the same placeholder. A `cl.exe` that does not know the flags warns
+and ignores them; the object then names the checkout and is reused only there,
+as any C or C++ object that embeds a checkout path is. For build scripts,
+`lib.exe` stamps the time into archives too and ignores `ZERO_AR_DATE`, so
+under [`ar_determinism`](/configuration#ar-determinism) mbx sets
+`_LIB_=/Brepro` for them (a `_LIB_` you set yourself wins).
 
 A C or C++ object also records the absolute include directories it was given,
 so a `-sys` crate whose build script generates headers into `OUT_DIR` would

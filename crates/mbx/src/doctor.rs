@@ -575,7 +575,7 @@ fn archive_check_with(
     if msvc {
         return Check::pass(
             "archives",
-            "not applicable: MSVC builds archive with lib.exe, which ZERO_AR_DATE does not affect",
+            "not probed: MSVC builds archive with lib.exe, which ignores ZERO_AR_DATE; mbx sets _LIB_=/Brepro for build scripts under ar_determinism",
         );
     }
     let mode = crate::ar::ArDeterminism::parse(&config.ar_determinism);
@@ -1306,7 +1306,8 @@ mod tests {
 
         let check = archive_check_with(&config, true, || panic!("MSVC must not probe"));
         assert_eq!(check.severity, Severity::Pass);
-        assert!(check.detail.starts_with("not applicable"));
+        assert!(check.detail.starts_with("not probed"));
+        assert!(check.detail.contains("_LIB_=/Brepro"));
 
         let check = archive_check_with(&config, false, || {
             crate::ar::Probe::Unavailable("neither ar nor llvm-ar was found".into())

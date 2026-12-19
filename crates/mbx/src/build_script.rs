@@ -534,6 +534,14 @@ fn apply_ar_determinism(command: &mut Command) {
     if crate::ar::normalizes(ar_mode(), ar_profile().as_deref(), inherited) {
         command.env(crate::ar::ZERO_AR_DATE, "1");
     }
+    // `lib.exe` ignores that variable and reads its options from `_LIB_`.
+    let lib_inherited = std::env::var_os(crate::ar::MSVC_LIB_OPTIONS).is_some();
+    if crate::ar::normalizes_msvc_archives(ar_mode(), ar_profile().as_deref(), lib_inherited) {
+        command.env(
+            crate::ar::MSVC_LIB_OPTIONS,
+            crate::ar::MSVC_LIB_REPRODUCIBLE,
+        );
+    }
 }
 
 fn ar_mode() -> ArDeterminism {
@@ -547,12 +555,27 @@ fn ar_profile() -> Option<String> {
     std::env::var(crate::ar::PROFILE).ok()
 }
 
-/// The `ZERO_AR_DATE` this build script will see, for its cache key.
+/// The archive-timestamp variables this build script will see, for its cache
+/// key: `ZERO_AR_DATE`, and on Windows `_LIB_`.
 fn archive_timestamp_key() -> Option<String> {
     // `var_os`, matching `apply_ar_determinism`: the two have to agree about
     // whether a value was inherited, including one that is not UTF-8.
     let inherited = std::env::var_os(crate::ar::ZERO_AR_DATE);
-    crate::ar::effective_zero_ar_date(ar_mode(), ar_profile().as_deref(), inherited.as_deref())
+    let zero_ar_date =
+        crate::ar::effective_zero_ar_date(ar_mode(), ar_profile().as_deref(), inherited.as_deref());
+    let lib_options = std::env::var_os(crate::ar::MSVC_LIB_OPTIONS);
+    let lib_options = crate::ar::effective_msvc_lib_options(
+        ar_mode(),
+        ar_profile().as_deref(),
+        lib_options.as_deref(),
+    );
+    match (zero_ar_date, lib_options) {
+        (None, None) => None,
+        (Some(key), None) => Some(key),
+        (zero_ar_date, Some(lib)) => {
+            Some(format!("{};lib:{lib}", zero_ar_date.unwrap_or_default()))
+        }
+    }
 }
 
 /// Time this build-script run as its own unit, until the returned guard drops.

@@ -680,15 +680,14 @@ impl Portable {
             Path::new(value).is_absolute()
                 && std::fs::canonicalize(value).is_ok_and(|path| path == physical_dir)
         });
-        // This working-directory remap is for GCC/Clang debug objects. MSVC
-        // ignores /pathmap without /experimental:deterministic; preserve its
-        // existing compilation mode rather than injecting an ignored map.
+        // MSVC records the working directory in an object's debug information
+        // too, but has no `PWD`, and it honors `/pathmap` only together with
+        // `/experimental:deterministic`, which `from_values` adds.
         let values = working_dir
             .to_str()
             .map(str::to_owned)
             .into_iter()
-            .chain(logical_dir)
-            .filter(|_| !family.is_msvc())
+            .chain(logical_dir.filter(|_| !family.is_msvc()))
             .chain(
                 PORTABLE_ENVIRONMENT
                     .iter()
@@ -735,6 +734,19 @@ impl Portable {
             flag.push(&placeholder);
             portable.arguments.push(flag);
             portable.values.push(value);
+        }
+        if family.is_msvc() && !portable.arguments.is_empty() {
+            // `cl.exe` stamps the time into every object's COFF header, and
+            // ignores `/pathmap` unless asked for deterministic output. With
+            // both, two checkouts of one commit compile to the same bytes;
+            // without either, each object differs and so does every crate that
+            // links it. Neither flag changes what the compiled code does. If an
+            // older `cl.exe` ignores them (with a D9002 warning), the object
+            // still names the checkout and is bound to it, as before.
+            portable.arguments.push("/Brepro".into());
+            portable
+                .arguments
+                .push("/experimental:deterministic".into());
         }
         portable
     }

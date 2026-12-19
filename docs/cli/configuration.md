@@ -18,6 +18,8 @@ Apple's `ar` and `ranlib` read the variable; other archivers ignore it. Without 
 
 `auto` normalizes every build whose Cargo `PROFILE` is not `release`. Cargo reports `release` for `--release` builds and for every profile that inherits from `release`, such as `bench`, so `auto` leaves their archives byte-for-byte as the host toolchain made them. `always` covers those too, and `off` leaves the toolchain alone. A `ZERO_AR_DATE` you set yourself always wins.
 
+On Windows, `lib.exe` stamps a time into archives and ignores that variable, so mbx sets `_LIB_=/Brepro` under the same policy, and a `_LIB_` you set yourself wins there too.
+
 mbx sets the variable through the build-script wrapper that `build_script_execution` installs, so this has no effect on build scripts compiled while that setting is off.
 
 **Choices:**
