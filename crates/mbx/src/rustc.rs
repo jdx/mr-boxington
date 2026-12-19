@@ -2620,14 +2620,12 @@ pub(crate) enum Bypass {
 /// and metadata, so another profile, target, or feature set gets its own
 /// directory.
 fn bypassed_library_incremental_is_enabled(
-    rustc: &OsStr,
+    fresh_sessions: bool,
     arguments: &[OsString],
     learned_requested: bool,
     verify: bool,
 ) -> bool {
-    learned_requested
-        && !verify
-        && mbx_incremental_is_safe(arguments, compiler_builds_sessions_from_scratch(rustc))
+    learned_requested && !verify && mbx_incremental_is_safe(arguments, fresh_sessions)
 }
 
 #[cfg(test)]
@@ -2660,7 +2658,7 @@ pub(crate) fn bypassed_library_incremental(
     bypass: Bypass,
 ) -> Option<(OsString, Option<IncrementalState>)> {
     if !bypassed_library_incremental_is_enabled(
-        rustc,
+        compiler_builds_sessions_from_scratch(rustc),
         arguments,
         session::learned_incremental_requested(),
         session::verify_requested(),

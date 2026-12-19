@@ -2217,11 +2217,32 @@ fn incremental_checkouts(cache: &Path) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
+/// Whether the `rustc` on PATH is 1.100 stable or beta, or newer: the first
+/// to build each incremental session from scratch.
+fn host_rustc_builds_sessions_from_scratch() -> bool {
+    let output = Command::new("rustc").arg("-vV").output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let release = text
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .unwrap();
+    let (numbers, channel) = release.split_once('-').unwrap_or((release, ""));
+    let mut parts = numbers.split('.').map(|part| part.parse::<u64>().unwrap());
+    let (major, minor) = (parts.next().unwrap(), parts.next().unwrap());
+    match (major, minor) {
+        (1, 100) => channel.is_empty() || channel.starts_with("beta"),
+        (1, minor) => minor > 100,
+        (major, _) => major > 1,
+    }
+}
+
 #[test]
 fn local_thin_lto_links_without_mbx_incremental() {
-    // With local ThinLTO, rustc rewrites a finished session's files in place,
-    // so an interrupted build can leave state whose rlibs do not link. mbx must
-    // not add incremental state to such profiles, and they must still link.
+    // Before rustc 1.100, local ThinLTO rewrote a finished session's files in
+    // place, so an interrupted build could leave state whose rlibs do not link.
+    // mbx must not add incremental state to such profiles there. Every
+    // compiler must still link them.
+    let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     for mode in ["MBX_LEARNED_INCREMENTAL", "MBX_EAGER_INCREMENTAL"] {
         let store = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
@@ -2249,7 +2270,9 @@ fn local_thin_lto_links_without_mbx_incremental() {
                 &reports.path().join(format!("{revision}.json")),
                 &[(mode, "1")],
             );
-            assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
+            if !fresh_sessions {
+                assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
+            }
             let output = Command::new(
                 project
                     .path()
@@ -2669,12 +2692,15 @@ fn a_changed_build_script_environment_value_counts_as_an_edit() {
 
 #[test]
 fn learned_incremental_skips_local_thin_lto_and_keeps_safe_profiles() {
+    // rustc 1.100 builds each session from scratch, so local ThinLTO is no
+    // longer a reason to refuse state.
+    let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     let store = tempfile::tempdir().unwrap();
     let reports = tempfile::tempdir().unwrap();
 
     for (label, level, extra, expected) in [
         ("dev0", "0", "", true),
-        ("dev1", "1", "", false),
+        ("dev1", "1", "", fresh_sessions),
         ("dev1off", "1", "lto = \"off\"\n", true),
         ("dev1cgu", "1", "codegen-units = 1\n", true),
     ] {
@@ -2741,7 +2767,9 @@ fn learned_incremental_skips_local_thin_lto_and_keeps_safe_profiles() {
         &["build", "--profile", "measure", "--offline"],
         &[("MBX_LEARNED_INCREMENTAL", "1")],
     );
-    assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
+    if !fresh_sessions {
+        assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
+    }
 }
 
 #[test]
@@ -2762,11 +2790,14 @@ fn eager_incremental_skips_optimized_compiles() {
         &reports.path().join("eager-optimized.json"),
         &[("MBX_EAGER_INCREMENTAL", "1")],
     );
-    assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
+    if !host_rustc_builds_sessions_from_scratch() {
+        assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
+    }
 }
 
 #[test]
 fn response_file_profiles_follow_incremental_safety_gates() {
+    let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     for (mode, level, expected) in [
         ("MBX_LEARNED_INCREMENTAL", "0", true),
         ("MBX_LEARNED_INCREMENTAL", "1", false),
@@ -2803,7 +2834,7 @@ fn response_file_profiles_follow_incremental_safety_gates() {
         );
         assert_eq!(
             compiled_incrementally(&stats) > 0,
-            expected,
+            expected || fresh_sessions,
             "{mode} opt{level}: {stats}\n{stderr}"
         );
     }
@@ -6278,7 +6309,13 @@ fn environment_values_are_kept_out_of_descriptors_and_dep_info() {
             store.path(),
             &reports.path().join(report),
             &["build", "--release", "--offline"],
-            &[("MBX_TEST_SECRET", value), ("MBX_SHARED_INCREMENTAL", "0")],
+            &[
+                ("MBX_TEST_SECRET", value),
+                ("MBX_SHARED_INCREMENTAL", "0"),
+                // A release build keeps private state on rustc 1.100 and
+                // later, which would bypass the cache this test reads.
+                ("MBX_LEARNED_INCREMENTAL", "0"),
+            ],
         )
         .0
     };

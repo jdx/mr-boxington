@@ -1226,6 +1226,12 @@ fn registry_dependencies_and_release_builds_carry_no_state() {
     assert_eq!(without["hits"].as_u64(), Some(1), "{without}");
     assert_eq!(without["misses"].as_u64(), Some(1), "{without}");
 
+    // The release half checks that optimized compiles carry no state, which
+    // holds only for rustc before 1.100: later compilers build each session
+    // from scratch, so optimized compiles keep state like any other.
+    if host_rustc_builds_sessions_from_scratch() {
+        return;
+    }
     let store = tempfile::tempdir().unwrap();
     wipe_target(project.path());
     let release = |name: &str, settings: &[(&str, &str)]| {

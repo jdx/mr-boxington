@@ -2295,10 +2295,11 @@ fn bypassed_library_incremental_gate_keeps_safe_and_rejects_optimized_invocation
         bypassed_library_incremental_flag(OsStr::new("rustc"), &arguments, Bypass::Other).is_none()
     );
     assert!(!bypassed_library_incremental_is_enabled(
-        OsStr::new("rustc"),
-        &arguments,
-        true,
-        false
+        false, &arguments, true, false
+    ));
+    // A compiler that builds each session from scratch lifts the refusal.
+    assert!(bypassed_library_incremental_is_enabled(
+        true, &arguments, true, false
     ));
 
     let safe = [
@@ -2310,22 +2311,13 @@ fn bypassed_library_incremental_gate_keeps_safe_and_rejects_optimized_invocation
     .map(OsString::from)
     .collect::<Vec<_>>();
     assert!(bypassed_library_incremental_is_enabled(
-        OsStr::new("rustc"),
-        &safe,
-        true,
-        false
+        false, &safe, true, false
     ));
     assert!(!bypassed_library_incremental_is_enabled(
-        OsStr::new("rustc"),
-        &safe,
-        false,
-        false
+        false, &safe, false, false
     ));
     assert!(!bypassed_library_incremental_is_enabled(
-        OsStr::new("rustc"),
-        &safe,
-        true,
-        true
+        false, &safe, true, true
     ));
 }
 
