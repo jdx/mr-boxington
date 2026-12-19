@@ -154,7 +154,7 @@ tak = { version = "latest", minimum_release_age = "0s" }
 aube = { version = "latest", lazy = true, lazy_bins = ["aube"], minimum_release_age = "0s" }
 hk = { version = "latest", minimum_release_age = "0s" }
 communique = { version = "latest", minimum_release_age = "0s" }
-arbitre = "latest"
+arbitre = { version = "latest", minimum_release_age = "0s" }
 lychee = "0.24.2"
 node = "24"
 python = "3"
