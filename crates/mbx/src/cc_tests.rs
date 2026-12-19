@@ -400,7 +400,7 @@ fn msvc_maps_the_shared_workspace_root_after_out_dir() {
     let mappings = [PathMapping::new(directory.path(), "workspace")];
     let values = ordered_with_workspace_root(
         CcCompilerFamily::Msvc,
-        Some(root.clone()),
+        vec![root.clone()],
         vec![out.clone()],
     );
     assert_eq!(values, [out, root]);
@@ -420,7 +420,7 @@ fn gcc_and_clang_map_the_shared_workspace_root_before_more_specific_directories(
     let out = directory.path().join("out").to_str().unwrap().to_owned();
     let mappings = [PathMapping::new(directory.path(), "workspace")];
     for family in [CcCompilerFamily::Gcc, CcCompilerFamily::Clang] {
-        let values = ordered_with_workspace_root(family, Some(root.clone()), vec![out.clone()]);
+        let values = ordered_with_workspace_root(family, vec![root.clone()], vec![out.clone()]);
         assert_eq!(values, [root.clone(), out.clone()]);
         let flags = map_flags(&Portable::from_values(&mappings, family, values));
         assert_eq!(flags.len(), 2, "{flags:?}");
@@ -441,7 +441,7 @@ fn no_workspace_root_leaves_the_order_alone() {
     {
         let family = CcCompilerFamily::Gcc;
         assert_eq!(
-            ordered_with_workspace_root(family, None, values.clone()),
+            ordered_with_workspace_root(family, Vec::new(), values.clone()),
             values
         );
     }

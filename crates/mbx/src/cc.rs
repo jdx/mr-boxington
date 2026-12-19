@@ -639,11 +639,26 @@ fn write_caller_depfile<'a>(invocation: &CcInvocation, files: impl Iterator<Item
 
 /// The workspace root, when `share_workspace_root` asks for checkouts to share
 /// objects. The working directory and `OUT_DIR` can lie inside it.
-fn shared_workspace_root() -> Option<String> {
-    session::share_workspace_root_requested()
+///
+/// GCC and Clang can record either spelling of a root reached through a link
+/// (`/var` against `/private/var` on macOS), so both are mapped. `cl.exe`
+/// keeps the spelling it was given; the canonical Windows form is a verbatim
+/// path it never records.
+fn shared_workspace_root(family: CcCompilerFamily) -> Vec<String> {
+    let Some(root) = session::share_workspace_root_requested()
         .then(|| session_path(session::WORKSPACE_ROOT_ENV))
         .flatten()
-        .and_then(|root| root.to_str().map(str::to_owned))
+    else {
+        return Vec::new();
+    };
+    let canonical = (!family.is_msvc())
+        .then(|| std::fs::canonicalize(&root).ok())
+        .flatten();
+    [Some(root), canonical]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.to_str().map(str::to_owned))
+        .collect()
 }
 
 /// Place the workspace root among the more specific directories.
@@ -654,15 +669,13 @@ fn shared_workspace_root() -> Option<String> {
 /// where it loses: last for `cl.exe`, first for the others.
 fn ordered_with_workspace_root(
     family: CcCompilerFamily,
-    root: Option<String>,
+    roots: Vec<String>,
     mut values: Vec<String>,
 ) -> Vec<String> {
-    if let Some(root) = root {
-        if family.is_msvc() {
-            values.push(root);
-        } else {
-            values.insert(0, root);
-        }
+    if family.is_msvc() {
+        values.extend(roots);
+    } else {
+        values.splice(0..0, roots);
     }
     values
 }
@@ -733,7 +746,7 @@ impl Portable {
                     .filter_map(|name| std::env::var(name).ok()),
             )
             .collect();
-        let values = ordered_with_workspace_root(family, shared_workspace_root(), values);
+        let values = ordered_with_workspace_root(family, shared_workspace_root(family), values);
         Self::from_values(mappings, family, values)
     }
 
