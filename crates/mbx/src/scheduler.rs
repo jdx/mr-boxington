@@ -3174,6 +3174,9 @@ impl Pool {
     /// without a permit from this pool. The request keeps its place in the
     /// queue while `spill` is asked, which is why `spill` should answer
     /// quickly and do the work itself only after this returns.
+    // Only the build-server worker, which runs on Linux alone, calls this
+    // outside tests; clients use `admit_or_offload`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn admit_or_spill<S>(
         &self,
         demand: &Demand,
