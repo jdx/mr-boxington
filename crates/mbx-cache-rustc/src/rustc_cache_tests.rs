@@ -4151,11 +4151,12 @@ fn a_resource_replaced_after_parsing_bypasses() {
         keyed(b"something else"),
         Err(BypassReason::InputChanged(_))
     ));
-    // The file turned into an archive after the parse.
+    // The file turned into an archive before it was hashed: a valid result
+    // that must stay out of the cache, not one to discard.
     std::fs::write(&resource, b"!<arch>\nlong enough to be read as an archive").unwrap();
     assert!(matches!(
         keyed(&std::fs::read(&resource).unwrap()),
-        Err(BypassReason::InputChanged(_))
+        Err(BypassReason::UnmodeledLinkArgument(_))
     ));
 }
 

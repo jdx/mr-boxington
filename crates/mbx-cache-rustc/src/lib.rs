@@ -3249,10 +3249,15 @@ impl<'a> ActionBuilder<'a> {
     /// parsed, and the key hashes whatever the file holds when the inputs are
     /// snapshotted. Between the two it could be replaced by an archive whose
     /// `/DEFAULTLIB:` directives name libraries the key never sees. So the
-    /// file is read again here: it must still start like a resource and hash
-    /// to the digest the key holds. A file that does not is reported as a changed
-    /// input, so the caller discards the compiler's result as it does for any
-    /// input modified while the compiler ran.
+    /// file is read again here, and the action is refused unless it still
+    /// starts like a resource and hashes to the digest the key holds.
+    ///
+    /// The two failures differ. Content that is not what was hashed changed
+    /// under the compiler, so it is reported as a changed input and the caller
+    /// discards the result as it does for any input modified while the
+    /// compiler ran. A file that cannot be read, or that hashes as recorded but
+    /// does not start like a resource, proves no change: the result is valid
+    /// and only keeps out of the cache.
     fn check_link_resources_are_the_hashed_files(
         &self,
         inputs: &BTreeMap<String, CacheDigest>,
@@ -3261,14 +3266,17 @@ impl<'a> ActionBuilder<'a> {
             let Argument::LinkResource(path) = argument else {
                 continue;
             };
-            let changed = || BypassReason::InputChanged(path.clone());
+            let unmodeled = || BypassReason::UnmodeledLinkArgument(path.display().to_string());
             let keyed = inputs
                 .get(&self.normalize_input_path(path)?)
                 .ok_or_else(|| BypassReason::MissingRequiredInput(path.display().to_string()))?;
             let bytes =
-                std::fs::read(self.context.working_dir.join(path)).map_err(|_| changed())?;
-            if !bytes.starts_with(&EMPTY_RESOURCE_ENTRY) || CacheDigest::blake3(&bytes) != *keyed {
-                return Err(changed());
+                std::fs::read(self.context.working_dir.join(path)).map_err(|_| unmodeled())?;
+            if CacheDigest::blake3(&bytes) != *keyed {
+                return Err(BypassReason::InputChanged(path.clone()));
+            }
+            if !bytes.starts_with(&EMPTY_RESOURCE_ENTRY) {
+                return Err(unmodeled());
             }
         }
         Ok(())
