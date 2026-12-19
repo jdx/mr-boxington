@@ -629,6 +629,28 @@ impl RustcInvocation {
         })
     }
 
+    /// Whether this invocation links an executable with an `/EXPORT:` option,
+    /// which leaves `NAME.lib` and `NAME.exp` next to the program.
+    fn exports_from_msvc_executable(&self) -> bool {
+        cfg!(target_env = "msvc")
+            && self.link_output == LinkOutput::NativeExecutable
+            && self.arguments.iter().any(|argument| {
+                let Argument::Plain(value) = argument else {
+                    return false;
+                };
+                let Some(option) = value.strip_prefix("--codegen=") else {
+                    return false;
+                };
+                match option.split_once('=') {
+                    Some(("link-arg", value)) => msvc_export_reads_no_file(value),
+                    Some(("link-args", value)) => value
+                        .split_ascii_whitespace()
+                        .any(msvc_export_reads_no_file),
+                    _ => false,
+                }
+            })
+    }
+
     fn emits_windows_pdb(&self) -> bool {
         if !cfg!(windows) || !self.links_natively() {
             return false;
@@ -912,6 +934,13 @@ impl RustcInvocation {
             }
             if emit.kind == "link" && self.emits_windows_pdb() {
                 files.insert(path.with_extension("pdb"));
+            }
+            if emit.kind == "link" && self.exports_from_msvc_executable() {
+                // `/EXPORT:` makes link.exe write an import library and an
+                // export file beside the program. Cargo reads neither for a
+                // binary, but a restore leaves the directory as a link does.
+                files.insert(path.with_extension("lib"));
+                files.insert(path.with_extension("exp"));
             }
             files.insert(path);
         }
@@ -2821,10 +2850,19 @@ fn linker_thread_count_is_modeled(link_output: LinkOutput, value: &str) -> bool 
 /// compiled against it misses too.
 ///
 /// Only spellings whose grammar is closed are listed: a number after
-/// `/STACK:`, and `/Brepro`, which makes the link reproducible. Anything else
-/// (`/DEF:`, `/MANIFESTINPUT:`, `/LIBPATH:`, a bare file name) can name a file
-/// the key never hashes, so it still bypasses.
+/// `/STACK:`, `/Brepro`, which makes the link reproducible, and, for an
+/// executable, a symbol named by `/EXPORT:`. Anything else (`/DEF:`,
+/// `/MANIFESTINPUT:`, `/LIBPATH:`, a bare file name) can name a file the key
+/// never hashes, so it still bypasses.
 fn msvc_options_are_modeled(link_output: LinkOutput, name: &str, value: &str) -> bool {
+    // An export names a symbol, but it makes the linker write an import
+    // library and an export file beside the program. Only an executable's
+    // outputs list them (see `msvc_export_side_outputs`), so only an
+    // executable may carry one.
+    let reads_no_file = |option: &str| {
+        msvc_option_reads_no_file(option)
+            || (link_output == LinkOutput::NativeExecutable && msvc_export_reads_no_file(option))
+    };
     cfg!(target_env = "msvc")
         && matches!(
             link_output,
@@ -2833,15 +2871,62 @@ fn msvc_options_are_modeled(link_output: LinkOutput, name: &str, value: &str) ->
                 | LinkOutput::NativeSharedLibrary
         )
         && match name {
-            "link-arg" => msvc_option_reads_no_file(value),
+            "link-arg" => reads_no_file(value),
             // The plural spelling is a whitespace-separated list, each entry
             // of which has to qualify.
             "link-args" => {
                 let mut options = value.split_ascii_whitespace().peekable();
-                options.peek().is_some() && options.all(msvc_option_reads_no_file)
+                options.peek().is_some() && options.all(reads_no_file)
             }
             _ => false,
         }
+}
+
+/// `/EXPORT:entryname[=internalname][,@ordinal[,NONAME]][,DATA|PRIVATE]`.
+///
+/// Windows drivers pick the discrete GPU when an executable exports
+/// `NvOptimusEnablement` and `AmdPowerXpressRequestHighPerformance` as `DATA`,
+/// which build scripts request with `cargo:rustc-link-arg-bin`.
+///
+/// The names are symbols, so a name may not contain a path separator, a drive
+/// colon, a quote, or whitespace, and the closed list of attributes cannot
+/// carry one either. Like the options above it is keyed as text.
+fn msvc_export_reads_no_file(option: &str) -> bool {
+    let Some(option) = option.strip_prefix(['/', '-']) else {
+        return false;
+    };
+    let Some((name, export)) = option.split_once(':') else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case("export") {
+        return false;
+    }
+    // Decorated C++ names use `?`, `@`, and `$`; a forwarder is
+    // `name=module.function`.
+    let is_symbol = |symbol: &str| {
+        !symbol.is_empty()
+            && symbol.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'?' | b'@' | b'$' | b'.')
+            })
+    };
+    let mut parts = export.split(',');
+    let Some(entry) = parts.next() else {
+        return false;
+    };
+    let (entry, internal) = entry
+        .split_once('=')
+        .map_or((entry, None), |(entry, internal)| (entry, Some(internal)));
+    if !is_symbol(entry) || internal.is_some_and(|internal| !is_symbol(internal)) {
+        return false;
+    }
+    parts.all(|attribute| {
+        attribute.eq_ignore_ascii_case("noname")
+            || attribute.eq_ignore_ascii_case("data")
+            || attribute.eq_ignore_ascii_case("private")
+            || attribute.strip_prefix('@').is_some_and(|ordinal| {
+                !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit())
+            })
+    })
 }
 
 /// One MSVC linker option from the closed list in [`msvc_options_are_modeled`].

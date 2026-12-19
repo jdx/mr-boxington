@@ -270,6 +270,14 @@ they enter the key as text:
   not reproducible, so each rebuilt proc-macro DLL would hash differently and
   make every crate that uses it miss. Other options, such as `/DEF:` or
   `/LIBPATH:`, can name a file and still bypass.
+- **Windows MSVC, executables only:** `-C link-arg=/EXPORT:<symbol>`, with
+  the optional `=<internal name>`, `@<ordinal>`, `NONAME`, `DATA`, and
+  `PRIVATE` parts. A build script that prints
+  `cargo:rustc-link-arg-bin=app=/EXPORT:NvOptimusEnablement,DATA` (so GPU
+  drivers pick the discrete GPU) no longer bypasses the binary. The linker
+  writes `app-<hash>.lib` and `app-<hash>.exp` beside the program, so mbx
+  stores and restores them with it. A proc macro or `cdylib` with an export
+  still bypasses.
 
 macOS needs one adjustment of its own. A debug-info link records absolute
 object paths and their timestamps in the binary's debug map, so mbx passes
