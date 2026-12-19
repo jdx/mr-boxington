@@ -1796,24 +1796,7 @@ pub(super) fn exit_code(status: std::process::ExitStatus) -> ExitCode {
     }
 }
 
-/// Settings the shim maps out of its cache keys.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Roots {
-    pub(super) workspace_members: Option<Vec<PathBuf>>,
-    pub(super) workspace_root: PathBuf,
-    pub(super) target_dir: PathBuf,
-    pub(super) build_dir: Option<PathBuf>,
-    /// Whether a flag, environment variable, or Cargo configuration named the
-    /// target directory outright.
-    ///
-    /// Cargo prefers `--target-dir` over `CARGO_TARGET_DIR`, so a build carrying
-    /// that flag cannot be moved by setting the environment: cargo would write
-    /// where the flag says while the shim had been told the managed path, and
-    /// the whole build would stop keying against anything it could reuse. The
-    /// value can equal the default location and still have been asked for, so
-    /// comparing paths cannot answer this.
-    pub(super) target_dir_requested: bool,
-}
+pub(super) use mbx_cache_cargo::CargoRoots as Roots;
 
 /// Carry rustc wrappers the caller already configured into the session.
 ///
@@ -1951,22 +1934,15 @@ pub(super) fn cargo_roots_reported(
             .ok_or_else(|| eyre::eyre!("could not resolve remote install storage"));
     }
     let probe = super::shim::CargoProbe::new()?;
-    let (resolved, workspace_members) = probe.finish(
-        mbx_cache_cargo::try_resolve_reported_with_members(
+    probe.finish(
+        mbx_cache_cargo::try_resolve_roots_with_members(
             cargo,
             arguments,
             &working_dir,
             target_dir_env.map(std::ffi::OsStr::to_os_string),
         )
         .map_err(Into::into),
-    )?;
-    Ok(Roots {
-        workspace_members,
-        workspace_root: resolved.workspace_root,
-        target_dir: resolved.target_dir,
-        build_dir: resolved.build_dir,
-        target_dir_requested: resolved.target_dir_requested,
-    })
+    )
 }
 
 /// Roots for `cargo install` of a registry or Git package.

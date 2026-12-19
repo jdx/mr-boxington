@@ -77,6 +77,41 @@ pub struct CargoInvocation {
     pub build_identity: String,
 }
 
+/// Cargo's resolved paths without reading the lockfile for a prediction identity.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CargoRoots {
+    /// Member manifests, when reported by Cargo.
+    pub workspace_members: Option<Vec<PathBuf>>,
+    /// Workspace root.
+    pub workspace_root: PathBuf,
+    /// Output directory.
+    pub target_dir: PathBuf,
+    /// Intermediate directory, if reported.
+    pub build_dir: Option<PathBuf>,
+    /// Whether a flag, environment variable, or Cargo configuration named the
+    /// target directory outright.
+    ///
+    /// Cargo prefers `--target-dir` over `CARGO_TARGET_DIR`, so a build carrying
+    /// that flag cannot be moved by setting the environment: cargo would write
+    /// where the flag says while the shim had been told the managed path, and
+    /// the whole build would stop keying against anything it could reuse. The
+    /// value can equal the default location and still have been asked for, so
+    /// comparing paths cannot answer this.
+    pub target_dir_requested: bool,
+}
+
+impl CargoRoots {
+    fn into_invocation(self, arguments: &[String]) -> CargoInvocation {
+        CargoInvocation {
+            build_identity: build_identity(&self.workspace_root, arguments),
+            workspace_root: self.workspace_root,
+            target_dir: self.target_dir,
+            target_dir_requested: self.target_dir_requested,
+            build_dir: self.build_dir,
+        }
+    }
+}
+
 /// Resolve one Cargo invocation exactly enough for a cache session.
 pub fn resolve(
     cargo: &OsStr,
@@ -222,7 +257,7 @@ fn try_resolve_reported_from_home(
         target_dir_env,
         false,
     )
-    .map(|(invocation, _)| invocation)
+    .map(|roots| roots.into_invocation(arguments))
 }
 
 /// Resolve Cargo's roots and the manifests of its workspace members together.
@@ -236,6 +271,18 @@ pub fn try_resolve_reported_with_members(
     working_dir: &Path,
     target_dir_env: Option<OsString>,
 ) -> Result<(CargoInvocation, Option<Vec<PathBuf>>), ProbeFailure> {
+    let mut roots = try_resolve_roots_with_members(cargo, arguments, working_dir, target_dir_env)?;
+    let members = roots.workspace_members.take();
+    Ok((roots.into_invocation(arguments), members))
+}
+
+/// Resolve paths for callers that compute the build identity later, at session start.
+pub fn try_resolve_roots_with_members(
+    cargo: &OsStr,
+    arguments: &[String],
+    working_dir: &Path,
+    target_dir_env: Option<OsString>,
+) -> Result<CargoRoots, ProbeFailure> {
     resolve_reported_with_members_from_home(
         cache_root().as_deref(),
         effective_cargo_home().as_deref(),
@@ -255,7 +302,7 @@ fn resolve_reported_with_members_from_home(
     working_dir: &Path,
     target_dir_env: Option<OsString>,
     require_members: bool,
-) -> Result<(CargoInvocation, Option<Vec<PathBuf>>), ProbeFailure> {
+) -> Result<CargoRoots, ProbeFailure> {
     let (reported, arguments) = probed_roots(
         cache,
         cargo_home,
@@ -266,9 +313,9 @@ fn resolve_reported_with_members_from_home(
         require_members,
     );
     let metadata = reported?;
-    let invocation =
-        resolve_with_reported(arguments, working_dir, target_dir_env, Some(metadata.roots));
-    Ok((invocation, metadata.workspace_members))
+    let mut roots = resolve_paths(arguments, working_dir, target_dir_env, Some(metadata.roots));
+    roots.workspace_members = metadata.workspace_members;
+    Ok(roots)
 }
 
 /// The workspace root, target directory, and build directory Cargo reported.
@@ -380,6 +427,15 @@ fn resolve_with_reported(
     target_dir_env: Option<OsString>,
     reported: Option<(PathBuf, PathBuf, Option<PathBuf>)>,
 ) -> CargoInvocation {
+    resolve_paths(arguments, working_dir, target_dir_env, reported).into_invocation(arguments)
+}
+
+fn resolve_paths(
+    arguments: &[String],
+    working_dir: &Path,
+    target_dir_env: Option<OsString>,
+    reported: Option<ReportedRoots>,
+) -> CargoRoots {
     let cargo_args = cargo_arguments(arguments);
     let install_source = path_install_dir(cargo_args, working_dir);
     let invocation_dir = if install_source.is_some() {
@@ -411,13 +467,12 @@ fn resolve_with_reported(
                 .map(|value| absolute(&invocation_dir, &value.to_string_lossy()))
         })
         .unwrap_or_else(|| workspace_root.join("target"));
-    let build_identity = build_identity(&workspace_root, arguments);
-    CargoInvocation {
+    CargoRoots {
+        workspace_members: None,
         workspace_root,
         target_dir,
         target_dir_requested,
         build_dir,
-        build_identity,
     }
 }
 
@@ -2383,7 +2438,7 @@ mod tests {
             .unwrap()
         };
         for _ in 0..2 {
-            assert_eq!(resolve().1, Some(vec![member.clone()]));
+            assert_eq!(resolve().workspace_members, Some(vec![member.clone()]));
         }
         assert_eq!(probes(&log), 1);
         let logged = std::fs::read_to_string(&log).unwrap();
@@ -2446,7 +2501,7 @@ mod tests {
             )
             .unwrap();
             settle();
-            let (_, members) = resolve_reported_with_members_from_home(
+            let roots = resolve_reported_with_members_from_home(
                 Some(cache.path()),
                 None,
                 cargo.as_os_str(),
@@ -2456,7 +2511,7 @@ mod tests {
                 true,
             )
             .unwrap();
-            assert_eq!(members.unwrap().len(), count);
+            assert_eq!(roots.workspace_members.unwrap().len(), count);
             assert_eq!(probes(&log), count);
             resolve_reported_from_home(
                 Some(cache.path()),
