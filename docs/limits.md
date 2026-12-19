@@ -493,7 +493,10 @@ with backslashes only, because `cl.exe` does not match a forward slash. The
 include directories in the key are folded by case, since `/sourceDependencies`
 reports headers in lower case while `/I` keeps the caller's spelling; two
 spellings count as one directory only when the filesystem resolves them to the
-same place.
+same place. That is decided when the object is published, so a cache shared
+with a checkout whose filesystem treats the two spellings as different
+directories (a case-sensitive directory on Windows) can see a header in the
+second one that the publishing checkout could not have had.
 
 ### Calls that bypass the cache
 
