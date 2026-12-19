@@ -2895,6 +2895,7 @@ impl<'a> MsvcParser<'a> {
                 lower.as_str(),
                 "nologo"
                     | "brepro"
+                    | "experimental:deterministic"
                     | "bigobj"
                     | "utf-8"
                     | "permissive-"

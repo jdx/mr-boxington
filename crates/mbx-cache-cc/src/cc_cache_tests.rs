@@ -1515,6 +1515,22 @@ fn a_definition_that_can_expand_the_compile_time_bypasses() {
     }
 }
 
+/// mbx appends these flags itself, before the command line is parsed for the
+/// key, so the parser has to admit them or every compilation would bypass.
+#[test]
+fn msvc_deterministic_mode_flags_are_admitted() {
+    let arguments = argv(&[
+        "/Brepro",
+        "/pathmap:C:\\w\\out=${target}",
+        "/experimental:deterministic",
+        "/wd5048",
+        "/Foout.obj",
+        "/c",
+        "a.c",
+    ]);
+    CcInvocation::parse_msvc(&arguments).expect("deterministic mode is admitted");
+}
+
 #[test]
 fn ordinary_definitions_are_still_admitted() {
     let gcc = argv(&["-DFEATURE=1", "-UOTHER", "-c", "-o", "out.o", "a.c"]);
