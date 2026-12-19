@@ -11602,14 +11602,13 @@ fn an_msvc_executable_with_exports_is_restored_with_its_side_files() {
         )
         .unwrap();
         generate_lockfile(&project);
-        let targets = directory.path().join(format!("targets-{checkout}"));
+        let targets = project.join("target");
         let mut command = mbx_command();
         command
             .current_dir(&project)
             .env_remove("RUSTC_WRAPPER")
             .env_remove("RUSTC_WORKSPACE_WRAPPER")
             .env("MBX_CACHE_DIR", &cache)
-            .env("MBX_TARGET_ROOT", &targets)
             .args(["build", "--offline"]);
         let output = output_within(&mut command, std::time::Duration::from_secs(300));
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
