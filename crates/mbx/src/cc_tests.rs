@@ -403,7 +403,7 @@ fn msvc_maps_the_shared_workspace_root_after_out_dir() {
         vec![root.clone()],
         vec![out.clone()],
     );
-    assert_eq!(values, [out, root]);
+    assert_eq!(values, [out.clone(), root.clone()]);
     let portable = Portable::from_values(&mappings, CcCompilerFamily::Msvc, values);
     let flags = map_flags(&portable);
     assert_eq!(flags.len(), 2, "{flags:?}");
