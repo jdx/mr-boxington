@@ -1857,6 +1857,14 @@ pub(super) fn is_withheld_file(path: &Path) -> bool {
     ) {
         return true;
     }
+    // A Rust source file's name is a module name, not a place a secret is
+    // kept: `syn/src/token.rs`, `quote/src/to_tokens.rs` and
+    // `tokio-util/src/sync/cancellation_token.rs` are code. Withholding one
+    // makes the server's compiler fail on `mod token;` and the compilation
+    // run here after all, so those crates would never be sent.
+    if lower.ends_with(".rs") {
+        return false;
+    }
     let upper = name.to_ascii_uppercase();
     [
         "TOKEN",
