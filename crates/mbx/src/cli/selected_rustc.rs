@@ -243,9 +243,15 @@ mod tests {
             "[build]\nrustc = \"/opt/from-file\"\n",
         )
         .unwrap();
-        assert_eq!(
-            configured_rustc(directory.path(), &arguments(&["build"]), &BTreeMap::new()),
-            Configured::Program("/opt/from-file".into())
+        // Windows resolves a rooted path against a drive, so match the name.
+        let Configured::Program(program) =
+            configured_rustc(directory.path(), &arguments(&["build"]), &BTreeMap::new())
+        else {
+            panic!("the configuration file names a compiler");
+        };
+        assert!(
+            Path::new(&program).ends_with("opt/from-file"),
+            "{program:?}"
         );
     }
 
