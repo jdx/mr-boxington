@@ -1880,7 +1880,9 @@ impl<'a> Parser<'a> {
                 // Cargo passes `force-unstable-if-unmarked` to every standard
                 // library unit under `-Zbuild-std`. It changes the stability
                 // recorded in the crate's metadata, so it stays in the key.
-                "embed-metadata=no"
+                "checksum-hash-algorithm=blake3"
+                | "checksum-hash-algorithm=sha256"
+                | "embed-metadata=no"
                 | "embed-metadata=yes"
                 | "force-unstable-if-unmarked"
                 | "shell-argfiles"

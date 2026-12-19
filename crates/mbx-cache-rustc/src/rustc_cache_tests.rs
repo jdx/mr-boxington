@@ -4720,6 +4720,24 @@ fn diagnostic_width_is_never_keyed() {
 }
 
 #[test]
+fn checksum_algorithm_is_part_of_the_action_key() {
+    let digest = |flags: &[&str]| width_action_with(None, &[], flags).digest;
+    let blake3 = digest(&["-Zchecksum-hash-algorithm=blake3"]);
+    assert_eq!(blake3, digest(&["-Z", "checksum-hash-algorithm=blake3"]));
+    assert_ne!(blake3, digest(&[]));
+    assert_ne!(blake3, digest(&["-Zchecksum-hash-algorithm=sha256"]));
+    for flag in [
+        "-Zchecksum-hash-algorithm=",
+        "-Zchecksum-hash-algorithm=other",
+    ] {
+        assert_eq!(
+            RustcInvocation::parse(&args(&[flag, "src/lib.rs"])),
+            Err(BypassReason::UnknownFlag(flag.into()))
+        );
+    }
+}
+
+#[test]
 fn terminal_urls_are_modeled_but_stay_keyed() {
     let plain = width_action_with(None, &[], &[]);
     let yes = width_action_with(None, &[], &["-Zterminal-urls=yes"]);
