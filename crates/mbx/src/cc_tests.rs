@@ -364,6 +364,28 @@ fn a_remapped_msvc_compilation_is_also_deterministic() {
     assert!(matches!(inert.applied_to(&arguments), Cow::Borrowed(_)));
 }
 
+/// A caller that chose how C5048 is treated keeps that choice, so a compile
+/// that expands a timestamp macro still fails when the caller said it should.
+#[test]
+fn a_caller_policy_for_the_timestamp_warning_is_kept() {
+    let portable = Portable {
+        msvc: true,
+        arguments: vec![OsString::from("/pathmap:C:\\w\\out=${target}")],
+        values: Vec::new(),
+    };
+    for policy in ["/we5048", "/w15048", "/wd5048", "/wo5048", "-WE5048"] {
+        let arguments = vec![
+            OsString::from("/experimental:deterministic"),
+            OsString::from(policy),
+            OsString::from("/c"),
+        ];
+        let applied = portable.applied_to(&arguments);
+        assert_eq!(applied.len(), 4, "{policy}: {applied:?}");
+    }
+    let arguments = vec![OsString::from("/c")];
+    assert_eq!(portable.applied_to(&arguments).len(), 4);
+}
+
 /// Cargo can hand a build script an OUT_DIR that mixes both separators, which
 /// a `/pathmap` source side must not.
 #[cfg(windows)]

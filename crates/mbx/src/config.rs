@@ -276,7 +276,8 @@ pub(crate) struct RawConfig {
     /// above 0 (1, 2, 3, `s`, or `z`), where rustc's incremental local ThinLTO
     /// can produce rlibs that do not link. A profile with `lto = "off"` or
     /// `codegen-units = 1` stays eligible; Cargo's default `lto = false` does
-    /// not.
+    /// not, except at opt-level 1 on rustc 1.100 and later, which no longer
+    /// rewrites the previous session in place.
     #[usage(
         key = "learned_incremental",
         env = "MBX_LEARNED_INCREMENTAL",

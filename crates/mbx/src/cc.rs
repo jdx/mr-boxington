@@ -818,8 +818,31 @@ impl Portable {
             // which `/wd5048` keeps from failing a `/WX` build. Such a
             // compilation is still never cached: the inputs are scanned for
             // the macros, and so are the command-line definitions.
-            applied.push("/experimental:deterministic".into());
-            applied.push("/wd5048".into());
+            //
+            // A caller that already chose a policy for C5048 (`/we5048` to
+            // fail on it, or `/w15048` to show it) keeps that choice: the
+            // later `/wd5048` would silence it and let the compile succeed.
+            let sets_policy = |argument: &OsString| {
+                let argument = argument.to_string_lossy().to_ascii_lowercase();
+                argument.strip_prefix(['/', '-']).is_some_and(|option| {
+                    matches!(option, "we5048" | "wd5048") || {
+                        option
+                            .strip_prefix('w')
+                            .is_some_and(|rest| rest.len() == 5 && rest.ends_with("5048"))
+                    }
+                })
+            };
+            let deterministic = |argument: &OsString| {
+                argument
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("/experimental:deterministic")
+            };
+            if !arguments.iter().any(deterministic) {
+                applied.push("/experimental:deterministic".into());
+            }
+            if !arguments.iter().any(sets_policy) {
+                applied.push("/wd5048".into());
+            }
         }
         Cow::Owned(applied)
     }
