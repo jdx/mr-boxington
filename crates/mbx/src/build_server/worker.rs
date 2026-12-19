@@ -90,15 +90,7 @@ pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
     let (Message::Offer(offer), _) = read_message(&mut reader)? else {
         bail!("the client did not send an offer");
     };
-    let refusal = match toolchain_for(&offer, &state) {
-        Ok(toolchain) => sandbox_available(&state)
-            .map_err(|reason| Refusal {
-                reason,
-                target: false,
-            })
-            .map(|()| toolchain),
-        Err(refusal) => Err(refusal),
-    };
+    let refusal = admissible(toolchain_for(&offer, &state), || sandbox_available(&state));
     let toolchain = match refusal {
         Ok(toolchain) => toolchain,
         Err(Refusal { reason, target }) => {
@@ -190,6 +182,27 @@ struct Toolchain {
     client: PathBuf,
     /// It has the standard library's sources and the client's does not.
     hide_rust_src: bool,
+}
+
+/// The toolchain to compile with, or why not: the toolchain lookup's answer,
+/// unless the sandbox cannot be used. A missing sandbox refuses every target,
+/// so it is what the client hears even when this target is missing too.
+fn admissible(
+    toolchain: Result<Toolchain, Refusal>,
+    sandbox: impl FnOnce() -> Result<(), String>,
+) -> Result<Toolchain, Refusal> {
+    let refused = |reason| Refusal {
+        reason,
+        target: false,
+    };
+    match toolchain {
+        Ok(toolchain) => sandbox().map_err(refused).map(|()| toolchain),
+        Err(refusal) if refusal.target => match sandbox() {
+            Ok(()) => Err(refusal),
+            Err(reason) => Err(refused(reason)),
+        },
+        Err(refusal) => Err(refusal),
+    }
 }
 
 /// Why a server will not take a compilation.
