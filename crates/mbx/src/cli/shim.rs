@@ -773,6 +773,7 @@ fn prepare_explicit_cargo_environment() -> Result<()> {
         standalone_shim.as_deref(),
         std::env::var_os("CARGO").as_deref(),
         &path,
+        rustup_cargo().as_deref(),
     )?;
     PATH_BEFORE_SHIM_EXCLUSION.get_or_init(|| std::env::var_os("PATH").unwrap_or_default());
     // SAFETY: CLI dispatch is single-threaded here, before the cache session
@@ -809,6 +810,7 @@ fn resolve_explicit_cargo(
     standalone_shim: Option<&Path>,
     configured: Option<&OsStr>,
     path: &OsStr,
+    rustup: Option<&Path>,
 ) -> Result<OsString> {
     if let Some(configured) = configured.map(Path::new).filter(|candidate| {
         candidate.is_absolute()
@@ -825,9 +827,42 @@ fn resolve_explicit_cargo(
             return Ok(candidate.into_os_string());
         }
     }
+    if let Some(candidate) = rustup.filter(|candidate| {
+        candidate.is_file()
+            && !is_mise_command_wrapper_path(candidate)
+            && standalone_shim.is_none_or(|shim| !same_path(candidate, shim))
+    }) {
+        return Ok(candidate.as_os_str().to_owned());
+    }
+    missing_real_cargo(proxy, rustup)
+}
+
+/// Rustup's default Cargo. A non-interactive login, such as a command over
+/// ssh, often starts without `~/.cargo/bin` on PATH even though Rust is
+/// installed there.
+fn rustup_cargo() -> Option<PathBuf> {
+    rustup_cargo_in(
+        std::env::var_os("CARGO_HOME").as_deref(),
+        dirs::home_dir().as_deref(),
+    )
+}
+
+fn rustup_cargo_in(cargo_home: Option<&OsStr>, home: Option<&Path>) -> Option<PathBuf> {
+    let cargo_home = match cargo_home.filter(|value| !value.is_empty()) {
+        Some(value) => PathBuf::from(value),
+        None => home?.join(".cargo"),
+    };
+    let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+    Some(cargo_home.join("bin").join(name)).filter(|candidate| candidate.is_absolute())
+}
+
+fn missing_real_cargo(excluded: &Path, rustup: Option<&Path>) -> Result<OsString> {
+    let checked = rustup.map_or_else(String::new, |candidate| {
+        format!(" or at {}", candidate.display())
+    });
     eyre::bail!(
-        "could not find the real Cargo after excluding {}",
-        proxy.display()
+        "could not find the real Cargo on PATH{checked} after excluding {}. Add the directory holding Cargo to PATH, or set CARGO to its absolute path",
+        excluded.display()
     )
 }
 
@@ -875,7 +910,7 @@ fn resolve_real_cargo(current: &Path) -> Result<OsString> {
         return Ok(cargo);
     }
     let path = std::env::var_os("PATH").ok_or_else(|| eyre::eyre!("PATH is not set"))?;
-    resolve_real_cargo_from(current, None, &path)
+    resolve_real_cargo_from(current, None, &path, rustup_cargo().as_deref())
 }
 
 fn configured_real_cargo(current: &Path, configured: Option<&OsStr>) -> Option<OsString> {
@@ -952,6 +987,7 @@ fn resolve_real_cargo_from(
     current: &Path,
     configured: Option<&OsStr>,
     path: &OsStr,
+    rustup: Option<&Path>,
 ) -> Result<OsString> {
     let current_dir = current.parent();
     if let Some(cargo) = configured_real_cargo(current, configured) {
@@ -967,10 +1003,18 @@ fn resolve_real_cargo_from(
             return Ok(candidate.into_os_string());
         }
     }
-    eyre::bail!(
-        "could not find the real Cargo after excluding {}",
-        current.display()
-    )
+    if let Some(candidate) = rustup.filter(|candidate| {
+        candidate.is_file()
+            && !is_mise_cargo_proxy_path(candidate)
+            && current_dir.is_none_or(|current_dir| {
+                candidate
+                    .parent()
+                    .is_some_and(|parent| !same_path(parent, current_dir))
+            })
+    }) {
+        return Ok(candidate.as_os_str().to_owned());
+    }
+    missing_real_cargo(current, rustup)
 }
 
 fn run_real_cargo(cargo: &OsStr, arguments: &[OsString]) -> Result<ExitCode> {
@@ -1223,7 +1267,7 @@ mod tests {
         let path = std::env::join_paths([&shim_dir, &real_dir]).unwrap();
 
         assert_eq!(
-            resolve_real_cargo_from(&shim, Some(shim.as_os_str()), &path).unwrap(),
+            resolve_real_cargo_from(&shim, Some(shim.as_os_str()), &path, None).unwrap(),
             real.into_os_string()
         );
     }
@@ -1247,7 +1291,7 @@ mod tests {
         assert_eq!(active, shim);
         let path = path_without_shim(&active, &path).unwrap();
         assert_eq!(
-            resolve_real_cargo_from(&active, None, &path).unwrap(),
+            resolve_real_cargo_from(&active, None, &path, None).unwrap(),
             real.into_os_string()
         );
     }
@@ -1271,7 +1315,7 @@ mod tests {
         assert_eq!(active, shim);
         let path = path_without_shim(&active, &path).unwrap();
         assert_eq!(
-            resolve_real_cargo_from(&active, None, &path).unwrap(),
+            resolve_real_cargo_from(&active, None, &path, None).unwrap(),
             real.into_os_string()
         );
     }
@@ -1326,7 +1370,7 @@ mod tests {
             None
         );
         assert_eq!(
-            resolve_real_cargo_from(&shim, Some(mise_shim.as_os_str()), &path).unwrap(),
+            resolve_real_cargo_from(&shim, Some(mise_shim.as_os_str()), &path, None).unwrap(),
             real.into_os_string()
         );
     }
@@ -1387,7 +1431,8 @@ mod tests {
             vec![mise_shims_dir, tool_dir, real_dir]
         );
         assert_eq!(
-            resolve_explicit_cargo(&wrapper, Some(&shim), Some(shim.as_os_str()), &path).unwrap(),
+            resolve_explicit_cargo(&wrapper, Some(&shim), Some(shim.as_os_str()), &path, None)
+                .unwrap(),
             mise_shim.into_os_string()
         );
     }
@@ -1411,9 +1456,69 @@ mod tests {
         let path = std::env::join_paths([&shim_link, &real_dir]).unwrap();
 
         assert_eq!(
-            resolve_real_cargo_from(&shim, None, &path).unwrap(),
+            resolve_real_cargo_from(&shim, None, &path, None).unwrap(),
             real.into_os_string()
         );
+    }
+
+    #[test]
+    fn cargo_resolution_falls_back_to_rustup_when_path_has_only_the_shim() {
+        let directory = tempfile::tempdir().unwrap();
+        let shim_dir = directory.path().join("shim");
+        let rustup_dir = directory.path().join("cargo-home/bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&rustup_dir).unwrap();
+        let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+        let shim = shim_dir.join(name);
+        let rustup = rustup_dir.join(name);
+        std::fs::write(&shim, b"shim").unwrap();
+        std::fs::write(&rustup, b"real").unwrap();
+        let path = path_without_shim(&shim, &std::env::join_paths([&shim_dir]).unwrap()).unwrap();
+
+        assert_eq!(
+            resolve_real_cargo_from(&shim, None, &path, Some(&rustup)).unwrap(),
+            rustup.clone().into_os_string()
+        );
+        assert_eq!(
+            resolve_explicit_cargo(&shim, Some(&shim), None, &path, Some(&rustup)).unwrap(),
+            rustup.into_os_string()
+        );
+    }
+
+    #[test]
+    fn rustup_fallback_never_selects_the_shim() {
+        let directory = tempfile::tempdir().unwrap();
+        let shim_dir = directory.path().join("cargo-home/bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+        let shim = shim_dir.join(name);
+        std::fs::write(&shim, b"shim").unwrap();
+        let path = std::env::join_paths([directory.path().join("empty")]).unwrap();
+
+        let error = resolve_real_cargo_from(&shim, None, &path, Some(&shim))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("set CARGO"), "{error}");
+        assert!(error.contains(&shim.display().to_string()), "{error}");
+        assert!(resolve_explicit_cargo(&shim, Some(&shim), None, &path, Some(&shim)).is_err());
+    }
+
+    #[test]
+    fn rustup_cargo_prefers_cargo_home_over_the_home_directory() {
+        let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let cargo_home = directory.path().join("cargo-home");
+        assert_eq!(
+            rustup_cargo_in(Some(cargo_home.as_os_str()), Some(&home)),
+            Some(cargo_home.join("bin").join(name))
+        );
+        assert_eq!(
+            rustup_cargo_in(Some(OsStr::new("")), Some(&home)),
+            Some(home.join(".cargo/bin").join(name))
+        );
+        assert_eq!(rustup_cargo_in(None, None), None);
+        assert_eq!(rustup_cargo_in(Some(OsStr::new("relative")), None), None);
     }
 
     #[test]
