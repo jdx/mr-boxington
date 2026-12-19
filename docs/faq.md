@@ -68,7 +68,7 @@ defers to the wrapper and does not cache those compilations. See
 Yes, if it runs its first argument with the arguments after it, as every
 `RUSTC_WRAPPER` program does. A wrapper that limits how many heavy compilations
 run at once on a machine is an example. Set
-[`wrap_existing_wrapper`](/cli/configuration#wrap-existing-wrapper)
+[`wrap_existing_wrapper`](/configuration#wrap-existing-wrapper)
 (`MBX_WRAP_EXISTING_WRAPPER=1`, or `wrap_existing_wrapper = true` in
 `.mbx.toml`) and mbx stops deferring: Cargo still runs mbx's compiler shim, and
 the shim runs `<your wrapper> <mbx shim> <rustc> <arguments>`. Your wrapper

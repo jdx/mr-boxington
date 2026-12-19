@@ -2075,9 +2075,10 @@ impl Config {
                     | "share_workspace_root"
                     | "build_script_execution"
                     | "cc"
+                    | "wrap_existing_wrapper"
             ) {
                 bail!(
-                    "{} contains unsupported workspace setting {key:?}; only incremental, eager_incremental, shared_incremental, share_out_dir, share_workspace_root, build_script_execution, cc, linker, and scheduler are allowed",
+                    "{} contains unsupported workspace setting {key:?}; only incremental, eager_incremental, shared_incremental, share_out_dir, share_workspace_root, build_script_execution, cc, wrap_existing_wrapper, linker, and scheduler are allowed",
                     path.display()
                 );
             }
@@ -2107,13 +2108,17 @@ impl Config {
                 "cc" if !environment_contains("MBX_CC") => {
                     self.cc = value;
                 }
+                "wrap_existing_wrapper" if !environment_contains("MBX_WRAP_EXISTING_WRAPPER") => {
+                    self.wrap_existing_wrapper = value;
+                }
                 "incremental"
                 | "eager_incremental"
                 | "shared_incremental"
                 | "share_out_dir"
                 | "share_workspace_root"
                 | "build_script_execution"
-                | "cc" => {}
+                | "cc"
+                | "wrap_existing_wrapper" => {}
                 _ => unreachable!("workspace policy keys were validated above"),
             }
         }
@@ -3793,6 +3798,43 @@ incremental_max_size = "none"
         assert!(config.incremental);
         assert!(config.share_out_dir);
         assert!(config.build_script_execution);
+    }
+
+    #[test]
+    fn a_workspace_may_opt_in_to_caching_inside_its_own_wrapper() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join(".mbx.toml"),
+            "wrap_existing_wrapper = true\n",
+        )
+        .unwrap();
+
+        let mut config = configured(None, &[]).unwrap();
+        assert!(!config.wrap_existing_wrapper);
+        config
+            .apply_workspace_policy_with(directory.path(), |_| false)
+            .unwrap();
+        assert!(config.wrap_existing_wrapper);
+
+        // The environment variable wins, whatever the file says.
+        let mut config = configured(None, &[]).unwrap();
+        config
+            .apply_workspace_policy_with(directory.path(), |name| {
+                name == "MBX_WRAP_EXISTING_WRAPPER"
+            })
+            .unwrap();
+        assert!(!config.wrap_existing_wrapper);
+
+        std::fs::write(
+            directory.path().join(".mbx.toml"),
+            "wrap_existing_wrapper = \"yes\"\n",
+        )
+        .unwrap();
+        let error = configured(None, &[])
+            .unwrap()
+            .apply_workspace_policy_with(directory.path(), |_| false)
+            .unwrap_err();
+        assert!(error.to_string().contains("must be a boolean"));
     }
 
     #[test]

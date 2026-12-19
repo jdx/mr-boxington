@@ -347,7 +347,8 @@ priority = "normal"      # or "low"
 A repository may check in a `.mbx.toml` containing only these settings:
 
 - `incremental`, `eager_incremental`, `shared_incremental`, `share_out_dir`,
-  `share_workspace_root`, `build_script_execution`, and `cc`
+  `share_workspace_root`, `build_script_execution`, `cc`, and
+  `wrap_existing_wrapper`
 - `linker.default` and `linker.profiles`, with any
   [selector](/linkers#selectors) except `path:`
 - `scheduler.enabled`, `scheduler.cpus`, `scheduler.reserve_cpus`,
