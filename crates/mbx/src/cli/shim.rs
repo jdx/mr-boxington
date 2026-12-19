@@ -805,9 +805,13 @@ fn path_without_cargo_proxies(
     let mut first_proxy = None;
     let directories = std::env::split_paths(path).filter(|directory| {
         let candidate = directory.join(name);
-        let is_standalone = standalone_shim.is_some_and(|shim| same_path(&candidate, shim));
-        let is_proxy =
-            candidate.is_file() && (is_standalone || is_mise_command_wrapper_path(&candidate));
+        // Without an installed shim, only mise wrapper paths need a filesystem
+        // probe. PATH can include slow mounts even after the real Cargo.
+        let is_proxy = if is_mise_command_wrapper_path(&candidate) {
+            candidate.is_file()
+        } else {
+            standalone_shim.is_some_and(|shim| candidate.is_file() && same_path(&candidate, shim))
+        };
         if is_proxy {
             first_proxy.get_or_insert(candidate);
         }
@@ -1439,6 +1443,23 @@ mod tests {
             std::env::split_paths(&path_without_shim(&shim, &path).unwrap()).collect::<Vec<_>>(),
             vec![real_dir]
         );
+    }
+
+    #[test]
+    fn explicit_cargo_without_a_shim_still_excludes_late_mise_wrappers() {
+        let directory = tempfile::tempdir().unwrap();
+        let real = directory.path().join("real");
+        let empty = directory.path().join("empty/command-wrappers/bin");
+        let wrapper = directory.path().join("mise/command-wrappers/bin");
+        let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+        for dir in [&real, &wrapper] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(name), b"cargo").unwrap();
+        }
+        let path = std::env::join_paths([&real, &empty, &wrapper]).unwrap();
+        let (filtered, proxy) = path_without_cargo_proxies(&path, None).unwrap();
+        assert_eq!(filtered, std::env::join_paths([real, empty]).unwrap());
+        assert_eq!(proxy, Some(wrapper.join(name)));
     }
 
     #[test]
