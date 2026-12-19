@@ -2605,6 +2605,70 @@ fn evicts_objects_no_live_checkout_needs_before_older_rooted_ones() {
     );
 }
 
+#[test]
+fn evicts_rooted_objects_the_latest_build_did_not_use_before_ones_it_did() {
+    // Two checkouts of one lockfile share a manifest identity. The earlier
+    // one built with other flags and is gone; the latest one is live, and
+    // its compilations re-stored an object the earlier one had written. That
+    // object keeps the earlier write's access time, so access time alone
+    // ranks it below an object only the earlier build used.
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let earlier = directory.path().join("earlier");
+    let latest = directory.path().join("latest");
+    std::fs::create_dir_all(&earlier).unwrap();
+    std::fs::create_dir_all(&latest).unwrap();
+    let identity = "a".repeat(64);
+
+    let only_earlier = store_object(&store, b"0123456789");
+    let shared = store_object(&store, b"abcdefghij");
+    let earlier_action = store_result(
+        &store,
+        "earlier action",
+        &[only_earlier.clone(), shared.clone()],
+    );
+    let latest_action = store_result(&store, "latest action", std::slice::from_ref(&shared));
+    record_build(&store, &identity, &earlier, std::slice::from_ref(&earlier_action));
+    // The manifest keeps every invocation either build predicted, so both
+    // actions stay rooted while the latest checkout lives.
+    record_build(
+        &store,
+        &identity,
+        &latest,
+        &[earlier_action, latest_action.clone()],
+    );
+    record_build_receipt(
+        &store,
+        &"c".repeat(64),
+        &identity,
+        &latest,
+        None,
+        vec![ActionPrediction {
+            invocation: CacheDigest::blake3(b"latest invocation"),
+            action: latest_action,
+            adapter: "rustc".into(),
+            payload: "{}".into(),
+        }],
+    )
+    .unwrap();
+    // Both written the same day, so no build's use refreshed either.
+    age(&store, &shared, Duration::from_secs(2 * 60 * 60));
+    age(&store, &only_earlier, Duration::from_secs(60 * 60));
+    std::fs::remove_dir_all(&earlier).unwrap();
+
+    gc(&store, stats(&store).unwrap().total_bytes() - 10).unwrap();
+
+    let cas = LocalCas::new(&store);
+    assert!(
+        cas.find(&shared).unwrap().is_some(),
+        "the latest build of a live checkout used this object"
+    );
+    assert!(
+        cas.find(&only_earlier).unwrap().is_none(),
+        "only a build that no longer exists used this object"
+    );
+}
+
 /// Record a checkout whose manifest predicts one compilation per package, each
 /// with one output, and return the outputs in the same order.
 fn record_packages<const N: usize>(
