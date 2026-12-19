@@ -3831,6 +3831,66 @@ fn msvc_stack_and_reproducibility_options_are_keyed_on_a_native_link() {
     }
 }
 
+/// A symbol named by `/EXPORT:` is keyed as text on an MSVC executable, and the
+/// import library and export file the linker writes beside it are outputs.
+/// Anywhere else it bypasses: another host's linker may read it as a file, and
+/// only an executable lists those side outputs.
+#[test]
+fn msvc_exports_are_keyed_on_a_native_executable() {
+    let flag = "-Clink-arg=/EXPORT:NvOptimusEnablement,DATA";
+    let link = |crate_type: &str| {
+        args(&[
+            "--crate-name=viewer",
+            crate_type,
+            "--emit=dep-info,link",
+            "--out-dir=target/debug/deps",
+            "-Cextra-filename=-abc",
+            flag,
+            "src/main.rs",
+        ])
+    };
+    let bypass = Err(BypassReason::UnmodeledLinkArgument(
+        flag.strip_prefix("-C").unwrap().into(),
+    ));
+    assert_eq!(
+        RustcInvocation::parse_with(&link("--crate-type=proc-macro"), native_links()),
+        bypass,
+        "a proc macro must keep bypassing"
+    );
+    // `lld-link` writes an import library and no export file, so only
+    // `link.exe` is modeled; any other linker keeps bypassing.
+    for linker in [
+        "-Clinker=lld-link",
+        "-Clinker=rust-lld.exe",
+        "-Clinker-flavor=lld-link",
+    ] {
+        let mut arguments = link("--crate-type=bin");
+        arguments.insert(0, linker.into());
+        assert_eq!(
+            RustcInvocation::parse_with(&arguments, native_links()),
+            bypass,
+            "{linker} must keep bypassing"
+        );
+    }
+    let parsed = RustcInvocation::parse_with(&link("--crate-type=bin"), native_links());
+    if !cfg!(target_env = "msvc") {
+        assert_eq!(parsed, bypass, "an export must bypass off MSVC");
+        return;
+    }
+    let parsed = parsed.unwrap();
+    assert!(parsed.links_natively());
+    let directory = tempfile::tempdir().unwrap();
+    let outputs = parsed.outputs(directory.path()).unwrap();
+    let names: Vec<_> = outputs
+        .files
+        .iter()
+        .filter_map(|file| file.file_name()?.to_str().map(str::to_owned))
+        .collect();
+    for expected in ["viewer-abc.exe", "viewer-abc.lib", "viewer-abc.exp"] {
+        assert!(names.iter().any(|name| name == expected), "{names:?}");
+    }
+}
+
 /// The grammar behind that: a number after `/STACK:` and `/Brepro`, with the
 /// case and the `-` spelling the linker itself accepts.
 #[test]
@@ -3863,6 +3923,43 @@ fn msvc_link_option_grammar_is_closed() {
         "@response.rsp",
     ] {
         assert!(!msvc_option_reads_no_file(refused), "{refused}");
+    }
+}
+
+/// `/EXPORT:` names a symbol and takes a closed list of attributes, so no value
+/// can hide a path. The linker's `-` spelling and its case-insensitive names
+/// are accepted.
+#[test]
+fn msvc_export_grammar_is_closed() {
+    for modeled in [
+        "/EXPORT:NvOptimusEnablement,DATA",
+        "/EXPORT:AmdPowerXpressRequestHighPerformance,DATA",
+        "-export:main",
+        "/EXPORT:entry=internal,@12,NONAME,PRIVATE",
+        "/EXPORT:?decorated@@YAXXZ",
+        "/EXPORT:forward=other.function",
+    ] {
+        assert!(msvc_export_reads_no_file(modeled), "{modeled}");
+    }
+    for refused in [
+        "",
+        "/EXPORT",
+        "/EXPORT:",
+        "/EXPORT:,DATA",
+        "/EXPORT:name,",
+        "/EXPORT:name,FILE",
+        "/EXPORT:name,@",
+        "/EXPORT:name,@x",
+        "/EXPORT:C:\\file",
+        "/EXPORT:dir\\name",
+        "/EXPORT:dir/name",
+        "/EXPORT:name=a:b",
+        "/EXPORT:\"name\"",
+        "/EXPORT:name DATA",
+        "/DEF:exports.def",
+        "EXPORT:name",
+    ] {
+        assert!(!msvc_export_reads_no_file(refused), "{refused}");
     }
 }
 

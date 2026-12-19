@@ -11573,3 +11573,74 @@ fn a_dependent_hits_across_proc_macro_builds_that_differ_by_bytes() {
     assert_eq!(count(&stats, "misses"), 0, "{stats}");
     assert_eq!(count(&stats, "hits"), 1, "{stats}");
 }
+
+/// A binary whose build script asks the MSVC linker to export symbols is
+/// cached with the import library and export file `link.exe` writes beside it,
+/// and a second checkout restores all three.
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn an_msvc_executable_with_exports_is_restored_with_its_side_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let mut programs = Vec::new();
+    for checkout in ["first", "second"] {
+        let project = directory.path().join(checkout);
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"viewer\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("build.rs"),
+            "fn main() {\n    println!(\"cargo:rustc-link-arg-bin=viewer=/EXPORT:NvOptimusEnablement,DATA\");\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("src/main.rs"),
+            "#[unsafe(no_mangle)]\npub static NvOptimusEnablement: u32 = 1;\nfn main() {\n    println!(\"{}\", NvOptimusEnablement);\n}\n",
+        )
+        .unwrap();
+        generate_lockfile(&project);
+        let targets = project.join("target");
+        let (stats, stderr) = cargo_with(
+            &project,
+            &cache,
+            &directory.path().join(format!("{checkout}.json")),
+            &["build", "--offline"],
+            &[("CARGO_TARGET_DIR", targets.to_str().unwrap())],
+        );
+        // The link itself must be modeled in both checkouts: a bypass counts as
+        // neither a hit nor a miss, so the counts below cannot show it.
+        assert!(
+            stats["bypasses"].get("unmodeled-link-argument").is_none(),
+            "{checkout}: the export link bypassed the cache: {stats}"
+        );
+        if checkout == "second" {
+            assert!(
+                count(&stats, "hits") > 0 && count(&stats, "misses") == 0,
+                "the second checkout was not answered from the cache: {stats}"
+            );
+        }
+        // `link.exe` writes both next to the program, and a restore must too.
+        for extension in ["exe", "lib", "exp"] {
+            let found = find_files(&targets, |path| {
+                file_name_is(path, |name| {
+                    name.starts_with("viewer") && name.ends_with(&format!(".{extension}"))
+                })
+            });
+            assert!(
+                !found.is_empty(),
+                "{checkout}: no viewer .{extension} under {}: {stderr}",
+                targets.display()
+            );
+        }
+        programs.push(find_files(&targets, |path| {
+            file_name_is(path, |name| name == "viewer.exe")
+        }));
+    }
+    for program in programs.iter().flatten() {
+        let output = Command::new(program).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1");
+    }
+}
