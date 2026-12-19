@@ -6050,15 +6050,24 @@ fn a_request_refused_for_a_full_pool_waits_like_any_other() {
     let mut held: Vec<_> = (0..8)
         .map(|_| pool.admit(&Demand::new("busy", false)).unwrap())
         .collect();
-    let mut last = held.pop();
+    let last = std::sync::Arc::new(std::sync::Mutex::new(held.pop()));
     // Full: refused for that, not for the room it would leave, and offered
     // as a waiting request. The offer releases one slot before it answers.
     // Taking that slot leaves none of eight free, but a request that has
-    // waited is not offered again for that: it takes the slot.
+    // waited is not offered again for that: it takes the slot. Should it
+    // never be offered, the slot is released anyway after a while, so the
+    // test fails on the count of offers instead of waiting forever.
+    let fallback = {
+        let last = last.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            drop(last.lock().unwrap().take());
+        })
+    };
     let mut offers = 0;
     let admission = pool.admit_or_offload(&Demand::new("waiting", false), &mut |_| {
         offers += 1;
-        drop(last.take());
+        drop(last.lock().unwrap().take());
         None::<()>
     });
     assert!(matches!(admission, Admission::Local(Some(_))));
@@ -6067,6 +6076,7 @@ fn a_request_refused_for_a_full_pool_waits_like_any_other() {
         "offered once while waiting, and not again on admission"
     );
     drop(held);
+    drop(fallback);
 }
 
 #[test]

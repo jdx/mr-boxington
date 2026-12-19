@@ -730,9 +730,9 @@ struct AdmissionState {
     /// What the last attempt learned about when to try again; `None` when
     /// it was not the queue or a full pool that refused it.
     outlook: Option<Outlook>,
-    /// Cores an admission must leave free, or the request is refused with
-    /// `kept_free` set so that it can be offered elsewhere first.
-    keep_free: u64,
+    /// Whether an admission must leave a quarter of the budget free, or be
+    /// refused with `kept_free` set so that it can be offered elsewhere first.
+    keep_room: bool,
     kept_free: bool,
 }
 
@@ -746,7 +746,7 @@ impl AdmissionState {
             feedback: None,
             held_back_by_reservation: None,
             outlook: None,
-            keep_free: 0,
+            keep_room: false,
             kept_free: false,
         }
     }
@@ -3259,14 +3259,7 @@ impl Pool {
         // that is offered elsewhere once, and one refused for any reason then
         // asks here like any other. Rounded up, so that at least a quarter
         // stays free; an idle machine keeps nothing (see `try_admit_inner`).
-        if keep_free && spill.is_some() {
-            // Never the whole budget: a one-core machine keeps nothing, even
-            // beside a permit that gave all of its cores back.
-            let budget = self.effective_budget().cpu;
-            state.keep_free = budget
-                .div_ceil(OFFLOAD_RESERVE_DIVISOR)
-                .min(budget.saturating_sub(1));
-        }
+        state.keep_room = keep_free && spill.is_some();
         loop {
             // Polls can run every 2 ms. Reuse the plan until history reloads;
             // its calibration features remain paired with the cached charge.
@@ -3299,7 +3292,7 @@ impl Pool {
                     return Admission::Local(Some(permit));
                 }
                 Ok(None) if std::mem::take(&mut state.kept_free) => {
-                    state.keep_free = 0;
+                    state.keep_room = false;
                     if let Some(spill) = spill.as_mut()
                         && let Some(spilled) = spill(started.elapsed())
                     {
@@ -3315,7 +3308,7 @@ impl Pool {
                 Ok(None) => {
                     // Refused like any request, perhaps queued: from now on
                     // it is one, with the usual delay between offers.
-                    state.keep_free = 0;
+                    state.keep_room = false;
                     if let Some(spill) = spill.as_mut()
                         && next_spill.is_none_or(|at| Instant::now() >= at)
                     {
@@ -4073,9 +4066,20 @@ impl Pool {
         }
         // Nothing running here means nothing waits on the room kept free, so
         // an idle machine starts the compilation itself.
-        if state.keep_free > 0 && !live.is_empty() {
+        // The room is a quarter of the budget this admission uses, rounded
+        // up, but never all of it: a one-core machine keeps nothing, even
+        // beside a permit that gave all of its cores back.
+        let keep_free = if state.keep_room {
+            budget
+                .cpu
+                .div_ceil(OFFLOAD_RESERVE_DIVISOR)
+                .min(budget.cpu.saturating_sub(1))
+        } else {
+            0
+        };
+        if keep_free > 0 && !live.is_empty() {
             let after = scope_used(live.iter()).cpu.saturating_add(resources.cpu);
-            if budget.cpu.saturating_sub(after) < state.keep_free {
+            if budget.cpu.saturating_sub(after) < keep_free {
                 state.kept_free = true;
                 return Ok(None);
             }
