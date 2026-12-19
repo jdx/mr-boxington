@@ -191,6 +191,15 @@ pub fn dispatch() -> Option<ExitCode> {
         .unwrap_or_else(|| "cmake".into());
     let mut arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let mut command = Command::new(program);
+    // CMake runs the compiler itself, so the directories `cl.exe` needs have
+    // to be in the environment it starts with -- unless the build already put a
+    // toolset's or SDK's headers there, as a cross target cmake-rs set up does.
+    if let Some(msvc) = super::msvc::MsvcEnvironment::from_process()
+        && !std::env::var_os("INCLUDE")
+            .is_some_and(|include| super::msvc::MsvcEnvironment::include_has_headers(&include))
+    {
+        msvc.apply_to_command(&mut command);
+    }
     if configures(&arguments) {
         let launchers = rewrite_compilers(&mut arguments, &read_map(COMPILERS));
         command.envs(add_launchers(

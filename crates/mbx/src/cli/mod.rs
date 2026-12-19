@@ -32,6 +32,7 @@ mod plain_progress;
 mod prefetch;
 mod pretty;
 mod reserve;
+pub(crate) mod selected_rustc;
 mod settings;
 mod setup;
 mod shim;

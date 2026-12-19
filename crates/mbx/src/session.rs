@@ -29,6 +29,7 @@ use tokio::task::JoinHandle;
 mod client;
 pub mod cmake;
 mod diagnostics;
+pub(crate) mod msvc;
 mod server;
 mod shims;
 mod stats;
@@ -51,7 +52,10 @@ pub(crate) use server::{SOCKET_FILE, create_fifo, socket_bind_unavailable};
 pub(crate) use shims::CC_CRATE_ENV;
 #[cfg(all(test, windows))]
 use shims::link_path_shim;
-use shims::{CcShims, NativeShims, install_cc_shims, install_session_shims, is_shim_directory};
+use shims::{
+    CcShims, NativeShims, install_cc_shims, install_msvc_shims, install_session_shims,
+    is_shim_directory,
+};
 pub use shims::{
     PathShims, ShimLink, install_path_shims, install_shim, install_shim_named, shim_file_name,
 };
@@ -279,6 +283,9 @@ pub struct CacheSession {
     _rustc_shim_lease: shims::ShimLease,
     rustdoc_shim: PathBuf,
     cc_shims: Option<CcShims>,
+    /// Whether C and C++ caching is on, which decides if a `cl.exe` off
+    /// `PATH` is worth looking for once the build's compiler is known.
+    cc_enabled: bool,
     native_shims: NativeShims,
     staging: PathBuf,
     verify: bool,
@@ -459,6 +466,7 @@ impl CacheSession {
             _rustc_shim_lease: rustc_shim_lease,
             rustdoc_shim,
             cc_shims,
+            cc_enabled: config.cc,
             native_shims: session_shims.native,
             staging,
             verify: config.verify,
@@ -730,14 +738,22 @@ impl CacheSession {
             "RUSTDOC".into(),
             self.rustdoc_shim.to_string_lossy().into_owned(),
         );
-        if let Some(shims) = &self.cc_shims {
+        // No compiler on `PATH`: outside a developer prompt that is the
+        // ordinary state of a Windows machine whose `cc` crate still finds
+        // MSVC on its own. Which one it finds depends on the compiler this
+        // build selected, which only `begin` knows.
+        let msvc_shims = match &self.cc_shims {
+            None if self.cc_enabled => self.msvc_shims(command, environment),
+            _ => None,
+        };
+        if let Some(shims) = self.cc_shims.as_ref().or(msvc_shims.as_ref()) {
             // Select CMake from the final per-build environment, just as we
             // do for compilers. Do this before injecting compiler shims: if
             // installing the CMake adapter fails, leave native builds plain
             // rather than exposing an unstable compiler identity to CMake.
             match cmake::environment(&self.native_shims, shims, environment) {
                 Ok(cmake_environment) => {
-                    self.begin_cc(environment);
+                    self.begin_cc(shims, environment);
                     environment.extend(cmake_environment);
                     environment.extend(self.native_shims.environment());
                 }
@@ -762,6 +778,36 @@ impl CacheSession {
         action_run
     }
 
+    /// Shims for the host `cl.exe` of the Rust compiler this build selected,
+    /// found the way the `cc` crate finds it.
+    ///
+    /// Nothing is looked up when the compiler is not MSVC's, or cannot be
+    /// resolved: asking the default `rustc` instead could hand `cl.exe` to a
+    /// `windows-gnu` build.
+    fn msvc_shims(
+        &self,
+        command: &[String],
+        environment: &BTreeMap<String, String>,
+    ) -> Option<CcShims> {
+        if !cfg!(windows) {
+            return None;
+        }
+        let working_dir = std::env::current_dir().ok()?;
+        let host = crate::cli::selected_rustc::host_triple(&working_dir, command, environment)?;
+        let msvc = msvc::find(&host)?;
+        debug!(
+            "no C or C++ compiler is on PATH; using {} for host compiles",
+            msvc.compiler.display()
+        );
+        match install_msvc_shims(&self.native_shims, msvc) {
+            Ok(shims) => Some(shims),
+            Err(error) => {
+                warn!("native compiler caching is unavailable: {error:#}");
+                None
+            }
+        }
+    }
+
     /// Point build scripts at the C and C++ shims.
     ///
     /// A build that already chose its compiler keeps it. Unlike `RUSTC_WRAPPER`,
@@ -769,10 +815,7 @@ impl CacheSession {
     /// do with this build, so standing aside is unremarkable and is logged
     /// rather than warned about; the session summary already reports how much
     /// of the build the cache covered.
-    fn begin_cc(&self, environment: &mut BTreeMap<String, String>) {
-        let Some(shims) = &self.cc_shims else {
-            return;
-        };
+    fn begin_cc(&self, shims: &CcShims, environment: &mut BTreeMap<String, String>) {
         // A build that named its own host compiler keeps it. This does not
         // stand in the way of the targeted shims below: those wrap a compiler
         // the build named rather than replacing one it chose, and the `cc`
@@ -806,6 +849,7 @@ impl CacheSession {
             None => shims.apply_host(environment),
         }
         shims.apply_targeted(environment);
+        shims.apply_msvc(environment);
         // Each targeted shim finds the compiler it stands in for through this
         // map, keyed by the name it is invoked under -- the same mechanism the
         // standalone shims use.
@@ -1812,6 +1856,14 @@ pub fn run_cc_shim(language: CcLanguage) -> ExitCode {
         }
     };
     hide_shim_directories_from_compiler();
+    // After the line above, which would otherwise hand a `PATH` it had not
+    // yet seen to the compiler. Only the compiler the session found off
+    // `PATH` gets this: another one never asked for these directories.
+    if let Some(msvc) = msvc::MsvcEnvironment::from_process()
+        && msvc.is_for(&compiler)
+    {
+        msvc.apply_to_process();
+    }
     // A shim reached outside a session has no agent to ask, and this is the
     // ordinary way a persisted compiler path is invoked: a build configured
     // under `mbx exec` and then built without it. Stand aside before probing

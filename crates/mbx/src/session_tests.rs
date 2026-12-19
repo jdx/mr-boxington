@@ -315,6 +315,7 @@ async fn cmake_selection_uses_the_final_build_environment() {
         .unwrap();
     // Exercise CMake selection even on a runner with no native toolchain.
     session.cc_shims = Some(CcShims {
+        msvc: None,
         cc: None,
         cxx: None,
         targeted: Vec::new(),
@@ -1975,6 +1976,7 @@ fn a_relative_target_is_resolved_before_it_is_linked() {
 #[test]
 fn a_missing_cpp_compiler_still_leaves_c_compilations_cached() {
     let shims = CcShims {
+        msvc: None,
         cc: Some((
             PathBuf::from("/session/mbx-c"),
             PathBuf::from("/usr/bin/cc"),
@@ -2003,6 +2005,7 @@ fn a_missing_cpp_compiler_still_leaves_c_compilations_cached() {
 #[test]
 fn both_compilers_present_are_both_redirected() {
     let shims = CcShims {
+        msvc: None,
         cc: Some((
             PathBuf::from("/session/mbx-c"),
             PathBuf::from("/usr/bin/cc"),
@@ -2080,6 +2083,7 @@ fn a_compiler_that_is_already_a_shim_is_not_wrapped_again() {
 #[test]
 fn a_cross_only_image_still_gets_its_named_compiler_wrapped() {
     let shims = CcShims {
+        msvc: None,
         cc: None,
         cxx: None,
         targeted: vec![TargetedCompiler {
@@ -2125,6 +2129,7 @@ fn a_compiler_named_as_a_command_is_not_wrapped() {
 #[test]
 fn naming_a_host_compiler_does_not_cost_the_cross_one_its_shim() {
     let shims = CcShims {
+        msvc: None,
         cc: Some((
             PathBuf::from("/session/mbx-c"),
             PathBuf::from("/usr/bin/cc"),
@@ -2198,6 +2203,7 @@ fn the_shim_name_used_before_the_rename_is_still_recognised() {
 #[test]
 fn a_cross_compiler_is_pinned_under_its_pre_rename_name_too() {
     let shims = CcShims {
+        msvc: None,
         cc: Some((
             PathBuf::from("/session/mbx-c"),
             PathBuf::from("/usr/bin/cc"),

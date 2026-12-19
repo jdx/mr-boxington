@@ -1,5 +1,6 @@
 #[cfg(unix)]
 use super::SHIM_STAGING_NONCE;
+use super::msvc::{self, MsvcEnvironment};
 use super::{
     PATH_SHIM_NAMES, REAL_CC_ENV, REAL_CXX_ENV, RUSTC_SHIM_STEM, RUSTDOC_SHIM_STEM, is_same_binary,
     legacy_cc_shim_name,
@@ -21,6 +22,8 @@ pub(super) struct CcShims {
     pub(super) cxx: Option<(PathBuf, PathBuf)>,
     /// Target-specific compilers the build named, each behind its own shim.
     pub(super) targeted: Vec<TargetedCompiler>,
+    /// What the host `cl.exe` needs when it was found off `PATH`.
+    pub(super) msvc: Option<MsvcEnvironment>,
 }
 
 /// A compiler a cross build asked for by name, and the shim standing in for it.
@@ -49,6 +52,14 @@ impl CcShims {
                 environment.insert(host.into(), shim.to_string_lossy().into_owned());
                 environment.insert(real.into(), compiler.to_string_lossy().into_owned());
             }
+        }
+    }
+
+    /// Hand the shims what the host `cl.exe` they run needs, when it was not
+    /// found on `PATH`. A shim applies it only to that compiler.
+    pub(super) fn apply_msvc(&self, environment: &mut BTreeMap<String, String>) {
+        if let Some(encoded) = self.msvc.as_ref().and_then(MsvcEnvironment::encode) {
+            environment.insert(msvc::ENV.into(), encoded);
         }
     }
 
@@ -371,6 +382,7 @@ pub(super) fn install_cc_shims(native: &NativeShims) -> Result<Option<CcShims>> 
         cc: None,
         cxx: None,
         targeted,
+        msvc: None,
     };
     if let Some(real) = real_cc {
         installed.cc = Some((shim(CcLanguage::C)?, real));
@@ -379,6 +391,24 @@ pub(super) fn install_cc_shims(native: &NativeShims) -> Result<Option<CcShims>> 
         installed.cxx = Some((shim(CcLanguage::Cxx)?, real));
     }
     Ok(Some(installed))
+}
+
+/// Install the C and C++ shims for an MSVC `cl.exe` found off `PATH`.
+///
+/// `cl.exe` compiles both languages, so both shims stand in for it.
+pub(super) fn install_msvc_shims(native: &NativeShims, msvc: MsvcEnvironment) -> Result<CcShims> {
+    let shims_dir = native.installation.as_path();
+    let executable = native_shim_target()?;
+    std::fs::create_dir_all(shims_dir)?;
+    mark_shim_directory(shims_dir).wrap_err("failed to mark the shim directory")?;
+    let compiler = msvc.compiler.clone();
+    let shim = |language: CcLanguage| native.install(&executable, language.shim_stem());
+    Ok(CcShims {
+        cc: Some((shim(CcLanguage::C)?, compiler.clone())),
+        cxx: Some((shim(CcLanguage::Cxx)?, compiler)),
+        targeted: Vec::new(),
+        msvc: Some(msvc),
+    })
 }
 
 /// Put a shim in front of every cross compiler the build named for itself.

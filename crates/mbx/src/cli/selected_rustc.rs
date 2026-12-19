@@ -1,0 +1,217 @@
+//! The Rust compiler a `cargo` invocation will use, and the host it reports.
+//!
+//! Cargo picks it in this order: `RUSTC`, then `build.rustc` (a `--config`
+//! value, a configuration file, or `CARGO_BUILD_RUSTC`), then the `rustc` on
+//! `PATH`, which rustup points at the toolchain a `+toolchain` argument or
+//! `RUSTUP_TOOLCHAIN` chose. mbx needs the host to know whether a C compiler
+//! it has to look for is MSVC's, so it asks that compiler and never another:
+//! answering with the default `rustc` would hand an MSVC `cl.exe` to a
+//! `windows-gnu` build.
+
+use super::cargo::invocation_dir;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::Command;
+
+/// How Cargo's configuration names the compiler.
+#[derive(Debug, PartialEq, Eq)]
+enum Configured {
+    /// Nothing names one.
+    No,
+    /// `build.rustc` names this program.
+    Program(OsString),
+    /// Something names one that mbx cannot read, such as a `--config` file or
+    /// an `include`.
+    Unresolvable,
+}
+
+/// The `host:` line of the compiler this invocation of Cargo will use, or
+/// `None` when that compiler cannot be determined.
+pub(crate) fn host_triple(
+    working_dir: &Path,
+    arguments: &[String],
+    environment: &BTreeMap<String, String>,
+) -> Option<String> {
+    let env = |name: &str| {
+        environment
+            .get(name)
+            .map(OsString::from)
+            .or_else(|| std::env::var_os(name))
+            .filter(|value| !value.is_empty())
+    };
+    let program = match env("RUSTC") {
+        Some(program) => program,
+        None => match configured_rustc(working_dir, arguments) {
+            Configured::Unresolvable => return None,
+            Configured::Program(program) => program,
+            Configured::No => "rustc".into(),
+        },
+    };
+    let toolchain = arguments
+        .first()
+        .and_then(|argument| argument.strip_prefix('+'))
+        .map(OsString::from)
+        .or_else(|| env("RUSTUP_TOOLCHAIN"));
+    let mut command = Command::new(program);
+    if let Some(toolchain) = toolchain {
+        command.env("RUSTUP_TOOLCHAIN", toolchain);
+    }
+    let output = command.arg("-vV").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    host_from_version_output(&String::from_utf8(output.stdout).ok()?)
+}
+
+fn host_from_version_output(output: &str) -> Option<String> {
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(|host| host.trim().to_owned())
+}
+
+fn configured_rustc(working_dir: &Path, arguments: &[String]) -> Configured {
+    let mut configured = None;
+    let mut remaining = mbx_cache_cargo::cargo_arguments(arguments).iter();
+    while let Some(argument) = remaining.next() {
+        let value = match argument.strip_prefix("--config=") {
+            Some(value) => value,
+            None if argument == "--config" => match remaining.next() {
+                Some(value) => value,
+                None => continue,
+            },
+            None => continue,
+        };
+        // A value with `=` is TOML; anything else is a file, which mbx does
+        // not read for this.
+        if !value.contains('=') {
+            return Configured::Unresolvable;
+        }
+        let Ok(table) = value.parse::<toml::Table>() else {
+            return Configured::Unresolvable;
+        };
+        if table.contains_key("include") {
+            return Configured::Unresolvable;
+        }
+        match table
+            .get("build")
+            .and_then(toml::Value::as_table)
+            .and_then(|build| build.get("rustc"))
+        {
+            Some(toml::Value::String(program)) if !program.trim().is_empty() => {
+                configured = Some(OsString::from(program));
+            }
+            Some(_) => return Configured::Unresolvable,
+            None => {}
+        }
+    }
+    if let Some(program) = configured {
+        return Configured::Program(program);
+    }
+    match cargo_config2::Config::load_with_cwd(invocation_dir(working_dir, arguments)) {
+        Ok(config) => match config.build.rustc {
+            Some(rustc) => Configured::Program(rustc.into()),
+            None => Configured::No,
+        },
+        Err(_) => Configured::Unresolvable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arguments(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).into()).collect()
+    }
+
+    #[test]
+    fn reads_the_host_line() {
+        let output = "rustc 1.90.0\nbinary: rustc\nhost: x86_64-pc-windows-msvc\nrelease: 1.90.0\n";
+        assert_eq!(
+            host_from_version_output(output).as_deref(),
+            Some("x86_64-pc-windows-msvc")
+        );
+        assert_eq!(host_from_version_output("rustc 1.90.0\n"), None);
+    }
+
+    #[test]
+    fn a_config_value_names_the_compiler() {
+        let directory = tempfile::tempdir().unwrap();
+        assert_eq!(
+            configured_rustc(
+                directory.path(),
+                &arguments(&["build", "--config", "build.rustc='/opt/rustc'"]),
+            ),
+            Configured::Program("/opt/rustc".into())
+        );
+        assert_eq!(
+            configured_rustc(
+                directory.path(),
+                &arguments(&["build", "--config=build.rustc=\"/opt/other\""]),
+            ),
+            Configured::Program("/opt/other".into())
+        );
+    }
+
+    #[test]
+    fn a_config_file_or_include_is_not_resolved() {
+        let directory = tempfile::tempdir().unwrap();
+        for value in ["extra.toml", "include='extra.toml'"] {
+            assert_eq!(
+                configured_rustc(directory.path(), &arguments(&["build", "--config", value])),
+                Configured::Unresolvable,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_configuration_file_names_the_compiler() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join(".cargo")).unwrap();
+        std::fs::write(
+            directory.path().join(".cargo/config.toml"),
+            "[build]\nrustc = \"/opt/from-file\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            configured_rustc(directory.path(), &arguments(&["build"])),
+            Configured::Program("/opt/from-file".into())
+        );
+    }
+
+    #[test]
+    fn an_unresolvable_compiler_is_not_replaced_by_the_default() {
+        let directory = tempfile::tempdir().unwrap();
+        let environment = BTreeMap::new();
+        assert_eq!(
+            host_triple(
+                directory.path(),
+                &arguments(&["build", "--config", "extra.toml"]),
+                &environment
+            ),
+            None
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn asks_the_compiler_cargo_will_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let rustc = directory.path().join("rustc");
+        std::fs::write(
+            &rustc,
+            "#!/bin/sh\necho \"host: x86_64-pc-windows-gnu\"\necho \"toolchain: $RUSTUP_TOOLCHAIN\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let environment = BTreeMap::from([("RUSTC".to_string(), rustc.display().to_string())]);
+        assert_eq!(
+            host_triple(directory.path(), &arguments(&["build"]), &environment).as_deref(),
+            Some("x86_64-pc-windows-gnu")
+        );
+    }
+}

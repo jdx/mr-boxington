@@ -1423,6 +1423,7 @@ dependencies = [
  "env_logger",
  "eyre",
  "filetime",
+ "find-msvc-tools",
  "flate2",
  "fslock",
  "hex",
