@@ -3324,154 +3324,181 @@ fn sim_random(state: &mut u64, low: u64, high: u64) -> u64 {
 }
 
 fn check_random_admission_forks(multi_scope: bool, two_dimensions: bool) {
-    let mut total_passes = 0;
-    let mut mixed_budget_workloads = 0;
-    for seed in 0..512_u64 {
-        let mut state = seed + 1;
-        let capacity = sim_random(&mut state, 4, 128);
-        let domain_count = if multi_scope {
-            sim_random(&mut state, 2, 4)
-        } else {
-            1
-        } as usize;
-        let domain_capacities: Vec<_> = (0..domain_count)
-            .map(|_| {
-                if multi_scope {
-                    sim_random(&mut state, 1, capacity)
-                } else {
-                    capacity
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Each seed is an independent simulation, and these four tests are the
+    // slowest in the suite in a debug build. Striding the seeds over a few
+    // threads keeps every seed while no longer leaving one core to finish them
+    // after the rest of the suite is done.
+    let total_passes = AtomicUsize::new(0);
+    let mixed_budget_workloads = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8);
+    std::thread::scope(|scope| {
+        for worker in 0..workers {
+            let total_passes = &total_passes;
+            let mixed_budget_workloads = &mixed_budget_workloads;
+            scope.spawn(move || {
+                for seed in (worker as u64..512).step_by(workers) {
+                    let mut state = seed + 1;
+                    let capacity = sim_random(&mut state, 4, 128);
+                    let domain_count = if multi_scope {
+                        sim_random(&mut state, 2, 4)
+                    } else {
+                        1
+                    } as usize;
+                    let domain_capacities: Vec<_> = (0..domain_count)
+                        .map(|_| {
+                            if multi_scope {
+                                sim_random(&mut state, 1, capacity)
+                            } else {
+                                capacity
+                            }
+                        })
+                        .collect();
+                    let mut build_domains = Vec::new();
+                    for domain in 0..domain_count {
+                        let count = if multi_scope {
+                            sim_random(&mut state, 1, 3)
+                        } else {
+                            1
+                        };
+                        build_domains.extend(std::iter::repeat_n(domain, count as usize));
+                    }
+                    let build_capacities: Vec<_> = build_domains
+                        .iter()
+                        .map(|_| {
+                            if multi_scope {
+                                sim_random(&mut state, 1, capacity)
+                            } else {
+                                capacity
+                            }
+                        })
+                        .collect();
+                    let make_request = |id, arrival, weight, duration, build: usize| {
+                        let domain = build_domains[build];
+                        sim_request(
+                            id,
+                            arrival,
+                            weight,
+                            duration,
+                            (&format!("domain-{domain}"), domain_capacities[domain]),
+                            Some((&format!("build-{build}"), build_capacities[build])),
+                        )
+                    };
+                    let mut initial = Vec::new();
+                    let mut used = 0;
+                    let mut domain_used = vec![0; domain_count];
+                    let mut build_used = vec![0; build_domains.len()];
+                    for _ in 0..capacity {
+                        if sim_random(&mut state, 0, 99) < 15 {
+                            break;
+                        }
+                        let build =
+                            sim_random(&mut state, 0, build_domains.len() as u64 - 1) as usize;
+                        let domain = build_domains[build];
+                        let free = (capacity - used)
+                            .min(domain_capacities[domain] - domain_used[domain])
+                            .min(build_capacities[build] - build_used[build]);
+                        if free != 0 {
+                            let weight = sim_random(&mut state, 1, free);
+                            let end = sim_random(&mut state, 1, 50);
+                            initial.push((end, make_request(0, 0, weight, 1, build).record));
+                            used += weight;
+                            domain_used[domain] += weight;
+                            build_used[build] += weight;
+                        }
+                    }
+                    let mut requests = Vec::new();
+                    for arrival in
+                        std::iter::repeat_n(0, sim_random(&mut state, 1, 8) as usize).chain(1..=100)
+                    {
+                        if arrival != 0 && sim_random(&mut state, 0, 99) >= 65 {
+                            continue;
+                        }
+                        let build =
+                            sim_random(&mut state, 0, build_domains.len() as u64 - 1) as usize;
+                        let limit = domain_capacities[build_domains[build]]
+                            .min(build_capacities[build])
+                            .min(if arrival == 0 { capacity } else { 3 });
+                        let weight = sim_random(&mut state, 1, limit);
+                        let duration = sim_random(&mut state, 1, 50);
+                        let mut request = make_request(
+                            requests.len() as u64 + 1,
+                            arrival,
+                            weight,
+                            duration,
+                            build,
+                        );
+                        request.record.global_capacity = Some(if multi_scope {
+                            sim_random(&mut state, weight, capacity)
+                        } else {
+                            capacity
+                        });
+                        requests.push(request);
+                    }
+                    if two_dimensions {
+                        let global_memory = capacity * 8 * MEMORY_QUANTUM + 123;
+                        let mut domain_memory_used = vec![0; domain_count];
+                        let mut used_memory = 0;
+                        for (_, record) in &mut initial {
+                            let domain = record
+                                .domain
+                                .strip_prefix("domain-")
+                                .unwrap()
+                                .parse::<usize>()
+                                .unwrap();
+                            let local_memory = domain_capacities[domain] * 8 * MEMORY_QUANTUM + 123;
+                            let free = (global_memory - used_memory)
+                                .min(local_memory - domain_memory_used[domain]);
+                            let memory = sim_random(&mut state, 1, free.max(1)).min(free);
+                            record.cpu = Some(record.weight);
+                            record.memory_bytes = Some(memory);
+                            record.mem_cap = Some(global_memory);
+                            record.domain_memory_cap = Some(local_memory);
+                            used_memory += memory;
+                            domain_memory_used[domain] += memory;
+                        }
+                        for request in &mut requests {
+                            let record = &mut request.record;
+                            let domain = record
+                                .domain
+                                .strip_prefix("domain-")
+                                .unwrap()
+                                .parse::<usize>()
+                                .unwrap();
+                            let local_memory = domain_capacities[domain] * 8 * MEMORY_QUANTUM + 123;
+                            record.cpu = Some(record.weight);
+                            record.memory_bytes =
+                                Some(sim_random(&mut state, 1, local_memory.min(global_memory)));
+                            record.mem_cap = Some(if multi_scope {
+                                sim_random(&mut state, 1, global_memory)
+                            } else {
+                                global_memory
+                            });
+                            record.domain_memory_cap = Some(local_memory);
+                        }
+                    }
+                    let budgets: std::collections::BTreeSet<_> = requests
+                        .iter()
+                        .map(|request| request.record.global_capacity)
+                        .collect();
+                    mixed_budget_workloads
+                        .fetch_add(usize::from(budgets.len() > 1), Ordering::Relaxed);
+                    let (_, passes) = simulate_admission(
+                        capacity,
+                        &initial,
+                        &requests,
+                        SimPolicy::TodayOrPass,
+                        Some(multi_scope),
+                    );
+                    total_passes.fetch_add(passes, Ordering::Relaxed);
                 }
-            })
-            .collect();
-        let mut build_domains = Vec::new();
-        for domain in 0..domain_count {
-            let count = if multi_scope {
-                sim_random(&mut state, 1, 3)
-            } else {
-                1
-            };
-            build_domains.extend(std::iter::repeat_n(domain, count as usize));
-        }
-        let build_capacities: Vec<_> = build_domains
-            .iter()
-            .map(|_| {
-                if multi_scope {
-                    sim_random(&mut state, 1, capacity)
-                } else {
-                    capacity
-                }
-            })
-            .collect();
-        let make_request = |id, arrival, weight, duration, build: usize| {
-            let domain = build_domains[build];
-            sim_request(
-                id,
-                arrival,
-                weight,
-                duration,
-                (&format!("domain-{domain}"), domain_capacities[domain]),
-                Some((&format!("build-{build}"), build_capacities[build])),
-            )
-        };
-        let mut initial = Vec::new();
-        let mut used = 0;
-        let mut domain_used = vec![0; domain_count];
-        let mut build_used = vec![0; build_domains.len()];
-        for _ in 0..capacity {
-            if sim_random(&mut state, 0, 99) < 15 {
-                break;
-            }
-            let build = sim_random(&mut state, 0, build_domains.len() as u64 - 1) as usize;
-            let domain = build_domains[build];
-            let free = (capacity - used)
-                .min(domain_capacities[domain] - domain_used[domain])
-                .min(build_capacities[build] - build_used[build]);
-            if free != 0 {
-                let weight = sim_random(&mut state, 1, free);
-                let end = sim_random(&mut state, 1, 50);
-                initial.push((end, make_request(0, 0, weight, 1, build).record));
-                used += weight;
-                domain_used[domain] += weight;
-                build_used[build] += weight;
-            }
-        }
-        let mut requests = Vec::new();
-        for arrival in std::iter::repeat_n(0, sim_random(&mut state, 1, 8) as usize).chain(1..=100)
-        {
-            if arrival != 0 && sim_random(&mut state, 0, 99) >= 65 {
-                continue;
-            }
-            let build = sim_random(&mut state, 0, build_domains.len() as u64 - 1) as usize;
-            let limit = domain_capacities[build_domains[build]]
-                .min(build_capacities[build])
-                .min(if arrival == 0 { capacity } else { 3 });
-            let weight = sim_random(&mut state, 1, limit);
-            let duration = sim_random(&mut state, 1, 50);
-            let mut request =
-                make_request(requests.len() as u64 + 1, arrival, weight, duration, build);
-            request.record.global_capacity = Some(if multi_scope {
-                sim_random(&mut state, weight, capacity)
-            } else {
-                capacity
             });
-            requests.push(request);
         }
-        if two_dimensions {
-            let global_memory = capacity * 8 * MEMORY_QUANTUM + 123;
-            let mut domain_memory_used = vec![0; domain_count];
-            let mut used_memory = 0;
-            for (_, record) in &mut initial {
-                let domain = record
-                    .domain
-                    .strip_prefix("domain-")
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap();
-                let local_memory = domain_capacities[domain] * 8 * MEMORY_QUANTUM + 123;
-                let free =
-                    (global_memory - used_memory).min(local_memory - domain_memory_used[domain]);
-                let memory = sim_random(&mut state, 1, free.max(1)).min(free);
-                record.cpu = Some(record.weight);
-                record.memory_bytes = Some(memory);
-                record.mem_cap = Some(global_memory);
-                record.domain_memory_cap = Some(local_memory);
-                used_memory += memory;
-                domain_memory_used[domain] += memory;
-            }
-            for request in &mut requests {
-                let record = &mut request.record;
-                let domain = record
-                    .domain
-                    .strip_prefix("domain-")
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap();
-                let local_memory = domain_capacities[domain] * 8 * MEMORY_QUANTUM + 123;
-                record.cpu = Some(record.weight);
-                record.memory_bytes =
-                    Some(sim_random(&mut state, 1, local_memory.min(global_memory)));
-                record.mem_cap = Some(if multi_scope {
-                    sim_random(&mut state, 1, global_memory)
-                } else {
-                    global_memory
-                });
-                record.domain_memory_cap = Some(local_memory);
-            }
-        }
-        let budgets: std::collections::BTreeSet<_> = requests
-            .iter()
-            .map(|request| request.record.global_capacity)
-            .collect();
-        mixed_budget_workloads += usize::from(budgets.len() > 1);
-        let (_, passes) = simulate_admission(
-            capacity,
-            &initial,
-            &requests,
-            SimPolicy::TodayOrPass,
-            Some(multi_scope),
-        );
-        total_passes += passes;
-    }
+    });
+    let total_passes = total_passes.into_inner();
+    let mixed_budget_workloads = mixed_budget_workloads.into_inner();
     assert!(total_passes > 0, "random workloads must exercise passing");
     if multi_scope {
         assert!(

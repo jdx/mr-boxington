@@ -54,13 +54,13 @@ run_windows = "pwsh -NoProfile -Command \"Write-Output 'PTY integration coverage
 [tasks."test:e2e"]
 description = "Run platform behavioral tests"
 depends = ["build"]
-run = "MBX_BIN=$PWD/target/mbx-bootstrap/mbx bats test"
+run = "MBX_BIN=$PWD/target/mbx-bootstrap/mbx bats --jobs 4 test"
 run_windows = "pwsh -NoProfile e2e-win/run.ps1"
 
 [tasks."test:bats"]
 description = "Run behavioral tests"
 depends = ["build"]
-run = "MBX_BIN=$PWD/target/mbx-bootstrap/mbx bats test"
+run = "MBX_BIN=$PWD/target/mbx-bootstrap/mbx bats --jobs 4 test"
 
 [tasks.format]
 depends = ["bootstrap"]
@@ -165,3 +165,5 @@ python = "3"
 # user. The benchmark workflows pin their own, because a measurement is
 # only comparable against the compiler that produced the baseline.
 usage = { version = "latest", minimum_release_age = "0s" }
+# `bats --jobs` shards test files across processes and needs GNU parallel or rush.
+rush = "0.11.1"
