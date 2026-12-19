@@ -6026,6 +6026,56 @@ fn a_request_that_would_fill_the_machine_is_offered_before_it_starts() {
 }
 
 #[test]
+fn the_room_kept_free_is_rounded_up_to_at_least_a_quarter() {
+    let dir = tempfile::tempdir().unwrap();
+    // Six cores keep two free, not one: the fifth compile is offered.
+    let pool = pool_at(dir.path(), 6, 0);
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let Admission::Local(Some(permit)) =
+            pool.admit_or_offload(&Demand::new("early", false), &mut |_| Some(()))
+        else {
+            panic!("a request that leaves two of six free must run locally");
+        };
+        held.push(permit);
+    }
+    let admission = pool.admit_or_offload(&Demand::new("fifth", false), &mut |_| Some("taken"));
+    assert!(matches!(admission, Admission::Spilled("taken")));
+}
+
+#[test]
+fn a_request_refused_for_a_full_pool_waits_like_any_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let mut held: Vec<_> = (0..8)
+        .map(|_| pool.admit(&Demand::new("busy", false)).unwrap())
+        .collect();
+    let last = held.pop().unwrap();
+    // Full: refused for that, not for the room it would leave, and offered
+    // as a waiting request. One slot is released once it has been offered.
+    // Taking it leaves none of eight free, but a request that has waited is
+    // not offered again for that: it takes the slot.
+    let (offered, seen) = std::sync::mpsc::channel();
+    let release = std::thread::spawn(move || {
+        let _ = seen.recv_timeout(Duration::from_secs(30));
+        drop(last);
+    });
+    let mut offers = 0;
+    let admission = pool.admit_or_offload(&Demand::new("waiting", false), &mut |_| {
+        offers += 1;
+        let _ = offered.send(());
+        None::<()>
+    });
+    release.join().unwrap();
+    assert!(matches!(admission, Admission::Local(Some(_))));
+    assert_eq!(
+        offers, 1,
+        "offered once while waiting, and not again on admission"
+    );
+    drop(held);
+}
+
+#[test]
 fn a_one_core_machine_starts_its_own_compile_without_offering_it() {
     let dir = tempfile::tempdir().unwrap();
     // A quarter of one core is no core, so nothing is kept free.

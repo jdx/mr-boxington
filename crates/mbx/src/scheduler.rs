@@ -3255,11 +3255,15 @@ impl Pool {
         let mut held_since: Option<Instant> = None;
         let mut spill_delay = SPILL_RETRY_INITIAL;
         let mut next_spill: Option<Instant> = None;
-        // Only the first attempt keeps room free: a request it refuses is
-        // offered elsewhere once, and then asks here like any other. A machine
-        // whose quarter is less than a core keeps nothing.
+        // Only the first attempt keeps room free: a request it refuses for
+        // that is offered elsewhere once, and one refused for any reason then
+        // asks here like any other. Rounded up, so that at least a quarter
+        // stays free; an idle machine keeps nothing (see `try_admit_inner`).
         if keep_free && spill.is_some() {
-            state.keep_free = self.effective_budget().cpu / OFFLOAD_RESERVE_DIVISOR;
+            state.keep_free = self
+                .effective_budget()
+                .cpu
+                .div_ceil(OFFLOAD_RESERVE_DIVISOR);
         }
         loop {
             // Polls can run every 2 ms. Reuse the plan until history reloads;
@@ -3307,6 +3311,9 @@ impl Pool {
                     continue;
                 }
                 Ok(None) => {
+                    // Refused like any request, perhaps queued: from now on
+                    // it is one, with the usual delay between offers.
+                    state.keep_free = 0;
                     if let Some(spill) = spill.as_mut()
                         && next_spill.is_none_or(|at| Instant::now() >= at)
                     {

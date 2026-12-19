@@ -9,9 +9,10 @@ A compilation is sent when it would otherwise wait for a
 [scheduler](/scheduling) slot here, or when starting it here would leave less
 than a quarter of this machine's cores free, and only if the server has a slot
 free at that moment. That quarter is kept for the work that always stays here:
-links and incremental compilations of your own crates. A build on a machine
-with room never uses a server, and a single build does not get faster: Cargo
-starts no more compilations than before. What changes is that compilations
+links and incremental compilations of your own crates. While a compilation
+would leave that quarter free, or nothing else is running here, it stays
+here, and a single build does not get faster: Cargo starts no more
+compilations than before. What changes is that compilations
 queued behind other builds stop waiting, and links and incremental
 compilations find room here while dependencies compile on the server.
 
