@@ -387,15 +387,22 @@ member headers are read and changed, and the file is replaced through a copy so
 the cache's copy keeps its bytes. The policy is part of the build script's key.
 A run whose rewrite fails is not cached, and neither is a run that does not
 rewrite while an archive an earlier run rewrote is still in `OUT_DIR`. mbx
-leaves a `.mbx-archive-dates` file beside `OUT_DIR` that says which it did.
+leaves a `.mbx-archive-dates` file beside `OUT_DIR` that says which it did:
+`rewritten`, `kept`, or `pending`. A script that is running, or died, leaves it
+`pending` with the names of archives an earlier run rewrote, so a failed run
+does not make those archives look untouched. A pending record is never used for
+copying. The uncached path rewrites the dates too, but publishes nothing.
 
 When a new checkout starts from another checkout's build, a finished build
 script run is copied only if that file says its archives carry the dates this
-build's policy would make, checked against the archives themselves. This counts
-a `ZERO_AR_DATE` in the environment, in a `--config` argument, or anywhere in
-the Cargo configuration files that apply. A build in a custom profile (neither
-`debug` nor `release`) copies no run that has archives, because its `PROFILE`
-cannot be told from the directory name. Copied build-script launchers on
+build's policy would make, checked against the archives themselves. A
+`ZERO_AR_DATE` in the environment counts as set. The Cargo configuration files
+that apply, and `--config` arguments, are searched as text: a mention of
+`ZERO_AR_DATE`, or an `include` key, makes the policy uncertain, and no run that
+has archives is copied then, since the text does not say whether it is a
+setting. A build in a custom profile (neither `debug` nor `release`) copies no
+run that has archives either, because its `PROFILE` cannot be told from the
+directory name. Copied build-script launchers on
 Windows also bring the donor's mbx, so they start mbx rather than running the
 script directly.
 
