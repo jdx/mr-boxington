@@ -2998,7 +2998,12 @@ fn a_native_program_uses_the_host_executable_name() {
 
     let outputs = invocation.outputs(&working_dir).unwrap();
 
-    assert_eq!(outputs.files, vec![linked.clone()]);
+    // rustc's MSVC linker always writes a PDB beside the program.
+    let mut expected = vec![linked.clone()];
+    if cfg!(target_env = "msvc") {
+        expected.push(linked.with_extension("pdb"));
+    }
+    assert_eq!(outputs.files, expected);
     assert!(outputs.is_executable(&linked));
     assert!(invocation.links_natively());
 }
@@ -3027,6 +3032,35 @@ fn a_debug_native_program_caches_its_pdb() {
             .iter()
             .any(|path| path.extension().is_some_and(|ext| ext == "exe"))
     );
+    assert!(
+        outputs
+            .files
+            .iter()
+            .any(|path| path.extension().is_some_and(|ext| ext == "pdb"))
+    );
+}
+
+/// rustc's MSVC linker passes `/DEBUG` whatever `-C debuginfo` says, so a link
+/// with debug info off still writes a PDB, and a restore has to bring it back
+/// with the program or leave another link's PDB beside it.
+#[cfg(target_env = "msvc")]
+#[test]
+fn a_native_program_without_debuginfo_caches_its_pdb() {
+    let working_dir = workspace();
+    let invocation = RustcInvocation::parse_with(
+        &args(&[
+            "--crate-name=widget",
+            "--test",
+            "--emit=dep-info,link",
+            "--out-dir=target/debug/deps",
+            "-Cdebuginfo=0",
+            "src/lib.rs",
+        ]),
+        native_links(),
+    )
+    .unwrap();
+
+    let outputs = invocation.outputs(&working_dir).unwrap();
     assert!(
         outputs
             .files
@@ -3490,26 +3524,37 @@ fn linked_proc_macro_uses_the_native_link_tier() {
     .unwrap();
 
     assert!(invocation.links_natively());
+    let mut expected = vec![
+        absolute(&[
+            "workspace",
+            "target",
+            "debug",
+            "deps",
+            &format!(
+                "{}widget{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            ),
+        ]),
+        absolute(&["workspace", "target", "debug", "deps", "libwidget.rmeta"]),
+    ];
+    // rustc's MSVC linker always writes a PDB beside the library.
+    if cfg!(target_env = "msvc") {
+        expected.push(absolute(&[
+            "workspace",
+            "target",
+            "debug",
+            "deps",
+            "widget.pdb",
+        ]));
+    }
     assert_eq!(
         invocation.outputs(&absolute(&["workspace"])).unwrap().files,
-        [
-            absolute(&[
-                "workspace",
-                "target",
-                "debug",
-                "deps",
-                &format!(
-                    "{}widget{}",
-                    std::env::consts::DLL_PREFIX,
-                    std::env::consts::DLL_SUFFIX
-                ),
-            ]),
-            absolute(&["workspace", "target", "debug", "deps", "libwidget.rmeta"]),
-        ]
-        .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>()
+        expected
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
     );
 }
 

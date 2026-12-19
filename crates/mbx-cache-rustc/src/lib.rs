@@ -657,6 +657,17 @@ impl RustcInvocation {
         if !cfg!(windows) || !self.links_natively() {
             return false;
         }
+        // rustc's MSVC linker always passes `/DEBUG`, whatever `-C debuginfo`
+        // says, so every such link writes a PDB beside the program. `/DEBUG:NONE`
+        // would say otherwise, but it is not a modeled link argument and the
+        // invocation bypasses before it gets here.
+        let msvc_target = match self.target.as_deref() {
+            Some(target) => target.contains("msvc"),
+            None => cfg!(target_env = "msvc"),
+        };
+        if msvc_target {
+            return true;
+        }
         let mut enabled = false;
         for argument in &self.arguments {
             let Argument::Plain(value) = argument else {
