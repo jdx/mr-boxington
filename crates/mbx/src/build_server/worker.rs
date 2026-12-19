@@ -97,6 +97,15 @@ pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
                 target: false,
             })
             .map(|()| toolchain),
+        // A missing sandbox refuses every target, so it is what the client
+        // hears even when this target is missing too.
+        Err(refusal) if refusal.target => match sandbox_available(&state) {
+            Ok(()) => Err(refusal),
+            Err(reason) => Err(Refusal {
+                reason,
+                target: false,
+            }),
+        },
         Err(refusal) => Err(refusal),
     };
     let toolchain = match refusal {
