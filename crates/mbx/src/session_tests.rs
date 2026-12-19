@@ -468,7 +468,72 @@ async fn idle_session_leaves_a_concurrent_digest_ledger_write_untouched() {
         .unwrap();
     let stamp = crate::digest_ledger::stamp(root).unwrap();
     session.finish().await.unwrap();
+    assert!(session.task.ledger_stamp.get().is_none());
     assert_eq!(crate::digest_ledger::stamp(root), Some(stamp));
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_first_shims_see_the_saved_ledger_before_recording() {
+    let cache = tempfile::tempdir().unwrap();
+    let session_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let session = CacheSession::start(session_dir.path(), &test_config(cache.path()))
+        .await
+        .unwrap();
+    let mut env = BTreeMap::new();
+    session
+        .begin(
+            workspace.path(),
+            &workspace.path().join("target"),
+            &["check".to_string()],
+            &mut env,
+        )
+        .await;
+    let root = Path::new(&env[INCREMENTAL_ROOT_ENV]);
+    let entry = |name: &str| {
+        let path = workspace.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        RecordedFileDigest {
+            file: FileIdentity::describe(&path, &path.metadata().unwrap()).unwrap(),
+            digest: CacheDigest::blake3_file(&path).unwrap(),
+        }
+    };
+    let scope = FileDigestScope::Content;
+    let seed = entry("first.rlib");
+    let added = entry("second.rlib");
+    crate::digest_ledger::save(root, vec![(scope, seed.clone())], None).unwrap();
+    let stamp = crate::digest_ledger::stamp(root);
+    assert!(session.task.ledger_stamp.get().is_none());
+    let clients = (0..2)
+        .map(|_| {
+            let socket = OsString::from(&session.socket);
+            let requests = [
+                AgentRequest::FindFileDigests {
+                    scope,
+                    files: vec![seed.file.clone()],
+                },
+                AgentRequest::RecordFileDigests {
+                    scope,
+                    entries: vec![added.clone()],
+                },
+            ];
+            std::thread::spawn(move || request_agent_at(&socket, &requests).unwrap())
+        })
+        .collect::<Vec<_>>();
+    for client in clients {
+        let responses = client.join().unwrap();
+        assert!(matches!(
+            responses.as_slice(),
+            [AgentResponse::FileDigests { digests }, AgentResponse::FileDigestsRecorded]
+                if digests == &[Some(seed.digest.clone())]
+        ));
+    }
+    assert_eq!(session.task.ledger_stamp.get(), Some(&stamp));
+    session.finish().await.unwrap();
+    let entries = crate::digest_ledger::load(root);
+    assert!(entries.contains(&(scope, seed)));
+    assert!(entries.contains(&(scope, added)));
 }
 
 #[tokio::test]

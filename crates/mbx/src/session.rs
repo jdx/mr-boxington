@@ -312,12 +312,6 @@ pub struct CacheSession {
     /// Active leases keep collection from deleting checkout-private state
     /// while this session's compiler processes may still be using it.
     incremental_leases: Mutex<Vec<crate::incremental::ActiveLease>>,
-    /// The checkout's private state directory once `begin` has claimed it,
-    /// where the file-digest ledger is saved when the session finishes.
-    ledger_dir: Mutex<Option<PathBuf>>,
-    /// What the ledger file looked like when this session read it, so a
-    /// session that was alone in the checkout can write without merging.
-    ledger_stamp: Arc<Mutex<Option<crate::digest_ledger::Stamp>>>,
     started: Instant,
     shutdown: Mutex<Option<oneshot::Sender<()>>>,
     server: Mutex<Option<JoinHandle<Result<()>>>>,
@@ -326,12 +320,43 @@ pub struct CacheSession {
     task: Arc<SessionTask>,
 }
 
-/// The Cargo task is loaded only if a compiler shim connects.
+#[derive(Default)]
 pub(super) struct SessionTask {
     identity: std::sync::OnceLock<String>,
     initialized: tokio::sync::OnceCell<bool>,
     /// Whether any shim connected, which is what makes a run worth committing.
     connected: std::sync::atomic::AtomicBool,
+    ledger_dir: std::sync::OnceLock<PathBuf>,
+    ledger_stamp: tokio::sync::OnceCell<Option<crate::digest_ledger::Stamp>>,
+}
+
+impl SessionTask {
+    async fn connect(&self, agent: &CacheAgent) {
+        self.connected
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let Some(root) = self.ledger_dir.get() else {
+            return;
+        };
+        // An up-to-date Cargo build never connects. Concurrent shims must all
+        // see the same seed before they can record changes to the ledger.
+        self.ledger_stamp
+            .get_or_init(|| async {
+                let root = root.clone();
+                let agent = agent.clone();
+                tokio::task::spawn_blocking(move || {
+                    let stamp = crate::digest_ledger::stamp(&root);
+                    let seeded = agent.seed_file_digests_with(|| crate::digest_ledger::load(&root));
+                    debug!("file-digest ledger seeded with {seeded} entries");
+                    stamp
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    warn!("file-digest ledger was not loaded: {error}");
+                    None
+                })
+            })
+            .await;
+    }
 }
 
 impl CacheSession {
@@ -414,11 +439,7 @@ impl CacheSession {
         if let Err(error) = crate::store::prepare_export_run_lock(&store) {
             debug!("could not prepare the export lock before starting the build: {error}");
         }
-        let task = Arc::new(SessionTask {
-            identity: std::sync::OnceLock::new(),
-            initialized: tokio::sync::OnceCell::new(),
-            connected: std::sync::atomic::AtomicBool::new(false),
-        });
+        let task = Arc::new(SessionTask::default());
         let agent = if let Some(remote) = action_remote_cache(config, &store).await? {
             CacheAgent::new_remote_with_download_limit(
                 store.clone(),
@@ -487,8 +508,6 @@ impl CacheSession {
             incremental_root: config.cache_dir.join("incremental"),
             out_dir_root: config.cache_dir.join(crate::out_dir::ROOT),
             incremental_leases: Mutex::new(Vec::new()),
-            ledger_dir: Mutex::new(None),
-            ledger_stamp: Arc::new(Mutex::new(None)),
             started: Instant::now(),
             shutdown: Mutex::new(Some(shutdown_tx)),
             server: Mutex::new(Some(server)),
@@ -590,21 +609,7 @@ impl CacheSession {
                     INCREMENTAL_ROOT_ENV.into(),
                     root.to_string_lossy().into_owned(),
                 );
-                // Seeded under the ledger's own lock on a blocking thread, so
-                // cargo's startup overlaps the read, and a shim that asks
-                // before it is done waits for the answer instead of hashing
-                // every unchanged dependency again.
-                let agent = self.agent.clone();
-                let ledger_root = root.clone();
-                let stamp = Arc::clone(&self.ledger_stamp);
-                tokio::task::spawn_blocking(move || {
-                    let seeded = agent.seed_file_digests_with(|| {
-                        *stamp.lock().unwrap() = crate::digest_ledger::stamp(&ledger_root);
-                        crate::digest_ledger::load(&ledger_root)
-                    });
-                    debug!("file-digest ledger seeded with {seeded} entries");
-                });
-                *self.ledger_dir.lock().unwrap() = Some(root);
+                let _ = self.task.ledger_dir.set(root);
             }
             Err(error) => warn!("incremental state was not recorded: {error:#}"),
         }
@@ -1021,6 +1026,7 @@ impl CacheSession {
             let _ = shutdown.send(());
         }
         let server = self.server.lock().unwrap().take();
+        let draining_server = server.is_some();
         // Held rather than raised: the shims have already been told their objects
         // were stored, so a listener that failed is no reason to abandon the
         // uploads that promise implies.
@@ -1052,11 +1058,12 @@ impl CacheSession {
         // Saved after the shims are done and before the summary, so the next
         // session in this checkout starts from everything this one hashed.
         // Best-effort like the ledger itself.
-        if let Some(ledger_dir) = self.ledger_dir.lock().unwrap().take()
+        if draining_server
+            && let Some(ledger_dir) = self.task.ledger_dir.get()
             && self.agent.has_recorded_file_digests()
         {
-            let stamp = self.ledger_stamp.lock().unwrap().take();
-            match crate::digest_ledger::save(&ledger_dir, self.agent.file_digests(), stamp) {
+            let stamp = self.task.ledger_stamp.get().copied().flatten();
+            match crate::digest_ledger::save(ledger_dir, self.agent.file_digests(), stamp) {
                 Ok(count) => debug!("file-digest ledger saved with {count} entries"),
                 Err(error) => warn!("the file-digest ledger was not saved: {error:#}"),
             }
