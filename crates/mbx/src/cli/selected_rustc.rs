@@ -109,13 +109,42 @@ fn configured_rustc(working_dir: &Path, arguments: &[String]) -> Configured {
     if let Some(program) = configured {
         return Configured::Program(program);
     }
-    match cargo_config2::Config::load_with_cwd(invocation_dir(working_dir, arguments)) {
+    let directory = invocation_dir(working_dir, arguments);
+    // `cargo-config2` does not follow `include`, and an included file can
+    // name the compiler.
+    if config_files_include_others(&directory) {
+        return Configured::Unresolvable;
+    }
+    match cargo_config2::Config::load_with_cwd(directory) {
         Ok(config) => match config.build.rustc {
             Some(rustc) => Configured::Program(rustc.into()),
             None => Configured::No,
         },
         Err(_) => Configured::Unresolvable,
     }
+}
+
+/// Whether a Cargo configuration file that applies in `directory` has an
+/// `include` key: the ones in it and above it, and the one in `CARGO_HOME`.
+fn config_files_include_others(directory: &Path) -> bool {
+    let mut files = Vec::new();
+    for ancestor in directory.ancestors() {
+        for name in ["config.toml", "config"] {
+            files.push(ancestor.join(".cargo").join(name));
+        }
+    }
+    let home = std::env::var_os("CARGO_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".cargo")));
+    for name in ["config.toml", "config"] {
+        files.extend(home.iter().map(|home| home.join(name)));
+    }
+    files.iter().any(|file| {
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(|text| text.parse::<toml::Table>().ok())
+            .is_some_and(|table| table.contains_key("include"))
+    })
 }
 
 #[cfg(test)]
@@ -165,6 +194,21 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn an_include_in_a_configuration_file_is_not_resolved() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join(".cargo")).unwrap();
+        std::fs::write(
+            directory.path().join(".cargo/config.toml"),
+            "include = \"gnu.toml\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            configured_rustc(directory.path(), &arguments(&["build"])),
+            Configured::Unresolvable
+        );
     }
 
     #[test]
