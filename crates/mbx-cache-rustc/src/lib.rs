@@ -3250,7 +3250,9 @@ impl<'a> ActionBuilder<'a> {
     /// snapshotted. Between the two it could be replaced by an archive whose
     /// `/DEFAULTLIB:` directives name libraries the key never sees. So the
     /// file is read again here: it must still start like a resource and hash
-    /// to the digest the key holds.
+    /// to the digest the key holds. A file that does not is reported as a changed
+    /// input, so the caller discards the compiler's result as it does for any
+    /// input modified while the compiler ran.
     fn check_link_resources_are_the_hashed_files(
         &self,
         inputs: &BTreeMap<String, CacheDigest>,
@@ -3259,14 +3261,14 @@ impl<'a> ActionBuilder<'a> {
             let Argument::LinkResource(path) = argument else {
                 continue;
             };
-            let unmodeled = || BypassReason::UnmodeledLinkArgument(path.display().to_string());
+            let changed = || BypassReason::InputChanged(path.clone());
             let keyed = inputs
                 .get(&self.normalize_input_path(path)?)
                 .ok_or_else(|| BypassReason::MissingRequiredInput(path.display().to_string()))?;
             let bytes =
-                std::fs::read(self.context.working_dir.join(path)).map_err(|_| unmodeled())?;
+                std::fs::read(self.context.working_dir.join(path)).map_err(|_| changed())?;
             if !bytes.starts_with(&EMPTY_RESOURCE_ENTRY) || CacheDigest::blake3(&bytes) != *keyed {
-                return Err(unmodeled());
+                return Err(changed());
             }
         }
         Ok(())
