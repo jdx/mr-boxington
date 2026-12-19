@@ -101,7 +101,7 @@ jobs:
       - name: Run build and tests
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: mise run build test
+        run: mise run test
 
   test:
     strategy:
