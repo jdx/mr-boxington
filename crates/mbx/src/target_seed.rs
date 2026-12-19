@@ -417,7 +417,9 @@ fn copy_unit(
     donor: &Donor,
     dates: DateExpectation,
 ) -> std::io::Result<()> {
-    if !dates.accepts(&unit.join("out")) {
+    // Only a finished build-script run has archives its script made; a
+    // compiled unit's `out` holds `.rlib` files, which are archives too.
+    if unit.join("run").is_dir() && !dates.accepts(&unit.join("out")) {
         return Err(std::io::Error::other(
             "its archives do not carry the member dates this build would make",
         ));

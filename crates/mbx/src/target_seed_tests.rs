@@ -1629,3 +1629,55 @@ fn zero_ar_date_counts_from_the_environment_config_and_arguments() {
     .unwrap();
     assert!(detect(&["build"]));
 }
+
+#[test]
+fn seeding_copies_a_run_with_archives_only_under_a_matching_record() {
+    let from = tempfile::tempdir().unwrap();
+    let profile = PathBuf::from("x86_64-pc-windows-msvc/debug");
+    let donor_profile = from.path().join(&profile);
+    // A compiled unit's `out` holds an `.rlib`, which is an archive too, and
+    // is not a build-script run.
+    let compiled = unit(&donor_profile, "serde", "aaaaaaaaaaaaaaaa");
+    std::fs::write(
+        compiled.join("out/libx.rlib.a"),
+        crate::ar::tests::archive(&[("1700000000", b"x")]),
+    )
+    .unwrap();
+    let run = unit(&donor_profile, "serde", "bbbbbbbbbbbbbbbb");
+    std::fs::create_dir_all(run.join("run")).unwrap();
+    std::fs::write(
+        run.join("out/foo.lib"),
+        crate::ar::tests::archive(&[("1700000000", b"x")]),
+    )
+    .unwrap();
+    let seed_into = |to: &Path| {
+        super::seed(
+            to,
+            Path::new(""),
+            std::slice::from_ref(&profile),
+            &registry(),
+            &[donor(from.path())],
+            DatePolicy::new(crate::ar::ArDeterminism::Auto, false),
+        )
+    };
+    let copied = |to: &Path, hash: &str| {
+        to.join(&profile)
+            .join("build/serde")
+            .join(hash)
+            .join("fingerprint")
+            .is_dir()
+    };
+
+    // The run has no record, so only the compiled unit comes across.
+    let first = tempfile::tempdir().unwrap();
+    assert_eq!(seed_into(first.path()).units, 1);
+    assert!(copied(first.path(), "aaaaaaaaaaaaaaaa"));
+    assert!(!copied(first.path(), "bbbbbbbbbbbbbbbb"));
+
+    // Rewritten dates under a policy that rewrites are copied.
+    let names = crate::ar::rewrite_out_dir(&run.join("out")).unwrap();
+    crate::ar::write_record(&run.join("out"), crate::ar::DateState::Rewritten, &names).unwrap();
+    let second = tempfile::tempdir().unwrap();
+    assert_eq!(seed_into(second.path()).units, 2);
+    assert!(copied(second.path(), "bbbbbbbbbbbbbbbb"));
+}
