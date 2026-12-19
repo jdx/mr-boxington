@@ -791,8 +791,9 @@ fn compile_cached(
         wrapper_argument,
     );
     // With build servers configured, a library compilation that would have to
-    // wait here is offered to them while it waits. Everything else, and
-    // everything on a machine with room, is admitted as it always was.
+    // wait here, or would leave too little of this machine for work that only
+    // runs here, is offered to them first. Everything else, and everything on
+    // a machine with room, is admitted as it always was.
     let candidate = (crate::build_server::configured()
         && !verify
         && !private_inputs
@@ -812,7 +813,7 @@ fn compile_cached(
     let mut permit = match (crate::scheduler::pool(), &candidate) {
         (_, Some(_)) if spilled.is_some() => None,
         (Some(pool), Some(candidate)) => {
-            match pool.admit_or_spill(&demand, &mut |waited| candidate.offer(waited)) {
+            match pool.admit_or_offload(&demand, &mut |waited| candidate.offer(waited)) {
                 crate::scheduler::Admission::Local(permit) => permit,
                 crate::scheduler::Admission::Spilled(accepted) => {
                     spilled = Some(accepted);

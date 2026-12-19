@@ -5986,6 +5986,135 @@ fn a_request_that_would_wait_is_offered_elsewhere_and_leaves_the_queue_when_take
 }
 
 #[test]
+fn a_request_that_would_fill_the_machine_is_offered_before_it_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    // A quarter of eight cores is kept for work that cannot go elsewhere.
+    let pool = pool_at(dir.path(), 8, 0);
+    let mut held = Vec::new();
+    let mut offers = 0;
+    // Six slots leave at least two free, and nothing is offered.
+    for _ in 0..6 {
+        let admission = pool.admit_or_offload(&Demand::new("early", false), &mut |_| {
+            offers += 1;
+            Some(())
+        });
+        let Admission::Local(Some(permit)) = admission else {
+            panic!("a request that leaves room must run locally");
+        };
+        held.push(permit);
+    }
+    assert_eq!(offers, 0);
+    // The seventh would leave one free, so it is offered first; taken, it
+    // holds nothing here and was never queued.
+    let admission = pool.admit_or_offload(&Demand::new("seventh", false), &mut |_| Some("taken"));
+    assert!(matches!(admission, Admission::Spilled("taken")));
+    // Declined, it runs here all the same, offered once and no more.
+    let admission = pool.admit_or_offload(&Demand::new("seventh", false), &mut |_| {
+        offers += 1;
+        None::<()>
+    });
+    assert!(matches!(admission, Admission::Local(Some(_))));
+    assert_eq!(offers, 1);
+    // The plain spill keeps no room: it offers only once it would wait.
+    drop(held.pop());
+    let admission = pool.admit_or_spill(&Demand::new("plain", false), &mut |_| {
+        offers += 1;
+        Some(())
+    });
+    assert!(matches!(admission, Admission::Local(Some(_))));
+    assert_eq!(offers, 1);
+}
+
+#[test]
+fn the_room_kept_free_is_rounded_up_to_at_least_a_quarter() {
+    let dir = tempfile::tempdir().unwrap();
+    // Six cores keep two free, not one: the fifth compile is offered.
+    let pool = pool_at(dir.path(), 6, 0);
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let Admission::Local(Some(permit)) =
+            pool.admit_or_offload(&Demand::new("early", false), &mut |_| Some(()))
+        else {
+            panic!("a request that leaves two of six free must run locally");
+        };
+        held.push(permit);
+    }
+    let admission = pool.admit_or_offload(&Demand::new("fifth", false), &mut |_| Some("taken"));
+    assert!(matches!(admission, Admission::Spilled("taken")));
+}
+
+#[test]
+fn a_request_refused_for_a_full_pool_waits_like_any_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 8, 0);
+    let mut held: Vec<_> = (0..8)
+        .map(|_| pool.admit(&Demand::new("busy", false)).unwrap())
+        .collect();
+    let last = std::sync::Arc::new(std::sync::Mutex::new(held.pop()));
+    // Full: refused for that, not for the room it would leave, and offered
+    // as a waiting request. The offer releases one slot before it answers.
+    // Taking that slot leaves none of eight free, but a request that has
+    // waited is not offered again for that: it takes the slot. Should it
+    // never be offered, the slot is released anyway after a while, so the
+    // test fails on the count of offers instead of waiting forever.
+    let fallback = {
+        let last = last.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            drop(last.lock().unwrap().take());
+        })
+    };
+    let mut offers = 0;
+    let admission = pool.admit_or_offload(&Demand::new("waiting", false), &mut |_| {
+        offers += 1;
+        drop(last.lock().unwrap().take());
+        None::<()>
+    });
+    assert!(matches!(admission, Admission::Local(Some(_))));
+    assert_eq!(
+        offers, 1,
+        "offered once while waiting, and not again on admission"
+    );
+    drop(held);
+    drop(fallback);
+}
+
+#[test]
+fn a_container_keeps_a_quarter_of_its_own_cores_free() {
+    let dir = tempfile::tempdir().unwrap();
+    // Four cores of a 32-core pool: three compiles leave one of the four
+    // free, so the fourth is offered though the pool has 28 to spare.
+    let mut pool = pool_at(dir.path(), 32, 0);
+    pool.pressure_domain = "container";
+    pool.domain_capacity = 4;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let Admission::Local(Some(permit)) =
+            pool.admit_or_offload(&Demand::new("early", false), &mut |_| Some(()))
+        else {
+            panic!("a request that leaves a quarter of the container free must run locally");
+        };
+        held.push(permit);
+    }
+    let admission = pool.admit_or_offload(&Demand::new("fourth", false), &mut |_| Some("taken"));
+    assert!(matches!(admission, Admission::Spilled("taken")));
+}
+
+#[test]
+fn a_one_core_machine_starts_its_own_compile_without_offering_it() {
+    let dir = tempfile::tempdir().unwrap();
+    // A quarter of one core is no core, so nothing is kept free.
+    let pool = pool_at(dir.path(), 1, 0);
+    let mut offers = 0;
+    let admission = pool.admit_or_offload(&Demand::new("only", false), &mut |_| {
+        offers += 1;
+        Some(())
+    });
+    assert!(matches!(admission, Admission::Local(Some(_))));
+    assert_eq!(offers, 0);
+}
+
+#[test]
 fn a_request_nobody_takes_waits_for_a_local_slot() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool_at(dir.path(), 1, 0);

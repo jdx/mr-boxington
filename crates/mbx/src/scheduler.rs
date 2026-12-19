@@ -278,6 +278,11 @@ const SPILL_RETRY_INITIAL: Duration = Duration::from_millis(250);
 /// Longest delay between such offers. An offer costs a round trip to another
 /// machine, so a request that keeps being declined asks less and less often.
 const SPILL_RETRY_MAX: Duration = Duration::from_secs(2);
+/// A request that another machine could take is offered there before it
+/// takes a local slot that would leave less than this share of the machine's
+/// cores free: a quarter, for compilations that cannot run elsewhere, such as
+/// links and incremental compilations.
+const OFFLOAD_RESERVE_DIVISOR: u64 = 4;
 /// How recently the stamp must have been touched to hold low priority back.
 const PRIORITY_WAIT_FRESHNESS: Duration = Duration::from_secs(2);
 /// How often one waiter refreshes that stamp, well inside its freshness.
@@ -725,6 +730,10 @@ struct AdmissionState {
     /// What the last attempt learned about when to try again; `None` when
     /// it was not the queue or a full pool that refused it.
     outlook: Option<Outlook>,
+    /// Whether an admission must leave a quarter of the budget free, or be
+    /// refused with `kept_free` set so that it can be offered elsewhere first.
+    keep_room: bool,
+    kept_free: bool,
 }
 
 impl AdmissionState {
@@ -737,6 +746,8 @@ impl AdmissionState {
             feedback: None,
             held_back_by_reservation: None,
             outlook: None,
+            keep_room: false,
+            kept_free: false,
         }
     }
 }
@@ -3163,13 +3174,37 @@ impl Pool {
     /// without a permit from this pool. The request keeps its place in the
     /// queue while `spill` is asked, which is why `spill` should answer
     /// quickly and do the work itself only after this returns.
+    // Only the build-server worker, which runs on Linux alone, calls this
+    // outside tests; clients use `admit_or_offload`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn admit_or_spill<S>(
         &self,
         demand: &Demand,
         spill: &mut dyn FnMut(Duration) -> Option<S>,
     ) -> Admission<S> {
+        self.admit_or_spill_keeping(demand, spill, false)
+    }
+
+    /// [`Self::admit_or_spill`], and offered to `spill` before it starts if a
+    /// local slot would leave too little of this machine free for work that
+    /// can only run here (see [`OFFLOAD_RESERVE_DIVISOR`]). Declined there,
+    /// it is admitted here as if it had not been offered.
+    pub(crate) fn admit_or_offload<S>(
+        &self,
+        demand: &Demand,
+        spill: &mut dyn FnMut(Duration) -> Option<S>,
+    ) -> Admission<S> {
+        self.admit_or_spill_keeping(demand, spill, true)
+    }
+
+    fn admit_or_spill_keeping<S>(
+        &self,
+        demand: &Demand,
+        spill: &mut dyn FnMut(Duration) -> Option<S>,
+        keep_free: bool,
+    ) -> Admission<S> {
         let held = std::env::var(SCHED_PERMIT_HELD_ENV).ok();
-        match self.admit_spilling(demand, held.as_deref(), Some(spill)) {
+        match self.admit_spilling(demand, held.as_deref(), Some(spill), keep_free) {
             Admission::Local(Some(mut permit)) => {
                 if self.export_permit_marker {
                     permit.held_for_build = self.build.as_ref().map(|(build, _)| build.clone());
@@ -3191,7 +3226,7 @@ impl Pool {
 
     /// `held` is the build an enclosing compiler says it holds a permit for.
     fn admit_unless_held(&self, demand: &Demand, held: Option<&str>) -> Option<Permit> {
-        match self.admit_spilling::<std::convert::Infallible>(demand, held, None) {
+        match self.admit_spilling::<std::convert::Infallible>(demand, held, None, false) {
             Admission::Local(permit) => permit,
             Admission::Spilled(never) => match never {},
         }
@@ -3202,6 +3237,7 @@ impl Pool {
         demand: &Demand,
         held: Option<&str>,
         mut spill: Option<&mut dyn FnMut(Duration) -> Option<S>>,
+        keep_free: bool,
     ) -> Admission<S> {
         if self.permit_held_by_enclosing(held) {
             debug!(
@@ -3222,6 +3258,11 @@ impl Pool {
         let mut held_since: Option<Instant> = None;
         let mut spill_delay = SPILL_RETRY_INITIAL;
         let mut next_spill: Option<Instant> = None;
+        // Only the first attempt keeps room free: a request it refuses for
+        // that is offered elsewhere once, and one refused for any reason then
+        // asks here like any other. Rounded up, so that at least a quarter
+        // stays free; an idle machine keeps nothing (see `try_admit_inner`).
+        state.keep_room = keep_free && spill.is_some();
         loop {
             // Polls can run every 2 ms. Reuse the plan until history reloads;
             // its calibration features remain paired with the cached charge.
@@ -3253,7 +3294,24 @@ impl Pool {
                     }));
                     return Admission::Local(Some(permit));
                 }
+                Ok(None) if std::mem::take(&mut state.kept_free) => {
+                    state.keep_room = false;
+                    if let Some(spill) = spill.as_mut()
+                        && let Some(spilled) = spill(started.elapsed())
+                    {
+                        // Never queued: the attempt that refused it stopped
+                        // short of the queue.
+                        return Admission::Spilled(spilled);
+                    }
+                    // Asked just now; a wait for a slot here asks again
+                    // only after the usual delay.
+                    next_spill = Some(Instant::now() + spill_delay);
+                    continue;
+                }
                 Ok(None) => {
+                    // Refused like any request, perhaps queued: from now on
+                    // it is one, with the usual delay between offers.
+                    state.keep_room = false;
                     if let Some(spill) = spill.as_mut()
                         && next_spill.is_none_or(|at| Instant::now() >= at)
                     {
@@ -4008,6 +4066,39 @@ impl Pool {
                 ));
             }
             return Ok(None);
+        }
+        // Nothing running here means nothing waits on the room kept free, so
+        // an idle machine starts the compilation itself.
+        // The room is a quarter of each budget this admission uses: the
+        // pool's and, in a container with fewer cores, the container's. It is
+        // rounded up, but never all of a budget: a one-core budget keeps
+        // nothing, even beside a permit that gave all of its cores back. A
+        // scope with nothing running keeps nothing either.
+        let short_of_room = |cpu: u64, used: u64, running: bool| {
+            let keep = cpu
+                .div_ceil(OFFLOAD_RESERVE_DIVISOR)
+                .min(cpu.saturating_sub(1));
+            running && keep > 0 && cpu.saturating_sub(used.saturating_add(resources.cpu)) < keep
+        };
+        if state.keep_room {
+            let domain = request.domain_budget().cpu;
+            let in_domain = live.iter().any(|lease| {
+                lease
+                    .domain
+                    .as_deref()
+                    .is_none_or(|id| id == request.domain)
+            });
+            if short_of_room(budget.cpu, scope_used(live.iter()).cpu, !live.is_empty())
+                || (domain < budget.cpu
+                    && short_of_room(
+                        domain,
+                        domain_used(&live, &request.domain, request.cpus_outside_affinity).cpu,
+                        in_domain,
+                    ))
+            {
+                state.kept_free = true;
+                return Ok(None);
+            }
         }
         let permit = self.grant(&leases, resources, weight, demand)?;
         if let Some(trace) = trace {

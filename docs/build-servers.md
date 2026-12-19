@@ -5,11 +5,16 @@ this one is full. It is for a machine that runs many builds at once, such as
 several agent sessions or worktrees building at the same time, with a second
 machine on the same network that has cores to spare.
 
-A compilation is sent only when it would otherwise wait for a
-[scheduler](/scheduling) slot here, and only if the server has a slot free at
-that moment. A build on a machine with room never uses a server, and a single
-build does not get faster: Cargo starts no more compilations than before. What
-changes is that compilations queued behind other builds stop waiting.
+A compilation is sent when it would otherwise wait for a
+[scheduler](/scheduling) slot here, or when starting it here would leave less
+than a quarter of the cores mbx may use here free (a container's own, when it has fewer), and only if the server has a slot
+free at that moment. That quarter is kept for the work that always stays here:
+links and incremental compilations of your own crates. While a compilation
+would leave that quarter free, or nothing else is running here, it stays
+here, and a single build does not get faster: Cargo starts no more
+compilations than before. What changes is that compilations
+queued behind other builds stop waiting, and links and incremental
+compilations find room here while dependencies compile on the server.
 
 ```toml
 # ~/.config/mbx/config.toml on the machine you build on
