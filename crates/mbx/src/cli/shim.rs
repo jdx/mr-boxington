@@ -761,11 +761,23 @@ fn prepare_explicit_cargo_environment() -> Result<()> {
     let standalone_shim = super::setup_install_dir()
         .map(|directory| directory.join(if cfg!(windows) { "cargo.exe" } else { "cargo" }))
         .filter(|shim| shim.is_file());
-    let Some(path) = std::env::var_os("PATH") else {
-        return Ok(());
+    let original = std::env::var_os("PATH");
+    let (path, proxy) = match &original {
+        Some(path) => path_without_cargo_proxies(path, standalone_shim.as_deref())?,
+        None => (OsString::new(), None),
     };
-    let (path, proxy) = path_without_cargo_proxies(&path, standalone_shim.as_deref())?;
     let Some(proxy) = proxy else {
+        // No shim to step around. When nothing on PATH is Cargo, still start
+        // rustup's instead of failing to spawn `cargo`.
+        if std::env::var_os("CARGO").is_none()
+            && !original.as_deref().is_some_and(path_has_cargo)
+            && let Some(cargo) =
+                explicit_rustup_cargo(None, standalone_shim.as_deref(), rustup_cargo().as_deref())
+        {
+            // SAFETY: CLI dispatch is single-threaded here, before the cache
+            // session or any child process has started.
+            unsafe { std::env::set_var("CARGO", cargo) };
+        }
         return Ok(());
     };
     let cargo = resolve_explicit_cargo(
@@ -827,14 +839,51 @@ fn resolve_explicit_cargo(
             return Ok(candidate.into_os_string());
         }
     }
-    if let Some(candidate) = rustup.filter(|candidate| {
-        candidate.is_file()
-            && !is_mise_command_wrapper_path(candidate)
-            && standalone_shim.is_none_or(|shim| !same_path(candidate, shim))
-    }) {
-        return Ok(candidate.as_os_str().to_owned());
+    if let Some(cargo) = explicit_rustup_cargo(Some(proxy), standalone_shim, rustup) {
+        return Ok(cargo);
     }
     missing_real_cargo(proxy, rustup)
+}
+
+fn path_has_cargo(path: &OsStr) -> bool {
+    let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+    std::env::split_paths(path).any(|directory| directory.join(name).is_file())
+}
+
+/// Rustup's Cargo for an explicit command, unless it is a shim or mise proxy.
+fn explicit_rustup_cargo(
+    proxy: Option<&Path>,
+    standalone_shim: Option<&Path>,
+    rustup: Option<&Path>,
+) -> Option<OsString> {
+    rustup
+        .filter(|candidate| {
+            candidate.is_file()
+                && !is_mise_cargo_proxy_path(candidate)
+                && [proxy, standalone_shim]
+                    .into_iter()
+                    .flatten()
+                    .all(|shim| !same_path(candidate, shim))
+        })
+        .map(|candidate| candidate.as_os_str().to_owned())
+}
+
+/// Rustup's Cargo for the running shim, unless it is that shim, sits beside
+/// it, or is a mise proxy.
+fn shim_rustup_cargo(current: &Path, rustup: Option<&Path>) -> Option<OsString> {
+    let current_dir = current.parent();
+    rustup
+        .filter(|candidate| {
+            candidate.is_file()
+                && !is_mise_cargo_proxy_path(candidate)
+                && !same_path(candidate, current)
+                && current_dir.is_none_or(|current_dir| {
+                    candidate
+                        .parent()
+                        .is_some_and(|parent| !same_path(parent, current_dir))
+                })
+        })
+        .map(|candidate| candidate.as_os_str().to_owned())
 }
 
 /// Rustup's default Cargo. A non-interactive login, such as a command over
@@ -909,8 +958,16 @@ fn resolve_real_cargo(current: &Path) -> Result<OsString> {
     if let Some(cargo) = configured_real_cargo(current, configured.as_deref()) {
         return Ok(cargo);
     }
-    let path = std::env::var_os("PATH").ok_or_else(|| eyre::eyre!("PATH is not set"))?;
-    resolve_real_cargo_from(current, None, &path, rustup_cargo().as_deref())
+    let rustup = rustup_cargo();
+    let Some(path) = std::env::var_os("PATH") else {
+        // Nothing to search: an empty PATH entry would mean the working
+        // directory, so only rustup's Cargo is a candidate.
+        return match shim_rustup_cargo(current, rustup.as_deref()) {
+            Some(cargo) => Ok(cargo),
+            None => missing_real_cargo(current, rustup.as_deref()),
+        };
+    };
+    resolve_real_cargo_from(current, None, &path, rustup.as_deref())
 }
 
 fn configured_real_cargo(current: &Path, configured: Option<&OsStr>) -> Option<OsString> {
@@ -1003,16 +1060,8 @@ fn resolve_real_cargo_from(
             return Ok(candidate.into_os_string());
         }
     }
-    if let Some(candidate) = rustup.filter(|candidate| {
-        candidate.is_file()
-            && !is_mise_cargo_proxy_path(candidate)
-            && current_dir.is_none_or(|current_dir| {
-                candidate
-                    .parent()
-                    .is_some_and(|parent| !same_path(parent, current_dir))
-            })
-    }) {
-        return Ok(candidate.as_os_str().to_owned());
+    if let Some(cargo) = shim_rustup_cargo(current, rustup) {
+        return Ok(cargo);
     }
     missing_real_cargo(current, rustup)
 }
@@ -1501,6 +1550,61 @@ mod tests {
         assert!(error.contains("set CARGO"), "{error}");
         assert!(error.contains(&shim.display().to_string()), "{error}");
         assert!(resolve_explicit_cargo(&shim, Some(&shim), None, &path, Some(&shim)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rustup_fallback_rejects_a_link_to_the_active_shim() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let shim_dir = directory.path().join("shim");
+        let rustup_dir = directory.path().join("cargo-home/bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&rustup_dir).unwrap();
+        let shim = shim_dir.join("cargo");
+        let rustup = rustup_dir.join("cargo");
+        std::fs::write(&shim, b"shim").unwrap();
+        symlink(&shim, &rustup).unwrap();
+        let path = std::env::join_paths([directory.path().join("empty")]).unwrap();
+
+        assert_eq!(shim_rustup_cargo(&shim, Some(&rustup)), None);
+        assert!(resolve_real_cargo_from(&shim, None, &path, Some(&rustup)).is_err());
+        assert_eq!(
+            explicit_rustup_cargo(Some(&shim), None, Some(&rustup)),
+            None
+        );
+    }
+
+    #[test]
+    fn rustup_fallback_rejects_a_mise_shim() {
+        let directory = tempfile::tempdir().unwrap();
+        let shims = directory.path().join("mise/shims");
+        std::fs::create_dir_all(&shims).unwrap();
+        let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+        let mise_shim = shims.join(name);
+        std::fs::write(&mise_shim, b"mise").unwrap();
+        let shim = directory.path().join("shim").join(name);
+
+        assert_eq!(explicit_rustup_cargo(None, None, Some(&mise_shim)), None);
+        assert_eq!(shim_rustup_cargo(&shim, Some(&mise_shim)), None);
+    }
+
+    #[test]
+    fn path_has_cargo_finds_only_an_existing_cargo() {
+        let directory = tempfile::tempdir().unwrap();
+        let empty = directory.path().join("empty");
+        let tools = directory.path().join("tools");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+        assert!(!path_has_cargo(
+            &std::env::join_paths([&empty, &tools]).unwrap()
+        ));
+        std::fs::write(tools.join(name), b"real").unwrap();
+        assert!(path_has_cargo(
+            &std::env::join_paths([&empty, &tools]).unwrap()
+        ));
     }
 
     #[test]
