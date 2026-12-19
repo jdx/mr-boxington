@@ -697,12 +697,16 @@ pub(crate) fn run_real() -> ExitCode {
     command.args(session::build_script_arguments());
     command.env_remove(session::BUILD_SCRIPT_SHIM_PATH_ENV);
     apply_ar_determinism(&mut command);
-    let earlier_rewritten = begin_archive_dates();
+    // Only where an mbx session supplies the policy: plain Cargo does not load
+    // a saved `ar_determinism`, and must not rewrite under the default.
+    let in_session = std::env::var_os(session::AR_DETERMINISM_ENV).is_some();
+    let earlier_rewritten = in_session && begin_archive_dates();
     match command.status() {
         Ok(status) => {
             // Nothing is published here, but the archives the script made
             // still get the dates the cache would give them.
-            if status.success()
+            if in_session
+                && status.success()
                 && let Some(out_dir) = std::env::var_os("OUT_DIR")
             {
                 settle_archive_dates(Path::new(&out_dir), earlier_rewritten);
