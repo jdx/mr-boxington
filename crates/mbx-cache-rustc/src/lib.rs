@@ -1924,6 +1924,21 @@ impl<'a> Parser<'a> {
             // These change what rustc encodes into the rmeta: the MIR of
             // every item, or the optimized MIR. Keep the exact spelling in
             // the key; reject values rustc would not accept.
+            // Selects the trait solver. The exact spelling stays in the key,
+            // so `no` (the default solver, which a workspace sets to opt out
+            // of a global `-Znext-solver` in its config) never shares an
+            // entry with `globally`.
+            if let Some(mode) = option.strip_prefix("next-solver") {
+                if matches!(mode, "" | "=no" | "=coherence" | "=globally") {
+                    self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                    return Ok(());
+                }
+                return Err(if mode == "=" {
+                    BypassReason::MissingValue("-Znext-solver".into())
+                } else {
+                    BypassReason::UnknownFlag(format!("-Z{option}"))
+                });
+            }
             if option == "always-encode-mir" {
                 self.parsed.push(Argument::Plain(format!("-Z{option}")));
                 return Ok(());

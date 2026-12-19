@@ -2292,6 +2292,17 @@ fn models_parallel_frontend_options_in_the_action_key() {
         RustcInvocation::parse(&args(&["-Zuse-sync-unwind=true", "src/lib.rs"])),
         Err(BypassReason::UnknownFlag("-Zuse-sync-unwind=true".into()))
     );
+
+    let old_solver = invocation(&["-Znext-solver=no"]);
+    assert_eq!(old_solver, invocation(&["-Z", "next-solver=no"]));
+    assert_ne!(
+        key(old_solver),
+        key(invocation(&["-Znext-solver=globally"]))
+    );
+    assert_eq!(
+        RustcInvocation::parse(&args(&["-Znext-solver=maybe", "src/lib.rs"])),
+        Err(BypassReason::UnknownFlag("-Znext-solver=maybe".into()))
+    );
 }
 
 #[test]
