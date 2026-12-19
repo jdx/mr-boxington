@@ -583,6 +583,9 @@ fn workspace_marker(workspace_root: &Path) -> String {
 /// give such a checkout an identity no earlier state of its lockfile can
 /// match, so it could never inherit their predictions.
 fn lockfile_marker(lock: &[u8]) -> String {
+    if !lock.contains(&b'\r') {
+        return CacheDigest::blake3(lock).hash;
+    }
     let mut normalized = Vec::with_capacity(lock.len());
     let mut bytes = lock.iter().copied().peekable();
     while let Some(byte) = bytes.next() {
