@@ -1482,6 +1482,80 @@ fn msvc_processor_and_floating_point_flags_are_admitted() {
 }
 
 #[test]
+fn a_definition_that_can_expand_the_compile_time_bypasses() {
+    for definition in [
+        "BUILT=__DATE__",
+        "STAMP=__TIME__",
+        "WHEN=__TIMESTAMP__",
+        "JOIN(a,b)=a##b",
+        "JOIN(a,b)=a%:%:b",
+    ] {
+        let attached = format!("-D{definition}");
+        let gcc = argv(&[&attached, "-c", "-o", "out.o", "a.c"]);
+        assert!(
+            matches!(
+                CcInvocation::parse(&gcc),
+                Err(CcBypassReason::EmbeddedTimestampMacro(_))
+            ),
+            "-D{definition} should bypass"
+        );
+        let split = argv(&["-D", definition, "-c", "-o", "out.o", "a.c"]);
+        assert!(CcInvocation::parse(&split).is_err(), "-D {definition}");
+        let attached = format!("/D{definition}");
+        let msvc = argv(&[&attached, "/Foout.obj", "/c", "a.c"]);
+        assert!(
+            matches!(
+                CcInvocation::parse_msvc(&msvc),
+                Err(CcBypassReason::EmbeddedTimestampMacro(_))
+            ),
+            "/D{definition} should bypass"
+        );
+        let split = argv(&["/D", definition, "/Foout.obj", "/c", "a.c"]);
+        assert!(CcInvocation::parse_msvc(&split).is_err(), "/D {definition}");
+    }
+}
+
+/// mbx appends these flags itself, before the command line is parsed for the
+/// key, so the parser has to admit them or every compilation would bypass.
+#[test]
+fn msvc_deterministic_mode_flags_are_admitted() {
+    let arguments = argv(&[
+        "/Brepro",
+        "/pathmap:C:\\w\\out=${target}",
+        "/experimental:deterministic",
+        "/wd5048",
+        "/Foout.obj",
+        "/c",
+        "a.c",
+    ]);
+    CcInvocation::parse_msvc(&arguments).expect("deterministic mode is admitted");
+}
+
+/// The bypass message names the macro and never carries its value, whichever
+/// separator the compiler accepts between them.
+#[test]
+fn a_refused_definition_reports_its_name_and_not_its_value() {
+    for definition in [
+        "BUILT=secret__DATE__",
+        "BUILT#secret__DATE__",
+        "BUILT(a)=secret##a",
+    ] {
+        let msvc = argv(&["/D", definition, "/Foout.obj", "/c", "a.c"]);
+        let message = CcInvocation::parse_msvc(&msvc).unwrap_err().to_string();
+        assert!(message.contains("BUILT"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+    }
+}
+
+#[test]
+fn ordinary_definitions_are_still_admitted() {
+    let gcc = argv(&["-DFEATURE=1", "-UOTHER", "-c", "-o", "out.o", "a.c"]);
+    CcInvocation::parse(&gcc).expect("plain definitions are admitted");
+    let msvc = argv(&["/DFEATURE=1", "/UOTHER", "/Foout.obj", "/c", "a.c"]);
+    CcInvocation::parse_msvc(&msvc).expect("plain definitions are admitted");
+}
+
+#[test]
 fn msvc_unmodeled_outputs_and_dependency_flags_bypass() {
     for flag in [
         "/showIncludes",

@@ -53,6 +53,11 @@ struct Invocation<'a> {
 
 #[derive(Debug, Serialize)]
 struct Action<'a> {
+    /// `brepro` for a script whose archives mbx rewrites to the member date
+    /// `lib /Brepro` writes, which the script's own output does not show.
+    /// Absent from every other key, which stays as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_dates: Option<&'static str>,
     /// The `ZERO_AR_DATE` the script will read, so a change of archive policy
     /// is a different entry instead of a stale restore. See [`crate::ar`].
     archive_timestamps: Option<&'a str>,
@@ -502,7 +507,7 @@ fn install_embedded_launcher(mbx: &Path, executable: &Path) -> std::io::Result<(
 /// Pin `mbx` at `destination` by hard link, which Windows does not scan
 /// again, or by a copy when the two are on different volumes.
 #[cfg(mbx_build_script_launcher)]
-fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {
     let parent = destination
         .parent()
         .ok_or_else(|| std::io::Error::other("pinned shim has no parent directory"))?;
@@ -555,6 +560,138 @@ fn archive_timestamp_key() -> Option<String> {
     crate::ar::effective_zero_ar_date(ar_mode(), ar_profile().as_deref(), inherited.as_deref())
 }
 
+fn target_env() -> Option<String> {
+    std::env::var("CARGO_CFG_TARGET_ENV").ok()
+}
+
+/// Whether mbx rewrites the member dates of this script's archives.
+fn rewrites_archive_dates() -> bool {
+    crate::ar::rewrites_dates(
+        ar_mode(),
+        ar_profile().as_deref(),
+        std::env::var_os(crate::ar::ZERO_AR_DATE).is_some(),
+        target_env().as_deref(),
+    )
+}
+
+/// Before a script runs: whether an archive an earlier run rewrote is in its
+/// `OUT_DIR`, and the record of that run is cleared.
+fn begin_archive_dates() -> bool {
+    let Some(out_dir) = std::env::var_os("OUT_DIR") else {
+        return false;
+    };
+    if !crate::ar::is_msvc_target(target_env().as_deref()) {
+        return false;
+    }
+    let earlier = crate::ar::has_rewritten_archive(Path::new(&out_dir));
+    if crate::ar::mark_pending(Path::new(&out_dir)).is_err() {
+        // A record that names rewritten archives is history to keep, as it
+        // stands; any other would only vouch for a run that is starting.
+        let keeps_history = matches!(
+            crate::ar::read_record(Path::new(&out_dir)),
+            Some((
+                crate::ar::DateState::Rewritten | crate::ar::DateState::Pending,
+                _
+            ))
+        );
+        if !keeps_history {
+            crate::ar::remove_record(Path::new(&out_dir));
+        } else {
+            // The record could not be marked, so it still stands while the
+            // script runs. Nothing from this run is published, and seeding
+            // checks a `rewritten` record against the archives themselves.
+            return true;
+        }
+    }
+    earlier
+}
+
+/// Bring `out_dir`'s archives and the record beside it in line with the
+/// policy after a script ran. Returns whether the run may be published.
+fn settle_archive_dates(out_dir: &Path, earlier_rewritten: bool) -> bool {
+    if !crate::ar::is_msvc_target(target_env().as_deref()) {
+        return true;
+    }
+    if rewrites_archive_dates() {
+        return match crate::ar::rewrite_out_dir(out_dir) {
+            Ok(archives) => {
+                if let Err(error) =
+                    crate::ar::write_record(out_dir, crate::ar::DateState::Rewritten, &archives)
+                {
+                    // Seeding trusts only a record, so none is safe.
+                    crate::ar::remove_record(out_dir);
+                    log::debug!("archive-date record was not written: {error}");
+                }
+                true
+            }
+            Err(error) => {
+                // Some archives may already be rewritten: the record stays
+                // pending, naming every archive it knew and every one found,
+                // so a later run knows. If they cannot be listed, the record
+                // as `begin_archive_dates` left it is not overwritten.
+                if let Ok(found) = crate::ar::archives_in(out_dir) {
+                    let mut names: std::collections::BTreeSet<String> = found
+                        .iter()
+                        .map(|archive| crate::ar::relative_name(out_dir, archive))
+                        .collect();
+                    if let Some((_, earlier)) = crate::ar::read_record(out_dir) {
+                        names.extend(earlier);
+                    }
+                    let names: Vec<String> = names.into_iter().collect();
+                    let _ = crate::ar::write_record(out_dir, crate::ar::DateState::Pending, &names);
+                }
+                session::report_shim_warning(&format!(
+                    "archive member dates were not rewritten, so the build-script result is not cached: {error}"
+                ));
+                record_bypass("build-script-archive-dates");
+                false
+            }
+        };
+    }
+    // An earlier run's rewritten archive that this run left alone would be
+    // published under a key that says nothing was rewritten.
+    if earlier_rewritten {
+        // The record is kept, so the next run knows the same until the
+        // script replaces those archives.
+        if let Ok(archives) = crate::ar::archives_in(out_dir) {
+            let names: Vec<String> = archives
+                .iter()
+                .map(|archive| crate::ar::relative_name(out_dir, archive))
+                .collect();
+            let _ = crate::ar::write_record(out_dir, crate::ar::DateState::Rewritten, &names);
+        }
+        record_bypass("build-script-archive-dates");
+        return false;
+    }
+    if let Err(error) = crate::ar::write_record(out_dir, crate::ar::DateState::Kept, &[]) {
+        crate::ar::remove_record(out_dir);
+        log::debug!("archive-date record was not written: {error}");
+    }
+    true
+}
+
+/// Record what a restored result's archives carry, which its key decided.
+fn record_restored_archive_dates(out_dir: &Path) {
+    if !crate::ar::is_msvc_target(target_env().as_deref()) {
+        return;
+    }
+    let result = if rewrites_archive_dates() {
+        crate::ar::archives_in(out_dir).and_then(|archives| {
+            let names: Vec<String> = archives
+                .iter()
+                .map(|archive| crate::ar::relative_name(out_dir, archive))
+                .collect();
+            crate::ar::write_record(out_dir, crate::ar::DateState::Rewritten, &names)
+        })
+    } else {
+        crate::ar::write_record(out_dir, crate::ar::DateState::Kept, &[])
+    };
+    if let Err(error) = result {
+        crate::ar::remove_record(out_dir);
+        log::debug!("archive-date record was not written: {error}");
+    }
+}
+
 /// Time this build-script run as its own unit, until the returned guard drops.
 ///
 /// Held by the shim around both the cached run and the uncached fallback, so
@@ -582,8 +719,22 @@ pub(crate) fn run_real() -> ExitCode {
     command.args(session::build_script_arguments());
     command.env_remove(session::BUILD_SCRIPT_SHIM_PATH_ENV);
     apply_ar_determinism(&mut command);
+    // Only where an mbx session supplies the policy: plain Cargo does not load
+    // a saved `ar_determinism`, and must not rewrite under the default.
+    let in_session = std::env::var_os(session::AR_DETERMINISM_ENV).is_some();
+    let earlier_rewritten = in_session && begin_archive_dates();
     match command.status() {
-        Ok(status) => crate::materialize::exit_code(status),
+        Ok(status) => {
+            // Nothing is published here, but the archives the script made
+            // still get the dates the cache would give them.
+            if in_session
+                && status.success()
+                && let Some(out_dir) = std::env::var_os("OUT_DIR")
+            {
+                settle_archive_dates(Path::new(&out_dir), earlier_rewritten);
+            }
+            crate::materialize::exit_code(status)
+        }
         Err(error) => {
             eprintln!("mbx[error]: failed to execute the build script: {error}");
             ExitCode::FAILURE
@@ -622,6 +773,9 @@ pub(crate) fn run() -> Result<ExitCode> {
         // script republishes it, where bypassing would leave it broken.
         match restore(&action, &action_bytes, &prediction) {
             Ok(Some(restored)) => {
+                if let Some(out_dir) = std::env::var_os("OUT_DIR") {
+                    record_restored_archive_dates(Path::new(&out_dir));
+                }
                 record_action_hit(&action, restored.stats, &stats_label());
                 replay_bytes(&restored.stdout, &restored.stderr)?;
                 // A grouped export follows this run's receipt rather than the
@@ -651,6 +805,9 @@ pub(crate) fn run() -> Result<ExitCode> {
         let _ = session::request_agent(&requests);
     }
 
+    // Whatever the last run recorded no longer holds once this one starts: a
+    // script that dies half way must not leave a record that vouches for it.
+    let earlier_rewritten = begin_archive_dates();
     let mut command = Command::new(&real);
     command.args(session::build_script_arguments());
     command.env_remove(session::BUILD_SCRIPT_SHIM_PATH_ENV);
@@ -670,7 +827,12 @@ pub(crate) fn run() -> Result<ExitCode> {
         return Ok(crate::materialize::exit_code(output.status));
     }
 
+    let publishable = std::env::var_os("OUT_DIR")
+        .is_none_or(|out_dir| settle_archive_dates(Path::new(&out_dir), earlier_rewritten));
     let caching = (|| -> Result<()> {
+        if !publishable {
+            return Ok(());
+        }
         let CheckoutHead::Read(commit) = &head else {
             record_bypass("build-script-unreadable-head");
             return Ok(());
@@ -1209,6 +1371,7 @@ fn build_action(
         .unwrap_or_default();
     let archive_timestamps = archive_timestamp_key();
     let bytes = canonical_json(&Action {
+        archive_dates: rewrites_archive_dates().then_some("brepro"),
         archive_timestamps: archive_timestamps.as_deref(),
         binary_action,
         cargo_environment: &cargo_environment,
@@ -1242,12 +1405,19 @@ pub(crate) struct CompilationInputs {
     mappings: Vec<PathMapping>,
     implicit_package: bool,
     compiler_directories: Vec<PathBuf>,
+    /// The compilation can run no proc macro, so a watched git file keys by
+    /// its declared path alone. See [`cannot_run_proc_macro`].
+    skip_git_metadata: bool,
 }
 
 impl CompilationInputs {
     /// Read only this package's declarations, ignoring an inherited OUT_DIR
     /// when a nested Cargo invocation compiles a package without a build script.
-    pub(crate) fn for_package(out_dir: &Path, manifest_dir: &Path) -> Result<Option<Self>> {
+    pub(crate) fn for_package(
+        out_dir: &Path,
+        manifest_dir: &Path,
+        skip_git_metadata: bool,
+    ) -> Result<Option<Self>> {
         // Nested Cargo commands can inherit their caller's OUT_DIR. Cargo
         // replaces it for a package with a build script, but leaves it alone
         // for packages without one; those must not read the caller's inputs.
@@ -1263,15 +1433,24 @@ impl CompilationInputs {
             Some(_) => bail!("unsupported Cargo build-script declaration"),
         };
         if has_script {
-            Self::read(out_dir, manifest_dir).map(Some)
+            Self::read(out_dir, manifest_dir, skip_git_metadata).map(Some)
         } else {
             Ok(None)
         }
     }
 
     /// Capture Cargo's declarations using the session's shared content ledger.
-    pub(crate) fn read(out_dir: &Path, manifest_dir: &Path) -> Result<Self> {
-        Self::read_with_cache(out_dir, manifest_dir, session::file_digest_cache())
+    pub(crate) fn read(
+        out_dir: &Path,
+        manifest_dir: &Path,
+        skip_git_metadata: bool,
+    ) -> Result<Self> {
+        Self::read_with_cache(
+            out_dir,
+            manifest_dir,
+            session::file_digest_cache(),
+            skip_git_metadata,
+        )
     }
 
     /// Capture a compilation key with an explicit ledger, including all file
@@ -1280,6 +1459,7 @@ impl CompilationInputs {
         out_dir: &Path,
         manifest_dir: &Path,
         digests: &dyn FileDigestCache,
+        skip_git_metadata: bool,
     ) -> Result<Self> {
         let unit = out_dir
             .parent()
@@ -1314,6 +1494,7 @@ impl CompilationInputs {
             .flatten()
             .map(std::fs::canonicalize)
             .collect::<std::io::Result<_>>()?,
+            skip_git_metadata,
         };
         (inputs.input.digest, inputs.implicit_package) = inputs.digest(digests)?;
         Ok(inputs)
@@ -1340,6 +1521,15 @@ impl CompilationInputs {
         };
         let mut inputs = BTreeMap::new();
         let mut environment = BTreeMap::new();
+        // Declared git paths keyed by name alone. Never inside a package that
+        // itself lives in git metadata, where every path would qualify.
+        let mut path_only = BTreeMap::new();
+        // The package's own location is checked as spelled and as resolved,
+        // since Cargo keeps an alias to it in `CARGO_MANIFEST_DIR`. A location
+        // that cannot be resolved keeps every content in the key.
+        let may_skip = self.skip_git_metadata
+            && !is_git_metadata(&self.manifest_dir)
+            && std::fs::canonicalize(&self.manifest_dir).is_ok_and(|real| !is_git_metadata(&real));
         for line in stdout.lines() {
             let Some(directive) = line
                 .strip_prefix("cargo::")
@@ -1360,7 +1550,22 @@ impl CompilationInputs {
                     &self.compiler_directories,
                     0,
                 )?;
-                inputs.insert(normalize_environment_value(path, &self.mappings), tree);
+                let name = normalize_environment_value(path, &self.mappings);
+                // A symlink below the path can reach an ordinary file outside git
+                // metadata, which stays in the key by contents.
+                if may_skip
+                    && !tree.holds_symlink()
+                    && resolves_to_git_metadata(&self.manifest_dir.join(path))
+                {
+                    // Cargo reruns a script on every build for a path through
+                    // a file, so that case keeps failing as it always did.
+                    if tree.blocked_by_file() {
+                        bail!("build-script input runs through a file: {path}");
+                    }
+                    path_only.insert(name, tree.shape());
+                } else {
+                    inputs.insert(name, tree);
+                }
             } else if let Some(name) = directive.strip_prefix("rerun-if-env-changed=")
                 && !name.is_empty()
             {
@@ -1387,7 +1592,9 @@ impl CompilationInputs {
                 environment.insert(name, value);
             }
         }
-        let implicit_package = inputs.is_empty() && environment.is_empty();
+        // A script that declares only skipped git paths still declared
+        // something, so it is not the implicit package case.
+        let implicit_package = inputs.is_empty() && environment.is_empty() && path_only.is_empty();
         if implicit_package {
             inputs.insert(
                 "${build_script_manifest_dir}".into(),
@@ -1415,10 +1622,14 @@ impl CompilationInputs {
             .into_iter()
             .map(|(path, tree)| Ok((path, tree.state(&mut |path| Ok(files[path].clone()))?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
-        Ok((
-            CacheDigest::blake3(&canonical_json(&(inputs, environment))?),
-            implicit_package,
-        ))
+        // Without skipped paths the key is the original pair, so cache entries
+        // made before this rule stay valid.
+        let digest = if path_only.is_empty() {
+            CacheDigest::blake3(&canonical_json(&(inputs, environment))?)
+        } else {
+            CacheDigest::blake3(&canonical_json(&(inputs, environment, path_only))?)
+        };
+        Ok((digest, implicit_package))
     }
 
     /// Check the current bytes independently of any cached discovery digests.
@@ -1565,6 +1776,26 @@ impl InputTree {
             "declared build-script input is not a file or directory: {}",
             path.display()
         )
+    }
+
+    /// Whether any entry in the tree is a symlink.
+    fn holds_symlink(&self) -> bool {
+        match self {
+            Self::Symlink { .. } => true,
+            Self::Directory(children) => children.values().any(Self::holds_symlink),
+            Self::Missing | Self::BlockedByFile | Self::File(_) => false,
+        }
+    }
+
+    /// What kind of thing the root is, for a key that leaves out contents.
+    fn shape(&self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::BlockedByFile => "blocked",
+            Self::File(_) => "file",
+            Self::Directory(_) => "directory",
+            Self::Symlink { referent, .. } => referent.shape(),
+        }
     }
 
     /// Whether the watched root is absent, including a dangling symlink.
@@ -1738,6 +1969,100 @@ fn is_git_metadata(path: &Path) -> bool {
                 && directory.join("objects").is_dir()
                 && directory.join("refs").is_dir()
         })
+}
+
+/// Whether a declared path lies inside a `.git` entry by its spelling and by
+/// where it actually resolves, deliberately narrower than [`is_git_metadata`],
+/// whose bare-repository shape also matches ordinary fixture directories, so `.git/../data.txt` or a symlink out of a `.git`
+/// directory keeps its contents in the key. A path that cannot be resolved
+/// is not skipped.
+fn resolves_to_git_metadata(path: &Path) -> bool {
+    let has_dot_git = |path: &Path| {
+        path.components()
+            .any(|component| component.as_os_str() == ".git")
+    };
+    has_dot_git(path)
+        && std::fs::canonicalize(path).is_ok_and(|real| has_dot_git(&real))
+        && !symlink_from_dot_git(path)
+}
+
+/// Whether the `.git` component or any component below it is a symlink, so a
+/// link in the middle of a watched path cannot lead out of git metadata.
+fn symlink_from_dot_git(path: &Path) -> bool {
+    let mut prefix = PathBuf::new();
+    let mut inside = false;
+    for component in path.components() {
+        prefix.push(component);
+        inside = inside || component.as_os_str() == ".git";
+        if inside && std::fs::symlink_metadata(&prefix).is_ok_and(|metadata| metadata.is_symlink())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a rustc invocation can run no proc macro, so nothing it executes
+/// can read a watched git file that dep-info does not record.
+///
+/// All of these must hold: no `--extern` at all (an ordinary rlib can
+/// re-export a proc macro); no `-L` path rustc loads crates from, so only
+/// `dependency=`, `native=` and `framework=` (a plain, `all=` or `crate=` path
+/// lets `extern crate` find a proc macro); and an explicit crate type list of
+/// only `lib` and `rlib`, since a linked output can name a watched file in a
+/// link argument; and no `--sysroot`, whose libraries can include a proc
+/// macro. Anything this cannot read with certainty counts as capable.
+pub(crate) fn cannot_run_proc_macro(arguments: &[OsString]) -> bool {
+    let mut crate_types = 0;
+    let mut index = 0;
+    while index < arguments.len() {
+        let Some(argument) = arguments[index].to_str() else {
+            return false;
+        };
+        index += 1;
+        let mut value = |inline: Option<&str>| -> Option<String> {
+            match inline {
+                Some(value) => Some(value.to_owned()),
+                None => {
+                    let next = arguments.get(index)?.to_str()?.to_owned();
+                    index += 1;
+                    Some(next)
+                }
+            }
+        };
+        if argument == "--extern" || argument.starts_with("--extern=") {
+            return false;
+        } else if argument == "--sysroot" || argument.starts_with("--sysroot=") {
+            // A custom sysroot can hold a proc macro rustc loads by name.
+            return false;
+        } else if argument.starts_with('@') {
+            // An argument file that was not expanded may hold anything.
+            return false;
+        } else if argument.starts_with("-L") {
+            let inline = (argument.len() > 2).then(|| &argument[2..]);
+            let Some(search) = value(inline) else {
+                return false;
+            };
+            let allowed = search
+                .split_once('=')
+                .is_some_and(|(kind, _)| matches!(kind, "dependency" | "native" | "framework"));
+            if !allowed {
+                return false;
+            }
+        } else if argument == "--crate-type" || argument.starts_with("--crate-type=") {
+            let inline = argument.strip_prefix("--crate-type=");
+            let Some(types) = value(inline) else {
+                return false;
+            };
+            for kind in types.split(',') {
+                if !matches!(kind, "lib" | "rlib") {
+                    return false;
+                }
+                crate_types += 1;
+            }
+        }
+    }
+    crate_types > 0
 }
 
 /// Whether the nearest existing ancestor of a missing path is not a directory.
@@ -3001,7 +3326,7 @@ mod tests {
             )
             .unwrap();
             assert!(
-                CompilationInputs::for_package(&out_dir, package.path())
+                CompilationInputs::for_package(&out_dir, package.path(), false)
                     .unwrap()
                     .is_none()
             );
@@ -3011,7 +3336,7 @@ mod tests {
             "[package]\nname = \"fixture\"\nbuild = \"builder/main.rs\"\n",
         )
         .unwrap();
-        assert!(CompilationInputs::for_package(&out_dir, package.path()).is_err());
+        assert!(CompilationInputs::for_package(&out_dir, package.path(), false).is_err());
     }
 
     #[test]
@@ -3023,7 +3348,7 @@ mod tests {
             std::fs::create_dir_all(&out_dir).unwrap();
             std::fs::create_dir_all(output.parent().unwrap()).unwrap();
             std::fs::write(&output, "cargo::rerun-if-changed=data\n").unwrap();
-            let snapshot = || CompilationInputs::read(&out_dir, package.path()).unwrap();
+            let snapshot = || CompilationInputs::read(&out_dir, package.path(), false).unwrap();
             let missing = snapshot();
             missing.verify().unwrap();
             std::fs::create_dir(package.path().join("data")).unwrap();
@@ -3053,11 +3378,11 @@ mod tests {
             .unwrap();
             assert_eq!(populated.input.digest, snapshot().input.digest);
             std::fs::write(&output, "cargo::rerun-if-changed=\n").unwrap();
-            assert!(CompilationInputs::read(&out_dir, package.path()).is_err());
+            assert!(CompilationInputs::read(&out_dir, package.path(), false).is_err());
             std::fs::remove_file(&output).unwrap();
             // A script probing `$RUSTC` runs before Cargo records its output,
             // which is an expected bypass rather than a failed read.
-            let error = CompilationInputs::read(&out_dir, package.path())
+            let error = CompilationInputs::read(&out_dir, package.path(), false)
                 .err()
                 .unwrap();
             assert_eq!(
@@ -3130,7 +3455,7 @@ mod tests {
             "cargo::rerun-if-changed=.git/HEAD\n",
         )
         .unwrap();
-        let error = CompilationInputs::read(&out_dir, package.path())
+        let error = CompilationInputs::read(&out_dir, package.path(), false)
             .err()
             .unwrap();
         assert!(
@@ -3151,7 +3476,7 @@ mod tests {
         std::fs::write(package.path().join(".git"), "gitdir: elsewhere\n").unwrap();
         std::os::unix::fs::symlink(".git/HEAD", package.path().join("head")).unwrap();
         std::fs::write(out_dir.parent().unwrap().join("output"), "").unwrap();
-        let error = CompilationInputs::read(&out_dir, package.path())
+        let error = CompilationInputs::read(&out_dir, package.path(), false)
             .err()
             .unwrap();
         assert!(
@@ -3203,7 +3528,7 @@ mod tests {
         // A directory where the record belongs is a read failure, not a
         // record Cargo has yet to write.
         std::fs::create_dir(out_dir.parent().unwrap().join("output")).unwrap();
-        let error = CompilationInputs::read(&out_dir, package.path())
+        let error = CompilationInputs::read(&out_dir, package.path(), false)
             .err()
             .unwrap();
         assert!(
@@ -3252,7 +3577,7 @@ mod tests {
         }
         let package = tempfile::tempdir().unwrap();
         let out_dir = declare_out_dir_dependency(package.path());
-        let inputs = CompilationInputs::read(&out_dir, package.path()).unwrap();
+        let inputs = CompilationInputs::read(&out_dir, package.path(), false).unwrap();
         // The shim moves OUT_DIR to a stable copy after the key is taken.
         unsafe { std::env::set_var("OUT_DIR", package.path().join("stable")) };
         inputs.verify().unwrap();
@@ -3263,7 +3588,7 @@ mod tests {
         let digests = [(); 2].map(|()| {
             let package = tempfile::tempdir().unwrap();
             let out_dir = declare_out_dir_dependency(package.path());
-            CompilationInputs::read(&out_dir, package.path())
+            CompilationInputs::read(&out_dir, package.path(), false)
                 .unwrap()
                 .input
                 .digest
@@ -3285,7 +3610,7 @@ mod tests {
             "artifacts/debug/build/fixture/out",
         ] {
             std::fs::write(&output, format!("cargo::rerun-if-changed={watch}\n")).unwrap();
-            let error = CompilationInputs::read(&out_dir, package.path())
+            let error = CompilationInputs::read(&out_dir, package.path(), false)
                 .err()
                 .unwrap();
             assert!(
@@ -3299,7 +3624,7 @@ mod tests {
             std::fs::create_dir(&data).unwrap();
             std::os::unix::fs::symlink("../artifacts/debug", data.join("outputs")).unwrap();
             std::fs::write(&output, "cargo::rerun-if-changed=data\n").unwrap();
-            assert!(CompilationInputs::read(&out_dir, package.path()).is_err());
+            assert!(CompilationInputs::read(&out_dir, package.path(), false).is_err());
         }
     }
 
@@ -3358,8 +3683,10 @@ mod tests {
         // Digests of files written this moment are withheld from reuse.
         std::thread::sleep(std::time::Duration::from_millis(50));
         let ledger = Ledger::default();
-        let first = CompilationInputs::read_with_cache(&out_dir, package.path(), &ledger).unwrap();
-        let second = CompilationInputs::read_with_cache(&out_dir, package.path(), &ledger).unwrap();
+        let first =
+            CompilationInputs::read_with_cache(&out_dir, package.path(), &ledger, false).unwrap();
+        let second =
+            CompilationInputs::read_with_cache(&out_dir, package.path(), &ledger, false).unwrap();
         assert_eq!(first.input.digest, second.input.digest);
         assert_eq!(*ledger.requests.lock().unwrap(), [2, 2]);
         assert_eq!(
@@ -3376,7 +3703,7 @@ mod tests {
         std::fs::write(data.join("a.txt"), "other").unwrap();
         assert!(first.verify().is_err());
         let changed =
-            CompilationInputs::read_with_cache(&out_dir, package.path(), &ledger).unwrap();
+            CompilationInputs::read_with_cache(&out_dir, package.path(), &ledger, false).unwrap();
         assert_ne!(first.input.digest, changed.input.digest);
         assert_eq!(
             *ledger.misses.lock().unwrap(),
@@ -3391,7 +3718,7 @@ mod tests {
         let out_dir = package.path().join("target/debug/build/fixture/out");
         std::fs::create_dir_all(&out_dir).unwrap();
         std::fs::write(out_dir.parent().unwrap().join("output"), "").unwrap();
-        let before = CompilationInputs::read(&out_dir, package.path()).unwrap();
+        let before = CompilationInputs::read(&out_dir, package.path(), false).unwrap();
         std::fs::write(out_dir.join("generated.rs"), "generated").unwrap();
         before.verify().unwrap();
         std::fs::write(package.path().join("new.txt"), "source").unwrap();
@@ -4195,5 +4522,293 @@ mod tests {
         // Nothing says what became of the link's target, and that is no error.
         let since = SystemTime::now() + Duration::from_secs(3600);
         assert!(modified_since(&missing, &[], since, 0).unwrap());
+    }
+
+    /// A checkout whose build script printed `stdout`, with git metadata
+    /// whose reflog holds `reflog`. Returns the key and verification result.
+    fn git_checkout(
+        stdout: &str,
+        reflog: &str,
+        source: &str,
+        skip: bool,
+    ) -> (tempfile::TempDir, CompilationInputs) {
+        let package = tempfile::tempdir().unwrap();
+        let root = package.path();
+        std::fs::create_dir_all(root.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(root.join(".git/refs/tags")).unwrap();
+        std::fs::create_dir_all(root.join(".git/logs")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(root.join(".git/logs/HEAD"), reflog).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), source).unwrap();
+        std::fs::write(root.join("data.txt"), "data").unwrap();
+        let out_dir = root.join("target/debug/build/fixture/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(out_dir.parent().unwrap().join("output"), stdout).unwrap();
+        let inputs = CompilationInputs::read(&out_dir, root, skip).unwrap();
+        (package, inputs)
+    }
+
+    const GIT_SCRIPT: &str = "cargo:rerun-if-changed=.git/HEAD\ncargo:rerun-if-changed=.git/logs/HEAD\ncargo:rerun-if-changed=.git/refs/tags\n";
+
+    #[test]
+    fn clones_with_different_reflogs_share_a_key_only_without_proc_macros() {
+        let key = |reflog, skip| git_checkout(GIT_SCRIPT, reflog, "", skip).1.input.digest;
+        assert_eq!(key("clone a 1", true), key("clone b 2", true));
+        assert_ne!(key("clone a 1", false), key("clone b 2", false));
+        // Skipping is a different key from hashing, so no old entry is reused.
+        assert_ne!(key("clone a 1", true), key("clone a 1", false));
+    }
+
+    #[test]
+    fn other_declarations_still_change_a_key_that_skips_git_metadata() {
+        let base = |script: &str| git_checkout(script, "r", "", true).1.input.digest;
+        let plain = base(GIT_SCRIPT);
+        // A watched file that is not git metadata is hashed.
+        let watched = format!("{GIT_SCRIPT}cargo:rerun-if-changed=data.txt\n");
+        let first = base(&watched);
+        assert_ne!(plain, first);
+        let (package, inputs) = git_checkout(&watched, "r", "", true);
+        std::fs::write(package.path().join("data.txt"), "changed").unwrap();
+        assert!(inputs.verify().is_err());
+        // A declared variable is keyed.
+        let variable = format!("{GIT_SCRIPT}cargo:rerun-if-env-changed=MBX_TEST_GIT_SKIP_VAR\n");
+        assert_ne!(plain, base(&variable));
+        // The always-changing empty declaration still refuses a key.
+        let package = tempfile::tempdir().unwrap();
+        let out_dir = package.path().join("target/debug/build/fixture/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(
+            out_dir.parent().unwrap().join("output"),
+            format!("{GIT_SCRIPT}cargo:rerun-if-changed=\n"),
+        )
+        .unwrap();
+        assert!(CompilationInputs::read(&out_dir, package.path(), true).is_err());
+    }
+
+    #[test]
+    fn git_metadata_paths_stay_keyed_by_their_declared_path() {
+        let one = git_checkout("cargo:rerun-if-changed=.git/HEAD\n", "r", "", true)
+            .1
+            .input
+            .digest;
+        let two = git_checkout("cargo:rerun-if-changed=.git/logs/HEAD\n", "r", "", true)
+            .1
+            .input
+            .digest;
+        assert_ne!(one, two);
+        // Declaring only git metadata is not the implicit package case.
+        let (_package, inputs) = git_checkout("cargo:rerun-if-changed=.git/HEAD\n", "r", "", true);
+        assert!(!inputs.implicit_package);
+    }
+
+    #[test]
+    fn the_implicit_package_tree_is_still_keyed_when_skipping_is_allowed() {
+        let key = |source| git_checkout("", "r", source, true).1.input.digest;
+        assert_ne!(key("a"), key("b"));
+        assert!(git_checkout("", "r", "a", true).1.implicit_package);
+    }
+
+    #[test]
+    fn verification_ignores_a_reflog_written_during_the_compile() {
+        let (package, inputs) = git_checkout(GIT_SCRIPT, "before", "", true);
+        std::fs::write(package.path().join(".git/logs/HEAD"), "after").unwrap();
+        inputs.verify().unwrap();
+        let (package, inputs) = git_checkout(GIT_SCRIPT, "before", "", false);
+        std::fs::write(package.path().join(".git/logs/HEAD"), "after").unwrap();
+        assert!(inputs.verify().is_err());
+    }
+
+    #[test]
+    fn a_key_without_git_metadata_is_the_original_pair() {
+        let (package, inputs) = git_checkout(
+            "cargo:rerun-if-changed=data.txt\ncargo:rerun-if-env-changed=MBX_TEST_GIT_SKIP_VAR\n",
+            "r",
+            "",
+            true,
+        );
+        let mut paths = BTreeSet::new();
+        let tree = InputTree::read(&package.path().join("data.txt"), &[], &[], &[], 0).unwrap();
+        tree.files(&mut paths);
+        let state = tree
+            .state(&mut |path| CacheDigest::blake3_file(path))
+            .unwrap();
+        let expected = CacheDigest::blake3(
+            &canonical_json(&(
+                BTreeMap::from([("data.txt".to_owned(), state)]),
+                BTreeMap::from([("MBX_TEST_GIT_SKIP_VAR".to_owned(), None::<String>)]),
+            ))
+            .unwrap(),
+        );
+        assert_eq!(inputs.input.digest, expected);
+    }
+
+    #[test]
+    fn a_package_inside_git_metadata_never_skips_contents() {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join(".git/checkouts/pkg");
+        std::fs::create_dir_all(root.join("target/debug/build/fixture/out")).unwrap();
+        std::fs::write(root.join("data.txt"), "one").unwrap();
+        let out_dir = root.join("target/debug/build/fixture/out");
+        std::fs::write(
+            out_dir.parent().unwrap().join("output"),
+            "cargo:rerun-if-changed=data.txt\n",
+        )
+        .unwrap();
+        let before = CompilationInputs::read(&out_dir, &root, true).unwrap();
+        std::fs::write(root.join("data.txt"), "two").unwrap();
+        assert!(before.verify().is_err());
+    }
+
+    #[test]
+    fn a_watch_spelled_into_git_metadata_but_resolving_elsewhere_keeps_its_contents() {
+        let key = |data: &str| {
+            let (package, _) = git_checkout("", "r", "", true);
+            std::fs::write(package.path().join("data.txt"), data).unwrap();
+            let out_dir = package.path().join("target/debug/build/fixture/out");
+            std::fs::write(
+                out_dir.parent().unwrap().join("output"),
+                "cargo:rerun-if-changed=.git/../data.txt\n",
+            )
+            .unwrap();
+            let inputs = CompilationInputs::read(&out_dir, package.path(), true).unwrap();
+            inputs.input.digest
+        };
+        assert_ne!(key("one"), key("two"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_package_reached_through_an_alias_into_git_metadata_never_skips() {
+        let outer = tempfile::tempdir().unwrap();
+        let real = outer.path().join(".git/checkouts/pkg");
+        std::fs::create_dir_all(real.join("target/debug/build/fixture/out")).unwrap();
+        std::fs::write(real.join("data.txt"), "one").unwrap();
+        let alias = outer.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let out_dir = alias.join("target/debug/build/fixture/out");
+        std::fs::write(
+            out_dir.parent().unwrap().join("output"),
+            format!(
+                "cargo:rerun-if-changed={}\n",
+                real.join(".git/../data.txt").display()
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(real.join(".git")).unwrap();
+        let before = CompilationInputs::read(&out_dir, &alias, true).unwrap();
+        std::fs::write(real.join("data.txt"), "two").unwrap();
+        assert!(before.verify().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_below_a_watched_git_directory_keeps_its_referent_keyed() {
+        let key = |data: &str| {
+            let (package, _) = git_checkout("", "r", "", true);
+            std::fs::write(package.path().join("data.txt"), data).unwrap();
+            std::os::unix::fs::symlink(
+                package.path().join("data.txt"),
+                package.path().join(".git/logs/link"),
+            )
+            .unwrap();
+            let out_dir = package.path().join("target/debug/build/fixture/out");
+            std::fs::write(
+                out_dir.parent().unwrap().join("output"),
+                "cargo:rerun-if-changed=.git/logs\n",
+            )
+            .unwrap();
+            CompilationInputs::read(&out_dir, package.path(), true)
+                .unwrap()
+                .input
+                .digest
+        };
+        assert_ne!(key("one"), key("two"));
+    }
+
+    #[test]
+    fn a_bare_shaped_directory_that_is_not_dot_git_keeps_its_contents_keyed() {
+        let key = |data: &str| {
+            let (package, _) = git_checkout("", "r", "", true);
+            let fixture = package.path().join("fixtures/repo");
+            std::fs::create_dir_all(fixture.join("objects")).unwrap();
+            std::fs::create_dir_all(fixture.join("refs")).unwrap();
+            std::fs::write(fixture.join("HEAD"), data).unwrap();
+            let out_dir = package.path().join("target/debug/build/fixture/out");
+            std::fs::write(
+                out_dir.parent().unwrap().join("output"),
+                "cargo:rerun-if-changed=fixtures/repo/HEAD\n",
+            )
+            .unwrap();
+            CompilationInputs::read(&out_dir, package.path(), true)
+                .unwrap()
+                .input
+                .digest
+        };
+        assert_ne!(key("one"), key("two"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_in_the_middle_of_a_watched_git_path_keeps_its_referent_keyed() {
+        let key = |data: &str| {
+            let (package, _) = git_checkout("", "r", "", true);
+            let other = package.path().join(".git/other");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join("HEAD"), data).unwrap();
+            std::os::unix::fs::symlink("../other", package.path().join(".git/logs/link")).unwrap();
+            let out_dir = package.path().join("target/debug/build/fixture/out");
+            std::fs::write(
+                out_dir.parent().unwrap().join("output"),
+                "cargo:rerun-if-changed=.git/logs/link/HEAD\n",
+            )
+            .unwrap();
+            CompilationInputs::read(&out_dir, package.path(), true)
+                .unwrap()
+                .input
+                .digest
+        };
+        assert_ne!(key("one"), key("two"));
+    }
+
+    fn arguments(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn only_a_library_without_externs_or_crate_search_paths_runs_no_proc_macro() {
+        let allowed = [
+            &["--crate-type", "lib"][..],
+            &["--crate-type=rlib"],
+            &["--crate-type", "lib,rlib"],
+            &["--crate-type", "lib", "-L", "dependency=/t/deps"],
+            &["--crate-type", "lib", "-Lnative=/n", "-L", "framework=/f"],
+        ];
+        for list in allowed {
+            assert!(cannot_run_proc_macro(&arguments(list)), "{list:?}");
+        }
+        let refused = [
+            &["--crate-type", "lib", "--extern", "dep=/d.rlib"][..],
+            &["--crate-type", "lib", "--extern=dep=/d.rlib"],
+            &["--crate-type", "lib", "-L", "/plain"],
+            &["--crate-type", "lib", "-L/plain"],
+            &["--crate-type", "lib", "-L", "all=/x"],
+            &["--crate-type", "lib", "-L", "crate=/x"],
+            &["--crate-type", "lib", "-L", "dependency"],
+            &["--crate-type", "lib", "-L"],
+            &["--crate-type", "bin"],
+            &["--crate-type", "lib,cdylib"],
+            &["--crate-type", "dylib"],
+            &["--crate-type=staticlib"],
+            &["--crate-type", "proc-macro"],
+            &["--crate-type", "lib", "--crate-type", "bin"],
+            &["--crate-type", "lib", "--sysroot", "/s"],
+            &["--crate-type", "lib", "--sysroot=/s"],
+            &["--edition=2021"],
+            &["--crate-type", "lib", "@args.txt"],
+        ];
+        for list in refused {
+            assert!(!cannot_run_proc_macro(&arguments(list)), "{list:?}");
+        }
     }
 }

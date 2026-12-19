@@ -2217,11 +2217,46 @@ fn incremental_checkouts(cache: &Path) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
+/// Whether the compiler Cargo would pick for the fixtures is 1.100 stable or
+/// beta, or newer: the first to build each incremental session from scratch.
+fn host_rustc_builds_sessions_from_scratch() -> bool {
+    // Cargo's order: `RUSTC`, then `CARGO_BUILD_RUSTC`, then `rustc`.
+    // A toolchain's Cargo comes with its own rustc, which mbx then selects,
+    // unless `RUSTUP_TOOLCHAIN` names one: the `rustc` proxy follows that.
+    let beside_cargo = std::env::var_os("CARGO")
+        .filter(|_| std::env::var_os("RUSTUP_TOOLCHAIN").is_none())
+        .map(PathBuf::from)
+        .and_then(|cargo| {
+            let rustc = cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+            rustc.is_file().then(|| rustc.into_os_string())
+        });
+    let compiler = std::env::var_os("RUSTC")
+        .or_else(|| std::env::var_os("CARGO_BUILD_RUSTC"))
+        .or(beside_cargo)
+        .unwrap_or_else(|| "rustc".into());
+    let output = Command::new(compiler).arg("-vV").output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let release = text
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .unwrap();
+    let (numbers, channel) = release.split_once('-').unwrap_or((release, ""));
+    let mut parts = numbers.split('.').map(|part| part.parse::<u64>().unwrap());
+    let (major, minor) = (parts.next().unwrap(), parts.next().unwrap());
+    match (major, minor) {
+        (1, 100) => channel.is_empty() || channel.starts_with("beta"),
+        (1, minor) => minor > 100,
+        (major, _) => major > 1,
+    }
+}
+
 #[test]
 fn local_thin_lto_links_without_mbx_incremental() {
-    // With local ThinLTO, rustc rewrites a finished session's files in place,
-    // so an interrupted build can leave state whose rlibs do not link. mbx must
-    // not add incremental state to such profiles, and they must still link.
+    // Before rustc 1.100, local ThinLTO rewrote a finished session's files in
+    // place, so an interrupted build could leave state whose rlibs do not link.
+    // mbx must not add incremental state to such profiles there. Every
+    // compiler must still link them.
+    let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     for mode in ["MBX_LEARNED_INCREMENTAL", "MBX_EAGER_INCREMENTAL"] {
         let store = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
@@ -2249,7 +2284,9 @@ fn local_thin_lto_links_without_mbx_incremental() {
                 &reports.path().join(format!("{revision}.json")),
                 &[(mode, "1")],
             );
-            assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
+            if !fresh_sessions {
+                assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
+            }
             let output = Command::new(
                 project
                     .path()
@@ -2669,12 +2706,15 @@ fn a_changed_build_script_environment_value_counts_as_an_edit() {
 
 #[test]
 fn learned_incremental_skips_local_thin_lto_and_keeps_safe_profiles() {
+    // rustc 1.100 builds each session from scratch, which lifts the refusal at
+    // opt-level 1 only.
+    let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     let store = tempfile::tempdir().unwrap();
     let reports = tempfile::tempdir().unwrap();
 
     for (label, level, extra, expected) in [
         ("dev0", "0", "", true),
-        ("dev1", "1", "", false),
+        ("dev1", "1", "", fresh_sessions),
         ("dev1off", "1", "lto = \"off\"\n", true),
         ("dev1cgu", "1", "codegen-units = 1\n", true),
     ] {
@@ -2767,12 +2807,13 @@ fn eager_incremental_skips_optimized_compiles() {
 
 #[test]
 fn response_file_profiles_follow_incremental_safety_gates() {
+    let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     for (mode, level, expected) in [
         ("MBX_LEARNED_INCREMENTAL", "0", true),
-        ("MBX_LEARNED_INCREMENTAL", "1", false),
+        ("MBX_LEARNED_INCREMENTAL", "1", fresh_sessions),
         ("MBX_LEARNED_INCREMENTAL", "3", false),
         ("MBX_EAGER_INCREMENTAL", "0", true),
-        ("MBX_EAGER_INCREMENTAL", "1", false),
+        ("MBX_EAGER_INCREMENTAL", "1", fresh_sessions),
         ("MBX_EAGER_INCREMENTAL", "3", false),
     ] {
         let store = tempfile::tempdir().unwrap();
@@ -11727,4 +11768,131 @@ fn an_msvc_executable_linking_a_build_script_resource_is_keyed_by_its_content() 
             "{checkout}: another checkout's resource"
         );
     }
+}
+
+/// Two clones of one commit whose `ver` library's build script watches the
+/// checkout's reflog, which every clone writes for itself. Returns the second
+/// clone's statistics after the first has filled the shared cache.
+fn build_two_clones_watching_the_reflog(ver_takes_an_extern: bool) -> serde_json::Value {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let origin = root.path().join("origin");
+    std::fs::create_dir_all(origin.join("ver/src")).unwrap();
+    std::fs::create_dir_all(origin.join("app/src")).unwrap();
+    std::fs::create_dir_all(origin.join("helper/src")).unwrap();
+    std::fs::write(
+        origin.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"ver\", \"app\", \"helper\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    let manifest = |name: &str, dependencies: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dependencies}"
+        )
+    };
+    let helper_dependency = if ver_takes_an_extern {
+        "helper = { path = \"../helper\" }\n"
+    } else {
+        ""
+    };
+    std::fs::write(
+        origin.join("ver/Cargo.toml"),
+        manifest("ver", helper_dependency),
+    )
+    .unwrap();
+    std::fs::write(origin.join("helper/Cargo.toml"), manifest("helper", "")).unwrap();
+    std::fs::write(origin.join("helper/src/lib.rs"), "pub fn help() {}\n").unwrap();
+    std::fs::write(
+        origin.join("app/Cargo.toml"),
+        manifest("app", "ver = { path = \"../ver\" }\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        origin.join("ver/build.rs"),
+        r#"fn main() {
+    let root = std::path::Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    println!("cargo:rerun-if-changed={}/.git/HEAD", root.display());
+    println!("cargo:rerun-if-changed={}/.git/logs/HEAD", root.display());
+    println!("cargo:rustc-env=VERSION=1.0.0");
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        origin.join("ver/src/lib.rs"),
+        "pub fn version() -> &'static str { env!(\"VERSION\") }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        origin.join("app/src/lib.rs"),
+        "pub fn show() -> &'static str { ver::version() }\n",
+    )
+    .unwrap();
+    std::fs::write(origin.join(".gitignore"), "target\n").unwrap();
+    generate_lockfile(&origin);
+    fixture_git(&origin, &["init", "-q", "-b", "main"]);
+    fixture_git(&origin, &["add", "-A"]);
+    fixture_git(&origin, &["commit", "-q", "-m", "initial"]);
+    let settings = [("MBX_SHARE_WORKSPACE_ROOT", "1")];
+    let mut second = None;
+    for name in ["a", "b"] {
+        let clone = root.path().join(name);
+        fixture_git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        // Each clone's reflog is its own.
+        let reflog = clone.join(".git/logs/HEAD");
+        let mut text = std::fs::read_to_string(&reflog).unwrap_or_default();
+        text.push_str(&format!("checkout of clone {name}\n"));
+        std::fs::create_dir_all(reflog.parent().unwrap()).unwrap();
+        std::fs::write(&reflog, text).unwrap();
+        let (stats, stderr) = build_with(
+            &clone,
+            store.path(),
+            &reports.path().join(format!("{name}.json")),
+            &settings,
+        );
+        if name == "b" {
+            let _ = stderr;
+            second = Some(stats);
+        }
+    }
+    second.unwrap()
+}
+
+/// A library that takes no extern and builds only as a library cannot run a
+/// proc macro, so a reflog that differs per clone no longer splits its key.
+#[test]
+fn clones_with_different_reflogs_share_a_library_that_can_run_no_proc_macro() {
+    let stats = build_two_clones_watching_the_reflog(false);
+    // The only miss is the build script's own compile, which reads the
+    // checkout's manifest directory.
+    assert_eq!(
+        count(&stats, "misses"),
+        1,
+        "`ver` and the crate built on it should hit in the second clone: {stats}"
+    );
+    assert!(count(&stats, "hits") >= 4, "{stats}");
+}
+
+/// With an `--extern` the library might run a proc macro that reads the
+/// reflog, so the reflog stays in its key and the second clone recompiles it.
+#[test]
+fn clones_with_different_reflogs_do_not_share_a_library_that_takes_an_extern() {
+    let stats = build_two_clones_watching_the_reflog(true);
+    let slow = stats["slow_compilations"].to_string();
+    assert!(
+        slow.contains("\"ver\""),
+        "`ver` should be recompiled in the second clone: {stats}"
+    );
 }

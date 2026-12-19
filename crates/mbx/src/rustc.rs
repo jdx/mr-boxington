@@ -295,6 +295,7 @@ fn compile_cached(
                 crate::build_script::CompilationInputs::for_package(
                     Path::new(out_dir),
                     Path::new(&manifest_dir),
+                    crate::build_script::cannot_run_proc_macro(scanned),
                 )
             })
             .transpose()?
@@ -359,12 +360,13 @@ fn compile_cached(
     let verify = session::verify_requested();
     // A shadow compilation compares its result against a cached one, which an
     // incremental artifact would never match, so the two modes are exclusive.
-    let incremental_safe = mbx_incremental_is_safe(&arguments);
+    let fresh_sessions = compiler_builds_sessions_from_scratch(rustc);
+    let incremental_safe = mbx_incremental_is_safe(&arguments, fresh_sessions);
     let learned_requested = session::learned_incremental_requested();
     let eager_requested = session::eager_incremental_requested();
     if !incremental_safe
         && (learned_requested || eager_requested)
-        && let Some(reason) = mbx_incremental_unsafe_reason(&arguments)
+        && let Some(reason) = mbx_incremental_unsafe_reason(&arguments, fresh_sessions)
     {
         let crate_name =
             session::crate_name_argument(&arguments).unwrap_or_else(|| "unknown crate".to_owned());
@@ -2448,15 +2450,54 @@ fn private_incremental_flag(directory: &Path) -> OsString {
 /// Whether mbx may add incremental state to this rustc invocation.
 ///
 /// rustc runs local ThinLTO above opt-level 0 when LTO is unset and there are
-/// multiple codegen units. rustc rewrites files of the previous, finished
-/// incremental session in place, so a build interrupted partway can leave
-/// state whose rlibs do not link. This includes opt-level 1.
+/// multiple codegen units. Before rustc 1.100 it rewrote files of the previous,
+/// finished incremental session in place, so a build interrupted partway could
+/// leave state whose rlibs do not link. This includes opt-level 1.
 /// `-C lto=n|no|off|false` and `codegen-units=1` avoid this mode.
+/// `fresh_sessions` says the compiler builds each session directory from
+/// scratch (see [`release_builds_sessions_from_scratch`]), which removes the
+/// restriction at opt-level 1, the level of a development profile. Higher
+/// levels keep it.
 ///
 /// Linker-plugin LTO is refused too: rustc then writes LLVM bitcode for the
 /// linker to optimize, a mode never tested with private state.
-fn mbx_incremental_is_safe(arguments: &[OsString]) -> bool {
-    mbx_incremental_unsafe_reason(arguments).is_none()
+fn mbx_incremental_is_safe(arguments: &[OsString], fresh_sessions: bool) -> bool {
+    mbx_incremental_unsafe_reason(arguments, fresh_sessions).is_none()
+}
+
+/// Whether this compiler builds every incremental session directory from
+/// scratch, reading the previous one and never writing to it. An unknown
+/// compiler is assumed not to.
+fn compiler_builds_sessions_from_scratch(rustc: &OsStr) -> bool {
+    compiler_identity(rustc)
+        .is_ok_and(|identity| release_builds_sessions_from_scratch(&identity.rustc_version))
+}
+
+/// Whether a `rustc X.Y.Z[-channel] (...)` version line names a compiler with
+/// rust-lang/rust#159287, which shipped in 1.100.0. A nightly of the 1.100
+/// cycle may predate it, so only 1.100 stable or beta and anything newer
+/// than 1.100 count.
+fn release_builds_sessions_from_scratch(rustc_version: &str) -> bool {
+    let Some(release) = rustc_version
+        .strip_prefix("rustc ")
+        .and_then(|rest| rest.split_whitespace().next())
+    else {
+        return false;
+    };
+    let (numbers, channel) = release.split_once('-').unwrap_or((release, ""));
+    let parts = numbers
+        .split('.')
+        .map(str::parse::<u64>)
+        .collect::<Vec<_>>();
+    let [Ok(major), Ok(minor), Ok(_patch)] = parts.as_slice() else {
+        return false;
+    };
+    let (major, minor) = (*major, *minor);
+    match (major, minor) {
+        (1, 100) => channel.is_empty() || channel.starts_with("beta"),
+        (1, minor) => minor > 100,
+        (major, _) => major > 1,
+    }
 }
 
 /// Whether a `-C` switch's value leaves it off, as rustc reads a boolean.
@@ -2464,7 +2505,10 @@ fn is_off_switch(value: &str) -> bool {
     matches!(value, "n" | "no" | "off" | "false")
 }
 
-fn mbx_incremental_unsafe_reason(arguments: &[OsString]) -> Option<&'static str> {
+fn mbx_incremental_unsafe_reason(
+    arguments: &[OsString],
+    fresh_sessions: bool,
+) -> Option<&'static str> {
     // Cargo uses response files for long compiler commands. Read the same
     // effective code-generation options as the invocation parser and rustc.
     let arguments = profile_arguments(arguments);
@@ -2517,7 +2561,10 @@ fn mbx_incremental_unsafe_reason(arguments: &[OsString]) -> Option<&'static str>
     }
     let optimized = opt_level.as_deref().is_some_and(|level| level != "0");
     let multiple_codegen_units = codegen_units.as_deref() != Some("1");
-    (optimized && lto.is_none() && multiple_codegen_units)
+    // Only opt-level 1 is lifted: a higher level is a release-like build, which
+    // keeps its results shared rather than private.
+    let lifted = fresh_sessions && opt_level.as_deref() == Some("1");
+    (!lifted && optimized && lto.is_none() && multiple_codegen_units)
         .then_some("optimized compile with local ThinLTO")
 }
 
@@ -2582,19 +2629,21 @@ pub(crate) enum Bypass {
 /// and metadata, so another profile, target, or feature set gets its own
 /// directory.
 fn bypassed_library_incremental_is_enabled(
+    fresh_sessions: bool,
     arguments: &[OsString],
     learned_requested: bool,
     verify: bool,
 ) -> bool {
-    learned_requested && !verify && mbx_incremental_is_safe(arguments)
+    learned_requested && !verify && mbx_incremental_is_safe(arguments, fresh_sessions)
 }
 
 #[cfg(test)]
 pub(crate) fn bypassed_library_incremental_flag(
+    rustc: &OsStr,
     arguments: &[OsString],
     bypass: Bypass,
 ) -> Option<OsString> {
-    bypassed_library_incremental(arguments, bypass).map(|(flag, _)| flag)
+    bypassed_library_incremental(rustc, arguments, bypass).map(|(flag, _)| flag)
 }
 
 /// Whether a bypassed unit is one private incremental state is kept for:
@@ -2613,10 +2662,12 @@ fn bypassed_unit_keeps_incremental_state(arguments: &[OsString], bypass: Bypass)
 /// state, and where that state came from for the compilation's event row.
 /// The state either already existed in this checkout or starts empty.
 pub(crate) fn bypassed_library_incremental(
+    rustc: &OsStr,
     arguments: &[OsString],
     bypass: Bypass,
 ) -> Option<(OsString, Option<IncrementalState>)> {
     if !bypassed_library_incremental_is_enabled(
+        compiler_builds_sessions_from_scratch(rustc),
         arguments,
         session::learned_incremental_requested(),
         session::verify_requested(),
