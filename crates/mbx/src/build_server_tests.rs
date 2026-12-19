@@ -331,6 +331,31 @@ fn credential_file_names_are_withheld_from_a_build_server() {
     assert!(client::is_withheld_file(Path::new("/project/deploy.pem")));
     assert!(!client::is_withheld_file(Path::new("/project/note.txt")));
     assert!(!client::is_withheld_file(Path::new("/project/src/lib.rs")));
+    assert!(client::is_withheld_file(Path::new(
+        "/project/api_token.txt"
+    )));
+    assert!(client::is_withheld_file(Path::new("/project/secrets.json")));
+}
+
+#[test]
+fn rust_sources_named_like_credentials_are_sent_to_a_build_server() {
+    // Module files of widely used crates: withholding them fails the server's
+    // compiler on `mod token;`, so the crate would never leave this machine.
+    for name in [
+        "syn/src/token.rs",
+        "quote/src/to_tokens.rs",
+        "mio/src/token.rs",
+        "cc/src/parallel/job_token.rs",
+        "tokio-util/src/sync/cancellation_token.rs",
+        "tower-http/src/follow_redirect/policy/filter_credentials.rs",
+    ] {
+        let path = Path::new("/registry/src").join(name);
+        assert!(!client::is_withheld_file(&path), "{name}");
+        assert!(!client::withheld_input(&path), "{name}");
+    }
+    // The exact-name and prefix rules still apply to anything that is not
+    // Rust source.
+    assert!(client::is_withheld_file(Path::new("/project/.env.rs")));
 }
 
 #[test]
