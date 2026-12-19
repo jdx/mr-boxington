@@ -1361,7 +1361,12 @@ impl CompilationInputs {
         // Declared git paths keyed by name alone. Never inside a package that
         // itself lives in git metadata, where every path would qualify.
         let mut path_only = BTreeMap::new();
-        let may_skip = self.skip_git_metadata && !is_git_metadata(&self.manifest_dir);
+        // The package's own location is checked as spelled and as resolved,
+        // since Cargo keeps an alias to it in `CARGO_MANIFEST_DIR`. A location
+        // that cannot be resolved keeps every content in the key.
+        let may_skip = self.skip_git_metadata
+            && !is_git_metadata(&self.manifest_dir)
+            && std::fs::canonicalize(&self.manifest_dir).is_ok_and(|real| !is_git_metadata(&real));
         for line in stdout.lines() {
             let Some(directive) = line
                 .strip_prefix("cargo::")
@@ -4470,6 +4475,30 @@ mod tests {
             inputs.input.digest
         };
         assert_ne!(key("one"), key("two"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_package_reached_through_an_alias_into_git_metadata_never_skips() {
+        let outer = tempfile::tempdir().unwrap();
+        let real = outer.path().join(".git/checkouts/pkg");
+        std::fs::create_dir_all(real.join("target/debug/build/fixture/out")).unwrap();
+        std::fs::write(real.join("data.txt"), "one").unwrap();
+        let alias = outer.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let out_dir = alias.join("target/debug/build/fixture/out");
+        std::fs::write(
+            out_dir.parent().unwrap().join("output"),
+            format!(
+                "cargo:rerun-if-changed={}\n",
+                real.join(".git/../data.txt").display()
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(real.join(".git")).unwrap();
+        let before = CompilationInputs::read(&out_dir, &alias, true).unwrap();
+        std::fs::write(real.join("data.txt"), "two").unwrap();
+        assert!(before.verify().is_err());
     }
 
     fn arguments(list: &[&str]) -> Vec<OsString> {
