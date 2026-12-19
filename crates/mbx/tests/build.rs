@@ -2217,11 +2217,46 @@ fn incremental_checkouts(cache: &Path) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
+/// Whether the compiler Cargo would pick for the fixtures is 1.100 stable or
+/// beta, or newer: the first to build each incremental session from scratch.
+fn host_rustc_builds_sessions_from_scratch() -> bool {
+    // Cargo's order: `RUSTC`, then `CARGO_BUILD_RUSTC`, then `rustc`.
+    // A toolchain's Cargo comes with its own rustc, which mbx then selects,
+    // unless `RUSTUP_TOOLCHAIN` names one: the `rustc` proxy follows that.
+    let beside_cargo = std::env::var_os("CARGO")
+        .filter(|_| std::env::var_os("RUSTUP_TOOLCHAIN").is_none())
+        .map(PathBuf::from)
+        .and_then(|cargo| {
+            let rustc = cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+            rustc.is_file().then(|| rustc.into_os_string())
+        });
+    let compiler = std::env::var_os("RUSTC")
+        .or_else(|| std::env::var_os("CARGO_BUILD_RUSTC"))
+        .or(beside_cargo)
+        .unwrap_or_else(|| "rustc".into());
+    let output = Command::new(compiler).arg("-vV").output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let release = text
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .unwrap();
+    let (numbers, channel) = release.split_once('-').unwrap_or((release, ""));
+    let mut parts = numbers.split('.').map(|part| part.parse::<u64>().unwrap());
+    let (major, minor) = (parts.next().unwrap(), parts.next().unwrap());
+    match (major, minor) {
+        (1, 100) => channel.is_empty() || channel.starts_with("beta"),
+        (1, minor) => minor > 100,
+        (major, _) => major > 1,
+    }
+}
+
 #[test]
 fn local_thin_lto_links_without_mbx_incremental() {
-    // With local ThinLTO, rustc rewrites a finished session's files in place,
-    // so an interrupted build can leave state whose rlibs do not link. mbx must
-    // not add incremental state to such profiles, and they must still link.
+    // Before rustc 1.100, local ThinLTO rewrote a finished session's files in
+    // place, so an interrupted build could leave state whose rlibs do not link.
+    // mbx must not add incremental state to such profiles there. Every
+    // compiler must still link them.
+    let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     for mode in ["MBX_LEARNED_INCREMENTAL", "MBX_EAGER_INCREMENTAL"] {
         let store = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
@@ -2249,7 +2284,9 @@ fn local_thin_lto_links_without_mbx_incremental() {
                 &reports.path().join(format!("{revision}.json")),
                 &[(mode, "1")],
             );
-            assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
+            if !fresh_sessions {
+                assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
+            }
             let output = Command::new(
                 project
                     .path()
@@ -2669,12 +2706,15 @@ fn a_changed_build_script_environment_value_counts_as_an_edit() {
 
 #[test]
 fn learned_incremental_skips_local_thin_lto_and_keeps_safe_profiles() {
+    // rustc 1.100 builds each session from scratch, which lifts the refusal at
+    // opt-level 1 only.
+    let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     let store = tempfile::tempdir().unwrap();
     let reports = tempfile::tempdir().unwrap();
 
     for (label, level, extra, expected) in [
         ("dev0", "0", "", true),
-        ("dev1", "1", "", false),
+        ("dev1", "1", "", fresh_sessions),
         ("dev1off", "1", "lto = \"off\"\n", true),
         ("dev1cgu", "1", "codegen-units = 1\n", true),
     ] {
@@ -2767,12 +2807,13 @@ fn eager_incremental_skips_optimized_compiles() {
 
 #[test]
 fn response_file_profiles_follow_incremental_safety_gates() {
+    let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     for (mode, level, expected) in [
         ("MBX_LEARNED_INCREMENTAL", "0", true),
-        ("MBX_LEARNED_INCREMENTAL", "1", false),
+        ("MBX_LEARNED_INCREMENTAL", "1", fresh_sessions),
         ("MBX_LEARNED_INCREMENTAL", "3", false),
         ("MBX_EAGER_INCREMENTAL", "0", true),
-        ("MBX_EAGER_INCREMENTAL", "1", false),
+        ("MBX_EAGER_INCREMENTAL", "1", fresh_sessions),
         ("MBX_EAGER_INCREMENTAL", "3", false),
     ] {
         let store = tempfile::tempdir().unwrap();
