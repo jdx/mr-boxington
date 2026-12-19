@@ -1,6 +1,7 @@
 //! Cargo workspace membership for invocation deduplication.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const MEMBERS_ENV: &str = "MBX_WORKSPACE_MEMBERS";
@@ -19,7 +20,11 @@ pub(crate) fn record_members(
     };
     let recorded = (|| -> eyre::Result<()> {
         let path = session.join("workspace-members.json");
-        crate::util::write_atomic(&path, &serde_json::to_vec(members)?)?;
+        // Only this session's shims read the private snapshot. Atomic publication
+        // matters, but it never needs to survive a power loss.
+        let mut staged = tempfile::NamedTempFile::new_in(session)?;
+        staged.write_all(&serde_json::to_vec(members)?)?;
+        staged.persist(&path).map_err(|error| error.error)?;
         environment.insert(MEMBERS_ENV.into(), path.to_string_lossy().into_owned());
         Ok(())
     })();
@@ -29,18 +34,15 @@ pub(crate) fn record_members(
 }
 
 pub(crate) fn compiling_member() -> bool {
+    let primary = std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some();
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .map(|root| root.join("Cargo.toml"));
     let members = std::env::var_os(MEMBERS_ENV)
-        .filter(|path| !path.is_empty())
+        .filter(|path| !primary && manifest.is_some() && !path.is_empty())
         .and_then(|path| std::fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice::<Vec<PathBuf>>(&bytes).ok());
-    is_member(
-        manifest.as_deref(),
-        members.as_deref(),
-        std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some(),
-    )
+    is_member(manifest.as_deref(), members.as_deref(), primary)
 }
 
 fn is_member(manifest: Option<&Path>, members: Option<&[PathBuf]>, primary: bool) -> bool {
@@ -58,6 +60,9 @@ fn is_member(manifest: Option<&Path>, members: Option<&[PathBuf]>, primary: bool
     let Some(manifest) = manifest else {
         return false;
     };
+    if members.iter().any(|member| member == manifest) {
+        return true;
+    }
     let physical = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let manifest = physical(manifest);
     members.iter().any(|member| physical(member) == manifest)
@@ -66,6 +71,31 @@ fn is_member(manifest: Option<&Path>, members: Option<&[PathBuf]>, primary: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_snapshot_is_replaced_and_never_inherited_on_failure() {
+        let session = tempfile::tempdir().unwrap();
+        let mut env = BTreeMap::new();
+        for name in ["first", "second"] {
+            let members = [session.path().join(name).join("Cargo.toml")];
+            record_members(Some(&members), session.path(), &mut env);
+            let snapshot = Path::new(&env[MEMBERS_ENV]);
+            let bytes = std::fs::read(snapshot).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Vec<PathBuf>>(&bytes).unwrap(),
+                members
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(snapshot.metadata().unwrap().permissions().mode() & 0o077, 0);
+            }
+        }
+        let blocked = session.path().join("file");
+        std::fs::write(&blocked, []).unwrap();
+        record_members(Some(&[]), &blocked, &mut env);
+        assert!(env[MEMBERS_ENV].is_empty());
+    }
 
     #[test]
     fn membership_uses_cargos_package_ids_instead_of_directory_containment() {
@@ -96,6 +126,22 @@ mod tests {
             Some(external),
             Some(&[PathBuf::from("/outer/Cargo.toml")]),
             true
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_aliases_still_resolve_to_the_same_member() {
+        let directory = tempfile::tempdir().unwrap();
+        let real = directory.path().join("member");
+        let alias = directory.path().join("alias");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("Cargo.toml"), []).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert!(is_member(
+            Some(&alias.join("Cargo.toml")),
+            Some(&[real.join("Cargo.toml")]),
+            false
         ));
     }
 
