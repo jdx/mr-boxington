@@ -485,6 +485,16 @@ discovery and include-directory invalidation still apply.
 With `-E` and `-MD`/`-MMD`, an explicit `-MF` is required. Without it, GCC gives
 `-o` a different meaning and mbx bypasses the invocation.
 
+On Windows, `cl.exe` ignores `/pathmap` unless it is also run with
+`/experimental:deterministic`, so when mbx maps a build script's `OUT_DIR` it
+passes both, plus `/wd5048` so a `/WX` build that uses `__DATE__` still
+compiles (that compilation is not cached). The mapped `OUT_DIR` is spelled
+with backslashes only, because `cl.exe` does not match a forward slash. The
+include directories in the key are folded by case, since `/sourceDependencies`
+reports headers in lower case while `/I` keeps the caller's spelling; two
+spellings count as one directory only when the filesystem resolves them to the
+same place.
+
 ### Calls that bypass the cache
 
 mbx leaves these C and C++ calls uncached:
@@ -498,7 +508,9 @@ mbx leaves these C and C++ calls uncached:
 - Assembler-time `.include`, `.sinclude`, and `.incbin` inputs
 - MSVC compiler PDBs, modules, and other unsupported extra outputs
 - Sources or headers that expand `__DATE__`, `__TIME__`, or `__TIMESTAMP__`,
-  because the result depends on when compilation runs
+  because the result depends on when compilation runs. A `-D` or `/D`
+  definition that names one of them, or that pastes tokens (`##`), is refused
+  too, since a pasted name can spell one
 - Host CPU tuning such as `-march=native`, because the cache key does not
   identify the host processor
 - Any other flag or input mbx cannot model

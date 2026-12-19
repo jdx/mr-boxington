@@ -1482,6 +1482,48 @@ fn msvc_processor_and_floating_point_flags_are_admitted() {
 }
 
 #[test]
+fn a_definition_that_can_expand_the_compile_time_bypasses() {
+    for definition in [
+        "BUILT=__DATE__",
+        "STAMP=__TIME__",
+        "WHEN=__TIMESTAMP__",
+        "JOIN(a,b)=a##b",
+        "JOIN(a,b)=a%:%:b",
+    ] {
+        let attached = format!("-D{definition}");
+        let gcc = argv(&[&attached, "-c", "-o", "out.o", "a.c"]);
+        assert!(
+            matches!(
+                CcInvocation::parse(&gcc),
+                Err(CcBypassReason::EmbeddedTimestampMacro(_))
+            ),
+            "-D{definition} should bypass"
+        );
+        let split = argv(&["-D", definition, "-c", "-o", "out.o", "a.c"]);
+        assert!(CcInvocation::parse(&split).is_err(), "-D {definition}");
+        let attached = format!("/D{definition}");
+        let msvc = argv(&[&attached, "/Foout.obj", "/c", "a.c"]);
+        assert!(
+            matches!(
+                CcInvocation::parse_msvc(&msvc),
+                Err(CcBypassReason::EmbeddedTimestampMacro(_))
+            ),
+            "/D{definition} should bypass"
+        );
+        let split = argv(&["/D", definition, "/Foout.obj", "/c", "a.c"]);
+        assert!(CcInvocation::parse_msvc(&split).is_err(), "/D {definition}");
+    }
+}
+
+#[test]
+fn ordinary_definitions_are_still_admitted() {
+    let gcc = argv(&["-DFEATURE=1", "-UOTHER", "-c", "-o", "out.o", "a.c"]);
+    CcInvocation::parse(&gcc).expect("plain definitions are admitted");
+    let msvc = argv(&["/DFEATURE=1", "/UOTHER", "/Foout.obj", "/c", "a.c"]);
+    CcInvocation::parse_msvc(&msvc).expect("plain definitions are admitted");
+}
+
+#[test]
 fn msvc_unmodeled_outputs_and_dependency_flags_bypass() {
     for flag in [
         "/showIncludes",

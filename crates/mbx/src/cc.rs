@@ -64,6 +64,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
         // Preprocessor output retains literal line markers and macro values;
         // its action identity includes the working directory and path roots.
         Portable {
+            msvc: false,
             arguments: Vec::new(),
             values: Vec::new(),
         }
@@ -663,6 +664,8 @@ struct Portable {
     arguments: Vec<OsString>,
     /// The literal values, for the check before publishing.
     values: Vec<String>,
+    /// Whether the compiler is `cl.exe`, which needs more than a map.
+    msvc: bool,
 }
 
 impl Portable {
@@ -680,9 +683,9 @@ impl Portable {
             Path::new(value).is_absolute()
                 && std::fs::canonicalize(value).is_ok_and(|path| path == physical_dir)
         });
-        // This working-directory remap is for GCC/Clang debug objects. MSVC
-        // ignores /pathmap without /experimental:deterministic; preserve its
-        // existing compilation mode rather than injecting an ignored map.
+        // This working-directory remap is for GCC/Clang debug objects. For
+        // MSVC the compiler records the `-Fo` path, not its working
+        // directory, so only OUT_DIR is mapped.
         let values = working_dir
             .to_str()
             .map(str::to_owned)
@@ -707,6 +710,7 @@ impl Portable {
         let mut portable = Self {
             arguments: Vec::new(),
             values: Vec::new(),
+            msvc: family.is_msvc(),
         };
         let mut seen = BTreeSet::new();
         for value in values
@@ -725,15 +729,28 @@ impl Portable {
             else {
                 continue;
             };
+            // `cl.exe` compares the map's source side with the spelling it
+            // records, and Cargo's OUT_DIR can mix in a forward slash that
+            // the recorded `-Fo` path does not match. Spell it with
+            // backslashes only, and keep both spellings for the check that
+            // an output no longer names the directory.
+            let spelled = if family.is_msvc() {
+                value.replace('/', "\\")
+            } else {
+                value.clone()
+            };
             let mut flag = OsString::from(if family.is_msvc() {
                 "/pathmap:"
             } else {
                 "-fdebug-prefix-map="
             });
-            flag.push(&value);
+            flag.push(&spelled);
             flag.push("=");
             flag.push(&placeholder);
             portable.arguments.push(flag);
+            if spelled != value {
+                portable.values.push(spelled);
+            }
             portable.values.push(value);
         }
         portable
@@ -745,6 +762,16 @@ impl Portable {
         }
         let mut applied = arguments.to_vec();
         applied.extend(self.arguments.iter().cloned());
+        if self.msvc {
+            // `cl.exe` ignores `/pathmap` (warning D9007) unless the
+            // compiler is also asked to be deterministic. The mode turns
+            // `__DATE__`, `__TIME__` and `__TIMESTAMP__` into warning C5048,
+            // which `/wd5048` keeps from failing a `/WX` build. Such a
+            // compilation is still never cached: the inputs are scanned for
+            // the macros, and so are the command-line definitions.
+            applied.push("/experimental:deterministic".into());
+            applied.push("/wd5048".into());
+        }
         Cow::Owned(applied)
     }
 

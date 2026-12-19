@@ -138,6 +138,27 @@ fn a_parent_path_does_not_cover_a_directory_that_escapes_through_dot_dot() {
 }
 
 #[cfg(unix)]
+/// `/I` keeps the caller's spelling and `/sourceDependencies` reports lower
+/// case, so one directory arrives under two. Which spelling a run saw first
+/// must not decide the manifest it keys, or publication and replay disagree.
+#[cfg(windows)]
+#[test]
+fn spellings_of_one_windows_directory_share_one_manifest_in_any_order() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let caller = workspace.path().join("Include");
+    std::fs::create_dir_all(caller.join("Sub")).expect("include directory");
+    let reported = workspace.path().join("include");
+    let reported_child = reported.join("sub");
+    let both = [caller.clone(), reported.clone()];
+    let first = minimal_manifest_directories(both.iter().cloned().collect());
+    let second = minimal_manifest_directories(both.iter().rev().cloned().collect());
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first, second);
+    // A descendant reported in lower case is covered by the caller's spelling.
+    let nested = minimal_manifest_directories(BTreeSet::from([caller.clone(), reported_child]));
+    assert_eq!(nested, [caller]);
+}
+
 #[test]
 fn a_parent_manifest_does_not_claim_a_directory_reached_through_a_symlink() {
     use std::os::unix::fs::symlink;
