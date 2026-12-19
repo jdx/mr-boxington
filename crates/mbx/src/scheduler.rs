@@ -3260,10 +3260,12 @@ impl Pool {
         // asks here like any other. Rounded up, so that at least a quarter
         // stays free; an idle machine keeps nothing (see `try_admit_inner`).
         if keep_free && spill.is_some() {
-            state.keep_free = self
-                .effective_budget()
-                .cpu
-                .div_ceil(OFFLOAD_RESERVE_DIVISOR);
+            // Never the whole budget: a one-core machine keeps nothing, even
+            // beside a permit that gave all of its cores back.
+            let budget = self.effective_budget().cpu;
+            state.keep_free = budget
+                .div_ceil(OFFLOAD_RESERVE_DIVISOR)
+                .min(budget.saturating_sub(1));
         }
         loop {
             // Polls can run every 2 ms. Reuse the plan until history reloads;

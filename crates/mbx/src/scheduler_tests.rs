@@ -6050,23 +6050,17 @@ fn a_request_refused_for_a_full_pool_waits_like_any_other() {
     let mut held: Vec<_> = (0..8)
         .map(|_| pool.admit(&Demand::new("busy", false)).unwrap())
         .collect();
-    let last = held.pop().unwrap();
+    let mut last = held.pop();
     // Full: refused for that, not for the room it would leave, and offered
-    // as a waiting request. One slot is released once it has been offered.
-    // Taking it leaves none of eight free, but a request that has waited is
-    // not offered again for that: it takes the slot.
-    let (offered, seen) = std::sync::mpsc::channel();
-    let release = std::thread::spawn(move || {
-        let _ = seen.recv_timeout(Duration::from_secs(30));
-        drop(last);
-    });
+    // as a waiting request. The offer releases one slot before it answers.
+    // Taking that slot leaves none of eight free, but a request that has
+    // waited is not offered again for that: it takes the slot.
     let mut offers = 0;
     let admission = pool.admit_or_offload(&Demand::new("waiting", false), &mut |_| {
         offers += 1;
-        let _ = offered.send(());
+        drop(last.take());
         None::<()>
     });
-    release.join().unwrap();
     assert!(matches!(admission, Admission::Local(Some(_))));
     assert_eq!(
         offers, 1,
