@@ -1210,6 +1210,9 @@ fn place_with(
 /// mbx's implementation detail: it applies to this checkout while leaving the
 /// project's `.gitignore` untouched.
 fn ignore_managed_link(workspace_root: &Path, target_dir: &Path) -> Result<()> {
+    if target_dir == workspace_root.join("target") && target_explicitly_ignored(workspace_root) {
+        return Ok(());
+    }
     let ignored = Command::new("git")
         .current_dir(workspace_root)
         .env_remove("GIT_DIR")
@@ -1287,6 +1290,30 @@ fn ignore_managed_link(workspace_root: &Path, target_dir: &Path) -> Result<()> {
     writeln!(addition, "{pattern}")?;
     file.write_all(&addition)?;
     Ok(())
+}
+
+// Only prove a literal match in the closest .gitignore. Leave directory
+// patterns, negated globs and anything ambiguous to Git.
+fn target_explicitly_ignored(workspace: &Path) -> bool {
+    let path = workspace.join(".gitignore");
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024)
+    {
+        return false;
+    }
+    let Ok(rules) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    for rule in rules.lines().rev() {
+        if matches!(rule, "/target" | "target") {
+            return true;
+        }
+        if rule.starts_with('!') && !rule.starts_with("!.") {
+            return false;
+        }
+    }
+    false
 }
 
 fn gitignore_path(path: &Path) -> Result<String> {
