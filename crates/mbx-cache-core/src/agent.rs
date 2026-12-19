@@ -2637,82 +2637,85 @@ impl CacheAgent {
                 Some(Err(error)) => Err(error),
                 None => self.record_diagnostic(DiagnosticLevel::Warning, message),
             },
-            AgentRequest::RecordDebug { target, message } => (|| {
-                if target.is_empty()
-                    || target.len() > 256
-                    || target.contains(['\n', '\r', '\0'])
-                    || message.is_empty()
-                    || message.len() > MAX_DIAGNOSTIC_BYTES
-                    || message.contains(['\n', '\r', '\0'])
-                {
-                    bail!("invalid shim debug record");
-                }
-                if target == "mbx::unit-outcome" {
-                    let (unit, outcome): (String, String) = serde_json::from_str(&message)?;
-                    // Recorded as what the cache did, which is the column the
-                    // TUI shows. Whether a compilation kept incremental state
-                    // is reported by the summary, not per unit.
-                    let (outcome, _) = lookup_outcome(&outcome);
-                    if unit.len() > 256
-                        || !unit.contains(':')
-                        || !matches!(
-                            outcome,
-                            "hit" | "miss" | "bypass" | "unconsulted" | "verification"
-                        )
+            AgentRequest::RecordDebug { target, message } => {
+                async {
+                    if target.is_empty()
+                        || target.len() > 256
+                        || target.contains(['\n', '\r', '\0'])
+                        || message.is_empty()
+                        || message.len() > MAX_DIAGNOSTIC_BYTES
+                        || message.contains(['\n', '\r', '\0'])
                     {
-                        bail!("invalid unit outcome");
+                        bail!("invalid shim debug record");
                     }
-                    self.stats
-                        .unit_outcomes
-                        .lock()
-                        .unwrap()
-                        .entry(unit)
-                        .or_default()
-                        .insert(outcome.to_string());
-                } else if target == compilers::COMPILATION_RECORDED {
-                    if let Some((run, record)) = self.compilation_record(&message)? {
-                        self.recorded_compilers.recorded(&run, record)?;
-                    }
-                } else if target == compilers::COMPILATION_UNCONSULTED {
-                    if let Some((_, record)) = self.compilation_record(&message)? {
-                        self.recorded_compilers.unconsulted(record)?;
-                    }
-                } else if target == "mbx::scheduler-progress" {
-                    // Transient warning-level feedback: do not spend the
-                    // diagnostic budget or accumulate warning-browser entries
-                    // for a new elapsed time or queue position every minute.
-                    if !self.progress_busy.swap(true, Ordering::AcqRel) {
-                        let busy = Arc::clone(&self.progress_busy);
-                        let reporter = self.progress_reporter.clone();
-                        // A full stderr pipe must not occupy cache request
-                        // workers. At most one detached print is outstanding;
-                        // further notices are best-effort and can be dropped.
-                        if std::thread::Builder::new()
-                            .name("mbx-progress-output".into())
-                            .spawn(move || {
-                                struct Reset(Arc<AtomicBool>);
-                                impl Drop for Reset {
-                                    fn drop(&mut self) {
-                                        self.0.store(false, Ordering::Release);
-                                    }
-                                }
-                                let _reset = Reset(busy);
-                                if let Some(reporter) = reporter {
-                                    reporter(&message);
-                                } else {
-                                    eprintln!("mbx[warning]: {message}");
-                                }
-                            })
-                            .is_err()
+                    if target == "mbx::unit-outcome" {
+                        let (unit, outcome): (String, String) = serde_json::from_str(&message)?;
+                        // Recorded as what the cache did, which is the column the
+                        // TUI shows. Whether a compilation kept incremental state
+                        // is reported by the summary, not per unit.
+                        let (outcome, _) = lookup_outcome(&outcome);
+                        if unit.len() > 256
+                            || !unit.contains(':')
+                            || !matches!(
+                                outcome,
+                                "hit" | "miss" | "bypass" | "unconsulted" | "verification"
+                            )
                         {
-                            self.progress_busy.store(false, Ordering::Release);
+                            bail!("invalid unit outcome");
                         }
+                        self.stats
+                            .unit_outcomes
+                            .lock()
+                            .unwrap()
+                            .entry(unit)
+                            .or_default()
+                            .insert(outcome.to_string());
+                    } else if target == compilers::COMPILATION_RECORDED {
+                        if let Some((run, record)) = self.compilation_record(&message).await? {
+                            self.recorded_compilers.recorded(&run, record)?;
+                        }
+                    } else if target == compilers::COMPILATION_UNCONSULTED {
+                        if let Some((_, record)) = self.compilation_record(&message).await? {
+                            self.recorded_compilers.unconsulted(record)?;
+                        }
+                    } else if target == "mbx::scheduler-progress" {
+                        // Transient warning-level feedback: do not spend the
+                        // diagnostic budget or accumulate warning-browser entries
+                        // for a new elapsed time or queue position every minute.
+                        if !self.progress_busy.swap(true, Ordering::AcqRel) {
+                            let busy = Arc::clone(&self.progress_busy);
+                            let reporter = self.progress_reporter.clone();
+                            // A full stderr pipe must not occupy cache request
+                            // workers. At most one detached print is outstanding;
+                            // further notices are best-effort and can be dropped.
+                            if std::thread::Builder::new()
+                                .name("mbx-progress-output".into())
+                                .spawn(move || {
+                                    struct Reset(Arc<AtomicBool>);
+                                    impl Drop for Reset {
+                                        fn drop(&mut self) {
+                                            self.0.store(false, Ordering::Release);
+                                        }
+                                    }
+                                    let _reset = Reset(busy);
+                                    if let Some(reporter) = reporter {
+                                        reporter(&message);
+                                    } else {
+                                        eprintln!("mbx[warning]: {message}");
+                                    }
+                                })
+                                .is_err()
+                            {
+                                self.progress_busy.store(false, Ordering::Release);
+                            }
+                        }
+                    } else {
+                        debug!(target: &target, "{message}");
                     }
-                } else {
-                    debug!(target: &target, "{message}");
+                    Ok(AgentResponse::DebugRecorded)
                 }
-                Ok(AgentResponse::DebugRecorded)
-            })(),
+                .await
+            }
             AgentRequest::RecordError { message } => {
                 self.record_diagnostic(DiagnosticLevel::Error, message)
             }
@@ -3729,11 +3732,13 @@ impl CacheAgent {
     /// A shim knows the run it was given, which is the task identity for a
     /// Cargo session and a fresh identity for each standalone run. Records are
     /// kept by task, so a run this agent is not holding is ignored.
-    fn compilation_record(
+    async fn compilation_record(
         &self,
         message: &str,
     ) -> Result<Option<(String, compilers::CompilationRecord)>> {
         let mut record = compilers::parse(message)?;
+        // Private inputs can skip prediction lookup entirely.
+        self.ensure_task_loaded(&record.task).await;
         let Some(task) = self
             .task_actions
             .lock()

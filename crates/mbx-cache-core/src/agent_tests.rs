@@ -1778,6 +1778,33 @@ async fn compiler_session(
 }
 
 #[tokio::test]
+async fn unconsulted_compilation_loads_the_session_before_reporting_compiler_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let task = "c".repeat(64);
+    compiler_session(&cache, &task, "rustc 1.99.0").await;
+    let agent = CacheAgent::new(&cache, "test-version").with_task_loader(std::sync::Arc::new(
+        |agent, task| Box::pin(async move { agent.begin_session_task(task).await.unwrap() }),
+    ));
+    let response = agent
+        .respond(AgentRequest::RecordDebug {
+            target: crate::COMPILATION_UNCONSULTED.into(),
+            message: serde_json::to_string(&crate::CompilationRecord {
+                task,
+                kind: "rustc;lib;dep-info,link;0123456789abcdef".into(),
+                compiler: "rustc 1.100.0".into(),
+            })
+            .unwrap(),
+        })
+        .await;
+    assert!(matches!(response, AgentResponse::DebugRecorded));
+    assert_eq!(
+        agent.stats().compiler_changes,
+        std::collections::BTreeMap::from([(("rustc 1.99.0".into(), "rustc 1.100.0".into()), 1)])
+    );
+}
+
+#[tokio::test]
 async fn compiler_records_from_a_standalone_run_are_kept_under_its_task() {
     let directory = tempfile::tempdir().unwrap();
     let cache = directory.path().join("cache");

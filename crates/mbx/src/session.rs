@@ -315,6 +315,7 @@ pub struct CacheSession {
     started: Instant,
     shutdown: Mutex<Option<oneshot::Sender<()>>>,
     server: Mutex<Option<JoinHandle<Result<()>>>>,
+    prefetch_manifest: bool,
     /// The manifest load `begin` started ahead of the first shim.
     manifest_load: Mutex<Option<JoinHandle<()>>>,
     task: Arc<SessionTask>,
@@ -440,7 +441,9 @@ impl CacheSession {
             debug!("could not prepare the export lock before starting the build: {error}");
         }
         let task = Arc::new(SessionTask::default());
-        let agent = if let Some(remote) = action_remote_cache(config, &store).await? {
+        let remote = action_remote_cache(config, &store).await?;
+        let prefetch_manifest = remote.is_some();
+        let agent = if let Some(remote) = remote {
             CacheAgent::new_remote_with_download_limit(
                 store.clone(),
                 VERSION,
@@ -511,6 +514,7 @@ impl CacheSession {
             started: Instant::now(),
             shutdown: Mutex::new(Some(shutdown_tx)),
             server: Mutex::new(Some(server)),
+            prefetch_manifest,
             manifest_load: Mutex::new(None),
             task,
         })
@@ -548,11 +552,11 @@ impl CacheSession {
         }
         self.offer_earlier_lockfiles(&identity, workspace_root);
         let _ = self.task.identity.set(identity.clone());
-        // Read now, in the background, rather than when the first shim
-        // connects: cargo spends its own startup planning the build, and that
-        // is time the manifest can be parsed in instead of stalling the first
-        // compilation on it.
-        {
+        let (export_group, export_lease) =
+            export_run_lease(&self.store, std::env::var(CACHE_EXPORT_GROUP_ENV).ok());
+        // Overlap network latency with Cargo planning. Local builds can wait
+        // for the first prediction request unless a group needs a receipt.
+        if self.prefetch_manifest || export_group.is_some() {
             let agent = self.agent.clone();
             let task = Arc::clone(&self.task);
             let load = tokio::spawn(async move {
@@ -560,8 +564,6 @@ impl CacheSession {
             });
             *self.manifest_load.lock().unwrap() = Some(load);
         }
-        let (export_group, export_lease) =
-            export_run_lease(&self.store, std::env::var(CACHE_EXPORT_GROUP_ENV).ok());
         let action_run = Some(ActionRun {
             run: identity.clone(),
             receipt: build_receipt_run(&identity),

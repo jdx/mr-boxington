@@ -646,6 +646,7 @@ async fn a_session_with_no_shim_connection_does_not_load_a_manifest() {
         .await
         .unwrap();
 
+    assert!(session.manifest_load.lock().unwrap().is_none());
     assert!(session.task.initialized.get().is_none());
     run.commit().await.unwrap();
     assert!(session.task.initialized.get().is_none());
@@ -657,9 +658,10 @@ async fn finishing_waits_for_the_manifest_load_that_is_running() {
     let cache = tempfile::tempdir().unwrap();
     let session_dir = tempfile::tempdir().unwrap();
     let config = test_config(cache.path());
-    let session = CacheSession::start(session_dir.path(), &config)
+    let mut session = CacheSession::start(session_dir.path(), &config)
         .await
         .unwrap();
+    session.prefetch_manifest = true;
     let workspace = tempfile::tempdir().unwrap();
     session
         .begin(
