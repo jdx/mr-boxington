@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.5](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.4...mbx-cache-store-v0.3.5) - 2026-12-19
+
+### Fixed
+
+- *(gc)* keep what each live checkout's latest build used when trimming to size ([#1237](https://github.com/jdx/mr-boxington/pull/1237))
+
 ## [0.3.4](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.3...mbx-cache-store-v0.3.4) - 2026-12-18
 
 ### Added

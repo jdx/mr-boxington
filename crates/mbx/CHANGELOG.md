@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.4.0](https://github.com/jdx/mr-boxington/compare/v2.3.0...v2.4.0) - 2026-12-19
+
+### Added
+
+- *(build-server)* send dependency compiles before this machine fills up ([#1243](https://github.com/jdx/mr-boxington/pull/1243))
+- *(config)* cache inside a project's own rustc-wrapper with wrap_existing_wrapper ([#1241](https://github.com/jdx/mr-boxington/pull/1241))
+- *(cache)* cache Windows executables that export symbols with /EXPORT: ([#1240](https://github.com/jdx/mr-boxington/pull/1240))
+
+### Fixed
+
+- *(build-server)* report a missing sandbox ahead of a missing target ([#1244](https://github.com/jdx/mr-boxington/pull/1244))
+- *(build-server)* refuse cross-compiles for a target the server lacks ([#1236](https://github.com/jdx/mr-boxington/pull/1236))
+- *(shim)* fall back to rustup's Cargo when PATH has none ([#1242](https://github.com/jdx/mr-boxington/pull/1242))
+- *(build-server)* offload crates with credential-named Rust modules such as syn ([#1238](https://github.com/jdx/mr-boxington/pull/1238))
+
 ## [2.3.0](https://github.com/jdx/mr-boxington/compare/v2.2.0...v2.3.0) - 2026-12-18
 
 ### Added
