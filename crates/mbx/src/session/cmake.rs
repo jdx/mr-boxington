@@ -19,7 +19,7 @@ use super::{
 };
 use eyre::Result;
 use mbx_cache_cc::CcLanguage;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -243,6 +243,8 @@ fn named_compilers(arguments: &[OsString]) -> Chosen {
     let mut positional = None;
     let mut fresh = false;
     let mut undecided = false;
+    // Languages a `-U` removed and no later `-D` named again.
+    let mut unset: BTreeSet<&'static str> = BTreeSet::new();
     let mut remaining = arguments.iter();
     while let Some(argument) = remaining.next() {
         let text = argument.to_string_lossy();
@@ -313,18 +315,19 @@ fn named_compilers(arguments: &[OsString]) -> Chosen {
             for (key, language) in [("CMAKE_C_COMPILER", "c"), ("CMAKE_CXX_COMPILER", "cxx")] {
                 if glob_matches(definition, key) {
                     chosen.remove(language);
-                    undecided = true;
+                    unset.insert(language);
                 }
             }
         } else if let Some((key, value)) = definition.split_once('=')
             && let Some(language) = compiler_language(key)
         {
             chosen.insert(language, value.into());
+            unset.remove(language);
         }
     }
     Chosen {
         compilers: chosen.into_values().collect(),
-        undecided,
+        undecided: undecided || !unset.is_empty(),
     }
 }
 
@@ -674,6 +677,12 @@ mod tests {
         let build = tree.path().display().to_string();
         // C is detected again, and may be cl.exe.
         assert!(keeps_environment(&["-UCMAKE_C_COMPILER", &build]));
+        // Named again after the unset, the choice is settled.
+        assert!(!keeps_environment(&[
+            "-UCMAKE_C_COMPILER",
+            "-DCMAKE_C_COMPILER=/other/clang",
+            &build
+        ]));
         // A preset's tree and compilers are not read; its name is not a path.
         assert!(keeps_environment(&["--preset", &build]));
         assert!(keeps_environment(&["--preset=ci"]));
