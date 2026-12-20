@@ -148,11 +148,16 @@ fn configured_rustc(
     // name the compiler.
     if config_files_include_others(
         &directory,
-        super::launch::cargo_home_for(&directory, environment).as_deref(),
+        super::launch::cargo_home_for(&invocation_dir(working_dir, arguments), environment)
+            .as_deref(),
     ) {
         return Configured::Unresolvable;
     }
-    match cargo_config2::Config::load_with_cwd(directory) {
+    match super::launch::load_invocation_config(
+        &invocation_dir(working_dir, arguments),
+        arguments,
+        environment,
+    ) {
         Ok(config) => match config.build.rustc {
             Some(rustc) => Configured::Program(rustc.into()),
             None => Configured::No,

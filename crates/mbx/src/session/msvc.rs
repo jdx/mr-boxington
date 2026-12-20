@@ -78,11 +78,12 @@ impl MsvcEnvironment {
         std::env::split_paths(include).any(|directory| {
             let lowered = directory.to_string_lossy().to_ascii_lowercase();
             let lowered = lowered.replace('\\', "/");
+            let lowered = lowered.trim_end_matches('/');
             lowered.contains("/vc/tools/msvc/")
                 || lowered.contains("/include/")
-                    && (lowered.ends_with("/ucrt")
-                        || lowered.ends_with("/um")
-                        || lowered.ends_with("/shared"))
+                    && ["/ucrt", "/um", "/shared", "/winrt", "/cppwinrt"]
+                        .iter()
+                        .any(|leaf| lowered.ends_with(leaf))
         })
     }
 
@@ -429,6 +430,17 @@ mod tests {
         let other = std::env::join_paths(["/usr/include"]).unwrap();
         assert!(MsvcEnvironment::include_has_headers(&sdk));
         assert!(MsvcEnvironment::include_has_headers(&toolset));
+        for directory in [
+            "/kits/Windows Kits/10/Include/10.0.1/um/",
+            "/kits/Windows Kits/10/Include/10.0.1/winrt",
+            "/kits/Windows Kits/10/Include/10.0.1/cppwinrt",
+        ] {
+            let include = std::env::join_paths([directory]).unwrap();
+            assert!(
+                MsvcEnvironment::include_has_headers(&include),
+                "{directory}"
+            );
+        }
         assert!(!MsvcEnvironment::include_has_headers(&other));
         assert!(!MsvcEnvironment::include_has_headers(OsStr::new("")));
     }

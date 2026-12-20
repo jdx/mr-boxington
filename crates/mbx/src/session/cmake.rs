@@ -191,18 +191,6 @@ pub fn dispatch() -> Option<ExitCode> {
         .unwrap_or_else(|| "cmake".into());
     let mut arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let mut command = Command::new(program);
-    // CMake runs the compiler itself, so the directories `cl.exe` needs have
-    // to be in the environment it starts with -- unless the build already put a
-    // toolset's or SDK's headers there, as a cross target cmake-rs set up does.
-    if let Some(msvc) = super::msvc::MsvcEnvironment::from_process() {
-        if std::env::var_os("INCLUDE")
-            .is_some_and(|include| super::msvc::MsvcEnvironment::include_has_headers(&include))
-        {
-            msvc.apply_roots_to_command(&mut command);
-        } else {
-            msvc.apply_to_command(&mut command);
-        }
-    }
     if configures(&arguments) {
         let launchers = rewrite_compilers(&mut arguments, &read_map(COMPILERS));
         command.envs(add_launchers(
@@ -211,7 +199,53 @@ pub fn dispatch() -> Option<ExitCode> {
             &launchers,
         ));
     }
+    // CMake runs the compiler itself, so the directories `cl.exe` needs have
+    // to be in the environment it starts with -- unless the build already put a
+    // toolset's or SDK's headers there, as a cross target cmake-rs set up does,
+    // or named a compiler of its own that is not the one these belong to.
+    if let Some(msvc) = super::msvc::MsvcEnvironment::from_process()
+        && !names_another_compiler(&arguments, &msvc)
+    {
+        if std::env::var_os("INCLUDE")
+            .is_some_and(|include| super::msvc::MsvcEnvironment::include_has_headers(&include))
+        {
+            msvc.apply_roots_to_command(&mut command);
+        } else {
+            msvc.apply_to_command(&mut command);
+        }
+    }
     Some(run_cmake(command, arguments))
+}
+
+/// Whether a configure names a C or C++ compiler other than `msvc`'s, so that
+/// the directories found for `msvc` are not what that build compiles against.
+fn names_another_compiler(arguments: &[OsString], msvc: &super::msvc::MsvcEnvironment) -> bool {
+    let mut after_define = false;
+    for argument in arguments {
+        let Some(text) = argument.to_str() else {
+            after_define = false;
+            continue;
+        };
+        let definition = if let Some(value) = text.strip_prefix("-D") {
+            value
+        } else if after_define {
+            text
+        } else {
+            continue;
+        };
+        after_define = text == "-D";
+        let Some((key, value)) = definition.split_once('=') else {
+            continue;
+        };
+        if matches!(
+            key.split(':').next().unwrap(),
+            "CMAKE_C_COMPILER" | "CMAKE_CXX_COMPILER"
+        ) && !msvc.is_for(OsStr::new(value))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a CMake command line configures a build tree.
@@ -433,6 +467,25 @@ fn rewrite_compilers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compiler_of_its_own_keeps_the_caller_environment() {
+        let msvc = super::super::msvc::MsvcEnvironment {
+            compiler: "/vs/cl.exe".into(),
+            ..Default::default()
+        };
+        let arguments =
+            |values: &[&str]| -> Vec<OsString> { values.iter().map(OsString::from).collect() };
+        assert!(!names_another_compiler(&arguments(&["-S", "src"]), &msvc));
+        assert!(!names_another_compiler(
+            &arguments(&["-DCMAKE_C_COMPILER:FILEPATH=/vs/cl.exe"]),
+            &msvc
+        ));
+        assert!(names_another_compiler(
+            &arguments(&["-D", "CMAKE_CXX_COMPILER=/other/g++"]),
+            &msvc
+        ));
+    }
 
     #[test]
     fn compiler_definitions_keep_types_spaces_and_unrelated_options() {
