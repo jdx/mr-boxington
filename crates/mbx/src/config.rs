@@ -7,7 +7,10 @@ use crate::util::parse_duration;
 use bytesize::ByteSize;
 use eyre::{Context, Result, bail};
 pub(crate) use mbx_cache_cargo::config_file_path;
-use mbx_cache_core::{RemoteCacheMode, S3ConditionalWrites};
+use mbx_cache_core::{
+    DEFAULT_S3_COMPRESSION_LEVEL, MAX_S3_COMPRESSION_LEVEL, MIN_S3_COMPRESSION_LEVEL,
+    RemoteCacheMode, S3Compression, S3ConditionalWrites, validate_s3_compression_level,
+};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -733,6 +736,23 @@ struct RawRemote {
         choices("auto", "required", "off")
     )]
     s3_conditional_writes: String,
+    /// Compression applied to blobs uploaded to an S3 remote cache.
+    ///
+    /// `none` stores blobs uncompressed. `zstd` compresses uploaded blobs and
+    /// sets `Content-Encoding: zstd`. Downloads inspect `Content-Encoding`, so
+    /// uncompressed and zstd-compressed blobs remain readable regardless of
+    /// this setting.
+    #[usage(
+        env = "MBX_REMOTE_S3_COMPRESSION",
+        default = "none",
+        choices("none", "zstd")
+    )]
+    s3_compression: String,
+    /// Zstd compression level for S3 remote cache blobs (1–22).
+    ///
+    /// Only used when `remote.s3_compression` is `zstd`.
+    #[usage(env = "MBX_REMOTE_S3_COMPRESSION_LEVEL", default = 1)]
+    s3_compression_level: i64,
 }
 
 #[derive(Debug, usage_rs::Config)]
@@ -1282,7 +1302,7 @@ impl std::str::FromStr for SchedulerPriority {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RemoteSettings {
     pub url: Option<String>,
     pub namespace: Option<String>,
@@ -1295,6 +1315,28 @@ pub struct RemoteSettings {
     pub s3_region: Option<String>,
     pub s3_force_path_style: Option<bool>,
     pub s3_conditional_writes: S3ConditionalWrites,
+    pub s3_compression: S3Compression,
+    pub s3_compression_level: i32,
+}
+
+impl Default for RemoteSettings {
+    fn default() -> Self {
+        Self {
+            url: None,
+            namespace: None,
+            token: None,
+            token_file: None,
+            oidc_audience: None,
+            mode: RemoteCacheMode::default(),
+            trust_writes: false,
+            s3_endpoint: None,
+            s3_region: None,
+            s3_force_path_style: None,
+            s3_conditional_writes: S3ConditionalWrites::default(),
+            s3_compression: S3Compression::default(),
+            s3_compression_level: DEFAULT_S3_COMPRESSION_LEVEL,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1855,6 +1897,18 @@ impl Config {
             .s3_conditional_writes
             .parse()
             .wrap_err(Invalid("remote.s3_conditional_writes"))?;
+        let s3_compression = raw
+            .remote
+            .s3_compression
+            .parse()
+            .wrap_err(Invalid("remote.s3_compression"))?;
+        let s3_compression_level = i32::try_from(raw.remote.s3_compression_level)
+            .ok()
+            .filter(|level| validate_s3_compression_level(*level).is_ok())
+            .ok_or_else(|| {
+                eyre::eyre!("expected {MIN_S3_COMPRESSION_LEVEL}–{MAX_S3_COMPRESSION_LEVEL}")
+                    .wrap_err(Invalid("remote.s3_compression_level"))
+            })?;
         let http = HttpSettings {
             timeout: parse_duration(&raw.http.timeout).wrap_err(Invalid("http.timeout"))?,
             download_timeout: parse_duration(&raw.http.download_timeout)
@@ -1983,6 +2037,8 @@ impl Config {
                 s3_region: raw.remote.s3_region,
                 s3_force_path_style: raw.remote.s3_force_path_style,
                 s3_conditional_writes,
+                s3_compression,
+                s3_compression_level,
             },
             http,
         };
@@ -2997,6 +3053,11 @@ mod tests {
         assert_eq!(
             config.remote.s3_conditional_writes,
             S3ConditionalWrites::Auto
+        );
+        assert_eq!(config.remote.s3_compression, S3Compression::None);
+        assert_eq!(
+            config.remote.s3_compression_level,
+            DEFAULT_S3_COMPRESSION_LEVEL
         );
         assert_eq!(config.http.timeout, DEFAULT_HTTP_TIMEOUT);
         assert_eq!(config.http.download_timeout, DEFAULT_HTTP_DOWNLOAD_TIMEOUT);
@@ -4235,6 +4296,43 @@ default = "rust-lld"
             "invalid scheduler.cpus: must be a positive count\n\
              MBX_SCHEDULER_CPUS sets it; change or unset that variable"
         );
+    }
+
+    #[test]
+    fn s3_compression_settings_parse_and_validate() {
+        let config = configured(
+            Some("[remote]\ns3_compression = \"zstd\"\ns3_compression_level = 6\n"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(config.remote.s3_compression, S3Compression::Zstd);
+        assert_eq!(config.remote.s3_compression_level, 6);
+
+        let env_config = configured(
+            Some("[remote]\ns3_compression = \"none\"\ns3_compression_level = 1\n"),
+            &[
+                ("MBX_REMOTE_S3_COMPRESSION", "zstd"),
+                ("MBX_REMOTE_S3_COMPRESSION_LEVEL", "19"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(env_config.remote.s3_compression, S3Compression::Zstd);
+        assert_eq!(env_config.remote.s3_compression_level, 19);
+
+        let bad_mode = configured(Some("[remote]\ns3_compression = \"gzip\"\n"), &[]).unwrap_err();
+        assert!(
+            format!("{bad_mode:#}").contains("s3_compression"),
+            "{bad_mode:#}"
+        );
+
+        for bad_level in ["0", "-1", "23"] {
+            let err =
+                configured(None, &[("MBX_REMOTE_S3_COMPRESSION_LEVEL", bad_level)]).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<Invalid>().map(|invalid| invalid.0),
+                Some("remote.s3_compression_level")
+            );
+        }
     }
 
     #[test]

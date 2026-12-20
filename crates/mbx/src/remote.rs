@@ -8,9 +8,9 @@
 use crate::config::Config;
 use eyre::{Context as _, Result, bail};
 use mbx_cache_core::{
-    InstanceRoleCredentials, OciRemoteCacheConfig, RemoteCacheClient, RemoteCacheConfig,
-    S3ConditionalWrites, S3Credentials, S3RemoteCacheConfig, parse_oci_url,
-    reject_oci_parent_segments,
+    DEFAULT_S3_COMPRESSION_LEVEL, InstanceRoleCredentials, OciRemoteCacheConfig, RemoteCacheClient,
+    RemoteCacheConfig, S3Compression, S3ConditionalWrites, S3Credentials, S3RemoteCacheConfig,
+    parse_oci_url, reject_oci_parent_segments,
 };
 use std::time::{Duration, SystemTime};
 use url::Url;
@@ -369,11 +369,7 @@ pub(crate) fn remote_client_with(
         }
         return oci_client(config, &url, namespace).map(Some);
     }
-    if config.remote.s3_endpoint.is_some()
-        || config.remote.s3_region.is_some()
-        || config.remote.s3_force_path_style.is_some()
-        || config.remote.s3_conditional_writes != S3ConditionalWrites::default()
-    {
+    if has_s3_settings(&config.remote) {
         bail!("remote.s3_* settings apply to an s3:// remote cache URL, but remote.url is {url}");
     }
     Ok(Some(
@@ -391,6 +387,15 @@ pub(crate) fn remote_client_with(
         .with_read_stall_budget(config.http.read_stall_budget)
         .with_write_stall_budget(config.http.write_stall_budget),
     ))
+}
+
+fn has_s3_settings(remote: &crate::config::RemoteSettings) -> bool {
+    remote.s3_endpoint.is_some()
+        || remote.s3_region.is_some()
+        || remote.s3_force_path_style.is_some()
+        || remote.s3_conditional_writes != S3ConditionalWrites::default()
+        || remote.s3_compression != S3Compression::default()
+        || remote.s3_compression_level != DEFAULT_S3_COMPRESSION_LEVEL
 }
 
 fn url_has_control_characters(config: &Config) -> bool {
@@ -422,11 +427,7 @@ fn oci_client(config: &Config, url: &Url, namespace: String) -> Result<RemoteCac
              remove remote.oidc_audience and set MBX_REMOTE_TOKEN, or GITHUB_TOKEN on GitHub Actions"
         );
     }
-    if config.remote.s3_endpoint.is_some()
-        || config.remote.s3_region.is_some()
-        || config.remote.s3_force_path_style.is_some()
-        || config.remote.s3_conditional_writes != S3ConditionalWrites::default()
-    {
+    if has_s3_settings(&config.remote) {
         bail!("remote.s3_* settings apply to an s3:// remote cache URL, but remote.url is {url}");
     }
     let (registry, repository) = parse_oci_url(url)?;
@@ -566,6 +567,8 @@ fn s3_client(
         endpoint,
         force_path_style: config.remote.s3_force_path_style,
         conditional_writes: config.remote.s3_conditional_writes,
+        compression: config.remote.s3_compression,
+        compression_level: config.remote.s3_compression_level,
         credentials,
         connect_timeout: config.http.timeout,
         read_timeout: config.http.timeout,
@@ -1122,6 +1125,14 @@ mod tests {
             },
             RemoteSettings {
                 s3_conditional_writes: S3ConditionalWrites::Required,
+                ..RemoteSettings::default()
+            },
+            RemoteSettings {
+                s3_compression: S3Compression::Zstd,
+                ..RemoteSettings::default()
+            },
+            RemoteSettings {
+                s3_compression_level: 3,
                 ..RemoteSettings::default()
             },
         ] {

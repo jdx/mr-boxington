@@ -463,6 +463,31 @@ GitHub Actions OIDC token audience for authenticating to a cache server.
 
 GitHub Actions only; the job needs `id-token: write`. An `s3://` or `oci://` remote refuses it.
 
+### `remote.s3_compression`
+
+- **Type:** `string`
+- **Default:** `none`
+- **Set with:** `MBX_REMOTE_S3_COMPRESSION`
+
+Compression applied to blobs uploaded to an S3 remote cache.
+
+`none` stores blobs uncompressed. `zstd` compresses uploaded blobs and sets `Content-Encoding: zstd`. Downloads inspect `Content-Encoding`, so uncompressed and zstd-compressed blobs remain readable regardless of this setting.
+
+**Choices:**
+- `none`
+- `zstd`
+
+
+### `remote.s3_compression_level`
+
+- **Type:** `int`
+- **Default:** `1`
+- **Set with:** `MBX_REMOTE_S3_COMPRESSION_LEVEL`
+
+Zstd compression level for S3 remote cache blobs (1–22).
+
+Only used when `remote.s3_compression` is `zstd`.
+
 ### `remote.s3_conditional_writes`
 
 - **Type:** `string`
