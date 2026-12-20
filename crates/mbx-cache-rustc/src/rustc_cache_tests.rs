@@ -4011,6 +4011,16 @@ fn only_a_file_starting_with_the_empty_resource_entry_is_a_compiled_resource() {
     write_compiled_resource(&object, "icon");
     assert!(!is_compiled_resource(&object), "only .res and .lib qualify");
     assert!(!is_compiled_resource(&directory.path().join("missing.res")));
+    // A resource past the size bound is never read whole into the key builder.
+    let huge = directory.path().join("huge.res");
+    write_compiled_resource(&huge, "icon");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&huge)
+        .unwrap()
+        .set_len(MAX_RESOURCE_BYTES + 1)
+        .unwrap();
+    assert!(!is_compiled_resource(&huge));
 }
 
 /// A resource handed to an MSVC link is a required input, keyed by content,

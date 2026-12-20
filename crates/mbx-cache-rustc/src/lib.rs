@@ -2970,6 +2970,11 @@ const EMPTY_RESOURCE_ENTRY: [u8; 32] = [
     0, 0, 0, 0, 0,
 ];
 
+/// The largest compiled resource that is modeled. Icons and version blocks are
+/// kilobytes; a bound keeps the whole-file read the key builder does from
+/// allocating without limit for a file a build script made huge.
+const MAX_RESOURCE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Whether `path` is a compiled Windows resource: a regular file named `.res`,
 /// or `.lib` as `embed-resource` names it, that starts with the empty entry.
 fn is_compiled_resource(path: &Path) -> bool {
@@ -2986,7 +2991,9 @@ fn is_compiled_resource(path: &Path) -> bool {
     }
     // Only a regular file is ever opened: a named pipe or an unresponsive
     // network path must not stall classification.
-    if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+    if !std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_RESOURCE_BYTES)
+    {
         return false;
     }
     let mut header = [0u8; 32];
@@ -3270,8 +3277,12 @@ impl<'a> ActionBuilder<'a> {
             let keyed = inputs
                 .get(&self.normalize_input_path(path)?)
                 .ok_or_else(|| BypassReason::MissingRequiredInput(path.display().to_string()))?;
-            let bytes =
-                std::fs::read(self.context.working_dir.join(path)).map_err(|_| unmodeled())?;
+            let file = self.context.working_dir.join(path);
+            if std::fs::metadata(&file).map_or(true, |metadata| metadata.len() > MAX_RESOURCE_BYTES)
+            {
+                return Err(unmodeled());
+            }
+            let bytes = std::fs::read(&file).map_err(|_| unmodeled())?;
             if CacheDigest::blake3(&bytes) != *keyed {
                 return Err(BypassReason::InputChanged(path.clone()));
             }
