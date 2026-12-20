@@ -21,7 +21,7 @@ use locked::LockedPackages;
 use mbx_cache_core::{
     ActionPrediction, ActionSlot, CacheDigest, CacheDirectory, CapturedOutput, LocalCas,
     RemoteActionResult, TaskActionManifest, is_task_identity, merge_task_action_predictions,
-    task_manifest_actions,
+    read_task_manifest, task_manifest_actions, task_manifest_exists, write_task_manifest,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1220,16 +1220,11 @@ fn verify_pending(pending: &mut [PendingObject]) -> Result<()> {
 
 fn merge_imported_manifest(destination: &Path, mut imported: TaskActionManifest) -> Result<()> {
     let identity = imported.task.clone();
-    let destination_path = task_manifest_path(destination, &identity);
     let lock_path = task_manifest_lock_path(destination, &identity);
     std::fs::create_dir_all(lock_path.parent().expect("task manifest lock has a parent"))?;
     let mut lock = mbx_cache_core::open_shared_lock(&lock_path)?;
     lock.lock()?;
-    if let Ok(bytes) = std::fs::read(&destination_path)
-        && let Ok(existing) = serde_json::from_slice::<TaskActionManifest>(&bytes)
-        && existing.task == identity
-        && existing.validate()
-    {
+    if let Ok(Some(existing)) = read_task_manifest(destination, &identity) {
         let existing_predictions: BTreeMap<_, _> = existing
             .predictions
             .iter()
@@ -1251,7 +1246,7 @@ fn merge_imported_manifest(destination: &Path, mut imported: TaskActionManifest)
         imported.predictions =
             merge_task_action_predictions(existing.predictions, updates, &BTreeSet::new())?;
     }
-    write_atomic(&destination_path, &serde_json::to_vec(&imported)?)
+    write_task_manifest(destination, &imported)
 }
 
 /// Record a leaf object, deferring its content hash to `verify_pending`.
@@ -1335,7 +1330,10 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
     });
     for entry in manifests {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(identity) = name.strip_suffix(".json") else {
+        let Some(identity) = name
+            .strip_suffix(".bin")
+            .or_else(|| name.strip_suffix(".json"))
+        else {
             continue;
         };
         if !is_task_identity(identity) || live.contains(identity) {
@@ -1375,11 +1373,13 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
         match remove(&entry.path()) {
             Ok(Removal::Removed) => {
                 // Its compiler record describes this manifest, so it goes too,
-                // under the same lock.
-                if let Ok(record) = mbx_cache_core::compiler_record_path(store, identity) {
-                    let _ = std::fs::remove_file(record);
+                // under the same lock, once no manifest file remains for it.
+                if !task_manifest_exists(store, identity) {
+                    if let Ok(record) = mbx_cache_core::compiler_record_path(store, identity) {
+                        let _ = std::fs::remove_file(record);
+                    }
+                    removed.insert(identity.to_string());
                 }
-                removed.insert(identity.to_string());
                 prune.removed_manifests += 1;
                 prune.removed_bytes += metadata.len();
             }
@@ -1408,7 +1408,7 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
             };
             if !is_task_identity(identity)
                 || live.contains(identity)
-                || task_manifest_path(store, identity).exists()
+                || task_manifest_exists(store, identity)
             {
                 continue;
             }
@@ -1447,7 +1447,7 @@ fn prune_compiler_records(store: &Path, live: &BTreeSet<String>) {
         };
         if !is_task_identity(identity)
             || live.contains(identity)
-            || task_manifest_path(store, identity).exists()
+            || task_manifest_exists(store, identity)
         {
             continue;
         }
@@ -1462,7 +1462,7 @@ fn prune_compiler_records(store: &Path, live: &BTreeSet<String>) {
         let Some(guard) = claim_task_manifest_lock(&lock_path) else {
             continue;
         };
-        if idle(&entry.path()) && !task_manifest_path(store, identity).exists() {
+        if idle(&entry.path()) && !task_manifest_exists(store, identity) {
             let _ = std::fs::remove_file(entry.path());
         }
         // The lock stays: a build may already be waiting on it, and one that
@@ -1486,10 +1486,11 @@ fn claim_task_manifest_lock(path: &Path) -> Option<fslock::LockFile> {
     lock.try_lock().ok()?.then_some(lock)
 }
 
+#[cfg(test)]
 fn task_manifest_path(store: &Path, identity: &str) -> PathBuf {
     store
         .join(TASK_MANIFESTS_DIR)
-        .join(format!("{identity}.json"))
+        .join(format!("{identity}.bin"))
 }
 
 fn task_manifest_lock_path(store: &Path, identity: &str) -> PathBuf {
@@ -3755,19 +3756,9 @@ fn rooted_objects(
 /// The predictions in an identity's manifest. A missing or invalid manifest
 /// holds none, as for [`task_manifest_actions`].
 fn task_manifest_predictions(store: &Path, identity: &str) -> Result<Vec<ActionPrediction>> {
-    let path = store
-        .join(TASK_MANIFESTS_DIR)
-        .join(format!("{identity}.json"));
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(error).wrap_err_with(|| format!("failed to read {}", path.display()));
-        }
-    };
-    Ok(serde_json::from_slice::<TaskActionManifest>(&bytes)
+    Ok(read_task_manifest(store, identity)
         .ok()
-        .filter(|manifest| manifest.task == identity && manifest.validate())
+        .flatten()
         .map(|manifest| manifest.predictions)
         .unwrap_or_default())
 }

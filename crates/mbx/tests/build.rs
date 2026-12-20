@@ -11178,27 +11178,26 @@ fn workspace_compilation_skips_flight(as_dependency: bool) {
         &settings,
     );
     let prediction = find_files(&store.join("actions/task-manifests/v1"), |path| {
-        path.extension().is_some_and(|ext| ext == "json")
+        path.extension()
+            .is_some_and(|ext| ext == "bin" || ext == "json")
     })
     .into_iter()
     .flat_map(|path| {
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        manifest["predictions"].as_array().unwrap().clone()
+        let task = path.file_stem().unwrap().to_str().unwrap();
+        mbx_cache_core::read_task_manifest(&store.join("actions"), task)
+            .unwrap()
+            .unwrap()
+            .predictions
     })
     .find(|prediction| {
-        prediction["adapter"] == "rustc"
-            && serde_json::from_str::<serde_json::Value>(prediction["payload"].as_str().unwrap())
-                .unwrap()["crate_name"]
+        prediction.adapter == "rustc"
+            && serde_json::from_str::<serde_json::Value>(&prediction.payload).unwrap()["crate_name"]
                 == "fixture"
     })
     .expect("the workspace compilation published a cache prediction");
     let flights = store.join("scheduler/inflight");
     std::fs::create_dir_all(&flights).unwrap();
-    let lock_path = flights.join(format!(
-        "rustc-{}",
-        prediction["invocation"]["hash"].as_str().unwrap()
-    ));
+    let lock_path = flights.join(format!("rustc-{}", prediction.invocation.hash));
     let mut holder = fslock::LockFile::open(&lock_path).unwrap();
     assert!(holder.try_lock().unwrap());
     std::fs::write(

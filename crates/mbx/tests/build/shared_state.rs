@@ -973,24 +973,26 @@ pub(super) fn forget_predictions_of(store: &Path, krate: &str) -> usize {
     let mut forgotten = Vec::new();
     for path in find_files(&store.join("actions/task-manifests/v1"), |path| {
         path.extension()
-            .is_some_and(|extension| extension == "json")
+            .is_some_and(|extension| extension == "bin" || extension == "json")
     }) {
-        let mut manifest: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let Some(predictions) = manifest["predictions"].as_array_mut() else {
+        let Some(task) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
-        predictions.retain(|prediction| {
-            let names_crate = prediction["payload"]
-                .as_str()
-                .and_then(|payload| serde_json::from_str::<serde_json::Value>(payload).ok())
+        let Some(mut manifest) =
+            mbx_cache_core::read_task_manifest(&store.join("actions"), task).unwrap()
+        else {
+            continue;
+        };
+        manifest.predictions.retain(|prediction| {
+            let names_crate = serde_json::from_str::<serde_json::Value>(&prediction.payload)
+                .ok()
                 .is_some_and(|payload| payload["crate_name"] == krate);
-            if names_crate && let Some(hash) = prediction["invocation"]["hash"].as_str() {
-                forgotten.push(hash.to_string());
+            if names_crate {
+                forgotten.push(prediction.invocation.hash.clone());
             }
             !names_crate
         });
-        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        mbx_cache_core::write_task_manifest(&store.join("actions"), &manifest).unwrap();
     }
     let flights = store.join("scheduler/inflight");
     if flights.exists() {
