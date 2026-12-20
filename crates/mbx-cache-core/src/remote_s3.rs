@@ -35,7 +35,6 @@ use reqwest::header::{
 };
 use sha2::Digest as _;
 use std::fs;
-use std::io::{Seek, SeekFrom};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1223,8 +1222,7 @@ impl S3RemoteCache {
                 Some("zstd"),
             ),
             PreparedBlob::ZstdFile { file, length, .. } => {
-                let (payload, length, body) =
-                    rewind_unsigned_file_body(file, *length, &timer).await?;
+                let (payload, length, body) = positioned_unsigned_file_body(file, *length, &timer);
                 (payload, length, body, Some("zstd"))
             }
         };
@@ -1339,19 +1337,19 @@ impl S3RemoteCache {
         }
     }
 
-    /// Store a pre-compressed anonymous staging file create-only, rewinding it
-    /// to offset 0 before each attempt.
+    /// Store a pre-compressed anonymous staging file create-only, streaming
+    /// each attempt from offset 0 with an independent positional cursor.
     async fn put_create_staged_zstd_file(
         &self,
         url: &Url,
-        file: &std::fs::File,
+        file: &Arc<std::fs::File>,
         length: u64,
     ) -> Result<bool> {
         let mut dropped_condition = false;
         loop {
             let conditional = self.conditionals_enabled() && !dropped_condition;
             let timer = UploadTimer::new(self.upload_idle_timeout);
-            let (payload, length, body) = rewind_unsigned_file_body(file, length, &timer).await?;
+            let (payload, length, body) = positioned_unsigned_file_body(file, length, &timer);
             let mut request = self
                 .signed_from(&self.upload_client, reqwest::Method::PUT, url, &payload)
                 .await?
@@ -1470,7 +1468,7 @@ enum PreparedBlob<'a> {
         verified: bool,
     },
     ZstdFile {
-        file: std::fs::File,
+        file: Arc<std::fs::File>,
         length: u64,
         verified: bool,
     },
@@ -1498,7 +1496,7 @@ impl<'a> PreparedBlob<'a> {
                     let (compressed, length, verified) =
                         compress_zstd_file(file.path(), digest, level).await?;
                     Ok(Self::ZstdFile {
-                        file: compressed,
+                        file: Arc::new(compressed),
                         length,
                         verified,
                     })
@@ -1507,7 +1505,7 @@ impl<'a> PreparedBlob<'a> {
                     let (compressed, length, verified) =
                         compress_zstd_file(path, digest, level).await?;
                     Ok(Self::ZstdFile {
-                        file: compressed,
+                        file: Arc::new(compressed),
                         length,
                         verified,
                     })
@@ -1743,18 +1741,54 @@ async fn unsigned_file_body(
     Ok((PayloadHash::Unsigned, length, body))
 }
 
-/// Rewind an open staging file to offset 0 and stream it as an unsigned body.
-async fn rewind_unsigned_file_body(
-    file: &std::fs::File,
+#[cfg(unix)]
+fn read_file_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_file_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
+
+/// Stream an open staging file from offset 0 using positional reads so each
+/// attempt maintains its own independent cursor and can never collide with an
+/// in-flight read from a previous timed-out or aborted attempt.
+fn positioned_unsigned_file_body(
+    file: &Arc<std::fs::File>,
     length: u64,
     timer: &UploadTimer,
-) -> Result<(PayloadHash, u64, reqwest::Body)> {
-    let mut handle = file.try_clone()?;
-    handle.seek(SeekFrom::Start(0))?;
-    let body = timer.stream(tokio_util::io::ReaderStream::new(
-        tokio::fs::File::from_std(handle),
-    ));
-    Ok((PayloadHash::Unsigned, length, body))
+) -> (PayloadHash, u64, reqwest::Body) {
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let stream = futures_util::stream::try_unfold(
+        (Arc::clone(file), 0u64),
+        move |(file, offset)| async move {
+            if offset >= length {
+                return Ok(None);
+            }
+            let to_read = ((length - offset) as usize).min(CHUNK_SIZE);
+            let read_file = Arc::clone(&file);
+            let chunk = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                let mut buf = vec![0u8; to_read];
+                let read = read_file_at(&read_file, &mut buf, offset)?;
+                buf.truncate(read);
+                Ok(buf)
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+            if chunk.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "staged zstd file ended before its recorded length",
+                ));
+            }
+            let next_offset = offset + chunk.len() as u64;
+            Ok(Some((bytes::Bytes::from(chunk), (file, next_offset))))
+        },
+    );
+    (PayloadHash::Unsigned, length, timer.stream(stream))
 }
 
 /// A concurrent conditional write, which S3 asks callers to retry.
