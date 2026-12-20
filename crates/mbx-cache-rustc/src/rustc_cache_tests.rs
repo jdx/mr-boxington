@@ -73,6 +73,45 @@ fn path_mappings_resolve_symlinked_roots_for_missing_outputs() {
 
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn dependency_search_paths_preserve_aliases_and_missing_suffixes() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("profile");
+    let build = profile.join("build");
+    std::fs::create_dir_all(build.join("first/id/out")).unwrap();
+    std::os::unix::fs::symlink("first", build.join("second")).unwrap();
+    let alias = directory.path().join("alias");
+    std::os::unix::fs::symlink(&profile, &alias).unwrap();
+    let invocation = RustcInvocation::parse(&[
+        "--crate-name=helper".into(),
+        "--crate-type=lib".into(),
+        "--emit=dep-info,metadata".into(),
+        "--out-dir=target".into(),
+        "lib.rs".into(),
+    ])
+    .unwrap();
+    let context = ActionContext {
+        working_dir: directory.path().to_owned(),
+        path_mappings: vec![PathMapping::new(&alias, "profile")],
+        ..context(&[])
+    };
+    let builder = ActionBuilder::new(&invocation, context);
+    for name in ["first", "second", "missing"] {
+        let path = alias.join("build").join(name).join("id/out");
+        let expected = if name == "second" { "first" } else { name };
+        assert_eq!(
+            builder
+                .normalize_argument(&Argument::SearchPath {
+                    kind: "dependency".into(),
+                    path,
+                })
+                .unwrap(),
+            format!("-Ldependency=${{profile}}/build/{expected}/id/out")
+        );
+    }
+}
+
 fn args(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
 }

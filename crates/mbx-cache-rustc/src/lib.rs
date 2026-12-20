@@ -3355,6 +3355,22 @@ impl<'a> ActionBuilder<'a> {
             }
             Argument::Path { flag, path } => Ok(format!("{flag}={}", self.normalize_path(path)?)),
             Argument::SearchPath { kind, path } => {
+                // Per-unit layouts pass one -L per dependency. Their parents
+                // are distinct but share a build directory below the profile.
+                #[cfg(unix)]
+                if kind == "dependency"
+                    && let Some(build) = path.ancestors().nth(3)
+                    && build.ends_with("build")
+                    && let Some((_, resolved)) = self
+                        .context
+                        .path_mappings
+                        .iter()
+                        .zip(&self.mappings)
+                        .find(|(mapping, _)| build.parent() == Some(mapping.root.as_path()))
+                {
+                    self.aliases
+                        .prime_subtree(path, build, &resolved.root.join("build"));
+                }
                 let text = self.normalize_path(path)?;
                 Ok(format!("-L{kind}={text}"))
             }
