@@ -733,6 +733,12 @@ workspace, even with [`share_out_dir`](/configuration#share-out-dir) off: debug
 information then names `${workspace}/...` for generated sources instead of their
 literal path. Such an object stays tied to the checkout's target directory.
 
+For `cl.exe` the root map needs `/experimental:deterministic`, which mbx adds
+(and `/wd5048`, unless you set a policy for C5048 yourself). A compile that
+expands `__DATE__`, `__TIME__` or `__TIMESTAMP__` while you pass `/we5048`
+therefore fails to compile with `share_workspace_root` on, as it would with any
+deterministic build, rather than merely going uncached.
+
 Builds with `-C instrument-coverage` (for example `cargo llvm-cov`) are the
 exception. The coverage mapping records absolute source paths that `llvm-cov`
 reads back, so a restored artifact would report another checkout's files. Each

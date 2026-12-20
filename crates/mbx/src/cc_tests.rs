@@ -510,6 +510,31 @@ fn a_sibling_target_sharing_the_root_text_stays_bound_when_the_root_is_mapped() 
     );
 }
 
+/// On Unix a backslash is an ordinary character of a directory name.
+#[cfg(unix)]
+#[test]
+fn a_target_with_a_backslash_in_its_name_stays_bound_when_the_root_is_mapped() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repo");
+    let target = root.join("tar\\get");
+    std::fs::create_dir_all(&target).unwrap();
+    let mappings = [
+        PathMapping::new(&root, "workspace"),
+        PathMapping::new(&target, "target"),
+    ];
+    let portable = Portable::from_values(
+        &mappings,
+        CcCompilerFamily::Gcc,
+        [root.to_str().unwrap().to_owned()],
+    );
+    let object = directory.path().join("generated.o");
+    std::fs::write(&object, b"\0${workspace}/tar\\get/gen.c\0").unwrap();
+    assert_eq!(
+        portable.retained(&object, &mappings),
+        Retained::Roots(BTreeSet::from(["target".to_owned()]))
+    );
+}
+
 /// The root the compiler was given can be a link to the directory the
 /// mappings name, as `/var` is to `/private/var`; the binding still holds.
 #[cfg(unix)]

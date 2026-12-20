@@ -905,8 +905,18 @@ impl Portable {
                         // A prefix map rewrites text, so `/repo` also rewrites
                         // `/repo-target`: match the textual prefix and keep
                         // the suffix as written.
-                        let root_text = root.to_string_lossy().replace('\\', "/");
-                        let value_text = value.to_string_lossy().replace('\\', "/");
+                        // On Unix a backslash can be part of a name, so only
+                        // Windows paths get their separators unified.
+                        let text = |path: &Path| {
+                            let text = path.to_string_lossy().into_owned();
+                            if cfg!(windows) {
+                                text.replace('\\', "/")
+                            } else {
+                                text
+                            }
+                        };
+                        let root_text = text(&root);
+                        let value_text = text(&value);
                         let Some(rest) = root_text.strip_prefix(value_text.as_str()) else {
                             continue;
                         };
