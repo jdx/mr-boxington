@@ -337,13 +337,30 @@ fn verbose_version(rustc: &Path, state: &Path) -> Option<String> {
     if let Ok(verbose) = std::fs::read_to_string(&cached) {
         return Some(verbose);
     }
-    let output = Command::new(rustc)
-        .arg("-vV")
-        .env_remove("RUSTUP_TOOLCHAIN")
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let output = loop {
+        match Command::new(rustc)
+            .arg("-vV")
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(output) => break output,
+            // Linux refuses to run a file open for writing, and a sibling test
+            // thread that forks while a test writes its compiler script holds
+            // that descriptor until its own exec.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    };
+    if !output.status.success() {
+        return None;
+    }
     let verbose = String::from_utf8(output.stdout).ok()?;
     let _ = write_atomically(&cached, verbose.as_bytes());
     Some(verbose)

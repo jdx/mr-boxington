@@ -535,6 +535,31 @@ compiler a target implies lives in the `cc` crate's own tables, and a wrong
 guess would build the object with the wrong compiler. A value that is a
 command, such as `ccache gcc`, is left alone for the same reason.
 
+### MSVC outside a developer prompt
+
+A Cargo build looks for a C or C++ compiler on `PATH`. On Windows `cl.exe` is
+on `PATH` only inside a Visual Studio developer prompt, but the `cc` crate
+finds MSVC by itself, so a build from an ordinary PowerShell or cmd window
+still compiles native code. When no compiler is on `PATH` and the Rust compiler
+the build selected has an MSVC host, mbx looks up the host `cl.exe` the way the
+`cc` crate does and caches its compilations like those from a developer prompt.
+
+The host comes from the compiler Cargo will run: `RUSTC`, `build.rustc` from
+Cargo's configuration or an inline `--config` value, a `+toolchain` argument,
+or `RUSTUP_TOOLCHAIN`. mbx asks that compiler and never the default `rustc`.
+When Cargo's configuration names a compiler mbx cannot read (a `--config` file
+or an `include`), or when mbx is deferring to another `RUSTC_WRAPPER`, nothing
+is looked up. A `windows-gnu` toolchain is never given `cl.exe`.
+
+The shim gives the compiler it found the `INCLUDE`, `LIB`, `LIBPATH` and `PATH`
+entries the `cc` crate would, plus the `VCINSTALLDIR`, `WindowsSdkDir` and
+`UniversalCRTSdkDir` roots a developer prompt sets, and only when it runs that
+compiler. Build scripts see the environment they were started with. mbx's CMake
+wrapper receives the same entries unless its `INCLUDE` already lists a
+toolset's or the Windows SDK's headers (in which case only missing roots are
+supplied), or the CMake invocation selects only other compilers.
+[`mbx exec`](/standalone-builds) still looks only on `PATH`.
+
 ### Supported compiler calls
 
 mbx caches single-source object compilations through GCC-, Clang-, and

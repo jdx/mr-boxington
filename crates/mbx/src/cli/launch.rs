@@ -215,6 +215,19 @@ pub(super) fn load_invocation_config(
     ))
 }
 
+/// Load unresolved Cargo configuration for `cwd` (preserving raw `[alias]`
+/// string vs. array forms) using the invocation's environment and Cargo home.
+pub(super) fn load_de_config_for(
+    cwd: &Path,
+    environment: &BTreeMap<String, String>,
+) -> Result<cargo_config2::de::Config> {
+    let environment = effective_environment(environment);
+    let cargo_home = cargo_home(cwd, &environment);
+    Ok(cargo_config2::de::Config::load_with_options(
+        cwd, cargo_home,
+    )?)
+}
+
 #[derive(Default)]
 pub(super) struct ConfiguredWrappers {
     pub rustc: Option<String>,
@@ -324,6 +337,12 @@ fn effective_environment(overlay: &BTreeMap<String, String>) -> Environment {
     environment
 }
 
+/// Cargo's home for an invocation in `cwd`, as Cargo reads it from the
+/// process environment overlaid with `overlay`.
+pub(super) fn cargo_home_for(cwd: &Path, overlay: &BTreeMap<String, String>) -> Option<PathBuf> {
+    cargo_home(cwd, &effective_environment(overlay))
+}
+
 fn cargo_home(cwd: &Path, environment: &Environment) -> Option<PathBuf> {
     if let Some(home) = environment
         .get(OsStr::new("CARGO_HOME"))
@@ -352,6 +371,17 @@ fn cargo_home(cwd: &Path, environment: &Environment) -> Option<PathBuf> {
 /// Where Cargo starts configuration discovery. `cargo install` skips the
 /// caller's directory: it starts at the package `--path` names, or at
 /// `CARGO_HOME` without one.
+/// [`config_root`] for an invocation in `cwd`, with Cargo home read the way
+/// the wrapper resolver reads it.
+pub(super) fn config_root_for(
+    cwd: &Path,
+    arguments: &[String],
+    overlay: &BTreeMap<String, String>,
+) -> PathBuf {
+    let home = cargo_home_for(cwd, overlay);
+    config_root(cwd, arguments, home.as_deref())
+}
+
 fn config_root(cwd: &Path, arguments: &[String], cargo_home: Option<&Path>) -> PathBuf {
     let Some((index, "install")) = cargo_subcommand_at(arguments) else {
         return cwd.to_path_buf();
