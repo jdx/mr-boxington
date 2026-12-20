@@ -36,6 +36,14 @@ fn the_sentence_names_each_cache_its_size_age_and_whom_to_run_gc_as() {
 }
 
 #[cfg(unix)]
+#[test]
+fn a_holding_names_its_cache_by_an_absolute_path() {
+    let holding = Holding::at(Path::new("cache"), 1).unwrap();
+    assert!(holding.path.is_absolute(), "{}", holding.path.display());
+    assert!(holding.path.ends_with("cache"));
+}
+
+#[cfg(unix)]
 mod unix_records {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

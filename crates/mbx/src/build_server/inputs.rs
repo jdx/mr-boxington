@@ -147,11 +147,11 @@ fn walk(
     }
     if !dry_run {
         // Before the walk: what servers add during it counts toward the next
-        // prune, at worst twice, and never not at all. The stamp goes too, so
-        // a collection that is interrupted leaves the next prune due rather
-        // than an old figure with nothing added to it.
-        let _ = std::fs::remove_file(state.join(ADDED));
+        // prune, at worst twice, and never not at all. The stamp goes first,
+        // so a collection interrupted anywhere leaves the next prune due
+        // rather than an old figure with nothing added to it.
         let _ = std::fs::remove_file(state.join(PRUNED));
+        let _ = std::fs::remove_file(state.join(ADDED));
     }
     let now = SystemTime::now();
     let age = |at: std::io::Result<SystemTime>| {
@@ -167,6 +167,11 @@ fn walk(
     let mut removed_files = HashSet::new();
     let mut remaining_bytes = 0_u64;
     for shard in entries(&inputs_dir(state))? {
+        // Only a directory of its own: removing through a link to one
+        // elsewhere would remove what is not the server's.
+        if !std::fs::symlink_metadata(&shard).is_ok_and(|metadata| metadata.is_dir()) {
+            continue;
+        }
         let files = match entries(&shard) {
             Ok(files) => files,
             Err(error) if strict => return Err(error),
@@ -242,18 +247,28 @@ fn walk(
         // Every compilation makes its own sandbox and removes it when it ends,
         // so an old one belongs to a process that died, unless a compilation
         // still holds it: one may run longer than a day.
-        for sandbox in entries(&work_dir(state)).unwrap_or_default() {
-            if age(std::fs::symlink_metadata(&sandbox).and_then(|metadata| metadata.modified()))
-                <= ABANDONED_SANDBOX_AGE
-                || in_use(&sandbox)
-            {
-                continue;
-            }
-            let bytes = unshared_bytes(&sandbox, &removed_files);
-            if dry_run || std::fs::remove_dir_all(&sandbox).is_ok() {
+        let abandoned: Vec<PathBuf> = entries(&work_dir(state))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|sandbox| {
+                age(std::fs::symlink_metadata(sandbox).and_then(|metadata| metadata.modified()))
+                    > ABANDONED_SANDBOX_AGE
+                    && !in_use(sandbox)
+            })
+            .collect();
+        // Measured together: a file two of them link is freed by removing
+        // both, which neither shows alone.
+        let bytes = unshared_bytes(&abandoned, &removed_files);
+        let mut removed_all = true;
+        for sandbox in &abandoned {
+            if dry_run || std::fs::remove_dir_all(sandbox).is_ok() {
                 outcome.removed_sandboxes += 1;
-                outcome.removed_bytes = outcome.removed_bytes.saturating_add(bytes);
+            } else {
+                removed_all = false;
             }
+        }
+        if removed_all {
+            outcome.removed_bytes = outcome.removed_bytes.saturating_add(bytes);
         }
     }
 
@@ -359,10 +374,13 @@ pub(crate) fn prune_due(state: &Path, max_bytes: Option<u64>) -> bool {
     let Some(max_bytes) = max_bytes else {
         return false;
     };
-    let left = std::fs::read_to_string(&stamp)
+    // A stamp with no size, such as an older server's, measured nothing.
+    let Some(left) = std::fs::read_to_string(&stamp)
         .ok()
         .and_then(|left| left.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    else {
+        return true;
+    };
     let added = std::fs::read_to_string(state.join(ADDED))
         .unwrap_or_default()
         .lines()
@@ -403,14 +421,14 @@ fn entries(directory: &Path) -> Result<Vec<PathBuf>> {
 /// A file, whatever its names: device and inode.
 type FileId = (u64, u64);
 
-/// Bytes removing `directory` gives back: files with no name outside it,
+/// Bytes removing `directories` gives back: files with no name outside them,
 /// each counted once however many names it has inside, and none of
 /// `already_counted`.
-fn unshared_bytes(directory: &Path, already_counted: &HashSet<FileId>) -> u64 {
+fn unshared_bytes(directories: &[PathBuf], already_counted: &HashSet<FileId>) -> u64 {
     let mut total = 0_u64;
     // Names seen so far inside, and how many the file has in all.
     let mut linked: HashMap<FileId, (u64, u64, u64)> = HashMap::new();
-    let mut pending = vec![directory.to_path_buf()];
+    let mut pending = directories.to_vec();
     while let Some(directory) = pending.pop() {
         for path in entries(&directory).unwrap_or_default() {
             let Ok(metadata) = std::fs::symlink_metadata(&path) else {

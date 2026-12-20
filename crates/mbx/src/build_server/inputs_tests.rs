@@ -331,3 +331,56 @@ fn a_collection_that_was_interrupted_leaves_the_next_prune_due() {
         "the additions it cleared are not forgotten"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_file_two_abandoned_sandboxes_share_is_counted_once_whether_dry_or_real() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = directory.path();
+    let first = sandbox(state, "job-first", 2 * DAY);
+    let second = sandbox(state, "job-second", 2 * DAY);
+    // An input the store already evicted, claimed by both.
+    std::fs::write(first.join("shared"), [3; 64]).unwrap();
+    std::fs::hard_link(first.join("shared"), second.join("shared")).unwrap();
+    last_used(&first, 2 * DAY);
+    last_used(&second, 2 * DAY);
+
+    let projected = collect(state, None, Some(INPUT_RETENTION), true).unwrap();
+    let outcome = collect(state, None, Some(INPUT_RETENTION), false).unwrap();
+
+    assert_eq!(outcome.removed_sandboxes, 2);
+    assert_eq!(outcome.removed_bytes, 16 + 16 + 64);
+    assert_eq!(projected, outcome);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shard_that_links_elsewhere_is_left_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = directory.path().join("state");
+    let elsewhere = directory.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("aa-precious"), [1; 10]).unwrap();
+    std::fs::create_dir_all(inputs_dir(&state)).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, inputs_dir(&state).join("aa")).unwrap();
+
+    let outcome = collect(&state, Some(0), Some(Duration::ZERO), false).unwrap();
+
+    assert!(elsewhere.join("aa-precious").exists());
+    assert_eq!(outcome.removed_inputs, 0);
+}
+
+#[test]
+fn a_stamp_with_no_size_leaves_the_prune_due() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = directory.path();
+    input(state, "aa-input", 100, HOUR);
+    // What an older server wrote: a fresh stamp and nothing in it.
+    std::fs::write(state.join(PRUNED), b"").unwrap();
+
+    assert!(prune_due(state, Some(1000)), "nothing was measured");
+    assert!(
+        !prune_due(state, None),
+        "only the day counts with no budget"
+    );
+}

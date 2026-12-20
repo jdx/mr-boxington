@@ -55,9 +55,12 @@ pub(crate) struct Holding {
 impl Holding {
     /// `bytes` in `path`, if the path can be examined.
     pub(crate) fn at(path: &Path, bytes: u64) -> Option<Self> {
+        // Absolute, so the same relative path from two directories is two
+        // caches, and others can find it.
+        let path = std::path::absolute(path).ok()?;
         Some(Self {
-            path: path.to_path_buf(),
-            device: device(path)?,
+            device: device(&path)?,
+            path,
             bytes,
         })
     }

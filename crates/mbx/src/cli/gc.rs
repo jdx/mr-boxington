@@ -115,8 +115,7 @@ pub(super) fn run(
     // Outside every combined budget: what a build server keeps for other
     // machines is held to its own. First, so the limits below see the disk
     // it gave back.
-    let build_server =
-        collect_build_server_with(config, dry_run, |_| build_server_limit(config, retention));
+    let build_server = collect_build_server_first(config, retention, dry_run);
     let mut low_disk = None;
     let store_reserve = occupied_store_budget(config, retention, max_bytes);
     let incremental_limit = incremental_limit(config, retention, store_reserve, &mut low_disk);
@@ -1009,8 +1008,7 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         assert_ne!(command.trim(), "panic", "test collector panic");
     }
     let mut sweep = Sweep::default();
-    let build_server =
-        collect_build_server_with(config, false, |_| build_server_limit(config, retention));
+    let build_server = collect_build_server_first(config, retention, false);
     let pruned = prune_targets(config, retention, config.gc.max_bytes);
     sweep.delta.freed_target_bytes = pruned.freed_bytes.saturating_add(
         build_server
@@ -2253,6 +2251,44 @@ pub(super) fn relieve(budget: Option<u64>, usage: u64, shortfall: u64) -> Option
     }
     let relieved = usage.saturating_sub(shortfall);
     Some(budget.map_or(relieved, |budget| budget.min(relieved)))
+}
+
+/// How many times the first collection of build-server inputs goes back to a
+/// disk that is still short.
+const BUILD_SERVER_RELIEF_ROUNDS: usize = 8;
+
+/// The collection of build-server inputs that comes before every other tier:
+/// to their budget, and on a short disk until the disk has the space or no
+/// input is left to take.
+///
+/// Removing an input a running compilation still links frees nothing, so a
+/// real run measures the disk again after each round rather than trusting
+/// what it removed. A dry run cannot see the disk change and takes one round.
+fn collect_build_server_first(
+    config: &Config,
+    retention: &RetentionSettings,
+    dry_run: bool,
+) -> Option<build_server::PruneOutcome> {
+    let collect =
+        || collect_build_server_with(config, dry_run, |_| build_server_limit(config, retention));
+    let mut total = collect()?;
+    if dry_run {
+        return Some(total);
+    }
+    for _ in 1..BUILD_SERVER_RELIEF_ROUNDS {
+        if total.remaining_inputs == 0 || low_disk(retention, &config.cache_dir).is_none() {
+            break;
+        }
+        let Some(round) = collect() else {
+            break;
+        };
+        let progressed = round.removed_anything();
+        total.add(&round);
+        if !progressed {
+            break;
+        }
+    }
+    Some(total)
 }
 
 /// The budget build-server inputs are collected to, lowered while the cache
