@@ -521,7 +521,7 @@ pub(super) fn targeted_shim_name(language: CcLanguage, variable: &str, real: &Pa
     let var = variable.to_ascii_lowercase().replace(['.', '/'], "_");
     let stem = language.shim_stem();
     match compiler_family_hint(real) {
-        Some("cl") => format!("{stem}-{var}-cl"),
+        Some("cl") => format!("{stem}-msvc-{var}-cl"),
         Some(hint) => format!("{stem}-{hint}-{var}"),
         None => format!("{stem}-{var}"),
     }

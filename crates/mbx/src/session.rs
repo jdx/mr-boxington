@@ -1985,27 +1985,71 @@ fn path_without_shim_directories(path: &OsStr) -> Option<OsString> {
 /// `CC` or a stale shim directory cannot make the shim call itself.
 fn real_compiler(language: CcLanguage) -> Result<OsString> {
     let invoked = shim_invocation_name();
-    if let Some(name) = invoked.as_deref()
-        && let Some(compiler) = pinned_path_shim(name)
-    {
-        return Ok(compiler.into_os_string());
-    }
-    let pinned = match language {
+    let pinned_target = invoked.as_deref().and_then(pinned_path_shim);
+    let pinned_host_env = match language {
         CcLanguage::C => REAL_CC_ENV,
         CcLanguage::Cxx => REAL_CXX_ENV,
     };
-    if let Some(compiler) = std::env::var_os(pinned).filter(|value| !value.is_empty()) {
+    let pinned_host = std::env::var_os(pinned_host_env).filter(|value| !value.is_empty());
+    real_compiler_with(
+        language,
+        invoked.as_deref(),
+        pinned_target,
+        pinned_host,
+        compiler_on_path,
+    )
+}
+
+fn real_compiler_with(
+    language: CcLanguage,
+    invoked: Option<&str>,
+    pinned_target: Option<PathBuf>,
+    pinned_host: Option<OsString>,
+    lookup_on_path: impl FnOnce(&str) -> Result<OsString>,
+) -> Result<OsString> {
+    if let Some(compiler) = pinned_target {
+        return Ok(compiler.into_os_string());
+    }
+    // A targeted shim stands in for a specific cross-compiler variable, never
+    // the host compiler. If it has no pin (for example, a stale hinted shim
+    // from an earlier build after `CC_<target>` changed), fail loudly rather
+    // than silently compiling target objects with `MBX_REAL_CC` or host `cc`.
+    if let Some(name) = invoked
+        && is_targeted_cc_shim_name(name)
+    {
+        eyre::bail!(
+            "no compiler is pinned for targeted shim {name}; reconfigure or re-run the build under mbx"
+        );
+    }
+    if let Some(compiler) = pinned_host {
         return Ok(compiler);
     }
     // A shim named after a real driver stands in for exactly that driver; the
     // session shim names have no driver of their own and fall back to the
     // platform default.
     let name = invoked
-        .as_deref()
         .filter(|name| path_shim_language(name).is_some())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| language.default_driver().to_string());
-    compiler_on_path(&name)
+    lookup_on_path(&name)
+}
+
+fn is_targeted_cc_shim_name(name: &str) -> bool {
+    let stem = strip_exe_suffix(name);
+    stem.starts_with(&format!("{CXX_SHIM_STEM}-"))
+        || stem.starts_with(&format!("{CC_SHIM_STEM}-"))
+        || stem.starts_with(&format!("{LEGACY_CC_SHIM_STEM}-"))
+}
+
+fn strip_exe_suffix(name: &str) -> &str {
+    if let Some(stem_len) = name.len().checked_sub(4)
+        && name.is_char_boundary(stem_len)
+        && name[stem_len..].eq_ignore_ascii_case(".exe")
+    {
+        &name[..stem_len]
+    } else {
+        name
+    }
 }
 
 /// The first `name` on `PATH` that is neither this binary nor another shim.
@@ -2043,12 +2087,8 @@ fn lookup_pinned_path_shim<'a>(
     name: &str,
 ) -> Option<&'a PathBuf> {
     pins.get(name).or_else(|| {
-        let stem_len = name.len().checked_sub(4)?;
-        if name.is_char_boundary(stem_len) && name[stem_len..].eq_ignore_ascii_case(".exe") {
-            pins.get(&name[..stem_len])
-        } else {
-            None
-        }
+        let stem = strip_exe_suffix(name);
+        (stem.len() != name.len()).then(|| pins.get(stem)).flatten()
     })
 }
 

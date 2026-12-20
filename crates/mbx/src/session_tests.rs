@@ -2453,7 +2453,13 @@ fn targeted_shim_name_preserves_cc_rs_fallback_compiler_hints() {
             CcLanguage::C,
             "CC_x86_64_pc_windows_msvc",
             "/msvc/cl.exe",
-            "mbx-c-cc_x86_64_pc_windows_msvc-cl",
+            "mbx-c-msvc-cc_x86_64_pc_windows_msvc-cl",
+        ),
+        (
+            CcLanguage::Cxx,
+            "CXX_x86_64_pc_windows_msvc",
+            "/msvc/cl.exe",
+            "mbx-cxx-msvc-cxx_x86_64_pc_windows_msvc-cl",
         ),
         (
             CcLanguage::C,
@@ -2600,6 +2606,53 @@ fn upgraded_installation_keeps_unhinted_targeted_forwarder_resolvable() {
             "unexpected output: {}",
             String::from_utf8_lossy(&without_env.stdout)
         );
+    }
+}
+
+#[test]
+fn unpinned_targeted_shim_fails_instead_of_falling_back_to_host_compiler() {
+    for (language, name) in [
+        (CcLanguage::C, "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc"),
+        (
+            CcLanguage::C,
+            "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc.exe",
+        ),
+        (
+            CcLanguage::Cxx,
+            "mbx-cxx-clang-cl-cxx_x86_64_pc_windows_msvc",
+        ),
+        (CcLanguage::C, "mbx-cc-cc_aarch64-unknown-linux-musl"),
+    ] {
+        let error = real_compiler_with(
+            language,
+            Some(name),
+            None,
+            Some(OsString::from("/usr/bin/cc")),
+            |_| Ok(OsString::from("/usr/bin/cc")),
+        )
+        .expect_err("unpinned targeted shim must not fall back to host compiler");
+        assert!(
+            error.to_string().contains(name),
+            "error should name the unpinned targeted shim: {error}"
+        );
+    }
+
+    // Plain host shims still fall back to MBX_REAL_CC / MBX_REAL_CXX.
+    for (language, name, host) in [
+        (CcLanguage::C, "mbx-c", "/usr/bin/cc"),
+        (CcLanguage::C, "mbx-c.exe", "cl.exe"),
+        (CcLanguage::C, "mbx-cc", "/usr/bin/cc"),
+        (CcLanguage::Cxx, "mbx-cxx", "/usr/bin/c++"),
+    ] {
+        let resolved = real_compiler_with(
+            language,
+            Some(name),
+            None,
+            Some(OsString::from(host)),
+            |_| panic!("host pin should satisfy lookup"),
+        )
+        .unwrap();
+        assert_eq!(resolved, OsString::from(host), "{name}");
     }
 }
 
