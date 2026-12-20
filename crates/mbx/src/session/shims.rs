@@ -487,10 +487,10 @@ pub(super) fn resolve_on_path(name: &str) -> Option<PathBuf> {
 /// Separated from the environment so a test can hand it one, for the reason
 /// [`resolve_in_path`] gives.
 pub(super) fn first_in_path(path: &OsStr, name: &str) -> Option<PathBuf> {
-    std::env::split_paths(path)
-        .filter(|directory| !is_shim_directory(directory))
-        .map(|directory| directory.join(name))
-        .find(|candidate| candidate.is_file())
+    std::env::split_paths(path).find_map(|directory| {
+        let candidate = directory.join(name);
+        (candidate.is_file() && !is_shim_directory(&directory)).then_some(candidate)
+    })
 }
 
 /// A directory of compiler-named shims for builds that find their compiler on
@@ -933,11 +933,15 @@ pub(super) fn resolve_in_path(
     this_binary: &Path,
     shims: &Path,
 ) -> Option<PathBuf> {
-    let shims = canonical(shims);
-    std::env::split_paths(path)
-        .filter(|directory| canonical(directory) != shims && !is_shim_directory(directory))
-        .map(|directory| directory.join(name))
-        .find(|candidate| candidate.is_file() && !is_same_binary(candidate, Some(this_binary)))
+    let shims = std::cell::LazyCell::new(|| canonical(shims));
+    std::env::split_paths(path).find_map(|directory| {
+        let candidate = directory.join(name);
+        (candidate.is_file()
+            && !is_shim_directory(&directory)
+            && canonical(&directory) != *shims
+            && !is_same_binary(&candidate, Some(this_binary)))
+        .then_some(candidate)
+    })
 }
 
 fn canonical(path: &Path) -> PathBuf {

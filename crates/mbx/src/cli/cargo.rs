@@ -2035,19 +2035,18 @@ fn cargo_job_limit(arguments: &[String]) -> Option<u64> {
     cargo_job_limit_with(
         arguments,
         std::env::var("CARGO_BUILD_JOBS").ok().as_deref(),
-        std::thread::available_parallelism().map_or(1, |cpus| cpus.get() as u64),
+        || std::thread::available_parallelism().map_or(1, |cpus| cpus.get() as u64),
     )
 }
 
 pub(super) fn cargo_job_limit_with(
     arguments: &[String],
     environment: Option<&str>,
-    logical_cpus: u64,
+    logical_cpus: impl FnOnce() -> u64,
 ) -> Option<u64> {
     let nextest = super::launch::cargo_subcommand(arguments) == Some("nextest");
     let arguments = mbx_cache_cargo::cargo_arguments(arguments);
-    let mut cli_value = None;
-    let mut cli_seen = false;
+    let mut selected = environment;
     let mut index = 0;
     while index < arguments.len() {
         let argument = &arguments[index];
@@ -2070,29 +2069,17 @@ pub(super) fn cargo_job_limit_with(
                 .strip_prefix("-j")
                 .filter(|value| !value.is_empty())
         };
-        if let Some(value) = value {
-            cli_seen = true;
-            cli_value = resolve_cargo_jobs(value, logical_cpus);
+        if value.is_some() {
+            selected = value;
         }
         index += 1;
     }
-    if cli_seen {
-        cli_value
-    } else {
-        environment.and_then(|value| resolve_cargo_jobs(value, logical_cpus))
-    }
-}
-
-fn resolve_cargo_jobs(value: &str, logical_cpus: u64) -> Option<u64> {
-    if value == "default" {
-        return None;
-    }
-    let jobs = value.parse::<i64>().ok()?;
+    let jobs = selected?.parse::<i64>().ok()?;
     if jobs > 0 {
         return Some(jobs as u64);
     }
     if jobs < 0 {
-        return i128::from(logical_cpus)
+        return i128::from(logical_cpus())
             .checked_add(i128::from(jobs))
             .filter(|jobs| *jobs > 0)
             .and_then(|jobs| u64::try_from(jobs).ok());
