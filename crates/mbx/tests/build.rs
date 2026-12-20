@@ -11686,6 +11686,90 @@ fn an_msvc_executable_with_exports_is_restored_with_its_side_files() {
     }
 }
 
+/// A binary whose build script compiles an icon or version block with `rc.exe`
+/// and hands the `.res` to the linker is cached: a second checkout hits, and
+/// a changed resource links again and lands in the program.
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn an_msvc_executable_linking_a_build_script_resource_is_keyed_by_its_content() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    for (checkout, marker) in [("first", "AAAA"), ("second", "AAAA"), ("third", "BBBB")] {
+        let project = directory.path().join(checkout);
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"viewer\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+        )
+        .unwrap();
+        // The empty entry every `.res` starts with, then one RCDATA resource
+        // holding the marker, written the way `rc.exe` lays it out.
+        std::fs::write(
+            project.join("build.rs"),
+            format!(
+                r#"fn main() {{
+    let mut bytes = vec![0u8, 0, 0, 0, 0x20, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0];
+    bytes.extend_from_slice(&[0u8; 16]);
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&0x20u32.to_le_bytes());
+    bytes.extend_from_slice(&[0xFF, 0xFF, 10, 0, 0xFF, 0xFF, 1, 0]);
+    bytes.extend_from_slice(&[0u8; 4]);
+    bytes.extend_from_slice(&0x30u16.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 10]);
+    bytes.extend_from_slice(b"{marker}");
+    let path = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("viewer_res.res");
+    std::fs::write(&path, bytes).unwrap();
+    println!("cargo:rustc-link-arg-bin=viewer={{}}", path.display());
+}}
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("src/main.rs"),
+            "fn main() {\n    println!(\"ok\");\n}\n",
+        )
+        .unwrap();
+        generate_lockfile(&project);
+        let targets = project.join("target");
+        let (stats, stderr) = cargo_with(
+            &project,
+            &cache,
+            &directory.path().join(format!("{checkout}.json")),
+            &["build", "--offline"],
+            &[("CARGO_TARGET_DIR", targets.to_str().unwrap())],
+        );
+        assert!(
+            stats["bypasses"].get("unmodeled-link-argument").is_none(),
+            "{checkout}: the resource link bypassed the cache: {stats}\n{stderr}"
+        );
+        if checkout == "second" {
+            assert!(
+                count(&stats, "hits") > 0
+                    && count(&stats, "misses") == 0
+                    && count(&stats, "unconsulted") == 0,
+                "the second checkout was not answered from the cache: {stats}"
+            );
+        } else if checkout == "third" {
+            assert!(count(&stats, "misses") > 0, "{stats}");
+        }
+        let programs = find_files(&targets, |path| {
+            file_name_is(path, |name| name == "viewer.exe")
+        });
+        assert!(!programs.is_empty(), "{checkout}: no viewer.exe");
+        let bytes = std::fs::read(&programs[0]).unwrap();
+        let holds = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
+        assert!(
+            holds(marker.as_bytes()),
+            "{checkout}: its resource is missing"
+        );
+        assert!(
+            !holds(if marker == "AAAA" { b"BBBB" } else { b"AAAA" }),
+            "{checkout}: another checkout's resource"
+        );
+    }
+}
+
 /// Two clones of one commit whose `ver` library's build script watches the
 /// checkout's reflog, which every clone writes for itself. Returns the second
 /// clone's statistics after the first has filled the shared cache.

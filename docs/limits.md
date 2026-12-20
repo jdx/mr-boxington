@@ -310,6 +310,15 @@ they enter the key as text:
   or `rust-lld`): `lld-link` writes the import library but no export file.
   Any explicit `-C linker-flavor`, including `msvc`, bypasses every native
   link, exports or not.
+- **Windows MSVC, executables and DLLs:** a `-C link-arg` that is the absolute
+  path of a compiled Windows resource, such as the `.res` that `winresource`
+  prints as `cargo:rustc-link-arg-bin=app=<OUT_DIR>\app_res.res`, or the `.lib`
+  that `embed-resource` prints. A binary whose build script embeds an icon or
+  version block no longer bypasses on every build. mbx hashes the file's
+  content, so a second checkout hits and a changed icon links again. Only a file
+  that starts with the empty entry `rc.exe` writes first qualifies: objects and
+  real archives can name more libraries through `/DEFAULTLIB:`, so they still
+  bypass, as do relative paths and paths outside the mapped roots.
 
 macOS needs one adjustment of its own. A debug-info link records absolute
 object paths and their timestamps in the binary's debug map, so mbx passes
