@@ -1039,11 +1039,17 @@ impl RustcInvocation {
         let builder = ActionBuilder::new(self, context.clone());
         builder.validate_mappings()?;
         let mut native_directories = BTreeSet::new();
+        let mut native_directory_paths = Vec::new();
+        let mut seen_native_paths = BTreeSet::new();
         for argument in &self.arguments {
             if let Argument::SearchPath { kind, path } = argument
                 && searches_native(kind)
             {
-                native_directories.insert(builder.normalize_path(path)?);
+                let absolute = normalize_components(&context.working_dir.join(path));
+                if seen_native_paths.insert(absolute.clone()) {
+                    native_directories.insert(builder.normalize_path(path)?);
+                    native_directory_paths.push(absolute);
+                }
             }
         }
         // A file beneath a recorded directory is rediscovered by walking that
@@ -1059,6 +1065,20 @@ impl RustcInvocation {
         // There are few of those; the thousands of objects are not named.
         let mut inputs = BTreeSet::new();
         for input in &discovered.inputs {
+            // Skip path normalization (and its per-component lstat calls) for
+            // native-only files strictly beneath a recorded search directory:
+            // they are always omitted in favor of `@native-directory:`.
+            if discovered.is_native_only(&input.path)
+                && input.path.to_str().is_some()
+                && native_directory_paths.iter().any(|directory| {
+                    input
+                        .path
+                        .strip_prefix(directory)
+                        .is_ok_and(|relative| !relative.as_os_str().is_empty())
+                })
+            {
+                continue;
+            }
             let normalized = builder.normalize_file_path(&input.path)?;
             if !under_any_directory(&normalized, &native_directories)
                 || !discovered.is_native_only(&input.path)
@@ -1427,17 +1447,24 @@ impl RustcInputPrediction {
         let mut native_bytes = 0_u64;
         let mut counted = BTreeSet::new();
         let mut native_walk = dep_info::NativeWalk::default();
+        let mut seen_directories = BTreeSet::new();
+        let mut prefetched_metadata = BTreeMap::new();
         for path in &self.inputs {
             if self.version >= 3
                 && let Some(path) = path.strip_prefix(NATIVE_DIRECTORY_PREDICTION_PREFIX)
             {
-                let directory = denormalize_path(path, path_mappings, store_root)?;
+                let directory =
+                    normalize_components(&denormalize_path(path, path_mappings, store_root)?);
+                if !seen_directories.insert(directory.clone()) {
+                    continue;
+                }
                 native_walk.extend(dep_info::collect_native_directory(
                     &directory,
                     &admitted_roots,
                     &mut paths,
                     &mut native_bytes,
                     &mut counted,
+                    &mut prefetched_metadata,
                 )?);
             } else {
                 let path = denormalize_path(path, path_mappings, store_root)?;
@@ -1463,11 +1490,15 @@ impl RustcInputPrediction {
                 Ok((name.clone(), value))
             })
             .collect::<Result<BTreeMap<_, _>, _>>()?;
-        Ok(
-            DiscoveredInputs::from_paths(working_dir, paths, environment, digests)?
-                .with_native_only(native_only)
-                .with_native_walk(native_walk),
-        )
+        Ok(DiscoveredInputs::from_paths_with_metadata(
+            working_dir,
+            paths,
+            environment,
+            digests,
+            &mut prefetched_metadata,
+        )?
+        .with_native_only(native_only)
+        .with_native_walk(native_walk))
     }
 }
 
@@ -3168,13 +3199,14 @@ impl<'a> ActionBuilder<'a> {
         let invocation = self.invocation_descriptor()?;
         let environment = self.environment_descriptor()?;
 
+        let native_prefixes = self.native_search_prefixes()?;
         let mut inputs = BTreeMap::<String, CacheDigest>::new();
         for input in &self.context.inputs {
             input
                 .digest
                 .validate()
                 .map_err(|_| BypassReason::InvalidInputDigest(input.path.display().to_string()))?;
-            let path = self.normalize_input_path(&input.path)?;
+            let path = self.normalize_input_path_with_prefixes(&input.path, &native_prefixes)?;
             if inputs
                 .insert(path.clone(), input.digest.clone())
                 .is_some_and(|existing| existing != input.digest)
@@ -3186,12 +3218,12 @@ impl<'a> ActionBuilder<'a> {
             .invocation
             .required_inputs
             .iter()
-            .map(|path| self.normalize_input_path(path))
+            .map(|path| self.normalize_input_path_with_prefixes(path, &native_prefixes))
             .collect::<Result<BTreeSet<_>, _>>()?;
         if let Some(missing) = required.iter().find(|path| !inputs.contains_key(*path)) {
             return Err(BypassReason::MissingRequiredInput(missing.clone()));
         }
-        self.check_link_resources_are_the_hashed_files(&inputs)?;
+        self.check_link_resources_are_the_hashed_files(&inputs, &native_prefixes)?;
         let inputs = inputs
             .into_iter()
             .map(|(path, digest)| InputDescriptor { path, digest })
@@ -3271,6 +3303,7 @@ impl<'a> ActionBuilder<'a> {
     fn check_link_resources_are_the_hashed_files(
         &self,
         inputs: &BTreeMap<String, CacheDigest>,
+        native_prefixes: &[(PathBuf, String)],
     ) -> Result<(), BypassReason> {
         for argument in &self.invocation.arguments {
             let Argument::LinkResource(path) = argument else {
@@ -3278,7 +3311,7 @@ impl<'a> ActionBuilder<'a> {
             };
             let unmodeled = || BypassReason::UnmodeledLinkArgument(path.display().to_string());
             let keyed = inputs
-                .get(&self.normalize_input_path(path)?)
+                .get(&self.normalize_input_path_with_prefixes(path, native_prefixes)?)
                 .ok_or_else(|| BypassReason::MissingRequiredInput(path.display().to_string()))?;
             // One open handle serves the type check, the size bound, the
             // digest and the header, so they all describe the same bytes, and
@@ -3444,11 +3477,27 @@ impl<'a> ActionBuilder<'a> {
             .collect()
     }
 
-    fn normalize_input_path(&self, path: &Path) -> Result<String, BypassReason> {
-        let absolute = normalize_components(&self.context.working_dir.join(path));
+    fn native_search_prefixes(&self) -> Result<Vec<(PathBuf, String)>, BypassReason> {
+        let mut prefixes = Vec::new();
+        let mut seen = BTreeSet::new();
         for directory in self.invocation.native_search_paths() {
             let directory = normalize_components(&self.context.working_dir.join(directory));
-            if let Ok(relative) = absolute.strip_prefix(&directory) {
+            if seen.insert(directory.clone()) {
+                let normalized = self.normalize_path(&directory)?;
+                prefixes.push((directory, normalized));
+            }
+        }
+        Ok(prefixes)
+    }
+
+    fn normalize_input_path_with_prefixes(
+        &self,
+        path: &Path,
+        native_prefixes: &[(PathBuf, String)],
+    ) -> Result<String, BypassReason> {
+        let absolute = normalize_components(&self.context.working_dir.join(path));
+        for (directory, normalized_directory) in native_prefixes {
+            if let Ok(relative) = absolute.strip_prefix(directory) {
                 // Preserve the searched filename. Resolving a symlink here
                 // would collapse libssl.dylib into its versioned referent, so
                 // retargeting that link between two existing files could leave
@@ -3465,7 +3514,7 @@ impl<'a> ActionBuilder<'a> {
                     .collect::<Result<Vec<_>, _>>()?
                     .join("/");
                 if !suffix.is_empty() {
-                    return Ok(format!("{}/{}", self.normalize_path(&directory)?, suffix));
+                    return Ok(format!("{normalized_directory}/{suffix}"));
                 }
             }
         }
