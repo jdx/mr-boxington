@@ -237,7 +237,7 @@ warnings too. Compiler errors and warnings stay in the scrollback either way.
 
 When stderr is not a terminal, as in a CI log or a pipe, or when `display` is
 `plain`, mbx prints a progress line to stderr while `build`, `check`, `clippy`,
-`run`, or `test` runs:
+`run`, or `test` compiles (stopping once tests start running):
 
 ```text
 mbx[progress]: 1m 45s elapsed; 312 hits, 4 misses, 0 bypassed, 2 not looked up; ~6m 40s compiler work saved

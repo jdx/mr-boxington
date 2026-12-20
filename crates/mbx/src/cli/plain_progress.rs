@@ -1,13 +1,17 @@
 //! Append-only cache progress for pipes and agents using a terminal.
 use crate::session;
 use crate::util::{format_clock, format_duration};
-use eyre::Result;
+use eyre::{Context, Result};
 use mbx_cache_core::AgentStats;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::process::ExitCode;
+use std::io::{IsTerminal, Read, Write};
+use std::path::Path;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+const MAX_SCAN_LINE_BYTES: usize = 4096;
 
 pub(super) fn eligible(arguments: &[String], progress: Option<&str>) -> bool {
     progress != Some("never")
@@ -26,6 +30,15 @@ pub(super) fn eligible(arguments: &[String], progress: Option<&str>) -> bool {
             })
 }
 
+fn runs_tests(arguments: &[String]) -> bool {
+    matches!(
+        super::launch::cargo_subcommand(arguments),
+        Some("test" | "t")
+    ) && !mbx_cache_cargo::cargo_arguments(arguments)
+        .iter()
+        .any(|arg| arg == "--no-run")
+}
+
 fn short_opt_out(flags: &str) -> bool {
     for flag in flags.chars() {
         match flag {
@@ -42,14 +55,112 @@ pub(super) fn run(
     cargo: &OsStr,
     arguments: &[String],
     environment: BTreeMap<String, String>,
+    stop_marker: Option<&Path>,
     stats: impl Fn() -> AgentStats + Sync,
 ) -> Result<ExitCode> {
+    let watch_stderr = runs_tests(arguments) && !std::io::stderr().is_terminal();
     with_progress(
         cadence,
         stats,
         |line| crate::logging::note(&line),
-        || super::cargo::run_cargo(cargo, arguments, environment),
+        stop_marker,
+        |stop_progress| {
+            if watch_stderr {
+                run_cargo_watching_stderr(cargo, arguments, environment, stop_progress)
+            } else {
+                super::cargo::run_cargo(cargo, arguments, environment)
+            }
+        },
     )
+}
+
+fn run_cargo_watching_stderr(
+    cargo: &OsStr,
+    arguments: &[String],
+    environment: BTreeMap<String, String>,
+    stop_progress: mpsc::Sender<()>,
+) -> Result<ExitCode> {
+    let mut command = Command::new(cargo);
+    command.args(arguments);
+    command.envs(environment);
+    command.stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .wrap_err_with(|| format!("failed to run {}", cargo.to_string_lossy()))?;
+    let stderr = child.stderr.take();
+    let (eof_tx, eof_rx) = mpsc::channel::<()>();
+    if let Some(mut stderr) = stderr {
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            let mut scanner = BuildPhaseScanner::default();
+            let mut stopped = false;
+            let mut out = std::io::stderr();
+            loop {
+                match stderr.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = &buffer[..n];
+                        if !stopped && scanner.feed(chunk) {
+                            stopped = true;
+                            let _ = stop_progress.send(());
+                        }
+                        let _ = out.write_all(chunk);
+                        let _ = out.flush();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = eof_tx.send(());
+        });
+    } else {
+        let _ = eof_tx.send(());
+    }
+    let status = child
+        .wait()
+        .wrap_err_with(|| format!("failed to wait for {}", cargo.to_string_lossy()))?;
+    // Drain any buffered stderr Cargo wrote right before exiting without
+    // hanging if a detached grandchild inherited the pipe and outlives Cargo.
+    let _ = eof_rx.recv_timeout(Duration::from_millis(200));
+    Ok(super::cargo::exit_code(status))
+}
+
+#[derive(Default)]
+struct BuildPhaseScanner {
+    line: Vec<u8>,
+    overflow: bool,
+}
+
+impl BuildPhaseScanner {
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        for &byte in bytes {
+            if byte == b'\n' || byte == b'\r' {
+                let finished = !self.overflow
+                    && std::str::from_utf8(&self.line).ok().is_some_and(|line| {
+                        is_build_finished_line(&super::pretty::strip_ansi(line))
+                    });
+                self.line.clear();
+                self.overflow = false;
+                if finished {
+                    return true;
+                }
+            } else if !self.overflow {
+                if self.line.len() < MAX_SCAN_LINE_BYTES {
+                    self.line.push(byte);
+                } else {
+                    self.line.clear();
+                    self.overflow = true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn is_build_finished_line(line: &str) -> bool {
+    (line.starts_with("    Finished ") && line.contains(" target(s) in "))
+        || line.starts_with("     Running ")
+        || line.starts_with("   Doc-tests ")
 }
 
 /// How long to wait for the next progress line, given the time already spent.
@@ -76,12 +187,14 @@ fn with_progress<T>(
     cadence: impl Fn(Duration) -> Duration + Send,
     stats: impl Fn() -> AgentStats + Sync,
     report: impl Fn(String) + Sync,
-    operation: impl FnOnce() -> T,
+    stop_marker: Option<&Path>,
+    operation: impl FnOnce(mpsc::Sender<()>) -> T,
 ) -> T {
     std::thread::scope(|scope| {
         let (stop, stopped) = mpsc::channel::<()>();
         let stats = &stats;
         let report = &report;
+        let stop_for_op = stop.clone();
         scope.spawn(move || {
             let started = Instant::now();
             // The gap is measured from what the build has already spent, so a
@@ -90,12 +203,14 @@ fn with_progress<T>(
                 stopped.recv_timeout(cadence(started.elapsed())),
                 Err(mpsc::RecvTimeoutError::Timeout)
             ) {
+                if stop_marker.is_some_and(Path::exists) {
+                    break;
+                }
                 report(line(started.elapsed(), &stats()));
             }
         });
-        // Cargo retains its inherited streams, signals, arguments and runners.
-        // Dropping the sender also interrupts the wait when operation unwinds.
-        let result = operation();
+        // Dropping both senders also interrupts the wait when operation unwinds.
+        let result = operation(stop_for_op);
         drop(stop);
         result
     })
@@ -137,7 +252,8 @@ mod tests {
                 stats
             },
             |line| send.send(line).unwrap(),
-            || {
+            None,
+            |_| {
                 let line = receive.recv_timeout(Duration::from_secs(2)).unwrap();
                 assert!(line.contains("1 hits, 2 misses"));
                 assert!(line.contains("~1.50s compiler work saved"));
@@ -200,9 +316,66 @@ mod tests {
             |_| Duration::from_secs(60),
             AgentStats::default,
             |_| panic!("short command reported"),
-            || (),
+            None,
+            |_| (),
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn progress_stops_early_when_build_finishes_or_marker_appears() {
+        let (send, receive) = mpsc::channel();
+        with_progress(
+            |_| Duration::from_millis(5),
+            AgentStats::default,
+            |line| {
+                let _ = send.send(line);
+            },
+            None,
+            |stop_progress| {
+                let _ = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+                let _ = stop_progress.send(());
+                std::thread::sleep(Duration::from_millis(30));
+                while receive.try_recv().is_ok() {}
+                std::thread::sleep(Duration::from_millis(30));
+                assert!(
+                    receive.try_recv().is_err(),
+                    "progress continued after stop signal"
+                );
+            },
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("tests-started");
+        std::fs::File::create(&marker).unwrap();
+        with_progress(
+            |_| Duration::from_millis(5),
+            AgentStats::default,
+            |_| panic!("progress reported after stop marker was created"),
+            Some(&marker),
+            |_| std::thread::sleep(Duration::from_millis(30)),
+        );
+    }
+
+    #[test]
+    fn build_phase_scanner_detects_cargo_transition_to_tests() {
+        let mut scanner = BuildPhaseScanner::default();
+        assert!(!scanner.feed(b"   Compiling mbx v2.4.0 (/repo)\n"));
+        assert!(!scanner.feed(b"warning: unused variable\n"));
+        assert!(scanner.feed(
+            b"\x1b[1m\x1b[32m    Finished\x1b[0m `test` profile [unoptimized + debuginfo] target(s) in 0.12s\n"
+        ));
+
+        let mut scanner = BuildPhaseScanner::default();
+        assert!(scanner.feed(b"    Building [===>] 1/2\r     Running unittests src/lib.rs (target/debug/deps/mbx)\r\n"));
+
+        let mut scanner = BuildPhaseScanner::default();
+        assert!(scanner.feed(b"   Doc-tests mbx\n"));
+
+        let mut scanner = BuildPhaseScanner::default();
+        assert!(!scanner.feed(&vec![b'x'; MAX_SCAN_LINE_BYTES + 32]));
+        assert!(!scanner.feed(b"\n"));
+        assert!(scanner.feed(b"    Finished test [unoptimized + debuginfo] target(s) in 1.00s\n"));
     }
 }
 
@@ -223,6 +396,12 @@ mod policy_tests {
             &["run".into(), "--".into(), "--quiet".into()],
             None
         ));
+        assert!(eligible(&["test".into()], None));
+        assert!(runs_tests(&["test".into()]));
+        assert!(runs_tests(&["t".into(), "--lib".into()]));
+        assert!(runs_tests(&["test".into(), "--".into(), "--no-run".into()]));
+        assert!(!runs_tests(&["test".into(), "--no-run".into()]));
+        assert!(!runs_tests(&["build".into()]));
     }
 }
 

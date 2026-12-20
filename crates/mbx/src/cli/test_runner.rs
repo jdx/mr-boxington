@@ -51,6 +51,10 @@ struct Overlay {
     /// it, so unrelated projects keep separate history.
     #[serde(default)]
     project: Option<String>,
+    /// Created once Cargo begins invoking test binaries so plain progress
+    /// stops after the build portion even when stderr is a terminal.
+    #[serde(default)]
+    started_marker: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +69,8 @@ pub(super) struct TestRunner {
     runners: BTreeMap<String, Option<Runner>>,
     project: Option<String>,
     shim: PathBuf,
+    /// Created by the first test binary invocation to mark the end of building.
+    started_marker: PathBuf,
     /// The nextest run's reservation, held until this value is dropped.
     reservation: Option<RunReservation>,
 }
@@ -142,8 +148,13 @@ impl TestRunner {
             runners,
             project: repository_identity(workspace_root),
             shim,
+            started_marker: directory.join("tests-started"),
             reservation,
         }))
+    }
+
+    pub(super) fn started_marker(&self) -> &Path {
+        &self.started_marker
     }
 
     pub(super) fn environment(&self, environment: &mut BTreeMap<String, String>) -> Result<()> {
@@ -169,6 +180,7 @@ impl TestRunner {
             runners: self.runners.clone(),
             restore,
             project: self.project.clone(),
+            started_marker: Some(self.started_marker.clone()),
         };
         environment.insert(RUNNERS.into(), serde_json::to_string(&overlay)?);
         // Stated even when empty, so a run without a reservation never
@@ -483,6 +495,9 @@ pub fn dispatch() -> Option<ExitCode> {
             .ok_or_else(|| eyre::eyre!("Cargo supplied no test binary"))?;
         let rest: Vec<OsString> = arguments.collect();
         let mut overlay = inherited_overlay();
+        if let Some(marker) = &overlay.started_marker {
+            let _ = std::fs::File::create(marker);
+        }
         let runner = overlay.runners.remove(&*triple.to_string_lossy()).flatten();
         let mut command = match &runner {
             Some(runner) => {

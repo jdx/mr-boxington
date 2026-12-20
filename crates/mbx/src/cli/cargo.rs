@@ -784,7 +784,15 @@ fn cargo_with_settings_bypass_log_and_roots(
             && log::max_level() < log::LevelFilter::Debug
             && (settings.plain_output || !std::io::stderr().is_terminal())
         {
-            super::plain_progress::run(&cargo, cargo_arguments, environment, || session.progress_stats())
+            super::plain_progress::run(
+                &cargo,
+                cargo_arguments,
+                environment,
+                test_runner
+                    .as_ref()
+                    .map(super::test_runner::TestRunner::started_marker),
+                || session.progress_stats(),
+            )
         } else {
             run_cargo(&cargo, cargo_arguments, environment)
         };
