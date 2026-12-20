@@ -39,9 +39,9 @@ pub(crate) fn host_triple(
     arguments: &[String],
     environment: &BTreeMap<String, String>,
 ) -> Option<String> {
-    let expanded = expand_aliases(working_dir, arguments, environment)?;
-    let arguments = expanded.as_slice();
     let env = |name: &str| lookup_env(environment, name);
+    // Checked before alias expansion: Cargo reads `+toolchain` and `-C` before
+    // aliases, and `RUSTC` overrides `build.rustc` in any alias or `include`.
     let program = match env("RUSTC") {
         Some(program) => program,
         None => match configured_rustc(working_dir, arguments, environment) {
@@ -227,7 +227,7 @@ fn expand_aliases(
     loop {
         let (index, command) = super::launch::cargo_subcommand_at(&current)?;
         let command = command.to_owned();
-        if mbx_cache_cargo::is_builtin_command(&command) || command == "clippy" {
+        if mbx_cache_cargo::is_builtin_command(&command) {
             return Some(current);
         }
         // An inline `--config` file, `include`, or `[alias]` override before
@@ -275,9 +275,11 @@ fn expand_aliases(
             if expanded.contains(&command) {
                 return None;
             }
-            // External subcommand (`cargo nextest`, etc.): trailing flags belong
-            // to that subcommand rather than Cargo.
-            current.truncate(index + 1);
+            // External subcommands (`cargo nextest`, etc.) own their trailing
+            // flags; `cargo clippy` forwards Cargo's `--config` options.
+            if command != "clippy" {
+                current.truncate(index + 1);
+            }
             return Some(current);
         };
         if expanded.len() == 32 || !expanded.insert(command) {
@@ -637,6 +639,7 @@ mod tests {
             directory.path().join(".cargo/config.toml"),
             "[alias]\n\
              gnu-build = [\"build\", \"--config\", \"build.rustc='/opt/gnu-rustc'\"]\n\
+             clippy = [\"check\", \"--config\", \"build.rustc='/opt/clippy-rustc'\"]\n\
              install-pkg = \"install --path pkg\"\n",
         )
         .unwrap();
@@ -655,6 +658,10 @@ mod tests {
             configured_rustc(directory.path(), &arguments(&["gnu-build"]), &environment),
             Configured::Program("/opt/gnu-rustc".into())
         );
+        assert_eq!(
+            configured_rustc(directory.path(), &arguments(&["clippy"]), &environment),
+            Configured::Program("/opt/clippy-rustc".into())
+        );
 
         let Configured::Program(program) =
             configured_rustc(directory.path(), &arguments(&["install-pkg"]), &environment)
@@ -667,7 +674,7 @@ mod tests {
         );
 
         // Unresolvable alias configuration (`include`) declines rather than
-        // falling back to the default `rustc`.
+        // falling back to the default `rustc`, unless `RUSTC` already settles it.
         std::fs::write(
             directory.path().join(".cargo/config.toml"),
             "include = \"other.toml\"\n",
@@ -677,5 +684,18 @@ mod tests {
             host_triple(directory.path(), &arguments(&["gnu-build"]), &environment),
             None
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let rustc = directory.path().join("explicit-rustc");
+            std::fs::write(&rustc, "#!/bin/sh\necho 'host: x86_64-pc-windows-msvc'\n").unwrap();
+            std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut with_rustc = environment.clone();
+            with_rustc.insert("RUSTC".into(), rustc.display().to_string());
+            assert_eq!(
+                host_triple(directory.path(), &arguments(&["b"]), &with_rustc).as_deref(),
+                Some("x86_64-pc-windows-msvc")
+            );
+        }
     }
 }

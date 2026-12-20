@@ -11,7 +11,8 @@
 //! directory recorded without mbx, or one the build named itself.
 
 use super::shims::{
-    CcShims, NativeShims, is_target_triple, link_path_shim, native_shim_target, resolve_on_path,
+    CcShims, NativeShims, is_target_triple, link_path_shim, link_shared_path_shim,
+    native_shim_target, resolve_on_path,
 };
 use super::{
     pin_names_a_compiler, record_cc_bypass, reserve_stderr_for_compiler, run_transparent_cc,
@@ -86,7 +87,7 @@ pub(super) fn environment(
     for compiler in &compilers.targeted {
         pins.insert(cmake_path(&compiler.shim), compiler.real.clone());
     }
-    install_launchers(&native.installation, &executable)?;
+    install_launchers(&native.installation, &executable, false)?;
     environment.insert(PROGRAMS.into(), serde_json::to_string(&programs)?);
     environment.insert(COMPILERS.into(), serde_json::to_string(&pins)?);
     Ok(environment)
@@ -112,7 +113,7 @@ pub(super) fn exec_arguments(
     if !is_cmake(program) || !configures(arguments) {
         return Ok(());
     }
-    install_launchers(directory, &native_shim_target()?)?;
+    install_launchers(directory, &native_shim_target()?, true)?;
     environment.extend(add_launchers(arguments, directory, &LAUNCHERS));
     Ok(())
 }
@@ -126,10 +127,14 @@ pub fn is_cmake(program: &OsStr) -> bool {
 }
 
 /// Install the C and C++ launchers, and the scripts that point a cache at them.
-fn install_launchers(directory: &Path, executable: &Path) -> Result<()> {
+fn install_launchers(directory: &Path, executable: &Path, shared: bool) -> Result<()> {
     for (variable, launcher) in LAUNCHERS {
         let installed = directory.join(super::shim_file_name(launcher));
-        link_path_shim(executable, &installed)?;
+        if shared {
+            link_shared_path_shim(executable, &installed)?;
+        } else {
+            link_path_shim(executable, &installed)?;
+        }
         write_launcher_script(directory, variable, launcher, &installed)?;
     }
     Ok(())
@@ -199,11 +204,13 @@ pub fn dispatch() -> Option<ExitCode> {
         Vec::new()
     };
     let shim_directory = invoked.parent().unwrap();
-    // CMake runs the compiler itself, so the directories `cl.exe` needs have
-    // to be in the environment it starts with -- unless the build already put a
-    // toolset's or SDK's headers there, as a cross target cmake-rs set up does,
-    // or named a compiler of its own that is not the one these belong to.
-    if let Some(msvc) = super::msvc::MsvcEnvironment::from_process()
+    // CMake runs the compiler itself during configure and build steps, so the
+    // directories `cl.exe` needs have to be in the environment it starts with
+    // -- unless this invocation is a standalone script or utility command, the
+    // build already put a toolset's or SDK's headers there, or it settled on
+    // compilers other than the one these belong to.
+    if compiles_or_configures(&arguments)
+        && let Some(msvc) = super::msvc::MsvcEnvironment::from_process()
         && !names_only_other_compilers(
             &named_compilers(&arguments, Some(shim_directory), &pins, |variable| {
                 std::env::var_os(variable)
@@ -313,15 +320,20 @@ fn named_compilers(
     }
     // `--fresh` makes CMake discard the cache, so what it recorded is not a
     // choice this configure keeps.
+    let mut toolchain_file = false;
+    let mut cached_toolchain = false;
     let tree = tree.or_else(|| std::env::current_dir().ok());
     if !fresh
         && let Some(tree) = tree
         && let Ok(cache) = std::fs::read_to_string(tree.join("CMakeCache.txt"))
     {
         for line in cache.lines() {
-            if let Some((key, value)) = line.split_once('=')
-                && let Some(language) = compiler_language(key)
-            {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if key.split(':').next() == Some("CMAKE_TOOLCHAIN_FILE") {
+                cached_toolchain = !is_cmake_false(value);
+            } else if let Some(language) = compiler_language(key) {
                 match cmake_compiler(value) {
                     Some(compiler) => {
                         chosen.insert(language, compiler);
@@ -335,13 +347,20 @@ fn named_compilers(
             }
         }
     }
+    if cached_toolchain && chosen.is_empty() {
+        toolchain_file = true;
+    }
     let apply_define = |definition: &str,
                         chosen: &mut BTreeMap<&'static str, OsString>,
                         cache_unset: &mut BTreeSet<&'static str>,
-                        script_unset: &mut BTreeSet<&'static str>| {
-        if let Some((key, value)) = definition.split_once('=')
-            && let Some(language) = compiler_language(key)
-        {
+                        script_unset: &mut BTreeSet<&'static str>,
+                        toolchain_file: &mut bool| {
+        let Some((key, value)) = definition.split_once('=') else {
+            return;
+        };
+        if key.split(':').next() == Some("CMAKE_TOOLCHAIN_FILE") {
+            *toolchain_file = !is_cmake_false(value);
+        } else if let Some(language) = compiler_language(key) {
             script_unset.remove(language);
             match cmake_compiler(value) {
                 Some(compiler) => {
@@ -358,7 +377,8 @@ fn named_compilers(
     let apply_unset = |pattern: &str,
                        chosen: &mut BTreeMap<&'static str, OsString>,
                        cache_unset: &mut BTreeSet<&'static str>,
-                       script_unset: &mut BTreeSet<&'static str>| {
+                       script_unset: &mut BTreeSet<&'static str>,
+                       toolchain_file: &mut bool| {
         // `-U` removes cache entries by glob; a compiler it matches is
         // detected again (or seeded from `CC` / `CXX`).
         for (key, language) in [("CMAKE_C_COMPILER", "c"), ("CMAKE_CXX_COMPILER", "cxx")] {
@@ -367,6 +387,9 @@ fn named_compilers(
                 script_unset.remove(language);
                 cache_unset.insert(language);
             }
+        }
+        if glob_matches(pattern, "CMAKE_TOOLCHAIN_FILE") {
+            *toolchain_file = false;
         }
     };
     let apply_cache_script =
@@ -388,11 +411,23 @@ fn named_compilers(
     while let Some(argument) = remaining.next() {
         if argument == "-D" {
             if let Some(next) = remaining.next().and_then(|value| value.to_str()) {
-                apply_define(next, &mut chosen, &mut cache_unset, &mut script_unset);
+                apply_define(
+                    next,
+                    &mut chosen,
+                    &mut cache_unset,
+                    &mut script_unset,
+                    &mut toolchain_file,
+                );
             }
         } else if argument == "-U" {
             if let Some(next) = remaining.next().and_then(|value| value.to_str()) {
-                apply_unset(next, &mut chosen, &mut cache_unset, &mut script_unset);
+                apply_unset(
+                    next,
+                    &mut chosen,
+                    &mut cache_unset,
+                    &mut script_unset,
+                    &mut toolchain_file,
+                );
             }
         } else if argument == "-C" {
             if let Some(next) = remaining.next() {
@@ -403,6 +438,12 @@ fn named_compilers(
                     &mut script_unset,
                 );
             }
+        } else if argument == "--toolchain" {
+            if let Some(next) = remaining.next() {
+                toolchain_file = next
+                    .to_str()
+                    .map_or(!next.is_empty(), |v| !is_cmake_false(v));
+            }
         } else if let Some(text) = argument.to_str() {
             if matches!(
                 text,
@@ -411,7 +452,6 @@ fn named_compilers(
                     | "--preset"
                     | "--build-preset"
                     | "--workflow"
-                    | "--toolchain"
                     | "-G"
                     | "-T"
                     | "-A"
@@ -424,10 +464,24 @@ fn named_compilers(
                     | "--profiling-format"
             ) {
                 remaining.next();
+            } else if let Some(value) = text.strip_prefix("--toolchain=") {
+                toolchain_file = !is_cmake_false(value);
             } else if let Some(value) = text.strip_prefix("-D") {
-                apply_define(value, &mut chosen, &mut cache_unset, &mut script_unset);
+                apply_define(
+                    value,
+                    &mut chosen,
+                    &mut cache_unset,
+                    &mut script_unset,
+                    &mut toolchain_file,
+                );
             } else if let Some(value) = text.strip_prefix("-U") {
-                apply_unset(value, &mut chosen, &mut cache_unset, &mut script_unset);
+                apply_unset(
+                    value,
+                    &mut chosen,
+                    &mut cache_unset,
+                    &mut script_unset,
+                    &mut toolchain_file,
+                );
             } else if let Some(value) = text.strip_prefix("-C") {
                 apply_cache_script(
                     Path::new(value),
@@ -440,9 +494,11 @@ fn named_compilers(
             chosen.clear();
             cache_unset.clear();
             script_unset.extend(["c", "cxx"]);
+        } else if argument.as_encoded_bytes().starts_with(b"--toolchain=") {
+            toolchain_file = true;
         }
     }
-    if is_configure {
+    if is_configure && !toolchain_file {
         for (language, variable) in [("c", "CC"), ("cxx", "CXX")] {
             if !chosen.contains_key(language)
                 && !script_unset.contains(language)
@@ -456,7 +512,10 @@ fn named_compilers(
     }
     Chosen {
         compilers: chosen.into_values().collect(),
-        undecided: undecided || !cache_unset.is_empty() || !script_unset.is_empty(),
+        undecided: undecided
+            || (is_configure && toolchain_file)
+            || !cache_unset.is_empty()
+            || !script_unset.is_empty(),
     }
 }
 
@@ -540,9 +599,11 @@ fn is_cmake_false(value: &str) -> bool {
 
 /// The first non-empty element of a CMake `;`-separated compiler list.
 ///
-/// Backslashes stay literal (matching CMake's `TO_CMAKE_PATH_LIST` conversion
-/// before `list(POP_FRONT)`), while `;` inside `[...]` or `[=[...]=]` brackets
-/// does not split the element.
+/// Before popping the executable from `CMAKE_<LANG>_COMPILER`,
+/// `CMakeDetermineCompiler.cmake` runs `cmake_path(CONVERT ... TO_CMAKE_PATH_LIST
+/// ... NORMALIZE)`, which converts `\` to `/` first and then splits on `;`
+/// (so `\;` is never a list escape here, and trailing separators normalize
+/// away). Semicolons inside `[...]` or `[=[...]=]` brackets do not split.
 fn first_cmake_list_item(value: &str) -> Option<String> {
     let mut current = String::new();
     let mut index = 0;
@@ -655,6 +716,20 @@ fn names_only_other_compilers(chosen: &Chosen, msvc: &super::msvc::MsvcEnvironme
             .compilers
             .iter()
             .any(|compiler| msvc.names_compiler(compiler))
+}
+
+/// Whether a CMake command line configures or builds a tree (as opposed to `-E`
+/// utility commands, `-P` scripts, `--install`, or informational flags, which
+/// run no compiler and need no MSVC environment).
+fn compiles_or_configures(arguments: &[OsString]) -> bool {
+    let arguments = match arguments.iter().position(|argument| argument == "--") {
+        Some(end) => &arguments[..end],
+        None => arguments,
+    };
+    configures(arguments)
+        || arguments
+            .iter()
+            .any(|argument| matches!(argument.to_str(), Some("--build" | "--workflow")))
 }
 
 /// Whether a CMake command line configures a build tree.
@@ -975,6 +1050,72 @@ mod tests {
             &[("CC", "/other/clang")],
             &["--fresh", "-S", "src", "-B", &build],
         ));
+        // Uninspected toolchain files (`--toolchain` or `-DCMAKE_TOOLCHAIN_FILE`)
+        // run before `CC`/`CXX` detection and can select `cl.exe`, so keep the
+        // choice undecided unless `-U` or a false `-D` removes the toolchain.
+        for toolchain_args in [
+            &["--toolchain", "msvc.cmake", "-S", "src", "-B", "build"][..],
+            &["--toolchain=msvc.cmake", "-S", "src", "-B", "build"],
+            &[
+                "-DCMAKE_TOOLCHAIN_FILE=msvc.cmake",
+                "-S",
+                "src",
+                "-B",
+                "build",
+            ],
+            &[
+                "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=msvc.cmake",
+                "-S",
+                "src",
+                "-B",
+                "build",
+            ],
+        ] {
+            assert!(
+                keeps_environment_full(
+                    "/vs/cl.exe",
+                    None,
+                    &BTreeMap::new(),
+                    &[("CC", "/other/clang")],
+                    toolchain_args,
+                ),
+                "{toolchain_args:?}"
+            );
+        }
+        assert!(!keeps_environment_full(
+            "/vs/cl.exe",
+            None,
+            &BTreeMap::new(),
+            &[("CC", "/other/clang")],
+            &[
+                "-DCMAKE_TOOLCHAIN_FILE=msvc.cmake",
+                "-UCMAKE_TOOLCHAIN_FILE",
+                "-S",
+                "src",
+                "-B",
+                "build",
+            ],
+        ));
+    }
+
+    #[test]
+    fn utility_and_script_modes_are_not_compile_invocations() {
+        let check = |items: &[&str]| {
+            let arguments: Vec<OsString> = items.iter().map(OsString::from).collect();
+            compiles_or_configures(&arguments)
+        };
+        assert!(check(&["-S", "src", "-B", "build"]));
+        assert!(check(&["--build", "build"]));
+        assert!(check(&["--workflow", "--preset", "ci"]));
+        for non_compile in [
+            &["-E", "copy", "a", "b"][..],
+            &["-P", "script.cmake"],
+            &["--install", "build"],
+            &["--version"],
+            &["--help"],
+        ] {
+            assert!(!check(non_compile), "{non_compile:?}");
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use super::{
     legacy_cc_shim_name,
 };
 use eyre::{Context, Result};
-use log::debug;
+use log::{debug, warn};
 use mbx_cache_cc::CcLanguage;
 use mbx_cache_core::CacheDigest;
 use std::collections::BTreeMap;
@@ -534,7 +534,10 @@ pub fn install_path_shims(directory: &Path) -> Result<Option<PathShims>> {
             debug!("{name} resolved to its own shim; leaving it uncached");
             continue;
         }
-        link_path_shim(&executable, &destination)?;
+        if let Err(error) = link_shared_path_shim(&executable, &destination) {
+            warn!("leaving {name} uncached for this command: {error:#}");
+            continue;
+        }
         compilers.insert((*name).to_string(), real);
     }
     if compilers.is_empty() {
@@ -584,19 +587,36 @@ pub(super) fn link_path_shim(executable: &Path, destination: &Path) -> Result<()
     Ok(())
 }
 
+#[cfg(unix)]
+pub(super) fn link_shared_path_shim(executable: &Path, destination: &Path) -> Result<()> {
+    link_path_shim(executable, destination)
+}
+
 #[cfg(windows)]
 pub(super) fn link_path_shim(executable: &Path, destination: &Path) -> Result<()> {
-    install_pinned_shim_with(executable, destination, |source, target| {
+    install_pinned_shim_with(executable, destination, false, |source, target| {
+        std::fs::hard_link(source, target)
+    })
+}
+
+#[cfg(windows)]
+pub(super) fn link_shared_path_shim(executable: &Path, destination: &Path) -> Result<()> {
+    install_pinned_shim_with(executable, destination, true, |source, target| {
         std::fs::hard_link(source, target)
     })
 }
 
 /// Install a persistent shim by hard link or atomic staged copy, repairing an
 /// incomplete file left by an interrupted earlier copy.
+///
+/// When `shared_across_versions` is true (the root `mbx exec` shim directory),
+/// a locked complete PE executable installed by another `mbx` version of a
+/// different size is left in place while it is running.
 #[cfg(any(windows, test))]
 fn install_pinned_shim_with(
     executable: &Path,
     destination: &Path,
+    shared_across_versions: bool,
     hard_link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<()> {
     let expected_len = std::fs::metadata(executable)
@@ -653,16 +673,123 @@ fn install_pinned_shim_with(
         Err(rename_error) => {
             let _ = std::fs::remove_file(&staging);
             // Another session of this binary may have published a complete shim
-            // (and even started executing it) while we were staging ours.
-            if std::fs::metadata(destination)
-                .is_ok_and(|existing| existing.is_file() && existing.len() == expected_len)
-            {
+            // while we were staging ours, or in the shared `mbx exec` directory
+            // a concurrent build under another `mbx` release may hold its own
+            // complete PE executable open.
+            if std::fs::metadata(destination).is_ok_and(|existing| {
+                existing.is_file()
+                    && (existing.len() == expected_len
+                        || shared_across_versions
+                            && rename_error.kind() == std::io::ErrorKind::PermissionDenied
+                            && is_complete_pe_executable(destination))
+            }) {
                 return Ok(());
             }
             Err(rename_error)
                 .wrap_err_with(|| format!("failed to install the shim {}", destination.display()))
         }
     }
+}
+
+/// Whether `path` is a complete, untruncated Windows PE executable image whose
+/// headers, sections, and optional Authenticode certificate all lie within the
+/// file's byte length.
+#[cfg(any(windows, test))]
+fn is_complete_pe_executable(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let file_len = metadata.len();
+    let mut dos = [0u8; 64];
+    if file.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_offset = u64::from(u32::from_le_bytes([
+        dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f],
+    ]));
+    if file.seek(SeekFrom::Start(pe_offset)).is_err() {
+        return false;
+    }
+    let mut pe = [0u8; 24];
+    if file.read_exact(&mut pe).is_err() || &pe[0..4] != b"PE\0\0" {
+        return false;
+    }
+    let num_sections = usize::from(u16::from_le_bytes([pe[6], pe[7]]));
+    let opt_size = usize::from(u16::from_le_bytes([pe[20], pe[21]]));
+    if !(1..=96).contains(&num_sections) || !(24..=4096).contains(&opt_size) {
+        return false;
+    }
+    let mut opt = vec![0u8; opt_size];
+    if file.read_exact(&mut opt).is_err() {
+        return false;
+    }
+    let magic = u16::from_le_bytes([opt[0], opt[1]]);
+    let dd_base = match magic {
+        0x10b => 96usize,
+        0x20b => 112usize,
+        _ => return false,
+    };
+    let mut required_end = if opt.len() >= 64 {
+        u64::from(u32::from_le_bytes([opt[60], opt[61], opt[62], opt[63]]))
+    } else {
+        0
+    };
+    if opt.len() >= dd_base + 5 * 8 {
+        let num_dirs = u32::from_le_bytes([
+            opt[dd_base - 4],
+            opt[dd_base - 3],
+            opt[dd_base - 2],
+            opt[dd_base - 1],
+        ]);
+        if num_dirs > 4 {
+            let sec = &opt[dd_base + 4 * 8..dd_base + 5 * 8];
+            let offset = u64::from(u32::from_le_bytes([sec[0], sec[1], sec[2], sec[3]]));
+            let size = u64::from(u32::from_le_bytes([sec[4], sec[5], sec[6], sec[7]]));
+            if size > 0 {
+                let Some(end) = offset.checked_add(size) else {
+                    return false;
+                };
+                required_end = required_end.max(end);
+            }
+        }
+    }
+    let mut sections = vec![0u8; num_sections * 40];
+    if file.read_exact(&mut sections).is_err() {
+        return false;
+    }
+    for section in sections.as_chunks::<40>().0 {
+        let raw_size = u64::from(u32::from_le_bytes([
+            section[16],
+            section[17],
+            section[18],
+            section[19],
+        ]));
+        let raw_ptr = u64::from(u32::from_le_bytes([
+            section[20],
+            section[21],
+            section[22],
+            section[23],
+        ]));
+        if raw_size > 0 {
+            let Some(end) = raw_ptr.checked_add(raw_size) else {
+                return false;
+            };
+            required_end = required_end.max(end);
+        }
+    }
+    required_end > 0 && file_len >= required_end
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn link_shared_path_shim(_executable: &Path, _destination: &Path) -> Result<()> {
+    eyre::bail!("PATH shims are not supported on this platform")
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1204,21 +1331,21 @@ mod tests {
         std::fs::write(&executable, payload).unwrap();
 
         // Cross-volume fallback: hard link fails, staged copy publishes the file.
-        install_pinned_shim_with(&executable, &shim, |_, _| {
+        install_pinned_shim_with(&executable, &shim, false, |_, _| {
             Err(std::io::Error::other("cross-device link"))
         })
         .unwrap();
         assert_eq!(std::fs::read(&shim).unwrap(), payload);
 
         // Complete file is reused without linking or copying again.
-        install_pinned_shim_with(&executable, &shim, |_, _| {
+        install_pinned_shim_with(&executable, &shim, false, |_, _| {
             panic!("complete existing shim should be reused")
         })
         .unwrap();
 
         // Partial file from an interrupted copy is repaired on the next run.
         std::fs::write(&shim, b"part").unwrap();
-        install_pinned_shim_with(&executable, &shim, |_, _| {
+        install_pinned_shim_with(&executable, &shim, false, |_, _| {
             panic!("existing partial path skips hard_link and repairs by staged rename")
         })
         .unwrap();
@@ -1233,5 +1360,45 @@ mod tests {
             2,
             "no staging files left behind: {entries:?}"
         );
+    }
+
+    #[test]
+    fn pe_completeness_distinguishes_intact_images_from_truncated_copies() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shim.exe");
+
+        // Minimal synthetic PE32+ image: DOS header at 0, PE header at 0x40,
+        // 112-byte optional header + 5 data directories (152 bytes), 1 section
+        // header (40 bytes) whose raw data occupies 0x200..0x300.
+        let mut image = vec![0u8; 0x300];
+        image[0..2].copy_from_slice(b"MZ");
+        image[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        image[0x40..0x44].copy_from_slice(b"PE\0\0");
+        image[0x46..0x48].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections = 1
+        image[0x54..0x56].copy_from_slice(&152u16.to_le_bytes()); // SizeOfOptionalHeader
+        let opt = 0x58;
+        image[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes()); // PE32+
+        image[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+        image[opt + 108..opt + 112].copy_from_slice(&5u32.to_le_bytes()); // NumberOfRvaAndSizes
+        let sec = opt + 152;
+        image[sec + 16..sec + 20].copy_from_slice(&0x100u32.to_le_bytes()); // SizeOfRawData
+        image[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+
+        std::fs::write(&path, &image).unwrap();
+        assert!(is_complete_pe_executable(&path));
+
+        // Truncated partway through the section (simulating an interrupted copy).
+        std::fs::write(&path, &image[..0x280]).unwrap();
+        assert!(!is_complete_pe_executable(&path));
+
+        // Truncated Authenticode certificate table at 0x300..0x380.
+        let mut signed = image;
+        signed[opt + 112 + 32..opt + 112 + 36].copy_from_slice(&0x300u32.to_le_bytes());
+        signed[opt + 112 + 36..opt + 112 + 40].copy_from_slice(&0x80u32.to_le_bytes());
+        std::fs::write(&path, &signed).unwrap();
+        assert!(!is_complete_pe_executable(&path));
+        signed.resize(0x380, 0xaa);
+        std::fs::write(&path, &signed).unwrap();
+        assert!(is_complete_pe_executable(&path));
     }
 }
