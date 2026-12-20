@@ -321,7 +321,7 @@ fn named_compilers(
     // `--fresh` makes CMake discard the cache, so what it recorded is not a
     // choice this configure keeps.
     let mut toolchain_file = false;
-    let mut cached_toolchain = false;
+    let mut cli_toolchain_file = false;
     let tree = tree.or_else(|| std::env::current_dir().ok());
     if !fresh
         && let Some(tree) = tree
@@ -332,7 +332,7 @@ fn named_compilers(
                 continue;
             };
             if key.split(':').next() == Some("CMAKE_TOOLCHAIN_FILE") {
-                cached_toolchain = !is_cmake_false(value);
+                toolchain_file = !is_cmake_false(value);
             } else if let Some(language) = compiler_language(key) {
                 match cmake_compiler(value) {
                     Some(compiler) => {
@@ -347,19 +347,19 @@ fn named_compilers(
             }
         }
     }
-    if cached_toolchain && chosen.is_empty() {
-        toolchain_file = true;
-    }
     let apply_define = |definition: &str,
                         chosen: &mut BTreeMap<&'static str, OsString>,
                         cache_unset: &mut BTreeSet<&'static str>,
                         script_unset: &mut BTreeSet<&'static str>,
-                        toolchain_file: &mut bool| {
+                        toolchain_file: &mut bool,
+                        cli_toolchain_file: &mut bool| {
         let Some((key, value)) = definition.split_once('=') else {
             return;
         };
         if key.split(':').next() == Some("CMAKE_TOOLCHAIN_FILE") {
-            *toolchain_file = !is_cmake_false(value);
+            let active = !is_cmake_false(value);
+            *toolchain_file = active;
+            *cli_toolchain_file = active;
         } else if let Some(language) = compiler_language(key) {
             script_unset.remove(language);
             match cmake_compiler(value) {
@@ -378,7 +378,8 @@ fn named_compilers(
                        chosen: &mut BTreeMap<&'static str, OsString>,
                        cache_unset: &mut BTreeSet<&'static str>,
                        script_unset: &mut BTreeSet<&'static str>,
-                       toolchain_file: &mut bool| {
+                       toolchain_file: &mut bool,
+                       cli_toolchain_file: &mut bool| {
         // `-U` removes cache entries by glob; a compiler it matches is
         // detected again (or seeded from `CC` / `CXX`).
         for (key, language) in [("CMAKE_C_COMPILER", "c"), ("CMAKE_CXX_COMPILER", "cxx")] {
@@ -390,6 +391,7 @@ fn named_compilers(
         }
         if glob_matches(pattern, "CMAKE_TOOLCHAIN_FILE") {
             *toolchain_file = false;
+            *cli_toolchain_file = false;
         }
     };
     let apply_cache_script =
@@ -417,6 +419,7 @@ fn named_compilers(
                     &mut cache_unset,
                     &mut script_unset,
                     &mut toolchain_file,
+                    &mut cli_toolchain_file,
                 );
             }
         } else if argument == "-U" {
@@ -427,6 +430,7 @@ fn named_compilers(
                     &mut cache_unset,
                     &mut script_unset,
                     &mut toolchain_file,
+                    &mut cli_toolchain_file,
                 );
             }
         } else if argument == "-C" {
@@ -440,9 +444,11 @@ fn named_compilers(
             }
         } else if argument == "--toolchain" {
             if let Some(next) = remaining.next() {
-                toolchain_file = next
+                let active = next
                     .to_str()
                     .map_or(!next.is_empty(), |v| !is_cmake_false(v));
+                toolchain_file = active;
+                cli_toolchain_file = active;
             }
         } else if let Some(text) = argument.to_str() {
             if matches!(
@@ -465,7 +471,9 @@ fn named_compilers(
             ) {
                 remaining.next();
             } else if let Some(value) = text.strip_prefix("--toolchain=") {
-                toolchain_file = !is_cmake_false(value);
+                let active = !is_cmake_false(value);
+                toolchain_file = active;
+                cli_toolchain_file = active;
             } else if let Some(value) = text.strip_prefix("-D") {
                 apply_define(
                     value,
@@ -473,6 +481,7 @@ fn named_compilers(
                     &mut cache_unset,
                     &mut script_unset,
                     &mut toolchain_file,
+                    &mut cli_toolchain_file,
                 );
             } else if let Some(value) = text.strip_prefix("-U") {
                 apply_unset(
@@ -481,6 +490,7 @@ fn named_compilers(
                     &mut cache_unset,
                     &mut script_unset,
                     &mut toolchain_file,
+                    &mut cli_toolchain_file,
                 );
             } else if let Some(value) = text.strip_prefix("-C") {
                 apply_cache_script(
@@ -495,7 +505,9 @@ fn named_compilers(
             cache_unset.clear();
             script_unset.extend(["c", "cxx"]);
         } else if argument.as_encoded_bytes().starts_with(b"--toolchain=") {
-            toolchain_file = true;
+            let active = argument.as_encoded_bytes().len() > b"--toolchain=".len();
+            toolchain_file = active;
+            cli_toolchain_file = active;
         }
     }
     if is_configure && !toolchain_file {
@@ -510,10 +522,11 @@ fn named_compilers(
             }
         }
     }
+    let open_cached_toolchain = toolchain_file && chosen.len() < 2;
     Chosen {
         compilers: chosen.into_values().collect(),
         undecided: undecided
-            || (is_configure && toolchain_file)
+            || (is_configure && (cli_toolchain_file || open_cached_toolchain))
             || !cache_unset.is_empty()
             || !script_unset.is_empty(),
     }
@@ -1095,6 +1108,38 @@ mod tests {
                 "-B",
                 "build",
             ],
+        ));
+        // A cached `CMAKE_TOOLCHAIN_FILE` also governs any language not yet in
+        // `CMakeCache.txt`, so `CXX` cannot settle C++ when only C is cached.
+        let cached_toolchain = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cached_toolchain.path().join("CMakeCache.txt"),
+            "CMAKE_C_COMPILER:FILEPATH=/other/gcc\nCMAKE_TOOLCHAIN_FILE:FILEPATH=msvc.cmake\n",
+        )
+        .unwrap();
+        let cached_build = cached_toolchain.path().display().to_string();
+        assert!(keeps_environment_full(
+            "/vs/cl.exe",
+            None,
+            &BTreeMap::new(),
+            &[("CXX", "/other/clang++")],
+            &["-S", "src", "-B", &cached_build],
+        ));
+        // Once both languages are cached to non-MSVC compilers, reconfiguring
+        // without replacing the toolchain preserves the caller's environment.
+        std::fs::write(
+            cached_toolchain.path().join("CMakeCache.txt"),
+            "CMAKE_C_COMPILER:FILEPATH=/other/gcc\n\
+             CMAKE_CXX_COMPILER:FILEPATH=/other/g++\n\
+             CMAKE_TOOLCHAIN_FILE:FILEPATH=other.cmake\n",
+        )
+        .unwrap();
+        assert!(!keeps_environment_full(
+            "/vs/cl.exe",
+            None,
+            &BTreeMap::new(),
+            &[],
+            &["-S", "src", "-B", &cached_build],
         ));
     }
 
