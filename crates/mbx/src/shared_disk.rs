@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Where the records are: one machine-wide directory, outside every account's
 /// own, that survives a reboot.
-#[cfg(unix)]
+#[cfg(all(unix, not(test)))]
 const ROOT: &str = "/var/tmp/mbx-caches";
 
 /// A record larger than this is not one mbx wrote.
@@ -324,9 +324,10 @@ mod unix {
                     .holdings
                     .first()
                     .is_some_and(|holding| !holding.path.exists())
-                && let Ok(file_name) = name(&file_name) {
-                    unlink_at(directory, &file_name);
-                }
+                && let Ok(file_name) = name(&file_name)
+            {
+                unlink_at(directory, &file_name);
+            }
         }
     }
 
