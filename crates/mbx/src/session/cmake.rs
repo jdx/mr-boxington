@@ -217,6 +217,14 @@ pub fn dispatch() -> Option<ExitCode> {
     Some(run_cmake(command, arguments))
 }
 
+/// What an invocation chose, and whether a language is left to be detected.
+struct Chosen {
+    compilers: Vec<OsString>,
+    /// A `-U` removed a cached choice, or a preset decides: CMake will pick a
+    /// compiler this reader cannot see.
+    undecided: bool,
+}
+
 /// The C and C++ compilers this invocation chose, one per language.
 ///
 /// What the build tree's cache recorded counts -- for `--build <dir>`, for
@@ -224,7 +232,7 @@ pub fn dispatch() -> Option<ExitCode> {
 /// that does not repeat them still compiles with them. A definition on the
 /// command line overrides the cache, and the last of repeated ones wins, as
 /// CMake reads them.
-fn named_compilers(arguments: &[OsString]) -> Vec<OsString> {
+fn named_compilers(arguments: &[OsString]) -> Chosen {
     // What follows `--` belongs to the native build tool, not to CMake.
     let arguments = match arguments.iter().position(|argument| argument == "--") {
         Some(end) => &arguments[..end],
@@ -234,18 +242,27 @@ fn named_compilers(arguments: &[OsString]) -> Vec<OsString> {
     let mut tree = None;
     let mut positional = None;
     let mut fresh = false;
+    let mut undecided = false;
     let mut remaining = arguments.iter();
     while let Some(argument) = remaining.next() {
         let text = argument.to_string_lossy();
         match text.as_ref() {
             "--build" | "-B" => tree = remaining.next().map(PathBuf::from),
             "--fresh" => fresh = true,
+            // A preset names its own build tree and compilers, in a file this
+            // does not read.
+            "--preset" | "--build-preset" | "--workflow" => {
+                undecided = true;
+                remaining.next();
+            }
             // Options whose value is the next argument.
             "-S" | "-D" | "-U" | "-C" | "-G" | "-T" | "-A" | "-P" | "-W" => {
                 remaining.next();
             }
             other => {
-                if let Some(directory) = other.strip_prefix("-B") {
+                if other.starts_with("--preset=") || other.starts_with("--build-preset=") {
+                    undecided = true;
+                } else if let Some(directory) = other.strip_prefix("-B") {
                     tree = Some(PathBuf::from(directory));
                 } else if !other.starts_with('-')
                     && Path::new(other).join("CMakeCache.txt").is_file()
@@ -296,6 +313,7 @@ fn named_compilers(arguments: &[OsString]) -> Vec<OsString> {
             for (key, language) in [("CMAKE_C_COMPILER", "c"), ("CMAKE_CXX_COMPILER", "cxx")] {
                 if glob_matches(definition, key) {
                     chosen.remove(language);
+                    undecided = true;
                 }
             }
         } else if let Some((key, value)) = definition.split_once('=')
@@ -304,7 +322,10 @@ fn named_compilers(arguments: &[OsString]) -> Vec<OsString> {
             chosen.insert(language, value.into());
         }
     }
-    chosen.into_values().collect()
+    Chosen {
+        compilers: chosen.into_values().collect(),
+        undecided,
+    }
 }
 
 /// CMake's `-U` globbing: `*` matches any run and `?` one character.
@@ -335,12 +356,14 @@ fn compiler_language(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether `compilers` is not empty and none of them is `msvc`'s, so that the
+/// Whether the choices are settled, not empty, and none of them is `msvc`'s, so that the
 /// directories found for `msvc` are not what the build compiles against. One
 /// language on `msvc` and another on a different compiler still needs them.
-fn names_only_other_compilers(compilers: &[OsString], msvc: &super::msvc::MsvcEnvironment) -> bool {
-    !compilers.is_empty()
-        && !compilers
+fn names_only_other_compilers(chosen: &Chosen, msvc: &super::msvc::MsvcEnvironment) -> bool {
+    !chosen.undecided
+        && !chosen.compilers.is_empty()
+        && !chosen
+            .compilers
             .iter()
             .any(|compiler| msvc.names_compiler(compiler))
 }
@@ -641,6 +664,22 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_unset_or_a_preset_leaves_the_choice_open() {
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tree.path().join("CMakeCache.txt"),
+            "CMAKE_C_COMPILER:FILEPATH=/other/gcc\nCMAKE_CXX_COMPILER:FILEPATH=/other/g++\n",
+        )
+        .unwrap();
+        let build = tree.path().display().to_string();
+        // C is detected again, and may be cl.exe.
+        assert!(keeps_environment(&["-UCMAKE_C_COMPILER", &build]));
+        // A preset's tree and compilers are not read; its name is not a path.
+        assert!(keeps_environment(&["--preset", &build]));
+        assert!(keeps_environment(&["--preset=ci"]));
+    }
+
+    #[test]
     fn a_positional_build_tree_and_an_unset_are_honoured() {
         let tree = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -652,7 +691,7 @@ mod tests {
         assert!(!keeps_environment(&[&build]));
         assert!(keeps_environment(&["-U", "CMAKE_*_COMPILER", &build]));
         assert!(keeps_environment(&["-UCMAKE_C_COMPILER", &build]));
-        assert!(!keeps_environment(&["-UCMAKE_CXX_COMPILER", &build]));
+        assert!(keeps_environment(&["-UCMAKE_CXX_COMPILER", &build]));
     }
 
     #[test]
