@@ -12,7 +12,13 @@ use super::cargo::invocation_dir;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Upper bound on the optional `rustc -vV` probe so a wedged compiler never
+/// prevents Cargo from starting or being interrupted.
+const VERSION_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const VERSION_QUERY_POLL: Duration = Duration::from_millis(10);
 
 /// How Cargo's configuration names the compiler.
 #[derive(Debug, PartialEq, Eq)]
@@ -72,11 +78,67 @@ pub(crate) fn host_triple(
     if let Some(toolchain) = toolchain {
         command.env("RUSTUP_TOOLCHAIN", toolchain);
     }
-    let output = command.arg("-vV").output().ok()?;
-    if !output.status.success() {
-        return None;
+    let output = run_version_query(
+        &mut command,
+        VERSION_QUERY_TIMEOUT,
+        super::cargo::interrupted,
+    )?;
+    host_from_version_output(&output)
+}
+
+fn run_version_query(
+    command: &mut Command,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Option<String> {
+    command
+        .arg("-vV")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let deadline = Instant::now() + timeout;
+    let mut child = loop {
+        if cancelled() {
+            return None;
+        }
+        match command.spawn() {
+            Ok(child) => break child,
+            // Linux refuses to run a file open for writing, and a sibling test
+            // thread that forks while a test writes its compiler script holds
+            // that descriptor until its own exec.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(VERSION_QUERY_POLL);
+            }
+            Err(_) => return None,
+        }
+    };
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut stdout, &mut bytes).ok()?;
+        String::from_utf8(bytes).ok()
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                return reader.join().ok().flatten();
+            }
+            Ok(None) if !cancelled() && Instant::now() < deadline => {
+                std::thread::sleep(VERSION_QUERY_POLL);
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
-    host_from_version_output(&String::from_utf8(output.stdout).ok()?)
 }
 
 /// A Windows path with a drive but no root, which is neither absolute nor
@@ -169,16 +231,7 @@ fn configured_rustc(
 /// Whether a Cargo configuration file that applies in `directory` has an
 /// `include` key: the ones in it and above it, and the one in `CARGO_HOME`.
 fn config_files_include_others(directory: &Path, home: Option<&Path>) -> bool {
-    let mut files = Vec::new();
-    for ancestor in directory.ancestors() {
-        for name in ["config.toml", "config"] {
-            files.push(ancestor.join(".cargo").join(name));
-        }
-    }
-    for name in ["config.toml", "config"] {
-        files.extend(home.map(|home| home.join(name)));
-    }
-    files.iter().any(|file| {
+    cargo_config2::Walk::with_cargo_home(directory, home.map(Path::to_path_buf)).any(|file| {
         std::fs::read_to_string(file)
             .ok()
             .and_then(|text| text.parse::<toml::Table>().ok())
@@ -373,6 +426,52 @@ mod tests {
             )
             .as_deref(),
             Some("x86_64-pc-windows-msvc")
+        );
+    }
+
+    #[test]
+    fn config_precedes_config_toml_when_checking_includes() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join(".cargo")).unwrap();
+        std::fs::write(
+            directory.path().join(".cargo/config"),
+            "[build]\nrustc = \"/opt/from-config\"\n",
+        )
+        .unwrap();
+        // Ignored by Cargo because `.cargo/config` exists alongside it.
+        std::fs::write(
+            directory.path().join(".cargo/config.toml"),
+            "include = \"unused.toml\"\n",
+        )
+        .unwrap();
+        let Configured::Program(program) =
+            configured_rustc(directory.path(), &arguments(&["build"]), &BTreeMap::new())
+        else {
+            panic!("`.cargo/config` should win over an unused `config.toml`");
+        };
+        assert!(
+            Path::new(&program).ends_with("opt/from-config"),
+            "{program:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_hung_or_cancelled_version_query_returns_none() {
+        let mut hung = Command::new("sh");
+        hung.args(["-c", "sleep 60"]);
+        let started = Instant::now();
+        assert_eq!(
+            run_version_query(&mut hung, Duration::from_millis(50), || false),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let mut cancelled = Command::new("sh");
+        cancelled.args(["-c", "sleep 60"]);
+        assert_eq!(
+            run_version_query(&mut cancelled, Duration::from_secs(5), || true),
+            None
         );
     }
 }

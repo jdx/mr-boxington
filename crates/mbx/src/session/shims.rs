@@ -1,4 +1,3 @@
-#[cfg(unix)]
 use super::SHIM_STAGING_NONCE;
 use super::msvc::{self, MsvcEnvironment};
 use super::{
@@ -12,7 +11,6 @@ use mbx_cache_core::CacheDigest;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::sync::atomic::Ordering;
 
 pub(super) struct CcShims {
@@ -588,27 +586,87 @@ pub(super) fn link_path_shim(executable: &Path, destination: &Path) -> Result<()
 
 #[cfg(windows)]
 pub(super) fn link_path_shim(executable: &Path, destination: &Path) -> Result<()> {
+    install_pinned_shim_with(executable, destination, |source, target| {
+        std::fs::hard_link(source, target)
+    })
+}
+
+/// Install a persistent shim by hard link or atomic staged copy, repairing an
+/// incomplete file left by an interrupted earlier copy.
+#[cfg(any(windows, test))]
+fn install_pinned_shim_with(
+    executable: &Path,
+    destination: &Path,
+    hard_link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let expected_len = std::fs::metadata(executable)
+        .wrap_err_with(|| format!("failed to inspect {}", executable.display()))?
+        .len();
     // Windows cannot replace an executable while another process has it open,
-    // so a stable existing shim is preferable to a racy in-place upgrade. A
-    // missing shim is pinned to this binary by hard link, with copy fallback.
-    if destination.is_file() {
+    // so a complete existing shim is kept in place. An empty or partial file
+    // left behind by an interrupted copy is repaired below.
+    if std::fs::metadata(destination)
+        .is_ok_and(|existing| existing.is_file() && existing.len() == expected_len)
+    {
         return Ok(());
     }
-    match std::fs::hard_link(executable, destination) {
-        Ok(()) => {}
-        // Another session won the installation race. Copying onto that hard
-        // link would copy the executable onto itself and can truncate it.
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(link_error) => {
-            std::fs::copy(executable, destination).wrap_err_with(|| {
-                format!(
-                    "failed to install the shim {} by hard link ({link_error}) or copy",
-                    destination.display()
-                )
-            })?;
+    let mut link_failure = None;
+    if !destination.exists() {
+        match hard_link(executable, destination) {
+            Ok(()) => return Ok(()),
+            // Another session won the installation race; accept its file once
+            // it has the complete length.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::fs::metadata(destination)
+                    .is_ok_and(|existing| existing.is_file() && existing.len() == expected_len)
+                {
+                    return Ok(());
+                }
+            }
+            Err(error) => link_failure = Some(error),
         }
     }
-    Ok(())
+    // Stage the copy beside `destination` and publish by rename so concurrent
+    // sessions never observe a half-written executable at the final path.
+    let staging = destination.with_file_name(format!(
+        ".{}.{}.{}",
+        destination
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy(),
+        std::process::id(),
+        SHIM_STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_file(&staging);
+    if let Err(copy_error) = std::fs::copy(executable, &staging) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(copy_error).wrap_err_with(|| match link_failure {
+            Some(link_error) => format!(
+                "failed to install the shim {} by hard link ({link_error}) or copy",
+                destination.display()
+            ),
+            None => format!("failed to repair the shim {}", destination.display()),
+        });
+    }
+    match std::fs::rename(&staging, destination) {
+        Ok(()) => Ok(()),
+        Err(rename_error) => {
+            let _ = std::fs::remove_file(&staging);
+            // Another session may have published a complete shim, or an older
+            // complete shim in the shared `mbx exec` directory may be locked
+            // while running.
+            if std::fs::metadata(destination).is_ok_and(|existing| {
+                existing.is_file()
+                    && (existing.len() == expected_len
+                        || rename_error.kind() == std::io::ErrorKind::PermissionDenied
+                            && existing.len() > 0)
+            }) {
+                return Ok(());
+            }
+            Err(rename_error)
+                .wrap_err_with(|| format!("failed to install the shim {}", destination.display()))
+        }
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1135,4 +1193,49 @@ pub(super) fn symlink_shim(executable: &Path, shim: &Path) -> bool {
 #[cfg(windows)]
 pub(super) fn symlink_shim(_executable: &Path, _shim: &Path) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_shim_copies_atomically_and_repairs_an_incomplete_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("mbx.exe");
+        let shim = directory.path().join("mbx-cc.exe");
+        let payload = b"complete shim executable image";
+        std::fs::write(&executable, payload).unwrap();
+
+        // Cross-volume fallback: hard link fails, staged copy publishes the file.
+        install_pinned_shim_with(&executable, &shim, |_, _| {
+            Err(std::io::Error::other("cross-device link"))
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&shim).unwrap(), payload);
+
+        // Complete file is reused without linking or copying again.
+        install_pinned_shim_with(&executable, &shim, |_, _| {
+            panic!("complete existing shim should be reused")
+        })
+        .unwrap();
+
+        // Partial file from an interrupted copy is repaired on the next run.
+        std::fs::write(&shim, b"part").unwrap();
+        install_pinned_shim_with(&executable, &shim, |_, _| {
+            panic!("existing partial path skips hard_link and repairs by staged rename")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&shim).unwrap(), payload);
+
+        let entries: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "no staging files left behind: {entries:?}"
+        );
+    }
 }

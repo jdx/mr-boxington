@@ -191,20 +191,19 @@ pub fn dispatch() -> Option<ExitCode> {
         .unwrap_or_else(|| "cmake".into());
     let mut arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let mut command = Command::new(program);
-    if configures(&arguments) {
-        let launchers = rewrite_compilers(&mut arguments, &read_map(COMPILERS));
-        command.envs(add_launchers(
-            &mut arguments,
-            invoked.parent().unwrap(),
-            &launchers,
-        ));
-    }
+    let configures = configures(&arguments);
+    let launchers = if configures {
+        rewrite_compilers(&mut arguments, &read_map(COMPILERS))
+    } else {
+        Vec::new()
+    };
+    let shim_directory = invoked.parent().unwrap();
     // CMake runs the compiler itself, so the directories `cl.exe` needs have
     // to be in the environment it starts with -- unless the build already put a
     // toolset's or SDK's headers there, as a cross target cmake-rs set up does,
     // or named a compiler of its own that is not the one these belong to.
     if let Some(msvc) = super::msvc::MsvcEnvironment::from_process()
-        && !names_only_other_compilers(&named_compilers(&arguments), &msvc)
+        && !names_only_other_compilers(&named_compilers(&arguments, Some(shim_directory)), &msvc)
     {
         if std::env::var_os("INCLUDE")
             .is_some_and(|include| super::msvc::MsvcEnvironment::include_has_headers(&include))
@@ -214,25 +213,28 @@ pub fn dispatch() -> Option<ExitCode> {
             msvc.apply_to_command(&mut command);
         }
     }
+    if configures {
+        command.envs(add_launchers(&mut arguments, shim_directory, &launchers));
+    }
     Some(run_cmake(command, arguments))
 }
 
 /// What an invocation chose, and whether a language is left to be detected.
 struct Chosen {
     compilers: Vec<OsString>,
-    /// A `-U` removed a cached choice, or a preset decides: CMake will pick a
-    /// compiler this reader cannot see.
+    /// A `-U`, a false `-D`, a caller `-C` script, or a preset leaves a
+    /// compiler to be chosen or detected where this reader cannot see it.
     undecided: bool,
 }
 
 /// The C and C++ compilers this invocation chose, one per language.
 ///
 /// What the build tree's cache recorded counts -- for `--build <dir>`, for
-/// `-B <dir>`, or for a configure run from inside the tree -- because a step
-/// that does not repeat them still compiles with them. A definition on the
-/// command line overrides the cache, and the last of repeated ones wins, as
-/// CMake reads them.
-fn named_compilers(arguments: &[OsString]) -> Chosen {
+/// `-B <dir>`, for a positional build tree, or for a configure run from inside
+/// the tree -- because a step that does not repeat them still compiles with
+/// them. Definitions, unsets and caller initial-cache scripts on the command
+/// line apply in the order CMake reads them.
+fn named_compilers(arguments: &[OsString], shim_directory: Option<&Path>) -> Chosen {
     // What follows `--` belongs to the native build tool, not to CMake.
     let arguments = match arguments.iter().position(|argument| argument == "--") {
         Some(end) => &arguments[..end],
@@ -240,16 +242,27 @@ fn named_compilers(arguments: &[OsString]) -> Chosen {
     };
     let mut chosen: BTreeMap<&'static str, OsString> = BTreeMap::new();
     let mut tree = None;
-    let mut positional = None;
+    let mut is_build_mode = false;
     let mut fresh = false;
     let mut undecided = false;
-    // Languages a `-U` removed and no later `-D` named again.
+    // Languages left to detection or a caller cache script and not settled by
+    // a later `-D`.
     let mut unset: BTreeSet<&'static str> = BTreeSet::new();
     let mut remaining = arguments.iter();
     while let Some(argument) = remaining.next() {
         let text = argument.to_string_lossy();
         match text.as_ref() {
-            "--build" | "-B" => tree = remaining.next().map(PathBuf::from),
+            "--build" => {
+                is_build_mode = true;
+                tree = remaining.next().map(PathBuf::from);
+            }
+            "-B" => {
+                if let Some(directory) = remaining.next()
+                    && !is_build_mode
+                {
+                    tree = Some(PathBuf::from(directory));
+                }
+            }
             "--fresh" => fresh = true,
             // A preset names its own build tree and compilers, in a file this
             // does not read.
@@ -258,26 +271,32 @@ fn named_compilers(arguments: &[OsString]) -> Chosen {
                 remaining.next();
             }
             // Options whose value is the next argument.
-            "-S" | "-D" | "-U" | "-C" | "-G" | "-T" | "-A" | "-P" | "-W" => {
+            "-S" | "-D" | "-U" | "-C" | "-G" | "-T" | "-A" | "-P" | "-W" | "--toolchain"
+            | "--log-level" | "--graphviz" | "--trace-redirect" | "--profiling-output"
+            | "--profiling-format" => {
                 remaining.next();
             }
             other => {
                 if other.starts_with("--preset=") || other.starts_with("--build-preset=") {
                     undecided = true;
                 } else if let Some(directory) = other.strip_prefix("-B") {
-                    tree = Some(PathBuf::from(directory));
-                } else if !other.starts_with('-')
+                    if !is_build_mode && !directory.is_empty() {
+                        tree = Some(PathBuf::from(directory));
+                    }
+                } else if !is_build_mode
+                    && !other.starts_with('-')
                     && Path::new(other).join("CMakeCache.txt").is_file()
                 {
-                    // A path to an existing build tree, which CMake reconfigures.
-                    positional = Some(PathBuf::from(other));
+                    // A path to an existing build tree, which CMake reconfigures
+                    // in argument order alongside `-B`.
+                    tree = Some(PathBuf::from(other));
                 }
             }
         }
     }
     // `--fresh` makes CMake discard the cache, so what it recorded is not a
     // choice this configure keeps.
-    let tree = tree.or(positional).or_else(|| std::env::current_dir().ok());
+    let tree = tree.or_else(|| std::env::current_dir().ok());
     if !fresh
         && let Some(tree) = tree
         && let Ok(cache) = std::fs::read_to_string(tree.join("CMakeCache.txt"))
@@ -285,50 +304,226 @@ fn named_compilers(arguments: &[OsString]) -> Chosen {
         for line in cache.lines() {
             if let Some((key, value)) = line.split_once('=')
                 && let Some(language) = compiler_language(key)
-                && !value.is_empty()
             {
-                chosen.insert(language, value.into());
+                match cmake_compiler(value) {
+                    Some(compiler) => {
+                        chosen.insert(language, compiler);
+                        unset.remove(language);
+                    }
+                    None => {
+                        chosen.remove(language);
+                        unset.insert(language);
+                    }
+                }
             }
         }
     }
-    let mut after: Option<&str> = None;
-    for argument in arguments {
-        let Some(text) = argument.to_str() else {
-            after = None;
-            continue;
-        };
-        let (flag, definition) = match (text.strip_prefix("-D"), text.strip_prefix("-U"), after) {
-            (Some(value), _, _) if !value.is_empty() => ('D', value),
-            (_, Some(value), _) if !value.is_empty() => ('U', value),
-            (_, _, Some("-D")) => ('D', text),
-            (_, _, Some("-U")) => ('U', text),
-            _ => {
-                after =
-                    matches!(text, "-D" | "-U").then_some(if text == "-D" { "-D" } else { "-U" });
-                continue;
-            }
-        };
-        after = None;
-        if flag == 'U' {
-            // `-U` removes cache entries by glob; a compiler it matches is
-            // detected again.
-            for (key, language) in [("CMAKE_C_COMPILER", "c"), ("CMAKE_CXX_COMPILER", "cxx")] {
-                if glob_matches(definition, key) {
+    let apply_define = |definition: &str,
+                        chosen: &mut BTreeMap<&'static str, OsString>,
+                        unset: &mut BTreeSet<&'static str>| {
+        if let Some((key, value)) = definition.split_once('=')
+            && let Some(language) = compiler_language(key)
+        {
+            match cmake_compiler(value) {
+                Some(compiler) => {
+                    chosen.insert(language, compiler);
+                    unset.remove(language);
+                }
+                None => {
                     chosen.remove(language);
                     unset.insert(language);
                 }
             }
-        } else if let Some((key, value)) = definition.split_once('=')
-            && let Some(language) = compiler_language(key)
-        {
-            chosen.insert(language, value.into());
-            unset.remove(language);
+        }
+    };
+    let apply_unset = |pattern: &str,
+                       chosen: &mut BTreeMap<&'static str, OsString>,
+                       unset: &mut BTreeSet<&'static str>| {
+        // `-U` removes cache entries by glob; a compiler it matches is
+        // detected again.
+        for (key, language) in [("CMAKE_C_COMPILER", "c"), ("CMAKE_CXX_COMPILER", "cxx")] {
+            if glob_matches(pattern, key) {
+                chosen.remove(language);
+                unset.insert(language);
+            }
+        }
+    };
+    let apply_cache_script = |script: &Path,
+                              chosen: &mut BTreeMap<&'static str, OsString>,
+                              unset: &mut BTreeSet<&'static str>| {
+        // A caller's initial-cache script runs at its position on the command
+        // line and can set or unset either compiler in the cache; only later
+        // `-D` definitions settle them. mbx's own launcher scripts touch only
+        // `CMAKE_<LANG>_COMPILER_LAUNCHER`.
+        if !is_launcher_script(script, shim_directory) {
+            chosen.clear();
+            unset.extend(["c", "cxx"]);
+        }
+    };
+    let mut remaining = arguments.iter();
+    while let Some(argument) = remaining.next() {
+        if argument == "-D" {
+            if let Some(next) = remaining.next().and_then(|value| value.to_str()) {
+                apply_define(next, &mut chosen, &mut unset);
+            }
+        } else if argument == "-U" {
+            if let Some(next) = remaining.next().and_then(|value| value.to_str()) {
+                apply_unset(next, &mut chosen, &mut unset);
+            }
+        } else if argument == "-C" {
+            if let Some(next) = remaining.next() {
+                apply_cache_script(Path::new(next), &mut chosen, &mut unset);
+            }
+        } else if let Some(text) = argument.to_str() {
+            if matches!(
+                text,
+                "-S" | "-B"
+                    | "--build"
+                    | "--preset"
+                    | "--build-preset"
+                    | "--workflow"
+                    | "--toolchain"
+                    | "-G"
+                    | "-T"
+                    | "-A"
+                    | "-P"
+                    | "-W"
+                    | "--log-level"
+                    | "--graphviz"
+                    | "--trace-redirect"
+                    | "--profiling-output"
+                    | "--profiling-format"
+            ) {
+                remaining.next();
+            } else if let Some(value) = text.strip_prefix("-D") {
+                apply_define(value, &mut chosen, &mut unset);
+            } else if let Some(value) = text.strip_prefix("-U") {
+                apply_unset(value, &mut chosen, &mut unset);
+            } else if let Some(value) = text.strip_prefix("-C") {
+                apply_cache_script(Path::new(value), &mut chosen, &mut unset);
+            }
+        } else if argument.as_encoded_bytes().starts_with(b"-C") {
+            chosen.clear();
+            unset.extend(["c", "cxx"]);
         }
     }
     Chosen {
         compilers: chosen.into_values().collect(),
         undecided: undecided || !unset.is_empty(),
     }
+}
+
+/// Whether `script` is one of the launcher-only `-C` files mbx writes into a
+/// shim directory.
+fn is_launcher_script(script: &Path, shim_directory: Option<&Path>) -> bool {
+    let is_launcher_name = script
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| {
+            LAUNCHERS
+                .iter()
+                .any(|&(_, launcher)| name == launcher_script_name(launcher))
+        });
+    is_launcher_name
+        && script.parent().is_some_and(|parent| {
+            shim_directory.is_some_and(|shims| shims == parent)
+                || super::shims::is_shim_directory(parent)
+        })
+}
+
+/// Extract the compiler executable from a CMake cache or `-D` value.
+///
+/// CMake treats false values (`""`, `OFF`, `NOTFOUND`, `*-NOTFOUND`, and the
+/// other CMake false constants) as leaving the compiler unselected so it is
+/// detected again, and accepts `;`-separated lists whose first item is the
+/// compiler executable and whose remaining items become initial compiler flags.
+fn cmake_compiler(value: &str) -> Option<OsString> {
+    if is_cmake_false(value) {
+        return None;
+    }
+    let executable = first_cmake_list_item(value)?;
+    (!is_cmake_false(&executable)).then(|| executable.into())
+}
+
+fn is_cmake_false(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "" | "0" | "off" | "no" | "false" | "n" | "ignore" | "notfound"
+    ) || lower.ends_with("-notfound")
+}
+
+/// The first non-empty element of a CMake `;`-separated list.
+///
+/// In CMake's list grammar, `\;` escapes `;` while every other backslash stays
+/// literal (preserving Windows path separators), and `;` inside `[...]` or
+/// `[=[...]=]` brackets does not split the element.
+fn first_cmake_list_item(value: &str) -> Option<String> {
+    let mut current = String::new();
+    let mut index = 0;
+    let bytes = value.as_bytes();
+    let mut long_bracket: Option<usize> = None;
+    let mut square_nesting: usize = 0;
+    while index < value.len() {
+        let rest = &value[index..];
+        if let Some(equals) = long_bracket {
+            if rest.starts_with(']')
+                && rest[1..].bytes().take(equals).all(|b| b == b'=')
+                && rest.as_bytes().get(1 + equals) == Some(&b']')
+            {
+                let end = 2 + equals;
+                current.push_str(&rest[..end]);
+                index += end;
+                long_bracket = None;
+                continue;
+            }
+            let ch = rest.chars().next().unwrap();
+            current.push(ch);
+            index += ch.len_utf8();
+            continue;
+        }
+        match bytes[index] {
+            b'\\' => {
+                if bytes.get(index + 1) == Some(&b';') {
+                    current.push(';');
+                    index += 2;
+                } else {
+                    current.push('\\');
+                    index += 1;
+                }
+            }
+            b'[' => {
+                let equals = rest[1..].bytes().take_while(|&b| b == b'=').count();
+                if square_nesting == 0 && rest.as_bytes().get(1 + equals) == Some(&b'[') {
+                    let end = 2 + equals;
+                    current.push_str(&rest[..end]);
+                    index += end;
+                    long_bracket = Some(equals);
+                } else {
+                    square_nesting += 1;
+                    current.push('[');
+                    index += 1;
+                }
+            }
+            b']' => {
+                square_nesting = square_nesting.saturating_sub(1);
+                current.push(']');
+                index += 1;
+            }
+            b';' if square_nesting == 0 => {
+                if !current.is_empty() {
+                    return Some(current);
+                }
+                index += 1;
+            }
+            _ => {
+                let ch = rest.chars().next().unwrap();
+                current.push(ch);
+                index += ch.len_utf8();
+            }
+        }
+    }
+    (!current.is_empty()).then_some(current)
 }
 
 /// CMake's `-U` globbing: `*` matches any run and `?` one character.
@@ -592,12 +787,140 @@ mod tests {
     use super::*;
 
     fn keeps_environment(values: &[&str]) -> bool {
+        keeps_environment_with("/vs/cl.exe", None, values)
+    }
+
+    fn keeps_environment_with(compiler: &str, shims: Option<&Path>, values: &[&str]) -> bool {
         let msvc = super::super::msvc::MsvcEnvironment {
-            compiler: "/vs/cl.exe".into(),
+            compiler: compiler.into(),
             ..Default::default()
         };
         let arguments: Vec<OsString> = values.iter().map(OsString::from).collect();
-        !names_only_other_compilers(&named_compilers(&arguments), &msvc)
+        !names_only_other_compilers(&named_compilers(&arguments, shims), &msvc)
+    }
+
+    #[test]
+    fn compiler_lists_extract_the_executable_before_matching() {
+        assert!(keeps_environment(&[
+            "-DCMAKE_C_COMPILER=/vs/cl.exe;/nologo"
+        ]));
+        assert!(keeps_environment(&[
+            "-DCMAKE_C_COMPILER=;/vs/cl.exe;/nologo"
+        ]));
+        assert!(!keeps_environment(&["-DCMAKE_C_COMPILER=/other/gcc;-w"]));
+        assert!(keeps_environment_with(
+            "/dir;1/cl.exe",
+            None,
+            &[r"-DCMAKE_C_COMPILER=/dir\;1/cl.exe;/nologo"],
+        ));
+    }
+
+    #[test]
+    fn false_compiler_definitions_keep_detection_open() {
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tree.path().join("CMakeCache.txt"),
+            "CMAKE_C_COMPILER:FILEPATH=/other/gcc\nCMAKE_CXX_COMPILER:FILEPATH=/other/g++\n",
+        )
+        .unwrap();
+        let build = tree.path().display().to_string();
+        for false_value in [
+            "",
+            "0",
+            "OFF",
+            "off",
+            "NO",
+            "FALSE",
+            "N",
+            "IGNORE",
+            "NOTFOUND",
+            "CMAKE_C_COMPILER-NOTFOUND",
+            ";;",
+        ] {
+            let define = format!("-DCMAKE_C_COMPILER={false_value}");
+            assert!(
+                keeps_environment(&["-UCMAKE_C_COMPILER", &define, &build]),
+                "false value {false_value:?} after -U should leave C undecided"
+            );
+            assert!(
+                keeps_environment(&[&define, &build]),
+                "false value {false_value:?} should override a cached compiler as undecided"
+            );
+        }
+    }
+
+    #[test]
+    fn caller_cache_scripts_preserve_uncertainty_unlike_launcher_scripts() {
+        // `-C` after `-D` can override the `-D` compiler choice with `FORCE`.
+        assert!(keeps_environment(&[
+            "-DCMAKE_C_COMPILER=/other/gcc",
+            "-C",
+            "toolchain.cmake",
+        ]));
+        assert!(keeps_environment(&[
+            "-DCMAKE_C_COMPILER=/other/gcc",
+            "-Ctoolchain.cmake",
+        ]));
+        // Only one language settled after `-C` leaves the other open to the script.
+        assert!(keeps_environment(&[
+            "-C",
+            "toolchain.cmake",
+            "-DCMAKE_C_COMPILER=/other/gcc",
+        ]));
+        // Both languages explicitly settled after `-C` override what the script seeded.
+        assert!(!keeps_environment(&[
+            "-C",
+            "toolchain.cmake",
+            "-DCMAKE_C_COMPILER=/other/gcc",
+            "-DCMAKE_CXX_COMPILER=/other/g++",
+        ]));
+
+        // mbx's own launcher `-C` scripts inserted by `add_launchers` touch only
+        // `CMAKE_<LANG>_COMPILER_LAUNCHER`, so an explicit non-MSVC configure
+        // still leaves the caller environment alone.
+        let shims = tempfile::tempdir().unwrap();
+        super::super::shims::mark_shim_directory(shims.path()).unwrap();
+        for (variable, launcher) in LAUNCHERS {
+            let installed = shims.path().join(super::super::shim_file_name(launcher));
+            write_launcher_script(shims.path(), variable, launcher, &installed).unwrap();
+        }
+        let mut arguments = vec![OsString::from("-DCMAKE_C_COMPILER=/other/gcc")];
+        add_launchers(&mut arguments, shims.path(), &LAUNCHERS);
+        let values: Vec<String> = arguments
+            .iter()
+            .map(|arg| arg.to_str().unwrap().to_owned())
+            .collect();
+        let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+        assert!(!keeps_environment_with(
+            "/vs/cl.exe",
+            Some(shims.path()),
+            &refs
+        ));
+        assert!(!keeps_environment(&refs));
+    }
+
+    #[test]
+    fn build_tree_arguments_resolve_in_cmake_order() {
+        let msvc_tree = tempfile::tempdir().unwrap();
+        std::fs::write(
+            msvc_tree.path().join("CMakeCache.txt"),
+            "CMAKE_C_COMPILER:FILEPATH=/vs/cl.exe\n",
+        )
+        .unwrap();
+        let gcc_tree = tempfile::tempdir().unwrap();
+        std::fs::write(
+            gcc_tree.path().join("CMakeCache.txt"),
+            "CMAKE_C_COMPILER:FILEPATH=/other/gcc\n",
+        )
+        .unwrap();
+        let msvc_dir = msvc_tree.path().display().to_string();
+        let gcc_dir = gcc_tree.path().display().to_string();
+
+        // `-B gcc msvc` configures `msvc`; `msvc -B gcc` configures `gcc`.
+        assert!(keeps_environment(&["-B", &gcc_dir, &msvc_dir]));
+        assert!(!keeps_environment(&[&msvc_dir, "-B", &gcc_dir]));
+        assert!(keeps_environment(&[&format!("-B{gcc_dir}"), &msvc_dir]));
+        assert!(!keeps_environment(&[&msvc_dir, &format!("-B{gcc_dir}")]));
     }
 
     #[test]

@@ -539,16 +539,17 @@ The host comes from the compiler Cargo will run: `RUSTC`, `build.rustc` from
 Cargo's configuration or an inline `--config` value, a `+toolchain` argument,
 or `RUSTUP_TOOLCHAIN`. mbx asks that compiler and never the default `rustc`.
 When Cargo's configuration names a compiler mbx cannot read (a `--config` file
-or an `include`), nothing is looked up. A `windows-gnu` toolchain is never given
-`cl.exe`.
+or an `include`), or when mbx is deferring to another `RUSTC_WRAPPER`, nothing
+is looked up. A `windows-gnu` toolchain is never given `cl.exe`.
 
 The shim gives the compiler it found the `INCLUDE`, `LIB`, `LIBPATH` and `PATH`
 entries the `cc` crate would, plus the `VCINSTALLDIR`, `WindowsSdkDir` and
 `UniversalCRTSdkDir` roots a developer prompt sets, and only when it runs that
 compiler. Build scripts see the environment they were started with. mbx's CMake
 wrapper receives the same entries unless its `INCLUDE` already lists a
-toolset's or the Windows SDK's headers. [`mbx exec`](/standalone-builds) still
-looks only on `PATH`.
+toolset's or the Windows SDK's headers (in which case only missing roots are
+supplied), or the CMake invocation selects only other compilers.
+[`mbx exec`](/standalone-builds) still looks only on `PATH`.
 
 ### Supported compiler calls
 

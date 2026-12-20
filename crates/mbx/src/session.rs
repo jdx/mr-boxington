@@ -161,7 +161,6 @@ const WORKSPACE_WRAPPER_BYPASS: &str = "workspace-wrapper";
 const REAL_RUSTDOC_ENV: &str = "MBX_REAL_RUSTDOC";
 pub(crate) const BYPASS_LOG_ENV: &str = "MBX_BYPASS_LOG";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-#[cfg(unix)]
 static SHIM_STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Encode only the resolved retention input the compiler shim needs. The
@@ -744,11 +743,10 @@ impl CacheSession {
         // build selected, which only `begin` knows.
         // A build that named only a cross compiler has shims for that and none
         // for the host, which is the same state for this purpose.
+        let look_up_msvc = self.cc_enabled && !deferring_to_wrapper;
         let msvc_shims = match &self.cc_shims {
-            None if self.cc_enabled => self.msvc_shims(command, environment),
-            Some(existing)
-                if self.cc_enabled && existing.cc.is_none() && existing.cxx.is_none() =>
-            {
+            None if look_up_msvc => self.msvc_shims(command, environment),
+            Some(existing) if look_up_msvc && existing.cc.is_none() && existing.cxx.is_none() => {
                 self.msvc_shims(command, environment).map(|mut shims| {
                     shims.targeted = existing.targeted.clone();
                     shims

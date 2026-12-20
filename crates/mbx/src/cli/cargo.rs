@@ -1720,7 +1720,7 @@ static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 /// Whether Ctrl+C or Ctrl+Break arrived while a [`SurviveInterrupt`] guard was
 /// held.
-fn interrupted() -> bool {
+pub(super) fn interrupted() -> bool {
     #[cfg(windows)]
     return INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst);
     #[cfg(not(windows))]
