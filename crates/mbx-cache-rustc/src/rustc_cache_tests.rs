@@ -2717,25 +2717,42 @@ fn a_rebuilt_dependency_does_not_move_the_source_fingerprint() {
     std::fs::write(working_dir.join("src.rs"), "pub fn value() {}\n").unwrap();
     let rlib = deps.join("libserde.rlib");
     std::fs::write(&rlib, "serde").unwrap();
+    let relative = deps.join("libother.rlib");
+    std::fs::write(&relative, "other").unwrap();
     let invocation = RustcInvocation::parse(&args(&[
         "--crate-name=widget",
         "--crate-type=lib",
         "--emit=dep-info,metadata,link",
         "--out-dir=target/debug/deps",
         &format!("--extern=serde={}", rlib.display()),
+        "--extern=other=target/debug/deps/libother.rlib",
         "src.rs",
     ]))
     .unwrap();
     let dep_info = RustcDepInfo::parse("target/debug/deps/widget.d: src.rs\n").unwrap();
     let fingerprint = || {
         let discovered = invocation.discover_inputs(&dep_info, working_dir).unwrap();
-        invocation.source_fingerprint(&discovered)
+        let churn = invocation
+            .discover_churn_inputs(&dep_info, working_dir, &mbx_cache_core::NoFileDigestCache)
+            .unwrap();
+        let full = invocation.source_fingerprint(&discovered);
+        assert_eq!(full, invocation.source_fingerprint(&churn));
+        full
     };
     let before = fingerprint();
 
     // The linked artifact changed; this crate did not.
     std::fs::write(&rlib, "serde rebuilt").unwrap();
     assert_eq!(fingerprint(), before);
+    std::fs::write(&relative, "other rebuilt").unwrap();
+    assert_eq!(fingerprint(), before);
+    std::fs::remove_file(&rlib).unwrap();
+    assert!(invocation.discover_inputs(&dep_info, working_dir).is_err());
+    let churn = invocation
+        .discover_churn_inputs(&dep_info, working_dir, &mbx_cache_core::NoFileDigestCache)
+        .unwrap();
+    assert_eq!(invocation.source_fingerprint(&churn), before);
+    std::fs::write(&rlib, "serde rebuilt").unwrap();
 
     // The crate itself changed.
     std::fs::write(working_dir.join("src.rs"), "pub fn value() -> u32 { 1 }\n").unwrap();
@@ -2796,10 +2813,15 @@ fn native_search_directories_do_not_move_the_source_fingerprint() {
             .map(|discovered| invocation.source_fingerprint(&discovered))
     };
     let sources_only = || {
-        invocation
+        let full = invocation
             .discover_source_inputs(&dep_info, &working_dir, &mbx_cache_core::NoFileDigestCache)
             .map(|discovered| invocation.source_fingerprint(&discovered))
-            .unwrap()
+            .unwrap();
+        let churn = invocation
+            .discover_churn_inputs(&dep_info, &working_dir, &mbx_cache_core::NoFileDigestCache)
+            .unwrap();
+        assert_eq!(full, invocation.source_fingerprint(&churn));
+        full
     };
     let before = sources_only();
     assert_eq!(scanned().unwrap(), before);
@@ -2928,7 +2950,14 @@ fn a_required_source_outside_a_native_directory_still_moves_the_source_fingerpri
             )
             .unwrap()
     };
-    let scanned = || invocation.source_fingerprint(&discover());
+    let scanned = || {
+        let full = invocation.source_fingerprint(&discover());
+        let churn = invocation
+            .discover_churn_inputs(&dep_info, &working_dir, &mbx_cache_core::NoFileDigestCache)
+            .unwrap();
+        assert_eq!(full, invocation.source_fingerprint(&churn));
+        full
+    };
     let sources_only = || {
         invocation.source_fingerprint(
             &invocation

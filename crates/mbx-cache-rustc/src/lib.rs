@@ -803,6 +803,18 @@ impl RustcInvocation {
         })
     }
 
+    fn linked_artifacts(&self, working_dir: &Path) -> BTreeSet<PathBuf> {
+        self.arguments
+            .iter()
+            .filter_map(|argument| match argument {
+                Argument::Extern {
+                    path: Some(path), ..
+                } => Some(absolute_path(path, working_dir)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Digest of the inputs this compilation owns: its sources and whatever
     /// they read, but not the artifacts it merely links against.
     ///
@@ -816,16 +828,7 @@ impl RustcInvocation {
     /// itself rather than to the cache, so there is nothing here to make
     /// portable.
     pub fn source_fingerprint(&self, discovered: &DiscoveredInputs) -> CacheDigest {
-        let linked = self
-            .arguments
-            .iter()
-            .filter_map(|argument| match argument {
-                Argument::Extern {
-                    path: Some(path), ..
-                } => Some(path.as_path()),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>();
+        let linked = self.linked_artifacts(&discovered.working_dir);
         let owned = discovered
             .inputs
             .iter()

@@ -2868,30 +2868,6 @@ fn is_missing_compiler_input(error: &eyre::Report) -> bool {
     )
 }
 
-/// The inputs a churn decision compares, which are the crate's own sources.
-///
-/// Native search directories are part of a shared key but not of that
-/// question, and some can never be part of one: a system directory holding
-/// symlinks into other trees, for instance, which a build script reaches through
-/// pkg-config. Falling back to the sources alone keeps those crates' edits
-/// recognizable, so they can still switch to private incremental state.
-fn discover_for_churn(
-    compilation: &Compilation<'_>,
-    dep_info: &RustcDepInfo,
-) -> Result<(DiscoveredInputs, Vec<PathBuf>)> {
-    match compilation.invocation.discover_inputs_with_mappings(
-        dep_info,
-        compilation.working_dir,
-        &compilation.portable.mappings,
-        session::file_digest_cache(),
-    ) {
-        Err(BypassReason::UnsupportedSearchPath(_) | BypassReason::InputRead { .. }) => {
-            Ok(discover_churn_sources(compilation, dep_info)?)
-        }
-        discovered => Ok((discovered?, Vec::new())),
-    }
-}
-
 /// The sources the last compilation read, as they are now, and those of them
 /// that no longer exist.
 ///
@@ -2904,7 +2880,7 @@ fn discover_churn_sources(
     dep_info: &RustcDepInfo,
 ) -> Result<(DiscoveredInputs, Vec<PathBuf>), BypassReason> {
     let discover = |dep_info| {
-        compilation.invocation.discover_source_inputs(
+        compilation.invocation.discover_churn_inputs(
             dep_info,
             compilation.working_dir,
             session::file_digest_cache(),
@@ -3034,7 +3010,7 @@ fn baseline_incremental_plan(
                     return Ok(None);
                 }
                 let dep_info = RustcDepInfo::read(&outputs.dep_info)?;
-                let (discovered, absent) = discover_for_churn(compilation, &dep_info)?;
+                let (discovered, absent) = discover_churn_sources(compilation, &dep_info)?;
                 let sources = churn_fingerprint(compilation, &discovered, &absent);
                 if recorded.sources != sources.key() {
                     return Ok(None);
@@ -3102,7 +3078,7 @@ fn reuse_hot_workspace_plan(
         {
             return Ok(LearnedPlan::default());
         }
-        let (discovered, absent) = discover_for_churn(compilation, &dep_info)?;
+        let (discovered, absent) = discover_churn_sources(compilation, &dep_info)?;
         let sources = churn_fingerprint(compilation, &discovered, &absent);
         let changed = recorded.sources != sources.key();
         let edited = changed && recorded.streak >= WORKSPACE_HOT_STREAK_THRESHOLD;
