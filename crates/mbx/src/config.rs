@@ -294,6 +294,14 @@ pub(crate) struct RawConfig {
         default = true
     )]
     _learned_incremental: bool,
+    /// Keep first-build incremental state only for packages selected by Cargo.
+    ///
+    /// With `learned_incremental`, use this to save disk space when you usually
+    /// edit the packages you select with `-p`. The first edit to a workspace
+    /// dependency can take longer because rustc has to create its state then.
+    /// This does not enable incremental compilation or change eager builds.
+    #[usage(env = "MBX_BASELINE_PRIMARY_ONLY", default = false)]
+    baseline_primary_only: bool,
     /// Has no effect; seeding from other checkouts was removed.
     #[usage(env = "MBX_SEED_INCREMENTAL", default = true)]
     seed_incremental: bool,
@@ -1432,6 +1440,7 @@ pub(crate) struct CliSettings {
     pub plain_output: bool,
     /// Whether a churning crate may compile with its own incremental state.
     pub learned_incremental: bool,
+    pub baseline_primary_only: bool,
     pub _seed_incremental: bool,
     pub retired_seed_setting: bool,
     /// A retired global setting was present; only the CLI reports this notice.
@@ -1456,6 +1465,7 @@ impl Default for CliSettings {
             pretty_inspect: false,
             plain_output: false,
             learned_incremental: true,
+            baseline_primary_only: false,
             _seed_incremental: true,
             retired_seed_setting: false,
             removed_incremental_cap: false,
@@ -1995,6 +2005,7 @@ impl Config {
                 pretty_inspect: raw.pretty_inspect,
                 plain_output: raw.display == "plain",
                 learned_incremental: raw._learned_incremental,
+                baseline_primary_only: raw.baseline_primary_only,
                 _seed_incremental: raw.seed_incremental,
                 retired_seed_setting: false,
                 removed_incremental_cap: false,

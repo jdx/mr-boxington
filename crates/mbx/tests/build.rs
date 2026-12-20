@@ -983,6 +983,7 @@ fn isolated_cargo_command(
         .env_remove("MBX_SHARE_WORKSPACE_ROOT")
         .env_remove("MBX_BUILD_SCRIPT_EXECUTION")
         .env_remove("MBX_LEARNED_INCREMENTAL")
+        .env_remove("MBX_BASELINE_PRIMARY_ONLY")
         .env_remove("MBX_VERIFY")
         .env_remove("MBX_VERIFY_SAMPLE_RATE")
         // Native links are cached by default and several counts here include

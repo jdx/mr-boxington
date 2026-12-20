@@ -180,6 +180,81 @@ fn a_first_build_leaves_state_the_first_edit_starts_from() {
     );
 }
 
+#[test]
+fn primary_only_defers_dependency_state_until_its_first_edit() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_baseline_project(project.path());
+    let build = |name: &str| {
+        cargo_with(
+            project.path(),
+            store.path(),
+            &reports.path().join(name),
+            &["build", "--offline", "-p", "above"],
+            &[("MBX_BASELINE_PRIMARY_ONLY", "1")],
+        )
+    };
+    build("cold.json");
+    assert_eq!(units_with_state(store.path(), project.path()), 2);
+    let cold = latest_compilations(store.path());
+    assert_eq!(cold.len(), 3);
+    for unit in cold {
+        let expected = (unit.krate == "above").then_some("cold");
+        assert_eq!(unit.state.as_deref(), expected, "{unit:?}");
+    }
+
+    std::fs::write(
+        project.path().join("above/src/main.rs"),
+        "fn main() { println!(\"{}\", above::doubled() + 1); }\n",
+    )
+    .unwrap();
+    let (edited, _) = build("primary.json");
+    assert_eq!(compiled_incrementally(&edited), 1, "{edited}");
+    let primary = latest_compilations(store.path());
+    assert_eq!(primary.len(), 1);
+    assert_eq!(primary[0].state.as_deref(), Some("existing"));
+
+    edit_base(project.path(), 21);
+    let (edited, _) = build("dependency.json");
+    assert_eq!(run_above(project.path()), "43");
+    assert_eq!(compiled_incrementally(&edited), 3, "{edited}");
+    assert_eq!(units_with_state(store.path(), project.path()), 3);
+}
+
+#[test]
+fn primary_only_respects_disabled_baselines_and_separates_dependency_keys() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let primary = ("MBX_BASELINE_PRIMARY_ONLY", "1");
+    let build = |name: &str, settings: &[(&str, &str)]| {
+        let project = tempfile::tempdir().unwrap();
+        write_baseline_project(project.path());
+        cargo_with(
+            project.path(),
+            store.path(),
+            &reports.path().join(name),
+            &["build", "--offline", "-p", "above"],
+            settings,
+        );
+        assert_eq!(run_above(project.path()), "0");
+        project
+    };
+    let selected = build("selected.json", &[primary]);
+    assert_eq!(units_with_state(store.path(), selected.path()), 2);
+    let default = build("default.json", &LOCAL);
+    let units = latest_compilations(store.path());
+    assert!(
+        units.iter().any(|unit| unit.krate == "base"
+            && unit.state.as_deref() == Some("cold")
+            && unit.outcome != "hit"),
+        "{units:?}"
+    );
+    assert!(units_with_state(store.path(), default.path()) > 0);
+    let disabled = build("disabled.json", &[primary, ("MBX_SHARED_INCREMENTAL", "0")]);
+    assert_eq!(units_with_state(store.path(), disabled.path()), 0);
+}
+
 /// Another checkout restores the baseline, an edit in the first checkout does
 /// not disturb that, and the first checkout gets the baseline back when its
 /// sources return to it.

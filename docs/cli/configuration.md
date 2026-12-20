@@ -26,6 +26,16 @@ mbx sets the variable through the build-script wrapper that `build_script_execut
 - `off`
 
 
+### `baseline_primary_only`
+
+- **Type:** `bool`
+- **Default:** `false`
+- **Set with:** `MBX_BASELINE_PRIMARY_ONLY`
+
+Keep first-build incremental state only for packages selected by Cargo.
+
+With `learned_incremental`, use this to save disk space when you usually edit the packages you select with `-p`. The first edit to a workspace dependency can take longer because rustc has to create its state then. This does not enable incremental compilation or change eager builds.
+
 ### `blaze`
 
 - **Type:** `bool`
