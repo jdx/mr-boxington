@@ -25,17 +25,23 @@ use crate::{
     read_bounded_json, retry_async, retry_async_within,
 };
 use eyre::{Result, bail, eyre};
+use futures_util::StreamExt;
 use log::{debug, warn};
+use mbx_cache_protocol::DigestAlgorithm;
 use reqwest::StatusCode;
 use reqwest::header::{
-    CONTENT_LENGTH, DATE, ETAG, IF_MATCH, IF_NONE_MATCH, LAST_MODIFIED, RETRY_AFTER,
+    CONTENT_ENCODING, CONTENT_LENGTH, DATE, ETAG, HeaderMap, IF_MATCH, IF_NONE_MATCH,
+    LAST_MODIFIED, RETRY_AFTER,
 };
+use sha2::Digest as _;
 use std::fs;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use url::Url;
 
 /// The object-key layout this client reads and writes.
@@ -68,6 +74,35 @@ const RENEWAL_RETRY: Duration = Duration::from_secs(30);
 /// rules count in days.
 const BLOB_RENEWAL_AGE: Duration = Duration::from_secs(60 * 60);
 
+/// Default zstd compression level for S3 blobs.
+pub const DEFAULT_S3_COMPRESSION_LEVEL: i32 = 1;
+/// Minimum zstd compression level accepted for S3 blobs.
+pub const MIN_S3_COMPRESSION_LEVEL: i32 = 1;
+/// Maximum zstd compression level accepted for S3 blobs.
+pub const MAX_S3_COMPRESSION_LEVEL: i32 = 22;
+
+/// Compression applied to blobs uploaded to an S3-compatible object store.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, strum::EnumString, strum::Display)]
+#[strum(serialize_all = "kebab-case")]
+pub enum S3Compression {
+    /// Store blobs uncompressed.
+    #[default]
+    None,
+    /// Compress uploaded blobs with zstd and record `Content-Encoding: zstd`.
+    Zstd,
+}
+
+/// Reject a zstd compression level outside zstd's supported range (`1..=22`).
+pub fn validate_s3_compression_level(level: i32) -> Result<()> {
+    if !(MIN_S3_COMPRESSION_LEVEL..=MAX_S3_COMPRESSION_LEVEL).contains(&level) {
+        bail!(
+            "S3 zstd compression level must be between {MIN_S3_COMPRESSION_LEVEL} and \
+             {MAX_S3_COMPRESSION_LEVEL}, not {level}"
+        );
+    }
+    Ok(())
+}
+
 /// Whether conditional writes are required, refused, or tried and given up on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, strum::EnumString, strum::Display)]
 #[strum(serialize_all = "kebab-case")]
@@ -97,6 +132,10 @@ pub struct S3RemoteCacheConfig {
     pub force_path_style: Option<bool>,
     /// How to treat a store that does not implement conditional writes.
     pub conditional_writes: S3ConditionalWrites,
+    /// Compression applied to uploaded blobs.
+    pub compression: S3Compression,
+    /// Zstd compression level (`1..=22`) used when `compression` is `S3Compression::Zstd`.
+    pub compression_level: i32,
     /// Credentials used to sign requests.
     pub credentials: S3Credentials,
     /// Maximum time allowed to establish a connection.
@@ -295,6 +334,8 @@ pub(crate) struct S3RemoteCache {
     region: String,
     credentials: CredentialSource,
     conditional_writes: S3ConditionalWrites,
+    compression: S3Compression,
+    compression_level: i32,
     /// Latched once a store has told us it does not implement conditional
     /// writes, so the rest of the session stops asking.
     conditionals_disabled: AtomicBool,
@@ -321,6 +362,10 @@ impl S3RemoteCache {
         if config.region.trim().is_empty() {
             bail!("an S3 remote cache needs a region");
         }
+        validate_s3_compression_level(config.compression_level)?;
+        // Disable reqwest's transparent zstd decompression so GET responses
+        // keep their `Content-Encoding` header and decompression is explicitly
+        // bounded against `digest.size`.
         let client = reqwest::Client::builder()
             .connect_timeout(crate::reachability::connect_timeout(
                 config.connect_timeout,
@@ -328,6 +373,7 @@ impl S3RemoteCache {
             ))
             .read_timeout(config.read_timeout)
             .redirect(reqwest::redirect::Policy::none())
+            .no_zstd()
             .build()?;
         // Blob uploads are bounded by `UploadTimer` instead of a read timeout.
         let upload_client = reqwest::Client::builder()
@@ -336,6 +382,7 @@ impl S3RemoteCache {
                 config.read_timeout,
             ))
             .redirect(reqwest::redirect::Policy::none())
+            .no_zstd()
             .build()?;
         let base_url = base_url(&config)?;
         Ok(Self {
@@ -348,6 +395,8 @@ impl S3RemoteCache {
             region: config.region.trim().to_string(),
             credentials: CredentialSource::Fixed(config.credentials),
             conditional_writes: config.conditional_writes,
+            compression: config.compression,
+            compression_level: config.compression_level,
             conditionals_disabled: AtomicBool::new(false),
             absence_is_ambiguous: AtomicBool::new(false),
             download_timeout: config.download_timeout,
@@ -579,14 +628,32 @@ impl S3RemoteCache {
         let url = self.object_url(ObjectKind::Blob, digest)?;
         retry_async("GET", &url, self.retries, || async {
             let mut response = self.get(&url).await?;
-            // Stop reading as soon as the response outgrows the digest it claims
-            // to satisfy, exactly as the protocol client does.
+            // Stop reading as soon as the (decompressed) response outgrows the
+            // digest it claims to satisfy, exactly as the protocol client does.
             let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await? {
-                if bytes.len() as u64 + chunk.len() as u64 > digest.size {
-                    bail!("remote cache blob exceeded the size of its digest");
+            match response_encoding(response.headers())? {
+                ResponseEncoding::Identity => {
+                    while let Some(chunk) = response.chunk().await? {
+                        if bytes.len() as u64 + chunk.len() as u64 > digest.size {
+                            bail!("remote cache blob exceeded the size of its digest");
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
                 }
-                bytes.extend_from_slice(&chunk);
+                ResponseEncoding::Zstd => {
+                    let mut decoder = bounded_zstd_decoder(response, digest.size);
+                    let mut buf = vec![0u8; 16 * 1024];
+                    loop {
+                        let read = decoder.read(&mut buf).await?;
+                        if read == 0 {
+                            break;
+                        }
+                        if bytes.len() as u64 + read as u64 > digest.size {
+                            bail!("remote cache blob exceeded the size of its digest");
+                        }
+                        bytes.extend_from_slice(&buf[..read]);
+                    }
+                }
             }
             if !digest.matches_bytes(&bytes)? {
                 bail!("remote cache blob failed digest verification");
@@ -628,12 +695,31 @@ impl S3RemoteCache {
             let temporary = crate::shared_tempfile_builder().tempfile_in(staging_dir)?;
             let mut output = tokio::fs::File::from_std(temporary.reopen()?);
             let mut written = 0u64;
-            while let Some(chunk) = response.chunk().await? {
-                written += chunk.len() as u64;
-                if written > digest.size {
-                    bail!("remote cache blob exceeded the size of its digest");
+            match response_encoding(response.headers())? {
+                ResponseEncoding::Identity => {
+                    while let Some(chunk) = response.chunk().await? {
+                        written += chunk.len() as u64;
+                        if written > digest.size {
+                            bail!("remote cache blob exceeded the size of its digest");
+                        }
+                        output.write_all(&chunk).await?;
+                    }
                 }
-                output.write_all(&chunk).await?;
+                ResponseEncoding::Zstd => {
+                    let mut decoder = bounded_zstd_decoder(response, digest.size);
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        let read = decoder.read(&mut buf).await?;
+                        if read == 0 {
+                            break;
+                        }
+                        written += read as u64;
+                        if written > digest.size {
+                            bail!("remote cache blob exceeded the size of its digest");
+                        }
+                        output.write_all(&buf[..read]).await?;
+                    }
+                }
             }
             output.flush().await?;
             drop(output);
@@ -971,9 +1057,17 @@ impl S3RemoteCache {
     pub(crate) async fn put_blob(&self, upload: &BlobUpload) -> Result<()> {
         upload.digest.validate()?;
         let url = self.object_url(ObjectKind::Blob, &upload.digest)?;
+        self.write_stall.check()?;
+        let prepared = PreparedBlob::prepare(
+            &upload.source,
+            &upload.digest,
+            self.compression,
+            self.compression_level,
+        )
+        .await?;
         retry_async_within(Some(&self.write_stall), "PUT", &url, self.retries, || {
             self.write_attempt(async {
-                if self.create_blob(&url, &upload.source).await? {
+                if self.create_blob(&url, &prepared).await? {
                     return Ok(());
                 }
                 // The blob is stored, which is what this upload is for, so
@@ -984,13 +1078,18 @@ impl S3RemoteCache {
                 let renewed = match held {
                     Ok(HeldBlob::Recent) => Ok(()),
                     Ok(HeldBlob::Old) => {
-                        self.write_attempt(self.renew_blob(&url, &upload.digest, &upload.source))
-                            .await
+                        self.write_attempt(self.renew_blob(
+                            &url,
+                            &upload.digest,
+                            &upload.source,
+                            &prepared,
+                        ))
+                        .await
                     }
                     // Expired since the create-only write found it, so this is
                     // the upload again, and its failure is the upload's.
                     Ok(HeldBlob::Gone) => {
-                        self.create_blob(&url, &upload.source).await?;
+                        self.create_blob(&url, &prepared).await?;
                         Ok(())
                     }
                     Err(error) => Err(error),
@@ -1006,11 +1105,25 @@ impl S3RemoteCache {
     }
 
     /// Store a blob create-only, returning whether this request created it.
-    async fn create_blob(&self, url: &Url, source: &BlobSource) -> Result<bool> {
-        match source {
-            BlobSource::Bytes(bytes) => self.put_create(url, bytes).await,
-            BlobSource::File(file) => self.put_create_file(url, file.path()).await,
-            BlobSource::Path(path) => self.put_create_file(url, path).await,
+    async fn create_blob(&self, url: &Url, prepared: &PreparedBlob<'_>) -> Result<bool> {
+        match prepared {
+            PreparedBlob::Identity(BlobSource::Bytes(bytes)) => {
+                self.put_create_with_encoding(url, bytes, None).await
+            }
+            PreparedBlob::Identity(BlobSource::File(file)) => {
+                self.put_create_file_with_encoding(url, file.path(), None)
+                    .await
+            }
+            PreparedBlob::Identity(BlobSource::Path(path)) => {
+                self.put_create_file_with_encoding(url, path, None).await
+            }
+            PreparedBlob::ZstdBytes { bytes, .. } => {
+                self.put_create_with_encoding(url, bytes, Some("zstd"))
+                    .await
+            }
+            PreparedBlob::ZstdFile { file, length, .. } => {
+                self.put_create_staged_zstd_file(url, file, *length).await
+            }
         }
     }
 
@@ -1055,38 +1168,72 @@ impl S3RemoteCache {
 
     /// Write a blob the store already holds again, so that an age-based
     /// lifecycle rule counts from now.
-    async fn renew_blob(&self, url: &Url, digest: &CacheDigest, source: &BlobSource) -> Result<()> {
+    async fn renew_blob(
+        &self,
+        url: &Url,
+        digest: &CacheDigest,
+        source: &BlobSource,
+        prepared: &PreparedBlob<'_>,
+    ) -> Result<()> {
         // A create-only write never replaces a good object with a damaged one,
         // and this one must not either: the local copy was verified when it
-        // was stored, which may be long ago.
-        let intact = match source {
-            BlobSource::Bytes(bytes) => digest.matches_bytes(bytes)?,
-            BlobSource::File(file) => matches_off_task(digest, file.path()).await?,
-            BlobSource::Path(path) => matches_off_task(digest, path).await?,
+        // was stored, which may be long ago. For compressed payloads, the exact
+        // bytes fed into the encoder were already hashed during preparation, so
+        // checking that flag avoids both extra disk I/O and any mismatch
+        // between a later source file and the compressed snapshot.
+        let intact = match prepared {
+            PreparedBlob::Identity(_) => match source {
+                BlobSource::Bytes(bytes) => digest.matches_bytes(bytes)?,
+                BlobSource::File(file) => matches_off_task(digest, file.path()).await?,
+                BlobSource::Path(path) => matches_off_task(digest, path).await?,
+            },
+            PreparedBlob::ZstdBytes { verified, .. } | PreparedBlob::ZstdFile { verified, .. } => {
+                *verified
+            }
         };
         if !intact {
             bail!("the local copy of {} no longer matches it", digest.hash);
         }
-        self.overwrite(url, source).await
+        self.overwrite(url, prepared).await
     }
 
     /// Write an object whether or not one is already there.
-    async fn overwrite(&self, url: &Url, source: &BlobSource) -> Result<()> {
+    async fn overwrite(&self, url: &Url, prepared: &PreparedBlob<'_>) -> Result<()> {
         let timer = UploadTimer::new(self.upload_idle_timeout);
-        let (payload, length, body) = match source {
-            BlobSource::Bytes(bytes) => (
+        let (payload, length, body, content_encoding) = match prepared {
+            PreparedBlob::Identity(BlobSource::Bytes(bytes)) => (
                 PayloadHash::of(bytes),
                 bytes.len() as u64,
                 timer.bytes(bytes::Bytes::copy_from_slice(bytes)),
+                None,
             ),
-            BlobSource::File(file) => unsigned_file_body(file.path(), &timer).await?,
-            BlobSource::Path(path) => unsigned_file_body(path, &timer).await?,
+            PreparedBlob::Identity(BlobSource::File(file)) => {
+                let (payload, length, body) = unsigned_file_body(file.path(), &timer).await?;
+                (payload, length, body, None)
+            }
+            PreparedBlob::Identity(BlobSource::Path(path)) => {
+                let (payload, length, body) = unsigned_file_body(path, &timer).await?;
+                (payload, length, body, None)
+            }
+            PreparedBlob::ZstdBytes { bytes, .. } => (
+                PayloadHash::of(bytes),
+                bytes.len() as u64,
+                timer.bytes(bytes::Bytes::copy_from_slice(bytes)),
+                Some("zstd"),
+            ),
+            PreparedBlob::ZstdFile { file, length, .. } => {
+                let (payload, length, body) = positioned_unsigned_file_body(file, *length, &timer);
+                (payload, length, body, Some("zstd"))
+            }
         };
-        let request = self
+        let mut request = self
             .signed_from(&self.upload_client, reqwest::Method::PUT, url, &payload)
             .await?
             .header(CONTENT_LENGTH, length)
             .body(body);
+        if let Some(encoding) = content_encoding {
+            request = request.header(CONTENT_ENCODING, encoding);
+        }
         let response = timer.bound(self.send(request)).await?;
         if response.status().is_success() {
             return Ok(());
@@ -1101,6 +1248,15 @@ impl S3RemoteCache {
     /// Returns whether this request is what created the object; an object that
     /// was already there is success, since its key names these exact bytes.
     async fn put_create(&self, url: &Url, body: &[u8]) -> Result<bool> {
+        self.put_create_with_encoding(url, body, None).await
+    }
+
+    async fn put_create_with_encoding(
+        &self,
+        url: &Url,
+        body: &[u8],
+        content_encoding: Option<&'static str>,
+    ) -> Result<bool> {
         let mut dropped_condition = false;
         loop {
             let conditional = self.conditionals_enabled() && !dropped_condition;
@@ -1115,6 +1271,9 @@ impl S3RemoteCache {
                 .await?
                 .header(CONTENT_LENGTH, body.len())
                 .body(timer.bytes(bytes::Bytes::copy_from_slice(body)));
+            if let Some(encoding) = content_encoding {
+                request = request.header(CONTENT_ENCODING, encoding);
+            }
             if conditional {
                 request = request.header(IF_NONE_MATCH, "*");
             }
@@ -1137,7 +1296,12 @@ impl S3RemoteCache {
     /// S3 requires, and is signed as an unsigned payload so that a multi-gigabyte
     /// artifact is not read twice just to compute a hash TLS and the content
     /// address already stand behind.
-    async fn put_create_file(&self, url: &Url, path: &Path) -> Result<bool> {
+    async fn put_create_file_with_encoding(
+        &self,
+        url: &Url,
+        path: &Path,
+        content_encoding: Option<&'static str>,
+    ) -> Result<bool> {
         let mut dropped_condition = false;
         loop {
             let conditional = self.conditionals_enabled() && !dropped_condition;
@@ -1154,6 +1318,44 @@ impl S3RemoteCache {
                 .await?
                 .header(CONTENT_LENGTH, length)
                 .body(timer.stream(tokio_util::io::ReaderStream::new(file)));
+            if let Some(encoding) = content_encoding {
+                request = request.header(CONTENT_ENCODING, encoding);
+            }
+            if conditional {
+                request = request.header(IF_NONE_MATCH, "*");
+            }
+            let response = timer.bound(self.send(request)).await?;
+            match self.finish_create(url, response, conditional).await? {
+                Some(created) => {
+                    if dropped_condition {
+                        self.note_conditionals_unsupported();
+                    }
+                    return Ok(created);
+                }
+                None => dropped_condition = true,
+            }
+        }
+    }
+
+    /// Store a pre-compressed anonymous staging file create-only, streaming
+    /// each attempt from offset 0 with an independent positional cursor.
+    async fn put_create_staged_zstd_file(
+        &self,
+        url: &Url,
+        file: &Arc<std::fs::File>,
+        length: u64,
+    ) -> Result<bool> {
+        let mut dropped_condition = false;
+        loop {
+            let conditional = self.conditionals_enabled() && !dropped_condition;
+            let timer = UploadTimer::new(self.upload_idle_timeout);
+            let (payload, length, body) = positioned_unsigned_file_body(file, length, &timer);
+            let mut request = self
+                .signed_from(&self.upload_client, reqwest::Method::PUT, url, &payload)
+                .await?
+                .header(CONTENT_LENGTH, length)
+                .header(CONTENT_ENCODING, "zstd")
+                .body(body);
             if conditional {
                 request = request.header(IF_NONE_MATCH, "*");
             }
@@ -1252,6 +1454,273 @@ impl S3RemoteCache {
     }
 }
 
+/// A blob payload prepared for S3 upload.
+///
+/// When zstd compression is enabled, the blob is compressed once up front so
+/// retries, conditional-write fallbacks, and age-renewal overwrites send the
+/// same compressed bytes and exact `Content-Length` without re-compressing.
+/// The uncompressed input is hashed in-flight during compression so renewal
+/// overwrites can never upload a compressed snapshot whose source was damaged.
+enum PreparedBlob<'a> {
+    Identity(&'a BlobSource),
+    ZstdBytes {
+        bytes: Vec<u8>,
+        verified: bool,
+    },
+    ZstdFile {
+        file: Arc<std::fs::File>,
+        length: u64,
+        verified: bool,
+    },
+}
+
+impl<'a> PreparedBlob<'a> {
+    async fn prepare(
+        source: &'a BlobSource,
+        digest: &CacheDigest,
+        compression: S3Compression,
+        level: i32,
+    ) -> Result<Self> {
+        match compression {
+            S3Compression::None => Ok(Self::Identity(source)),
+            S3Compression::Zstd => match source {
+                BlobSource::Bytes(bytes) => {
+                    let verified = digest.matches_bytes(bytes)?;
+                    let compressed = compress_zstd_bytes(bytes, level).await?;
+                    Ok(Self::ZstdBytes {
+                        bytes: compressed,
+                        verified,
+                    })
+                }
+                BlobSource::File(file) => {
+                    let (compressed, length, verified) =
+                        compress_zstd_file(file.path(), digest, level).await?;
+                    Ok(Self::ZstdFile {
+                        file: Arc::new(compressed),
+                        length,
+                        verified,
+                    })
+                }
+                BlobSource::Path(path) => {
+                    let (compressed, length, verified) =
+                        compress_zstd_file(path, digest, level).await?;
+                    Ok(Self::ZstdFile {
+                        file: Arc::new(compressed),
+                        length,
+                        verified,
+                    })
+                }
+            },
+        }
+    }
+}
+
+enum IncrementalHasher {
+    Blake3(Box<blake3::Hasher>),
+    Sha256(Box<sha2::Sha256>),
+}
+
+impl IncrementalHasher {
+    fn new(algorithm: DigestAlgorithm) -> Self {
+        match algorithm {
+            DigestAlgorithm::Blake3 => Self::Blake3(Box::new(blake3::Hasher::new())),
+            DigestAlgorithm::Sha256 => Self::Sha256(Box::new(sha2::Sha256::new())),
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Blake3(hasher) => {
+                hasher.update(bytes);
+            }
+            Self::Sha256(hasher) => {
+                hasher.update(bytes);
+            }
+        }
+    }
+
+    fn finish_hex(self) -> String {
+        match self {
+            Self::Blake3(hasher) => hasher.finalize().to_hex().to_string(),
+            Self::Sha256(hasher) => hex::encode(hasher.finalize()),
+        }
+    }
+}
+
+/// Wraps an `AsyncRead` and hashes every byte delivered through `poll_read`.
+struct DigestReader<R> {
+    inner: R,
+    hasher: IncrementalHasher,
+    bytes: u64,
+}
+
+impl<R> DigestReader<R> {
+    fn new(inner: R, algorithm: DigestAlgorithm) -> Self {
+        Self {
+            inner,
+            hasher: IncrementalHasher::new(algorithm),
+            bytes: 0,
+        }
+    }
+
+    fn matches(self, digest: &CacheDigest) -> bool {
+        self.bytes == digest.size && self.hasher.finish_hex() == digest.hash
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for DigestReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let newly_read = &buf.filled()[before..];
+                self.bytes += newly_read.len() as u64;
+                self.hasher.update(newly_read);
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+/// Create an anonymous, private temporary file for zstd upload staging.
+///
+/// On Unix, `tempfile::tempfile_in(parent)` opens a `0600` file on the same
+/// filesystem as `source_path` and unlinks its directory entry immediately, so
+/// concurrent CAS garbage collection never sees a staging file in a shard
+/// directory and large artifacts do not consume `/tmp`. On non-Unix platforms
+/// where an open temp file keeps a directory entry, `tempfile::tempfile()`
+/// places it in the system temp directory outside the CAS tree.
+fn private_staging_file(source_path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::PermissionsExt;
+        let file = source_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .and_then(|parent| tempfile::tempfile_in(parent).ok())
+            .map_or_else(tempfile::tempfile, Ok)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let _ = source_path;
+        tempfile::tempfile()?
+    };
+    Ok(file)
+}
+
+async fn compress_zstd_bytes(bytes: &[u8], level: i32) -> Result<Vec<u8>> {
+    let mut encoder = async_compression::tokio::bufread::ZstdEncoder::with_quality(
+        std::io::Cursor::new(bytes),
+        async_compression::Level::Precise(level),
+    );
+    let mut compressed = Vec::new();
+    encoder.read_to_end(&mut compressed).await?;
+    Ok(compressed)
+}
+
+async fn compress_zstd_file(
+    path: &Path,
+    digest: &CacheDigest,
+    level: i32,
+) -> Result<(std::fs::File, u64, bool)> {
+    let input = DigestReader::new(tokio::fs::File::open(path).await?, digest.algorithm_kind()?);
+    let mut encoder = async_compression::tokio::bufread::ZstdEncoder::with_quality(
+        tokio::io::BufReader::new(input),
+        async_compression::Level::Precise(level),
+    );
+    let staging = private_staging_file(path)?;
+    let mut output = tokio::fs::File::from_std(staging.try_clone()?);
+    let length = tokio::io::copy(&mut encoder, &mut output).await?;
+    output.flush().await?;
+    drop(output);
+    let verified = encoder.into_inner().into_inner().matches(digest);
+    Ok((staging, length, verified))
+}
+
+/// Maximum compressed wire bytes accepted for a zstd-encoded blob of
+/// `uncompressed_size` bytes.
+///
+/// Incompressible data adds only a small frame header plus a few bytes per
+/// 128 KiB block, so `uncompressed_size + uncompressed_size / 4 + 64 KiB`
+/// gives generous headroom for any valid frame while rejecting streams padded
+/// with endless skippable or empty frames that never expand past `digest.size`.
+fn max_compressed_bytes(uncompressed_size: u64) -> u64 {
+    uncompressed_size
+        .saturating_add(uncompressed_size / 4)
+        .saturating_add(64 * 1024)
+}
+
+fn bounded_zstd_decoder(
+    response: reqwest::Response,
+    digest_size: u64,
+) -> async_compression::tokio::bufread::ZstdDecoder<
+    tokio_util::io::StreamReader<
+        impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>>,
+        bytes::Bytes,
+    >,
+> {
+    let limit = max_compressed_bytes(digest_size);
+    let mut read_compressed = 0u64;
+    let stream = response.bytes_stream().map(move |chunk| match chunk {
+        Ok(bytes) => {
+            read_compressed = read_compressed.saturating_add(bytes.len() as u64);
+            if read_compressed > limit {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "remote cache zstd blob exceeded its {limit} byte compressed input limit"
+                    ),
+                ))
+            } else {
+                Ok(bytes)
+            }
+        }
+        Err(error) => Err(std::io::Error::other(error)),
+    });
+    let mut decoder = async_compression::tokio::bufread::ZstdDecoder::new(
+        tokio_util::io::StreamReader::new(stream),
+    );
+    decoder.multiple_members(true);
+    decoder
+}
+
+/// Content coding declared on a fetched S3 blob response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseEncoding {
+    Identity,
+    Zstd,
+}
+
+fn response_encoding(headers: &HeaderMap) -> Result<ResponseEncoding> {
+    let mut encoding = ResponseEncoding::Identity;
+    for value in headers.get_all(CONTENT_ENCODING) {
+        let raw = value
+            .to_str()
+            .map_err(|_| eyre!("remote cache blob has non-ASCII Content-Encoding header"))?;
+        for token in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            if token.eq_ignore_ascii_case("identity") {
+                continue;
+            }
+            if token.eq_ignore_ascii_case("zstd") {
+                if encoding == ResponseEncoding::Zstd {
+                    bail!("remote cache blob has duplicate zstd Content-Encoding");
+                }
+                encoding = ResponseEncoding::Zstd;
+            } else {
+                bail!("remote cache blob has unsupported Content-Encoding: {token:?}");
+            }
+        }
+    }
+    Ok(encoding)
+}
+
 /// Whether the file at `path` still holds what `digest` names.
 ///
 /// Hashing a large output takes long enough to hold up the other transfers
@@ -1270,6 +1739,56 @@ async fn unsigned_file_body(
     let length = file.metadata().await?.len();
     let body = timer.stream(tokio_util::io::ReaderStream::new(file));
     Ok((PayloadHash::Unsigned, length, body))
+}
+
+#[cfg(unix)]
+fn read_file_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_file_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
+
+/// Stream an open staging file from offset 0 using positional reads so each
+/// attempt maintains its own independent cursor and can never collide with an
+/// in-flight read from a previous timed-out or aborted attempt.
+fn positioned_unsigned_file_body(
+    file: &Arc<std::fs::File>,
+    length: u64,
+    timer: &UploadTimer,
+) -> (PayloadHash, u64, reqwest::Body) {
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let stream = futures_util::stream::try_unfold(
+        (Arc::clone(file), 0u64),
+        move |(file, offset)| async move {
+            if offset >= length {
+                return Ok(None);
+            }
+            let to_read = ((length - offset) as usize).min(CHUNK_SIZE);
+            let read_file = Arc::clone(&file);
+            let chunk = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                let mut buf = vec![0u8; to_read];
+                let read = read_file_at(&read_file, &mut buf, offset)?;
+                buf.truncate(read);
+                Ok(buf)
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+            if chunk.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "staged zstd file ended before its recorded length",
+                ));
+            }
+            let next_offset = offset + chunk.len() as u64;
+            Ok(Some((bytes::Bytes::from(chunk), (file, next_offset))))
+        },
+    );
+    (PayloadHash::Unsigned, length, timer.stream(stream))
 }
 
 /// A concurrent conditional write, which S3 asks callers to retry.

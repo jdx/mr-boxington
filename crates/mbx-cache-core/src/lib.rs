@@ -100,7 +100,10 @@ pub(crate) use remote_http::{BlobPackLimits, blob_pack_chunk};
 use remote_oci::OciRemoteCache;
 pub use remote_oci::{OciRemoteCacheConfig, parse_oci_url, reject_oci_parent_segments};
 use remote_s3::S3RemoteCache;
-pub use remote_s3::{S3ConditionalWrites, S3RemoteCacheConfig};
+pub use remote_s3::{
+    DEFAULT_S3_COMPRESSION_LEVEL, MAX_S3_COMPRESSION_LEVEL, MIN_S3_COMPRESSION_LEVEL,
+    S3Compression, S3ConditionalWrites, S3RemoteCacheConfig, validate_s3_compression_level,
+};
 pub use shared_file::{clone_or_copy, open_shared_lock, shared_tempfile_builder};
 pub use sigv4::S3Credentials;
 

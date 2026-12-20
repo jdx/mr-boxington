@@ -3076,6 +3076,8 @@ fn s3_remote_agent(
         endpoint: Some(server.url().parse().unwrap()),
         force_path_style: None,
         conditional_writes: crate::S3ConditionalWrites::Auto,
+        compression: crate::S3Compression::None,
+        compression_level: crate::DEFAULT_S3_COMPRESSION_LEVEL,
         credentials: crate::S3Credentials {
             access_key_id: "AKIDEXAMPLE".into(),
             secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into(),
@@ -9010,6 +9012,8 @@ fn refusing_s3_remote_agent(cache_dir: PathBuf, mode: RemoteCacheMode) -> CacheA
         endpoint: Some(crate::reachability::tests::refusing_url()),
         force_path_style: None,
         conditional_writes: crate::S3ConditionalWrites::Auto,
+        compression: crate::S3Compression::None,
+        compression_level: crate::DEFAULT_S3_COMPRESSION_LEVEL,
         credentials: crate::S3Credentials {
             access_key_id: "AKIDEXAMPLE".into(),
             secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into(),

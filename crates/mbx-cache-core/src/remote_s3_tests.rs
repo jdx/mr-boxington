@@ -23,6 +23,8 @@ fn config(server: &mockito::ServerGuard) -> S3RemoteCacheConfig {
         endpoint: Some(server.url().parse().unwrap()),
         force_path_style: None,
         conditional_writes: S3ConditionalWrites::Auto,
+        compression: S3Compression::None,
+        compression_level: DEFAULT_S3_COMPRESSION_LEVEL,
         credentials: credentials(),
         connect_timeout: Duration::from_secs(1),
         read_timeout: Duration::from_secs(1),
@@ -910,6 +912,8 @@ fn buckets_are_addressed_by_host_on_aws_and_by_path_elsewhere() {
                 endpoint: None,
                 force_path_style: None,
                 conditional_writes: S3ConditionalWrites::Auto,
+                compression: S3Compression::None,
+                compression_level: DEFAULT_S3_COMPRESSION_LEVEL,
                 credentials: credentials(),
                 connect_timeout: Duration::from_secs(1),
                 read_timeout: Duration::from_secs(1),
@@ -1493,6 +1497,8 @@ fn refusing_store(retries: i64) -> S3RemoteCache {
         endpoint: Some(crate::reachability::tests::refusing_url()),
         force_path_style: None,
         conditional_writes: S3ConditionalWrites::Auto,
+        compression: S3Compression::None,
+        compression_level: DEFAULT_S3_COMPRESSION_LEVEL,
         credentials: credentials(),
         connect_timeout: Duration::from_secs(1),
         read_timeout: Duration::from_secs(1),
@@ -1515,6 +1521,8 @@ async fn an_endpoint_whose_connections_hang_stops_being_asked() {
         endpoint: Some(crate::reachability::tests::hanging_url().await),
         force_path_style: None,
         conditional_writes: S3ConditionalWrites::Auto,
+        compression: S3Compression::None,
+        compression_level: DEFAULT_S3_COMPRESSION_LEVEL,
         credentials: credentials(),
         connect_timeout: timeout,
         read_timeout: timeout,
@@ -2222,4 +2230,484 @@ async fn a_blob_that_expired_and_cannot_be_stored_again_is_not_published() {
 
     found.assert_async().await;
     refused.assert_async().await;
+}
+
+fn zstd_store(server: &mockito::ServerGuard, level: i32) -> S3RemoteCache {
+    S3RemoteCache::new(S3RemoteCacheConfig {
+        compression: S3Compression::Zstd,
+        compression_level: level,
+        ..config(server)
+    })
+    .unwrap()
+}
+
+#[test]
+fn s3_compression_level_is_validated_on_construction() {
+    let server = mockito::Server::new();
+    for invalid in [0, -1, 23, 100] {
+        let error = match S3RemoteCache::new(S3RemoteCacheConfig {
+            compression: S3Compression::Zstd,
+            compression_level: invalid,
+            ..config(&server)
+        }) {
+            Ok(_) => panic!("expected level {invalid} to be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("compression level"),
+            "unexpected error for level {invalid}: {error:#}"
+        );
+    }
+    for valid in [1, 3, 22] {
+        assert!(
+            S3RemoteCache::new(S3RemoteCacheConfig {
+                compression: S3Compression::Zstd,
+                compression_level: valid,
+                ..config(&server)
+            })
+            .is_ok()
+        );
+    }
+}
+
+#[tokio::test]
+async fn zstd_blob_bytes_and_file_round_trip_with_content_encoding_zstd() {
+    let mut server = mockito::Server::new_async().await;
+    // Highly compressible payload so we can verify wire compression.
+    let contents: Vec<u8> = b"reproducible rust object bytes\n".repeat(256);
+    let digest = CacheDigest::blake3(&contents);
+    let expected_compressed = compress_zstd_bytes(&contents, 1).await.unwrap();
+    assert!(expected_compressed.len() < contents.len() / 2);
+    assert_eq!(
+        zstd::decode_all(expected_compressed.as_slice()).unwrap(),
+        contents
+    );
+
+    // 1. Upload in-memory bytes with zstd compression enabled.
+    let put_bytes = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("content-encoding", "zstd")
+        .match_header(
+            "content-length",
+            mockito::Matcher::Exact(expected_compressed.len().to_string()),
+        )
+        .match_header("if-none-match", "*")
+        .match_body(expected_compressed.clone())
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let store = zstd_store(&server, 1);
+    store
+        .put_blob(&BlobUpload {
+            digest: digest.clone(),
+            source: BlobSource::Bytes(contents.clone()),
+        })
+        .await
+        .unwrap();
+    put_bytes.assert_async().await;
+    drop(put_bytes);
+
+    // 2. Upload from file path with zstd compression enabled (streamed unsigned payload).
+    let file_contents: Vec<u8> = b"streamed rust rlib artifact bytes\n".repeat(256);
+    let file_digest = CacheDigest::blake3(&file_contents);
+    let file_dir = tempfile::tempdir().unwrap();
+    let file_path = file_dir.path().join("artifact.rlib");
+    std::fs::write(&file_path, &file_contents).unwrap();
+    let (mut compressed_file, compressed_len, verified) =
+        compress_zstd_file(&file_path, &file_digest, 1)
+            .await
+            .unwrap();
+    assert!(verified);
+    let mut expected_file_compressed = Vec::new();
+    std::io::Seek::seek(&mut compressed_file, std::io::SeekFrom::Start(0)).unwrap();
+    std::io::Read::read_to_end(&mut compressed_file, &mut expected_file_compressed).unwrap();
+    assert_eq!(expected_file_compressed.len() as u64, compressed_len);
+    assert!(expected_file_compressed.len() < file_contents.len() / 2);
+    assert_eq!(
+        zstd::decode_all(expected_file_compressed.as_slice()).unwrap(),
+        file_contents
+    );
+    let put_file = server
+        .mock("PUT", blob_path(&file_digest).as_str())
+        .match_header("content-encoding", "zstd")
+        .match_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+        .match_header(
+            "content-length",
+            mockito::Matcher::Exact(expected_file_compressed.len().to_string()),
+        )
+        .match_body(expected_file_compressed.clone())
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+
+    store
+        .put_blob(&BlobUpload {
+            digest: file_digest.clone(),
+            source: BlobSource::Path(file_path),
+        })
+        .await
+        .unwrap();
+    put_file.assert_async().await;
+
+    // 3. Download via get_blob and get_blob_file with Content-Encoding: zstd (case-insensitive).
+    let get_bytes = server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_header("content-encoding", "ZSTD")
+        .with_body(expected_compressed.clone())
+        .expect(1)
+        .create_async()
+        .await;
+    let downloaded = store
+        .get_blob(&digest, "application/octet-stream")
+        .await
+        .unwrap();
+    assert_eq!(downloaded, contents);
+    get_bytes.assert_async().await;
+
+    let get_file = server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_header("content-encoding", "zstd")
+        .with_body(expected_compressed)
+        .expect(1)
+        .create_async()
+        .await;
+    let staging = tempfile::tempdir().unwrap();
+    let downloaded_file = store.get_blob_file(&digest, staging.path()).await.unwrap();
+    assert_eq!(std::fs::read(downloaded_file.path()).unwrap(), contents);
+    get_file.assert_async().await;
+}
+
+#[tokio::test]
+async fn zstd_and_uncompressed_clients_are_mutually_backward_compatible() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"shared build artifact across mixed clients\n".repeat(64);
+    let digest = CacheDigest::blake3(&contents);
+    let compressed = zstd::encode_all(contents.as_slice(), 3).unwrap();
+
+    // A client with zstd enabled reads an uncompressed blob (no Content-Encoding).
+    let raw_get = server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_body(contents.clone())
+        .expect(2)
+        .create_async()
+        .await;
+    let zstd_client = zstd_store(&server, 3);
+    assert_eq!(
+        zstd_client
+            .get_blob(&digest, "application/octet-stream")
+            .await
+            .unwrap(),
+        contents
+    );
+    let staging = tempfile::tempdir().unwrap();
+    let file = zstd_client
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(file.path()).unwrap(), contents);
+    raw_get.assert_async().await;
+
+    // A client with compression=none reads a zstd-compressed blob (Content-Encoding: zstd).
+    let zstd_get = server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_header("content-encoding", "zstd")
+        .with_body(compressed)
+        .expect(2)
+        .create_async()
+        .await;
+    let plain_client = test_store(&server);
+    assert_eq!(
+        plain_client
+            .get_blob(&digest, "application/octet-stream")
+            .await
+            .unwrap(),
+        contents
+    );
+    let file = plain_client
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(file.path()).unwrap(), contents);
+    zstd_get.assert_async().await;
+}
+
+#[tokio::test]
+async fn zstd_bomb_expanding_past_digest_size_is_rejected() {
+    let mut server = mockito::Server::new_async().await;
+    let expected = b"tiny blob";
+    let digest = CacheDigest::blake3(expected);
+    // Compress 256 KiB of zeroes into a few dozen bytes; claims to be `digest` (9 bytes).
+    let bomb = zstd::encode_all(vec![0u8; 256 * 1024].as_slice(), 1).unwrap();
+    assert!(bomb.len() < 1024);
+
+    let mock = server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_header("content-encoding", "zstd")
+        .with_body(bomb)
+        .expect(2)
+        .create_async()
+        .await;
+
+    let store = test_store(&server);
+    let bytes_err = store
+        .get_blob(&digest, "application/octet-stream")
+        .await
+        .unwrap_err();
+    assert!(
+        bytes_err
+            .to_string()
+            .contains("exceeded the size of its digest"),
+        "{bytes_err:#}"
+    );
+
+    let staging = tempfile::tempdir().unwrap();
+    let file_err = store
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap_err();
+    assert!(
+        file_err
+            .to_string()
+            .contains("exceeded the size of its digest"),
+        "{file_err:#}"
+    );
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn zstd_renewal_overwrite_keeps_content_encoding_and_compressed_body() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"old blob needing lifecycle renewal\n".repeat(64);
+    let digest = CacheDigest::blake3(&contents);
+    let compressed = compress_zstd_bytes(&contents, 1).await.unwrap();
+    assert_eq!(zstd::decode_all(compressed.as_slice()).unwrap(), contents);
+
+    let create = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", "*")
+        .match_header("content-encoding", "zstd")
+        .match_body(compressed.clone())
+        .with_status(412)
+        .with_body(s3_error_body("PreconditionFailed"))
+        .expect(1)
+        .create_async()
+        .await;
+    let head = server
+        .mock("HEAD", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_header("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT")
+        .with_header("date", "Tue, 02 Jan 2024 00:00:00 GMT")
+        .expect(1)
+        .create_async()
+        .await;
+    let overwrite = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .match_header("content-encoding", "zstd")
+        .match_header(
+            "content-length",
+            mockito::Matcher::Exact(compressed.len().to_string()),
+        )
+        .match_body(compressed)
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+
+    zstd_store(&server, 1)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Bytes(contents),
+        })
+        .await
+        .unwrap();
+
+    create.assert_async().await;
+    head.assert_async().await;
+    overwrite.assert_async().await;
+}
+
+#[tokio::test]
+async fn zstd_damaged_local_file_never_overwrites_a_stored_blob_on_renewal() {
+    let mut server = mockito::Server::new_async().await;
+    let original = b"original healthy artifact bytes\n".repeat(64);
+    let (digest, _create, _head) = held_blob(&mut server, &original, BLOB_RENEWAL_AGE * 2).await;
+    let overwrite = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .expect(0)
+        .create_async()
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("damaged.rlib");
+    std::fs::write(&path, b"corrupted local artifact bytes\n".repeat(64)).unwrap();
+
+    zstd_store(&server, 1)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Path(path),
+        })
+        .await
+        .unwrap();
+
+    overwrite.assert_async().await;
+}
+
+#[tokio::test]
+async fn zstd_staging_file_is_anonymous_and_invisible_to_directory_walks() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("artifact.rlib");
+    let contents = b"private staging check\n".repeat(32);
+    let digest = CacheDigest::blake3(&contents);
+    std::fs::write(&source_path, &contents).unwrap();
+
+    let (staged, length, verified) = compress_zstd_file(&source_path, &digest, 1).await.unwrap();
+    assert!(verified);
+    assert!(length > 0);
+    // No staging entry may appear in the source directory while the file is
+    // open, so concurrent CAS garbage collection can never walk or delete it.
+    let entries: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("artifact.rlib")]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let staged_meta = staged.metadata().unwrap();
+        let source_meta = std::fs::metadata(&source_path).unwrap();
+        assert_eq!(
+            staged_meta.permissions().mode() & 0o777,
+            0o600,
+            "staging file must be private (0600)"
+        );
+        assert_eq!(staged_meta.nlink(), 0, "staging file must be unlinked");
+        assert_eq!(
+            staged_meta.dev(),
+            source_meta.dev(),
+            "staging file must live on the source filesystem"
+        );
+    }
+    drop(staged);
+}
+
+#[tokio::test]
+async fn zstd_file_upload_rewinds_and_sends_full_body_on_retry() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"retried zstd file upload payload\n".repeat(128);
+    let digest = CacheDigest::blake3(&contents);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("artifact.rlib");
+    std::fs::write(&path, &contents).unwrap();
+
+    let (mut staged, compressed_len, verified) =
+        compress_zstd_file(&path, &digest, 1).await.unwrap();
+    assert!(verified);
+    let mut expected_compressed = Vec::new();
+    std::io::Seek::seek(&mut staged, std::io::SeekFrom::Start(0)).unwrap();
+    std::io::Read::read_to_end(&mut staged, &mut expected_compressed).unwrap();
+    assert_eq!(expected_compressed.len() as u64, compressed_len);
+
+    let first_attempt = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("content-encoding", "zstd")
+        .match_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+        .match_header(
+            "content-length",
+            mockito::Matcher::Exact(expected_compressed.len().to_string()),
+        )
+        .match_body(expected_compressed.clone())
+        .with_status(503)
+        .with_body(s3_error_body("ServiceUnavailable"))
+        .expect(1)
+        .create_async()
+        .await;
+    let retry_attempt = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("content-encoding", "zstd")
+        .match_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+        .match_header(
+            "content-length",
+            mockito::Matcher::Exact(expected_compressed.len().to_string()),
+        )
+        .match_body(expected_compressed)
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let store = S3RemoteCache::new(S3RemoteCacheConfig {
+        compression: S3Compression::Zstd,
+        compression_level: 1,
+        retries: 1,
+        ..config(&server)
+    })
+    .unwrap();
+    store
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Path(path),
+        })
+        .await
+        .unwrap();
+
+    first_attempt.assert_async().await;
+    retry_attempt.assert_async().await;
+}
+
+#[tokio::test]
+async fn zstd_stream_padded_with_excessive_skippable_frames_is_rejected() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"tiny blob";
+    let digest = CacheDigest::blake3(contents);
+
+    // Build a valid zstd stream whose decompressed output is only 9 bytes
+    // (never exceeding `digest.size`), preceded by a 128 KiB zstd skippable
+    // frame so total compressed wire bytes exceed `max_compressed_bytes(9)`.
+    let padding_len: u32 = 128 * 1024;
+    let mut padded = Vec::with_capacity(8 + padding_len as usize + 64);
+    padded.extend_from_slice(&0x184D_2A50u32.to_le_bytes()); // zstd skippable frame magic
+    padded.extend_from_slice(&padding_len.to_le_bytes());
+    padded.resize(8 + padding_len as usize, 0);
+    padded.extend_from_slice(&zstd::encode_all(contents.as_slice(), 1).unwrap());
+    assert!(padded.len() as u64 > max_compressed_bytes(digest.size));
+
+    let mock = server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_header("content-encoding", "zstd")
+        .with_body(padded)
+        .expect(2)
+        .create_async()
+        .await;
+
+    let store = test_store(&server);
+    let bytes_err = store
+        .get_blob(&digest, "application/octet-stream")
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{bytes_err:#}").contains("compressed input limit"),
+        "{bytes_err:#}"
+    );
+
+    let staging = tempfile::tempdir().unwrap();
+    let file_err = store
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{file_err:#}").contains("compressed input limit"),
+        "{file_err:#}"
+    );
+    mock.assert_async().await;
 }
