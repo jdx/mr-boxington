@@ -23,25 +23,32 @@ pub(crate) fn filter_paths(
         }
     }
     let remaining: Vec<_> = paths.collect();
-    if remaining.len() < 8 {
+    if remaining.len() < 2 {
         kept.extend(remaining.into_iter().filter(|path| keep(path)));
         return kept;
     }
-    let mut decisions = vec![None; remaining.len()];
+    // Slow mounts often appear together. Claim one path at a time so one
+    // worker doesn't serialize a whole run of mounted directories.
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let decisions: Vec<_> = remaining.iter().map(|_| AtomicBool::new(false)).collect();
+    let probe = || {
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(path) = remaining.get(index) else {
+                break;
+            };
+            decisions[index].store(keep(path), Ordering::Relaxed);
+        }
+    };
     std::thread::scope(|scope| {
-        let size = remaining.len().div_ceil(4);
-        let mut workers = Vec::with_capacity(4);
-        for (chunk, results) in remaining.chunks(size).zip(decisions.chunks_mut(size)) {
-            let keep = &keep;
-            // A refused thread leaves the chunk for the caller.
-            if let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, move || {
-                for (path, result) in chunk.iter().zip(results) {
-                    *result = Some(keep(path));
-                }
-            }) {
+        let mut workers = Vec::with_capacity(3);
+        for _ in 1..remaining.len().min(4) {
+            if let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, probe) {
                 workers.push(worker);
             }
         }
+        probe();
         // The shim mutates PATH next. Explicit joins wait for TLS destructors.
         for worker in workers {
             worker.join().expect("PATH probe panicked");
@@ -51,7 +58,7 @@ pub(crate) fn filter_paths(
         remaining
             .into_iter()
             .zip(decisions)
-            .filter_map(|(path, result)| result.unwrap_or_else(|| keep(&path)).then_some(path)),
+            .filter_map(|(path, result)| result.into_inner().then_some(path)),
     );
     kept
 }
@@ -892,6 +899,26 @@ pub fn random_string(length: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slow_path_scan_probes_each_remaining_entry_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for count in [1, 2, 3, 5, 6, 37] {
+            let calls: Vec<_> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+            let paths = (0..count).map(|i| PathBuf::from(i.to_string()));
+            let kept = filter_paths(paths.clone(), |path| {
+                let index = path.to_str().unwrap().parse::<usize>().unwrap();
+                calls[index].fetch_add(1, Ordering::Relaxed);
+                if index == 0 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                true
+            });
+            assert_eq!(kept, paths.collect::<Vec<_>>());
+            assert!(calls.into_iter().all(|n| n.into_inner() == 1));
+        }
+    }
+
     #[test]
     fn slow_path_probes_preserve_order_and_duplicate_entries() {
         let paths = (0..37).map(|i| std::path::PathBuf::from((i % 5).to_string()));
