@@ -900,3 +900,83 @@ fn a_linker_is_bare_only_without_a_directory() {
     assert!(is_bare_name(Path::new("rust-lld")));
     assert!(!is_bare_name(Path::new("tools/rust-lld.exe")));
 }
+
+/// Visual-Studio-free Windows hosts linking via `lld-link`/`rust-lld` + `xwin`
+/// lack `cl.exe` and VS SDK variables while still pinning the hashed CRT and
+/// Windows SDK import libraries.
+#[test]
+fn lld_link_without_visual_studio_falls_back_to_crt_digests() {
+    let (driver, sdk) = resolve_windows_driver_and_sdk(
+        true,
+        "LLD 20.1.0",
+        || Err(eyre::eyre!("cl.exe not found")),
+        || Err(eyre::eyre!("SDK vars unset")),
+    )
+    .expect("lld-link without Visual Studio should still produce a linker identity");
+    assert_eq!(driver, "LLD 20.1.0");
+    assert_eq!(sdk, "crt-digests");
+}
+
+#[test]
+fn msvc_link_exe_still_requires_cl_and_sdk_identity() {
+    let missing_cl = resolve_windows_driver_and_sdk(
+        false,
+        "Microsoft (R) Incremental Linker",
+        || Err(eyre::eyre!("cl.exe not found")),
+        || Ok("VCToolsVersion=14.39; WindowsSDKVersion=10.0".into()),
+    );
+    assert!(
+        missing_cl.is_err(),
+        "link.exe must still fail when cl.exe is absent"
+    );
+
+    let missing_sdk = resolve_windows_driver_and_sdk(
+        false,
+        "Microsoft (R) Incremental Linker",
+        || Ok("Microsoft (R) C/C++ Optimizing Compiler".into()),
+        || Err(eyre::eyre!("SDK vars unset")),
+    );
+    assert!(
+        missing_sdk.is_err(),
+        "link.exe must still fail when SDK identity is absent"
+    );
+}
+
+/// When a core Windows SDK import library (`kernel32.lib`) is present in the
+/// search directories, its content digest joins the Windows library identity
+/// (matched case-insensitively so `Kernel32.Lib` from the Windows SDK is also
+/// hashed), ensuring SDK-only updates invalidate the cache key even without
+/// Visual Studio environment variables.
+#[test]
+fn windows_crt_objects_hashes_kernel32_when_present() {
+    let crt_dir = tempfile::tempdir().unwrap();
+    let um_dir = tempfile::tempdir().unwrap();
+    std::fs::write(crt_dir.path().join("vcruntime.lib"), b"vc runtime").unwrap();
+    std::fs::write(crt_dir.path().join("ucrt.lib"), b"universal crt").unwrap();
+    let kernel32 = um_dir.path().join("Kernel32.Lib");
+    std::fs::write(&kernel32, b"windows sdk v1").unwrap();
+
+    let dirs = vec![crt_dir.path().to_path_buf(), um_dir.path().to_path_buf()];
+    let v1 = windows_crt_objects_in(&dirs).unwrap();
+    assert!(v1.contains_key("kernel32.lib"));
+    assert_eq!(v1.len(), 3);
+
+    std::fs::write(&kernel32, b"windows sdk v2").unwrap();
+    let v2 = windows_crt_objects_in(&dirs).unwrap();
+    assert_ne!(
+        v1.get("kernel32.lib"),
+        v2.get("kernel32.lib"),
+        "changing kernel32.lib must change the Windows identity digest"
+    );
+    assert_ne!(v1, v2);
+}
+
+#[test]
+fn windows_crt_objects_still_fails_when_crt_libs_are_missing() {
+    let um_dir = tempfile::tempdir().unwrap();
+    std::fs::write(um_dir.path().join("kernel32.lib"), b"windows sdk").unwrap();
+    assert!(
+        windows_crt_objects_in(&[um_dir.path().to_path_buf()]).is_err(),
+        "kernel32.lib alone must not satisfy the required vcruntime/ucrt check"
+    );
+}

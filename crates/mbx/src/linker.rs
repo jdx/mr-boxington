@@ -599,6 +599,33 @@ fn bundled_rust_lld(
     Ok(in_sysroot(Path::new(&default)))
 }
 
+/// Resolve the compiler banner and SDK identity for a Windows link.
+///
+/// MSVC `link.exe` always requires both `cl.exe` and a Visual Studio / Windows
+/// SDK version identity. When linking with `lld-link` or `rust-lld` on a
+/// Visual-Studio-free host (such as an `xwin` sysroot passed through `LIB`),
+/// `cl.exe` and the VS SDK variables are absent while the linker version and
+/// the hashed CRT/UCRT and Windows SDK import libraries from
+/// `windows_crt_objects()` pin the link ABI.
+fn resolve_windows_driver_and_sdk(
+    is_lld: bool,
+    linker_version: &str,
+    probe_cl: impl FnOnce() -> Result<String>,
+    probe_sdk: impl FnOnce() -> Result<String>,
+) -> Result<(String, String)> {
+    let driver_version = match probe_cl() {
+        Ok(version) => version,
+        Err(_) if is_lld => linker_version.to_owned(),
+        Err(error) => return Err(error),
+    };
+    let sdk = match probe_sdk() {
+        Ok(sdk) => sdk,
+        Err(_) if is_lld => "crt-digests".to_owned(),
+        Err(error) => return Err(error),
+    };
+    Ok((driver_version, sdk))
+}
+
 /// Bind a Windows link to the MSVC/LLVM linker, toolset, SDK, and CRT import
 /// libraries selected by the developer environment.
 fn probe_windows(linker: &Path) -> Result<LinkerIdentity> {
@@ -644,17 +671,23 @@ fn probe_windows(linker: &Path) -> Result<LinkerIdentity> {
             .wrap_err_with(|| format!("failed to hash the linker {}", linker.display()))?;
         linker_version = format!("{linker_version}; content={digest:?}");
     }
-    let cl =
-        msvc_tool("cl.exe").wrap_err("failed to find `cl.exe` for the MSVC toolchain identity")?;
-    let compiler_version = run_allowing_status(&cl, &["/Bv"])?;
     let crt_objects = windows_crt_objects()?;
-    let sdk = windows_sdk_identity()?;
+    let (driver_version, sdk) = resolve_windows_driver_and_sdk(
+        is_lld,
+        &linker_version,
+        || {
+            let cl = msvc_tool("cl.exe")
+                .wrap_err("failed to find `cl.exe` for the MSVC toolchain identity")?;
+            run_allowing_status(&cl, &["/Bv"])
+        },
+        windows_sdk_identity,
+    )?;
     Ok(LinkerIdentity {
         driver: linker
             .to_str()
             .ok_or_else(|| eyre::eyre!("the linker path is not valid UTF-8"))?
             .to_owned(),
-        driver_version: compiler_version,
+        driver_version,
         linker_version,
         crt_objects,
         sdk: Some(sdk),
@@ -896,7 +929,8 @@ fn windows_crt_objects() -> Result<BTreeMap<String, CacheDigest>> {
         directories.push(tools.join("lib").join(&arch));
     }
     if let Some((sdk, version)) = windows_sdk_root_and_version() {
-        directories.push(sdk.join("Lib").join(version).join("ucrt").join(&arch));
+        directories.push(sdk.join("Lib").join(&version).join("ucrt").join(&arch));
+        directories.push(sdk.join("Lib").join(version).join("um").join(&arch));
     }
     windows_crt_objects_in(&directories)
 }
@@ -927,6 +961,35 @@ fn windows_sdk_root_and_version() -> Option<(PathBuf, String)> {
     Some((root, version))
 }
 
+fn find_windows_lib(directories: &[PathBuf], name: &str) -> Option<PathBuf> {
+    for dir in directories {
+        let exact = dir.join(name);
+        if exact.is_file() {
+            return Some(exact);
+        }
+        // Windows SDK import libraries (such as `Kernel32.Lib`) may differ in
+        // casing from lowercase probe names on case-sensitive filesystems.
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut matches = entries
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|entry_name| entry_name.eq_ignore_ascii_case(name))
+                })
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file())
+                .collect::<Vec<_>>();
+            matches.sort();
+            if let Some(found) = matches.into_iter().next() {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 fn windows_crt_objects_in(directories: &[PathBuf]) -> Result<BTreeMap<String, CacheDigest>> {
     let names = [
         "libcmt.lib",
@@ -937,16 +1000,13 @@ fn windows_crt_objects_in(directories: &[PathBuf]) -> Result<BTreeMap<String, Ca
         "vcruntimed.lib",
         "ucrt.lib",
         "ucrtd.lib",
+        "kernel32.lib",
     ];
     let mut resolved = BTreeMap::<String, CacheDigest>::new();
     for name in names {
-        if let Some(path) = directories
-            .iter()
-            .map(|dir| dir.join(name))
-            .find(|path| path.is_file())
-        {
+        if let Some(path) = find_windows_lib(directories, name) {
             let digest = CacheDigest::blake3_file(&path)
-                .wrap_err_with(|| format!("failed to hash CRT library {}", path.display()))?;
+                .wrap_err_with(|| format!("failed to hash Windows library {}", path.display()))?;
             resolved.insert(name.into(), digest);
         }
     }
