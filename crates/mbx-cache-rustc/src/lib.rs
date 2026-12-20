@@ -3277,26 +3277,16 @@ impl<'a> ActionBuilder<'a> {
             let keyed = inputs
                 .get(&self.normalize_input_path(path)?)
                 .ok_or_else(|| BypassReason::MissingRequiredInput(path.display().to_string()))?;
-            // Read at most the bound plus one byte, so a file that grew after
-            // it was modeled cannot make the read allocate without limit. The
-            // parse accepted only a file within the bound, so one past it has
-            // changed since.
-            let mut bytes = Vec::new();
-            std::fs::File::open(self.context.working_dir.join(path))
-                .and_then(|file| {
-                    std::io::Read::read_to_end(
-                        &mut std::io::Read::take(file, MAX_RESOURCE_BYTES + 1),
-                        &mut bytes,
-                    )
-                })
-                .map_err(|_| unmodeled())?;
-            if bytes.len() as u64 > MAX_RESOURCE_BYTES {
+            // Hash the file as a stream, so the check allocates nothing
+            // however large the file is or has become.
+            let file = self.context.working_dir.join(path);
+            let digest = CacheDigest::blake3_file(&file).map_err(|_| unmodeled())?;
+            if digest != *keyed {
                 return Err(BypassReason::InputChanged(path.clone()));
             }
-            if CacheDigest::blake3(&bytes) != *keyed {
-                return Err(BypassReason::InputChanged(path.clone()));
-            }
-            if !bytes.starts_with(&EMPTY_RESOURCE_ENTRY) {
+            // The file is what was hashed. It stays out of the cache, and the
+            // result is kept, unless it is still a resource within the bound.
+            if !is_compiled_resource(&file) {
                 return Err(unmodeled());
             }
         }
