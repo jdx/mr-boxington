@@ -9,7 +9,7 @@
 //! `windows-gnu` build.
 
 use super::cargo::invocation_dir;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -39,13 +39,9 @@ pub(crate) fn host_triple(
     arguments: &[String],
     environment: &BTreeMap<String, String>,
 ) -> Option<String> {
-    let env = |name: &str| {
-        environment
-            .get(name)
-            .map(OsString::from)
-            .or_else(|| std::env::var_os(name))
-            .filter(|value| !value.is_empty())
-    };
+    let expanded = expand_aliases(working_dir, arguments, environment)?;
+    let arguments = expanded.as_slice();
+    let env = |name: &str| lookup_env(environment, name);
     let program = match env("RUSTC") {
         Some(program) => program,
         None => match configured_rustc(working_dir, arguments, environment) {
@@ -115,11 +111,15 @@ fn run_version_query(
             Err(_) => return None,
         }
     };
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut stdout, &mut bytes).ok()?;
-        String::from_utf8(bytes).ok()
+        let output =
+            std::io::Read::read_to_end(&mut std::io::Read::take(stdout, 64 * 1024), &mut bytes)
+                .ok()
+                .and_then(|_| String::from_utf8(bytes).ok());
+        let _ = sender.send(output);
     });
     loop {
         match child.try_wait() {
@@ -127,7 +127,7 @@ fn run_version_query(
                 if !status.success() {
                     return None;
                 }
-                return reader.join().ok().flatten();
+                break;
             }
             Ok(None) if !cancelled() && Instant::now() < deadline => {
                 std::thread::sleep(VERSION_QUERY_POLL);
@@ -137,6 +137,19 @@ fn run_version_query(
                 let _ = child.wait();
                 return None;
             }
+        }
+    }
+    // A wrapper can exit while a descendant keeps stdout open; keep enforcing
+    // both cancellation and the deadline until the reader delivers EOF.
+    loop {
+        if cancelled() {
+            return None;
+        }
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        match receiver.recv_timeout(remaining.min(VERSION_QUERY_POLL)) {
+            Ok(output) => return output,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
         }
     }
 }
@@ -157,11 +170,139 @@ fn host_from_version_output(output: &str) -> Option<String> {
         .map(|host| host.trim().to_owned())
 }
 
+fn lookup_env(environment: &BTreeMap<String, String>, name: &str) -> Option<OsString> {
+    environment
+        .iter()
+        .find(|(key, _)| {
+            if cfg!(windows) {
+                key.eq_ignore_ascii_case(name)
+            } else {
+                key.as_str() == name
+            }
+        })
+        .map(|(_, value)| OsString::from(value))
+        .or_else(|| std::env::var_os(name))
+        .filter(|value| !value.is_empty())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Alias {
+    String(String),
+    Array(Vec<String>),
+}
+
+impl Alias {
+    fn words(self) -> Vec<String> {
+        match self {
+            Self::String(value) => value.split_whitespace().map(str::to_owned).collect(),
+            Self::Array(value) => value,
+        }
+    }
+}
+
+fn default_alias(command: &str) -> Option<&'static str> {
+    match command {
+        "b" => Some("build"),
+        "c" => Some("check"),
+        "d" => Some("doc"),
+        "r" => Some("run"),
+        "t" => Some("test"),
+        "rm" => Some("remove"),
+        _ => None,
+    }
+}
+
+/// Expand Cargo aliases so compiler options inside an alias (`--config
+/// build.rustc=...`, `-C <dir>`, `install --path ...`) are visible before
+/// deciding which `rustc` Cargo will invoke. Returns `None` when a non-builtin
+/// command's alias definition cannot be safely resolved.
+fn expand_aliases(
+    working_dir: &Path,
+    arguments: &[String],
+    environment: &BTreeMap<String, String>,
+) -> Option<Vec<String>> {
+    let mut current = arguments.to_vec();
+    let mut expanded = BTreeSet::new();
+    loop {
+        let (index, command) = super::launch::cargo_subcommand_at(&current)?;
+        let command = command.to_owned();
+        if mbx_cache_cargo::is_builtin_command(&command) || command == "clippy" {
+            return Some(current);
+        }
+        // An inline `--config` file, `include`, or `[alias]` override before
+        // expansion could define or redefine the typed command.
+        let mut remaining = current[..index].iter();
+        while let Some(argument) = remaining.next() {
+            let value = match argument.strip_prefix("--config=") {
+                Some(value) => value,
+                None if argument == "--config" => remaining.next()?,
+                None => continue,
+            };
+            if !value.contains('=') {
+                return None;
+            }
+            let table: toml::Table = value.parse().ok()?;
+            if table.contains_key("include") || table.contains_key("alias") {
+                return None;
+            }
+        }
+        let directory = invocation_dir(working_dir, &current[..index]);
+        let home = super::launch::cargo_home_for(&directory, environment);
+        if config_files_include_others(&directory, home.as_deref()) {
+            return None;
+        }
+        let config = super::launch::load_de_config_for(&directory, environment).ok()?;
+        let mut configured: BTreeMap<String, Alias> =
+            serde_json::from_value(serde_json::to_value(config.alias).ok()?).ok()?;
+        let env_key = format!("CARGO_ALIAS_{}", command.replace('-', "_").to_uppercase());
+        let env_value = lookup_env(environment, &env_key).map(|v| v.into_string().ok());
+        let env_value = match env_value {
+            Some(Some(text)) => Some(text),
+            Some(None) => return None,
+            None => None,
+        };
+        let alias = match (configured.remove(&command), env_value) {
+            (Some(Alias::Array(mut words)), Some(extra)) => {
+                words.extend(extra.split_whitespace().map(str::to_owned));
+                Some(Alias::Array(words))
+            }
+            (_, Some(extra)) => Some(Alias::String(extra)),
+            (Some(alias), None) => Some(alias),
+            (None, None) => default_alias(&command).map(|target| Alias::String(target.to_owned())),
+        };
+        let Some(alias) = alias else {
+            if expanded.contains(&command) {
+                return None;
+            }
+            // External subcommand (`cargo nextest`, etc.): trailing flags belong
+            // to that subcommand rather than Cargo.
+            current.truncate(index + 1);
+            return Some(current);
+        };
+        if expanded.len() == 32 || !expanded.insert(command) {
+            return None;
+        }
+        let words = alias.words();
+        if words.is_empty() {
+            return None;
+        }
+        if words.iter().any(|word| word == "--") && !current.iter().any(|word| word == "--") {
+            return None;
+        }
+        current.splice(index..index + 1, words);
+    }
+}
+
 fn configured_rustc(
     working_dir: &Path,
     arguments: &[String],
     environment: &BTreeMap<String, String>,
 ) -> Configured {
+    let Some(expanded) = expand_aliases(working_dir, arguments, environment) else {
+        return Configured::Unresolvable;
+    };
+    let arguments = expanded.as_slice();
     let mut configured = None;
     let mut remaining = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(argument) = remaining.next() {
@@ -471,6 +612,69 @@ mod tests {
         cancelled.args(["-c", "sleep 60"]);
         assert_eq!(
             run_version_query(&mut cancelled, Duration::from_secs(5), || true),
+            None
+        );
+
+        // Wrapper exits 0 while a descendant retains stdout past the deadline.
+        let mut lingering_stdout = Command::new("sh");
+        lingering_stdout.args([
+            "-c",
+            "echo 'host: x86_64-pc-windows-msvc'; sleep 2 & exit 0",
+        ]);
+        let started = Instant::now();
+        assert_eq!(
+            run_version_query(&mut lingering_stdout, Duration::from_millis(50), || false),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn aliases_are_expanded_before_resolving_the_compiler() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join(".cargo")).unwrap();
+        std::fs::write(
+            directory.path().join(".cargo/config.toml"),
+            "[alias]\n\
+             gnu-build = [\"build\", \"--config\", \"build.rustc='/opt/gnu-rustc'\"]\n\
+             install-pkg = \"install --path pkg\"\n",
+        )
+        .unwrap();
+        let pkg = directory.path().join("pkg");
+        std::fs::create_dir_all(pkg.join(".cargo")).unwrap();
+        std::fs::write(
+            pkg.join(".cargo/config.toml"),
+            "[build]\nrustc = \"/opt/pkg-rustc\"\n",
+        )
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let environment =
+            BTreeMap::from([("CARGO_HOME".to_string(), home.path().display().to_string())]);
+
+        assert_eq!(
+            configured_rustc(directory.path(), &arguments(&["gnu-build"]), &environment),
+            Configured::Program("/opt/gnu-rustc".into())
+        );
+
+        let Configured::Program(program) =
+            configured_rustc(directory.path(), &arguments(&["install-pkg"]), &environment)
+        else {
+            panic!("alias expanding to `install --path pkg` should read pkg's config");
+        };
+        assert!(
+            Path::new(&program).ends_with("opt/pkg-rustc"),
+            "{program:?}"
+        );
+
+        // Unresolvable alias configuration (`include`) declines rather than
+        // falling back to the default `rustc`.
+        std::fs::write(
+            directory.path().join(".cargo/config.toml"),
+            "include = \"other.toml\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            host_triple(directory.path(), &arguments(&["gnu-build"]), &environment),
             None
         );
     }

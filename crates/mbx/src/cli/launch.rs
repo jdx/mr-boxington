@@ -215,6 +215,19 @@ pub(super) fn load_invocation_config(
     ))
 }
 
+/// Load unresolved Cargo configuration for `cwd` (preserving raw `[alias]`
+/// string vs. array forms) using the invocation's environment and Cargo home.
+pub(super) fn load_de_config_for(
+    cwd: &Path,
+    environment: &BTreeMap<String, String>,
+) -> Result<cargo_config2::de::Config> {
+    let environment = effective_environment(environment);
+    let cargo_home = cargo_home(cwd, &environment);
+    Ok(cargo_config2::de::Config::load_with_options(
+        cwd, cargo_home,
+    )?)
+}
+
 #[derive(Default)]
 pub(super) struct ConfiguredWrappers {
     pub rustc: Option<String>,

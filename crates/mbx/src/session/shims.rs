@@ -652,15 +652,11 @@ fn install_pinned_shim_with(
         Ok(()) => Ok(()),
         Err(rename_error) => {
             let _ = std::fs::remove_file(&staging);
-            // Another session may have published a complete shim, or an older
-            // complete shim in the shared `mbx exec` directory may be locked
-            // while running.
-            if std::fs::metadata(destination).is_ok_and(|existing| {
-                existing.is_file()
-                    && (existing.len() == expected_len
-                        || rename_error.kind() == std::io::ErrorKind::PermissionDenied
-                            && existing.len() > 0)
-            }) {
+            // Another session of this binary may have published a complete shim
+            // (and even started executing it) while we were staging ours.
+            if std::fs::metadata(destination)
+                .is_ok_and(|existing| existing.is_file() && existing.len() == expected_len)
+            {
                 return Ok(());
             }
             Err(rename_error)
