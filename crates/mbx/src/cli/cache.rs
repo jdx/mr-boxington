@@ -23,7 +23,9 @@ pub(super) enum CacheCommands {
     /// Summarize the action store, managed targets, and learned incremental state.
     ///
     /// The report also counts generated source trees and ends with the combined
-    /// logical size of all four.
+    /// logical size of all four. On a build server it also shows the inputs
+    /// other machines sent, which `gc.build_server_max_size` budgets apart
+    /// from that total.
     Stats(JsonArgs),
     /// Show cache use attributed to recorded workspaces.
     Projects,
@@ -326,6 +328,15 @@ pub(super) fn cache_stats(config: &Config, json: bool) -> Result<()> {
             generated_root.display()
         )
     })?;
+    // Absent on a machine that has never served; zero is then the truth.
+    let build_server_state = crate::build_server::inputs::state_dir(&config.cache_dir);
+    let build_server =
+        crate::build_server::inputs::stats(&build_server_state).ok_or_else(|| {
+            eyre::eyre!(
+                "build-server inputs under {} could not be listed",
+                build_server_state.display()
+            )
+        })?;
     let combined_total_bytes = stats
         .total_bytes()
         .saturating_add(views.bytes)
@@ -355,6 +366,8 @@ pub(super) fn cache_stats(config: &Config, json: bool) -> Result<()> {
             generated_directories: generated.remaining_directories,
             generated_bytes: generated.remaining_bytes,
             combined_total_bytes,
+            build_server_inputs: build_server.remaining_inputs,
+            build_server_input_bytes: build_server.remaining_bytes,
         });
     }
     println!("store: {}", store.display());
@@ -403,6 +416,13 @@ pub(super) fn cache_stats(config: &Config, json: bool) -> Result<()> {
         "combined logical total: {}",
         ByteSize::b(combined_total_bytes).display().iec()
     );
+    if build_server_state.is_dir() {
+        println!(
+            "build-server inputs: {} ({}), outside the combined total",
+            build_server.remaining_inputs,
+            ByteSize::b(build_server.remaining_bytes).display().iec()
+        );
+    }
     Ok(())
 }
 
@@ -438,6 +458,10 @@ pub(super) struct CacheStatsReport {
     generated_directories: u64,
     generated_bytes: u64,
     combined_total_bytes: u64,
+    /// Files other machines sent this one as a build server, kept for later
+    /// compilations. Not part of `combined_total_bytes`.
+    build_server_inputs: u64,
+    build_server_input_bytes: u64,
 }
 
 #[derive(serde::Serialize)]
@@ -450,11 +474,24 @@ pub(super) struct GcReport {
     pub(super) max_total_bytes: Option<u64>,
     pub(super) target_max_bytes: Option<u64>,
     pub(super) incremental_max_bytes: Option<u64>,
+    pub(super) build_server_max_bytes: Option<u64>,
     pub(super) dry_run: bool,
     pub(super) action_store: GcActionStoreReport,
     pub(super) targets: GcTargetReport,
     pub(super) incremental: GcIncrementalReport,
     pub(super) generated: GcGeneratedReport,
+    pub(super) build_server: GcBuildServerReport,
+}
+
+/// Inputs other machines sent this one as a build server, and sandboxes their
+/// compilations left behind. All zero on a machine that has never served.
+#[derive(serde::Serialize)]
+pub(super) struct GcBuildServerReport {
+    pub(super) removed_inputs: u64,
+    pub(super) removed_sandboxes: u64,
+    pub(super) removed_bytes: u64,
+    pub(super) remaining_inputs: u64,
+    pub(super) remaining_bytes: u64,
 }
 
 /// Content-addressed copies of build-script output that compilations read.

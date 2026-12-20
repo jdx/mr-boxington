@@ -118,18 +118,22 @@ impl Check {
 
 /// Run all diagnostics and fail only when mbx cannot operate as configured.
 pub fn run(config: &Config) -> Result<ExitCode> {
-    run_formatted(config, false, None)
+    let budget = crate::config::RetentionSettings::default().build_server_max_bytes;
+    run_formatted(config, budget, false, None)
 }
 
+/// Run every check; `build_server_budget` is `gc.build_server_max_size`.
 pub(crate) fn run_formatted(
     config: &Config,
+    build_server_budget: Option<u64>,
     json: bool,
     toolchain: Option<&str>,
 ) -> Result<ExitCode> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let checks = runtime.block_on(check(config, toolchain));
+    let mut checks = runtime.block_on(check(config, toolchain));
+    checks.extend(build_server_check(&config.cache_dir, build_server_budget));
     render(&checks, json)
 }
 
@@ -171,12 +175,17 @@ fn render(checks: &[Check], json: bool) -> Result<ExitCode> {
 }
 
 pub(crate) fn run_loaded(
-    config: Result<Config>,
+    config: Result<(Config, crate::config::CliSettings)>,
     json: bool,
     toolchain: Option<&str>,
 ) -> Result<ExitCode> {
     match config {
-        Ok(config) => run_formatted(&config, json, toolchain),
+        Ok((config, settings)) => run_formatted(
+            &config,
+            settings.retention.build_server_max_bytes,
+            json,
+            toolchain,
+        ),
         Err(error) => render(&[Check::fail("config", format!("{error:#}"))], json),
     }
 }
@@ -227,6 +236,51 @@ async fn check(config: &Config, toolchain: Option<&str>) -> Vec<Check> {
     checks.push(setup_check());
     checks.extend(remote_checks(config).await);
     checks
+}
+
+/// How much this machine keeps of what other machines sent it as a build
+/// server, against its budget. Nothing on a machine that has never served.
+fn build_server_check(cache_dir: &Path, budget: Option<u64>) -> Option<Check> {
+    let state = crate::build_server::inputs::state_dir(cache_dir);
+    if !state.is_dir() {
+        return None;
+    }
+    let size = |bytes| bytesize::ByteSize::b(bytes).display().iec().to_string();
+    let Some(stats) = crate::build_server::inputs::stats(&state) else {
+        return Some(Check::warn(
+            "build server",
+            format!(
+                "received inputs under {} could not be listed",
+                state.display()
+            ),
+        ));
+    };
+    let held = format!(
+        "{} received inputs ({}) under {}",
+        stats.remaining_inputs,
+        size(stats.remaining_bytes),
+        state.display()
+    );
+    Some(match budget {
+        Some(budget) if stats.remaining_bytes > budget => Check::warn(
+            "build server",
+            format!(
+                "{held}, past the {} `gc.build_server_max_size` budget; the next compilation served here or `mbx gc` collects them",
+                size(budget)
+            ),
+        ),
+        Some(budget) => Check::pass(
+            "build server",
+            format!(
+                "{held}, within the {} `gc.build_server_max_size` budget",
+                size(budget)
+            ),
+        ),
+        None => Check::pass(
+            "build server",
+            format!("{held}, with no size budget (`gc.build_server_max_size`)"),
+        ),
+    })
 }
 
 /// Probe the transport every orchestrated build needs in this environment.

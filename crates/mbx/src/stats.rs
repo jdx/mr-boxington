@@ -132,17 +132,28 @@ pub(crate) struct Cache {
     /// The part of `managed_targets` with no record, which `mbx gc` removes
     /// only under an age or size limit.
     untracked_targets: u64,
+    /// Files other machines sent this one as a build server.
+    build_server_inputs: u64,
+    build_server_input_bytes: u64,
 }
 
-pub(crate) fn collect(store: &Path, target_root: &Path) -> Result<Report> {
+pub(crate) fn collect(store: &Path, target_root: &Path, cache_dir: &Path) -> Result<Report> {
     let tally = savings::read_tally(store);
     // Sizing the target directories and reading the store are independent and
     // both bound by the filesystem, so they overlap.
-    let (stats, targets, sharing) = std::thread::scope(|scope| {
+    let (stats, targets, sharing, build_server) = std::thread::scope(|scope| {
         let targets = scope.spawn(|| target::stats(target_root));
         let sharing = scope.spawn(|| store::live_project_cache_bytes(store));
+        let build_server = scope.spawn(|| {
+            crate::build_server::inputs::stats(&crate::build_server::inputs::state_dir(cache_dir))
+        });
         let stats = store::stats(store);
-        (stats, targets.join(), sharing.join())
+        (
+            stats,
+            targets.join(),
+            sharing.join(),
+            build_server.join().ok().flatten().unwrap_or_default(),
+        )
     });
     let stats = stats?;
     let targets = targets.map_err(|_| eyre::eyre!("sizing target directories panicked"))??;
@@ -159,6 +170,8 @@ pub(crate) fn collect(store: &Path, target_root: &Path) -> Result<Report> {
             managed_targets: targets.views,
             managed_target_bytes: targets.bytes,
             untracked_targets: targets.untracked,
+            build_server_inputs: build_server.remaining_inputs,
+            build_server_input_bytes: build_server.remaining_bytes,
         },
         sharing: SharingEstimate::from_live_projects(&live_cache_bytes, stats.total_bytes()),
     })
@@ -365,6 +378,13 @@ impl Report {
             self.cache.managed_targets,
             size(self.cache.managed_target_bytes)
         ));
+        if self.cache.build_server_inputs > 0 {
+            lines.push(format!(
+                "build-server inputs      {} in {} files",
+                size(self.cache.build_server_input_bytes),
+                self.cache.build_server_inputs
+            ));
+        }
         lines.extend(
             self.sharing
                 .rows()
@@ -530,7 +550,8 @@ mod tests {
         config.scheduler.cpus = 4;
         config.scheduler.reserve_cpus = 0;
         config.scheduler.memory_bytes = Some(4000);
-        let mut report = collect(&config.store_dir(), &config.target.root).unwrap();
+        let mut report =
+            collect(&config.store_dir(), &config.target.root, &config.cache_dir).unwrap();
         report.scheduler = Some(crate::scheduler::scheduler_report(&config));
         let text = report.text(false);
         assert!(
@@ -551,7 +572,7 @@ mod tests {
     fn an_empty_stats_report_is_read_only_and_versioned() {
         let root = tempfile::tempdir().unwrap();
         let store = root.path().join("store");
-        let report = collect(&store, &root.path().join("targets")).unwrap();
+        let report = collect(&store, &root.path().join("targets"), root.path()).unwrap();
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["version"], 1);
         assert!(json.get("scheduler").is_none());

@@ -5,7 +5,7 @@
 
 Summarize the action store, managed targets, and learned incremental state.
 
-The report also counts generated source trees and ends with the combined logical size of all four.
+The report also counts generated source trees and ends with the combined logical size of all four. On a build server it also shows the inputs other machines sent, which `gc.build_server_max_size` budgets apart from that total.
 
 ## Flags
 - **`--json`** — Print a stable machine-readable report.

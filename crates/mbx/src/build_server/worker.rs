@@ -20,20 +20,17 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Where a server keeps received inputs and sandboxes, under the cache
-/// directory.
-const STATE_DIR: &str = "build-server";
 /// How long a successful sandbox probe is trusted.
 const SANDBOX_PROBE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-/// How long a received input may go unused before it is removed.
-const INPUT_RETENTION: Duration = Duration::from_secs(14 * 24 * 60 * 60);
-/// How often one of the server processes looks for inputs to remove.
-const PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-/// A sandbox directory older than this belongs to a process that died.
-const ABANDONED_SANDBOX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// How stale an input's access time may be before a use sets it again.
+/// Eviction goes by it, least recently used first, so it must tell an input
+/// used this hour from one used this morning; setting it on every use would
+/// cost a write per input per compilation.
+const USE_STAMP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How long a client that holds a slot here may send nothing before its
 /// compiler starts. A client that is listing its inputs or sending them
 /// says so every few seconds; one that is silent this long has stopped, and
@@ -43,9 +40,10 @@ const CLIENT_QUIET_FOR: Duration = Duration::from_secs(60);
 /// rest of the server's filesystem is not visible in the sandbox.
 const SYSTEM_DIRECTORIES: [&str; 7] = ["usr", "bin", "sbin", "lib", "lib64", "lib32", "etc"];
 
-/// Serve one compilation on standard input and output.
-pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
-    let state = config.cache_dir.join(STATE_DIR);
+/// Serve one compilation on standard input and output, then keep the inputs
+/// under `input_budget` (`gc.build_server_max_size`).
+pub(crate) fn serve(config: &Config, input_budget: Option<u64>) -> Result<ExitCode> {
+    let state = super::inputs::state_dir(&config.cache_dir);
     // A private handle, so the thread that later watches for the client going
     // away shares no buffer with the reader below.
     let input = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
@@ -154,11 +152,10 @@ pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
             CLIENT_QUIET_FOR.as_secs()
         )
     });
-    match outcome {
+    let code = match outcome {
         Ok(status) => {
             crate::scheduler::record_compiler_memory(&demand, &status);
-            prune(&state);
-            Ok(ExitCode::SUCCESS)
+            ExitCode::SUCCESS
         }
         Err(error) => {
             // Best effort: the usual cause is that the client has gone. One
@@ -169,9 +166,13 @@ pub(crate) fn serve(config: &Config) -> Result<ExitCode> {
             }
             let reason = format!("{error:#}");
             let _ = write_message(&mut writer, &Message::Failed { reason }, &[]);
-            Ok(ExitCode::FAILURE)
+            ExitCode::FAILURE
         }
-    }
+    };
+    // After the client has its answer, and after a failure too: a compilation
+    // that failed may still have received inputs.
+    super::inputs::prune(&state, input_budget);
+    Ok(code)
 }
 
 /// A toolchain on this machine that is the client's compiler.
@@ -407,11 +408,7 @@ impl Job<'_> {
             inner: reader,
             taking: self.taking,
         };
-        let store = InputStore {
-            root: self.state.join("inputs"),
-        };
-
-        let work_root = self.state.join("work");
+        let work_root = super::inputs::work_dir(self.state);
         std::fs::create_dir_all(&work_root)?;
         let work = tempfile::Builder::new()
             .prefix("job-")
@@ -419,6 +416,7 @@ impl Job<'_> {
         // Resolved, so that a path under it that resolves to anything but
         // itself has a link in it the compiler made.
         let work_path = work.path().canonicalize()?;
+        let store = InputStore::new(super::inputs::inputs_dir(self.state), &work_path)?;
         let sandbox = Sandbox {
             roots: &execute.roots,
             work: &work_path,
@@ -446,7 +444,7 @@ impl Job<'_> {
                     file.digest.validate().is_ok() && file.digest.algorithm == "blake3",
                     "an input has a malformed digest"
                 );
-                if asked.insert(&file.digest.hash) && !store.holds(&file.digest) {
+                if asked.insert(&file.digest.hash) && !store.claim(&file.digest) {
                     missing.push(file.digest.clone());
                 }
             }
@@ -566,6 +564,7 @@ impl Job<'_> {
                 },
             ))
         });
+        super::inputs::record_added(self.state, store.added());
         let (status, stdout, finished) = ran?;
         write_message(writer, &Message::Exit(finished), &stdout)?;
         Ok(status)
@@ -903,35 +902,78 @@ impl Sandbox<'_> {
 /// and dependency metadata no cached result refers to, and they are linked
 /// into sandboxes, so they must be on the sandboxes' filesystem and stay
 /// read-only.
+///
+/// A compilation claims every input it uses: it links each one into a
+/// directory of its own, beside its sandbox, before it relies on it, and lays
+/// out the sandbox from those links. Collection can then evict any input at
+/// any time (see [`super::inputs`]): it removes only the store's name, and
+/// the compilation keeps its own until its directory is removed.
 struct InputStore {
     root: PathBuf,
+    /// This compilation's links to what it uses.
+    claimed: PathBuf,
+    /// Bytes this compilation added to the store.
+    added: AtomicU64,
 }
 
 impl InputStore {
+    /// The store at `root`, for the compilation whose work directory is
+    /// `work`.
+    fn new(root: PathBuf, work: &Path) -> Result<Self> {
+        let claimed = work.join("claimed");
+        std::fs::create_dir_all(&claimed)?;
+        Ok(Self {
+            root,
+            claimed,
+            added: AtomicU64::new(0),
+        })
+    }
+
+    fn added(&self) -> u64 {
+        self.added.load(Ordering::Relaxed)
+    }
+
     fn plain_path(&self, digest: &CacheDigest) -> PathBuf {
         self.root
             .join(&digest.hash[..2])
             .join(format!("{}-{}", digest.hash, digest.size))
     }
 
-    /// Whether the input is here. Using it counts as a use, recorded at most
-    /// once a day so that pruning can tell what is no longer needed.
-    fn holds(&self, digest: &CacheDigest) -> bool {
-        let path = self.plain_path(digest);
-        let Ok(metadata) = std::fs::metadata(&path) else {
+    fn claimed_path(&self, digest: &CacheDigest) -> PathBuf {
+        self.claimed
+            .join(format!("{}-{}", digest.hash, digest.size))
+    }
+
+    /// Claim the input if it is here, and say whether it is. Using it counts
+    /// as a use, recorded at most once per [`USE_STAMP_INTERVAL`], which is
+    /// what eviction goes by.
+    fn claim(&self, digest: &CacheDigest) -> bool {
+        let claimed = self.claimed_path(digest);
+        if !link_or_copy(&self.plain_path(digest), &claimed) {
+            return false;
+        }
+        let Ok(metadata) = std::fs::metadata(&claimed) else {
             return false;
         };
         if metadata.len() != digest.size {
+            // Damaged: the client sends it again, and receiving it replaces
+            // the stored file.
+            let _ = std::fs::remove_file(&claimed);
             return false;
         }
         let used = metadata.accessed().ok().and_then(|at| at.elapsed().ok());
-        if used.is_none_or(|age| age > PRUNE_INTERVAL) {
-            touch(&path);
+        if used.is_none_or(|age| age > USE_STAMP_INTERVAL) {
+            touch(&claimed);
         }
         true
     }
 
+    /// Store an input the client sent, and claim it.
     fn receive(&self, digest: &CacheDigest, source: &mut impl Read) -> Result<()> {
+        self.write(digest, source, true)
+    }
+
+    fn write(&self, digest: &CacheDigest, source: &mut impl Read, claim: bool) -> Result<()> {
         let destination = self.plain_path(digest);
         let directory = destination.parent().expect("a stored path has a parent");
         std::fs::create_dir_all(directory)?;
@@ -955,26 +997,48 @@ impl InputStore {
         temporary
             .as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o444))?;
+        // Claimed before it has a name in the store, so no collection can
+        // take it from between the two.
+        if claim {
+            let claimed = self.claimed_path(digest);
+            ensure!(
+                link_or_copy(temporary.path(), &claimed),
+                "a received input could not be kept for its compilation"
+            );
+        }
         temporary.persist(&destination)?;
+        self.added.fetch_add(length, Ordering::Relaxed);
         Ok(())
     }
 
-    /// The stored file to link for an input. An executable input has its own
-    /// copy, because the mode belongs to the file and not to the link.
+    /// The claimed file to link for an input. An executable input has its own
+    /// copy, because the mode belongs to the file and not to the link; the
+    /// store keeps that too, for later compilations.
     fn path_for(&self, digest: &CacheDigest, executable: bool) -> Result<PathBuf> {
-        let plain = self.plain_path(digest);
+        let plain = self.claimed_path(digest);
         if !executable {
             return Ok(plain);
         }
         let path = plain.with_extension("x");
-        if !path.exists() {
-            let directory = path.parent().expect("a stored path has a parent");
-            let temporary = tempfile::NamedTempFile::new_in(directory)?;
-            std::fs::copy(&plain, temporary.path())?;
-            temporary
-                .as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o555))?;
-            temporary.persist(&path)?;
+        if path.exists() {
+            return Ok(path);
+        }
+        let stored = self.plain_path(digest).with_extension("x");
+        if link_or_copy(&stored, &path) {
+            return Ok(path);
+        }
+        let directory = stored.parent().expect("a stored path has a parent");
+        let temporary = tempfile::NamedTempFile::new_in(directory)?;
+        std::fs::copy(&plain, temporary.path())?;
+        temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o555))?;
+        ensure!(
+            link_or_copy(temporary.path(), &path),
+            "an executable input could not be kept for its compilation"
+        );
+        if temporary.persist(&stored).is_ok() {
+            self.added.fetch_add(digest.size, Ordering::Relaxed);
         }
         Ok(path)
     }
@@ -987,9 +1051,22 @@ impl InputStore {
         if destination.exists() {
             return;
         }
-        if let Err(error) = self.receive(digest, file) {
+        if let Err(error) = self.write(digest, file, false) {
             log::debug!("an output was not kept for later compilations: {error:#}");
         }
+    }
+}
+
+/// Give `source` a second name at `destination`, or copy it there where a link
+/// cannot be made. False when `source` is not there.
+fn link_or_copy(source: &Path, destination: &Path) -> bool {
+    match std::fs::hard_link(source, destination) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        // A filesystem's limit on links to one file, say. A copy is this
+        // compilation's own all the same.
+        Err(_) => std::fs::copy(source, destination).is_ok(),
     }
 }
 
@@ -1078,40 +1155,6 @@ impl Drop for Running {
             *finished = true;
             let _ = self.0.kill();
             let _ = self.0.wait();
-        }
-    }
-}
-
-/// Remove inputs nothing has used for [`INPUT_RETENTION`] and sandboxes left
-/// by processes that died, at most once per [`PRUNE_INTERVAL`].
-fn prune(state: &Path) {
-    let stamp = state.join("pruned");
-    if age_of(&stamp).is_some_and(|age| age < PRUNE_INTERVAL) {
-        return;
-    }
-    // Written first, so servers finishing together do not all walk the store.
-    let _ = write_atomically(&stamp, b"");
-    let entries = |directory: &Path| {
-        std::fs::read_dir(directory)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-    };
-    for shard in entries(&state.join("inputs")) {
-        for file in entries(&shard) {
-            let unused = std::fs::metadata(&file)
-                .and_then(|metadata| metadata.accessed())
-                .ok()
-                .and_then(|at| at.elapsed().ok());
-            if unused.is_some_and(|age| age > INPUT_RETENTION) {
-                let _ = std::fs::remove_file(&file);
-            }
-        }
-    }
-    for sandbox in entries(&state.join("work")) {
-        if age_of(&sandbox).is_some_and(|age| age > ABANDONED_SANDBOX_AGE) {
-            let _ = std::fs::remove_dir_all(&sandbox);
         }
     }
 }

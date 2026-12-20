@@ -13,7 +13,8 @@ pub(super) struct StatsArgs {
 }
 
 pub(super) fn run(config: &Config, args: StatsArgs, style: SavingsStyle) -> Result<ExitCode> {
-    let mut report = crate::stats::collect(&config.store_dir(), &config.target.root)?;
+    let mut report =
+        crate::stats::collect(&config.store_dir(), &config.target.root, &config.cache_dir)?;
     if args.scheduler {
         report.scheduler = Some(crate::scheduler::scheduler_report(config));
     }

@@ -25,6 +25,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) mod client;
+pub(crate) mod inputs;
 #[cfg(target_os = "linux")]
 pub(crate) mod worker;
 
@@ -628,15 +629,19 @@ pub(crate) fn with_heartbeat<W: Write + Send, T>(
     })
 }
 
-/// Run `mbx build-server`: serve one compilation on standard input and output.
-pub(crate) fn serve(config: &crate::config::Config) -> eyre::Result<std::process::ExitCode> {
+/// Run `mbx build-server`: serve one compilation on standard input and output,
+/// keeping received inputs under `input_budget`.
+pub(crate) fn serve(
+    config: &crate::config::Config,
+    input_budget: Option<u64>,
+) -> eyre::Result<std::process::ExitCode> {
     #[cfg(target_os = "linux")]
     {
-        worker::serve(config)
+        worker::serve(config, input_budget)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = config;
+        let _ = (config, input_budget);
         eyre::bail!("a build server must run Linux")
     }
 }

@@ -87,6 +87,16 @@ const INCREMENTAL_BUDGET: ScaledBudget = ScaledBudget {
     fallback: 20 * GIB,
 };
 
+/// Inputs other machines sent a build server cost only a transfer to replace,
+/// so they get a small share: enough for the sources and dependency metadata of
+/// the workspaces a server builds for, not a second copy of the cache.
+const BUILD_SERVER_BUDGET: ScaledBudget = ScaledBudget {
+    percent: 5,
+    floor: 5 * GIB,
+    ceiling: 50 * GIB,
+    fallback: 20 * GIB,
+};
+
 /// How much free space a sweep keeps on the disks it collects, unless
 /// configured: a tenth of a small disk, but never so much of a large one that
 /// hundreds of gigabytes of free space would still count as running out.
@@ -848,6 +858,24 @@ struct RawGc {
     /// Collect learned incremental units unused this long, or `"none"`.
     #[usage(env = "MBX_GC_INCREMENTAL_MAX_AGE", default = "30d", ty = "duration")]
     incremental_max_age: String,
+    /// Size budget for the files other machines sent this one as a build
+    /// server, or `"none"`.
+    ///
+    /// `mbx build-server` keeps what it receives under
+    /// `<cache_dir>/build-server` so later compilations need not receive it
+    /// again. Past this size, the least recently used files go first; a file
+    /// unused for 14 days goes regardless. The server checks after each
+    /// compilation whether it has received enough to be past the budget, and
+    /// then collects to a tenth under it. `mbx gc` and automatic sweeps
+    /// collect to it as well. Removing a file never disturbs a compilation
+    /// that is using it; the next one that needs it receives it again.
+    /// Not part of `gc.max_total_size`. Below `gc.min_free_size`, these files
+    /// are the first thing collected.
+    #[usage(
+        env = "MBX_GC_BUILD_SERVER_MAX_SIZE",
+        default_note = "5% of the cache disk, from 5 GiB to 50 GiB; 20 GiB when `gc.max_total_size` is set"
+    )]
+    build_server_max_size: Option<String>,
     /// Keep finished session event files this long, or `"none"` for no age limit.
     ///
     /// Both event limits apply: whichever removes a session first wins. A
@@ -1304,6 +1332,9 @@ pub(crate) struct RetentionSettings {
     pub target_prune_outdated_dependencies: bool,
     pub incremental_max_bytes: Option<u64>,
     pub incremental_max_age: Option<Duration>,
+    /// What a build server may keep of the inputs other machines send it;
+    /// `None` keeps them until they age out.
+    pub build_server_max_bytes: Option<u64>,
     pub events_max_age: Option<Duration>,
     pub events_max_sessions: Option<usize>,
     /// Age past which a compiler version's cached results are collected;
@@ -1522,6 +1553,7 @@ impl Default for RetentionSettings {
             target_prune_outdated_dependencies: true,
             incremental_max_bytes: Some(INCREMENTAL_BUDGET.fallback),
             incremental_max_age: Some(DEFAULT_TARGET_MAX_AGE),
+            build_server_max_bytes: Some(BUILD_SERVER_BUDGET.fallback),
             events_max_age: crate::store::SessionRetention::default().max_age,
             events_max_sessions: crate::store::SessionRetention::default().max_sessions,
             rustc_max_age: None,
@@ -1719,6 +1751,13 @@ impl Config {
             .map(parse_optional_byte_size)
             .transpose()
             .wrap_err(Invalid("gc.incremental_max_size"))?;
+        let build_server_budget = raw
+            .gc
+            .build_server_max_size
+            .as_deref()
+            .map(parse_optional_byte_size)
+            .transpose()
+            .wrap_err(Invalid("gc.build_server_max_size"))?;
         let total_budget = raw
             .gc
             .max_total_size
@@ -1761,6 +1800,15 @@ impl Config {
             }),
             incremental_max_age: parse_optional_duration(&raw.gc.incremental_max_age)
                 .wrap_err(Invalid("gc.incremental_max_age"))?,
+            // Outside the combined budget, which measures no disk: with one
+            // set, this gets the unmeasured default.
+            build_server_max_bytes: build_server_budget.unwrap_or_else(|| {
+                let disk = match total_budget {
+                    Some(_) => None,
+                    None => store_disk.or_else(|| measure_disk(&cache_dir)),
+                };
+                Some(BUILD_SERVER_BUDGET.resolve(disk))
+            }),
             events_max_age: parse_optional_duration(&raw.gc.events_max_age)
                 .wrap_err(Invalid("gc.events_max_age"))?,
             events_max_sessions: if is_no_limit(&raw.gc.events_max_sessions) {
@@ -3110,6 +3158,32 @@ mod tests {
     }
 
     #[test]
+    fn the_build_server_budget_scales_with_the_cache_disk_and_can_be_set_or_turned_off() {
+        let (_, retention) = configured_retention(None, &[]).unwrap();
+        assert_eq!(
+            retention.build_server_max_bytes,
+            Some(20 * GIB),
+            "5% of a 400GiB disk"
+        );
+        for (disk, budget) in [(40 * GIB, 5 * GIB), (1800 * GIB, 50 * GIB)] {
+            let (_, settings) = configured_measuring(None, &[], |_| Some(disk)).unwrap();
+            assert_eq!(settings.retention.build_server_max_bytes, Some(budget));
+        }
+        let (_, retention) =
+            configured_retention(None, &[("MBX_GC_BUILD_SERVER_MAX_SIZE", "8GiB")]).unwrap();
+        assert_eq!(retention.build_server_max_bytes, Some(8 * GIB));
+        let (_, retention) =
+            configured_retention(Some("[gc]\nbuild_server_max_size = \"none\""), &[]).unwrap();
+        assert_eq!(retention.build_server_max_bytes, None);
+        let error =
+            configured_retention(None, &[("MBX_GC_BUILD_SERVER_MAX_SIZE", "lots")]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("gc.build_server_max_size"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn target_precedence_reads_lists_from_the_file_and_environment() {
         let (_, retention) = configured_retention(None, &[]).unwrap();
         assert_eq!(
@@ -3371,6 +3445,11 @@ mod tests {
             assert_eq!(settings.retention.max_total_bytes, Some(total));
             assert_eq!(settings.retention.target_max_bytes, None);
             assert_eq!(settings.retention.incremental_max_bytes, Some(incremental));
+            assert_eq!(
+                settings.retention.build_server_max_bytes,
+                Some(BUILD_SERVER_BUDGET.fallback),
+                "build-server inputs are outside the total"
+            );
             assert_eq!(settings.retention.min_free, Some(MinFree::ShareOfDisk));
             assert_eq!(
                 settings.retention.target_max_age,

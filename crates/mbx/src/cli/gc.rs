@@ -1,7 +1,8 @@
 use super::cache::{
-    GcActionStoreReport, GcGeneratedReport, GcIncrementalReport, GcReport, GcTargetReport,
-    print_json,
+    GcActionStoreReport, GcBuildServerReport, GcGeneratedReport, GcIncrementalReport, GcReport,
+    GcTargetReport, print_json,
 };
+use crate::build_server::inputs as build_server;
 use crate::config::{Config, RetentionSettings, SweepTriggers};
 use crate::{store, target};
 use bytesize::ByteSize;
@@ -114,6 +115,9 @@ pub(super) fn run(
     let mut low_disk = None;
     let store_reserve = occupied_store_budget(config, retention, max_bytes);
     let incremental_limit = incremental_limit(config, retention, store_reserve, &mut low_disk);
+    // Outside every combined budget: what a build server keeps for other
+    // machines is held to its own.
+    let build_server = collect_build_server(config, retention.build_server_max_bytes, dry_run);
     // The collector below remains the authority for store errors. Estimating
     // a combined budget must not prevent independent target collection when
     // the action store is damaged.
@@ -251,7 +255,11 @@ pub(super) fn run(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
-            let mut freed_bytes = incremental.removed_bytes + generated.removed_bytes;
+            let mut freed_bytes = incremental.removed_bytes
+                + generated.removed_bytes
+                + build_server
+                    .as_ref()
+                    .map_or(0, |outcome| outcome.removed_bytes);
             let mut target_lines = Vec::new();
             match pruned {
                 Ok(pruned) => {
@@ -291,6 +299,7 @@ pub(super) fn run(
                 }
                 print_incremental_removals(&incremental, dry_run);
                 print_generated_removals(&generated, dry_run);
+                print_build_server_removals(build_server.as_ref(), dry_run);
                 for line in low_disk.lines {
                     println!("{line}");
                 }
@@ -318,6 +327,11 @@ pub(super) fn run(
         .map_or(0, target::CollectionOutcome::freed_bytes)
         .saturating_add(incremental.removed_bytes)
         .saturating_add(generated.removed_bytes)
+        .saturating_add(
+            build_server
+                .as_ref()
+                .map_or(0, |outcome| outcome.removed_bytes),
+        )
         .saturating_add(low_disk.freed_target_bytes);
     record_collection(
         &store,
@@ -351,6 +365,7 @@ pub(super) fn run(
             max_total_bytes: retention.max_total_bytes,
             target_max_bytes: retention.target_max_bytes,
             incremental_max_bytes: retention.incremental_max_bytes,
+            build_server_max_bytes: retention.build_server_max_bytes,
             dry_run,
             action_store: GcActionStoreReport {
                 removed_objects: report_outcome.removed_objects,
@@ -364,6 +379,10 @@ pub(super) fn run(
             targets: low_disk.target_report(&pruned),
             incremental: merged_incremental_report(&incremental, low_disk.incremental.as_ref()),
             generated: merged_generated_report(&generated, low_disk.generated.as_ref()),
+            build_server: merged_build_server_report(
+                build_server.as_ref(),
+                low_disk.build_server.as_ref(),
+            ),
         })?;
     } else {
         for line in low_disk_notice {
@@ -374,6 +393,7 @@ pub(super) fn run(
         // so report it even if that walk failed.
         print_incremental_removals(&incremental, dry_run);
         print_generated_removals(&generated, dry_run);
+        print_build_server_removals(build_server.as_ref(), dry_run);
         let pruned = pruned?;
         for line in target_removals(&pruned, dry_run) {
             println!("{line}");
@@ -438,6 +458,86 @@ fn merged_generated_report(
         remaining_directories: last.remaining_directories,
         remaining_bytes: last.remaining_bytes,
     }
+}
+
+pub(super) fn merged_build_server_report(
+    initial: Option<&build_server::PruneOutcome>,
+    low_disk: Option<&build_server::PruneOutcome>,
+) -> GcBuildServerReport {
+    let mut total = initial.cloned().unwrap_or_default();
+    if let Some(low_disk) = low_disk {
+        total.add(low_disk);
+    }
+    GcBuildServerReport {
+        removed_inputs: total.removed_inputs,
+        removed_sandboxes: total.removed_sandboxes,
+        removed_bytes: total.removed_bytes,
+        remaining_inputs: total.remaining_inputs,
+        remaining_bytes: total.remaining_bytes,
+    }
+}
+
+/// Collect what this machine keeps as a build server: inputs past their age
+/// or `max_bytes`, least recently used first, and sandboxes that processes
+/// which died left. `None` on a machine that has never served.
+///
+/// A real run waits for a server that is collecting them already, so what it
+/// reports is what is there. A failure is logged and counts as nothing freed.
+pub(super) fn collect_build_server(
+    config: &Config,
+    max_bytes: Option<u64>,
+    dry_run: bool,
+) -> Option<build_server::PruneOutcome> {
+    let state = build_server::state_dir(&config.cache_dir);
+    if !state.is_dir() {
+        return None;
+    }
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(build_server::lock(&state, true)?)
+    };
+    match build_server::collect(
+        &state,
+        max_bytes,
+        Some(build_server::INPUT_RETENTION),
+        dry_run,
+    ) {
+        Ok(outcome) => Some(outcome),
+        Err(error) => {
+            log::warn!("build-server inputs were not collected: {error:#}");
+            build_server::stats(&state)
+        }
+    }
+}
+
+fn print_build_server_removals(outcome: Option<&build_server::PruneOutcome>, dry_run: bool) {
+    for line in build_server_removal_lines(outcome, dry_run) {
+        println!("{line}");
+    }
+}
+
+/// One line describing what a sweep freed of a build server's inputs.
+pub(super) fn build_server_removal_lines(
+    outcome: Option<&build_server::PruneOutcome>,
+    dry_run: bool,
+) -> Vec<String> {
+    let Some(outcome) = outcome.filter(|outcome| outcome.removed_anything()) else {
+        return Vec::new();
+    };
+    let verb = if dry_run { "would remove" } else { "removed" };
+    let sandboxes = match outcome.removed_sandboxes {
+        0 => String::new(),
+        1 => " and 1 abandoned sandbox".to_owned(),
+        count => format!(" and {count} abandoned sandboxes"),
+    };
+    vec![format!(
+        "{verb} {} build-server inputs{sandboxes} ({} logical); {} inputs ({} logical) remain",
+        outcome.removed_inputs,
+        ByteSize::b(outcome.removed_bytes).display().iec(),
+        outcome.remaining_inputs,
+        ByteSize::b(outcome.remaining_bytes).display().iec(),
+    )]
 }
 
 pub(super) fn merged_target_report(
@@ -844,7 +944,7 @@ fn prune_probe_records(config: &Config) {
     );
 }
 
-fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> Sweep {
+pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> Sweep {
     #[cfg(test)]
     if std::env::var_os("MBX_TEST_SWEEP_BODY").is_some() {
         eprintln!("sweep body entered");
@@ -853,8 +953,16 @@ fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> Sweep {
         assert_ne!(command.trim(), "panic", "test collector panic");
     }
     let mut sweep = Sweep::default();
+    let build_server = collect_build_server(config, retention.build_server_max_bytes, false);
     let pruned = prune_targets(config, retention, config.gc.max_bytes);
-    sweep.delta.freed_target_bytes = pruned.freed_bytes;
+    sweep.delta.freed_target_bytes = pruned.freed_bytes.saturating_add(
+        build_server
+            .as_ref()
+            .map_or(0, |outcome| outcome.removed_bytes),
+    );
+    sweep
+        .lines
+        .extend(build_server_removal_lines(build_server.as_ref(), false));
     sweep.lines.extend(pruned.removals);
     let non_store_bytes = pruned.remaining_bytes.or_else(|| {
         let target_bytes = target::stats(&config.target.root).ok()?.bytes;
@@ -1369,6 +1477,7 @@ pub(super) fn prune_targets(
 
 #[derive(Debug, Default)]
 pub(super) struct LowDiskCollection {
+    pub(super) build_server: Option<build_server::PruneOutcome>,
     incremental: Option<crate::incremental::PruneOutcome>,
     generated: Option<crate::out_dir::PruneOutcome>,
     pub(super) targets: Option<target::CollectionOutcome>,
@@ -1382,6 +1491,7 @@ pub(super) struct LowDiskCollection {
 
 #[derive(Clone, Copy)]
 enum LowDiskTier {
+    BuildServer,
     Incremental,
     Generated,
     Targets,
@@ -1399,12 +1509,17 @@ enum LowDiskTier {
 /// only files the store still links frees nothing on paper or on disk, and
 /// the next one reaches candidates that do. The shared store is last because
 /// every checkout pays for a miss there.
+///
+/// A build server's inputs are first: losing one costs a client a transfer of
+/// a source file or some metadata over the network, where every other tier
+/// costs a compilation.
 pub(super) fn collect_low_disk(
     config: &Config,
     retention: &RetentionSettings,
 ) -> LowDiskCollection {
     let mut collection = LowDiskCollection::default();
     for tier in [
+        LowDiskTier::BuildServer,
         LowDiskTier::Incremental,
         LowDiskTier::Generated,
         LowDiskTier::Targets,
@@ -1428,6 +1543,9 @@ fn collect_low_disk_tier(
             return;
         };
         let progressed = match tier {
+            LowDiskTier::BuildServer => {
+                collect_low_disk_build_server(config, shortfall, collection)
+            }
             LowDiskTier::Incremental => {
                 collect_low_disk_incremental(config, retention, shortfall, collection)
             }
@@ -1451,11 +1569,43 @@ fn low_disk_for_tier(
     tier: LowDiskTier,
 ) -> Option<LowDisk> {
     match tier {
-        LowDiskTier::Incremental | LowDiskTier::Generated | LowDiskTier::Store => {
-            low_disk(retention, &config.cache_dir)
-        }
+        LowDiskTier::BuildServer
+        | LowDiskTier::Incremental
+        | LowDiskTier::Generated
+        | LowDiskTier::Store => low_disk(retention, &config.cache_dir),
         LowDiskTier::Targets => low_disk(retention, &config.target.root),
     }
+}
+
+fn collect_low_disk_build_server(
+    config: &Config,
+    shortfall: u64,
+    collection: &mut LowDiskCollection,
+) -> bool {
+    let state = build_server::state_dir(&config.cache_dir);
+    if !state.is_dir() {
+        return false;
+    }
+    let Some(usage) = build_server::stats(&state).map(|stats| stats.remaining_bytes) else {
+        log::warn!("build-server inputs could not be measured during low-disk collection");
+        return false;
+    };
+    let Some(outcome) = collect_build_server(config, Some(usage.saturating_sub(shortfall)), false)
+    else {
+        return false;
+    };
+    let progressed = outcome.removed_anything();
+    collection.freed_target_bytes = collection
+        .freed_target_bytes
+        .saturating_add(outcome.removed_bytes);
+    collection
+        .lines
+        .extend(build_server_removal_lines(Some(&outcome), false));
+    match &mut collection.build_server {
+        Some(total) => total.add(&outcome),
+        None => collection.build_server = Some(outcome),
+    }
+    progressed
 }
 
 fn collect_low_disk_incremental(
@@ -1796,7 +1946,7 @@ impl LowDisk {
             "collecting"
         };
         format!(
-            "{} free on the disk holding {}, under the {} minimum; {verb} private state and managed targets past their budgets, then shared cache objects if the cache disk is short",
+            "{} free on the disk holding {}, under the {} minimum; {verb} build-server inputs, private state and managed targets past their budgets, then shared cache objects if the cache disk is short",
             ByteSize::b(self.available).display().iec(),
             self.path.display(),
             ByteSize::b(self.min_free).display().iec(),

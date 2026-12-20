@@ -184,6 +184,17 @@ Cargo can then start a dependent against a crate's metadata while that crate's c
 
 Sweep after a build when collection is due.
 
+### `gc.build_server_max_size`
+
+- **Type:** `option<string>`
+- **Optional:** true
+- **Default:** 5% of the cache disk, from 5 GiB to 50 GiB; 20 GiB when `gc.max_total_size` is set
+- **Set with:** `MBX_GC_BUILD_SERVER_MAX_SIZE`
+
+Size budget for the files other machines sent this one as a build server, or `"none"`.
+
+`mbx build-server` keeps what it receives under `<cache_dir>/build-server` so later compilations need not receive it again. Past this size, the least recently used files go first; a file unused for 14 days goes regardless. The server checks after each compilation whether it has received enough to be past the budget, and then collects to a tenth under it. `mbx gc` and automatic sweeps collect to it as well. Removing a file never disturbs a compilation that is using it; the next one that needs it receives it again. Not part of `gc.max_total_size`. Below `gc.min_free_size`, these files are the first thing collected.
+
 ### `gc.events_max_age`
 
 - **Type:** `duration`

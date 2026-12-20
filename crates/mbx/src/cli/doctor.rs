@@ -10,5 +10,5 @@ pub(super) struct DoctorArgs {
 }
 
 pub(super) fn run(args: &DoctorArgs, toolchain: Option<&str>) -> Result<ExitCode> {
-    crate::doctor::run_loaded(Config::load(), args.json, toolchain)
+    crate::doctor::run_loaded(Config::load_for_cli(), args.json, toolchain)
 }
