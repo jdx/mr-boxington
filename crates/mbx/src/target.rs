@@ -1309,11 +1309,34 @@ fn target_explicitly_ignored(workspace: &Path) -> bool {
         if matches!(rule, "/target" | "target") {
             return true;
         }
-        if rule.starts_with('!') && !rule.starts_with("!.") {
+        if negation_may_match_target(rule) {
             return false;
         }
     }
     false
+}
+
+/// Whether a `.gitignore` rule is a `!` negation that could plausibly match
+/// `target`, so we must defer to `git check-ignore`.
+///
+/// A negation is skipped only when it has no backslash escapes and its
+/// normalized first path segment is a non-empty literal (no glob characters
+/// `*`, `?`, `[`, `]`, and not `.` or `..`) that differs from `"target"` even
+/// case-insensitively.
+fn negation_may_match_target(rule: &str) -> bool {
+    let Some(pattern) = rule.strip_prefix('!') else {
+        return false;
+    };
+    if pattern.contains('\\') {
+        return true;
+    }
+    let pattern = pattern.trim_end_matches([' ', '\r']);
+    let rest = pattern.strip_prefix('/').unwrap_or(pattern);
+    let first = rest.split('/').next().unwrap_or("");
+    first.is_empty()
+        || matches!(first, "." | "..")
+        || first.contains(['*', '?', '[', ']'])
+        || first.eq_ignore_ascii_case("target")
 }
 
 fn gitignore_path(path: &Path) -> Result<String> {

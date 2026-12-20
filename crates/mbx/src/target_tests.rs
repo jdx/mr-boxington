@@ -86,12 +86,44 @@ fn target_link_shortcut_requires_an_unambiguous_file_pattern() {
     let path = workspace.path().join(".gitignore");
     assert!(!target_explicitly_ignored(workspace.path()));
     for (rules, expected) in [
+        // Directory-only patterns do not match a symlink.
         ("target/\n", false),
-        ("target\n!/target\n", false),
-        ("/target\n!t*\n", false),
-        ("/target\n!Target \n", false),
+        ("/target/\n", false),
+        // Safe unrelated negations after `/target` or `target`.
         ("!/target\ntarget\n", true),
         ("/target\r\n!.env.sample\r\n", true),
+        (
+            "/target\nfuzz/corpus/*/*\n!fuzz/corpus/*/basic\n!fuzz/corpus/*/invalid_algorithm\n",
+            true,
+        ),
+        ("/target\n!/foo/bar\n", true),
+        ("/target\n!docs/readme.md\n", true),
+        ("/target\n!README.md\n", true),
+        ("/target\n!target-extra/foo\n", true),
+        ("target\n!foo/*\n", true),
+        ("/target\n!foo/\n", true),
+        // Dangerous negations that must still defer to `git check-ignore`.
+        ("target\n!target\n", false),
+        ("target\n!/target\n", false),
+        ("/target\n!target/\n", false),
+        ("/target\n!/target/\n", false),
+        ("/target\n!target/foo\n", false),
+        ("/target\n!Target \n", false),
+        ("/target\n!*\n", false),
+        ("/target\n!t*\n", false),
+        ("/target\n!/t*\n", false),
+        ("/target\n!*target\n", false),
+        ("/target\n![t]arget\n", false),
+        ("/target\n!t?rget\n", false),
+        ("/target\n!**/*\n", false),
+        ("/target\n!**/target\n", false),
+        ("/target\n!t\\arget\n", false),
+        ("/target\n!foo/bar\\ \n", false),
+        ("/target\n!\n", false),
+        ("/target\n!/\n", false),
+        ("/target\n!//foo\n", false),
+        ("/target\n!./target\n", false),
+        ("/target\n!../target\n", false),
     ] {
         std::fs::write(&path, rules).unwrap();
         assert_eq!(
