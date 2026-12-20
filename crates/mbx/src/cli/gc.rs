@@ -1174,7 +1174,9 @@ pub(super) fn schedule_sweep(config: &Config, retention: &RetentionSettings) {
         return;
     }
     let store = config.store_dir();
-    if !store::sweep_is_due(&store, sweep_interval(config, retention)) {
+    if !store::sweep_is_due(&store, config.gc.interval.min(LOW_DISK_INTERVAL))
+        || !store::sweep_is_due(&store, sweep_interval(config, retention))
+    {
         return;
     }
     if let Err(error) = spawn_collector(config) {
@@ -1205,6 +1207,10 @@ pub(crate) fn schedule_sweep_after_compile(
         return;
     }
 
+    let interval = config.gc.interval.min(LOW_DISK_INTERVAL);
+    if !store::sweep_is_due(&config.store_dir(), interval) {
+        return;
+    }
     let cache = disk_space(&config.cache_dir);
     // `None` when the two cannot be compared. A target root that may be a
     // disk of its own is still probed for being short: asking that of one
@@ -1234,10 +1240,6 @@ pub(crate) fn schedule_sweep_after_compile(
         return;
     }
 
-    let interval = config.gc.interval.min(LOW_DISK_INTERVAL);
-    if !store::sweep_is_due(&config.store_dir(), interval) {
-        return;
-    }
     if let Err(error) = spawn(config) {
         log::debug!("the collector could not be started after a compilation: {error:#}");
     }

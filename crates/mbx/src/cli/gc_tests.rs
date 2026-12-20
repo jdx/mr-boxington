@@ -686,6 +686,12 @@ fn growth_past_the_limit_still_waits_out_the_floor() {
     };
 
     swept(&store, LOW_DISK_INTERVAL - Duration::from_secs(60), 100);
+    schedule_sweep_after_compile(
+        &config,
+        grown_past_limit(40),
+        &|_| panic!("the minimum sweep interval has not elapsed"),
+        &spawn,
+    );
     schedule_sweep_after_compile(&config, grown_past_limit(40), &disk, &spawn);
     assert_eq!(
         spawned.get(),
