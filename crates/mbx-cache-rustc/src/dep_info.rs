@@ -134,7 +134,7 @@ impl RustcDepInfo {
 /// A complete, content-addressed compiler input manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredInputs {
-    working_dir: PathBuf,
+    pub(super) working_dir: PathBuf,
     /// Content-addressed compiler input files.
     pub inputs: Vec<ActionInput>,
     /// Environment inputs captured from dep-info.
@@ -507,6 +507,12 @@ impl DiscoveredInputs {
     }
 }
 
+enum Discovery<'a> {
+    Action(&'a [PathMapping]),
+    Sources,
+    Churn,
+}
+
 impl RustcInvocation {
     /// Replace the original output flags with a single explicit dep-info file.
     pub fn dep_info_command(&self, output: &Path) -> Result<DepInfoCommand, BypassReason> {
@@ -563,7 +569,12 @@ impl RustcInvocation {
         path_mappings: &[PathMapping],
         digests: &dyn FileDigestCache,
     ) -> Result<DiscoveredInputs, BypassReason> {
-        self.discover(dep_info, working_dir, Some(path_mappings), digests)
+        self.discover(
+            dep_info,
+            working_dir,
+            Discovery::Action(path_mappings),
+            digests,
+        )
     }
 
     /// Hash dep-info sources and modeled compiler inputs, leaving native search
@@ -580,15 +591,25 @@ impl RustcInvocation {
         working_dir: &Path,
         digests: &dyn FileDigestCache,
     ) -> Result<DiscoveredInputs, BypassReason> {
-        self.discover(dep_info, working_dir, None, digests)
+        self.discover(dep_info, working_dir, Discovery::Sources, digests)
     }
 
-    /// Native search directories are collected only when `path_mappings` is given.
+    /// Only for private edit planning. These inputs omit linked artifacts and
+    /// cannot be used to verify a compilation or key a shared action.
+    pub fn discover_churn_inputs(
+        &self,
+        dep_info: &RustcDepInfo,
+        working_dir: &Path,
+        digests: &dyn FileDigestCache,
+    ) -> Result<DiscoveredInputs, BypassReason> {
+        self.discover(dep_info, working_dir, Discovery::Churn, digests)
+    }
+
     fn discover(
         &self,
         dep_info: &RustcDepInfo,
         working_dir: &Path,
-        path_mappings: Option<&[PathMapping]>,
+        discovery: Discovery<'_>,
         digests: &dyn FileDigestCache,
     ) -> Result<DiscoveredInputs, BypassReason> {
         if !working_dir.is_absolute() {
@@ -613,12 +634,15 @@ impl RustcInvocation {
         let sources = dep_info.files.iter().map(absolute).collect::<BTreeSet<_>>();
         let mut paths = sources.clone();
         paths.extend(self.required_inputs.iter().map(absolute));
-        let admitted_roots = native_input_roots(&working_dir, path_mappings.unwrap_or_default());
+        let admitted_roots = match discovery {
+            Discovery::Action(mappings) => Some(native_input_roots(&working_dir, mappings)),
+            _ => None,
+        };
         let mut native_bytes = 0_u64;
         let mut counted = BTreeSet::new();
         let mut native_walk = NativeWalk::default();
         for argument in &self.arguments {
-            if path_mappings.is_some()
+            if let Some(roots) = &admitted_roots
                 && let Argument::SearchPath { kind, path } = argument
                 && super::searches_native(kind)
             {
@@ -629,7 +653,7 @@ impl RustcInvocation {
                 };
                 native_walk.extend(collect_native_directory(
                     &directory,
-                    &admitted_roots,
+                    roots,
                     &mut paths,
                     &mut native_bytes,
                     &mut counted,
@@ -646,11 +670,15 @@ impl RustcInvocation {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let native_only = paths
+        let native_only: BTreeSet<_> = paths
             .difference(&sources)
             .filter(|path| native_directories.iter().any(|root| path.starts_with(root)))
             .cloned()
             .collect();
+        if matches!(discovery, Discovery::Churn) {
+            let linked = self.linked_artifacts(&working_dir);
+            paths.retain(|path| !linked.contains(path.as_path()) && !native_only.contains(path));
+        }
         Ok(DiscoveredInputs::from_paths(
             &working_dir,
             paths,

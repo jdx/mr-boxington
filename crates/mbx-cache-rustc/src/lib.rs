@@ -803,6 +803,18 @@ impl RustcInvocation {
         })
     }
 
+    fn linked_artifacts(&self, working_dir: &Path) -> BTreeSet<PathBuf> {
+        self.arguments
+            .iter()
+            .filter_map(|argument| match argument {
+                Argument::Extern {
+                    path: Some(path), ..
+                } => Some(absolute_path(path, working_dir)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Digest of the inputs this compilation owns: its sources and whatever
     /// they read, but not the artifacts it merely links against.
     ///
@@ -816,16 +828,7 @@ impl RustcInvocation {
     /// itself rather than to the cache, so there is nothing here to make
     /// portable.
     pub fn source_fingerprint(&self, discovered: &DiscoveredInputs) -> CacheDigest {
-        let linked = self
-            .arguments
-            .iter()
-            .filter_map(|argument| match argument {
-                Argument::Extern {
-                    path: Some(path), ..
-                } => Some(path.as_path()),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>();
+        let linked = self.linked_artifacts(&discovered.working_dir);
         let owned = discovered
             .inputs
             .iter()
@@ -3352,6 +3355,22 @@ impl<'a> ActionBuilder<'a> {
             }
             Argument::Path { flag, path } => Ok(format!("{flag}={}", self.normalize_path(path)?)),
             Argument::SearchPath { kind, path } => {
+                // Per-unit layouts pass one -L per dependency. Their parents
+                // are distinct but share a build directory below the profile.
+                #[cfg(unix)]
+                if kind == "dependency"
+                    && let Some(build) = path.ancestors().nth(3)
+                    && build.ends_with("build")
+                    && let Some((_, resolved)) = self
+                        .context
+                        .path_mappings
+                        .iter()
+                        .zip(&self.mappings)
+                        .find(|(mapping, _)| build.parent() == Some(mapping.root.as_path()))
+                {
+                    self.aliases
+                        .prime_subtree(path, build, &resolved.root.join("build"));
+                }
                 let text = self.normalize_path(path)?;
                 Ok(format!("-L{kind}={text}"))
             }

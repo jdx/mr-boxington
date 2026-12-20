@@ -445,7 +445,7 @@ fn cargo_with_settings_bypass_log_and_roots(
         };
     // Chosen after placement, because it is a directory inside the managed
     // view: a build that could not place `target/` has nowhere to put one.
-    let check_lane = check_lane(config, &roots, &placement, &cargo, &working_dir, arguments);
+    let check_lane = check_lane(config, &roots, &placement, &working_dir, &expanded);
     let lane_arguments = check_lane
         .as_ref()
         .map(|lane| lane_cargo_arguments(arguments, lane));
@@ -469,18 +469,12 @@ fn cargo_with_settings_bypass_log_and_roots(
         .is_none()
         .then(|| crate::target_plain::lease(&config.target.root, &roots.target_dir))
         .flatten();
-    // An alias can supply `--target`, which overrides `CARGO_BUILD_TARGET`.
-    let build_targets = if crate::managed_linker::cargo_targets(&expanded).is_empty() {
-        configured_build_targets(&invocation_dir(&working_dir, &expanded), &expanded)
-    } else {
-        Vec::new()
-    };
     let managed_linker = crate::managed_linker::resolve(
         &config.linker,
         &config.cache_dir,
         &config.http,
         &expanded,
-        build_targets,
+        || configured_build_targets(&invocation_dir(&working_dir, &expanded), &expanded),
     )?;
     if let Some(bytes) = removed_target_bytes {
         crate::session::note(&format!(
@@ -588,9 +582,16 @@ fn cargo_with_settings_bypass_log_and_roots(
     // anything, which is all an early return or an interrupt should do.
     let mut compiler_warm =
         crate::compiler_warm::start(config, rustc.as_deref(), session_dir.path());
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // Cargo owns compiler parallelism. Local session workers serve shim IPC,
+    // with file hashing on Tokio's separate blocking pool.
+    if config.remote.url.is_none()
+        && config.build_servers.is_empty()
+        && std::env::var_os("TOKIO_WORKER_THREADS").is_none()
+    {
+        runtime.worker_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(2)));
+    }
+    let runtime = runtime.enable_all().build()?;
 
     // Compared once Cargo is done, so a lockfile that changed underneath the
     // build is not taken for the one it compiled.
@@ -854,23 +855,20 @@ fn cargo_with_settings_bypass_log_and_roots(
         }
         other => other,
     };
-    if view_lease.is_some()
-        && compiles(&expanded)
-        && !moves_the_build(arguments, &expanded)
-        && let Some(lockfile) = &built_lockfile
-        && matches!(&session_outcome, Ok((Ok(status), _)) if *status == ExitCode::SUCCESS)
-    {
-        target::record_successful_build(
+    // Finishing a command counts as using its target, even if Cargo failed.
+    // Refresh while collection is still excluded, then release before the sweep.
+    if view_lease.is_some() {
+        let lockfile = built_lockfile.as_deref().filter(|_| {
+            compiles(&expanded)
+                && !moves_the_build(arguments, &expanded)
+                && matches!(&session_outcome, Ok((Ok(status), _)) if *status == ExitCode::SUCCESS)
+        });
+        target::finish_managed(
             config,
             &roots.workspace_root,
             &placement.touch_path,
             lockfile,
         );
-    }
-    // Finishing a command counts as using its target, even if Cargo failed.
-    // Refresh while collection is still excluded, then release before the sweep.
-    if view_lease.is_some() {
-        target::touch_managed(config, &roots.workspace_root, &placement.touch_path);
     }
     drop(view_lease);
     if placement.directory.is_none() {
@@ -1047,31 +1045,25 @@ pub(super) fn check_lane(
     config: &Config,
     roots: &Roots,
     placement: &TargetViewPlacement,
-    cargo: &std::ffi::OsStr,
     working_dir: &Path,
-    arguments: &[String],
+    expanded: &[String],
 ) -> Option<PathBuf> {
     let separate_build_dir = roots
         .build_dir
         .as_deref()
         .is_some_and(|build_dir| *build_dir != *roots.target_dir);
     // The cheap questions first: this runs on every command.
-    if !(config.target.lanes
+    (config.target.lanes
         && placement.directory.is_some()
         && !roots.target_dir_requested
         && !separate_build_dir
-        && roots.target_dir == roots.workspace_root.join("target"))
-        || build_dir_configured(working_dir, arguments)
-    {
-        return None;
-    }
-    // What Cargo will run, not what was typed: an alias can name a target of
-    // its own, which the roots probe never sees.
-    let expanded = super::cargo_invocation::expanded_arguments(cargo, arguments)?;
-    (matches!(
-        super::launch::cargo_subcommand(&expanded),
-        Some("check" | "clippy")
-    ) && !target_dir_named_in(&expanded))
+        && roots.target_dir == roots.workspace_root.join("target")
+        && matches!(
+            super::launch::cargo_subcommand(expanded),
+            Some("check" | "clippy")
+        )
+        && !target_dir_named_in(expanded)
+        && !build_dir_configured(working_dir, expanded))
     .then(|| roots.workspace_root.join(super::CHECK_LANE_TARGET_DIR))
 }
 
@@ -1795,24 +1787,7 @@ pub(super) fn exit_code(status: std::process::ExitStatus) -> ExitCode {
     }
 }
 
-/// Settings the shim maps out of its cache keys.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Roots {
-    pub(super) workspace_members: Option<Vec<PathBuf>>,
-    pub(super) workspace_root: PathBuf,
-    pub(super) target_dir: PathBuf,
-    pub(super) build_dir: Option<PathBuf>,
-    /// Whether a flag, environment variable, or Cargo configuration named the
-    /// target directory outright.
-    ///
-    /// Cargo prefers `--target-dir` over `CARGO_TARGET_DIR`, so a build carrying
-    /// that flag cannot be moved by setting the environment: cargo would write
-    /// where the flag says while the shim had been told the managed path, and
-    /// the whole build would stop keying against anything it could reuse. The
-    /// value can equal the default location and still have been asked for, so
-    /// comparing paths cannot answer this.
-    pub(super) target_dir_requested: bool,
-}
+pub(super) use mbx_cache_cargo::CargoRoots as Roots;
 
 /// Carry rustc wrappers the caller already configured into the session.
 ///
@@ -1950,22 +1925,15 @@ pub(super) fn cargo_roots_reported(
             .ok_or_else(|| eyre::eyre!("could not resolve remote install storage"));
     }
     let probe = super::shim::CargoProbe::new()?;
-    let (resolved, workspace_members) = probe.finish(
-        mbx_cache_cargo::try_resolve_reported_with_members(
+    probe.finish(
+        mbx_cache_cargo::try_resolve_roots_with_members(
             cargo,
             arguments,
             &working_dir,
             target_dir_env.map(std::ffi::OsStr::to_os_string),
         )
         .map_err(Into::into),
-    )?;
-    Ok(Roots {
-        workspace_members,
-        workspace_root: resolved.workspace_root,
-        target_dir: resolved.target_dir,
-        build_dir: resolved.build_dir,
-        target_dir_requested: resolved.target_dir_requested,
-    })
+    )
 }
 
 /// Roots for `cargo install` of a registry or Git package.
@@ -2061,19 +2029,18 @@ fn cargo_job_limit(arguments: &[String]) -> Option<u64> {
     cargo_job_limit_with(
         arguments,
         std::env::var("CARGO_BUILD_JOBS").ok().as_deref(),
-        std::thread::available_parallelism().map_or(1, |cpus| cpus.get() as u64),
+        || std::thread::available_parallelism().map_or(1, |cpus| cpus.get() as u64),
     )
 }
 
 pub(super) fn cargo_job_limit_with(
     arguments: &[String],
     environment: Option<&str>,
-    logical_cpus: u64,
+    logical_cpus: impl FnOnce() -> u64,
 ) -> Option<u64> {
     let nextest = super::launch::cargo_subcommand(arguments) == Some("nextest");
     let arguments = mbx_cache_cargo::cargo_arguments(arguments);
-    let mut cli_value = None;
-    let mut cli_seen = false;
+    let mut selected = environment;
     let mut index = 0;
     while index < arguments.len() {
         let argument = &arguments[index];
@@ -2096,29 +2063,17 @@ pub(super) fn cargo_job_limit_with(
                 .strip_prefix("-j")
                 .filter(|value| !value.is_empty())
         };
-        if let Some(value) = value {
-            cli_seen = true;
-            cli_value = resolve_cargo_jobs(value, logical_cpus);
+        if value.is_some() {
+            selected = value;
         }
         index += 1;
     }
-    if cli_seen {
-        cli_value
-    } else {
-        environment.and_then(|value| resolve_cargo_jobs(value, logical_cpus))
-    }
-}
-
-fn resolve_cargo_jobs(value: &str, logical_cpus: u64) -> Option<u64> {
-    if value == "default" {
-        return None;
-    }
-    let jobs = value.parse::<i64>().ok()?;
+    let jobs = selected?.parse::<i64>().ok()?;
     if jobs > 0 {
         return Some(jobs as u64);
     }
     if jobs < 0 {
-        return i128::from(logical_cpus)
+        return i128::from(logical_cpus())
             .checked_add(i128::from(jobs))
             .filter(|jobs| *jobs > 0)
             .and_then(|jobs| u64::try_from(jobs).ok());

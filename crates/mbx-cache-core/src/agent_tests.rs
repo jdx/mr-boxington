@@ -1778,6 +1778,33 @@ async fn compiler_session(
 }
 
 #[tokio::test]
+async fn unconsulted_compilation_loads_the_session_before_reporting_compiler_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let task = "c".repeat(64);
+    compiler_session(&cache, &task, "rustc 1.99.0").await;
+    let agent = CacheAgent::new(&cache, "test-version").with_task_loader(std::sync::Arc::new(
+        |agent, task| Box::pin(async move { agent.begin_session_task(task).await.unwrap() }),
+    ));
+    let response = agent
+        .respond(AgentRequest::RecordDebug {
+            target: crate::COMPILATION_UNCONSULTED.into(),
+            message: serde_json::to_string(&crate::CompilationRecord {
+                task,
+                kind: "rustc;lib;dep-info,link;0123456789abcdef".into(),
+                compiler: "rustc 1.100.0".into(),
+            })
+            .unwrap(),
+        })
+        .await;
+    assert!(matches!(response, AgentResponse::DebugRecorded));
+    assert_eq!(
+        agent.stats().compiler_changes,
+        std::collections::BTreeMap::from([(("rustc 1.99.0".into(), "rustc 1.100.0".into()), 1)])
+    );
+}
+
+#[tokio::test]
 async fn compiler_records_from_a_standalone_run_are_kept_under_its_task() {
     let directory = tempfile::tempdir().unwrap();
     let cache = directory.path().join("cache");
@@ -8632,6 +8659,28 @@ async fn file_digest_records_are_validated() {
     );
 }
 
+#[test]
+fn file_digest_ledger_needs_saving_only_after_recording() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent = CacheAgent::new(directory.path(), "test-version");
+    let scope = FileDigestScope::Content;
+    let record = |len| RecordedFileDigest {
+        file: ledger_identity("work/libdep.rlib", len, 21),
+        digest: ledger_digest(len),
+    };
+    assert!(!agent.has_recorded_file_digests());
+    assert_eq!(agent.seed_file_digests(vec![(scope, record(7))]), 1);
+    agent.record_file_digests(scope, vec![]).unwrap();
+    assert!(!agent.has_recorded_file_digests());
+
+    agent
+        .clone()
+        .record_file_digests(scope, vec![record(8)])
+        .unwrap();
+    assert!(agent.has_recorded_file_digests());
+    assert_eq!(agent.file_digests(), vec![(scope, record(8))]);
+}
+
 /// A seeded ledger answers like one this session filled, drops what it cannot
 /// vouch for, and never overrides what this session recorded itself.
 #[test]
@@ -8690,6 +8739,7 @@ fn seeded_file_digests_answer_lookups_and_yield_to_this_sessions_records() {
         (FileDigestScope::Content, relative),
     ]);
     assert_eq!(seeded, 1, "only the cc entry was new and valid");
+    assert!(agent.has_recorded_file_digests());
 
     let AgentResponse::FileDigests { digests } = agent
         .find_file_digests(FileDigestScope::Content, vec![identity.clone()])

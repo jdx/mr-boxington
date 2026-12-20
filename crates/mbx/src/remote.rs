@@ -253,8 +253,8 @@ pub async fn remote_client(config: &Config) -> Result<Option<RemoteCacheClient>>
 /// for an instance role before giving up, which is the only reason this is
 /// async.
 pub async fn connect(config: &Config) -> Result<Option<ConnectedRemote>> {
-    let mut aws = AwsEnvironment::from_env();
     let is_s3 = is_s3_remote(config);
+    let mut aws = is_s3.then(AwsEnvironment::from_env).unwrap_or_default();
     if is_s3 && aws.wants_instance_role() {
         aws.use_instance_role(config.remote.s3_region.is_none())
             .await;

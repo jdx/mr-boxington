@@ -335,6 +335,26 @@ fn a_found_object_pins_the_library_directories_searched_before_it() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_search_stops_at_the_first_alias_of_the_found_object() {
+    let directory = tempfile::tempdir().unwrap();
+    let found = directory.path().join("crt1.o");
+    std::fs::write(&found, "startup").unwrap();
+    let alias = directory.path().join("alias");
+    std::os::unix::fs::symlink(directory.path(), &alias).unwrap();
+    let mut pins = Pins::default();
+    pin_search(
+        &mut pins,
+        OsStr::new("crt1.o"),
+        &found,
+        &[alias.clone(), directory.path().to_owned()],
+    );
+    let files = pins.into_vec();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, alias.join("crt1.o"));
+}
+
 /// A file the filesystem will not describe leaves the identity unpinned
 /// rather than unprobed: the link is as cacheable as it was, for this
 /// session.

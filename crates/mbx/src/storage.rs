@@ -71,6 +71,10 @@ fn existing_directory(path: &Path, depth: usize) -> io::Result<PathBuf> {
             };
             existing_directory(&destination, depth + 1)
         }
+        // Linux statfs resolves ancestor links itself. Keep walking dangling
+        // links and missing components before selecting the mount to probe.
+        #[cfg(target_os = "linux")]
+        Ok(metadata) if metadata.is_dir() && depth == 0 => Ok(path.to_path_buf()),
         Ok(metadata) if metadata.is_dir() => std::fs::canonicalize(path),
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::NotADirectory,
@@ -172,6 +176,29 @@ mod tests {
         require_local_with(&nfs.join("target/missing"), "target", "setting", probe).unwrap();
         symlink("loop", local.join("loop")).unwrap();
         assert!(require_local_with(&local.join("loop"), "target", "setting", probe).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_existing_directory_under_a_link_probes_the_destination_mount() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join("alias");
+        let destination = temp.path().join("destination");
+        std::fs::create_dir_all(destination.join("child")).unwrap();
+        std::os::unix::fs::symlink(&destination, &link).unwrap();
+        let child = link.join("child");
+        assert_eq!(existing_directory(&child, 0).unwrap(), child);
+        let expected = destination.join("child").metadata().unwrap();
+        require_local_with(&child, "target", "setting", |path| {
+            let actual = path.metadata()?;
+            assert_eq!(
+                (actual.dev(), actual.ino()),
+                (expected.dev(), expected.ino())
+            );
+            Ok(false)
+        })
+        .unwrap();
     }
 
     #[test]

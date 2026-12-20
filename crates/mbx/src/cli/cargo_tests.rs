@@ -243,33 +243,39 @@ fn cargo_jobs_follow_cargo_cli_and_environment_precedence() {
     };
 
     assert_eq!(
-        cargo_job_limit_with(&args(&["build"]), Some("3"), 12),
+        cargo_job_limit_with(&args(&["build", "-j-1", "-j3"]), Some("-2"), || {
+            panic!("a fixed job limit must not probe CPU availability")
+        }),
         Some(3)
     );
     assert_eq!(
-        cargo_job_limit_with(&args(&["build", "-j4"]), Some("3"), 12),
+        cargo_job_limit_with(&args(&["build"]), Some("3"), || 12),
+        Some(3)
+    );
+    assert_eq!(
+        cargo_job_limit_with(&args(&["build", "-j4"]), Some("3"), || 12),
         Some(4)
     );
     assert_eq!(
-        cargo_job_limit_with(&args(&["build", "--jobs=-2"]), None, 12),
+        cargo_job_limit_with(&args(&["build", "--jobs=-2"]), None, || 12),
         Some(10)
     );
     assert_eq!(
-        cargo_job_limit_with(&args(&["build", "-j", "2"]), Some("7"), 12),
+        cargo_job_limit_with(&args(&["build", "-j", "2"]), Some("7"), || 12),
         Some(2)
     );
     assert_eq!(
-        cargo_job_limit_with(&args(&["build", "-j1", "-j", "5"]), None, 12),
+        cargo_job_limit_with(&args(&["build", "-j1", "-j", "5"]), None, || 12),
         Some(5),
         "Cargo's last occurrence wins"
     );
     assert_eq!(
-        cargo_job_limit_with(&args(&["build", "--jobs", "default"]), Some("2"), 12),
+        cargo_job_limit_with(&args(&["build", "--jobs", "default"]), Some("2"), || 12),
         None,
         "default resets an environment limit"
     );
     assert_eq!(
-        cargo_job_limit_with(&args(&["test", "--", "-j1"]), Some("6"), 12),
+        cargo_job_limit_with(&args(&["test", "--", "-j1"]), Some("6"), || 12),
         Some(6),
         "test-harness arguments are not Cargo options"
     );
@@ -292,17 +298,17 @@ fn nextest_test_threads_are_not_cargo_jobs() {
         &["nextest", "run", "--test-threads", "4"],
     ] {
         assert_eq!(
-            cargo_job_limit_with(&args(threads), Some("3"), 12),
+            cargo_job_limit_with(&args(threads), Some("3"), || 12),
             Some(3),
             "{threads:?} sets nextest's test threads, not Cargo's jobs"
         );
-        assert_eq!(cargo_job_limit_with(&args(threads), None, 12), None);
+        assert_eq!(cargo_job_limit_with(&args(threads), None, || 12), None);
     }
     assert_eq!(
         cargo_job_limit_with(
             &args(&["nextest", "run", "--build-jobs", "2"]),
             Some("3"),
-            12
+            || 12
         ),
         Some(2)
     );
@@ -310,7 +316,7 @@ fn nextest_test_threads_are_not_cargo_jobs() {
         cargo_job_limit_with(
             &args(&["nextest", "run", "--build-jobs=-2", "-j", "1"]),
             None,
-            12
+            || 12
         ),
         Some(10)
     );
@@ -318,7 +324,7 @@ fn nextest_test_threads_are_not_cargo_jobs() {
         cargo_job_limit_with(
             &args(&["nextest", "run", "--", "--build-jobs", "2"]),
             None,
-            12
+            || 12
         ),
         None,
         "test-harness arguments are not nextest options"
@@ -662,14 +668,7 @@ fn lane(
     placement: &TargetViewPlacement,
     arguments: &[String],
 ) -> Option<PathBuf> {
-    check_lane(
-        config,
-        roots,
-        placement,
-        std::ffi::OsStr::new("cargo"),
-        working_dir,
-        arguments,
-    )
+    check_lane(config, roots, placement, working_dir, arguments)
 }
 
 fn arguments(arguments: &[&str]) -> Vec<String> {

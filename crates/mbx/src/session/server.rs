@@ -169,7 +169,7 @@ pub(super) async fn spawn_server(
                     let agent = agent.clone();
                     let task = Arc::clone(&task);
                     connections.spawn(async move {
-                        task.connected.store(true, std::sync::atomic::Ordering::Relaxed);
+                        task.connect(&agent).await;
                         if let Err(error) = agent.handle_connection(stream).await {
                             debug!("cache agent connection failed: {error}");
                         }
@@ -235,7 +235,7 @@ fn spawn_fifo_server(
                                 let result = (|| {
                                     let (reader, writer) = accept_fifo_client(&connection_path)?;
                                     runtime.block_on(async {
-                                        task.connected.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        task.connect(&agent).await;
                                         let stream = tokio::io::join(
                                             BlockingFifoReader(reader),
                                             BlockingFifoWriter(writer),
@@ -470,11 +470,7 @@ mod tests {
                 .is_err_and(|error| socket_bind_unavailable(&error))
         );
         let agent = CacheAgent::new(root.path().join("store"), super::super::VERSION);
-        let task = Arc::new(super::super::SessionTask {
-            identity: std::sync::OnceLock::new(),
-            initialized: tokio::sync::OnceCell::new(),
-            connected: std::sync::atomic::AtomicBool::new(false),
-        });
+        let task = Arc::new(super::super::SessionTask::default());
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (endpoint, server) = spawn_server(&session, agent, task, shutdown_rx)
             .await
@@ -524,11 +520,7 @@ mod tests {
     async fn fifo_transport_serves_the_agent_protocol() {
         let directory = tempfile::tempdir().unwrap();
         let agent = CacheAgent::new(directory.path().join("store"), super::super::VERSION);
-        let task = Arc::new(super::super::SessionTask {
-            identity: std::sync::OnceLock::new(),
-            initialized: tokio::sync::OnceCell::new(),
-            connected: std::sync::atomic::AtomicBool::new(false),
-        });
+        let task = Arc::new(super::super::SessionTask::default());
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (endpoint, server) =
             spawn_fifo_server(directory.path(), agent, task, shutdown_rx).unwrap();
@@ -565,11 +557,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let agent = CacheAgent::new(directory.path().join("store"), super::super::VERSION);
         let observed = agent.clone();
-        let task = Arc::new(super::super::SessionTask {
-            identity: std::sync::OnceLock::new(),
-            initialized: tokio::sync::OnceCell::new(),
-            connected: std::sync::atomic::AtomicBool::new(false),
-        });
+        let task = Arc::new(super::super::SessionTask::default());
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (endpoint, server) =
             spawn_fifo_server(directory.path(), agent, task, shutdown_rx).unwrap();
@@ -640,7 +628,7 @@ pub(super) async fn spawn_server(
                     let agent = agent.clone();
                     let task = Arc::clone(&task);
                     connections.spawn(async move {
-                        task.connected.store(true, std::sync::atomic::Ordering::Relaxed);
+                        task.connect(&agent).await;
                         if let Err(error) = agent.handle_connection(pipe).await {
                             debug!("cache agent connection failed: {error}");
                         }

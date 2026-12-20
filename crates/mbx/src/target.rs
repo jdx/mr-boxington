@@ -1210,6 +1210,9 @@ fn place_with(
 /// mbx's implementation detail: it applies to this checkout while leaving the
 /// project's `.gitignore` untouched.
 fn ignore_managed_link(workspace_root: &Path, target_dir: &Path) -> Result<()> {
+    if target_dir == workspace_root.join("target") && target_explicitly_ignored(workspace_root) {
+        return Ok(());
+    }
     let ignored = Command::new("git")
         .current_dir(workspace_root)
         .env_remove("GIT_DIR")
@@ -1287,6 +1290,30 @@ fn ignore_managed_link(workspace_root: &Path, target_dir: &Path) -> Result<()> {
     writeln!(addition, "{pattern}")?;
     file.write_all(&addition)?;
     Ok(())
+}
+
+// Only prove a literal match in the closest .gitignore. Leave directory
+// patterns, negated globs and anything ambiguous to Git.
+fn target_explicitly_ignored(workspace: &Path) -> bool {
+    let path = workspace.join(".gitignore");
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024)
+    {
+        return false;
+    }
+    let Ok(rules) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    for rule in rules.lines().rev() {
+        if matches!(rule, "/target" | "target") {
+            return true;
+        }
+        if rule.starts_with('!') && !rule.starts_with("!.") {
+            return false;
+        }
+    }
+    false
 }
 
 fn gitignore_path(path: &Path) -> Result<String> {
@@ -1616,6 +1643,16 @@ fn symlink_dir(source: &Path, link: &Path) -> std::io::Result<()> {
 /// view for this workspace or a child of it gets nothing. A checkout that has
 /// genuinely gone back to its own `target/` still expires on schedule.
 pub fn touch_managed(config: &Config, workspace_root: &Path, target_dir: &Path) {
+    finish_managed(config, workspace_root, target_dir, None);
+}
+
+/// Refresh a leased view, recording its built lockfile only on success.
+pub(crate) fn finish_managed(
+    config: &Config,
+    workspace_root: &Path,
+    target_dir: &Path,
+    built_lockfile: Option<&str>,
+) {
     let record_path = view_record_path(&config.target.root, workspace_root);
     if !record_path.exists() {
         return;
@@ -1631,6 +1668,11 @@ pub fn touch_managed(config: &Config, workspace_root: &Path, target_dir: &Path) 
     };
     if !written.starts_with(&expected) {
         return;
+    }
+    if let Some(lockfile) = built_lockfile
+        && let Err(error) = crate::target_outdated::record_build(&expected, lockfile)
+    {
+        log::debug!("the built lockfile was not recorded: {error}");
     }
     if let Err(error) = record_view(&config.target.root, workspace_root) {
         log::debug!("the managed target record was not refreshed: {error}");
@@ -1772,33 +1814,6 @@ impl From<Option<usize>> for EarlyRemoval {
             max_executable_builds,
             outdated_dependencies: false,
         }
-    }
-}
-
-/// Record that a build of `workspace_root` into `target_dir` succeeded with the
-/// lockfile `lockfile` identifies, which lets collection judge the target's
-/// units against it. A target mbx does not manage is left alone.
-pub(crate) fn record_successful_build(
-    config: &Config,
-    workspace_root: &Path,
-    target_dir: &Path,
-    lockfile: &str,
-) {
-    if !view_record_path(&config.target.root, workspace_root).exists() {
-        return;
-    }
-    let managed = view_dir(&config.target.root, workspace_root);
-    let (Ok(written), Ok(expected)) = (
-        std::fs::canonicalize(target_dir),
-        std::fs::canonicalize(&managed),
-    ) else {
-        return;
-    };
-    if !written.starts_with(&expected) {
-        return;
-    }
-    if let Err(error) = crate::target_outdated::record_build(&expected, lockfile) {
-        log::debug!("the built lockfile was not recorded: {error}");
     }
 }
 

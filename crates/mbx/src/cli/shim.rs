@@ -805,9 +805,13 @@ fn path_without_cargo_proxies(
     let mut first_proxy = None;
     let directories = std::env::split_paths(path).filter(|directory| {
         let candidate = directory.join(name);
-        let is_standalone = standalone_shim.is_some_and(|shim| same_path(&candidate, shim));
-        let is_proxy =
-            candidate.is_file() && (is_standalone || is_mise_command_wrapper_path(&candidate));
+        // Without an installed shim, only mise wrapper paths need a filesystem
+        // probe. PATH can include slow mounts even after the real Cargo.
+        let is_proxy = if is_mise_command_wrapper_path(&candidate) {
+            candidate.is_file()
+        } else {
+            standalone_shim.is_some_and(|shim| candidate.is_file() && same_path(&candidate, shim))
+        };
         if is_proxy {
             first_proxy.get_or_insert(candidate);
         }
@@ -938,9 +942,29 @@ fn path_without_shim(shim: &Path, path: &OsStr) -> Result<OsString> {
     let Some(shim_dir) = shim.parent() else {
         return Ok(path.to_owned());
     };
-    std::env::join_paths(
-        std::env::split_paths(path).filter(|directory| !same_path(directory, shim_dir)),
-    )
+    // Canonicalizing each PATH component crosses the mount boundary repeatedly
+    // on WSL. Only an alias of the shim directory can have the same file ID.
+    #[cfg(unix)]
+    let shim_metadata = shim_dir.metadata().ok();
+    std::env::join_paths(crate::util::filter_paths(
+        std::env::split_paths(path),
+        |directory| {
+            if directory == shim_dir {
+                return false;
+            }
+            #[cfg(unix)]
+            if let Some(shim) = &shim_metadata {
+                use std::os::unix::fs::MetadataExt;
+                let Ok(entry) = directory.metadata() else {
+                    return true;
+                };
+                if (entry.dev(), entry.ino()) != (shim.dev(), shim.ino()) {
+                    return true;
+                }
+            }
+            !same_path(directory, shim_dir)
+        },
+    ))
     .map_err(Into::into)
 }
 
@@ -1052,11 +1076,11 @@ fn resolve_real_cargo_from(
     }
     let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
     for directory in std::env::split_paths(path) {
-        if current_dir.is_some_and(|current_dir| same_path(&directory, current_dir)) {
-            continue;
-        }
         let candidate = directory.join(name);
-        if candidate.is_file() && !is_mise_cargo_proxy_path(&candidate) {
+        if candidate.is_file()
+            && current_dir.is_none_or(|current_dir| !same_path(&directory, current_dir))
+            && !is_mise_cargo_proxy_path(&candidate)
+        {
             return Ok(candidate.into_os_string());
         }
     }
@@ -1442,6 +1466,23 @@ mod tests {
     }
 
     #[test]
+    fn explicit_cargo_without_a_shim_still_excludes_late_mise_wrappers() {
+        let directory = tempfile::tempdir().unwrap();
+        let real = directory.path().join("real");
+        let empty = directory.path().join("empty/command-wrappers/bin");
+        let wrapper = directory.path().join("mise/command-wrappers/bin");
+        let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+        for dir in [&real, &wrapper] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(name), b"cargo").unwrap();
+        }
+        let path = std::env::join_paths([&real, &empty, &wrapper]).unwrap();
+        let (filtered, proxy) = path_without_cargo_proxies(&path, None).unwrap();
+        assert_eq!(filtered, std::env::join_paths([real, empty]).unwrap());
+        assert_eq!(proxy, Some(wrapper.join(name)));
+    }
+
+    #[test]
     fn explicit_cargo_excludes_mise_wrapper_from_child_path() {
         let directory = tempfile::tempdir().unwrap();
         let wrapper_dir = directory.path().join("command-wrappers/bin");
@@ -1504,6 +1545,12 @@ mod tests {
         std::fs::write(&real, b"real").unwrap();
         let path = std::env::join_paths([&shim_link, &real_dir]).unwrap();
 
+        let missing = directory.path().join("missing");
+        let mixed = std::env::join_paths([&shim_link, &missing, &shim_dir, &real_dir]).unwrap();
+        assert_eq!(
+            std::env::split_paths(&path_without_shim(&shim, &mixed).unwrap()).collect::<Vec<_>>(),
+            [missing, real_dir]
+        );
         assert_eq!(
             resolve_real_cargo_from(&shim, None, &path, None).unwrap(),
             real.into_os_string()

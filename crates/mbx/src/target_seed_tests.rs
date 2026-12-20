@@ -1245,6 +1245,22 @@ fn a_donor_path_deep_in_a_large_output_file_is_found() {
 }
 
 #[test]
+fn binary_output_preserves_split_unicode_and_lossy_donor_matches() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("binary");
+    for (raw, expected) in [
+        ("/é/out".as_bytes(), "/é/out"),
+        (b"/\xff/out".as_slice(), "/\u{fffd}/out"),
+    ] {
+        let mut contents = vec![0xfe; SCAN_CHUNK - 2];
+        contents.extend_from_slice(raw);
+        std::fs::write(&file, contents).unwrap();
+        let found = donor_path_in_files(directory.path(), &[expected.to_owned()]);
+        assert_eq!(found.as_deref(), Some(expected));
+    }
+}
+
+#[test]
 fn a_donor_path_spelled_with_forward_slashes_is_found() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(

@@ -200,6 +200,64 @@ fn resolve_path_aliases_with(_aliases: &PathAliases, path: &Path) -> PathBuf {
 }
 
 impl PathAliases {
+    /// Reuse up to two intermediate directories beneath a shared root.
+    /// Only list the subtree if its physical spelling matches the expected
+    /// location. In particular, never follow a redirect into an unrelated store.
+    #[cfg(unix)]
+    pub fn prime_subtree(&self, path: &Path, root: &Path, expected: &Path) {
+        let Ok(suffix) = path.strip_prefix(root) else {
+            return;
+        };
+        if !root.is_absolute() || root.components().any(|c| c == Component::ParentDir) {
+            return;
+        }
+        let mut components = suffix.components();
+        let mut directory = root.to_path_buf();
+        let mut physical = expected.to_path_buf();
+        for depth in 0..=2 {
+            let known = self.directories.borrow().get(&directory).cloned();
+            if let Some(known) = known {
+                if known.path != physical {
+                    return;
+                }
+            } else {
+                let resolved = if depth == 0 {
+                    std::fs::canonicalize(&directory)
+                } else {
+                    self.canonicalize(&directory)
+                };
+                if resolved.as_deref().ok() != Some(physical.as_path()) {
+                    return;
+                }
+                self.remember_directory(&directory, physical.clone());
+            }
+            let Some(Component::Normal(name)) = components.next() else {
+                return;
+            };
+            directory.push(name);
+            physical.push(name);
+        }
+    }
+
+    #[cfg(unix)]
+    fn remember_directory(&self, parent: &Path, path: PathBuf) -> std::rc::Rc<ResolvedDirectory> {
+        // An unreadable listing leaves every child on the full call.
+        let entries = std::fs::read_dir(&path)
+            .map(|listing| {
+                listing
+                    .take(MAX_DIRECTORY_ENTRIES)
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let resolved = std::rc::Rc::new(ResolvedDirectory { path, entries });
+        self.directories
+            .borrow_mut()
+            .insert(parent.to_path_buf(), resolved.clone());
+        resolved
+    }
+
     /// `std::fs::canonicalize`, through the directories already resolved.
     #[cfg(unix)]
     fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
@@ -217,26 +275,7 @@ impl PathAliases {
                 // Resolve ancestors with realpath, which looks up their names
                 // without enumerating them. Recursing through this memo would
                 // list /nix/store just to reach a header inside one package.
-                let resolved = std::fs::canonicalize(parent)?;
-                // A listing that cannot be read is an empty one: every child
-                // then takes the full call, which is where it started.
-                let entries = std::fs::read_dir(&resolved)
-                    .map(|listing| {
-                        listing
-                            .take(MAX_DIRECTORY_ENTRIES)
-                            .filter_map(Result::ok)
-                            .map(|entry| entry.file_name())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let resolved = std::rc::Rc::new(ResolvedDirectory {
-                    path: resolved,
-                    entries,
-                });
-                self.directories
-                    .borrow_mut()
-                    .insert(parent.to_path_buf(), resolved.clone());
-                resolved
+                self.remember_directory(parent, std::fs::canonicalize(parent)?)
             }
         };
         let candidate = resolved_parent.path.join(name);
@@ -388,6 +427,35 @@ mod unix_tests {
             .unwrap(),
             "${workspace}/src/late.rs"
         );
+    }
+
+    #[test]
+    fn shared_prefix_resolution_stays_within_the_physical_subtree() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let build = root.join("build");
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&build, &alias).unwrap();
+        std::fs::create_dir_all(build.join("one/id/out")).unwrap();
+        std::fs::create_dir_all(root.join("outside/id/out")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), build.join("two")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), build.join("one/id/link")).unwrap();
+        let aliases = PathAliases::default();
+        for suffix in ["one/id/out", "one/id/link", "one/id/missing", "two/id/out"] {
+            let path = alias.join(suffix);
+            aliases.prime_subtree(&path, &alias, &build);
+        }
+        let cached = aliases.directories.borrow();
+        assert_eq!(cached.len(), 3);
+        assert!(cached.values().all(|d| d.path.starts_with(&build)));
+        drop(cached);
+        for suffix in ["one/id/out", "one/id/link", "one/id/missing", "two/id/out"] {
+            let path = alias.join(suffix);
+            assert_eq!(
+                resolve_path_aliases_with(&aliases, &path),
+                resolve_path_aliases(&path)
+            );
+        }
     }
 
     #[test]

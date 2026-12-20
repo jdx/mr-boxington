@@ -833,11 +833,21 @@ fn scan_file(path: &Path, needles: &[String], budget: &mut u64) -> Option<String
     let Ok(mut file) = std::fs::File::open(path) else {
         return unreadable();
     };
-    let longest = needles.iter().map(String::len).max().unwrap_or(0);
-    let mut window: Vec<u8> = Vec::new();
-    let mut chunk = vec![0u8; SCAN_CHUNK];
+    let overlap = needles
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
+    // A non-UTF-8 donor name has already been rendered lossily. Only then
+    // can replacing invalid bytes in the output create a match.
+    let lossy = needles
+        .iter()
+        .any(|name| name.contains(char::REPLACEMENT_CHARACTER));
+    let mut window = vec![0u8; SCAN_CHUNK + overlap];
+    let mut kept = 0;
     loop {
-        let read = match file.read(&mut chunk) {
+        let read = match file.read(&mut window[kept..kept + SCAN_CHUNK]) {
             Ok(0) => return None,
             Ok(read) => read,
             Err(_) => return unreadable(),
@@ -846,14 +856,19 @@ fn scan_file(path: &Path, needles: &[String], budget: &mut u64) -> Option<String
             return Some(format!("{} (past the scan budget)", path.display()));
         };
         *budget = left;
-        window.extend_from_slice(&chunk[..read]);
-        let text = String::from_utf8_lossy(&window);
-        if let Some(found) = needles.iter().find(|needle| text.contains(needle.as_str())) {
+        let end = kept + read;
+        let bytes = &window[..end];
+        let text = lossy.then(|| String::from_utf8_lossy(bytes));
+        let haystack = text.as_ref().map_or(bytes, |s| s.as_bytes());
+        if let Some(found) = needles
+            .iter()
+            .find(|needle| memchr::memmem::find(haystack, needle.as_bytes()).is_some())
+        {
             return Some(found.clone());
         }
         // Keep the tail, so a path split across two chunks is still found.
-        let keep = longest.saturating_sub(1).min(window.len());
-        window.drain(..window.len() - keep);
+        kept = overlap.min(end);
+        window.copy_within(end - kept..end, 0);
     }
 }
 

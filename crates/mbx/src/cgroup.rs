@@ -533,7 +533,6 @@ fn domains_for(groups: &str, mounts: &str, controller: &str) -> Vec<Domain> {
         .lines()
         .filter_map(|line| {
             let (left, right) = line.split_once(" - ")?;
-            let fields: Vec<_> = left.split_whitespace().collect();
             let mut options = right.split_whitespace();
             let fs = options.next()?;
             options.next()?;
@@ -543,8 +542,9 @@ fn domains_for(groups: &str, mounts: &str, controller: &str) -> Vec<Domain> {
                 "cgroup" if super_options.split(',').any(|name| name == controller) => false,
                 _ => return None,
             };
-            let root = mount_path(fields.get(3)?)?;
-            let mount = mount_path(fields.get(4)?)?;
+            let mut fields = left.split_whitespace();
+            let root = mount_path(fields.nth(3)?)?;
+            let mount = mount_path(fields.next()?)?;
             let (_, member) = memberships
                 .iter()
                 .find(|(version, path)| *version == v2 && path.starts_with(&root))?;

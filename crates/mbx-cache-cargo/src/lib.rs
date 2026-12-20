@@ -77,6 +77,41 @@ pub struct CargoInvocation {
     pub build_identity: String,
 }
 
+/// Cargo's resolved paths without reading the lockfile for a prediction identity.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CargoRoots {
+    /// Member manifests, when reported by Cargo.
+    pub workspace_members: Option<Vec<PathBuf>>,
+    /// Workspace root.
+    pub workspace_root: PathBuf,
+    /// Output directory.
+    pub target_dir: PathBuf,
+    /// Intermediate directory, if reported.
+    pub build_dir: Option<PathBuf>,
+    /// Whether a flag, environment variable, or Cargo configuration named the
+    /// target directory outright.
+    ///
+    /// Cargo prefers `--target-dir` over `CARGO_TARGET_DIR`, so a build carrying
+    /// that flag cannot be moved by setting the environment: cargo would write
+    /// where the flag says while the shim had been told the managed path, and
+    /// the whole build would stop keying against anything it could reuse. The
+    /// value can equal the default location and still have been asked for, so
+    /// comparing paths cannot answer this.
+    pub target_dir_requested: bool,
+}
+
+impl CargoRoots {
+    fn into_invocation(self, arguments: &[String]) -> CargoInvocation {
+        CargoInvocation {
+            build_identity: build_identity(&self.workspace_root, arguments),
+            workspace_root: self.workspace_root,
+            target_dir: self.target_dir,
+            target_dir_requested: self.target_dir_requested,
+            build_dir: self.build_dir,
+        }
+    }
+}
+
 /// Resolve one Cargo invocation exactly enough for a cache session.
 pub fn resolve(
     cargo: &OsStr,
@@ -222,7 +257,7 @@ fn try_resolve_reported_from_home(
         target_dir_env,
         false,
     )
-    .map(|(invocation, _)| invocation)
+    .map(|roots| roots.into_invocation(arguments))
 }
 
 /// Resolve Cargo's roots and the manifests of its workspace members together.
@@ -236,6 +271,18 @@ pub fn try_resolve_reported_with_members(
     working_dir: &Path,
     target_dir_env: Option<OsString>,
 ) -> Result<(CargoInvocation, Option<Vec<PathBuf>>), ProbeFailure> {
+    let mut roots = try_resolve_roots_with_members(cargo, arguments, working_dir, target_dir_env)?;
+    let members = roots.workspace_members.take();
+    Ok((roots.into_invocation(arguments), members))
+}
+
+/// Resolve paths for callers that compute the build identity later, at session start.
+pub fn try_resolve_roots_with_members(
+    cargo: &OsStr,
+    arguments: &[String],
+    working_dir: &Path,
+    target_dir_env: Option<OsString>,
+) -> Result<CargoRoots, ProbeFailure> {
     resolve_reported_with_members_from_home(
         cache_root().as_deref(),
         effective_cargo_home().as_deref(),
@@ -255,7 +302,7 @@ fn resolve_reported_with_members_from_home(
     working_dir: &Path,
     target_dir_env: Option<OsString>,
     require_members: bool,
-) -> Result<(CargoInvocation, Option<Vec<PathBuf>>), ProbeFailure> {
+) -> Result<CargoRoots, ProbeFailure> {
     let (reported, arguments) = probed_roots(
         cache,
         cargo_home,
@@ -266,9 +313,9 @@ fn resolve_reported_with_members_from_home(
         require_members,
     );
     let metadata = reported?;
-    let invocation =
-        resolve_with_reported(arguments, working_dir, target_dir_env, Some(metadata.roots));
-    Ok((invocation, metadata.workspace_members))
+    let mut roots = resolve_paths(arguments, working_dir, target_dir_env, Some(metadata.roots));
+    roots.workspace_members = metadata.workspace_members;
+    Ok(roots)
 }
 
 /// The workspace root, target directory, and build directory Cargo reported.
@@ -380,6 +427,15 @@ fn resolve_with_reported(
     target_dir_env: Option<OsString>,
     reported: Option<(PathBuf, PathBuf, Option<PathBuf>)>,
 ) -> CargoInvocation {
+    resolve_paths(arguments, working_dir, target_dir_env, reported).into_invocation(arguments)
+}
+
+fn resolve_paths(
+    arguments: &[String],
+    working_dir: &Path,
+    target_dir_env: Option<OsString>,
+    reported: Option<ReportedRoots>,
+) -> CargoRoots {
     let cargo_args = cargo_arguments(arguments);
     let install_source = path_install_dir(cargo_args, working_dir);
     let invocation_dir = if install_source.is_some() {
@@ -411,13 +467,12 @@ fn resolve_with_reported(
                 .map(|value| absolute(&invocation_dir, &value.to_string_lossy()))
         })
         .unwrap_or_else(|| workspace_root.join("target"));
-    let build_identity = build_identity(&workspace_root, arguments);
-    CargoInvocation {
+    CargoRoots {
+        workspace_members: None,
         workspace_root,
         target_dir,
         target_dir_requested,
         build_dir,
-        build_identity,
     }
 }
 
@@ -583,6 +638,9 @@ fn workspace_marker(workspace_root: &Path) -> String {
 /// give such a checkout an identity no earlier state of its lockfile can
 /// match, so it could never inherit their predictions.
 fn lockfile_marker(lock: &[u8]) -> String {
+    if !lock.contains(&b'\r') {
+        return CacheDigest::blake3(lock).hash;
+    }
     let mut normalized = Vec::with_capacity(lock.len());
     let mut bytes = lock.iter().copied().peekable();
     while let Some(byte) = bytes.next() {
@@ -1044,7 +1102,7 @@ fn recalled_cargo_roots(
         );
     }
     let probe = cache.and_then(|cache| {
-        ProbeRecord::describe(
+        ProbeInputs::describe(
             cache,
             cargo_home,
             cargo,
@@ -1053,11 +1111,12 @@ fn recalled_cargo_roots(
             target_dir_env,
         )
     });
-    if let Some(recalled) = probe.as_ref().and_then(ProbeRecord::recall)
+    if let Some(recalled) = probe.as_ref().and_then(ProbeInputs::recall)
         && (!require_members || recalled.workspace_members.is_some())
     {
         return Ok(recalled);
     }
+    let probe = probe.and_then(ProbeInputs::pin);
     let roots = cargo_roots(cargo, arguments, working_dir, target_dir_env)?;
     if let Some(probe) = probe {
         probe.remember(&roots);
@@ -1205,9 +1264,13 @@ const FINE_TIMESTAMP_RACE_WINDOW: std::time::Duration = std::time::Duration::fro
 /// (FAT).
 const COARSE_TIMESTAMP_RACE_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
-impl ProbeRecord {
-    /// Describe the probe about to run, or nothing when some input cannot be
-    /// pinned, in which case the probe runs and is not remembered.
+struct ProbeInputs {
+    key: ProbeKey,
+    path: PathBuf,
+    watched: Vec<PathBuf>,
+}
+
+impl ProbeInputs {
     fn describe(
         cache: &Path,
         cargo_home: Option<&Path>,
@@ -1277,21 +1340,28 @@ impl ProbeRecord {
         {
             return None;
         }
-        let observed_at = SystemTime::now();
-        let pins = watched
-            .into_iter()
-            .map(Pin::describe)
-            .collect::<Option<Vec<_>>>()?;
         let selector = canonical_json(&key).ok()?;
         let path = cache
             .join("cargo-roots")
             .join("v1")
             .join(format!("{}.json", CacheDigest::blake3(&selector).hash));
-        Some(Self {
+        Some(Self { key, path, watched })
+    }
+
+    /// Take new pins just before running Cargo. A cache hit already validates
+    /// the saved pins, including the workspace members discovered by Cargo.
+    fn pin(self) -> Option<ProbeRecord> {
+        let observed_at = SystemTime::now();
+        let pins = self
+            .watched
+            .into_iter()
+            .map(Pin::describe)
+            .collect::<Option<Vec<_>>>()?;
+        Some(ProbeRecord {
             version: PROBE_RECORD_VERSION,
-            key,
+            key: self.key,
             pins,
-            path,
+            path: self.path,
             observed_at: Some(observed_at),
             workspace_root: PathBuf::new(),
             target_dir: PathBuf::new(),
@@ -1306,6 +1376,12 @@ impl ProbeRecord {
         let recorded: ProbeRecord = serde_json::from_slice(&bytes).ok()?;
         if recorded.version != PROBE_RECORD_VERSION
             || recorded.key != self.key
+            || !recorded
+                .pins
+                .iter()
+                .take(self.watched.len())
+                .map(|pin| &pin.path)
+                .eq(&self.watched)
             || !recorded.pins.iter().all(Pin::holds)
         {
             return None;
@@ -1319,7 +1395,9 @@ impl ProbeRecord {
             workspace_members: recorded.workspace_members,
         })
     }
+}
 
+impl ProbeRecord {
     /// Leave the answer behind for the next invocation. Best-effort: a
     /// record that cannot be written costs the next build a probe.
     fn remember(mut self, metadata: &ReportedMetadata) {
@@ -2380,7 +2458,7 @@ mod tests {
             .unwrap()
         };
         for _ in 0..2 {
-            assert_eq!(resolve().1, Some(vec![member.clone()]));
+            assert_eq!(resolve().workspace_members, Some(vec![member.clone()]));
         }
         assert_eq!(probes(&log), 1);
         let logged = std::fs::read_to_string(&log).unwrap();
@@ -2443,7 +2521,7 @@ mod tests {
             )
             .unwrap();
             settle();
-            let (_, members) = resolve_reported_with_members_from_home(
+            let roots = resolve_reported_with_members_from_home(
                 Some(cache.path()),
                 None,
                 cargo.as_os_str(),
@@ -2453,7 +2531,7 @@ mod tests {
                 true,
             )
             .unwrap();
-            assert_eq!(members.unwrap().len(), count);
+            assert_eq!(roots.workspace_members.unwrap().len(), count);
             assert_eq!(probes(&log), count);
             resolve_reported_from_home(
                 Some(cache.path()),
@@ -2511,7 +2589,7 @@ mod tests {
         let resolved = resolve_with_reported(&arguments, root, None, Some(roots.clone()));
         assert_eq!(resolved.build_dir, roots.2);
         let describe = || {
-            ProbeRecord::describe(
+            ProbeInputs::describe(
                 cache.path(),
                 None,
                 OsStr::new("cargo"),
@@ -2522,7 +2600,7 @@ mod tests {
             .unwrap()
         };
         settle();
-        describe().remember(&ReportedMetadata {
+        describe().pin().unwrap().remember(&ReportedMetadata {
             roots: roots.clone(),
             workspace_members: None,
         });
@@ -2530,6 +2608,9 @@ mod tests {
             describe().recall().map(|metadata| metadata.roots),
             Some(roots.clone())
         );
+        let mut changed = describe();
+        changed.watched.push(root.join("new-config.toml"));
+        assert!(changed.recall().is_none());
         let old_cargo =
             resolve_with_reported(&arguments, root, None, Some((roots.0, roots.1, None)));
         assert_eq!(old_cargo.build_dir, None);

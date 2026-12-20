@@ -80,6 +80,38 @@ fn concurrent_retirements_get_distinct_staging_paths() {
     assert_ne!(first, second);
 }
 
+#[test]
+fn target_link_shortcut_requires_an_unambiguous_file_pattern() {
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join(".gitignore");
+    assert!(!target_explicitly_ignored(workspace.path()));
+    for (rules, expected) in [
+        ("target/\n", false),
+        ("target\n!/target\n", false),
+        ("/target\n!t*\n", false),
+        ("/target\n!Target \n", false),
+        ("!/target\ntarget\n", true),
+        ("/target\r\n!.env.sample\r\n", true),
+    ] {
+        std::fs::write(&path, rules).unwrap();
+        assert_eq!(
+            target_explicitly_ignored(workspace.path()),
+            expected,
+            "{rules:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_gitignore_cannot_prove_the_target_is_ignored() {
+    let workspace = tempfile::tempdir().unwrap();
+    let rules = workspace.path().join("rules");
+    std::fs::write(&rules, "/target\n").unwrap();
+    std::os::unix::fs::symlink(rules, workspace.path().join(".gitignore")).unwrap();
+    assert!(!target_explicitly_ignored(workspace.path()));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_directory_only_gitignore_still_hides_the_managed_link() {
@@ -2203,7 +2235,12 @@ fn collection_removes_a_replaced_dependency_version_after_a_successful_build() {
     assert_eq!(sweep().removed_units, 0, "no build has succeeded yet");
 
     let lockfile = crate::target_outdated::lockfile_digest(&workspace).unwrap();
-    record_successful_build(&config, &workspace, &workspace.join("target"), &lockfile);
+    finish_managed(
+        &config,
+        &workspace,
+        &workspace.join("target"),
+        Some(&lockfile),
+    );
     assert_eq!(sweep().removed_units, 0, "the lockfile was only just built");
 
     crate::filetime_compat::set_file_mtime(view.join(".mbx-built-lockfile"), three_days_ago)
