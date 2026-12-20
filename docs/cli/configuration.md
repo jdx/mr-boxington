@@ -289,6 +289,8 @@ Free space to keep on the disks that hold the cache directory and managed target
 
 Below it, sweeps run more often and collect private state, generated source trees, managed targets, and shared store objects past their budgets to free the shortfall. Active state and explicitly kept targets stay, so the disk can remain short.
 
+Each account collects only its own cache, and only when it builds. On a machine several accounts share, every collection records its cache in `/var/tmp/mbx-caches`, so a collection that leaves the disk short, and `mbx doctor`, name the other accounts' caches on that disk and the account to run `mbx gc` as.
+
 ### `gc.rustc_max_age`
 
 - **Type:** `duration`

@@ -349,6 +349,15 @@ pub(super) fn run(
     }
     let final_non_store_bytes =
         remeasured_non_store_bytes(config, retention, non_store_bytes, low_disk_freed);
+    if !dry_run {
+        record_holdings(
+            config,
+            report_outcome.remaining_bytes,
+            final_non_store_bytes,
+            merged_build_server_report(build_server.as_ref(), low_disk.build_server.as_ref())
+                .remaining_bytes,
+        );
+    }
     if let Some(warning) = total_budget_warning(
         retention,
         final_non_store_bytes.map(|bytes| report_outcome.remaining_bytes.saturating_add(bytes)),
@@ -1040,8 +1049,46 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         log::warn!("{warning}");
         sweep.lines.push(warning);
     }
+    record_holdings(
+        config,
+        report_outcome.remaining_bytes,
+        non_store_bytes,
+        merged_build_server_report(build_server.as_ref(), low_disk.build_server.as_ref())
+            .remaining_bytes,
+    );
     warn_if_still_low(config, retention);
     sweep
+}
+
+/// Leave a record of what this cache occupies after a collection, for other
+/// accounts on the machine whose collections find their disk still short.
+/// See [`crate::shared_disk`].
+fn record_holdings(
+    config: &Config,
+    store_bytes: u64,
+    non_store_bytes: Option<u64>,
+    build_server_bytes: u64,
+) {
+    let Some(root) = crate::shared_disk::root() else {
+        return;
+    };
+    let mut cache_bytes = store_bytes.saturating_add(build_server_bytes);
+    let mut targets = None;
+    if let Some(non_store) = non_store_bytes {
+        if crate::util::same_disk(&config.cache_dir, &config.target.root) {
+            cache_bytes = cache_bytes.saturating_add(non_store);
+        } else {
+            // Targets on a disk of their own count against that disk.
+            let target_bytes = target::stats(&config.target.root).map_or(0, |stats| stats.bytes);
+            cache_bytes = cache_bytes.saturating_add(non_store.saturating_sub(target_bytes));
+            targets = crate::shared_disk::Holding::at(&config.target.root, target_bytes);
+        }
+    }
+    let holdings: Vec<_> = crate::shared_disk::Holding::at(&config.cache_dir, cache_bytes)
+        .into_iter()
+        .chain(targets)
+        .collect();
+    crate::shared_disk::record(&root, &holdings);
 }
 
 /// Begin the sweep log again for the collector holding the sweep lock.
@@ -2225,8 +2272,16 @@ fn warn_if_still_low(config: &Config, retention: &RetentionSettings) {
         .then(|| low_disk(retention, &config.target.root))
         .flatten();
     for disk in cache.into_iter().chain(target) {
+        // Another account's cache is the usual something else on a shared
+        // machine, and only that account can collect it.
+        let others = crate::shared_disk::root()
+            .map(|root| crate::shared_disk::neighbors(&root, &disk.path))
+            .unwrap_or_default();
+        let others = crate::shared_disk::describe(&others, std::time::SystemTime::now())
+            .map(|others| format!("; {others}"))
+            .unwrap_or_default();
         log::warn!(
-            "the disk holding {} still has {} free after collection, under the {} minimum; collection removed everything it is allowed to remove (active state and explicitly kept targets are retained), so something else may be using the disk",
+            "the disk holding {} still has {} free after collection, under the {} minimum; collection removed everything it is allowed to remove (active state and explicitly kept targets are retained), so something else may be using the disk{others}",
             disk.path.display(),
             ByteSize::b(disk.available).display().iec(),
             ByteSize::b(disk.min_free).display().iec(),

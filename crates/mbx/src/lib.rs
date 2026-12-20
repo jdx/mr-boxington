@@ -91,6 +91,7 @@ mod retired;
 mod rustc;
 mod rustdoc;
 mod scheduler;
+mod shared_disk;
 mod storage;
 #[doc(hidden)]
 pub mod supervision;

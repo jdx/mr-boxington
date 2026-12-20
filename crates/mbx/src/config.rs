@@ -907,6 +907,12 @@ struct RawGc {
     /// source trees, managed targets, and shared store objects past their
     /// budgets to free the shortfall. Active state and explicitly kept targets
     /// stay, so the disk can remain short.
+    ///
+    /// Each account collects only its own cache, and only when it builds. On
+    /// a machine several accounts share, every collection records its cache
+    /// in `/var/tmp/mbx-caches`, so a collection that leaves the disk short,
+    /// and `mbx doctor`, name the other accounts' caches on that disk and the
+    /// account to run `mbx gc` as.
     #[usage(
         env = "MBX_GC_MIN_FREE_SIZE",
         default_note = "10% of each disk, from 5 GiB to 50 GiB, and at most a quarter of the disk"
