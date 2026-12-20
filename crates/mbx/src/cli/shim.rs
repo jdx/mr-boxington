@@ -769,7 +769,6 @@ fn prepare_explicit_cargo_environment() -> Result<()> {
         None => CargoProxyScan {
             path: OsString::new(),
             first_proxy: None,
-            has_mise_command_wrapper: false,
             first_mise_shim: None,
         },
     };
@@ -780,12 +779,11 @@ fn prepare_explicit_cargo_environment() -> Result<()> {
             !is_mise_command_wrapper_path(candidate) && is_mise_cargo_proxy_path(candidate)
         });
     let (proxy, skip_mise_shims) = if let Some(proxy) = scan.first_proxy {
-        // An active mise command wrapper on PATH already proves mise wraps
-        // `cargo`, so its `mise/shims/cargo` shim would also bounce back into
-        // mbx without needing to read mise config files.
-        let skip = scan.has_mise_command_wrapper
-            || ((scan.first_mise_shim.is_some() || configured_is_mise_shim)
-                && mise_cargo_wrapper_configured_in_env());
+        // Only skip `mise/shims/cargo` when mise's active configuration maps
+        // `wrappers.cargo` to mbx — a non-mbx command wrapper or plain
+        // mise-managed Rust toolchain must not have its shim skipped.
+        let skip = (scan.first_mise_shim.is_some() || configured_is_mise_shim)
+            && mise_cargo_wrapper_configured_in_env();
         (Some(proxy), skip)
     } else if let Some(mise_shim) = scan.first_mise_shim
         && mise_cargo_wrapper_configured_in_env()
@@ -829,7 +827,6 @@ fn prepare_explicit_cargo_environment() -> Result<()> {
 struct CargoProxyScan {
     path: OsString,
     first_proxy: Option<PathBuf>,
-    has_mise_command_wrapper: bool,
     first_mise_shim: Option<PathBuf>,
 }
 
@@ -839,7 +836,6 @@ fn path_without_cargo_proxies(
 ) -> Result<CargoProxyScan> {
     let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
     let mut first_proxy = None;
-    let mut has_mise_command_wrapper = false;
     let mut first_mise_shim = None;
     let directories = std::env::split_paths(path).filter(|directory| {
         let candidate = directory.join(name);
@@ -848,7 +844,6 @@ fn path_without_cargo_proxies(
         // Cargo.
         if is_mise_command_wrapper_path(&candidate) {
             if candidate.is_file() {
-                has_mise_command_wrapper = true;
                 first_proxy.get_or_insert(candidate);
                 return false;
             }
@@ -869,16 +864,15 @@ fn path_without_cargo_proxies(
     Ok(CargoProxyScan {
         path: std::env::join_paths(directories)?,
         first_proxy,
-        has_mise_command_wrapper,
         first_mise_shim,
     })
 }
 
 /// Whether mise's active configuration on disk maps `wrappers.cargo` to mbx.
 ///
-/// Only consulted when a `mise/shims/cargo` entry is encountered without an
-/// active `command-wrappers/bin/cargo` on PATH, so mise-managed Rust shims
-/// without an mbx wrapper continue to resolve through mise.
+/// Consulted only when a `mise/shims/cargo` entry is encountered, so
+/// mise-managed Rust shims and non-mbx cargo wrappers continue to resolve
+/// through mise.
 fn mise_cargo_wrapper_configured_in_env() -> bool {
     let cwd = std::env::current_dir().ok();
     let home = dirs::home_dir();
@@ -895,6 +889,16 @@ fn mise_config_files_in(
     env_get: impl Fn(&str) -> Option<OsString>,
 ) -> Vec<PathBuf> {
     let mut files = Vec::new();
+    let mise_envs: Vec<String> = env_get("MISE_ENV")
+        .and_then(|value| value.into_string().ok())
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|env| !env.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
     if let Some(global) = env_get("MISE_GLOBAL_CONFIG_FILE").filter(|value| !value.is_empty()) {
         files.push(PathBuf::from(global));
     } else {
@@ -918,7 +922,17 @@ fn mise_config_files_in(
                 conf_d.sort();
                 files.extend(conf_d);
             }
+            for env in &mise_envs {
+                files.push(global_dir.join(format!("config.{env}.toml")));
+            }
             files.push(global_dir.join("config.local.toml"));
+            for env in &mise_envs {
+                files.push(global_dir.join(format!("config.{env}.local.toml")));
+            }
+            files.push(global_dir.join("config.override.toml"));
+            for env in &mise_envs {
+                files.push(global_dir.join(format!("config.{env}.override.toml")));
+            }
         }
     }
     if let Some(cwd) = cwd {
@@ -932,9 +946,35 @@ fn mise_config_files_in(
             if let Some(name) = &default_name {
                 files.push(directory.join(name));
             }
+            for env in &mise_envs {
+                files.push(directory.join(".mise").join(format!("config.{env}.toml")));
+                files.push(directory.join(format!("mise.{env}.toml")));
+                files.push(directory.join(format!(".mise.{env}.toml")));
+            }
             files.push(directory.join(".mise").join("config.local.toml"));
             files.push(directory.join("mise.local.toml"));
             files.push(directory.join(".mise.local.toml"));
+            for env in &mise_envs {
+                files.push(
+                    directory
+                        .join(".mise")
+                        .join(format!("config.{env}.local.toml")),
+                );
+                files.push(directory.join(format!("mise.{env}.local.toml")));
+                files.push(directory.join(format!(".mise.{env}.local.toml")));
+            }
+            files.push(directory.join(".mise").join("config.override.toml"));
+            files.push(directory.join("mise.override.toml"));
+            files.push(directory.join(".mise.override.toml"));
+            for env in &mise_envs {
+                files.push(
+                    directory
+                        .join(".mise")
+                        .join(format!("config.{env}.override.toml")),
+                );
+                files.push(directory.join(format!("mise.{env}.override.toml")));
+                files.push(directory.join(format!(".mise.{env}.override.toml")));
+            }
         }
     }
     if let Some(explicit) = env_get("MISE_CONFIG_FILE").filter(|value| !value.is_empty()) {
@@ -1606,7 +1646,6 @@ mod tests {
         let scan = path_without_cargo_proxies(&path, None).unwrap();
         assert_eq!(scan.path, std::env::join_paths([real, empty]).unwrap());
         assert_eq!(scan.first_proxy, Some(wrapper.join(name)));
-        assert!(scan.has_mise_command_wrapper);
         assert_eq!(scan.first_mise_shim, None);
     }
 
@@ -1644,7 +1683,6 @@ mod tests {
         let scan = path_without_cargo_proxies(&path, Some(&shim)).unwrap();
 
         assert_eq!(scan.first_proxy, Some(wrapper.clone()));
-        assert!(scan.has_mise_command_wrapper);
         assert_eq!(scan.first_mise_shim, Some(mise_shim.clone()));
         // Keep mise/shims on PATH so unrelated mise-shimmed tools keep working.
         assert_eq!(
@@ -1701,7 +1739,6 @@ mod tests {
         let path_with_system =
             std::env::join_paths([&shim_dir, &mise_shims_dir, &system_dir]).unwrap();
         let scan = path_without_cargo_proxies(&path_with_system, Some(&shim)).unwrap();
-        assert!(!scan.has_mise_command_wrapper);
         assert_eq!(scan.first_mise_shim, Some(mise_shim.clone()));
         assert_eq!(
             resolve_explicit_cargo(&shim, Some(&shim), None, &scan.path, None, false).unwrap(),

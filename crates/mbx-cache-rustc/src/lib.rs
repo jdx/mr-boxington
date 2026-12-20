@@ -3199,7 +3199,7 @@ impl<'a> ActionBuilder<'a> {
         let invocation = self.invocation_descriptor()?;
         let environment = self.environment_descriptor()?;
 
-        let native_prefixes = self.native_search_prefixes()?;
+        let native_prefixes = self.native_search_prefixes();
         let mut inputs = BTreeMap::<String, CacheDigest>::new();
         for input in &self.context.inputs {
             input
@@ -3303,7 +3303,7 @@ impl<'a> ActionBuilder<'a> {
     fn check_link_resources_are_the_hashed_files(
         &self,
         inputs: &BTreeMap<String, CacheDigest>,
-        native_prefixes: &[(PathBuf, String)],
+        native_prefixes: &[(PathBuf, std::cell::OnceCell<Result<String, BypassReason>>)],
     ) -> Result<(), BypassReason> {
         for argument in &self.invocation.arguments {
             let Argument::LinkResource(path) = argument else {
@@ -3477,23 +3477,24 @@ impl<'a> ActionBuilder<'a> {
             .collect()
     }
 
-    fn native_search_prefixes(&self) -> Result<Vec<(PathBuf, String)>, BypassReason> {
+    fn native_search_prefixes(
+        &self,
+    ) -> Vec<(PathBuf, std::cell::OnceCell<Result<String, BypassReason>>)> {
         let mut prefixes = Vec::new();
         let mut seen = BTreeSet::new();
         for directory in self.invocation.native_search_paths() {
             let directory = normalize_components(&self.context.working_dir.join(directory));
             if seen.insert(directory.clone()) {
-                let normalized = self.normalize_path(&directory)?;
-                prefixes.push((directory, normalized));
+                prefixes.push((directory, std::cell::OnceCell::new()));
             }
         }
-        Ok(prefixes)
+        prefixes
     }
 
     fn normalize_input_path_with_prefixes(
         &self,
         path: &Path,
-        native_prefixes: &[(PathBuf, String)],
+        native_prefixes: &[(PathBuf, std::cell::OnceCell<Result<String, BypassReason>>)],
     ) -> Result<String, BypassReason> {
         let absolute = normalize_components(&self.context.working_dir.join(path));
         for (directory, normalized_directory) in native_prefixes {
@@ -3514,6 +3515,11 @@ impl<'a> ActionBuilder<'a> {
                     .collect::<Result<Vec<_>, _>>()?
                     .join("/");
                 if !suffix.is_empty() {
+                    let normalized_directory =
+                        match normalized_directory.get_or_init(|| self.normalize_path(directory)) {
+                            Ok(normalized) => normalized.as_str(),
+                            Err(reason) => return Err(reason.clone()),
+                        };
                     return Ok(format!("{normalized_directory}/{suffix}"));
                 }
             }
