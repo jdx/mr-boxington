@@ -957,13 +957,17 @@ mod tests {
     fn default_stats_ignores_observations_in_text_and_json() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::for_test(dir.path());
-        let before = crate::stats::collect(&config.store_dir(), &config.target.root).unwrap();
+        let before =
+            crate::stats::collect(&config.store_dir(), &config.target.root, &config.cache_dir)
+                .unwrap();
         append(
             &dir.path().join(SCHEDULER_DIR),
             observation(Some(500), "failed", 1000),
         )
         .unwrap();
-        let after = crate::stats::collect(&config.store_dir(), &config.target.root).unwrap();
+        let after =
+            crate::stats::collect(&config.store_dir(), &config.target.root, &config.cache_dir)
+                .unwrap();
         assert_eq!(before.text(false), after.text(false));
         assert_eq!(
             serde_json::to_value(before).unwrap(),

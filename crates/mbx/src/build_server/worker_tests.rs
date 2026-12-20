@@ -65,9 +65,7 @@ fn the_compiler_can_write_its_outputs_and_cannot_change_a_stored_input() {
     }
     let scratch = tempfile::tempdir().unwrap();
     let scratch = scratch.path().canonicalize().unwrap();
-    let store = InputStore {
-        root: scratch.join("inputs"),
-    };
+    let store = InputStore::new(scratch.join("inputs"), &scratch.join("work")).unwrap();
     let content = b"what the client sent\n";
     let digest = CacheDigest::blake3(content);
     store.receive(&digest, &mut &content[..]).unwrap();
@@ -341,4 +339,163 @@ fn a_missing_sandbox_is_reported_ahead_of_a_missing_target() {
         .unwrap();
     assert!(!refusal.target);
     assert!(admissible(Ok(toolchain()), || Ok(())).is_ok());
+}
+
+#[test]
+fn an_input_a_compilation_uses_outlives_its_eviction_from_the_store() {
+    use super::super::inputs;
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let state = scratch.join("build-server");
+    let root = inputs::inputs_dir(&state);
+    let held = b"an input this server already had\n";
+    let held_digest = CacheDigest::blake3(held);
+    let sent = b"an input the client sends\n";
+    let sent_digest = CacheDigest::blake3(sent);
+    // Received for an earlier compilation, whose directory is gone.
+    InputStore::new(root.clone(), &scratch.join("earlier"))
+        .unwrap()
+        .receive(&held_digest, &mut &held[..])
+        .unwrap();
+
+    let work = inputs::work_dir(&state).join("job-running");
+    let store = InputStore::new(root, &work).unwrap();
+    assert!(store.claim(&held_digest));
+    assert!(!store.claim(&sent_digest), "what is not here is asked for");
+    store.receive(&sent_digest, &mut &sent[..]).unwrap();
+    assert_eq!(store.added(), sent.len() as u64);
+
+    // `mbx gc` on a disk that is out of space, or a budget of nothing:
+    // every input goes from the store while the compilation is between
+    // receiving its inputs and laying out its sandbox.
+    let _lock = inputs::lock(&state, true).unwrap();
+    let outcome = inputs::collect(&state, Some(0), Some(inputs::INPUT_RETENTION), false).unwrap();
+    assert_eq!(outcome.removed_inputs, 2);
+    assert_eq!(outcome.remaining_inputs, 0);
+    assert!(!store.plain_path(&held_digest).exists());
+    assert!(!store.plain_path(&sent_digest).exists());
+    assert!(work.exists(), "a running compilation's directory stays");
+
+    let file = |path: &str, digest: &CacheDigest, executable: bool| InputFile {
+        path: PathBuf::from(path),
+        digest: digest.clone(),
+        executable,
+    };
+    let execute = Execute {
+        working_dir: PathBuf::from("/client/package"),
+        roots: vec![PathBuf::from("/client/package")],
+        files: vec![
+            file("/client/package/src/lib.rs", &held_digest, false),
+            file("/client/package/src/sent.rs", &sent_digest, false),
+            file("/client/package/bin/tool", &held_digest, true),
+        ],
+        ..Execute::default()
+    };
+    let sandbox = sandbox(&execute.roots, &work, &[]);
+    sandbox.populate(&execute, &store).unwrap();
+    let read = |path: &str| std::fs::read(sandbox.locate(Path::new(path)).unwrap()).unwrap();
+    assert_eq!(read("/client/package/src/lib.rs"), held);
+    assert_eq!(read("/client/package/src/sent.rs"), sent);
+    assert_eq!(read("/client/package/bin/tool"), held);
+    let tool = sandbox
+        .locate(Path::new("/client/package/bin/tool"))
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(tool).unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+}
+
+#[test]
+fn using_a_stored_input_marks_it_used() {
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let store = InputStore::new(scratch.join("inputs"), &scratch.join("job")).unwrap();
+    let content = b"used now and then\n";
+    let digest = CacheDigest::blake3(content);
+    store.receive(&digest, &mut &content[..]).unwrap();
+    let stored = store.plain_path(&digest);
+    let long_ago = SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60);
+    std::fs::File::open(&stored)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_accessed(long_ago))
+        .unwrap();
+
+    let later = InputStore::new(scratch.join("inputs"), &scratch.join("later")).unwrap();
+    assert!(later.claim(&digest));
+
+    let used = std::fs::metadata(&stored).unwrap().accessed().unwrap();
+    assert!(
+        used.elapsed().unwrap() < Duration::from_secs(60),
+        "eviction goes by this"
+    );
+    assert_eq!(later.added(), 0, "nothing was received");
+}
+
+#[test]
+fn a_damaged_stored_input_is_not_claimed() {
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let store = InputStore::new(scratch.join("inputs"), &scratch.join("job")).unwrap();
+    let content = b"the whole file\n";
+    let digest = CacheDigest::blake3(content);
+    let stored = store.plain_path(&digest);
+    std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+    std::fs::write(&stored, b"the wh").unwrap();
+
+    assert!(!store.claim(&digest));
+    assert!(!store.claimed_path(&digest).exists());
+    store.receive(&digest, &mut &content[..]).unwrap();
+    assert_eq!(std::fs::read(&stored).unwrap(), content);
+    assert_eq!(std::fs::read(store.claimed_path(&digest)).unwrap(), content);
+}
+
+#[test]
+fn using_a_stored_executable_copy_marks_it_used() {
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let store = InputStore::new(scratch.join("inputs"), &scratch.join("job")).unwrap();
+    let content = b"#!/bin/sh\n";
+    let digest = CacheDigest::blake3(content);
+    store.receive(&digest, &mut &content[..]).unwrap();
+    store.path_for(&digest, true).unwrap();
+    let stored = store.plain_path(&digest).with_extension("x");
+    let long_ago = filetime::FileTime::from_system_time(
+        SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60),
+    );
+    crate::filetime_compat::set_file_atime(&stored, long_ago).unwrap();
+
+    let later = InputStore::new(scratch.join("inputs"), &scratch.join("later")).unwrap();
+    assert!(later.claim(&digest));
+    later.path_for(&digest, true).unwrap();
+
+    let used = std::fs::metadata(&stored).unwrap().accessed().unwrap();
+    assert!(
+        used.elapsed().unwrap() < Duration::from_secs(60),
+        "eviction goes by this"
+    );
+}
+
+#[test]
+fn a_copy_made_where_a_link_cannot_be_appears_only_whole() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("source");
+    std::fs::write(&source, b"whole").unwrap();
+    let destination = scratch.path().join("destination");
+
+    copy_whole(&source, &destination).unwrap();
+    assert_eq!(std::fs::read(&destination).unwrap(), b"whole");
+    assert_eq!(
+        std::fs::read_dir(scratch.path()).unwrap().count(),
+        2,
+        "no temporary is left behind"
+    );
+    assert!(
+        copy_whole(
+            &scratch.path().join("missing"),
+            &scratch.path().join("never")
+        )
+        .is_err()
+    );
+    assert!(!scratch.path().join("never").exists(), "nothing partial");
 }

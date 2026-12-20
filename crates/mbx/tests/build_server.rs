@@ -88,6 +88,11 @@ fn mbx(root: &Path, application: &Path, server_command: &str) -> Command {
 /// A server that is a machine of its own as far as mbx can tell: nothing of
 /// the client's environment, and its own cache directory under `root`.
 fn server_command(root: &Path) -> String {
+    server_command_with(root, &[])
+}
+
+/// [`server_command`] with settings of the server's own.
+fn server_command_with(root: &Path, settings: &[(&str, &str)]) -> String {
     // For `sh -c`, so a path with a space or an apostrophe in it survives.
     let quoted =
         |value: &std::ffi::OsStr| format!("'{}'", value.to_str().unwrap().replace('\'', "'\\''"));
@@ -96,11 +101,16 @@ fn server_command(root: &Path) -> String {
         pair.push(value);
         quoted(&pair)
     };
+    let settings: Vec<String> = settings
+        .iter()
+        .map(|(name, value)| assignment(name, std::ffi::OsStr::new(value)))
+        .collect();
     format!(
-        "env -i {} {} {} {} build-server",
+        "env -i {} {} {} {} {} build-server",
         assignment("HOME", root.join("server-home").as_os_str()),
         assignment("PATH", &std::env::var_os("PATH").unwrap()),
         assignment("MBX_CACHE_DIR", root.join("server-cache").as_os_str()),
+        settings.join(" "),
         quoted(std::ffi::OsStr::new(env!("CARGO_BIN_EXE_mbx"))),
     )
 }
@@ -473,6 +483,70 @@ fn a_dependency_compiles_on_a_build_server_and_the_build_uses_its_output() {
         .map(|entries| entries.count())
         .unwrap_or(0);
     assert_eq!(sandboxes, 0);
+}
+
+#[test]
+fn a_build_server_keeps_what_it_receives_under_its_budget() {
+    if !sandbox_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let application = fixture(&root);
+    // Left by an earlier client, and used less recently than anything this
+    // build sends.
+    let inputs = root.join("server-cache/build-server/inputs");
+    let earlier = inputs.join("00/00-16");
+    std::fs::create_dir_all(earlier.parent().unwrap()).unwrap();
+    std::fs::write(&earlier, [0; 16]).unwrap();
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 60 * 60);
+    std::fs::File::open(&earlier)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_accessed(long_ago))
+        .unwrap();
+    // Room for what one compilation of the dependency reads, and not for
+    // that and what the earlier client left as well.
+    let server = server_command_with(&root, &[("MBX_GC_BUILD_SERVER_MAX_SIZE", "300B")]);
+
+    let build = mbx(&root, &application, &server)
+        .args(["build", "--release"])
+        .output()
+        .unwrap();
+
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let records = sent(&root);
+    assert!(
+        records
+            .iter()
+            .any(|record| record["crate_name"] == "served" && record["outcome"] == "remote"),
+        "{records:?}"
+    );
+    assert!(!earlier.exists(), "the least recently used input went");
+    let mut kept = 0_u64;
+    for shard in std::fs::read_dir(&inputs).unwrap() {
+        for file in std::fs::read_dir(shard.unwrap().path()).unwrap() {
+            kept += file.unwrap().metadata().unwrap().len();
+        }
+    }
+    assert!(kept <= 300, "{kept} bytes kept");
+    let stats = Command::new(env!("CARGO_BIN_EXE_mbx"))
+        .env_clear()
+        .env("HOME", root.join("server-home"))
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("MBX_CACHE_DIR", root.join("server-cache"))
+        .args(["stats", "--json"])
+        .output()
+        .unwrap();
+    let stats: serde_json::Value = serde_json::from_slice(&stats.stdout).unwrap();
+    assert!(
+        stats["savings"]["automatically_pruned_bytes"].as_u64() >= Some(16),
+        "the server's own prune counts toward its savings: {stats}"
+    );
 }
 
 #[test]

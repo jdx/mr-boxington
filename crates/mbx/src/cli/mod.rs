@@ -230,6 +230,11 @@ enum Commands {
     /// read-only, and nothing else: no home directory and none of this
     /// machine's own builds. Linux only; needs `bwrap` and the same Rust
     /// toolchain as the machine that sends the work.
+    ///
+    /// The files other machines send are kept under
+    /// `<cache_dir>/build-server` for later compilations, least recently used
+    /// first out once they pass `gc.build_server_max_size` or go unused for
+    /// 14 days. Removing one never disturbs a compilation that is using it.
     BuildServer,
     #[usage(external_subcommand)]
     Cargo(Vec<String>),
@@ -383,7 +388,9 @@ pub fn run() -> Result<ExitCode> {
         }
         Commands::Exec(args) => exec::run(&config, &settings, &args),
         Commands::Reserve(args) => reserve::run(&config, args),
-        Commands::BuildServer => crate::build_server::serve(&config),
+        Commands::BuildServer => {
+            crate::build_server::serve(&config, settings.retention.build_server_max_bytes)
+        }
         Commands::Cargo(arguments) => {
             let _selection = shim::prepare_explicit_cargo()?;
             cargo::run(&config, &settings, &with_toolchain(toolchain, arguments))

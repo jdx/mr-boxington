@@ -9,5 +9,7 @@ A machine whose `build_servers` setting names this one runs `ssh <this machine> 
 
 Each compilation takes a slot from this machine's scheduler, like a build started here, and is declined when none is free. It runs in a bubblewrap sandbox that puts the files the other machine sent at the paths they have there. Of this machine the compiler sees the system directories (`/usr`, `/etc` and the like) and the Rust toolchain, all read-only, and nothing else: no home directory and none of this machine's own builds. Linux only; needs `bwrap` and the same Rust toolchain as the machine that sends the work.
 
+The files other machines send are kept under `<cache_dir>/build-server` for later compilations, least recently used first out once they pass `gc.build_server_max_size` or go unused for 14 days. Removing one never disturbs a compilation that is using it.
+
 ## Flags
 - **`-h --help`** — Print help

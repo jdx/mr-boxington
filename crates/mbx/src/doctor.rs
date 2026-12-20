@@ -118,18 +118,32 @@ impl Check {
 
 /// Run all diagnostics and fail only when mbx cannot operate as configured.
 pub fn run(config: &Config) -> Result<ExitCode> {
-    run_formatted(config, false, None)
+    run_formatted(
+        config,
+        &crate::config::RetentionSettings::default(),
+        false,
+        None,
+    )
 }
 
+/// Run every check, with the collection settings `retention`.
 pub(crate) fn run_formatted(
     config: &Config,
+    retention: &crate::config::RetentionSettings,
     json: bool,
     toolchain: Option<&str>,
 ) -> Result<ExitCode> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let checks = runtime.block_on(check(config, toolchain));
+    let mut checks = runtime.block_on(check(config, toolchain));
+    checks.extend(build_server_check(
+        &config.cache_dir,
+        retention.build_server_max_bytes,
+    ));
+    checks.extend(
+        crate::shared_disk::root().and_then(|root| shared_disk_check(&root, config, retention)),
+    );
     render(&checks, json)
 }
 
@@ -171,12 +185,12 @@ fn render(checks: &[Check], json: bool) -> Result<ExitCode> {
 }
 
 pub(crate) fn run_loaded(
-    config: Result<Config>,
+    config: Result<(Config, crate::config::CliSettings)>,
     json: bool,
     toolchain: Option<&str>,
 ) -> Result<ExitCode> {
     match config {
-        Ok(config) => run_formatted(&config, json, toolchain),
+        Ok((config, settings)) => run_formatted(&config, &settings.retention, json, toolchain),
         Err(error) => render(&[Check::fail("config", format!("{error:#}"))], json),
     }
 }
@@ -227,6 +241,89 @@ async fn check(config: &Config, toolchain: Option<&str>) -> Vec<Check> {
     checks.push(setup_check());
     checks.extend(remote_checks(config).await);
     checks
+}
+
+/// How much this machine keeps of what other machines sent it as a build
+/// server, against its budget. Nothing on a machine that has never served.
+fn build_server_check(cache_dir: &Path, budget: Option<u64>) -> Option<Check> {
+    let state = crate::build_server::inputs::state_dir(cache_dir);
+    if !state.is_dir() {
+        return None;
+    }
+    let size = |bytes| bytesize::ByteSize::b(bytes).display().iec().to_string();
+    let Some(stats) = crate::build_server::inputs::stats(&state) else {
+        return Some(Check::warn(
+            "build server",
+            format!(
+                "received inputs under {} could not be listed",
+                state.display()
+            ),
+        ));
+    };
+    let held = format!(
+        "{} received inputs ({}) under {}",
+        stats.remaining_inputs,
+        size(stats.remaining_bytes),
+        state.display()
+    );
+    Some(match budget {
+        Some(budget) if stats.remaining_bytes > budget => Check::warn(
+            "build server",
+            format!(
+                "{held}, past the {} `gc.build_server_max_size` budget; the next compilation served here or `mbx gc` collects them",
+                size(budget)
+            ),
+        ),
+        Some(budget) => Check::pass(
+            "build server",
+            format!(
+                "{held}, within the {} `gc.build_server_max_size` budget",
+                size(budget)
+            ),
+        ),
+        None => Check::pass(
+            "build server",
+            format!("{held}, with no size budget (`gc.build_server_max_size`)"),
+        ),
+    })
+}
+
+/// Other accounts' mbx caches on the disks this one uses, which only those
+/// accounts can collect. Nothing when there are none.
+fn shared_disk_check(
+    root: &Path,
+    config: &Config,
+    retention: &crate::config::RetentionSettings,
+) -> Option<Check> {
+    let mut disks = vec![config.cache_dir.as_path()];
+    if !crate::util::same_disk(&config.cache_dir, &config.target.root) {
+        disks.push(&config.target.root);
+    }
+    let mut neighbors = Vec::new();
+    for disk in &disks {
+        for neighbor in crate::shared_disk::neighbors(root, disk) {
+            if !neighbors.contains(&neighbor) {
+                neighbors.push(neighbor);
+            }
+        }
+    }
+    let named = crate::shared_disk::describe(&neighbors, std::time::SystemTime::now())?;
+    let short = disks.iter().any(|disk| {
+        retention
+            .min_free
+            .zip(crate::util::disk_space(disk))
+            .is_some_and(|(min_free, space)| space.available < min_free.bytes(space.total))
+    });
+    Some(if short {
+        Check::warn(
+            "shared disk",
+            format!(
+                "the disk is under `gc.min_free_size`, and this account's collections cannot free {named}"
+            ),
+        )
+    } else {
+        Check::pass("shared disk", named)
+    })
 }
 
 /// Probe the transport every orchestrated build needs in this environment.

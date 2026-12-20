@@ -1,4 +1,5 @@
 use super::*;
+use crate::build_server::inputs as build_server;
 use crate::config::{MinFree, SweepTriggers};
 use crate::store;
 use mbx_cache_core::{CacheDigest, LocalCas};
@@ -14,6 +15,7 @@ fn combined_budget_respects_component_caps_and_occupied_reserves() {
         target_prune_outdated_dependencies: true,
         incremental_max_bytes: Some(20),
         incremental_max_age: None,
+        build_server_max_bytes: None,
         events_max_age: Some(Duration::from_secs(7 * 86_400)),
         events_max_sessions: Some(256),
         rustc_max_age: None,
@@ -217,6 +219,7 @@ fn always_short() -> RetentionSettings {
         target_max_age: None,
         incremental_max_bytes: None,
         incremental_max_age: None,
+        build_server_max_bytes: None,
         events_max_age: Some(Duration::from_secs(7 * 86_400)),
         events_max_sessions: Some(256),
         rustc_max_age: None,
@@ -1396,6 +1399,7 @@ fn generated_trees_get_a_bounded_first_share_despite_busy_incremental_state() {
         let mut retention = RetentionSettings {
             incremental_max_bytes: Some(100),
             incremental_max_age: None,
+            build_server_max_bytes: None,
             events_max_age: Some(Duration::from_secs(7 * 86_400)),
             events_max_sessions: Some(256),
             rustc_max_age: None,
@@ -1978,4 +1982,219 @@ fn has_outputs(path: &std::path::Path) -> bool {
         return true;
     }
     std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// A build-server input of `bytes` bytes under `config`'s cache, last used
+/// `ago`.
+fn build_server_input(config: &Config, name: &str, bytes: usize, ago: Duration) -> PathBuf {
+    let state = build_server::state_dir(&config.cache_dir);
+    let path = build_server::inputs_dir(&state).join(&name[..2]).join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, vec![0; bytes]).unwrap();
+    let at = filetime::FileTime::from_system_time(std::time::SystemTime::now() - ago);
+    crate::filetime_compat::set_file_times(&path, at, at).unwrap();
+    path
+}
+
+#[test]
+fn gc_keeps_build_server_inputs_to_their_budget_and_a_dry_run_only_says_so() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let hour = Duration::from_secs(60 * 60);
+    let oldest = build_server_input(&config, "aa-oldest", 100, 3 * hour);
+    let older = build_server_input(&config, "bb-older", 100, 2 * hour);
+    let newest = build_server_input(&config, "cc-newest", 100, hour);
+    let retention = RetentionSettings {
+        build_server_max_bytes: Some(150),
+        ..RetentionSettings::default()
+    };
+
+    let projected = collect_build_server(&config, retention.build_server_max_bytes, true).unwrap();
+    assert_eq!(projected.removed_inputs, 2);
+    assert_eq!(
+        build_server_removal_lines(Some(&projected), true),
+        ["would remove 2 build-server inputs (200 B logical); 1 inputs (100 B logical) remain"]
+    );
+    gc::run(&config, u64::MAX, true, false, None, &retention).unwrap();
+    assert!(oldest.exists() && older.exists() && newest.exists());
+
+    gc::run(&config, u64::MAX, false, false, None, &retention).unwrap();
+    assert!(
+        !oldest.exists() && !older.exists(),
+        "least recently used first"
+    );
+    assert!(newest.exists());
+    let left = build_server::stats(&build_server::state_dir(&config.cache_dir)).unwrap();
+    assert_eq!((left.remaining_inputs, left.remaining_bytes), (1, 100));
+    assert_eq!(
+        crate::savings::read_tally(&config.store_dir()).freed_target_bytes,
+        200,
+        "counted with the rest of what collection freed"
+    );
+}
+
+#[test]
+fn an_automatic_sweep_keeps_build_server_inputs_to_their_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let hour = Duration::from_secs(60 * 60);
+    let older = build_server_input(&config, "aa-older", 100, 2 * hour);
+    let newer = build_server_input(&config, "bb-newer", 100, hour);
+    let retention = RetentionSettings {
+        build_server_max_bytes: Some(100),
+        ..RetentionSettings::default()
+    };
+
+    let sweep = run_sweep_body(&config, &retention);
+
+    assert!(!older.exists() && newer.exists());
+    assert!(
+        sweep
+            .lines
+            .iter()
+            .any(|line| line.starts_with("removed 1 build-server inputs")),
+        "{:?}",
+        sweep.lines
+    );
+    assert_eq!(sweep.delta.freed_target_bytes, 100);
+}
+
+#[test]
+fn a_machine_that_never_served_reports_no_build_server_inputs() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    assert!(collect_build_server(&config, Some(0), false).is_none());
+    assert!(build_server_removal_lines(None, false).is_empty());
+    gc::run(
+        &config,
+        u64::MAX,
+        false,
+        false,
+        None,
+        &RetentionSettings::default(),
+    )
+    .unwrap();
+    assert!(
+        !build_server::state_dir(&config.cache_dir).exists(),
+        "collection creates no build-server directory"
+    );
+}
+
+#[test]
+fn a_short_disk_takes_build_server_inputs_before_shared_cache_objects() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let store = config.store_dir();
+    let contents = b"an unrooted shared cache object";
+    LocalCas::new(&store)
+        .store_bytes(&CacheDigest::blake3(contents), contents)
+        .unwrap();
+    // Well inside its budget: only the short disk takes it.
+    let input = build_server_input(&config, "aa-input", 64, Duration::from_secs(60));
+    let retention = RetentionSettings {
+        build_server_max_bytes: None,
+        ..always_short()
+    };
+
+    let collection = collect_low_disk(&config, &retention);
+
+    assert!(!input.exists());
+    let position = |needle: &str| {
+        collection
+            .lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("no {needle:?} line in {:?}", collection.lines))
+    };
+    assert!(
+        position("build-server inputs") < position("shared cache objects"),
+        "a transfer is cheaper to repeat than a compilation: {:?}",
+        collection.lines
+    );
+    let report = merged_build_server_report(None, collection.build_server.as_ref());
+    assert_eq!((report.removed_inputs, report.removed_bytes), (1, 64));
+}
+
+#[test]
+fn a_short_disk_lowers_the_build_server_budget_before_other_tiers_are_sized() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let roomy = RetentionSettings {
+        build_server_max_bytes: Some(1000),
+        min_free: None,
+        ..always_short()
+    };
+    assert_eq!(
+        build_server_limit(&config, &roomy),
+        Some(1000),
+        "the budget alone"
+    );
+    build_server_input(&config, "aa-input", 64, Duration::from_secs(60));
+    let short = RetentionSettings {
+        build_server_max_bytes: Some(1000),
+        ..always_short()
+    };
+    assert_eq!(
+        build_server_limit(&config, &short),
+        Some(0),
+        "all of it, toward a shortfall larger than the inputs"
+    );
+}
+
+#[test]
+fn an_automatic_sweep_on_a_short_disk_takes_build_server_inputs_before_targets() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let view = low_disk_view(
+        &config,
+        directory.path(),
+        "checkout",
+        1,
+        &[("artifact", 64)],
+        false,
+    );
+    // Well inside its budget: only the short disk takes it.
+    let input = build_server_input(&config, "aa-input", 64, Duration::from_secs(60));
+    let retention = RetentionSettings {
+        build_server_max_bytes: Some(1 << 30),
+        ..always_short()
+    };
+
+    let sweep = run_sweep_body(&config, &retention);
+
+    assert!(!input.exists() && !has_outputs(&view));
+    assert!(
+        sweep.lines[0].starts_with("removed 1 build-server inputs"),
+        "{:?}",
+        sweep.lines
+    );
+}
+
+#[test]
+fn only_a_build_server_size_seen_whole_is_recorded_for_other_accounts() {
+    let whole = build_server::PruneOutcome {
+        remaining_bytes: 300,
+        ..Default::default()
+    };
+    let partial = build_server::PruneOutcome {
+        remaining_bytes: 100,
+        unlisted: 1,
+        ..Default::default()
+    };
+    let after_low_disk = build_server::PruneOutcome {
+        remaining_bytes: 50,
+        ..Default::default()
+    };
+    assert_eq!(build_server_holding(None, None), None, "not collected");
+    assert_eq!(build_server_holding(Some(&whole), None), Some(300));
+    assert_eq!(
+        build_server_holding(Some(&whole), Some(&after_low_disk)),
+        Some(50),
+        "what the last collection left"
+    );
+    assert_eq!(
+        build_server_holding(Some(&partial), None),
+        None,
+        "a part would hide the rest"
+    );
 }
