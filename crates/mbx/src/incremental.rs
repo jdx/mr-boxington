@@ -2889,7 +2889,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let state = touch(cache.path(), workspace.path()).unwrap();
         unit(&state.directory, "unit", 0);
-        std::fs::write(state.directory.join("file-digests.json"), b"bookkeeping").unwrap();
+        std::fs::write(crate::digest_ledger::path(&state.directory), b"bookkeeping").unwrap();
         drop(state.lease);
         workspace.close().unwrap();
         let before = stats(cache.path()).unwrap();
