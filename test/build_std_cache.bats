@@ -83,6 +83,8 @@ build() {
     build third-target 1 changed.json
     run grep -E '"hits"[[:space:]]*:[[:space:]]*0' "$BATS_TEST_TMPDIR/changed.json"
     assert_success
+    run grep -E '"misses"[[:space:]]*:[[:space:]]*1' "$BATS_TEST_TMPDIR/changed.json"
+    assert_success
   fi
 }
 
