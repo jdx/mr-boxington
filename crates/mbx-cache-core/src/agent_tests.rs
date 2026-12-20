@@ -3422,10 +3422,7 @@ async fn an_unchanged_prediction_is_receipted_without_rewriting_the_manifest() {
         AgentResponse::ActionPredictionRecorded
     ));
     seed.commit_task(&seed_run).await.unwrap();
-    let manifest_path = cache
-        .join("task-manifests")
-        .join("v1")
-        .join(format!("{task}.json"));
+    let manifest_path = seed.task_manifest_path(&task);
     let written = std::fs::metadata(&manifest_path).unwrap();
 
     let agent = CacheAgent::new(&cache, "test-version");

@@ -196,11 +196,28 @@ impl NativeWalk {
 }
 
 impl DiscoveredInputs {
+    #[cfg(test)]
     pub(crate) fn from_paths(
         working_dir: &Path,
         paths: BTreeSet<PathBuf>,
         environment: BTreeMap<String, Option<String>>,
         digests: &dyn FileDigestCache,
+    ) -> Result<Self, BypassReason> {
+        Self::from_paths_with_metadata(
+            working_dir,
+            paths,
+            environment,
+            digests,
+            &mut BTreeMap::new(),
+        )
+    }
+
+    pub(crate) fn from_paths_with_metadata(
+        working_dir: &Path,
+        paths: BTreeSet<PathBuf>,
+        environment: BTreeMap<String, Option<String>>,
+        digests: &dyn FileDigestCache,
+        prefetched_metadata: &mut BTreeMap<PathBuf, std::fs::Metadata>,
     ) -> Result<Self, BypassReason> {
         if !working_dir.is_absolute() {
             return Err(BypassReason::RelativeWorkingDirectory(
@@ -215,10 +232,13 @@ impl DiscoveredInputs {
         // for gets no identity and is simply hashed.
         let mut identified = Vec::with_capacity(paths.len());
         for path in paths {
-            let metadata = std::fs::metadata(&path).map_err(|error| BypassReason::InputRead {
-                path: path.clone(),
-                message: error.to_string(),
-            })?;
+            let metadata = match prefetched_metadata.remove(&path) {
+                Some(metadata) => metadata,
+                None => std::fs::metadata(&path).map_err(|error| BypassReason::InputRead {
+                    path: path.clone(),
+                    message: error.to_string(),
+                })?,
+            };
             if !metadata.is_file() {
                 return Err(BypassReason::InputRead {
                     path,
@@ -641,22 +661,28 @@ impl RustcInvocation {
         let mut native_bytes = 0_u64;
         let mut counted = BTreeSet::new();
         let mut native_walk = NativeWalk::default();
+        let mut seen_directories = BTreeSet::new();
+        let mut prefetched_metadata = BTreeMap::new();
         for argument in &self.arguments {
             if let Some(roots) = &admitted_roots
                 && let Argument::SearchPath { kind, path } = argument
                 && super::searches_native(kind)
             {
-                let directory = if path.is_absolute() {
+                let directory = normalize_components(&if path.is_absolute() {
                     path.clone()
                 } else {
                     working_dir.join(path)
-                };
+                });
+                if !seen_directories.insert(directory.clone()) {
+                    continue;
+                }
                 native_walk.extend(collect_native_directory(
                     &directory,
                     roots,
                     &mut paths,
                     &mut native_bytes,
                     &mut counted,
+                    &mut prefetched_metadata,
                 )?);
             }
         }
@@ -679,11 +705,12 @@ impl RustcInvocation {
             let linked = self.linked_artifacts(&working_dir);
             paths.retain(|path| !linked.contains(path.as_path()) && !native_only.contains(path));
         }
-        Ok(DiscoveredInputs::from_paths(
+        Ok(DiscoveredInputs::from_paths_with_metadata(
             &working_dir,
             paths,
             dep_info.environment.clone(),
             digests,
+            &mut prefetched_metadata,
         )?
         .with_native_only(native_only)
         .with_native_walk(native_walk))
@@ -711,6 +738,7 @@ pub(super) fn collect_native_directory(
     paths: &mut BTreeSet<PathBuf>,
     native_bytes: &mut u64,
     counted: &mut BTreeSet<PathBuf>,
+    prefetched_metadata: &mut BTreeMap<PathBuf, std::fs::Metadata>,
 ) -> Result<NativeWalk, BypassReason> {
     let directory = normalize_components(directory);
     if !admitted_roots
@@ -800,16 +828,17 @@ pub(super) fn collect_native_directory(
                         return Err(BypassReason::UnsupportedSearchPath("native".into()));
                     }
                 }
-                let len = std::fs::metadata(&path)
-                    .map_err(|error| BypassReason::InputRead {
+                let metadata =
+                    std::fs::metadata(&path).map_err(|error| BypassReason::InputRead {
                         path: path.clone(),
                         message: error.to_string(),
-                    })?
-                    .len();
+                    })?;
+                let len = metadata.len();
                 // A directory named by several `-L native=` arguments, or nested
                 // under another one, is walked more than once; count each file
                 // against the budget only the first time it is seen.
                 paths.insert(path.clone());
+                prefetched_metadata.entry(path.clone()).or_insert(metadata);
                 if counted.insert(path) {
                     *native_bytes = native_bytes
                         .checked_add(len)
@@ -1095,7 +1124,14 @@ mod tests {
         let mut counted = BTreeSet::new();
 
         assert_eq!(
-            collect_native_directory(&native, &roots, &mut paths, &mut native_bytes, &mut counted),
+            collect_native_directory(
+                &native,
+                &roots,
+                &mut paths,
+                &mut native_bytes,
+                &mut counted,
+                &mut BTreeMap::new(),
+            ),
             Err(BypassReason::UnsupportedSearchPath("native".into()))
         );
     }
@@ -1113,8 +1149,15 @@ mod tests {
         let mut counted = BTreeSet::new();
 
         for dir in [&native, &native, &native.join("lib")] {
-            collect_native_directory(dir, &roots, &mut paths, &mut native_bytes, &mut counted)
-                .unwrap();
+            collect_native_directory(
+                dir,
+                &roots,
+                &mut paths,
+                &mut native_bytes,
+                &mut counted,
+                &mut BTreeMap::new(),
+            )
+            .unwrap();
         }
 
         assert_eq!(paths.len(), 2);
@@ -1133,8 +1176,15 @@ mod tests {
         let mut native_bytes = 0;
         let mut counted = BTreeSet::new();
 
-        collect_native_directory(&native, &roots, &mut paths, &mut native_bytes, &mut counted)
-            .unwrap();
+        collect_native_directory(
+            &native,
+            &roots,
+            &mut paths,
+            &mut native_bytes,
+            &mut counted,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
 
         assert_eq!(native_bytes, 2);
     }
@@ -1161,12 +1211,96 @@ mod tests {
         let mut native_bytes = 0;
         let mut counted = BTreeSet::new();
 
-        collect_native_directory(&native, &roots, &mut paths, &mut native_bytes, &mut counted)
-            .unwrap();
+        collect_native_directory(
+            &native,
+            &roots,
+            &mut paths,
+            &mut native_bytes,
+            &mut counted,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
 
         assert_eq!(
             paths.into_iter().collect::<Vec<_>>(),
             vec![native.join("lib/libz.so.1"), native.join("libz.a")]
+        );
+    }
+
+    #[test]
+    fn duplicate_native_search_paths_are_deduplicated_across_discovery_and_prediction() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let source = root.join("lib.rs");
+        let native = root.join("native");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::write(&source, "pub fn library() {}\n").unwrap();
+        std::fs::write(native.join("libfoo.a"), b"!<arch>\n").unwrap();
+        std::fs::write(native.join("verbatim.o"), b"obj-v1").unwrap();
+
+        let invocation = RustcInvocation::parse(&[
+            "--crate-name=widget".into(),
+            "--crate-type=lib".into(),
+            "--emit=metadata,link".into(),
+            format!("-Lnative={}", native.display()).into(),
+            format!("-Lnative={}", native.join(".").display()).into(),
+            source.clone().into_os_string(),
+        ])
+        .unwrap();
+        let mappings = vec![PathMapping::new(root, "workspace")];
+        let dep_info = RustcDepInfo::parse(&format!("output: {}\n", source.display())).unwrap();
+        let discovered = invocation
+            .discover_inputs_with_mappings(
+                &dep_info,
+                root,
+                &mappings,
+                &mbx_cache_core::NoFileDigestCache,
+            )
+            .unwrap();
+        assert!(
+            discovered
+                .inputs
+                .iter()
+                .any(|input| input.path == native.join("verbatim.o")),
+            "object files stay hashed because +verbatim and linker scripts can consume them"
+        );
+        let mut context = library_context(root, mappings.clone());
+        discovered.clone().apply_to(&mut context).unwrap();
+        let action = invocation.action(context.clone()).unwrap();
+        let prediction = invocation.prediction(&context, &discovered).unwrap();
+        assert_eq!(
+            prediction
+                .inputs
+                .iter()
+                .filter(|input| input.starts_with(crate::NATIVE_DIRECTORY_PREDICTION_PREFIX))
+                .count(),
+            1
+        );
+        assert!(
+            !prediction
+                .inputs
+                .iter()
+                .any(|input| input.ends_with("verbatim.o")),
+            "native-only files are omitted from the prediction list in favor of @native-directory"
+        );
+
+        let predicted = prediction
+            .discover(root, &mappings, &mbx_cache_core::NoFileDigestCache)
+            .unwrap();
+        let mut predicted_context = library_context(root, mappings.clone());
+        predicted.apply_to(&mut predicted_context).unwrap();
+        assert_eq!(invocation.action(predicted_context).unwrap(), action);
+
+        // Editing an object file in `-L native=` must invalidate the key.
+        std::fs::write(native.join("verbatim.o"), b"obj-v2").unwrap();
+        let updated = prediction
+            .discover(root, &mappings, &mbx_cache_core::NoFileDigestCache)
+            .unwrap();
+        let mut updated_context = library_context(root, mappings);
+        updated.apply_to(&mut updated_context).unwrap();
+        assert_ne!(
+            invocation.action(updated_context).unwrap().digest,
+            action.digest
         );
     }
 
@@ -2262,6 +2396,7 @@ mod tests {
                 &mut BTreeSet::new(),
                 &mut 0,
                 &mut BTreeSet::new(),
+                &mut BTreeMap::new(),
             ),
             Err(BypassReason::UnsupportedSearchPath("native".into())),
         );

@@ -42,13 +42,18 @@ pub use file_digest::{
     FileSnapshot, NoFileDigestCache, RecordedFileDigest, ValidatedFileDigest, digest_file,
     digest_file_validated,
 };
+#[cfg(test)]
+use manifest::task_manifest_bin_path_in_dir;
 pub use manifest::{
-    TASK_MANIFEST_GENERATION, generation_task_identity, is_task_identity, task_manifest_actions,
-    update_task_predictions_in_order as merge_task_action_predictions,
+    TASK_MANIFEST_GENERATION, decode_task_manifest_bin, encode_task_manifest_bin,
+    generation_task_identity, is_task_identity, read_task_manifest, task_manifest_actions,
+    task_manifest_exists, update_task_predictions_in_order as merge_task_action_predictions,
+    write_task_manifest,
 };
 use manifest::{
-    merge_task_manifests, near_task_manifest_byte_budget, task_manifest_dir,
-    update_task_predictions, validate_task_identity, validate_task_manifest,
+    merge_task_manifests, near_task_manifest_byte_budget, read_task_manifest_in_dir,
+    task_manifest_dir, update_task_predictions, validate_task_identity, validate_task_manifest,
+    write_task_manifest_in_dir,
 };
 use stats::FirstUses;
 pub use stats::{AgentStats, CompilerStats, HitSourceStats};
@@ -1711,15 +1716,36 @@ impl CacheAgent {
         let Ok(entries) = fs::read_dir(self.manifest_dir.as_path()) else {
             return Vec::new();
         };
-        let mut manifests: Vec<(std::time::SystemTime, String)> = entries
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let name = entry.file_name();
-                let identity = name.to_str()?.strip_suffix(".json")?.to_string();
-                validate_task_identity(&identity).ok()?;
-                let modified = entry.metadata().ok()?.modified().ok()?;
-                Some((modified, identity))
-            })
+        let mut by_identity: BTreeMap<String, SystemTime> = BTreeMap::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(identity) = name
+                .strip_suffix(".bin")
+                .or_else(|| name.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if validate_task_identity(identity).is_err() {
+                continue;
+            }
+            let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
+                continue;
+            };
+            by_identity
+                .entry(identity.to_string())
+                .and_modify(|existing| {
+                    if modified > *existing {
+                        *existing = modified;
+                    }
+                })
+                .or_insert(modified);
+        }
+        let mut manifests: Vec<(SystemTime, String)> = by_identity
+            .into_iter()
+            .map(|(identity, modified)| (modified, identity))
             .collect();
         manifests.sort_by(|left, right| right.cmp(left));
         manifests
@@ -2105,8 +2131,9 @@ impl CacheAgent {
         Ok(completed)
     }
 
+    #[cfg(test)]
     fn task_manifest_path(&self, task: &str) -> PathBuf {
-        self.manifest_dir.join(format!("{task}.json"))
+        task_manifest_bin_path_in_dir(self.manifest_dir.as_path(), task)
     }
 
     fn task_manifest_lock_path(&self, task: &str) -> PathBuf {
@@ -2122,11 +2149,7 @@ impl CacheAgent {
     }
 
     fn load_task_manifest(&self, task: &str) -> Result<Option<TaskActionManifest>> {
-        match fs::read(self.task_manifest_path(task)) {
-            Ok(contents) => Ok(Some(self.parse_task_manifest(task, &contents, false)?)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+        read_task_manifest_in_dir(self.manifest_dir.as_path(), task)
     }
 
     fn parse_task_manifest(
@@ -2148,16 +2171,7 @@ impl CacheAgent {
     }
 
     fn persist_task_manifest(&self, manifest: &TaskActionManifest) -> Result<()> {
-        let bytes = canonical_json(manifest)?;
-        fs::create_dir_all(self.manifest_dir.as_path())?;
-        let mut temporary =
-            crate::shared_tempfile_builder().tempfile_in(self.manifest_dir.as_path())?;
-        std::io::Write::write_all(temporary.as_file_mut(), &bytes)?;
-        temporary.as_file_mut().sync_all()?;
-        temporary
-            .persist(self.task_manifest_path(&manifest.task))
-            .map_err(|error| error.error)?;
-        Ok(())
+        write_task_manifest_in_dir(self.manifest_dir.as_path(), manifest)
     }
 
     /// Read this session's generation of the remote manifest for `task`.

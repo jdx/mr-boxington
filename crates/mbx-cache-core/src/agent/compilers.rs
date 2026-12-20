@@ -239,7 +239,7 @@ impl RecordedCompilers {
         // A record describes its task's manifest, and is never read without
         // one. A commit that left no manifest has nothing for it to describe,
         // so it is dropped rather than left as a file a sweep must find.
-        if !self.manifest_path(task).is_file() {
+        if !self.has_manifest(task) {
             state.pending.clear();
             return Ok(());
         }
@@ -304,10 +304,9 @@ impl RecordedCompilers {
             // A record describes its task's manifest. One left behind after
             // the manifest was removed says nothing about why a prediction is
             // missing now.
-            let manifest = self.manifest_path(task);
             TaskCompilers {
-                baseline: manifest
-                    .is_file()
+                baseline: self
+                    .has_manifest(task)
                     .then(|| read(&self.path(task)))
                     .flatten()
                     .map(|file| file.kinds.into_iter().collect())
@@ -321,8 +320,9 @@ impl RecordedCompilers {
         self.directory.join(format!("{task}.json"))
     }
 
-    fn manifest_path(&self, task: &str) -> PathBuf {
-        self.manifests.join(format!("{task}.json"))
+    fn has_manifest(&self, task: &str) -> bool {
+        self.manifests.join(format!("{task}.bin")).is_file()
+            || self.manifests.join(format!("{task}.json")).is_file()
     }
 }
 

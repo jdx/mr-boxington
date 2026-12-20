@@ -63,8 +63,9 @@ pub use agent::{
     HitSourceStats, IncrementalState, NoFileDigestCache, PinnedFile, PinnedState,
     RecordedFileDigest, RestoreStats, SharedStateMetrics, TASK_MANIFEST_GENERATION,
     ValidatedFileDigest, WrapperSpan, WrapperTiming, compiler_record_dir, compiler_record_path,
-    digest_file, digest_file_validated, generation_task_identity, is_task_identity,
-    merge_task_action_predictions, task_manifest_actions,
+    decode_task_manifest_bin, digest_file, digest_file_validated, encode_task_manifest_bin,
+    generation_task_identity, is_task_identity, merge_task_action_predictions, read_task_manifest,
+    task_manifest_actions, task_manifest_exists, write_task_manifest,
 };
 pub use client::BlockingAgentClient;
 pub use imds::{InstanceRoleCredentials, TemporaryCredentials};

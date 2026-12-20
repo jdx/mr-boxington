@@ -1583,10 +1583,9 @@ fn grouped_export_keeps_each_commands_predictions_and_newest_conflicts() {
     )
     .unwrap();
     import_archive(destination.path(), &archive).unwrap();
-    let manifest: TaskActionManifest = serde_json::from_slice(
-        &std::fs::read(task_manifest_path(destination.path(), &identity)).unwrap(),
-    )
-    .unwrap();
+    let manifest = read_task_manifest(destination.path(), &identity)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         manifest.predictions,
         vec![clippy.clone(), test.clone(), new_shared.clone()]
@@ -1619,14 +1618,13 @@ fn import_prunes_the_oldest_entry_from_a_full_manifest() {
         .map(|index| prediction(index.to_le_bytes()))
         .collect::<Vec<_>>();
     let oldest = existing[0].clone();
-    write_atomic(
-        &task_manifest_path(destination.path(), &identity),
-        &serde_json::to_vec(&TaskActionManifest {
+    write_task_manifest(
+        destination.path(),
+        &TaskActionManifest {
             version: 1,
             task: identity.clone(),
             predictions: existing,
-        })
-        .unwrap(),
+        },
     )
     .unwrap();
     let imported = prediction(b"imported invocation");
@@ -1641,10 +1639,9 @@ fn import_prunes_the_oldest_entry_from_a_full_manifest() {
     )
     .unwrap();
 
-    let manifest: TaskActionManifest = serde_json::from_slice(
-        &std::fs::read(task_manifest_path(destination.path(), &identity)).unwrap(),
-    )
-    .unwrap();
+    let manifest = read_task_manifest(destination.path(), &identity)
+        .unwrap()
+        .unwrap();
     assert_eq!(manifest.predictions.len(), TASK_MANIFEST_LIMIT);
     assert_eq!(manifest.predictions.last(), Some(&imported));
     assert!(!manifest.predictions.contains(&oldest));
@@ -1661,14 +1658,13 @@ fn import_preserves_lru_order_and_existing_values() {
     let mut imported_overlap = existing_overlap.clone();
     imported_overlap.action = CacheDigest::blake3(b"bundle overlap action");
     let imported_newest = prediction(b"imported newest");
-    write_atomic(
-        &task_manifest_path(destination.path(), &identity),
-        &serde_json::to_vec(&TaskActionManifest {
+    write_task_manifest(
+        destination.path(),
+        &TaskActionManifest {
             version: 1,
             task: identity.clone(),
             predictions: vec![oldest.clone(), untouched.clone(), existing_overlap.clone()],
-        })
-        .unwrap(),
+        },
     )
     .unwrap();
 
@@ -1686,10 +1682,9 @@ fn import_preserves_lru_order_and_existing_values() {
     )
     .unwrap();
 
-    let manifest: TaskActionManifest = serde_json::from_slice(
-        &std::fs::read(task_manifest_path(destination.path(), &identity)).unwrap(),
-    )
-    .unwrap();
+    let manifest = read_task_manifest(destination.path(), &identity)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         manifest.predictions,
         vec![
@@ -1771,10 +1766,9 @@ fn equal_timestamp_exports_ignore_receipt_enumeration_order() {
         )
         .unwrap();
         import_archive(destination.path(), &archive).unwrap();
-        let manifest: TaskActionManifest = serde_json::from_slice(
-            &std::fs::read(task_manifest_path(destination.path(), &identity)).unwrap(),
-        )
-        .unwrap();
+        let manifest = read_task_manifest(destination.path(), &identity)
+            .unwrap()
+            .unwrap();
         assert_eq!(manifest.predictions.len(), 1);
         predictions.push(manifest.predictions);
     }
