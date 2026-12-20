@@ -1072,11 +1072,20 @@ impl DatePolicy {
     /// searched as text; a mention, or an `include`, that may or may not be a
     /// setting makes the policy uncertain, and no run with archives is copied.
     pub(crate) fn detect(mode: &str, workspace_root: &Path, arguments: &[String]) -> Self {
+        Self::detect_with(mode, workspace_root, arguments, cfg!(windows))
+    }
+
+    fn detect_with(
+        mode: &str,
+        workspace_root: &Path,
+        arguments: &[String],
+        case_insensitive_env: bool,
+    ) -> Self {
         // A mention, or an `include` that could bring one in, is not known to
         // be a setting, and the policy it would pick is the opposite of the
         // one without it, so either makes the answer uncertain.
         let uncertain = |text: &str| {
-            text.contains(crate::ar::ZERO_AR_DATE)
+            config_mentions_zero_ar_date(text, case_insensitive_env)
                 || text.lines().any(|line| {
                     line.trim_start()
                         .strip_prefix("include")
@@ -1150,6 +1159,16 @@ impl DatePolicy {
                 crate::ar::DateState::Kept
             },
         )
+    }
+}
+
+fn config_mentions_zero_ar_date(text: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        text.as_bytes()
+            .windows(crate::ar::ZERO_AR_DATE.len())
+            .any(|window| window.eq_ignore_ascii_case(crate::ar::ZERO_AR_DATE.as_bytes()))
+    } else {
+        text.contains(crate::ar::ZERO_AR_DATE)
     }
 }
 

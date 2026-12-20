@@ -136,6 +136,11 @@ fn key_for(value: &OsStr) -> String {
 /// member dates are, for [`crate::target_seed`] to read.
 pub(crate) const DATE_RECORD: &str = ".mbx-archive-dates";
 
+/// Prefix for temporary copies written beside an archive by
+/// [`rewrite_member_dates`], so [`archives_in`] recognizes and sweeps any left
+/// behind by an interrupted rewrite.
+const TEMP_PREFIX: &str = ".mbx-ar-";
+
 const ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
 const HEADER_LENGTH: u64 = 60;
 const DATE_OFFSET: u64 = 16;
@@ -176,6 +181,14 @@ pub(crate) fn archives_in(directory: &std::path::Path) -> std::io::Result<Vec<st
             if kind.is_dir() {
                 pending.push(entry.path());
             } else if kind.is_file() {
+                if entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(TEMP_PREFIX.as_bytes())
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                    continue;
+                }
                 let mut magic = [0; 8];
                 let mut file = std::fs::File::open(entry.path())?;
                 if file.read_exact(&mut magic).is_ok() && &magic == ARCHIVE_MAGIC {
@@ -247,7 +260,10 @@ pub(crate) fn rewrite_member_dates(path: &std::path::Path) -> std::io::Result<bo
     let directory = path
         .parent()
         .ok_or_else(|| std::io::Error::other("archive has no parent directory"))?;
-    let temporary = tempfile::NamedTempFile::new_in(directory)?.into_temp_path();
+    let temporary = tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .tempfile_in(directory)?
+        .into_temp_path();
     // `copy` keeps the permissions of the original.
     std::fs::copy(path, &temporary)?;
     let mut copy = std::fs::OpenOptions::new().write(true).open(&temporary)?;
@@ -753,6 +769,31 @@ pub(crate) mod tests {
         std::fs::write(directory.path().join("bindings.rs"), b"fn main() {}").unwrap();
         let found = rewrite_out_dir(directory.path()).unwrap();
         assert_eq!(found, ["sub/a.lib"]);
+    }
+
+    #[test]
+    fn leftover_rewrite_temp_files_are_ignored_and_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let sub = directory.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let real = sub.join("a.lib");
+        let leftover_top = directory.path().join(format!("{TEMP_PREFIX}deadbeef"));
+        let leftover_sub = sub.join(format!("{TEMP_PREFIX}123456"));
+        let bytes = archive(&[("1700000000", b"x")]);
+        std::fs::write(&real, &bytes).unwrap();
+        std::fs::write(&leftover_top, &bytes).unwrap();
+        std::fs::write(&leftover_sub, &bytes).unwrap();
+
+        let found = archives_in(directory.path()).unwrap();
+        assert_eq!(found, [real]);
+        assert!(
+            !leftover_top.exists(),
+            "top-level leftover temp file should be swept"
+        );
+        assert!(
+            !leftover_sub.exists(),
+            "nested leftover temp file should be swept"
+        );
     }
 
     #[test]

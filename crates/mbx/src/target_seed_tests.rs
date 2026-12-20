@@ -1671,6 +1671,47 @@ fn zero_ar_date_counts_from_the_environment_config_and_arguments() {
 }
 
 #[test]
+fn zero_ar_date_matching_is_case_insensitive_on_windows() {
+    assert!(config_mentions_zero_ar_date("zero_ar_date = \"1\"", true));
+    assert!(config_mentions_zero_ar_date("Zero_Ar_Date = \"1\"", true));
+    assert!(!config_mentions_zero_ar_date("zero_ar_date = \"1\"", false));
+    assert!(config_mentions_zero_ar_date("ZERO_AR_DATE = \"1\"", false));
+
+    let workspace = tempfile::tempdir().unwrap();
+    let detect_with = |arguments: &[&str], case_insensitive: bool| {
+        let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+        DatePolicy::detect_with("auto", workspace.path(), &arguments, case_insensitive).zero_ar_date
+    };
+    if std::env::var_os(crate::ar::ZERO_AR_DATE).is_some() {
+        return;
+    }
+
+    let baseline_unset = detect_with(&["build"], false) == ZeroArDate::Unset;
+
+    assert_eq!(
+        detect_with(&["build", "--config", "env.zero_ar_date=\"1\""], true),
+        ZeroArDate::Uncertain
+    );
+    if baseline_unset {
+        assert_eq!(
+            detect_with(&["build", "--config", "env.zero_ar_date=\"1\""], false),
+            ZeroArDate::Unset
+        );
+    }
+
+    std::fs::create_dir(workspace.path().join(".cargo")).unwrap();
+    std::fs::write(
+        workspace.path().join(".cargo/config.toml"),
+        "[env]\nzero_ar_date = \"1\"\n",
+    )
+    .unwrap();
+    assert_eq!(detect_with(&["build"], true), ZeroArDate::Uncertain);
+    if baseline_unset {
+        assert_eq!(detect_with(&["build"], false), ZeroArDate::Unset);
+    }
+}
+
+#[test]
 fn an_uncertain_policy_copies_no_run_with_archives() {
     let policy = DatePolicy::new(crate::ar::ArDeterminism::Auto, ZeroArDate::Uncertain);
     assert_eq!(
