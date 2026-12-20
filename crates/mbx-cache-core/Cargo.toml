@@ -5,7 +5,6 @@ description = "Unstable CAS, transport, and cache-agent primitives for mbx embed
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-homepage.workspace = true
 repository.workspace = true
 keywords = ["cache", "build-cache", "cas", "content-addressed", "rustc"]
 categories = ["development-tools::build-utils", "caching", "network-programming"]

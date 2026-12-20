@@ -5,7 +5,6 @@ description = "mbx internals: conservative C and C++ action analysis and key con
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-homepage.workspace = true
 repository.workspace = true
 keywords = ["cache", "build-cache", "cc", "cargo"]
 categories = ["development-tools::build-utils", "caching"]

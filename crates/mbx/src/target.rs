@@ -35,12 +35,12 @@
 //! file until it has locked it. Collection removes the lock file of a view
 //! whose directory and record are both gone only while holding that file
 //! exclusively, and only after taking the lock file itself exclusively
-//! ([`prune_unused_locks`]). Cargo's own `.cargo-lock` and the record refresh at
+//! (`prune_unused_locks`). Cargo's own `.cargo-lock` and the record refresh at
 //! placement still count as in use, for a build that runs Cargo directly
 //! through the `target` link and so takes no lease. A program started from
 //! `target/` by hand takes none either; a budget collection finds it by
 //! asking the operating system which processes run, map or hold open files
-//! inside a view (see [`crate::target_processes`]).
+//! inside a view (see `crate::target_processes`).
 
 use crate::config::Config;
 use crate::disk_usage::{Ledger, Removal};
