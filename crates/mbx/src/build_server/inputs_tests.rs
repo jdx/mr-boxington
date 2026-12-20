@@ -312,3 +312,22 @@ fn a_sandbox_a_compilation_still_holds_stays_however_old() {
     assert_eq!(outcome.removed_sandboxes, 1);
     drop(held);
 }
+
+#[test]
+fn a_collection_that_was_interrupted_leaves_the_next_prune_due() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = directory.path();
+    input(state, "aa-input", 100, HOUR);
+    prune(state, Some(1000)).unwrap();
+    record_added(state, 2000);
+    assert!(prune_due(state, Some(1000)));
+
+    // What a collection does before its walk, and nothing after.
+    let _ = std::fs::remove_file(state.join(ADDED));
+    let _ = std::fs::remove_file(state.join(PRUNED));
+
+    assert!(
+        prune_due(state, Some(1000)),
+        "the additions it cleared are not forgotten"
+    );
+}

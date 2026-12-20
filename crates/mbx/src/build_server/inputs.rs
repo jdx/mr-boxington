@@ -147,8 +147,11 @@ fn walk(
     }
     if !dry_run {
         // Before the walk: what servers add during it counts toward the next
-        // prune, at worst twice, and never not at all.
+        // prune, at worst twice, and never not at all. The stamp goes too, so
+        // a collection that is interrupted leaves the next prune due rather
+        // than an old figure with nothing added to it.
         let _ = std::fs::remove_file(state.join(ADDED));
+        let _ = std::fs::remove_file(state.join(PRUNED));
     }
     let now = SystemTime::now();
     let age = |at: std::io::Result<SystemTime>| {
