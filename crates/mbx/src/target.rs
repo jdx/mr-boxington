@@ -1643,6 +1643,16 @@ fn symlink_dir(source: &Path, link: &Path) -> std::io::Result<()> {
 /// view for this workspace or a child of it gets nothing. A checkout that has
 /// genuinely gone back to its own `target/` still expires on schedule.
 pub fn touch_managed(config: &Config, workspace_root: &Path, target_dir: &Path) {
+    finish_managed(config, workspace_root, target_dir, None);
+}
+
+/// Refresh a leased view, recording its built lockfile only on success.
+pub(crate) fn finish_managed(
+    config: &Config,
+    workspace_root: &Path,
+    target_dir: &Path,
+    built_lockfile: Option<&str>,
+) {
     let record_path = view_record_path(&config.target.root, workspace_root);
     if !record_path.exists() {
         return;
@@ -1658,6 +1668,11 @@ pub fn touch_managed(config: &Config, workspace_root: &Path, target_dir: &Path) 
     };
     if !written.starts_with(&expected) {
         return;
+    }
+    if let Some(lockfile) = built_lockfile
+        && let Err(error) = crate::target_outdated::record_build(&expected, lockfile)
+    {
+        log::debug!("the built lockfile was not recorded: {error}");
     }
     if let Err(error) = record_view(&config.target.root, workspace_root) {
         log::debug!("the managed target record was not refreshed: {error}");
@@ -1799,33 +1814,6 @@ impl From<Option<usize>> for EarlyRemoval {
             max_executable_builds,
             outdated_dependencies: false,
         }
-    }
-}
-
-/// Record that a build of `workspace_root` into `target_dir` succeeded with the
-/// lockfile `lockfile` identifies, which lets collection judge the target's
-/// units against it. A target mbx does not manage is left alone.
-pub(crate) fn record_successful_build(
-    config: &Config,
-    workspace_root: &Path,
-    target_dir: &Path,
-    lockfile: &str,
-) {
-    if !view_record_path(&config.target.root, workspace_root).exists() {
-        return;
-    }
-    let managed = view_dir(&config.target.root, workspace_root);
-    let (Ok(written), Ok(expected)) = (
-        std::fs::canonicalize(target_dir),
-        std::fs::canonicalize(&managed),
-    ) else {
-        return;
-    };
-    if !written.starts_with(&expected) {
-        return;
-    }
-    if let Err(error) = crate::target_outdated::record_build(&expected, lockfile) {
-        log::debug!("the built lockfile was not recorded: {error}");
     }
 }
 

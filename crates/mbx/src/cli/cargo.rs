@@ -861,23 +861,20 @@ fn cargo_with_settings_bypass_log_and_roots(
         }
         other => other,
     };
-    if view_lease.is_some()
-        && compiles(&expanded)
-        && !moves_the_build(arguments, &expanded)
-        && let Some(lockfile) = &built_lockfile
-        && matches!(&session_outcome, Ok((Ok(status), _)) if *status == ExitCode::SUCCESS)
-    {
-        target::record_successful_build(
+    // Finishing a command counts as using its target, even if Cargo failed.
+    // Refresh while collection is still excluded, then release before the sweep.
+    if view_lease.is_some() {
+        let lockfile = built_lockfile.as_deref().filter(|_| {
+            compiles(&expanded)
+                && !moves_the_build(arguments, &expanded)
+                && matches!(&session_outcome, Ok((Ok(status), _)) if *status == ExitCode::SUCCESS)
+        });
+        target::finish_managed(
             config,
             &roots.workspace_root,
             &placement.touch_path,
             lockfile,
         );
-    }
-    // Finishing a command counts as using its target, even if Cargo failed.
-    // Refresh while collection is still excluded, then release before the sweep.
-    if view_lease.is_some() {
-        target::touch_managed(config, &roots.workspace_root, &placement.touch_path);
     }
     drop(view_lease);
     if placement.directory.is_none() {

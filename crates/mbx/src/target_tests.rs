@@ -2235,7 +2235,12 @@ fn collection_removes_a_replaced_dependency_version_after_a_successful_build() {
     assert_eq!(sweep().removed_units, 0, "no build has succeeded yet");
 
     let lockfile = crate::target_outdated::lockfile_digest(&workspace).unwrap();
-    record_successful_build(&config, &workspace, &workspace.join("target"), &lockfile);
+    finish_managed(
+        &config,
+        &workspace,
+        &workspace.join("target"),
+        Some(&lockfile),
+    );
     assert_eq!(sweep().removed_units, 0, "the lockfile was only just built");
 
     crate::filetime_compat::set_file_mtime(view.join(".mbx-built-lockfile"), three_days_ago)
