@@ -2973,7 +2973,7 @@ const EMPTY_RESOURCE_ENTRY: [u8; 32] = [
 /// The largest compiled resource that is modeled. Icons and version blocks are
 /// kilobytes; a bound keeps the whole-file read the key builder does from
 /// allocating without limit for a file a build script made huge.
-const MAX_RESOURCE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RESOURCE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Whether `path` is a compiled Windows resource: a regular file named `.res`,
 /// or `.lib` as `embed-resource` names it, that starts with the empty entry.
@@ -3277,16 +3277,33 @@ impl<'a> ActionBuilder<'a> {
             let keyed = inputs
                 .get(&self.normalize_input_path(path)?)
                 .ok_or_else(|| BypassReason::MissingRequiredInput(path.display().to_string()))?;
-            // Hash the file as a stream, so the check allocates nothing
-            // however large the file is or has become.
-            let file = self.context.working_dir.join(path);
-            let digest = CacheDigest::blake3_file(&file).map_err(|_| unmodeled())?;
-            if digest != *keyed {
+            // One open handle serves the type check, the size bound, the
+            // digest and the header, so they all describe the same bytes, and
+            // at most the bound plus one byte is ever read. A file past the
+            // bound is not the one the parse accepted, but it is no proof of a
+            // change under the compiler either: the result stays out of the
+            // cache and is kept.
+            let file = std::fs::File::open(self.context.working_dir.join(path))
+                .map_err(|_| unmodeled())?;
+            if !file
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_RESOURCE_BYTES)
+            {
+                return Err(unmodeled());
+            }
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(file, MAX_RESOURCE_BYTES + 1),
+                &mut bytes,
+            )
+            .map_err(|_| unmodeled())?;
+            if bytes.len() as u64 > MAX_RESOURCE_BYTES {
+                return Err(unmodeled());
+            }
+            if CacheDigest::blake3(&bytes) != *keyed {
                 return Err(BypassReason::InputChanged(path.clone()));
             }
-            // The file is what was hashed. It stays out of the cache, and the
-            // result is kept, unless it is still a resource within the bound.
-            if !is_compiled_resource(&file) {
+            if !bytes.starts_with(&EMPTY_RESOURCE_ENTRY) {
                 return Err(unmodeled());
             }
         }

@@ -4168,16 +4168,15 @@ fn a_resource_replaced_after_parsing_bypasses() {
         keyed(&std::fs::read(&resource).unwrap()),
         Err(BypassReason::UnmodeledLinkArgument(_))
     ));
-    // A file that grew past the size bound is never read whole. Hashed as it
-    // now is, it is a valid result that stays out of the cache; hashed
-    // differently, it is a changed input.
+    // A file that grew past the size bound is never read whole: it stays out
+    // of the cache, whatever digest was keyed, and the result is kept.
     std::fs::OpenOptions::new()
         .write(true)
         .open(&resource)
         .unwrap()
         .set_len(MAX_RESOURCE_BYTES + 1)
         .unwrap();
-    let grown = CacheDigest::blake3_file(&resource).unwrap();
+    let grown = CacheDigest::blake3(b"any digest at all");
     let keyed_with = |digest: CacheDigest| {
         let mut context = context(&[("src/main.rs", "source")]);
         context.inputs.push(ActionInput {
@@ -4192,10 +4191,6 @@ fn a_resource_replaced_after_parsing_bypasses() {
     assert!(matches!(
         keyed_with(grown),
         Err(BypassReason::UnmodeledLinkArgument(_))
-    ));
-    assert!(matches!(
-        keyed(b"whatever was hashed"),
-        Err(BypassReason::InputChanged(_))
     ));
 }
 
