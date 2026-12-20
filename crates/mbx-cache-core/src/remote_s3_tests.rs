@@ -2315,8 +2315,11 @@ async fn zstd_blob_bytes_and_file_round_trip_with_content_encoding_zstd() {
     let file_dir = tempfile::tempdir().unwrap();
     let file_path = file_dir.path().join("artifact.rlib");
     std::fs::write(&file_path, &file_contents).unwrap();
-    let expected_file_compressed =
-        std::fs::read(compress_zstd_file(&file_path, 1).await.unwrap().path()).unwrap();
+    let (compressed_temp, verified) = compress_zstd_file(&file_path, &file_digest, 1)
+        .await
+        .unwrap();
+    assert!(verified);
+    let expected_file_compressed = std::fs::read(compressed_temp.path()).unwrap();
     assert!(expected_file_compressed.len() < file_contents.len() / 2);
     assert_eq!(
         zstd::decode_all(expected_file_compressed.as_slice()).unwrap(),
@@ -2526,4 +2529,102 @@ async fn zstd_renewal_overwrite_keeps_content_encoding_and_compressed_body() {
     create.assert_async().await;
     head.assert_async().await;
     overwrite.assert_async().await;
+}
+
+#[tokio::test]
+async fn zstd_damaged_local_file_never_overwrites_a_stored_blob_on_renewal() {
+    let mut server = mockito::Server::new_async().await;
+    let original = b"original healthy artifact bytes\n".repeat(64);
+    let (digest, _create, _head) = held_blob(&mut server, &original, BLOB_RENEWAL_AGE * 2).await;
+    let overwrite = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("if-none-match", mockito::Matcher::Missing)
+        .expect(0)
+        .create_async()
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("damaged.rlib");
+    std::fs::write(&path, b"corrupted local artifact bytes\n".repeat(64)).unwrap();
+
+    zstd_store(&server, 1)
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Path(path),
+        })
+        .await
+        .unwrap();
+
+    overwrite.assert_async().await;
+}
+
+#[tokio::test]
+async fn zstd_staging_tempfile_is_private_and_on_source_filesystem() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("artifact.rlib");
+    let contents = b"private staging check\n".repeat(32);
+    let digest = CacheDigest::blake3(&contents);
+    std::fs::write(&source_path, &contents).unwrap();
+
+    let (staged, verified) = compress_zstd_file(&source_path, &digest, 1).await.unwrap();
+    assert!(verified);
+    assert_eq!(staged.path().parent(), Some(dir.path()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(staged.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "staging tempfile must be private (0600)");
+    }
+}
+
+#[tokio::test]
+async fn zstd_stream_padded_with_excessive_skippable_frames_is_rejected() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"tiny blob";
+    let digest = CacheDigest::blake3(contents);
+
+    // Build a valid zstd stream whose decompressed output is only 9 bytes
+    // (never exceeding `digest.size`), preceded by a 128 KiB zstd skippable
+    // frame so total compressed wire bytes exceed `max_compressed_bytes(9)`.
+    let padding_len: u32 = 128 * 1024;
+    let mut padded = Vec::with_capacity(8 + padding_len as usize + 64);
+    padded.extend_from_slice(&0x184D_2A50u32.to_le_bytes()); // zstd skippable frame magic
+    padded.extend_from_slice(&padding_len.to_le_bytes());
+    padded.resize(8 + padding_len as usize, 0);
+    padded.extend_from_slice(&zstd::encode_all(contents.as_slice(), 1).unwrap());
+    assert!(padded.len() as u64 > max_compressed_bytes(digest.size));
+
+    let mock = server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_status(200)
+        .with_header("content-encoding", "zstd")
+        .with_body(padded)
+        .expect(2)
+        .create_async()
+        .await;
+
+    let store = test_store(&server);
+    let bytes_err = store
+        .get_blob(&digest, "application/octet-stream")
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{bytes_err:#}").contains("compressed input limit"),
+        "{bytes_err:#}"
+    );
+
+    let staging = tempfile::tempdir().unwrap();
+    let file_err = store
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{file_err:#}").contains("compressed input limit"),
+        "{file_err:#}"
+    );
+    mock.assert_async().await;
 }
