@@ -771,6 +771,51 @@ fn owner_can_write(metadata: &std::fs::Metadata) -> bool {
     !metadata.permissions().readonly()
 }
 
+#[cfg(windows)]
+fn persist_staged_file(temporary: tempfile::TempPath, destination: &Path) -> std::io::Result<()> {
+    if is_readonly_file(&temporary) {
+        // `TempPath::persist` resets file attributes to `FILE_ATTRIBUTE_NORMAL`
+        // before renaming, which would strip `FILE_ATTRIBUTE_READONLY` from a
+        // hard-linked store blob. `std::fs::rename` preserves attributes.
+        let renamed = match std::fs::rename(&temporary, destination) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+                    && is_readonly_file(destination) =>
+            {
+                match remove_file_allowing_readonly(destination) {
+                    Ok(()) => std::fs::rename(&temporary, destination),
+                    Err(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        if renamed.is_err() {
+            let _ = remove_file_allowing_readonly(&temporary);
+        }
+        return renamed;
+    }
+
+    match temporary.persist(destination) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.error.kind() == std::io::ErrorKind::PermissionDenied
+                && is_readonly_file(destination) =>
+        {
+            match remove_file_allowing_readonly(destination) {
+                Ok(()) => error.path.persist(destination).map_err(|retry| retry.error),
+                Err(_) => Err(error.error),
+            }
+        }
+        Err(error) => Err(error.error),
+    }
+}
+
+#[cfg(not(windows))]
+fn persist_staged_file(temporary: tempfile::TempPath, destination: &Path) -> std::io::Result<()> {
+    temporary.persist(destination).map_err(|error| error.error)
+}
+
 /// Rename every staged output into place, rolling the whole set back if any one
 /// of them fails.
 pub(crate) fn persist_outputs(staged: StagedOutputs) -> Result<()> {
@@ -783,24 +828,8 @@ pub(crate) fn persist_outputs(staged: StagedOutputs) -> Result<()> {
         .map(|(_, destination)| destination.clone())
         .collect::<Vec<_>>();
     for (temporary, destination) in files {
-        let persisted = match temporary.persist(&destination) {
-            Ok(()) => Ok(()),
-            #[cfg(windows)]
-            Err(error)
-                if error.error.kind() == std::io::ErrorKind::PermissionDenied
-                    && is_readonly_file(&destination) =>
-            {
-                match remove_file_allowing_readonly(&destination) {
-                    Ok(()) => error
-                        .path
-                        .persist(&destination)
-                        .map_err(|retry| retry.error),
-                    Err(_) => Err(error.error),
-                }
-            }
-            Err(error) => Err(error.error),
-        }
-        .wrap_err_with(|| format!("failed to atomically restore {}", destination.display()));
+        let persisted = persist_staged_file(temporary, &destination)
+            .wrap_err_with(|| format!("failed to atomically restore {}", destination.display()));
         if let Err(error) = persisted {
             for destination in &destinations {
                 match remove_file_allowing_readonly(destination) {
