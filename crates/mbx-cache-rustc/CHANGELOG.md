@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.25.3...mbx-cache-rustc-v0.26.0) - 2026-12-20
+
+### Added
+
+- *(rustc)* support checksum freshness, Linux split DWARF, and primary-only baselines ([#1284](https://github.com/jdx/mr-boxington/pull/1284))
+- *(cache-rustc)* cache Windows binaries that embed a build script icon or version resource ([#1259](https://github.com/jdx/mr-boxington/pull/1259))
+
+### Other
+
+- speed up local cache loading, native discovery, and startup ([#1288](https://github.com/jdx/mr-boxington/pull/1288))
+- remove redundant package.homepage and fix rustdoc warnings ([#1285](https://github.com/jdx/mr-boxington/pull/1285))
+- reduce Rust build startup, session, and rustc wrapper overhead ([#1283](https://github.com/jdx/mr-boxington/pull/1283))
+
 ## [0.25.3](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.25.2...mbx-cache-rustc-v0.25.3) - 2026-12-19
 
 ### Added

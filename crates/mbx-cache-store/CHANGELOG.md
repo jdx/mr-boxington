@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.6](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.5...mbx-cache-store-v0.3.6) - 2026-12-20
+
+### Other
+
+- speed up local cache loading, native discovery, and startup ([#1288](https://github.com/jdx/mr-boxington/pull/1288))
+- remove redundant package.homepage and fix rustdoc warnings ([#1285](https://github.com/jdx/mr-boxington/pull/1285))
+
 ## [0.3.5](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.4...mbx-cache-store-v0.3.5) - 2026-12-19
 
 ### Fixed

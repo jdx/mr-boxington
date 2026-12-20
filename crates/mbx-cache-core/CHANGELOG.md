@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.25.3...mbx-cache-core-v0.26.0) - 2026-12-20
+
+### Added
+
+- *(remote)* support opt-in zstd compression for S3 cache blobs ([#1293](https://github.com/jdx/mr-boxington/pull/1293))
+
+### Other
+
+- speed up local cache loading, native discovery, and startup ([#1288](https://github.com/jdx/mr-boxington/pull/1288))
+- remove redundant package.homepage and fix rustdoc warnings ([#1285](https://github.com/jdx/mr-boxington/pull/1285))
+- reduce Rust build startup, session, and rustc wrapper overhead ([#1283](https://github.com/jdx/mr-boxington/pull/1283))
+
 ## [0.25.2](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.25.1...mbx-cache-core-v0.25.2) - 2026-12-18
 
 ### Added

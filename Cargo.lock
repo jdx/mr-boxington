@@ -1413,7 +1413,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "mbx"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "blake3",
  "bytesize",
@@ -1463,7 +1463,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-cargo"
-version = "0.3.30"
+version = "0.3.31"
 dependencies = [
  "dirs",
  "log",
@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-cc"
-version = "0.25.3"
+version = "0.26.0"
 dependencies = [
  "mbx-cache-core",
  "memchr",
@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-core"
-version = "0.25.3"
+version = "0.26.0"
 dependencies = [
  "async-compression",
  "base64",
@@ -1523,7 +1523,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-protocol"
-version = "0.5.24"
+version = "0.5.25"
 dependencies = [
  "blake3",
  "eyre",
@@ -1536,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-rustc"
-version = "0.25.3"
+version = "0.26.0"
 dependencies = [
  "mbx-cache-core",
  "serde",
@@ -1549,7 +1549,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-store"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "eyre",
  "filetime",

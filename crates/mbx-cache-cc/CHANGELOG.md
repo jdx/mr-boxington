@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.25.3...mbx-cache-cc-v0.26.0) - 2026-12-20
+
+### Fixed
+
+- *(cc)* make MSVC objects built by build scripts reproducible across checkouts ([#1260](https://github.com/jdx/mr-boxington/pull/1260))
+
+### Other
+
+- remove redundant package.homepage and fix rustdoc warnings ([#1285](https://github.com/jdx/mr-boxington/pull/1285))
+
 ## [0.25.2](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.25.1...mbx-cache-cc-v0.25.2) - 2026-12-18
 
 ### Added
