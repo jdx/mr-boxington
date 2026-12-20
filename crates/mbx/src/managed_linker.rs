@@ -36,7 +36,7 @@ pub(crate) fn resolve(
     cache_dir: &Path,
     http: &HttpSettings,
     cargo_arguments: &[String],
-    build_targets: Vec<String>,
+    build_targets: impl FnOnce() -> Vec<String>,
 ) -> Result<Option<Selection>> {
     resolve_with_environment(
         settings,
@@ -54,7 +54,7 @@ fn resolve_with_environment(
     http: &HttpSettings,
     cargo_arguments: &[String],
     environment: Option<String>,
-    build_targets: Vec<String>,
+    build_targets: impl FnOnce() -> Vec<String>,
 ) -> Result<Option<Selection>> {
     let profile = cargo_profile(cargo_arguments);
     let environment = environment.filter(|value| !value.trim().is_empty());
@@ -73,6 +73,12 @@ fn resolve_with_environment(
             host: None,
             targets,
         }));
+    }
+    if environment.is_none()
+        && settings.default == "system"
+        && settings.selections(&profile).is_none()
+    {
+        return Ok(None);
     }
     let target = if environment.is_none() && settings.selections(&profile).is_some() {
         host_target(cargo_arguments)
@@ -101,7 +107,7 @@ fn resolve_with_environment(
     // it, Cargo still builds build scripts and proc macros for the host, so
     // they keep the host's linker while each target follows its own policy.
     // Cargo trims the name, so the policy key must be trimmed as well.
-    let build_targets = build_targets
+    let build_targets = build_targets()
         .into_iter()
         .map(|target| target.trim().to_owned())
         .filter(|target| !target.is_empty())
@@ -754,6 +760,20 @@ mod tests {
     }
 
     #[test]
+    fn system_linker_does_not_load_configured_targets() {
+        let selection = resolve_with_environment(
+            &LinkerSettings::default(),
+            Path::new("."),
+            &HttpSettings::default(),
+            &["test".into()],
+            None,
+            || panic!("system linker has no target overrides"),
+        )
+        .unwrap();
+        assert!(selection.is_none());
+    }
+
+    #[test]
     fn system_linker_accepts_universal_macos_build() {
         let cache = tempfile::tempdir().unwrap();
         let arguments = [
@@ -776,7 +796,7 @@ mod tests {
                 &HttpSettings::default(),
                 &arguments,
                 None,
-                vec![],
+                Vec::new,
             )
             .unwrap()
             .is_none()
@@ -816,7 +836,7 @@ mod tests {
             &HttpSettings::default(),
             &arguments,
             None,
-            vec![],
+            Vec::new,
         )
         .unwrap()
         else {
@@ -848,7 +868,7 @@ mod tests {
             &HttpSettings::default(),
             &wasm_pack,
             None,
-            vec![" wasm32-unknown-unknown ".into()],
+            || vec![" wasm32-unknown-unknown ".into()],
         )
         .unwrap()
         .unwrap();
@@ -879,7 +899,7 @@ mod tests {
             &HttpSettings::default(),
             &explicit,
             None,
-            vec!["wasm32-unknown-unknown".into()],
+            || vec!["wasm32-unknown-unknown".into()],
         )
         .unwrap()
         else {
@@ -905,7 +925,7 @@ mod tests {
             &HttpSettings::default(),
             &["build".into()],
             None,
-            vec![],
+            Vec::new,
         )
         .unwrap()
         .unwrap();
@@ -935,7 +955,7 @@ mod tests {
             &HttpSettings::default(),
             &["build".into()],
             None,
-            vec![host.clone()],
+            || vec![host.clone()],
         )
         .unwrap()
         .unwrap();
@@ -965,7 +985,7 @@ mod tests {
             &HttpSettings::default(),
             &["build".into()],
             None,
-            vec!["aarch64-unknown-linux-gnu".into()],
+            || vec!["aarch64-unknown-linux-gnu".into()],
         )
         .unwrap()
         .unwrap();
@@ -1024,7 +1044,7 @@ mod tests {
             &HttpSettings::default(),
             &["build".into(), "--target=host-tuple".into()],
             None,
-            vec![],
+            Vec::new,
         )
         .unwrap()
         else {
@@ -1061,7 +1081,7 @@ mod tests {
             &HttpSettings::default(),
             &["build".into(), "--target".into(), relative],
             None,
-            vec![],
+            Vec::new,
         )
         .unwrap()
         else {

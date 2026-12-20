@@ -469,18 +469,12 @@ fn cargo_with_settings_bypass_log_and_roots(
         .is_none()
         .then(|| crate::target_plain::lease(&config.target.root, &roots.target_dir))
         .flatten();
-    // An alias can supply `--target`, which overrides `CARGO_BUILD_TARGET`.
-    let build_targets = if crate::managed_linker::cargo_targets(&expanded).is_empty() {
-        configured_build_targets(&invocation_dir(&working_dir, &expanded), &expanded)
-    } else {
-        Vec::new()
-    };
     let managed_linker = crate::managed_linker::resolve(
         &config.linker,
         &config.cache_dir,
         &config.http,
         &expanded,
-        build_targets,
+        || configured_build_targets(&invocation_dir(&working_dir, &expanded), &expanded),
     )?;
     if let Some(bytes) = removed_target_bytes {
         crate::session::note(&format!(
