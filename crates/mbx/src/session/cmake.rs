@@ -217,11 +217,37 @@ pub fn dispatch() -> Option<ExitCode> {
     Some(run_cmake(command, arguments))
 }
 
-/// The C and C++ compilers this invocation chose: the ones a configure names,
-/// or for `--build <dir>` the ones that tree's cache recorded, since a build
-/// step does not repeat them.
+/// The C and C++ compilers this invocation chose, one per language.
+///
+/// What the build tree's cache recorded counts -- for `--build <dir>`, for
+/// `-B <dir>`, or for a configure run from inside the tree -- because a step
+/// that does not repeat them still compiles with them. A definition on the
+/// command line overrides the cache, and the last of repeated ones wins, as
+/// CMake reads them.
 fn named_compilers(arguments: &[OsString]) -> Vec<OsString> {
-    let mut compilers = Vec::new();
+    let mut chosen: BTreeMap<&'static str, OsString> = BTreeMap::new();
+    let mut tree = None;
+    let mut remaining = arguments.iter();
+    while let Some(argument) = remaining.next() {
+        if argument == "--build" || argument == "-B" {
+            tree = remaining.next().map(PathBuf::from);
+        } else if let Some(directory) = argument.to_str().and_then(|text| text.strip_prefix("-B")) {
+            tree = Some(PathBuf::from(directory));
+        }
+    }
+    let tree = tree.or_else(|| std::env::current_dir().ok());
+    if let Some(tree) = tree
+        && let Ok(cache) = std::fs::read_to_string(tree.join("CMakeCache.txt"))
+    {
+        for line in cache.lines() {
+            if let Some((key, value)) = line.split_once('=')
+                && let Some(language) = compiler_language(key)
+                && !value.is_empty()
+            {
+                chosen.insert(language, value.into());
+            }
+        }
+    }
     let mut after_define = false;
     for argument in arguments {
         let Some(text) = argument.to_str() else {
@@ -237,35 +263,21 @@ fn named_compilers(arguments: &[OsString]) -> Vec<OsString> {
         };
         after_define = text == "-D";
         if let Some((key, value)) = definition.split_once('=')
-            && matches!(
-                key.split(':').next().unwrap(),
-                "CMAKE_C_COMPILER" | "CMAKE_CXX_COMPILER"
-            )
+            && let Some(language) = compiler_language(key)
         {
-            compilers.push(value.into());
+            chosen.insert(language, value.into());
         }
     }
-    let mut remaining = arguments.iter();
-    while let Some(argument) = remaining.next() {
-        if argument == "--build"
-            && let Some(directory) = remaining.next()
-            && let Ok(cache) = std::fs::read_to_string(Path::new(directory).join("CMakeCache.txt"))
-        {
-            for line in cache.lines() {
-                let Some((key, value)) = line.split_once('=') else {
-                    continue;
-                };
-                if matches!(
-                    key.split(':').next().unwrap(),
-                    "CMAKE_C_COMPILER" | "CMAKE_CXX_COMPILER"
-                ) && !value.is_empty()
-                {
-                    compilers.push(value.into());
-                }
-            }
-        }
+    chosen.into_values().collect()
+}
+
+/// Which language a cache or definition key chooses a compiler for.
+fn compiler_language(key: &str) -> Option<&'static str> {
+    match key.split(':').next()? {
+        "CMAKE_C_COMPILER" => Some("c"),
+        "CMAKE_CXX_COMPILER" => Some("cxx"),
+        _ => None,
     }
-    compilers
 }
 
 /// Whether `compilers` is not empty and none of them is `msvc`'s, so that the
@@ -520,6 +532,38 @@ mod tests {
         assert!(keeps_environment(&[
             "-DCMAKE_C_COMPILER=/vs/cl.exe",
             "-DCMAKE_CXX_COMPILER=/other/clang-cl.exe"
+        ]));
+    }
+
+    #[test]
+    fn the_last_definition_for_a_language_wins() {
+        assert!(!keeps_environment(&[
+            "-DCMAKE_C_COMPILER=cl",
+            "-DCMAKE_C_COMPILER=/other/clang"
+        ]));
+        assert!(keeps_environment(&[
+            "-DCMAKE_C_COMPILER=/other/clang",
+            "-DCMAKE_C_COMPILER=cl"
+        ]));
+    }
+
+    #[test]
+    fn a_configure_reads_the_cache_of_the_tree_it_names() {
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tree.path().join("CMakeCache.txt"),
+            "CMAKE_C_COMPILER:FILEPATH=/other/gcc\n",
+        )
+        .unwrap();
+        let build = tree.path().display().to_string();
+        assert!(!keeps_environment(&["-S", "src", "-B", &build]));
+        // A definition on the command line overrides what the cache says.
+        assert!(keeps_environment(&[
+            "-S",
+            "src",
+            "-B",
+            &build,
+            "-DCMAKE_C_COMPILER=/vs/cl.exe"
         ]));
     }
 
