@@ -484,6 +484,34 @@ fn an_object_under_a_nested_target_stays_bound_to_it_when_the_root_is_mapped() {
     );
 }
 
+/// The root the compiler was given can be a link to the directory the
+/// mappings name, as `/var` is to `/private/var`; the binding still holds.
+#[cfg(unix)]
+#[test]
+fn a_nested_target_stays_bound_when_the_root_is_given_through_a_link() {
+    let directory = tempfile::tempdir().unwrap();
+    let real = directory.path().join("real");
+    let target = real.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let link = directory.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mappings = [
+        PathMapping::new(&real, "workspace"),
+        PathMapping::new(&target, "target"),
+    ];
+    let portable = Portable::from_values(
+        &mappings,
+        CcCompilerFamily::Gcc,
+        [link.to_str().unwrap().to_owned()],
+    );
+    let object = directory.path().join("generated.o");
+    std::fs::write(&object, b"\0${workspace}/target/gen/generated.c\0").unwrap();
+    assert_eq!(
+        portable.retained(&object, &mappings),
+        Retained::Roots(BTreeSet::from(["target".to_owned()]))
+    );
+}
+
 /// Without `share_workspace_root` there is no root to add.
 #[test]
 fn no_workspace_root_leaves_the_order_alone() {

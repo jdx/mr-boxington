@@ -885,23 +885,36 @@ impl Portable {
         // to the value's placeholder plus the rest of the path, so an object
         // names `${workspace}/target/...` and never the literal target root.
         // Look for that spelling too, and bind it to the root it stands for.
+        // The value and the root can each be spelled through a link, so try
+        // the spelling given and the canonical one on both sides.
         for value in &self.values {
-            let Ok(mapped) = normalize_mapped_path(Path::new(value), Path::new("/"), mappings)
-            else {
-                continue;
-            };
-            for mapping in mappings {
-                let Ok(relative) = mapping.root.strip_prefix(value) else {
+            let canonical_value =
+                std::fs::canonicalize(value).unwrap_or_else(|_| PathBuf::from(value));
+            for value in [PathBuf::from(value), canonical_value] {
+                let Ok(mapped) = normalize_mapped_path(&value, Path::new("/"), mappings) else {
                     continue;
                 };
-                if relative.as_os_str().is_empty() {
-                    continue;
+                for mapping in mappings {
+                    for root in [
+                        Some(mapping.root.clone()),
+                        std::fs::canonicalize(&mapping.root).ok(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        let Ok(relative) = root.strip_prefix(&value) else {
+                            continue;
+                        };
+                        if relative.as_os_str().is_empty() {
+                            continue;
+                        }
+                        let relative = relative.to_string_lossy().replace('\\', "/");
+                        spellings
+                            .entry(format!("{mapped}/{relative}"))
+                            .or_default()
+                            .insert(&mapping.placeholder);
+                    }
                 }
-                let relative = relative.to_string_lossy().replace('\\', "/");
-                spellings
-                    .entry(format!("{mapped}/{relative}"))
-                    .or_default()
-                    .insert(&mapping.placeholder);
             }
         }
         if spellings.is_empty() {
