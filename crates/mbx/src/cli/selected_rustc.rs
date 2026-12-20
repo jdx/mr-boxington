@@ -53,7 +53,17 @@ pub(crate) fn host_triple(
         .and_then(|argument| argument.strip_prefix('+'))
         .map(OsString::from)
         .or_else(|| env("RUSTUP_TOOLCHAIN"));
+    // Where Cargo runs the compiler: `-C` moves it, and a `rust-toolchain`
+    // file or a relative compiler path is read from there.
+    let directory = invocation_dir(working_dir, arguments);
+    let program =
+        if Path::new(&program).components().count() > 1 && Path::new(&program).is_relative() {
+            directory.join(&program).into_os_string()
+        } else {
+            program
+        };
     let mut command = Command::new(program);
+    command.current_dir(&directory);
     if let Some(toolchain) = toolchain {
         command.env("RUSTUP_TOOLCHAIN", toolchain);
     }
@@ -311,6 +321,28 @@ mod tests {
         assert_eq!(
             host_triple(directory.path(), &arguments(&["build"]), &environment).as_deref(),
             Some("x86_64-pc-windows-gnu")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_relative_compiler_is_run_from_the_directory_cargo_moves_to() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("project");
+        std::fs::create_dir_all(project.join("bin")).unwrap();
+        let rustc = project.join("bin/rustc");
+        std::fs::write(&rustc, "#!/bin/sh\necho \"host: x86_64-pc-windows-msvc\"\n").unwrap();
+        std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let environment = BTreeMap::from([("RUSTC".to_string(), "bin/rustc".to_string())]);
+        assert_eq!(
+            host_triple(
+                directory.path(),
+                &arguments(&["-C", "project", "build"]),
+                &environment
+            )
+            .as_deref(),
+            Some("x86_64-pc-windows-msvc")
         );
     }
 }
