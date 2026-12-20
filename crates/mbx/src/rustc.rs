@@ -408,7 +408,7 @@ fn compile_cached(
     let mut learned = if !verify
         && ((eager_requested && incremental_safe) || (learned_enabled && private_inputs))
     {
-        eager_incremental_plan(&compilation)
+        eager_incremental_plan(&compilation, private_inputs)
     } else {
         reuse_hot_workspace_plan(
             &compilation,
@@ -2986,8 +2986,8 @@ fn record_compiled_without_action_key(
 /// Eager builds and consumers of private artifacts can prepare state before any source
 /// edits, including when Cargo's target directory has been discarded. Units
 /// linking private artifacts must stay private too, even outside the workspace.
-fn eager_incremental_plan(compilation: &Compilation<'_>) -> LearnedPlan {
-    if !source_is_in_workspace(compilation) && !links_private_artifact(compilation) {
+fn eager_incremental_plan(compilation: &Compilation<'_>, private_inputs: bool) -> LearnedPlan {
+    if !private_inputs && !source_is_in_workspace(compilation) {
         return LearnedPlan::default();
     }
     let planned = (|| {
@@ -5492,14 +5492,14 @@ fn path_mappings_with_env(
         .map(|root| {
             // Match the spelling emitted by rustc when a macOS link uses the
             // physical target directory to share ld64's single OSO prefix.
-            let physical = std::fs::canonicalize(&root).ok();
-            physical
-                .filter(|physical| {
-                    target_output.is_some_and(|output| {
-                        output.starts_with(physical) && !output.starts_with(&root)
-                    })
-                })
-                .unwrap_or(root)
+            if let Some(output) = target_output
+                && !output.starts_with(&root)
+                && let Ok(physical) = std::fs::canonicalize(&root)
+                && output.starts_with(&physical)
+            {
+                return physical;
+            }
+            root
         });
     if let Some(root) = configured_target.or_else(|| {
         target_output

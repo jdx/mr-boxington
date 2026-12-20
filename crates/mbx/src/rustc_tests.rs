@@ -820,6 +820,30 @@ fn standalone_registry_mapping_uses_the_default_cargo_home() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn target_mapping_matches_the_spelling_of_the_output_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let physical = dir.path().canonicalize().unwrap().join("managed");
+    std::fs::create_dir(&physical).unwrap();
+    let logical = dir.path().join("target");
+    std::os::unix::fs::symlink(&physical, &logical).unwrap();
+    for (output, expected) in [
+        (None, &logical),
+        (Some(logical.join("debug/deps")), &logical),
+        (Some(physical.join("debug/deps")), &physical),
+    ] {
+        let mappings = path_mappings_with_env(dir.path(), output.as_deref(), None, |name| {
+            (name == session::TARGET_DIR_ENV).then(|| logical.clone().into_os_string())
+        });
+        assert!(
+            mappings
+                .iter()
+                .any(|m| m.placeholder == "target" && m.root == *expected)
+        );
+    }
+}
+
 /// Session mappings for a compilation of `manifest_dir`, with `home` as home.
 fn session_mappings(
     workspace: &Path,

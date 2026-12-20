@@ -334,8 +334,8 @@ fn same_file(candidate: &Path, found: &Path) -> bool {
 fn pin_search(pins: &mut Pins, name: &OsStr, found: &Path, directories: &[PathBuf]) {
     for directory in directories {
         let candidate = directory.join(name);
-        pins.add(&candidate);
-        if same_file(&candidate, found) {
+        let present = pins.add(&candidate);
+        if pins.0.is_none() || candidate == found || (present && same_file(&candidate, found)) {
             return;
         }
     }
@@ -433,11 +433,18 @@ impl Default for Pins {
 }
 
 impl Pins {
-    fn add(&mut self, path: &Path) {
-        match (&mut self.0, PinnedFile::describe(path)) {
-            (Some(pins), Some(pin)) => pins.push(pin),
-            _ => self.0 = None,
-        }
+    /// Return whether the candidate exists, retaining absence pins as well.
+    fn add(&mut self, path: &Path) -> bool {
+        let Some(pins) = &mut self.0 else {
+            return false;
+        };
+        let Some(pin) = PinnedFile::describe(path) else {
+            self.0 = None;
+            return false;
+        };
+        let present = pin.state.is_some();
+        pins.push(pin);
+        present
     }
 
     fn extend(&mut self, more: Pins) {
