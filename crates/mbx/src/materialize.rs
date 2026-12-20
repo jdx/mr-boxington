@@ -636,6 +636,88 @@ pub(crate) fn set_modified(path: &Path, modified: std::time::SystemTime) -> Resu
     Ok(())
 }
 
+/// Unlink a file even when Windows has `FILE_ATTRIBUTE_READONLY` set on it,
+/// without clearing the attribute on the underlying file record.
+///
+/// On NTFS, `FILE_ATTRIBUTE_READONLY` is shared across hard links, so clearing
+/// it before deleting a hard-linked restore would silently make the immutable
+/// cache store blob writable. `FileDispositionInfoEx` with
+/// `FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE` removes only this link.
+#[cfg(windows)]
+fn remove_file_allowing_readonly(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileDispositionInfoEx, SetFileInformationByHandle,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+
+    let posix_info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            std::ptr::from_ref(&posix_info).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    // Older Windows builds or non-NTFS volumes may reject POSIX semantics
+    // while still honoring IGNORE_READONLY_ATTRIBUTE.
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    drop(file);
+    // Volumes that do not support `FileDispositionInfoEx` (such as FAT/exFAT
+    // or some network shares) can still delete ordinary writable files via
+    // `remove_file`, which never clears `FILE_ATTRIBUTE_READONLY`.
+    std::fs::remove_file(path).or(Err(error))
+}
+
+#[cfg(not(windows))]
+fn remove_file_allowing_readonly(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)
+}
+
+#[cfg(windows)]
+fn is_readonly_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && !owner_can_write(&metadata))
+}
+
+#[cfg(windows)]
+fn clear_readonly_if_present(path: &Path) {
+    if is_readonly_file(path) {
+        let _ = remove_file_allowing_readonly(path);
+    }
+}
+
 /// Unlink outputs a previous restore left that a compiler could not write.
 ///
 /// A hard-linked restore shares the store's object, so it is read-only, and
@@ -645,18 +727,36 @@ pub(crate) fn set_modified(path: &Path, modified: std::time::SystemTime) -> Resu
 /// is going to replace these files anyway. Removing the link first leaves it
 /// the ordinary create it expects, and leaves every other link untouched.
 ///
+/// On Windows, deleting a read-only file needs `FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE`
+/// so the store blob's read-only flag stays intact, and MSVC linkers
+/// (`lld-link`, `link.exe`) also write sibling `.dll.lib`, `.dll.exp`, and
+/// `.exp` files alongside a `.dll` proc-macro or cdylib.
+///
 /// Best effort by design: a path that cannot be removed is one the compiler
 /// will report on in its own words, and a restore that never linked anything
 /// leaves nothing here to find.
 pub(crate) fn clear_linked_outputs<'a>(paths: impl IntoIterator<Item = &'a Path>) {
     for path in paths {
-        let Ok(metadata) = std::fs::symlink_metadata(path) else {
-            continue;
-        };
-        if !metadata.is_file() || owner_can_write(&metadata) {
-            continue;
+        if let Ok(metadata) = std::fs::symlink_metadata(path)
+            && metadata.is_file()
+            && !owner_can_write(&metadata)
+        {
+            let _ = remove_file_allowing_readonly(path);
         }
-        let _ = std::fs::remove_file(path);
+        #[cfg(windows)]
+        if path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+        {
+            let mut implib = path.as_os_str().to_os_string();
+            implib.push(".lib");
+            clear_readonly_if_present(Path::new(&implib));
+            let mut dll_exp = path.as_os_str().to_os_string();
+            dll_exp.push(".exp");
+            clear_readonly_if_present(Path::new(&dll_exp));
+            clear_readonly_if_present(&path.with_extension("exp"));
+        }
     }
 }
 
@@ -683,13 +783,27 @@ pub(crate) fn persist_outputs(staged: StagedOutputs) -> Result<()> {
         .map(|(_, destination)| destination.clone())
         .collect::<Vec<_>>();
     for (temporary, destination) in files {
-        let persisted = temporary
-            .persist(&destination)
-            .map_err(|error| error.error)
-            .wrap_err_with(|| format!("failed to atomically restore {}", destination.display()));
+        let persisted = match temporary.persist(&destination) {
+            Ok(()) => Ok(()),
+            #[cfg(windows)]
+            Err(error)
+                if error.error.kind() == std::io::ErrorKind::PermissionDenied
+                    && is_readonly_file(&destination) =>
+            {
+                match remove_file_allowing_readonly(&destination) {
+                    Ok(()) => error
+                        .path
+                        .persist(&destination)
+                        .map_err(|retry| retry.error),
+                    Err(_) => Err(error.error),
+                }
+            }
+            Err(error) => Err(error.error),
+        }
+        .wrap_err_with(|| format!("failed to atomically restore {}", destination.display()));
         if let Err(error) = persisted {
             for destination in &destinations {
-                match std::fs::remove_file(destination) {
+                match remove_file_allowing_readonly(destination) {
                     Ok(()) => {}
                     Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(remove_error) => session::report_shim_warning(&format!(
@@ -1806,6 +1920,107 @@ mod tests {
         assert_eq!(
             denormalize_output_text(&normalized, &receiving),
             format!("{0}/target/out/dep.txt\n{0}/target/other\n{0}/target/out/dep.txt\n{1}/managed-backup/keep\n{0}/src.rs\n", receiver.display(), storage.display()).as_bytes(),
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn write_readonly(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn clear_linked_outputs_removes_readonly_files_and_dll_implib_siblings_on_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let dll = root.path().join("serde_derive-abc.dll");
+        let implib = root.path().join("serde_derive-abc.dll.lib");
+        let dll_exp = root.path().join("serde_derive-abc.dll.exp");
+        let exp = root.path().join("serde_derive-abc.exp");
+        let upper_dll = root.path().join("UPPER.DLL");
+        let upper_implib = root.path().join("UPPER.DLL.lib");
+        let writable = root.path().join("ordinary.rlib");
+
+        std::fs::write(&dll, b"dll").unwrap();
+        write_readonly(&implib, b"implib");
+        write_readonly(&dll_exp, b"dll-exp");
+        write_readonly(&exp, b"exp");
+        std::fs::write(&upper_dll, b"upper-dll").unwrap();
+        write_readonly(&upper_implib, b"upper-implib");
+        std::fs::write(&writable, b"rlib").unwrap();
+
+        clear_linked_outputs([dll.as_path(), upper_dll.as_path(), writable.as_path()]);
+
+        assert!(dll.exists(), "writable dll is left alone");
+        assert!(upper_dll.exists(), "writable uppercase dll is left alone");
+        assert!(writable.exists(), "writable rlib is left alone");
+        assert!(!implib.exists(), "read-only .dll.lib sibling is removed");
+        assert!(!dll_exp.exists(), "read-only .dll.exp sibling is removed");
+        assert!(!exp.exists(), "read-only .exp sibling is removed");
+        assert!(
+            !upper_implib.exists(),
+            "read-only .DLL.lib sibling is removed"
+        );
+
+        write_readonly(&dll, b"dll-ro");
+        clear_linked_outputs([dll.as_path()]);
+        assert!(!dll.exists(), "read-only dll itself is removed");
+    }
+
+    #[test]
+    fn clear_linked_outputs_preserves_readonly_on_hardlinked_store_blob_on_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let store_blob = root.path().join("store-blob");
+        let output = root.path().join("out.rlib");
+        write_readonly(&store_blob, b"immutable-cache-object");
+        std::fs::hard_link(&store_blob, &output).unwrap();
+
+        clear_linked_outputs([output.as_path()]);
+
+        assert!(!output.exists(), "hard-linked output is removed");
+        assert_eq!(
+            std::fs::read(&store_blob).unwrap(),
+            b"immutable-cache-object"
+        );
+        assert!(
+            std::fs::metadata(&store_blob)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "shared store blob must stay read-only"
+        );
+    }
+
+    #[test]
+    fn persist_outputs_replaces_readonly_hardlink_without_mutating_store_blob_on_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let store_blob = root.path().join("store-blob");
+        let dest = root.path().join("out.rlib");
+        write_readonly(&store_blob, b"old-readonly");
+        std::fs::hard_link(&store_blob, &dest).unwrap();
+
+        let staging = tempfile::tempdir_in(root.path()).unwrap();
+        let mut temp = tempfile::NamedTempFile::new_in(staging.path()).unwrap();
+        std::io::Write::write_all(&mut temp, b"new-bytes").unwrap();
+        let staged = StagedOutputs {
+            directory: staging,
+            files: vec![(temp.into_temp_path(), dest.clone())],
+        };
+
+        persist_outputs(staged).expect("persist_outputs must replace read-only Windows file");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-bytes");
+        assert_eq!(std::fs::read(&store_blob).unwrap(), b"old-readonly");
+        assert!(
+            std::fs::metadata(&store_blob)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "shared store blob must stay read-only"
         );
     }
 }
