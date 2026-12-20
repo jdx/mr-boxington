@@ -2538,6 +2538,7 @@ fn upgraded_installation_keeps_unhinted_targeted_forwarder_resolvable() {
     let recorded_path = old_native
         .install(&old_exe, "mbx-c-cc_x86_64_pc_windows_msvc")
         .unwrap();
+    assert!(recorded_path.exists());
 
     // Remove the old installation (upgrade to a new path).
     std::fs::remove_dir_all(&old_install).unwrap();
