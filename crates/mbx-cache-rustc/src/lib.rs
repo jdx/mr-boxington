@@ -3283,8 +3283,14 @@ impl<'a> ActionBuilder<'a> {
             // bound is not the one the parse accepted, but it is no proof of a
             // change under the compiler either: the result stays out of the
             // cache and is kept.
-            let file = std::fs::File::open(self.context.working_dir.join(path))
-                .map_err(|_| unmodeled())?;
+            let location = self.context.working_dir.join(path);
+            // Look at the path before opening it, as the parse did, so a
+            // special file is never opened. The handle's own check below
+            // still decides what is read.
+            if !std::fs::metadata(&location).is_ok_and(|metadata| metadata.is_file()) {
+                return Err(unmodeled());
+            }
+            let file = std::fs::File::open(&location).map_err(|_| unmodeled())?;
             if !file
                 .metadata()
                 .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_RESOURCE_BYTES)
