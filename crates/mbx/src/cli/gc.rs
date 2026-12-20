@@ -115,7 +115,8 @@ pub(super) fn run(
     // Outside every combined budget: what a build server keeps for other
     // machines is held to its own. First, so the limits below see the disk
     // it gave back.
-    let build_server = collect_build_server(config, build_server_limit(config, retention), dry_run);
+    let build_server =
+        collect_build_server_with(config, dry_run, |_| build_server_limit(config, retention));
     let mut low_disk = None;
     let store_reserve = occupied_store_budget(config, retention, max_bytes);
     let incremental_limit = incremental_limit(config, retention, store_reserve, &mut low_disk);
@@ -500,16 +501,28 @@ pub(super) fn merged_build_server_report(
     }
 }
 
-/// Collect what this machine keeps as a build server: inputs past their age
-/// or `max_bytes`, least recently used first, and sandboxes that processes
-/// which died left. `None` on a machine that has never served.
-///
-/// A real run waits for a server that is collecting them already, so what it
-/// reports is what is there. A failure is logged and counts as nothing freed.
+/// [`collect_build_server_with`] to a fixed limit.
+#[cfg(test)]
 pub(super) fn collect_build_server(
     config: &Config,
     max_bytes: Option<u64>,
     dry_run: bool,
+) -> Option<build_server::PruneOutcome> {
+    collect_build_server_with(config, dry_run, |_| max_bytes)
+}
+
+/// Collect what this machine keeps as a build server: inputs past their age
+/// or the size `limit` gives, least recently used first, and sandboxes that
+/// processes which died left. `None` on a machine that has never served.
+///
+/// A real run waits for a server that is collecting them already, so what it
+/// reports is what is there, and asks for the limit only then, so a prune
+/// that finished meanwhile does not skew what the limit measures. A failure
+/// is logged and counts as nothing freed.
+fn collect_build_server_with(
+    config: &Config,
+    dry_run: bool,
+    limit: impl FnOnce(&Path) -> Option<u64>,
 ) -> Option<build_server::PruneOutcome> {
     let state = build_server::state_dir(&config.cache_dir);
     if !state.is_dir() {
@@ -520,6 +533,7 @@ pub(super) fn collect_build_server(
     } else {
         Some(build_server::lock(&state, true)?)
     };
+    let max_bytes = limit(&state);
     match build_server::collect(
         &state,
         max_bytes,
@@ -986,7 +1000,8 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         assert_ne!(command.trim(), "panic", "test collector panic");
     }
     let mut sweep = Sweep::default();
-    let build_server = collect_build_server(config, build_server_limit(config, retention), false);
+    let build_server =
+        collect_build_server_with(config, false, |_| build_server_limit(config, retention));
     let pruned = prune_targets(config, retention, config.gc.max_bytes);
     sweep.delta.freed_target_bytes = pruned.freed_bytes.saturating_add(
         build_server
@@ -1662,14 +1677,18 @@ fn collect_low_disk_build_server(
     if !state.is_dir() {
         return false;
     }
-    let Some(usage) = build_server::listable(&state).map(|stats| stats.remaining_bytes) else {
+    let mut measured = true;
+    let Some(outcome) = collect_build_server_with(config, false, |state| {
+        let usage = build_server::listable(state).map(|stats| stats.remaining_bytes);
+        measured = usage.is_some();
+        // Unmeasured, take nothing: collecting to zero would take everything.
+        Some(usage.map_or(u64::MAX, |usage| usage.saturating_sub(shortfall)))
+    }) else {
+        return false;
+    };
+    if !measured {
         log::warn!("build-server inputs could not be measured during low-disk collection");
-        return false;
-    };
-    let Some(outcome) = collect_build_server(config, Some(usage.saturating_sub(shortfall)), false)
-    else {
-        return false;
-    };
+    }
     let progressed = outcome.removed_anything();
     collection.freed_target_bytes = collection
         .freed_target_bytes
@@ -2241,7 +2260,10 @@ pub(super) fn build_server_limit(config: &Config, retention: &RetentionSettings)
     if !state.is_dir() {
         return budget;
     }
-    let usage = build_server::listable(&state).map_or(0, |stats| stats.remaining_bytes);
+    // Unmeasured, the budget alone: no reason to take every input.
+    let Some(usage) = build_server::listable(&state).map(|stats| stats.remaining_bytes) else {
+        return budget;
+    };
     relieve(budget, usage, disk.shortfall())
 }
 
