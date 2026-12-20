@@ -991,21 +991,51 @@ fn has_binary_object_magic(bytes: &[u8]) -> bool {
         || bytes.starts_with(&[0xbe, 0xba, 0xfe, 0xca])
 }
 
-/// Strip C-style `/* ... */` block comments from a GNU ld linker script.
-fn strip_c_block_comments(text: &str) -> String {
+/// Strip `/* ... */` block comments and `# ...` line comments from a GNU ld
+/// linker script while preserving quoted strings.
+fn strip_linker_script_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("/*") {
-        out.push_str(&rest[..start]);
-        out.push(' ');
-        let after = &rest[start + 2..];
-        if let Some(end) = after.find("*/") {
-            rest = &after[end + 2..];
+    let mut i = 0;
+    let mut in_quote = false;
+    while i < bytes.len() {
+        if in_quote {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            if ch == '"' {
+                in_quote = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_quote = true;
+            out.push('"');
+            i += 1;
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            out.push(' ');
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+        } else if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                out.push('\n');
+                i += 1;
+            }
         } else {
-            return out;
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
-    out.push_str(rest);
     out
 }
 
@@ -1044,7 +1074,6 @@ fn is_untrackable_native_library(
     let check_archive = len >= THIN_ARCHIVE_MAGIC.len() as u64
         && (has_archive_extension(path) || resolved_path.is_some_and(has_archive_extension));
     let check_script = len > 0
-        && len <= MAX_LINKER_SCRIPT_BYTES
         && (has_linker_script_extension(path)
             || resolved_path.is_some_and(has_linker_script_extension));
     if !check_archive && !check_script {
@@ -1073,8 +1102,13 @@ fn is_untrackable_native_library(
     if check_archive && prefix == THIN_ARCHIVE_MAGIC {
         return Ok(true);
     }
-    if !check_script || has_binary_object_magic(prefix) {
+    if !check_script || prefix.is_empty() || has_binary_object_magic(prefix) {
         return Ok(false);
+    }
+    // Fail closed on oversized non-binary `.so`/`.a` files so a large linker
+    // script cannot hide directives past the read cap.
+    if len > MAX_LINKER_SCRIPT_BYTES {
+        return Ok(true);
     }
 
     let mut bytes = Vec::with_capacity(len as usize);
@@ -1085,10 +1119,11 @@ fn is_untrackable_native_library(
             path: path.to_path_buf(),
             message: error.to_string(),
         })?;
+    // Fail closed on non-UTF-8 non-binary `.so`/`.a` files.
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        return Ok(false);
+        return Ok(true);
     };
-    let uncommented = strip_c_block_comments(text);
+    let uncommented = strip_linker_script_comments(text);
     if contains_linker_keyword(&uncommented, "SEARCH_DIR")
         || contains_linker_keyword(&uncommented, "INCLUDE")
     {
@@ -3142,16 +3177,34 @@ mod tests {
         .unwrap();
         assert_eq!(paths.len(), 2);
 
-        // Linker scripts referencing subdirectories or external paths bypass.
-        for (name, script) in [
-            ("subdir_input", "INPUT(sub/libfoo.so.1)\n"),
-            ("abs_group", "GROUP ( /lib/x86_64-linux-gnu/libc.so.6 )\n"),
-            ("search_dir", "SEARCH_DIR(sub)\nINPUT(libfoo.so.1)\n"),
-            ("include_dir", "INCLUDE extra.ld\n"),
+        // Linker scripts referencing subdirectories or external paths bypass,
+        // including after `# /*` line comments, and oversized or non-UTF-8
+        // non-binary `.so` files fail closed.
+        let large_script = format!("{}INPUT(sub/libfoo.so.1)\n", " ".repeat(70 * 1024));
+        for (name, bytes) in [
+            ("subdir_input", b"INPUT(sub/libfoo.so.1)\n".as_slice()),
+            (
+                "abs_group",
+                b"GROUP ( /lib/x86_64-linux-gnu/libc.so.6 )\n".as_slice(),
+            ),
+            (
+                "search_dir",
+                b"SEARCH_DIR(sub)\nINPUT(libfoo.so.1)\n".as_slice(),
+            ),
+            ("include_dir", b"INCLUDE extra.ld\n".as_slice()),
+            (
+                "hash_comment_with_block_open",
+                b"# /* not a block comment\nINPUT(sub/libfoo.so.1)\n".as_slice(),
+            ),
+            ("oversized_non_binary", large_script.as_bytes()),
+            (
+                "non_utf8_non_binary",
+                b"\xff\xfeINPUT(sub/libfoo.so)\n".as_slice(),
+            ),
         ] {
             let native = root.join(name);
             std::fs::create_dir_all(&native).unwrap();
-            std::fs::write(native.join("libfoo.so"), script).unwrap();
+            std::fs::write(native.join("libfoo.so"), bytes).unwrap();
             assert_eq!(
                 collect_native_directory(
                     &native,
