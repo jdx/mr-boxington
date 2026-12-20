@@ -35,6 +35,7 @@ use reqwest::header::{
 };
 use sha2::Digest as _;
 use std::fs;
+use std::io::{Seek, SeekFrom};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1121,9 +1122,8 @@ impl S3RemoteCache {
                 self.put_create_with_encoding(url, bytes, Some("zstd"))
                     .await
             }
-            PreparedBlob::ZstdFile { file, .. } => {
-                self.put_create_file_with_encoding(url, file.path(), Some("zstd"))
-                    .await
+            PreparedBlob::ZstdFile { file, length, .. } => {
+                self.put_create_staged_zstd_file(url, file, *length).await
             }
         }
     }
@@ -1222,8 +1222,9 @@ impl S3RemoteCache {
                 timer.bytes(bytes::Bytes::copy_from_slice(bytes)),
                 Some("zstd"),
             ),
-            PreparedBlob::ZstdFile { file, .. } => {
-                let (payload, length, body) = unsigned_file_body(file.path(), &timer).await?;
+            PreparedBlob::ZstdFile { file, length, .. } => {
+                let (payload, length, body) =
+                    rewind_unsigned_file_body(file, *length, &timer).await?;
                 (payload, length, body, Some("zstd"))
             }
         };
@@ -1338,6 +1339,41 @@ impl S3RemoteCache {
         }
     }
 
+    /// Store a pre-compressed anonymous staging file create-only, rewinding it
+    /// to offset 0 before each attempt.
+    async fn put_create_staged_zstd_file(
+        &self,
+        url: &Url,
+        file: &std::fs::File,
+        length: u64,
+    ) -> Result<bool> {
+        let mut dropped_condition = false;
+        loop {
+            let conditional = self.conditionals_enabled() && !dropped_condition;
+            let timer = UploadTimer::new(self.upload_idle_timeout);
+            let (payload, length, body) = rewind_unsigned_file_body(file, length, &timer).await?;
+            let mut request = self
+                .signed_from(&self.upload_client, reqwest::Method::PUT, url, &payload)
+                .await?
+                .header(CONTENT_LENGTH, length)
+                .header(CONTENT_ENCODING, "zstd")
+                .body(body);
+            if conditional {
+                request = request.header(IF_NONE_MATCH, "*");
+            }
+            let response = timer.bound(self.send(request)).await?;
+            match self.finish_create(url, response, conditional).await? {
+                Some(created) => {
+                    if dropped_condition {
+                        self.note_conditionals_unsupported();
+                    }
+                    return Ok(created);
+                }
+                None => dropped_condition = true,
+            }
+        }
+    }
+
     /// Interpret the response to a create-only write.
     ///
     /// `None` asks the caller to send the same request again without its
@@ -1434,7 +1470,8 @@ enum PreparedBlob<'a> {
         verified: bool,
     },
     ZstdFile {
-        file: tempfile::NamedTempFile,
+        file: std::fs::File,
+        length: u64,
         verified: bool,
     },
 }
@@ -1458,17 +1495,20 @@ impl<'a> PreparedBlob<'a> {
                     })
                 }
                 BlobSource::File(file) => {
-                    let (compressed, verified) =
+                    let (compressed, length, verified) =
                         compress_zstd_file(file.path(), digest, level).await?;
                     Ok(Self::ZstdFile {
                         file: compressed,
+                        length,
                         verified,
                     })
                 }
                 BlobSource::Path(path) => {
-                    let (compressed, verified) = compress_zstd_file(path, digest, level).await?;
+                    let (compressed, length, verified) =
+                        compress_zstd_file(path, digest, level).await?;
                     Ok(Self::ZstdFile {
                         file: compressed,
+                        length,
                         verified,
                     })
                 }
@@ -1549,20 +1589,32 @@ impl<R: AsyncRead + Unpin> AsyncRead for DigestReader<R> {
     }
 }
 
-/// Create a private (`0600` on Unix) temporary file on the same filesystem as
-/// `source_path`, falling back to the system temp directory only if the parent
-/// directory is unavailable or unwritable.
-fn private_staging_tempfile(source_path: &Path) -> std::io::Result<tempfile::NamedTempFile> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".mbx-s3-zstd-");
-    if let Some(parent) = source_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        && let Ok(file) = builder.tempfile_in(parent)
-    {
-        return Ok(file);
-    }
-    builder.tempfile()
+/// Create an anonymous, private temporary file for zstd upload staging.
+///
+/// On Unix, `tempfile::tempfile_in(parent)` opens a `0600` file on the same
+/// filesystem as `source_path` and unlinks its directory entry immediately, so
+/// concurrent CAS garbage collection never sees a staging file in a shard
+/// directory and large artifacts do not consume `/tmp`. On non-Unix platforms
+/// where an open temp file keeps a directory entry, `tempfile::tempfile()`
+/// places it in the system temp directory outside the CAS tree.
+fn private_staging_file(source_path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::PermissionsExt;
+        let file = source_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .and_then(|parent| tempfile::tempfile_in(parent).ok())
+            .map_or_else(tempfile::tempfile, Ok)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let _ = source_path;
+        tempfile::tempfile()?
+    };
+    Ok(file)
 }
 
 async fn compress_zstd_bytes(bytes: &[u8], level: i32) -> Result<Vec<u8>> {
@@ -1579,19 +1631,19 @@ async fn compress_zstd_file(
     path: &Path,
     digest: &CacheDigest,
     level: i32,
-) -> Result<(tempfile::NamedTempFile, bool)> {
+) -> Result<(std::fs::File, u64, bool)> {
     let input = DigestReader::new(tokio::fs::File::open(path).await?, digest.algorithm_kind()?);
     let mut encoder = async_compression::tokio::bufread::ZstdEncoder::with_quality(
         tokio::io::BufReader::new(input),
         async_compression::Level::Precise(level),
     );
-    let temporary = private_staging_tempfile(path)?;
-    let mut output = tokio::fs::File::from_std(temporary.reopen()?);
-    tokio::io::copy(&mut encoder, &mut output).await?;
+    let staging = private_staging_file(path)?;
+    let mut output = tokio::fs::File::from_std(staging.try_clone()?);
+    let length = tokio::io::copy(&mut encoder, &mut output).await?;
     output.flush().await?;
     drop(output);
     let verified = encoder.into_inner().into_inner().matches(digest);
-    Ok((temporary, verified))
+    Ok((staging, length, verified))
 }
 
 /// Maximum compressed wire bytes accepted for a zstd-encoded blob of
@@ -1688,6 +1740,20 @@ async fn unsigned_file_body(
     let file = tokio::fs::File::open(path).await?;
     let length = file.metadata().await?.len();
     let body = timer.stream(tokio_util::io::ReaderStream::new(file));
+    Ok((PayloadHash::Unsigned, length, body))
+}
+
+/// Rewind an open staging file to offset 0 and stream it as an unsigned body.
+async fn rewind_unsigned_file_body(
+    file: &std::fs::File,
+    length: u64,
+    timer: &UploadTimer,
+) -> Result<(PayloadHash, u64, reqwest::Body)> {
+    let mut handle = file.try_clone()?;
+    handle.seek(SeekFrom::Start(0))?;
+    let body = timer.stream(tokio_util::io::ReaderStream::new(
+        tokio::fs::File::from_std(handle),
+    ));
     Ok((PayloadHash::Unsigned, length, body))
 }
 

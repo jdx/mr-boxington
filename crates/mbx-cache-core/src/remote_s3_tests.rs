@@ -2315,11 +2315,15 @@ async fn zstd_blob_bytes_and_file_round_trip_with_content_encoding_zstd() {
     let file_dir = tempfile::tempdir().unwrap();
     let file_path = file_dir.path().join("artifact.rlib");
     std::fs::write(&file_path, &file_contents).unwrap();
-    let (compressed_temp, verified) = compress_zstd_file(&file_path, &file_digest, 1)
-        .await
-        .unwrap();
+    let (mut compressed_file, compressed_len, verified) =
+        compress_zstd_file(&file_path, &file_digest, 1)
+            .await
+            .unwrap();
     assert!(verified);
-    let expected_file_compressed = std::fs::read(compressed_temp.path()).unwrap();
+    let mut expected_file_compressed = Vec::new();
+    std::io::Seek::seek(&mut compressed_file, std::io::SeekFrom::Start(0)).unwrap();
+    std::io::Read::read_to_end(&mut compressed_file, &mut expected_file_compressed).unwrap();
+    assert_eq!(expected_file_compressed.len() as u64, compressed_len);
     assert!(expected_file_compressed.len() < file_contents.len() / 2);
     assert_eq!(
         zstd::decode_all(expected_file_compressed.as_slice()).unwrap(),
@@ -2559,26 +2563,105 @@ async fn zstd_damaged_local_file_never_overwrites_a_stored_blob_on_renewal() {
 }
 
 #[tokio::test]
-async fn zstd_staging_tempfile_is_private_and_on_source_filesystem() {
+async fn zstd_staging_file_is_anonymous_and_invisible_to_directory_walks() {
     let dir = tempfile::tempdir().unwrap();
     let source_path = dir.path().join("artifact.rlib");
     let contents = b"private staging check\n".repeat(32);
     let digest = CacheDigest::blake3(&contents);
     std::fs::write(&source_path, &contents).unwrap();
 
-    let (staged, verified) = compress_zstd_file(&source_path, &digest, 1).await.unwrap();
+    let (staged, length, verified) = compress_zstd_file(&source_path, &digest, 1).await.unwrap();
     assert!(verified);
-    assert_eq!(staged.path().parent(), Some(dir.path()));
+    assert!(length > 0);
+    // No staging entry may appear in the source directory while the file is
+    // open, so concurrent CAS garbage collection can never walk or delete it.
+    let entries: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("artifact.rlib")]);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(staged.path())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600, "staging tempfile must be private (0600)");
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let staged_meta = staged.metadata().unwrap();
+        let source_meta = std::fs::metadata(&source_path).unwrap();
+        assert_eq!(
+            staged_meta.permissions().mode() & 0o777,
+            0o600,
+            "staging file must be private (0600)"
+        );
+        assert_eq!(staged_meta.nlink(), 0, "staging file must be unlinked");
+        assert_eq!(
+            staged_meta.dev(),
+            source_meta.dev(),
+            "staging file must live on the source filesystem"
+        );
     }
+    drop(staged);
+}
+
+#[tokio::test]
+async fn zstd_file_upload_rewinds_and_sends_full_body_on_retry() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"retried zstd file upload payload\n".repeat(128);
+    let digest = CacheDigest::blake3(&contents);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("artifact.rlib");
+    std::fs::write(&path, &contents).unwrap();
+
+    let (mut staged, compressed_len, verified) =
+        compress_zstd_file(&path, &digest, 1).await.unwrap();
+    assert!(verified);
+    let mut expected_compressed = Vec::new();
+    std::io::Seek::seek(&mut staged, std::io::SeekFrom::Start(0)).unwrap();
+    std::io::Read::read_to_end(&mut staged, &mut expected_compressed).unwrap();
+    assert_eq!(expected_compressed.len() as u64, compressed_len);
+
+    let first_attempt = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("content-encoding", "zstd")
+        .match_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+        .match_header(
+            "content-length",
+            mockito::Matcher::Exact(expected_compressed.len().to_string()),
+        )
+        .match_body(expected_compressed.clone())
+        .with_status(503)
+        .with_body(s3_error_body("ServiceUnavailable"))
+        .expect(1)
+        .create_async()
+        .await;
+    let retry_attempt = server
+        .mock("PUT", blob_path(&digest).as_str())
+        .match_header("content-encoding", "zstd")
+        .match_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+        .match_header(
+            "content-length",
+            mockito::Matcher::Exact(expected_compressed.len().to_string()),
+        )
+        .match_body(expected_compressed)
+        .with_status(200)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let store = S3RemoteCache::new(S3RemoteCacheConfig {
+        compression: S3Compression::Zstd,
+        compression_level: 1,
+        retries: 1,
+        ..config(&server)
+    })
+    .unwrap();
+    store
+        .put_blob(&BlobUpload {
+            digest,
+            source: BlobSource::Path(path),
+        })
+        .await
+        .unwrap();
+
+    first_attempt.assert_async().await;
+    retry_attempt.assert_async().await;
 }
 
 #[tokio::test]
