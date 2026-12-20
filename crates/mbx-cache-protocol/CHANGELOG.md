@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.25](https://github.com/jdx/mr-boxington/compare/mbx-cache-protocol-v0.5.24...mbx-cache-protocol-v0.5.25) - 2026-12-20
+
+### Other
+
+- remove redundant package.homepage and fix rustdoc warnings ([#1285](https://github.com/jdx/mr-boxington/pull/1285))
+
 ## [0.5.24](https://github.com/jdx/mr-boxington/compare/mbx-cache-protocol-v0.5.23...mbx-cache-protocol-v0.5.24) - 2026-12-18
 
 ### Added

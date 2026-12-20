@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.31](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.30...mbx-cache-cargo-v0.3.31) - 2026-12-20
+
+### Other
+
+- remove redundant package.homepage and fix rustdoc warnings ([#1285](https://github.com/jdx/mr-boxington/pull/1285))
+- reduce Rust build startup, session, and rustc wrapper overhead ([#1283](https://github.com/jdx/mr-boxington/pull/1283))
+
 ## [0.3.30](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.29...mbx-cache-cargo-v0.3.30) - 2026-12-19
 
 ### Other

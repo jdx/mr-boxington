@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.0](https://github.com/jdx/mr-boxington/compare/v2.4.0...v2.5.0) - 2026-12-20
+
+### Added
+
+- *(remote)* support opt-in zstd compression for S3 cache blobs ([#1293](https://github.com/jdx/mr-boxington/pull/1293))
+- *(rustc)* support checksum freshness, Linux split DWARF, and primary-only baselines ([#1284](https://github.com/jdx/mr-boxington/pull/1284))
+- *(cc)* cache C and C++ builds from a plain Windows shell by finding cl.exe ([#1262](https://github.com/jdx/mr-boxington/pull/1262))
+- *(cache-rustc)* cache Windows binaries that embed a build script icon or version resource ([#1259](https://github.com/jdx/mr-boxington/pull/1259))
+- *(cc)* map the workspace root for build-script C/C++ under share_workspace_root ([#1261](https://github.com/jdx/mr-boxington/pull/1261))
+- *(incremental)* keep state for opt-level 1 compiles on rustc 1.100 ([#1253](https://github.com/jdx/mr-boxington/pull/1253))
+
+### Fixed
+
+- *(cc)* preserve compiler family name in targeted shims for cc-rs fallback detection ([#1290](https://github.com/jdx/mr-boxington/pull/1290))
+- *(windows)* fall back to NTFS junction when managed target symlink lacks privilege ([#1295](https://github.com/jdx/mr-boxington/pull/1295))
+- *(windows)* unlink read-only outputs without unlocking cache blobs ([#1294](https://github.com/jdx/mr-boxington/pull/1294))
+- *(windows)* allow lld-link and rust-lld without Visual Studio ([#1292](https://github.com/jdx/mr-boxington/pull/1292))
+- *(cc)* ignore leftover archive temp files and match ZERO_AR_DATE case-insensitively on Windows ([#1289](https://github.com/jdx/mr-boxington/pull/1289))
+- *(gc)* keep build-server inputs under a budget and name other accounts' caches on a short disk ([#1272](https://github.com/jdx/mr-boxington/pull/1272))
+- *(cc)* keep MSVC build-script archives stable so a second Windows checkout hits ([#1266](https://github.com/jdx/mr-boxington/pull/1266))
+- *(cc)* make MSVC objects built by build scripts reproducible across checkouts ([#1260](https://github.com/jdx/mr-boxington/pull/1260))
+- *(cache)* share a library across clones when its build script watches git metadata ([#1270](https://github.com/jdx/mr-boxington/pull/1270))
+
+### Other
+
+- speed up local cache loading, native discovery, and startup ([#1288](https://github.com/jdx/mr-boxington/pull/1288))
+- remove redundant package.homepage and fix rustdoc warnings ([#1285](https://github.com/jdx/mr-boxington/pull/1285))
+- reduce Rust build startup, session, and rustc wrapper overhead ([#1283](https://github.com/jdx/mr-boxington/pull/1283))
+- run lint and tests in parallel jobs and shard the slowest tests ([#1249](https://github.com/jdx/mr-boxington/pull/1249))
+
 ## [2.4.0](https://github.com/jdx/mr-boxington/compare/v2.3.0...v2.4.0) - 2026-12-19
 
 ### Added
