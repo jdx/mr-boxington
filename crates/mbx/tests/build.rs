@@ -3219,27 +3219,34 @@ fn assert_incremental_on_first_edit_despite_native_dir(prepare: impl FnOnce(&Pat
 
 #[cfg(unix)]
 #[test]
-fn native_directory_aliases_restore_and_invalidate_check_results() {
+fn native_directory_ignores_subdirectories_and_rehashes_versioned_symlinks() {
     use std::os::unix::fs::symlink;
     let store = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let reports = tempfile::tempdir().unwrap();
-    let native = tempfile::tempdir().unwrap();
+    let env_root = tempfile::tempdir().unwrap();
+    let native = env_root.path().join("lib");
+    let share = env_root.path().join("share/terminfo");
     let target = project.path().join("target");
     write_project(project.path());
-    for name in ["first", "second"] {
-        std::fs::create_dir(native.path().join(name)).unwrap();
-        for file in ["library.a", "header.h"] {
-            std::fs::write(native.path().join(name).join(file), name).unwrap();
-        }
-    }
-    let alias = native.path().join("current");
-    symlink("first", &alias).unwrap();
+    std::fs::create_dir_all(&native).unwrap();
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::create_dir_all(native.join("clang/19/include")).unwrap();
+    std::fs::write(share.join("xterm"), "terminfo").unwrap();
+    std::fs::write(env_root.path().join("omp.h"), "// omp").unwrap();
+    // Directory symlinks pointing outside `lib/` and subdirectories with
+    // external symlinks (as in pixi/conda environments) are ignored.
+    symlink("../share/terminfo", native.join("terminfo")).unwrap();
+    symlink("../../../omp.h", native.join("clang/19/include/omp.h")).unwrap();
+    std::fs::write(native.join("libwidget.so.1"), "first").unwrap();
+    std::fs::write(native.join("libwidget.so.2"), "second").unwrap();
+    let alias = native.join("libwidget.so");
+    symlink("libwidget.so.1", &alias).unwrap();
     std::fs::write(
         project.path().join("build.rs"),
         format!(
             "fn main() {{ println!(\"cargo:rerun-if-changed=build.rs\"); println!(\"cargo:rustc-link-search=native={}\"); }}\n",
-            native.path().display()
+            native.display()
         ),
     )
     .unwrap();
@@ -3257,22 +3264,22 @@ fn native_directory_aliases_restore_and_invalidate_check_results() {
         .0
     };
     check("cold");
-    for change in ["warm", "library", "header", "retarget", "remove", "return"] {
+    for change in ["warm", "subdir", "library", "retarget", "remove", "return"] {
         std::fs::remove_dir_all(&target).unwrap();
         match change {
-            "library" => std::fs::write(native.path().join("first/library.a"), "other").unwrap(),
-            "header" => std::fs::write(native.path().join("first/header.h"), "other").unwrap(),
+            "subdir" => std::fs::write(share.join("xterm"), "updated-terminfo").unwrap(),
+            "library" => std::fs::write(native.join("libwidget.so.1"), "other").unwrap(),
             "retarget" => {
                 std::fs::remove_file(&alias).unwrap();
-                symlink("second", &alias).unwrap();
+                symlink("libwidget.so.2", &alias).unwrap();
             }
             "remove" => std::fs::remove_file(&alias).unwrap(),
-            "return" => symlink("second", &alias).unwrap(),
+            "return" => symlink("libwidget.so.2", &alias).unwrap(),
             _ => {}
         }
         let stats = check(change);
         assert_eq!(stats["unconsulted"].as_u64(), Some(0), "{change}: {stats}");
-        if matches!(change, "warm" | "return") {
+        if matches!(change, "warm" | "subdir" | "return") {
             assert!(stats["hits"].as_u64().unwrap() > 0, "{change}: {stats}");
             assert_eq!(stats["misses"].as_u64(), Some(0), "{change}: {stats}");
         } else {
