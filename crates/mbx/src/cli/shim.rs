@@ -899,6 +899,7 @@ fn mise_config_files_in(
                 .collect()
         })
         .unwrap_or_default();
+    let mut global_overrides = Vec::new();
     if let Some(global) = env_get("MISE_GLOBAL_CONFIG_FILE").filter(|value| !value.is_empty()) {
         files.push(PathBuf::from(global));
     } else {
@@ -929,9 +930,9 @@ fn mise_config_files_in(
             for env in &mise_envs {
                 files.push(global_dir.join(format!("config.{env}.local.toml")));
             }
-            files.push(global_dir.join("config.override.toml"));
+            global_overrides.push(global_dir.join("config.override.toml"));
             for env in &mise_envs {
-                files.push(global_dir.join(format!("config.{env}.override.toml")));
+                global_overrides.push(global_dir.join(format!("config.{env}.override.toml")));
             }
         }
     }
@@ -977,6 +978,8 @@ fn mise_config_files_in(
             }
         }
     }
+    // Global override files outrank project configs in mise.
+    files.extend(global_overrides);
     if let Some(explicit) = env_get("MISE_CONFIG_FILE").filter(|value| !value.is_empty()) {
         files.push(PathBuf::from(explicit));
     }
