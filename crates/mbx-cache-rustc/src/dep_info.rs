@@ -922,7 +922,7 @@ pub(super) fn collect_native_directory(
                 if !resolved.starts_with(&canonical_root) || !resolved.is_file() {
                     return Err(BypassReason::UnsupportedSearchPath("native".into()));
                 }
-                record_symlink_chain(&path, &canonical_root, &mut walk)?;
+                record_symlink_chain(&path, &directory, &canonical_root, &mut walk)?;
                 Some(resolved)
             } else {
                 None
@@ -931,14 +931,10 @@ pub(super) fn collect_native_directory(
                 path: path.clone(),
                 message: error.to_string(),
             })?;
-            if metadata.len() >= THIN_ARCHIVE_MAGIC.len() as u64
-                && (has_archive_extension(&path)
-                    || resolved_path.as_deref().is_some_and(has_archive_extension))
-                && is_thin_archive(&path)?
-            {
+            let len = metadata.len();
+            if is_untrackable_native_library(&path, resolved_path.as_deref(), len)? {
                 return Err(BypassReason::UnsupportedSearchPath("native".into()));
             }
-            let len = metadata.len();
             let key = native_file_key(&metadata, || {
                 resolved_path.unwrap_or_else(|| canonical_root.join(entry.file_name()))
             });
@@ -960,6 +956,8 @@ pub(super) fn collect_native_directory(
 }
 
 const THIN_ARCHIVE_MAGIC: &[u8; 8] = b"!<thin>\n";
+const ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
+const MAX_LINKER_SCRIPT_BYTES: u64 = 64 * 1024;
 
 fn has_archive_extension(path: &Path) -> bool {
     path.extension()
@@ -971,24 +969,138 @@ fn has_archive_extension(path: &Path) -> bool {
         })
 }
 
-/// Thin archives (`!<thin>\n`) reference external `.o` files (often in
-/// subdirectories) rather than embedding them, so hashing the archive alone
-/// would miss object edits.
-fn is_thin_archive(path: &Path) -> Result<bool, BypassReason> {
+fn has_linker_script_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["so", "a"]
+                .iter()
+                .any(|ext| extension.eq_ignore_ascii_case(ext))
+        })
+}
+
+fn has_binary_object_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x7fELF")
+        || bytes.starts_with(ARCHIVE_MAGIC)
+        || bytes.starts_with(b"MZ")
+        || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
+        || bytes.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
+        || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+        || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+        || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+        || bytes.starts_with(&[0xbe, 0xba, 0xfe, 0xca])
+}
+
+/// Strip C-style `/* ... */` block comments from a GNU ld linker script.
+fn strip_c_block_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        out.push(' ');
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("*/") {
+            rest = &after[end + 2..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn contains_linker_keyword(text: &str, keyword: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find(keyword) {
+        let start = offset + pos;
+        let end = start + keyword.len();
+        let before_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let after_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+/// Refuse top-level files that pull in untracked files from subdirectories or
+/// outside the searched directory:
+/// - Thin archives (`!<thin>\n`), which reference external `.o` files.
+/// - GNU ld linker scripts (`.so` / `.a` text files) that use `SEARCH_DIR`,
+///   `INCLUDE`, or `INPUT`/`GROUP` with a path separator (`/` or `\`).
+///   Same-directory linker scripts like pixi/conda `INPUT(libncursesw.so.6)`
+///   remain cacheable because all referenced siblings live in the same `-L` dir.
+fn is_untrackable_native_library(
+    path: &Path,
+    resolved_path: Option<&Path>,
+    len: u64,
+) -> Result<bool, BypassReason> {
     use std::io::Read;
+
+    let check_archive = len >= THIN_ARCHIVE_MAGIC.len() as u64
+        && (has_archive_extension(path) || resolved_path.is_some_and(has_archive_extension));
+    let check_script = len > 0
+        && len <= MAX_LINKER_SCRIPT_BYTES
+        && (has_linker_script_extension(path)
+            || resolved_path.is_some_and(has_linker_script_extension));
+    if !check_archive && !check_script {
+        return Ok(false);
+    }
+
     let mut file = std::fs::File::open(path).map_err(|error| BypassReason::InputRead {
         path: path.to_path_buf(),
         message: error.to_string(),
     })?;
     let mut header = [0_u8; THIN_ARCHIVE_MAGIC.len()];
-    match file.read_exact(&mut header) {
-        Ok(()) => Ok(&header == THIN_ARCHIVE_MAGIC),
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(error) => Err(BypassReason::InputRead {
+    let mut read_len = 0;
+    while read_len < header.len() {
+        let n = file
+            .read(&mut header[read_len..])
+            .map_err(|error| BypassReason::InputRead {
+                path: path.to_path_buf(),
+                message: error.to_string(),
+            })?;
+        if n == 0 {
+            break;
+        }
+        read_len += n;
+    }
+    let prefix = &header[..read_len];
+    if check_archive && prefix == THIN_ARCHIVE_MAGIC {
+        return Ok(true);
+    }
+    if !check_script || has_binary_object_magic(prefix) {
+        return Ok(false);
+    }
+
+    let mut bytes = Vec::with_capacity(len as usize);
+    bytes.extend_from_slice(prefix);
+    file.take(MAX_LINKER_SCRIPT_BYTES - read_len as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| BypassReason::InputRead {
             path: path.to_path_buf(),
             message: error.to_string(),
-        }),
+        })?;
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(false);
+    };
+    let uncommented = strip_c_block_comments(text);
+    if contains_linker_keyword(&uncommented, "SEARCH_DIR")
+        || contains_linker_keyword(&uncommented, "INCLUDE")
+    {
+        return Ok(true);
     }
+    if (contains_linker_keyword(&uncommented, "INPUT")
+        || contains_linker_keyword(&uncommented, "GROUP"))
+        && uncommented.contains(['/', '\\'])
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Record every symlink and intermediate directory inside `canonical_root`
@@ -996,9 +1108,14 @@ fn is_thin_archive(path: &Path) -> Result<bool, BypassReason> {
 /// an intermediate component during compilation is caught by
 /// [`NativeWalk::verify_not_modified_since`] without watching unrelated parent
 /// directories outside `canonical_root` (e.g. `/tmp` for absolute symlinks).
-/// Any intermediate symlink living outside `canonical_root` is refused.
+///
+/// Intermediate symlinks that are strict ancestor prefixes of `canonical_root`
+/// (such as macOS `/tmp -> /private/tmp` or a symlinked workspace parent) or
+/// the searched `directory` root itself are traversed without refusing caching;
+/// any other intermediate symlink living outside `canonical_root` is refused.
 fn record_symlink_chain(
     path: &Path,
+    directory: &Path,
     canonical_root: &Path,
     walk: &mut NativeWalk,
 ) -> Result<(), BypassReason> {
@@ -1064,14 +1181,27 @@ fn record_symlink_chain(
                     if expansions > 64 {
                         return Err(BypassReason::UnsupportedSearchPath("native".into()));
                     }
-                    let Some(parent) = cursor.parent().filter(|p| !p.as_os_str().is_empty()) else {
-                        return Err(BypassReason::UnsupportedSearchPath("native".into()));
-                    };
-                    if !canonical_in_root(parent)? {
-                        return Err(BypassReason::UnsupportedSearchPath("native".into()));
+                    let parent = cursor.parent().filter(|p| !p.as_os_str().is_empty());
+                    if let Some(parent) = parent
+                        && canonical_in_root(parent)?
+                    {
+                        walk.directories.insert(parent.to_path_buf());
+                        walk.aliases.insert(cursor.clone());
+                    } else {
+                        let target_canonical =
+                            cursor
+                                .canonicalize()
+                                .map_err(|error| BypassReason::InputRead {
+                                    path: cursor.clone(),
+                                    message: error.to_string(),
+                                })?;
+                        let is_root_ancestor = cursor == directory
+                            || (canonical_root != target_canonical
+                                && canonical_root.starts_with(&target_canonical));
+                        if !is_root_ancestor {
+                            return Err(BypassReason::UnsupportedSearchPath("native".into()));
+                        }
                     }
-                    walk.directories.insert(parent.to_path_buf());
-                    walk.aliases.insert(cursor.clone());
                     let target =
                         std::fs::read_link(&cursor).map_err(|error| BypassReason::InputRead {
                             path: cursor.clone(),
@@ -2946,6 +3076,95 @@ mod tests {
             ),
             Err(BypassReason::UnsupportedSearchPath("native".into())),
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_absolute_symlink_through_symlinked_ancestor_succeeds() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let real_parent = root.join("real_parent");
+        let real_native = real_parent.join("native");
+        std::fs::create_dir_all(&real_native).unwrap();
+        std::fs::write(real_native.join("libfoo.so.1"), b"\x7fELF").unwrap();
+        // Symlinked ancestor directory (like macOS `/tmp -> /private/tmp`).
+        let link_parent = root.join("link_parent");
+        symlink(&real_parent, &link_parent).unwrap();
+        let linked_native = link_parent.join("native");
+        symlink(
+            linked_native.join("libfoo.so.1"),
+            linked_native.join("libfoo.so"),
+        )
+        .unwrap();
+
+        let roots = native_input_roots(root, &[]);
+        let mut paths = BTreeSet::new();
+        let mut native_bytes = 0;
+        let mut counted = BTreeSet::new();
+        collect_native_directory(
+            &linked_native,
+            &roots,
+            &mut paths,
+            &mut native_bytes,
+            &mut counted,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(native_bytes, 4);
+    }
+
+    #[test]
+    fn native_linker_scripts_allow_same_dir_and_refuse_other_dirs() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let roots = native_input_roots(root, &[]);
+
+        // Pixi/conda-style same-directory linker script is cacheable.
+        let same_dir = root.join("same_dir");
+        std::fs::create_dir_all(&same_dir).unwrap();
+        std::fs::write(same_dir.join("libncursesw.so.6"), b"\x7fELF").unwrap();
+        std::fs::write(
+            same_dir.join("libncursesw.so"),
+            b"/* GNU ld script: https://example.invalid/doc */\nINPUT(libncursesw.so.6 -ltinfo)\n",
+        )
+        .unwrap();
+        let mut paths = BTreeSet::new();
+        collect_native_directory(
+            &same_dir,
+            &roots,
+            &mut paths,
+            &mut 0,
+            &mut BTreeSet::new(),
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(paths.len(), 2);
+
+        // Linker scripts referencing subdirectories or external paths bypass.
+        for (name, script) in [
+            ("subdir_input", "INPUT(sub/libfoo.so.1)\n"),
+            ("abs_group", "GROUP ( /lib/x86_64-linux-gnu/libc.so.6 )\n"),
+            ("search_dir", "SEARCH_DIR(sub)\nINPUT(libfoo.so.1)\n"),
+            ("include_dir", "INCLUDE extra.ld\n"),
+        ] {
+            let native = root.join(name);
+            std::fs::create_dir_all(&native).unwrap();
+            std::fs::write(native.join("libfoo.so"), script).unwrap();
+            assert_eq!(
+                collect_native_directory(
+                    &native,
+                    &roots,
+                    &mut BTreeSet::new(),
+                    &mut 0,
+                    &mut BTreeSet::new(),
+                    &mut BTreeMap::new(),
+                ),
+                Err(BypassReason::UnsupportedSearchPath("native".into())),
+                "{name}"
+            );
+        }
     }
 
     #[test]
