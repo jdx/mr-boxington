@@ -708,7 +708,12 @@ fn cargo_with_settings_bypass_log_and_roots(
         );
         environment.insert(
             session::BASELINE_INCREMENTAL_ENV.into(),
-            if baseline_incremental { "1" } else { "0" }.into(),
+            match (baseline_incremental, settings.baseline_primary_only) {
+                (false, _) => "0",
+                (true, true) => "primary",
+                (true, false) => "1",
+            }
+            .into(),
         );
         // Always stated, so a nested session's shims never answer an outer
         // session's request, nor this one's an inner session's.

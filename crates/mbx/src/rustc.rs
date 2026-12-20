@@ -281,7 +281,7 @@ fn compile_cached(
     // without it has to carry it going in.
     let arguments = with_oso_prefix(arguments, cache_native_links || execution_only_build_script);
     let arguments = arguments.as_ref();
-    let initial_invocation = RustcInvocation::parse_with(arguments, options)?;
+    let initial_invocation = RustcInvocation::parse_with_split_dwarf(arguments, options)?;
     // Keep Cargo's original OUT_DIR: stabilization moves generated sources to
     // a content-addressed tree that has no Cargo-recorded build-script stdout.
     let cargo_out_dir = std::env::var_os("OUT_DIR");
@@ -333,7 +333,7 @@ fn compile_cached(
     if let Some(argument) = initial_invocation.portable_install_name(&initial_outputs) {
         arguments.push(argument.into());
     }
-    let invocation = RustcInvocation::parse_with(&arguments, options)?;
+    let invocation = RustcInvocation::parse_with_split_dwarf(&arguments, options)?;
     let outputs = invocation.outputs(&working_dir)?;
 
     drop(setup);
@@ -888,8 +888,20 @@ fn compile_cached(
             .chain(std::iter::once(&outputs.dep_info))
             .map(PathBuf::as_path),
     );
+    // Clear pre-existing split DWARF sidecars belonging to this unit before
+    // compiling so subsequent edits in the same unit directory do not leave
+    // stale or read-only `.rcgu.dwo` files behind.
+    if invocation.has_split_dwarf()
+        && let Ok(existing) = split_dwarf_objects(&outputs)
+    {
+        for path in existing {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     // The unit's objects from earlier compilations, recorded last so that
     // everything older than this compilation is in it.
+    let old_dwarf = invocation.has_split_dwarf()
+        && !split_dwarf_objects(&outputs).is_ok_and(|objects| objects.is_empty());
     let mut objects = crate::object_cleanup::ObjectSnapshot::before_compiling(
         &profile_arguments(&arguments),
         &working_dir,
@@ -1372,6 +1384,9 @@ fn compile_cached(
                                 })
                         };
                         let (mappings, kind) = (&portable.mappings, unit_kind.as_deref());
+                        if old_dwarf {
+                            bail!("pre-existing split DWARF objects in unit output directory");
+                        }
                         let (action, packed) =
                             publish_result(&candidates, &outputs, &output, mappings, state, kind)?;
                         packed_state = packed;
@@ -3654,6 +3669,7 @@ fn restore_prediction_payload(
 /// the literal one, which is what every action looked like before
 /// [`Portable`] existed.
 struct ActionCandidates {
+    split_dwarf: bool,
     /// The key this compilation is published under and looked up by.
     literal: RustcAction,
 }
@@ -3661,6 +3677,7 @@ struct ActionCandidates {
 impl ActionCandidates {
     fn build(compilation: &Compilation<'_>, context: ActionContext) -> Result<Self> {
         Ok(Self {
+            split_dwarf: compilation.invocation.has_split_dwarf(),
             literal: compilation.invocation.action_with_incremental_state(
                 context,
                 compilation.linker.clone(),
@@ -3831,6 +3848,7 @@ fn restore_candidates(
             restore_outputs,
             mappings,
             unit_kind,
+            candidates.split_dwarf,
         )? {
             return Ok(Some((action.digest.clone(), cached)));
         }
@@ -4535,6 +4553,7 @@ fn restore_result(
     restore_outputs: bool,
     mappings: &[PathMapping],
     unit_kind: Option<&str>,
+    split_dwarf: bool,
 ) -> Result<Option<CachedCompilation>> {
     let _phase = crate::phase_timing::phase("restore");
     let responses = session::request_agent(&[AgentRequest::FindActionResult {
@@ -4580,7 +4599,7 @@ fn restore_result(
         .directories
         .first()
         .map(|child| child.digest.clone());
-    let files = validated_outputs(directory, outputs)?;
+    let files = validated_outputs_with_dwarf(directory, outputs, split_dwarf)?;
     let restored_output_files = files.len().try_into().unwrap_or(u64::MAX);
     let restored_output_bytes = files.iter().fold(0_u64, |total, (node, _)| {
         total.saturating_add(node.digest.size)
@@ -4964,9 +4983,64 @@ fn require_state_record(path: &Path, digest: &CacheDigest) -> Result<PathBuf> {
 /// entry it may hold is the incremental state directory, which is not an
 /// output and is never restored; see
 /// [`mbx_cache_core::INCREMENTAL_STATE_DIRECTORY`].
+#[cfg(test)]
 fn validated_outputs(
     directory: CacheDirectory,
     outputs: &RustcOutputs,
+) -> Result<Vec<(CacheFileNode, PathBuf)>> {
+    validated_outputs_with_dwarf(directory, outputs, false)
+}
+
+fn is_split_dwarf(outputs: &RustcOutputs, name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".rcgu.dwo") else {
+        return false;
+    };
+    outputs
+        .files
+        .iter()
+        .filter(|file| outputs.is_executable(file))
+        .any(|file| {
+            file.file_name()
+                .and_then(OsStr::to_str)
+                .and_then(|program| stem.strip_prefix(program))
+                .and_then(|rest| rest.strip_prefix('.'))
+                .is_some_and(|suffix| {
+                    suffix.split('.').all(|part| {
+                        !part.is_empty()
+                            && part
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    })
+                })
+        })
+}
+
+// Cargo starts these units with an empty private output directory. Collect all
+// rustc sidecars, including codegen units discarded by the linker.
+fn split_dwarf_objects(outputs: &RustcOutputs) -> Result<Vec<PathBuf>> {
+    let mut objects = Vec::new();
+    for entry in std::fs::read_dir(&outputs.directory)? {
+        let entry = entry?;
+        if entry.path().extension() == Some(OsStr::new("dwo")) {
+            if !entry.file_type()?.is_file()
+                || !entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| is_split_dwarf(outputs, name))
+            {
+                bail!("unexpected split DWARF file");
+            }
+            objects.push(entry.path());
+        }
+    }
+    objects.sort();
+    Ok(objects)
+}
+
+fn validated_outputs_with_dwarf(
+    directory: CacheDirectory,
+    outputs: &RustcOutputs,
+    split_dwarf: bool,
 ) -> Result<Vec<(CacheFileNode, PathBuf)>> {
     if directory.version != 1
         || !directory.symlinks.is_empty()
@@ -4997,15 +5071,22 @@ fn validated_outputs(
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     let mut files = Vec::with_capacity(directory.files.len());
+    let mut dwarf = BTreeSet::new();
     for node in directory.files {
         let (destination, executable) = expected
             .remove(&node.name)
+            .or_else(|| {
+                (split_dwarf
+                    && is_split_dwarf(outputs, &node.name)
+                    && dwarf.insert(node.name.clone()))
+                .then(|| (outputs.directory.join(&node.name), false))
+            })
             .or_else(|| debug_object(outputs, &node.name).map(|path| (path, false)))
             .ok_or_else(|| eyre::eyre!("cached rustc output is unexpected: {}", node.name))?;
         validate_file_mode(&node, executable)?;
         files.push((node, destination));
     }
-    if !expected.is_empty() {
+    if !expected.is_empty() || (split_dwarf && dwarf.is_empty()) {
         bail!("cached rustc output set is incomplete");
     }
     Ok(files)
@@ -5652,7 +5733,7 @@ fn replay_unforwarded(output: &Output) -> Result<()> {
 /// not recognise, a response file for instance, is copied.
 fn output_may_be_linked(unit_kind: Option<&str>, outputs: &RustcOutputs, path: &Path) -> bool {
     // Objects are read by path, and rustc may write one of the same name again.
-    path.extension() != Some(OsStr::new("o"))
+    !matches!(path.extension().and_then(OsStr::to_str), Some("o" | "dwo"))
         && (!outputs.is_executable(path)
             || matches!(unit_kind, Some("build-script" | "test" | "proc-macro")))
 }
@@ -5687,7 +5768,15 @@ fn publish_result<'a>(
 
     // The objects a program's debug map names, so that a restore can put them
     // back where a backtrace looks for them.
-    let mut objects = Vec::new();
+    let mut objects = if candidates.split_dwarf {
+        let objects = split_dwarf_objects(outputs)?;
+        if objects.is_empty() {
+            bail!("split DWARF link produced no sidecars");
+        }
+        objects
+    } else {
+        Vec::new()
+    };
     if !matches!(unit_kind, Some("build-script" | "proc-macro")) {
         for path in outputs
             .files
@@ -5824,7 +5913,7 @@ fn publish_result<'a>(
     // key the bytes the store serves rather than this compile's. Nothing was
     // stored, so the fresh outputs' digests are recorded as hashed; a file
     // that is then replaced gets its own entry.
-    if let Some(existing) = existing_result_superseding(&result, outputs) {
+    if let Some(existing) = existing_result_superseding(&result, outputs, candidates.split_dwarf) {
         session::record_file_digests(FileDigestScope::Content, hashed_outputs);
         converge_on_existing_result(&fresh_files, &existing, outputs, unit_kind);
         return Ok((action, None));
@@ -5872,7 +5961,9 @@ fn publish_result<'a>(
             AgentResponse::Error { message }
                 if message == mbx_cache_core::ACTION_CONFLICT_MESSAGE =>
             {
-                let Some(existing) = existing_result_superseding(&result, outputs) else {
+                let Some(existing) =
+                    existing_result_superseding(&result, outputs, candidates.split_dwarf)
+                else {
                     bail!(message);
                 };
                 session::report_shim_debug(&format!(
@@ -6246,13 +6337,17 @@ struct ExistingResult {
 fn existing_result_superseding(
     result: &RemoteActionResult,
     outputs: &RustcOutputs,
+    split_dwarf: bool,
 ) -> Option<ExistingResult> {
-    existing_restorable_result(result, outputs).ok().flatten()
+    existing_restorable_result(result, outputs, split_dwarf)
+        .ok()
+        .flatten()
 }
 
 fn existing_restorable_result(
     result: &RemoteActionResult,
     outputs: &RustcOutputs,
+    split_dwarf: bool,
 ) -> Result<Option<ExistingResult>> {
     let responses = session::request_agent(&[AgentRequest::FindActionResult {
         action: result.action.clone(),
@@ -6290,7 +6385,7 @@ fn existing_restorable_result(
         .directories
         .first()
         .map(|child| child.digest.clone());
-    let files = validated_outputs(directory, outputs)?;
+    let files = validated_outputs_with_dwarf(directory, outputs, split_dwarf)?;
     digests.extend(files.iter().map(|(node, _)| node.digest.clone()));
     digests.extend(state_directory.clone());
     let blobs = find_blobs(&digests)?;

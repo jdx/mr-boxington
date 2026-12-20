@@ -57,6 +57,61 @@ without_carried_state() {
   export MBX_SHARED_INCREMENTAL=0
 }
 
+@test "a remapped Linux test restores every split DWARF object" {
+  [[ "$(uname -s)" == Linux ]] || skip "Linux split DWARF"
+  [[ "$(cargo --version | cut -d. -f2)" -ge 100 ]] || skip "requires per-unit Cargo output directories"
+  without_carried_state
+  export CARGO_PROFILE_TEST_DEBUG=line-tables-only
+  export CARGO_PROFILE_TEST_SPLIT_DEBUGINFO=unpacked
+  export RUSTC_BOOTSTRAP=1
+  local first="$BATS_TEST_TMPDIR/first" second="$BATS_TEST_TMPDIR/second" target
+  local third="$BATS_TEST_TMPDIR/third" object blob
+  for target in "$first" "$second" "$third"; do
+    if [[ "$target" == "$third" ]]; then
+      object=$(find "$second/debug" -name '*.rcgu.dwo' -type f -print -quit)
+      blob=$(find "$MBX_CACHE_DIR/actions/cas" -type f -exec cmp -s "$object" {} \; -print -quit)
+      mv "$blob" "$BATS_TEST_TMPDIR/withheld"
+    fi
+    run env CARGO_TARGET_DIR="$target" \
+      RUSTFLAGS="-Zunstable-options --remap-path-scope=all --remap-path-prefix=$target=/cargo/build-dir" \
+      MBX_STATS_REPORT="$target.json" \
+      "$MBX_BIN" test --lib --offline --manifest-path "$PROJECT/Cargo.toml"
+    assert_success
+    assert_output --partial "1 passed"
+    (cd "$target" && find debug -name '*.rcgu.dwo' -type f -exec sha256sum {} + | sort) >"$target.objects"
+  done
+  run grep -E '"hits"[[:space:]]*:[[:space:]]*1' "$second.json"
+  assert_success
+  run grep -E '"hits"[[:space:]]*:[[:space:]]*0' "$third.json"
+  assert_success
+  [ -s "$first.objects" ]
+  run cmp "$first.objects" "$second.objects"
+  assert_success
+  run cmp "$first.objects" "$third.objects"
+  assert_success
+
+  # Editing in place in a directory that already has restored `.rcgu.dwo` files
+  # clears stale sidecars and publishes the new result for another target dir.
+  printf '\npub fn edited_helper() -> u32 { 7 }\n' >>"$PROJECT/src/lib.rs"
+  run env CARGO_TARGET_DIR="$second" \
+    MBX_LEARNED_INCREMENTAL=0 \
+    RUSTFLAGS="-Zunstable-options --remap-path-scope=all --remap-path-prefix=$second=/cargo/build-dir" \
+    MBX_STATS_REPORT="$second-edited.json" \
+    "$MBX_BIN" test --lib --offline --manifest-path "$PROJECT/Cargo.toml"
+  assert_success
+  assert_output --partial "1 passed"
+  local fourth="$BATS_TEST_TMPDIR/fourth"
+  run env CARGO_TARGET_DIR="$fourth" \
+    MBX_LEARNED_INCREMENTAL=0 \
+    RUSTFLAGS="-Zunstable-options --remap-path-scope=all --remap-path-prefix=$fourth=/cargo/build-dir" \
+    MBX_STATS_REPORT="$fourth.json" \
+    "$MBX_BIN" test --lib --offline --manifest-path "$PROJECT/Cargo.toml"
+  assert_success
+  assert_output --partial "1 passed"
+  run grep -E '"hits"[[:space:]]*:[[:space:]]*1' "$fourth.json"
+  assert_success
+}
+
 @test "a linked test binary restores into a distinct target directory" {
   local first_target="$BATS_TEST_TMPDIR/first-target"
   local second_target="$BATS_TEST_TMPDIR/second-target"

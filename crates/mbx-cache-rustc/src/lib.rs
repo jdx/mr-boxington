@@ -36,7 +36,7 @@ use mbx_cache_core::{
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
@@ -562,6 +562,27 @@ impl RustcInvocation {
     pub fn parse_with(arguments: &[OsString], options: ParseOptions) -> Result<Self, BypassReason> {
         let expanded = expand_response_files(arguments)?;
         Parser::new(&expanded.arguments, options).parse()
+    }
+
+    /// Like [`Self::parse_with`], for callers that also collect and restore
+    /// the loose DWARF objects of [`Self::has_split_dwarf`] compilations.
+    pub fn parse_with_split_dwarf(
+        arguments: &[OsString],
+        options: ParseOptions,
+    ) -> Result<Self, BypassReason> {
+        let expanded = expand_response_files(arguments)?;
+        let mut parser = Parser::new(&expanded.arguments, options);
+        parser.collect_split_dwarf = true;
+        parser.parse()
+    }
+
+    /// The link produces loose Linux DWARF files in addition to its executable.
+    pub fn has_split_dwarf(&self) -> bool {
+        cfg!(target_os = "linux")
+            && self.links_natively()
+            && self.arguments.iter().any(|arg| {
+                matches!(arg, Argument::Plain(value) if value == "--codegen=split-debuginfo=unpacked")
+            })
     }
 
     /// Whether this invocation links a native artifact, whose key must
@@ -1537,6 +1558,7 @@ enum StaticLibraryNaming {
 }
 
 struct Parser<'a> {
+    collect_split_dwarf: bool,
     arguments: &'a [OsString],
     index: usize,
     parsed: Vec<Argument>,
@@ -1622,9 +1644,21 @@ fn expand_response_files(arguments: &[OsString]) -> Result<ExpandedArguments, By
     })
 }
 
+fn split_dwarf_suffix<'a>(arguments: &[Argument], directory: &'a Path) -> Option<&'a Path> {
+    let (from, to) = arguments.iter().rev().find_map(|arg| match arg {
+        Argument::RemapPath { from, to } if directory.starts_with(from) => Some((from, to)),
+        _ => None,
+    })?;
+    if to != "/cargo/build-dir" {
+        return None;
+    }
+    directory.strip_prefix(from).ok()
+}
+
 impl<'a> Parser<'a> {
     fn new(arguments: &'a [OsString], options: ParseOptions) -> Self {
         Self {
+            collect_split_dwarf: false,
             arguments,
             options,
             index: 0,
@@ -1883,7 +1917,9 @@ impl<'a> Parser<'a> {
                 // Cargo passes `force-unstable-if-unmarked` to every standard
                 // library unit under `-Zbuild-std`. It changes the stability
                 // recorded in the crate's metadata, so it stays in the key.
-                "embed-metadata=no"
+                "checksum-hash-algorithm=blake3"
+                | "checksum-hash-algorithm=sha256"
+                | "embed-metadata=no"
                 | "embed-metadata=yes"
                 | "force-unstable-if-unmarked"
                 | "shell-argfiles"
@@ -2711,6 +2747,29 @@ impl Parser<'_> {
                     && matches!(self.crate_types.as_slice(), [kind] if kind == "cdylib")))
     }
 
+    // Cargo's trim-paths=all rewrites DW_AT_GNU_dwo_name into /cargo/build-dir.
+    // Without that mapping the cached executable would point into another checkout.
+    fn remapped_test_dwarf(&self) -> bool {
+        let Some(directory) = &self.out_dir else {
+            return false;
+        };
+        if !self.collect_split_dwarf
+            || !self.test
+            || !directory.is_absolute()
+            || directory.file_name() != Some(OsStr::new("out"))
+            || directory.ancestors().nth(3).and_then(Path::file_name) != Some(OsStr::new("build"))
+        {
+            return false;
+        }
+        let mut scopes = self.parsed.iter().filter_map(|arg| match arg {
+            Argument::Plain(value) => value.strip_prefix("--remap-path-scope="),
+            _ => None,
+        });
+        scopes.next() == Some("all")
+            && scopes.next().is_none()
+            && split_dwarf_suffix(&self.parsed, directory).is_some()
+    }
+
     /// Reject a native link whose result depends on something the key cannot
     /// describe, or that leaves artifacts beside the ones mbx would store.
     ///
@@ -2754,6 +2813,7 @@ impl Parser<'_> {
                 // `-oso_prefix` that makes the debug map portable covers it.
                 "split-debuginfo" => match value {
                     Some("off") => false,
+                    Some("unpacked") if cfg!(target_os = "linux") => !self.remapped_test_dwarf(),
                     Some("unpacked") if cfg!(target_os = "macos") => {
                         !self.oso_prefix_covers_outputs()
                     }
@@ -3226,12 +3286,24 @@ impl<'a> ActionBuilder<'a> {
 
     fn invocation_descriptor(&self) -> Result<InvocationDescriptor, BypassReason> {
         self.validate_mappings()?;
-        let arguments = self
+        let mut arguments = self
             .invocation
             .arguments
             .iter()
             .map(|argument| self.normalize_argument(argument))
             .collect::<Result<Vec<_>, _>>()?;
+        // The profile placeholder hides a directory name that remains literal
+        // in DW_AT_GNU_dwo_name, even when both profiles use identical flags.
+        if self.invocation.has_split_dwarf() {
+            let suffix = self
+                .invocation
+                .out_dir
+                .as_deref()
+                .and_then(|dir| split_dwarf_suffix(&self.invocation.arguments, dir))
+                .and_then(Path::to_str)
+                .ok_or_else(|| BypassReason::UnportableNativeLink("split DWARF path".into()))?;
+            arguments.push(format!("--mbx-split-dwarf-directory={suffix}"));
+        }
         let required_inputs = self
             .invocation
             .required_inputs

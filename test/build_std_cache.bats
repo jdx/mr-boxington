@@ -49,6 +49,45 @@ build() {
   assert_success
 }
 
+@test "checksum freshness survives a cache hit and a same-size source edit" {
+  if cargo --version | grep -q nightly; then
+    unset RUSTFLAGS
+    export CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true
+    build first-target 1 cold.json
+    build second-target 1 warm.json
+    run grep -E '"hits"[[:space:]]*:[[:space:]]*1' "$BATS_TEST_TMPDIR/warm.json"
+    assert_success
+    run grep -rh --include='*.d' '^# checksum:blake3=.* src/lib.rs$' "$BATS_TEST_TMPDIR/second-target"
+    assert_success
+
+    # Same byte length with preserved mtime: Cargo must still detect the edit
+    # via the restored checksum dep-info and recompile in second-target.
+    touch -r src/lib.rs "$BATS_TEST_TMPDIR/orig-mtime"
+    printf 'pub fn double(value: u32) -> u32 {\n    value * 3\n}\n' >src/lib.rs
+    touch -r "$BATS_TEST_TMPDIR/orig-mtime" src/lib.rs
+    build second-target 1 changed.json
+    run grep -E '"hits"[[:space:]]*:[[:space:]]*0' "$BATS_TEST_TMPDIR/changed.json"
+    assert_success
+    run grep -E '"misses"[[:space:]]*:[[:space:]]*1' "$BATS_TEST_TMPDIR/changed.json"
+    assert_success
+  else
+    export RUSTFLAGS="-Zchecksum-hash-algorithm=blake3"
+    build first-target 1 cold.json
+    build second-target 1 warm.json
+    run grep -E '"hits"[[:space:]]*:[[:space:]]*1' "$BATS_TEST_TMPDIR/warm.json"
+    assert_success
+    run grep -rh --include='*.d' '^# checksum:blake3=.* src/lib.rs$' "$BATS_TEST_TMPDIR/second-target"
+    assert_success
+
+    printf 'pub fn double(value: u32) -> u32 {\n    value * 3\n}\n' >src/lib.rs
+    build third-target 1 changed.json
+    run grep -E '"hits"[[:space:]]*:[[:space:]]*0' "$BATS_TEST_TMPDIR/changed.json"
+    assert_success
+    run grep -E '"misses"[[:space:]]*:[[:space:]]*1' "$BATS_TEST_TMPDIR/changed.json"
+    assert_success
+  fi
+}
+
 @test "a standard-library-like unit is cached and keyed by RUSTC_BOOTSTRAP" {
   build first-target 1 cold.json
   build second-target 1 warm.json

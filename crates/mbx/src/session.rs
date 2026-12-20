@@ -2978,7 +2978,9 @@ pub(crate) fn shared_incremental_requested() -> bool {
 /// is the outputs alone, under the key a result compiled with state has. An
 /// edited unit stays private, as learned reuse keeps it.
 pub(crate) fn baseline_incremental_requested() -> bool {
-    std::env::var_os(BASELINE_INCREMENTAL_ENV).is_some_and(|value| value == "1")
+    std::env::var_os(BASELINE_INCREMENTAL_ENV).is_some_and(|value| {
+        value == "1" || (value == "primary" && std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some())
+    })
 }
 
 /// Whether a build sharing incremental state packs the state it compiles,
