@@ -2169,3 +2169,32 @@ fn an_automatic_sweep_on_a_short_disk_takes_build_server_inputs_before_targets()
         sweep.lines
     );
 }
+
+#[test]
+fn only_a_build_server_size_seen_whole_is_recorded_for_other_accounts() {
+    let whole = build_server::PruneOutcome {
+        remaining_bytes: 300,
+        ..Default::default()
+    };
+    let partial = build_server::PruneOutcome {
+        remaining_bytes: 100,
+        unlisted: 1,
+        ..Default::default()
+    };
+    let after_low_disk = build_server::PruneOutcome {
+        remaining_bytes: 50,
+        ..Default::default()
+    };
+    assert_eq!(build_server_holding(None, None), None, "not collected");
+    assert_eq!(build_server_holding(Some(&whole), None), Some(300));
+    assert_eq!(
+        build_server_holding(Some(&whole), Some(&after_low_disk)),
+        Some(50),
+        "what the last collection left"
+    );
+    assert_eq!(
+        build_server_holding(Some(&partial), None),
+        None,
+        "a part would hide the rest"
+    );
+}

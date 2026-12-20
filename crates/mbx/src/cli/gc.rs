@@ -309,15 +309,12 @@ pub(super) fn run(
             if !dry_run {
                 // What the store holds is unknown, so its record stays as it
                 // was; what the build server holds is not.
-                let state = build_server::state_dir(&config.cache_dir);
-                if state.is_dir() {
+                if let Some(bytes) =
+                    build_server_holding(build_server.as_ref(), low_disk.build_server.as_ref())
+                {
                     build_server::record_holding(
-                        &state,
-                        merged_build_server_report(
-                            build_server.as_ref(),
-                            low_disk.build_server.as_ref(),
-                        )
-                        .remaining_bytes,
+                        &build_server::state_dir(&config.cache_dir),
+                        bytes,
                     );
                 }
                 warn_if_still_low(config, retention);
@@ -369,8 +366,7 @@ pub(super) fn run(
             config,
             report_outcome.remaining_bytes,
             final_non_store_bytes,
-            merged_build_server_report(build_server.as_ref(), low_disk.build_server.as_ref())
-                .remaining_bytes,
+            build_server_holding(build_server.as_ref(), low_disk.build_server.as_ref()),
         );
     }
     if let Some(warning) = total_budget_warning(
@@ -509,6 +505,19 @@ pub(super) fn collect_build_server(
     dry_run: bool,
 ) -> Option<build_server::PruneOutcome> {
     collect_build_server_with(config, dry_run, |_| max_bytes)
+}
+
+/// What build-server inputs to record for other accounts: the size the last
+/// collection left, but only once it saw every input. Unknown or partial, the
+/// earlier record stands rather than a figure too small.
+pub(super) fn build_server_holding(
+    initial: Option<&build_server::PruneOutcome>,
+    low_disk: Option<&build_server::PruneOutcome>,
+) -> Option<u64> {
+    low_disk
+        .or(initial)
+        .filter(|outcome| outcome.unlisted == 0)
+        .map(|outcome| outcome.remaining_bytes)
 }
 
 /// Collect what this machine keeps as a build server: inputs past their age
@@ -1092,8 +1101,7 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         config,
         report_outcome.remaining_bytes,
         non_store_bytes,
-        merged_build_server_report(build_server.as_ref(), low_disk.build_server.as_ref())
-            .remaining_bytes,
+        build_server_holding(build_server.as_ref(), low_disk.build_server.as_ref()),
     );
     warn_if_still_low(config, retention);
     sweep
@@ -1106,15 +1114,14 @@ fn record_holdings(
     config: &Config,
     store_bytes: u64,
     non_store_bytes: Option<u64>,
-    build_server_bytes: u64,
+    build_server_bytes: Option<u64>,
 ) {
     let Some(root) = crate::shared_disk::root() else {
         return;
     };
-    let state = build_server::state_dir(&config.cache_dir);
-    if state.is_dir() {
+    if let Some(bytes) = build_server_bytes {
         // A record of its own, which a server's own prune keeps current.
-        build_server::record_holding(&state, build_server_bytes);
+        build_server::record_holding(&build_server::state_dir(&config.cache_dir), bytes);
     }
     let mut cache_bytes = store_bytes;
     let mut targets = None;
