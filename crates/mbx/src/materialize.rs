@@ -2023,4 +2023,49 @@ mod windows_tests {
             "shared store blob must stay read-only"
         );
     }
+
+    #[test]
+    fn persist_outputs_rolls_back_readonly_hardlink_without_mutating_store_blob_on_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let store_blob = root.path().join("store-blob");
+        write_readonly(&store_blob, b"immutable-cache-object");
+
+        let staging = tempfile::tempdir_in(root.path()).unwrap();
+        let first_staged_path = staging.path().join("first-staged");
+        std::fs::hard_link(&store_blob, &first_staged_path).unwrap();
+        let first_temp = tempfile::TempPath::try_from_path(first_staged_path).unwrap();
+        let first_dest = root.path().join("first.rlib");
+
+        let mut second_temp = tempfile::NamedTempFile::new_in(staging.path()).unwrap();
+        std::io::Write::write_all(&mut second_temp, b"second").unwrap();
+        let second_dest = root.path().join("missing-dir").join("second.rlib");
+
+        let staged = StagedOutputs {
+            directory: staging,
+            files: vec![
+                (first_temp, first_dest.clone()),
+                (second_temp.into_temp_path(), second_dest),
+            ],
+        };
+
+        assert!(
+            persist_outputs(staged).is_err(),
+            "persist_outputs must fail when a later destination cannot be persisted"
+        );
+        assert!(
+            !first_dest.exists(),
+            "first read-only hard-linked output must be rolled back"
+        );
+        assert_eq!(
+            std::fs::read(&store_blob).unwrap(),
+            b"immutable-cache-object"
+        );
+        assert!(
+            std::fs::metadata(&store_blob)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "shared store blob must stay read-only after rollback"
+        );
+    }
 }
