@@ -286,3 +286,22 @@ fn accounts_sharing_a_cache_can_all_take_the_lock_and_read_the_stamp() {
         assert_eq!(mode, shared, "{name} follows the umask");
     }
 }
+
+#[test]
+fn a_sandbox_a_compilation_still_holds_stays_however_old() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = directory.path();
+    let running = sandbox(state, "job-running-for-days", 3 * DAY);
+    let held = hold(&running).unwrap();
+    last_used(&running, 3 * DAY);
+    let ended = sandbox(state, "job-ended", 3 * DAY);
+    drop(hold(&ended).unwrap());
+    last_used(&ended, 3 * DAY);
+
+    let outcome = collect(state, None, Some(INPUT_RETENTION), false).unwrap();
+
+    assert!(running.exists(), "its compilation is still running");
+    assert!(!ended.exists(), "its compilation let go");
+    assert_eq!(outcome.removed_sandboxes, 1);
+    drop(held);
+}

@@ -112,12 +112,13 @@ pub(super) fn run(
     if !dry_run {
         collector.lock()?;
     }
+    // Outside every combined budget: what a build server keeps for other
+    // machines is held to its own. First, so the limits below see the disk
+    // it gave back.
+    let build_server = collect_build_server(config, build_server_limit(config, retention), dry_run);
     let mut low_disk = None;
     let store_reserve = occupied_store_budget(config, retention, max_bytes);
     let incremental_limit = incremental_limit(config, retention, store_reserve, &mut low_disk);
-    // Outside every combined budget: what a build server keeps for other
-    // machines is held to its own.
-    let build_server = collect_build_server(config, retention.build_server_max_bytes, dry_run);
     // The collector below remains the authority for store errors. Estimating
     // a combined budget must not prevent independent target collection when
     // the action store is damaged.
@@ -962,7 +963,7 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         assert_ne!(command.trim(), "panic", "test collector panic");
     }
     let mut sweep = Sweep::default();
-    let build_server = collect_build_server(config, retention.build_server_max_bytes, false);
+    let build_server = collect_build_server(config, build_server_limit(config, retention), false);
     let pruned = prune_targets(config, retention, config.gc.max_bytes);
     sweep.delta.freed_target_bytes = pruned.freed_bytes.saturating_add(
         build_server
@@ -2198,6 +2199,22 @@ pub(super) fn relieve(budget: Option<u64>, usage: u64, shortfall: u64) -> Option
     }
     let relieved = usage.saturating_sub(shortfall);
     Some(budget.map_or(relieved, |budget| budget.min(relieved)))
+}
+
+/// The budget build-server inputs are collected to, lowered while the cache
+/// disk is short of space. They go before every other tier: losing one costs
+/// a transfer, not a compilation.
+pub(super) fn build_server_limit(config: &Config, retention: &RetentionSettings) -> Option<u64> {
+    let budget = retention.build_server_max_bytes;
+    let Some(disk) = low_disk(retention, &config.cache_dir) else {
+        return budget;
+    };
+    let state = build_server::state_dir(&config.cache_dir);
+    if !state.is_dir() {
+        return budget;
+    }
+    let usage = build_server::stats(&state).map_or(0, |stats| stats.remaining_bytes);
+    relieve(budget, usage, disk.shortfall())
 }
 
 /// The budget learned incremental state and generated source trees are

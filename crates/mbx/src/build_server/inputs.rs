@@ -59,6 +59,8 @@ const ADDED: &str = "added";
 const LOCK: &str = "prune.lock";
 /// The prefix `tempfile` gives a file it creates: an input being received.
 const TEMPORARY_PREFIX: &str = ".tmp";
+/// Held in a sandbox by the compilation using it, for as long as it runs.
+const LIVE: &str = "live.lock";
 
 /// The build-server directory under a cache directory.
 pub(crate) fn state_dir(cache_dir: &Path) -> PathBuf {
@@ -217,11 +219,13 @@ pub(crate) fn collect(
     outcome.remaining_bytes = remaining_bytes;
 
     if !measuring {
-        // A sandbox a server is using is younger than this: every compilation
-        // makes its own and removes it when it ends.
+        // Every compilation makes its own sandbox and removes it when it ends,
+        // so an old one belongs to a process that died, unless a compilation
+        // still holds it: one may run longer than a day.
         for sandbox in entries(&work_dir(state)).unwrap_or_default() {
             if age(std::fs::symlink_metadata(&sandbox).and_then(|metadata| metadata.modified()))
                 <= ABANDONED_SANDBOX_AGE
+                || in_use(&sandbox)
             {
                 continue;
             }
@@ -264,6 +268,27 @@ pub(crate) fn lock(state: &Path, wait: bool) -> Option<fslock::LockFile> {
         return None;
     }
     Some(lock)
+}
+
+/// Mark `sandbox` as in use until the returned lock is dropped, so no
+/// collection takes it however long the compilation runs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn hold(sandbox: &Path) -> Result<fslock::LockFile> {
+    let mut lock = fslock::LockFile::open(&sandbox.join(LIVE))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// Whether a compilation holds `sandbox`.
+fn in_use(sandbox: &Path) -> bool {
+    let path = sandbox.join(LIVE);
+    if !path.is_file() {
+        return false;
+    }
+    // A lock that cannot be opened may be held: leave the sandbox be.
+    !fslock::LockFile::open(&path)
+        .and_then(|mut lock| lock.try_lock())
+        .is_ok_and(|acquired| acquired)
 }
 
 /// Note that a compilation added `bytes` of inputs, for [`prune_due`].

@@ -2114,3 +2114,58 @@ fn a_short_disk_takes_build_server_inputs_before_shared_cache_objects() {
     let report = merged_build_server_report(None, collection.build_server.as_ref());
     assert_eq!((report.removed_inputs, report.removed_bytes), (1, 64));
 }
+
+#[test]
+fn a_short_disk_lowers_the_build_server_budget_before_other_tiers_are_sized() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let roomy = RetentionSettings {
+        build_server_max_bytes: Some(1000),
+        min_free: None,
+        ..always_short()
+    };
+    assert_eq!(
+        build_server_limit(&config, &roomy),
+        Some(1000),
+        "the budget alone"
+    );
+    build_server_input(&config, "aa-input", 64, Duration::from_secs(60));
+    let short = RetentionSettings {
+        build_server_max_bytes: Some(1000),
+        ..always_short()
+    };
+    assert_eq!(
+        build_server_limit(&config, &short),
+        Some(0),
+        "all of it, toward a shortfall larger than the inputs"
+    );
+}
+
+#[test]
+fn an_automatic_sweep_on_a_short_disk_takes_build_server_inputs_before_targets() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let view = low_disk_view(
+        &config,
+        directory.path(),
+        "checkout",
+        1,
+        &[("artifact", 64)],
+        false,
+    );
+    // Well inside its budget: only the short disk takes it.
+    let input = build_server_input(&config, "aa-input", 64, Duration::from_secs(60));
+    let retention = RetentionSettings {
+        build_server_max_bytes: Some(1 << 30),
+        ..always_short()
+    };
+
+    let sweep = run_sweep_body(&config, &retention);
+
+    assert!(!input.exists() && !has_outputs(&view));
+    assert!(
+        sweep.lines[0].starts_with("removed 1 build-server inputs"),
+        "{:?}",
+        sweep.lines
+    );
+}

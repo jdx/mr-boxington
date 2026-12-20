@@ -428,6 +428,8 @@ impl Job<'_> {
         // Resolved, so that a path under it that resolves to anything but
         // itself has a link in it the compiler made.
         let work_path = work.path().canonicalize()?;
+        // Dropped before `work` removes the directory.
+        let _live = super::inputs::hold(&work_path)?;
         let store = InputStore::new(super::inputs::inputs_dir(self.state), &work_path)?;
         let sandbox = Sandbox {
             roots: &execute.roots,

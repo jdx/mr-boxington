@@ -63,6 +63,8 @@ impl Holding {
     }
 }
 
+/// Written and read only where the registry exists.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Record {
     version: u8,
@@ -179,6 +181,7 @@ fn printable(text: &str) -> String {
         .collect()
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn unix_secs(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())

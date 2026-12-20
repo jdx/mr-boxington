@@ -383,7 +383,8 @@ impl Report {
             self.cache.build_server_inputs,
             self.cache.build_server_input_bytes,
         ) {
-            (Some(0), _) => {}
+            // An interrupted transfer has bytes and is not an input yet.
+            (Some(0), Some(0)) => {}
             (Some(inputs), Some(bytes)) => lines.push(format!(
                 "build-server inputs      {} in {inputs} files",
                 size(bytes)
