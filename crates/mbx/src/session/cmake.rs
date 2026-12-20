@@ -204,7 +204,7 @@ pub fn dispatch() -> Option<ExitCode> {
     // toolset's or SDK's headers there, as a cross target cmake-rs set up does,
     // or named a compiler of its own that is not the one these belong to.
     if let Some(msvc) = super::msvc::MsvcEnvironment::from_process()
-        && !names_another_compiler(&arguments, &msvc)
+        && !names_only_other_compilers(&arguments, &msvc)
     {
         if std::env::var_os("INCLUDE")
             .is_some_and(|include| super::msvc::MsvcEnvironment::include_has_headers(&include))
@@ -217,10 +217,12 @@ pub fn dispatch() -> Option<ExitCode> {
     Some(run_cmake(command, arguments))
 }
 
-/// Whether a configure names a C or C++ compiler other than `msvc`'s, so that
-/// the directories found for `msvc` are not what that build compiles against.
-fn names_another_compiler(arguments: &[OsString], msvc: &super::msvc::MsvcEnvironment) -> bool {
+/// Whether a configure names C or C++ compilers and none of them is `msvc`'s,
+/// so that the directories found for `msvc` are not what it compiles against.
+/// One language on `msvc` and another on a different compiler still needs them.
+fn names_only_other_compilers(arguments: &[OsString], msvc: &super::msvc::MsvcEnvironment) -> bool {
     let mut after_define = false;
+    let mut named = false;
     for argument in arguments {
         let Some(text) = argument.to_str() else {
             after_define = false;
@@ -240,12 +242,14 @@ fn names_another_compiler(arguments: &[OsString], msvc: &super::msvc::MsvcEnviro
         if matches!(
             key.split(':').next().unwrap(),
             "CMAKE_C_COMPILER" | "CMAKE_CXX_COMPILER"
-        ) && !msvc.is_for(OsStr::new(value))
-        {
-            return true;
+        ) {
+            if msvc.is_for(OsStr::new(value)) {
+                return false;
+            }
+            named = true;
         }
     }
-    false
+    named
 }
 
 /// Whether a CMake command line configures a build tree.
@@ -476,13 +480,24 @@ mod tests {
         };
         let arguments =
             |values: &[&str]| -> Vec<OsString> { values.iter().map(OsString::from).collect() };
-        assert!(!names_another_compiler(&arguments(&["-S", "src"]), &msvc));
-        assert!(!names_another_compiler(
+        assert!(!names_only_other_compilers(
+            &arguments(&["-S", "src"]),
+            &msvc
+        ));
+        assert!(!names_only_other_compilers(
             &arguments(&["-DCMAKE_C_COMPILER:FILEPATH=/vs/cl.exe"]),
             &msvc
         ));
-        assert!(names_another_compiler(
+        assert!(names_only_other_compilers(
             &arguments(&["-D", "CMAKE_CXX_COMPILER=/other/g++"]),
+            &msvc
+        ));
+        // One language on cl.exe still needs its environment.
+        assert!(!names_only_other_compilers(
+            &arguments(&[
+                "-DCMAKE_C_COMPILER=/vs/cl.exe",
+                "-DCMAKE_CXX_COMPILER=/other/clang-cl.exe"
+            ]),
             &msvc
         ));
     }
