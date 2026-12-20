@@ -6,8 +6,9 @@ use mbx_cache_core::AgentStats;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{IsTerminal, Read, Write};
-use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -55,15 +56,13 @@ pub(super) fn run(
     cargo: &OsStr,
     arguments: &[String],
     environment: BTreeMap<String, String>,
-    stop_marker: Option<&Path>,
     stats: impl Fn() -> AgentStats + Sync,
 ) -> Result<ExitCode> {
-    let watch_stderr = runs_tests(arguments) && !std::io::stderr().is_terminal();
+    let watch_stderr = runs_tests(arguments);
     with_progress(
         cadence,
         stats,
         |line| crate::logging::note(&line),
-        stop_marker,
         |stop_progress| {
             if watch_stderr {
                 run_cargo_watching_stderr(cargo, arguments, environment, stop_progress)
@@ -74,12 +73,45 @@ pub(super) fn run(
     )
 }
 
+#[derive(Clone)]
+struct ProgressStop {
+    flag: Arc<AtomicBool>,
+    signal: mpsc::Sender<()>,
+}
+
+impl ProgressStop {
+    fn stop(&self) {
+        self.flag.store(true, Ordering::Release);
+        let _ = self.signal.send(());
+    }
+}
+
+struct StopOnDrop(ProgressStop);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
 fn run_cargo_watching_stderr(
     cargo: &OsStr,
     arguments: &[String],
-    environment: BTreeMap<String, String>,
-    stop_progress: mpsc::Sender<()>,
+    mut environment: BTreeMap<String, String>,
+    stop_progress: ProgressStop,
 ) -> Result<ExitCode> {
+    if super::cargo::interrupted() {
+        return Ok(ExitCode::from(super::cargo::INTERRUPTED_EXIT_CODE));
+    }
+    // Preserve Cargo's stderr colors when piping stderr from a real terminal.
+    if std::io::stderr().is_terminal()
+        && !environment.contains_key("CARGO_TERM_COLOR")
+        && std::env::var_os("CARGO_TERM_COLOR").is_none()
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var("TERM").as_deref() != Ok("dumb")
+    {
+        environment.insert("CARGO_TERM_COLOR".into(), "always".into());
+    }
     let mut command = Command::new(cargo);
     command.args(arguments);
     command.envs(environment);
@@ -87,41 +119,67 @@ fn run_cargo_watching_stderr(
     let mut child = command
         .spawn()
         .wrap_err_with(|| format!("failed to run {}", cargo.to_string_lossy()))?;
-    let stderr = child.stderr.take();
-    let (eof_tx, eof_rx) = mpsc::channel::<()>();
-    if let Some(mut stderr) = stderr {
+    let (chunks_tx, chunks_rx) = mpsc::sync_channel::<Vec<u8>>(32);
+    if let Some(mut stderr) = child.stderr.take() {
         std::thread::spawn(move || {
             let mut buffer = [0u8; 8192];
-            let mut scanner = BuildPhaseScanner::default();
-            let mut stopped = false;
-            let mut out = std::io::stderr();
             loop {
                 match stderr.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let chunk = &buffer[..n];
-                        if !stopped && scanner.feed(chunk) {
-                            stopped = true;
-                            let _ = stop_progress.send(());
+                        if chunks_tx.send(buffer[..n].to_vec()).is_err() {
+                            break;
                         }
-                        let _ = out.write_all(chunk);
-                        let _ = out.flush();
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
-            let _ = eof_tx.send(());
         });
     } else {
-        let _ = eof_tx.send(());
+        drop(chunks_tx);
     }
-    let status = child
-        .wait()
-        .wrap_err_with(|| format!("failed to wait for {}", cargo.to_string_lossy()))?;
-    // Drain any buffered stderr Cargo wrote right before exiting without
-    // hanging if a detached grandchild inherited the pipe and outlives Cargo.
-    let _ = eof_rx.recv_timeout(Duration::from_millis(200));
+
+    let mut scanner = BuildPhaseScanner::default();
+    let mut stopped = false;
+    let mut out = std::io::stderr();
+    let mut exit_status = None;
+    let mut last_output = Instant::now();
+    loop {
+        if exit_status.is_none()
+            && let Some(status) = child
+                .try_wait()
+                .wrap_err_with(|| format!("failed to wait for {}", cargo.to_string_lossy()))?
+        {
+            exit_status = Some(status);
+            last_output = Instant::now();
+        }
+        match chunks_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(chunk) => {
+                last_output = Instant::now();
+                if !stopped && scanner.feed(&chunk) {
+                    stopped = true;
+                    stop_progress.stop();
+                }
+                let _ = out.write_all(&chunk);
+                let _ = out.flush();
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Drain every available chunk regardless of consumer speed.
+                // Only an idle pipe after Cargo exits ends a retained stream.
+                if exit_status.is_some() && last_output.elapsed() >= Duration::from_secs(1) {
+                    break;
+                }
+            }
+        }
+    }
+    let status = match exit_status {
+        Some(status) => status,
+        None => child
+            .wait()
+            .wrap_err_with(|| format!("failed to wait for {}", cargo.to_string_lossy()))?,
+    };
     Ok(super::cargo::exit_code(status))
 }
 
@@ -187,14 +245,18 @@ fn with_progress<T>(
     cadence: impl Fn(Duration) -> Duration + Send,
     stats: impl Fn() -> AgentStats + Sync,
     report: impl Fn(String) + Sync,
-    stop_marker: Option<&Path>,
-    operation: impl FnOnce(mpsc::Sender<()>) -> T,
+    operation: impl FnOnce(ProgressStop) -> T,
 ) -> T {
     std::thread::scope(|scope| {
-        let (stop, stopped) = mpsc::channel::<()>();
+        let (signal, stopped) = mpsc::channel::<()>();
+        let flag = Arc::new(AtomicBool::new(false));
+        let stop = ProgressStop {
+            flag: Arc::clone(&flag),
+            signal,
+        };
         let stats = &stats;
         let report = &report;
-        let stop_for_op = stop.clone();
+        let flag_for_thread = Arc::clone(&flag);
         scope.spawn(move || {
             let started = Instant::now();
             // The gap is measured from what the build has already spent, so a
@@ -203,16 +265,16 @@ fn with_progress<T>(
                 stopped.recv_timeout(cadence(started.elapsed())),
                 Err(mpsc::RecvTimeoutError::Timeout)
             ) {
-                if stop_marker.is_some_and(Path::exists) {
+                if flag_for_thread.load(Ordering::Acquire) {
                     break;
                 }
                 report(line(started.elapsed(), &stats()));
             }
         });
-        // Dropping both senders also interrupts the wait when operation unwinds.
-        let result = operation(stop_for_op);
-        drop(stop);
-        result
+        // Stopping on drop interrupts the wait on both normal return and
+        // unwind, even if a clone of the handle outlives operation.
+        let _guard = StopOnDrop(stop.clone());
+        operation(stop)
     })
 }
 
@@ -252,7 +314,6 @@ mod tests {
                 stats
             },
             |line| send.send(line).unwrap(),
-            None,
             |_| {
                 let line = receive.recv_timeout(Duration::from_secs(2)).unwrap();
                 assert!(line.contains("1 hits, 2 misses"));
@@ -316,14 +377,13 @@ mod tests {
             |_| Duration::from_secs(60),
             AgentStats::default,
             |_| panic!("short command reported"),
-            None,
             |_| (),
         );
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
-    fn progress_stops_early_when_build_finishes_or_marker_appears() {
+    fn progress_stops_early_and_never_hangs_when_a_stop_handle_is_retained() {
         let (send, receive) = mpsc::channel();
         with_progress(
             |_| Duration::from_millis(5),
@@ -331,10 +391,9 @@ mod tests {
             |line| {
                 let _ = send.send(line);
             },
-            None,
             |stop_progress| {
                 let _ = receive.recv_timeout(Duration::from_secs(2)).unwrap();
-                let _ = stop_progress.send(());
+                stop_progress.stop();
                 std::thread::sleep(Duration::from_millis(30));
                 while receive.try_recv().is_ok() {}
                 std::thread::sleep(Duration::from_millis(30));
@@ -345,16 +404,15 @@ mod tests {
             },
         );
 
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("tests-started");
-        std::fs::File::create(&marker).unwrap();
-        with_progress(
-            |_| Duration::from_millis(5),
+        let started = Instant::now();
+        let retained = with_progress(
+            |_| Duration::from_secs(60),
             AgentStats::default,
-            |_| panic!("progress reported after stop marker was created"),
-            Some(&marker),
-            |_| std::thread::sleep(Duration::from_millis(30)),
+            |_| panic!("short command reported"),
+            |stop_progress| stop_progress,
         );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(retained);
     }
 
     #[test]
@@ -367,7 +425,9 @@ mod tests {
         ));
 
         let mut scanner = BuildPhaseScanner::default();
-        assert!(scanner.feed(b"    Building [===>] 1/2\r     Running unittests src/lib.rs (target/debug/deps/mbx)\r\n"));
+        assert!(scanner.feed(
+            b"    Building [===>] 1/2\r     Running unittests src/lib.rs (target/debug/deps/mbx)\r\n"
+        ));
 
         let mut scanner = BuildPhaseScanner::default();
         assert!(scanner.feed(b"   Doc-tests mbx\n"));
