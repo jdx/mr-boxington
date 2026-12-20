@@ -456,13 +456,11 @@ fn decode_path(reader: &mut Reader<'_>) -> Option<PathBuf> {
     {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
-        if raw.len() % 2 != 0 {
+        let (pairs, remainder) = raw.as_chunks::<2>();
+        if !remainder.is_empty() {
             return None;
         }
-        let units: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
+        let units: Vec<u16> = pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
         Some(PathBuf::from(OsString::from_wide(&units)))
     }
     #[cfg(not(any(unix, windows)))]
