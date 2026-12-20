@@ -534,6 +534,19 @@ fn a_build_server_keeps_what_it_receives_under_its_budget() {
         }
     }
     assert!(kept <= 300, "{kept} bytes kept");
+    let stats = Command::new(env!("CARGO_BIN_EXE_mbx"))
+        .env_clear()
+        .env("HOME", root.join("server-home"))
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("MBX_CACHE_DIR", root.join("server-cache"))
+        .args(["stats", "--json"])
+        .output()
+        .unwrap();
+    let stats: serde_json::Value = serde_json::from_slice(&stats.stdout).unwrap();
+    assert!(
+        stats["savings"]["automatically_pruned_bytes"].as_u64() >= Some(16),
+        "the server's own prune counts toward its savings: {stats}"
+    );
 }
 
 #[test]

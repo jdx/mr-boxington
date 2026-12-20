@@ -1991,11 +1991,8 @@ fn build_server_input(config: &Config, name: &str, bytes: usize, ago: Duration) 
     let path = build_server::inputs_dir(&state).join(&name[..2]).join(name);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, vec![0; bytes]).unwrap();
-    let at = std::time::SystemTime::now() - ago;
-    std::fs::File::open(&path)
-        .unwrap()
-        .set_times(std::fs::FileTimes::new().set_accessed(at).set_modified(at))
-        .unwrap();
+    let at = filetime::FileTime::from_system_time(std::time::SystemTime::now() - ago);
+    crate::filetime_compat::set_file_times(&path, at, at).unwrap();
     path
 }
 

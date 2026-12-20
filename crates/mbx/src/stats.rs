@@ -132,9 +132,10 @@ pub(crate) struct Cache {
     /// The part of `managed_targets` with no record, which `mbx gc` removes
     /// only under an age or size limit.
     untracked_targets: u64,
-    /// Files other machines sent this one as a build server.
-    build_server_inputs: u64,
-    build_server_input_bytes: u64,
+    /// Files other machines sent this one as a build server; `null` when
+    /// they could not be listed.
+    build_server_inputs: Option<u64>,
+    build_server_input_bytes: Option<u64>,
 }
 
 pub(crate) fn collect(store: &Path, target_root: &Path, cache_dir: &Path) -> Result<Report> {
@@ -152,7 +153,7 @@ pub(crate) fn collect(store: &Path, target_root: &Path, cache_dir: &Path) -> Res
             stats,
             targets.join(),
             sharing.join(),
-            build_server.join().ok().flatten().unwrap_or_default(),
+            build_server.join().ok().flatten(),
         )
     });
     let stats = stats?;
@@ -170,8 +171,8 @@ pub(crate) fn collect(store: &Path, target_root: &Path, cache_dir: &Path) -> Res
             managed_targets: targets.views,
             managed_target_bytes: targets.bytes,
             untracked_targets: targets.untracked,
-            build_server_inputs: build_server.remaining_inputs,
-            build_server_input_bytes: build_server.remaining_bytes,
+            build_server_inputs: build_server.as_ref().map(|inputs| inputs.remaining_inputs),
+            build_server_input_bytes: build_server.as_ref().map(|inputs| inputs.remaining_bytes),
         },
         sharing: SharingEstimate::from_live_projects(&live_cache_bytes, stats.total_bytes()),
     })
@@ -378,12 +379,16 @@ impl Report {
             self.cache.managed_targets,
             size(self.cache.managed_target_bytes)
         ));
-        if self.cache.build_server_inputs > 0 {
-            lines.push(format!(
-                "build-server inputs      {} in {} files",
-                size(self.cache.build_server_input_bytes),
-                self.cache.build_server_inputs
-            ));
+        match (
+            self.cache.build_server_inputs,
+            self.cache.build_server_input_bytes,
+        ) {
+            (Some(0), _) => {}
+            (Some(inputs), Some(bytes)) => lines.push(format!(
+                "build-server inputs      {} in {inputs} files",
+                size(bytes)
+            )),
+            _ => lines.push("build-server inputs      could not be listed".to_string()),
         }
         lines.extend(
             self.sharing

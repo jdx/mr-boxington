@@ -19,6 +19,7 @@
 //! one while a compilation uses it removes only the store's name for it.
 
 use eyre::{Result, WrapErr};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -31,6 +32,7 @@ pub(crate) const STATE_DIR: &str = "build-server";
 pub(crate) const INPUT_RETENTION: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// The longest a server goes between walks of its inputs, however little it
 /// has received since the last.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// A sandbox directory older than this belongs to a process that died.
 const ABANDONED_SANDBOX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -40,6 +42,7 @@ const ABANDONED_TRANSFER_AGE: Duration = Duration::from_secs(60 * 60);
 /// How far under its budget a server's own prune takes the inputs, as a
 /// divisor of the budget. Pruning to exactly the budget would leave the next
 /// compilation that receives anything to walk the store again.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const PRUNE_HEADROOM_DIVISOR: u64 = 10;
 
 const INPUTS: &str = "inputs";
@@ -110,7 +113,9 @@ impl PruneOutcome {
 /// it holds a link of its own, so it is not disturbed.
 ///
 /// A dry run with neither limit only measures; one with a limit projects what
-/// a collection would remove. The caller holds [`lock`] for a real one.
+/// a collection would remove. Either fails when part of the inputs cannot be
+/// listed, rather than report a part as the whole. A real collection removes
+/// what it can list. The caller holds [`lock`] for a real one.
 pub(crate) fn collect(
     state: &Path,
     max_bytes: Option<u64>,
@@ -135,11 +140,15 @@ pub(crate) fn collect(
     };
 
     // Inputs by last use, oldest first.
-    let mut inputs: Vec<(Duration, PathBuf, u64)> = Vec::new();
+    let mut inputs: Vec<(Duration, PathBuf, u64, Option<FileId>)> = Vec::new();
+    // Files this collection removed from the store, already counted: a
+    // sandbox that still links one gives back nothing more for it.
+    let mut removed_files = HashSet::new();
     let mut remaining_bytes = 0_u64;
     for shard in entries(&inputs_dir(state))? {
         let files = match entries(&shard) {
             Ok(files) => files,
+            Err(error) if dry_run => return Err(error),
             Err(error) => {
                 log::debug!("build-server inputs were not all listed: {error:#}");
                 continue;
@@ -165,13 +174,13 @@ pub(crate) fn collect(
                 }
                 continue;
             }
-            inputs.push((age(metadata.accessed()), file, bytes));
+            inputs.push((age(metadata.accessed()), file, bytes, file_id(&metadata)));
             remaining_bytes = remaining_bytes.saturating_add(bytes);
         }
     }
     inputs.sort_by_key(|input| std::cmp::Reverse(input.0));
     let mut remaining_inputs = inputs.len() as u64;
-    for (unused, path, bytes) in &inputs {
+    for (unused, path, bytes, id) in &inputs {
         let expired = max_age.is_some_and(|max_age| *unused > max_age);
         let over_budget = max_bytes.is_some_and(|max_bytes| remaining_bytes > max_bytes);
         if !expired && !over_budget {
@@ -201,6 +210,7 @@ pub(crate) fn collect(
             remaining_inputs -= 1;
             outcome.removed_inputs += 1;
             outcome.removed_bytes = outcome.removed_bytes.saturating_add(*bytes);
+            removed_files.extend(*id);
         }
     }
     outcome.remaining_inputs = remaining_inputs;
@@ -215,7 +225,7 @@ pub(crate) fn collect(
             {
                 continue;
             }
-            let bytes = unshared_bytes(&sandbox);
+            let bytes = unshared_bytes(&sandbox, &removed_files);
             if dry_run || std::fs::remove_dir_all(&sandbox).is_ok() {
                 outcome.removed_sandboxes += 1;
                 outcome.removed_bytes = outcome.removed_bytes.saturating_add(bytes);
@@ -224,7 +234,8 @@ pub(crate) fn collect(
     }
 
     if !dry_run {
-        let _ = write_atomically(
+        // Readable by every account that shares the cache, as the lock is.
+        let _ = crate::util::write_atomic_shared(
             &state.join(PRUNED),
             outcome.remaining_bytes.to_string().as_bytes(),
         );
@@ -246,7 +257,7 @@ pub(crate) fn lock(state: &Path, wait: bool) -> Option<fslock::LockFile> {
     if !state.is_dir() {
         return None;
     }
-    let mut lock = fslock::LockFile::open(&state.join(LOCK)).ok()?;
+    let mut lock = mbx_cache_core::open_shared_lock(&state.join(LOCK)).ok()?;
     if wait {
         lock.lock().ok()?;
     } else if !lock.try_lock().ok()? {
@@ -256,6 +267,7 @@ pub(crate) fn lock(state: &Path, wait: bool) -> Option<fslock::LockFile> {
 }
 
 /// Note that a compilation added `bytes` of inputs, for [`prune_due`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn record_added(state: &Path, bytes: u64) {
     if bytes == 0 {
         return;
@@ -270,6 +282,7 @@ pub(crate) fn record_added(state: &Path, bytes: u64) {
 
 /// Whether a server should walk its inputs: a day has passed since the last
 /// prune, or what it left plus what was added since is past `max_bytes`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn prune_due(state: &Path, max_bytes: Option<u64>) -> bool {
     let stamp = state.join(PRUNED);
     let pruned_at = std::fs::metadata(&stamp).and_then(|metadata| metadata.modified());
@@ -297,6 +310,7 @@ pub(crate) fn prune_due(state: &Path, max_bytes: Option<u64>) -> bool {
 /// The prune a server runs after each compilation: when [`prune_due`], and
 /// when no other server is already at it, collect the inputs to a tenth under
 /// `max_bytes` and to [`INPUT_RETENTION`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn prune(state: &Path, max_bytes: Option<u64>) -> Option<PruneOutcome> {
     if !prune_due(state, max_bytes) {
         return None;
@@ -322,10 +336,16 @@ fn entries(directory: &Path) -> Result<Vec<PathBuf>> {
     }
 }
 
-/// Bytes under `directory` in files nothing else links: what removing it
-/// gives back. Links to stored inputs are counted with the inputs.
-fn unshared_bytes(directory: &Path) -> u64 {
+/// A file, whatever its names: device and inode.
+type FileId = (u64, u64);
+
+/// Bytes removing `directory` gives back: files with no name outside it,
+/// each counted once however many names it has inside, and none of
+/// `already_counted`.
+fn unshared_bytes(directory: &Path, already_counted: &HashSet<FileId>) -> u64 {
     let mut total = 0_u64;
+    // Names seen so far inside, and how many the file has in all.
+    let mut linked: HashMap<FileId, (u64, u64, u64)> = HashMap::new();
     let mut pending = vec![directory.to_path_buf()];
     while let Some(directory) = pending.pop() {
         for path in entries(&directory).unwrap_or_default() {
@@ -334,9 +354,21 @@ fn unshared_bytes(directory: &Path) -> u64 {
             };
             if metadata.is_dir() {
                 pending.push(path);
-            } else if metadata.is_file() && links(&metadata) <= 1 {
+            } else if !metadata.is_file() {
+                continue;
+            } else if let Some(id) = file_id(&metadata) {
+                let seen = linked
+                    .entry(id)
+                    .or_insert((0, links(&metadata), metadata.len()));
+                seen.0 += 1;
+            } else {
                 total = total.saturating_add(metadata.len());
             }
+        }
+    }
+    for (id, (inside, links, bytes)) in linked {
+        if inside >= links && !already_counted.contains(&id) {
+            total = total.saturating_add(bytes);
         }
     }
     total
@@ -352,14 +384,16 @@ fn links(_metadata: &std::fs::Metadata) -> u64 {
     1
 }
 
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    let directory = path
-        .parent()
-        .ok_or_else(|| eyre::eyre!("path has no parent"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    temporary.write_all(bytes)?;
-    temporary.persist(path)?;
-    Ok(())
+#[cfg(unix)]
+fn file_id(metadata: &std::fs::Metadata) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+/// Where a file's identity is not at hand, every name counts as a file.
+#[cfg(not(unix))]
+fn file_id(_metadata: &std::fs::Metadata) -> Option<FileId> {
+    None
 }
 
 #[cfg(test)]

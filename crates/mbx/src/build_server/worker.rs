@@ -171,7 +171,19 @@ pub(crate) fn serve(config: &Config, input_budget: Option<u64>) -> Result<ExitCo
     };
     // After the client has its answer, and after a failure too: a compilation
     // that failed may still have received inputs.
-    super::inputs::prune(&state, input_budget);
+    if let Some(pruned) = super::inputs::prune(&state, input_budget)
+        && pruned.removed_bytes > 0
+    {
+        // Counted as `mbx gc` counts what it collects here.
+        crate::savings::record_quietly(
+            &config.store_dir(),
+            &crate::savings::Delta {
+                freed_target_bytes: pruned.removed_bytes,
+                auto_pruned_bytes: pruned.removed_bytes,
+                ..crate::savings::Delta::default()
+            },
+        );
+    }
     Ok(code)
 }
 
@@ -948,8 +960,9 @@ impl InputStore {
     /// as a use, recorded at most once per [`USE_STAMP_INTERVAL`], which is
     /// what eviction goes by.
     fn claim(&self, digest: &CacheDigest) -> bool {
+        let stored = self.plain_path(digest);
         let claimed = self.claimed_path(digest);
-        if !link_or_copy(&self.plain_path(digest), &claimed) {
+        if !link_or_copy(&stored, &claimed) {
             return false;
         }
         let Ok(metadata) = std::fs::metadata(&claimed) else {
@@ -961,10 +974,7 @@ impl InputStore {
             let _ = std::fs::remove_file(&claimed);
             return false;
         }
-        let used = metadata.accessed().ok().and_then(|at| at.elapsed().ok());
-        if used.is_none_or(|age| age > USE_STAMP_INTERVAL) {
-            touch(&claimed);
-        }
+        mark_used(&stored);
         true
     }
 
@@ -1025,6 +1035,7 @@ impl InputStore {
         }
         let stored = self.plain_path(digest).with_extension("x");
         if link_or_copy(&stored, &path) {
+            mark_used(&stored);
             return Ok(path);
         }
         let directory = stored.parent().expect("a stored path has a parent");
@@ -1059,6 +1070,9 @@ impl InputStore {
 
 /// Give `source` a second name at `destination`, or copy it there where a link
 /// cannot be made. False when `source` is not there.
+///
+/// Whatever is at `destination` is whole: a copy appears there only once it
+/// is complete, so one already there counts.
 fn link_or_copy(source: &Path, destination: &Path) -> bool {
     match std::fs::hard_link(source, destination) {
         Ok(()) => true,
@@ -1066,7 +1080,32 @@ fn link_or_copy(source: &Path, destination: &Path) -> bool {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         // A filesystem's limit on links to one file, say. A copy is this
         // compilation's own all the same.
-        Err(_) => std::fs::copy(source, destination).is_ok(),
+        Err(_) => copy_whole(source, destination).is_ok(),
+    }
+}
+
+/// Copy `source` to `destination` under a temporary name, and give it its
+/// name only once the copy is complete.
+fn copy_whole(source: &Path, destination: &Path) -> Result<()> {
+    let directory = destination
+        .parent()
+        .ok_or_else(|| eyre!("path has no parent"))?;
+    let temporary = tempfile::NamedTempFile::new_in(directory)?;
+    std::fs::copy(source, temporary.path())?;
+    temporary.persist(destination)?;
+    Ok(())
+}
+
+/// Record a use of a stored input, which eviction goes by, at most once per
+/// [`USE_STAMP_INTERVAL`]. The stored file itself, not a compilation's name for
+/// it, which may be a copy.
+fn mark_used(stored: &Path) {
+    let used = std::fs::metadata(stored)
+        .and_then(|metadata| metadata.accessed())
+        .ok()
+        .and_then(|at| at.elapsed().ok());
+    if used.is_none_or(|age| age > USE_STAMP_INTERVAL) {
+        touch(stored);
     }
 }
 

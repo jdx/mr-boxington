@@ -449,3 +449,53 @@ fn a_damaged_stored_input_is_not_claimed() {
     assert_eq!(std::fs::read(&stored).unwrap(), content);
     assert_eq!(std::fs::read(store.claimed_path(&digest)).unwrap(), content);
 }
+
+#[test]
+fn using_a_stored_executable_copy_marks_it_used() {
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let store = InputStore::new(scratch.join("inputs"), &scratch.join("job")).unwrap();
+    let content = b"#!/bin/sh\n";
+    let digest = CacheDigest::blake3(content);
+    store.receive(&digest, &mut &content[..]).unwrap();
+    store.path_for(&digest, true).unwrap();
+    let stored = store.plain_path(&digest).with_extension("x");
+    let long_ago = filetime::FileTime::from_system_time(
+        SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60),
+    );
+    crate::filetime_compat::set_file_atime(&stored, long_ago).unwrap();
+
+    let later = InputStore::new(scratch.join("inputs"), &scratch.join("later")).unwrap();
+    assert!(later.claim(&digest));
+    later.path_for(&digest, true).unwrap();
+
+    let used = std::fs::metadata(&stored).unwrap().accessed().unwrap();
+    assert!(
+        used.elapsed().unwrap() < Duration::from_secs(60),
+        "eviction goes by this"
+    );
+}
+
+#[test]
+fn a_copy_made_where_a_link_cannot_be_appears_only_whole() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("source");
+    std::fs::write(&source, b"whole").unwrap();
+    let destination = scratch.path().join("destination");
+
+    copy_whole(&source, &destination).unwrap();
+    assert_eq!(std::fs::read(&destination).unwrap(), b"whole");
+    assert_eq!(
+        std::fs::read_dir(scratch.path()).unwrap().count(),
+        2,
+        "no temporary is left behind"
+    );
+    assert!(
+        copy_whole(
+            &scratch.path().join("missing"),
+            &scratch.path().join("never")
+        )
+        .is_err()
+    );
+    assert!(!scratch.path().join("never").exists(), "nothing partial");
+}

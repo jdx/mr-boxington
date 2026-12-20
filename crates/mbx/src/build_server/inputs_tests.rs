@@ -5,11 +5,8 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Set when a file or directory was last used and changed.
 fn last_used(path: &Path, ago: Duration) {
-    let at = SystemTime::now() - ago;
-    std::fs::File::open(path)
-        .unwrap()
-        .set_times(std::fs::FileTimes::new().set_accessed(at).set_modified(at))
-        .unwrap();
+    let at = filetime::FileTime::from_system_time(SystemTime::now() - ago);
+    crate::filetime_compat::set_file_times(path, at, at).unwrap();
 }
 
 /// A stored input of `bytes` bytes, last used `ago`.
@@ -204,4 +201,88 @@ fn an_input_linked_elsewhere_loses_only_its_name_in_the_store() {
     assert!(!stored.exists());
     assert_eq!(std::fs::read(&claimed).unwrap(), vec![7; 64]);
     assert_eq!(outcome.removed_inputs, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_abandoned_sandbox_gives_back_each_file_once_whatever_its_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = directory.path();
+    let job = sandbox(state, "job-abandoned", 2 * DAY);
+    // An input the store already evicted, which the job claimed and laid out.
+    std::fs::create_dir_all(job.join("claimed")).unwrap();
+    std::fs::write(job.join("claimed/evicted"), [2; 40]).unwrap();
+    std::fs::hard_link(job.join("claimed/evicted"), job.join("r0/src/lib.rs")).unwrap();
+    // An input the store evicts in the same collection: counted once, there.
+    let stored = input(state, "aa-stored", 50, 3 * DAY);
+    std::fs::hard_link(&stored, job.join("claimed/stored")).unwrap();
+    // An input the store keeps: removing the job gives nothing back for it.
+    let kept = input(state, "bb-kept", 70, HOUR);
+    std::fs::hard_link(&kept, job.join("claimed/kept")).unwrap();
+    last_used(&job, 2 * DAY);
+
+    let projected = collect(state, None, Some(2 * DAY), true).unwrap();
+    let outcome = collect(state, None, Some(2 * DAY), false).unwrap();
+
+    assert!(!job.exists() && !stored.exists() && kept.exists());
+    assert_eq!(outcome.removed_inputs, 1);
+    assert_eq!(outcome.removed_sandboxes, 1);
+    assert_eq!(outcome.removed_bytes, 16 + 40 + 50);
+    assert_eq!(projected, outcome, "a dry run counts the same");
+}
+
+#[cfg(unix)]
+#[test]
+fn inputs_that_cannot_all_be_listed_have_no_size() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let state = directory.path();
+    input(state, "aa-listed", 10, HOUR);
+    let hidden = input(state, "bb-hidden", 10, 3 * DAY);
+    let shard = hidden.parent().unwrap();
+    std::fs::set_permissions(shard, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(shard).is_ok() {
+        // Running as root, which reads it regardless.
+        std::fs::set_permissions(shard, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+
+    let measured = stats(state);
+    let projected = collect(state, Some(0), None, true);
+    let collected = collect(state, Some(0), None, false);
+    std::fs::set_permissions(shard, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(measured, None, "a part is not reported as the whole");
+    assert!(projected.is_err());
+    assert_eq!(
+        collected.unwrap().removed_inputs,
+        1,
+        "a collection still removes what it can list"
+    );
+    assert!(hidden.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn accounts_sharing_a_cache_can_all_take_the_lock_and_read_the_stamp() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let state = directory.path();
+    input(state, "aa-input", 10, HOUR);
+    let lock = lock(state, false).unwrap();
+    collect(state, None, Some(DAY), false).unwrap();
+    drop(lock);
+
+    // What any file created under this process's umask gets.
+    let reference = state.join("reference");
+    std::fs::write(&reference, b"").unwrap();
+    let shared = std::fs::metadata(&reference).unwrap().permissions().mode() & 0o777;
+    for name in [LOCK, PRUNED] {
+        let mode = std::fs::metadata(state.join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, shared, "{name} follows the umask");
+    }
 }
