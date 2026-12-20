@@ -56,6 +56,11 @@ pub(crate) fn host_triple(
     // Where Cargo runs the compiler: `-C` moves it, and a `rust-toolchain`
     // file or a relative compiler path is read from there.
     let directory = invocation_dir(working_dir, arguments);
+    // A drive-relative path (`C:tools\\rustc.exe`) is relative to a per-drive
+    // directory that joining cannot name, so it cannot be resolved here.
+    if is_drive_relative(Path::new(&program)) {
+        return None;
+    }
     let program =
         if Path::new(&program).components().count() > 1 && Path::new(&program).is_relative() {
             directory.join(&program).into_os_string()
@@ -72,6 +77,15 @@ pub(crate) fn host_triple(
         return None;
     }
     host_from_version_output(&String::from_utf8(output.stdout).ok()?)
+}
+
+/// A Windows path with a drive but no root, which is neither absolute nor
+/// relative to one directory.
+fn is_drive_relative(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(_))
+    ) && !path.has_root()
 }
 
 fn host_from_version_output(output: &str) -> Option<String> {
@@ -173,6 +187,17 @@ mod tests {
 
     fn arguments(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).into()).collect()
+    }
+
+    #[test]
+    fn only_a_drive_without_a_root_is_drive_relative() {
+        assert!(!is_drive_relative(Path::new("bin/rustc")));
+        assert!(!is_drive_relative(Path::new("/opt/rustc")));
+        #[cfg(windows)]
+        {
+            assert!(is_drive_relative(Path::new("C:tools\\rustc.exe")));
+            assert!(!is_drive_relative(Path::new("C:\\tools\\rustc.exe")));
+        }
     }
 
     #[test]
