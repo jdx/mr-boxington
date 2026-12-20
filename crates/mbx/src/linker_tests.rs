@@ -900,3 +900,112 @@ fn a_linker_is_bare_only_without_a_directory() {
     assert!(is_bare_name(Path::new("rust-lld")));
     assert!(!is_bare_name(Path::new("tools/rust-lld.exe")));
 }
+
+/// Visual-Studio-free Windows hosts linking via `lld-link`/`rust-lld` + `xwin`
+/// lack `cl.exe` and VS SDK variables while still pinning the hashed CRT and
+/// core Windows SDK import libraries.
+#[test]
+fn lld_link_without_visual_studio_falls_back_when_kernel32_is_hashed() {
+    let (driver, sdk) = resolve_windows_driver_and_sdk(
+        true,
+        "LLD 20.1.0",
+        true,
+        || Err(eyre::eyre!("cl.exe not found")),
+        || Err(eyre::eyre!("SDK vars unset")),
+    )
+    .expect("lld-link without Visual Studio should succeed when kernel32.lib is hashed");
+    assert_eq!(driver, "LLD 20.1.0");
+    assert_eq!(sdk, "crt-sdk-digests");
+}
+
+#[test]
+fn lld_link_without_visual_studio_fails_when_kernel32_is_missing() {
+    let err = resolve_windows_driver_and_sdk(
+        true,
+        "LLD 20.1.0",
+        false,
+        || Err(eyre::eyre!("cl.exe not found")),
+        || Err(eyre::eyre!("SDK vars unset")),
+    );
+    assert!(
+        err.is_err(),
+        "VS-free lld-link fallback must fail when neither SDK identity nor kernel32.lib is available"
+    );
+}
+
+#[test]
+fn msvc_link_exe_still_requires_cl_and_sdk_identity() {
+    let missing_cl = resolve_windows_driver_and_sdk(
+        false,
+        "Microsoft (R) Incremental Linker",
+        true,
+        || Err(eyre::eyre!("cl.exe not found")),
+        || Ok("VCToolsVersion=14.39; WindowsSDKVersion=10.0".into()),
+    );
+    assert!(
+        missing_cl.is_err(),
+        "link.exe must still fail when cl.exe is absent"
+    );
+
+    let missing_sdk = resolve_windows_driver_and_sdk(
+        false,
+        "Microsoft (R) Incremental Linker",
+        true,
+        || Ok("Microsoft (R) C/C++ Optimizing Compiler".into()),
+        || Err(eyre::eyre!("SDK vars unset")),
+    );
+    assert!(
+        missing_sdk.is_err(),
+        "link.exe must still fail when SDK identity is absent"
+    );
+}
+
+/// Core Windows SDK import libraries (`kernel32.lib`, `ws2_32.lib`, etc.) join
+/// the Windows library identity when present (matched case-insensitively so
+/// mixed-case names from the Windows SDK are also hashed), ensuring SDK-only
+/// updates invalidate the cache key even without Visual Studio env vars.
+#[test]
+fn windows_crt_objects_hashes_core_sdk_import_libs_when_present() {
+    let crt_dir = tempfile::tempdir().unwrap();
+    let um_dir = tempfile::tempdir().unwrap();
+    std::fs::write(crt_dir.path().join("vcruntime.lib"), b"vc runtime").unwrap();
+    std::fs::write(crt_dir.path().join("ucrt.lib"), b"universal crt").unwrap();
+    let kernel32 = um_dir.path().join("Kernel32.Lib");
+    let ws2_32 = um_dir.path().join("WS2_32.Lib");
+    std::fs::write(&kernel32, b"kernel32 v1").unwrap();
+    std::fs::write(&ws2_32, b"ws2_32 v1").unwrap();
+
+    let dirs = vec![crt_dir.path().to_path_buf(), um_dir.path().to_path_buf()];
+    let v1 = windows_crt_objects_in(&dirs).unwrap();
+    assert!(v1.contains_key("kernel32.lib"));
+    assert!(v1.contains_key("ws2_32.lib"));
+    assert_eq!(v1.len(), 4);
+
+    std::fs::write(&kernel32, b"kernel32 v2").unwrap();
+    let v2 = windows_crt_objects_in(&dirs).unwrap();
+    assert_ne!(
+        v1.get("kernel32.lib"),
+        v2.get("kernel32.lib"),
+        "changing kernel32.lib must change the Windows identity digest"
+    );
+    assert_ne!(v1, v2);
+
+    std::fs::write(&ws2_32, b"ws2_32 v2").unwrap();
+    let v3 = windows_crt_objects_in(&dirs).unwrap();
+    assert_ne!(
+        v2.get("ws2_32.lib"),
+        v3.get("ws2_32.lib"),
+        "changing ws2_32.lib must change the Windows identity digest"
+    );
+    assert_ne!(v2, v3);
+}
+
+#[test]
+fn windows_crt_objects_still_fails_when_crt_libs_are_missing() {
+    let um_dir = tempfile::tempdir().unwrap();
+    std::fs::write(um_dir.path().join("kernel32.lib"), b"windows sdk").unwrap();
+    assert!(
+        windows_crt_objects_in(&[um_dir.path().to_path_buf()]).is_err(),
+        "kernel32.lib alone must not satisfy the required vcruntime/ucrt check"
+    );
+}
