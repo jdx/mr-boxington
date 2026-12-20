@@ -458,6 +458,32 @@ fn gcc_and_clang_map_the_shared_workspace_root_before_more_specific_directories(
     }
 }
 
+/// With the root mapped, an object names `${workspace}/target/...`, never the
+/// literal target root, and it is still the target's object.
+#[test]
+fn an_object_under_a_nested_target_stays_bound_to_it_when_the_root_is_mapped() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_str().unwrap().to_owned();
+    let target = directory.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    let mappings = [
+        PathMapping::new(directory.path(), "workspace"),
+        PathMapping::new(&target, "target"),
+    ];
+    let portable = Portable::from_values(&mappings, CcCompilerFamily::Gcc, [root]);
+    let object = directory.path().join("generated.o");
+    std::fs::write(&object, b"\0${workspace}/target/gen/generated.c\0").unwrap();
+    assert_eq!(
+        portable.retained(&object, &mappings),
+        Retained::Roots(BTreeSet::from(["target".to_owned()]))
+    );
+    std::fs::write(&object, b"\0${workspace}/src/lib.c\0").unwrap();
+    assert_eq!(
+        portable.retained(&object, &mappings),
+        Retained::Roots(BTreeSet::new())
+    );
+}
+
 /// Without `share_workspace_root` there is no root to add.
 #[test]
 fn no_workspace_root_leaves_the_order_alone() {

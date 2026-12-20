@@ -881,6 +881,29 @@ impl Portable {
                     .insert(&mapping.placeholder);
             }
         }
+        // A mapped value (the workspace root, say) rewrites the roots below it
+        // to the value's placeholder plus the rest of the path, so an object
+        // names `${workspace}/target/...` and never the literal target root.
+        // Look for that spelling too, and bind it to the root it stands for.
+        for value in &self.values {
+            let Ok(mapped) = normalize_mapped_path(Path::new(value), Path::new("/"), mappings)
+            else {
+                continue;
+            };
+            for mapping in mappings {
+                let Ok(relative) = mapping.root.strip_prefix(value) else {
+                    continue;
+                };
+                if relative.as_os_str().is_empty() {
+                    continue;
+                }
+                let relative = relative.to_string_lossy().replace('\\', "/");
+                spellings
+                    .entry(format!("{mapped}/{relative}"))
+                    .or_default()
+                    .insert(&mapping.placeholder);
+            }
+        }
         if spellings.is_empty() {
             return Retained::Roots(BTreeSet::new());
         }
