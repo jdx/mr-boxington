@@ -866,6 +866,12 @@ fn render_argument(argument: &Argument) -> Result<OsString, BypassReason> {
         }
         Argument::Rpath(directory) => format!("--codegen=link-arg=-Wl,-rpath,{directory}"),
         Argument::FuseLd(selection) => format!("--codegen=link-arg=-fuse-ld={selection}"),
+        // Nothing links while emitting dep-info; replayed verbatim.
+        Argument::LinkResource(path) => format!(
+            "--codegen=link-arg={}",
+            path.to_str()
+                .ok_or_else(|| BypassReason::NonUtf8Path(path.clone()))?
+        ),
     };
     Ok(rendered.into())
 }

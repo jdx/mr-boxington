@@ -310,6 +310,15 @@ they enter the key as text:
   or `rust-lld`): `lld-link` writes the import library but no export file.
   Any explicit `-C linker-flavor`, including `msvc`, bypasses every native
   link, exports or not.
+- **Windows MSVC, executables and DLLs:** a `-C link-arg` that is the absolute
+  path of a compiled Windows resource, such as the `.res` that `winresource`
+  prints as `cargo:rustc-link-arg-bin=app=<OUT_DIR>\app_res.res`, or the `.lib`
+  that `embed-resource` prints. A binary whose build script embeds an icon or
+  version block no longer bypasses on every build. mbx hashes the file's
+  content, so a second checkout hits and a changed icon links again. Only a file
+  that starts with the empty entry `rc.exe` writes first qualifies: objects and
+  real archives can name more libraries through `/DEFAULTLIB:`, so they still
+  bypass, as do relative paths and paths outside the mapped roots.
 
 macOS needs one adjustment of its own. A debug-info link records absolute
 object paths and their timestamps in the binary's debug map, so mbx passes
@@ -744,6 +753,25 @@ now get the same keys in every checkout and can hit the cache. The cost is that
 source paths under the workspace are recorded as the placeholder in debug
 information, `file!()`, and panic locations, which is why the setting is off
 by default.
+
+The same map applies to C and C++ that build scripts compile (for example
+through the `cc` crate). With `cl.exe`, mbx adds `/pathmap:<root>=${workspace}`,
+which also rewrites `__FILE__`, so a failed `assert` prints `${workspace}\...`
+instead of the real path; this keeps the object, and the lambda names `cl.exe`
+derives from source paths, identical in every checkout. With GCC and Clang, mbx
+adds `-fdebug-prefix-map`, which does not touch `__FILE__`: debug information
+is shared, but an object that expands `__FILE__` stays tied to its checkout.
+
+The root map also covers a build script's `OUT_DIR` when it lies under the
+workspace, even with [`share_out_dir`](/configuration#share-out-dir) off: debug
+information then names `${workspace}/...` for generated sources instead of their
+literal path. Such an object stays tied to the checkout's target directory.
+
+For `cl.exe` the root map needs `/experimental:deterministic`, which mbx adds
+(and `/wd5048`, unless you set a policy for C5048 yourself). A compile that
+expands `__DATE__`, `__TIME__` or `__TIMESTAMP__` while you pass `/we5048`
+therefore fails to compile with `share_workspace_root` on, as it would with any
+deterministic build, rather than merely going uncached.
 
 Builds with `-C instrument-coverage` (for example `cargo llvm-cov`) are the
 exception. The coverage mapping records absolute source paths that `llvm-cov`

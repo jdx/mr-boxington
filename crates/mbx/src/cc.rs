@@ -637,6 +637,49 @@ fn write_caller_depfile<'a>(invocation: &CcInvocation, files: impl Iterator<Item
     }
 }
 
+/// The workspace root, when `share_workspace_root` asks for checkouts to share
+/// objects. The working directory and `OUT_DIR` can lie inside it.
+///
+/// GCC and Clang can record either spelling of a root reached through a link
+/// (`/var` against `/private/var` on macOS), so both are mapped. `cl.exe`
+/// keeps the spelling it was given; the canonical Windows form is a verbatim
+/// path it never records.
+fn shared_workspace_root(family: CcCompilerFamily) -> Vec<String> {
+    let Some(root) = session::share_workspace_root_requested()
+        .then(|| session_path(session::WORKSPACE_ROOT_ENV))
+        .flatten()
+    else {
+        return Vec::new();
+    };
+    let canonical = (!family.is_msvc())
+        .then(|| std::fs::canonicalize(&root).ok())
+        .flatten();
+    [Some(root), canonical]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.to_str().map(str::to_owned))
+        .collect()
+}
+
+/// Place the workspace root among the more specific directories.
+///
+/// The compilers disagree on which map wins when several match a path:
+/// `cl.exe` applies the first `/pathmap`, GCC and Clang the last
+/// `-fdebug-prefix-map`. The root contains the other directories, so it goes
+/// where it loses: last for `cl.exe`, first for the others.
+fn ordered_with_workspace_root(
+    family: CcCompilerFamily,
+    roots: Vec<String>,
+    mut values: Vec<String>,
+) -> Vec<String> {
+    if family.is_msvc() {
+        values.extend(roots);
+    } else {
+        values.splice(0..0, roots);
+    }
+    values
+}
+
 /// The environment values whose absolute paths a compilation is made
 /// independent of, and the check that says it really was.
 ///
@@ -659,6 +702,10 @@ fn write_caller_depfile<'a>(invocation: &CcInvocation, files: impl Iterator<Item
 /// `-fdebug-prefix-map` rather than `-ffile-prefix-map`: the latter also
 /// rewrites `__FILE__`, which a C program can print or assert on, and
 /// changing what a program says at runtime is not this cache's business.
+///
+/// With `share_workspace_root` the workspace root is mapped too, so objects
+/// built from two checkouts of one commit match. `cl.exe`'s `/pathmap` also
+/// rewrites `__FILE__` there; that is the cost of the setting.
 struct Portable {
     /// Flags appended to the real compiler invocation, one per value.
     arguments: Vec<OsString>,
@@ -686,7 +733,7 @@ impl Portable {
         // This working-directory remap is for GCC/Clang debug objects. For
         // MSVC the compiler records the `-Fo` path, not its working
         // directory, so only OUT_DIR is mapped.
-        let values = working_dir
+        let values: Vec<String> = working_dir
             .to_str()
             .map(str::to_owned)
             .into_iter()
@@ -697,7 +744,9 @@ impl Portable {
                     .iter()
                     .filter(|_| session::share_out_dir_requested())
                     .filter_map(|name| std::env::var(name).ok()),
-            );
+            )
+            .collect();
+        let values = ordered_with_workspace_root(family, shared_workspace_root(family), values);
         Self::from_values(mappings, family, values)
     }
 
@@ -830,6 +879,56 @@ impl Portable {
                     .entry(spelling)
                     .or_default()
                     .insert(&mapping.placeholder);
+            }
+        }
+        // A mapped value (the workspace root, say) rewrites the roots below it
+        // to the value's placeholder plus the rest of the path, so an object
+        // names `${workspace}/target/...` and never the literal target root.
+        // Look for that spelling too, and bind it to the root it stands for.
+        // The value and the root can each be spelled through a link, so try
+        // the spelling given and the canonical one on both sides.
+        for value in &self.values {
+            let canonical_value =
+                std::fs::canonicalize(value).unwrap_or_else(|_| PathBuf::from(value));
+            for value in [PathBuf::from(value), canonical_value] {
+                let Ok(mapped) = normalize_mapped_path(&value, Path::new("/"), mappings) else {
+                    continue;
+                };
+                for mapping in mappings {
+                    for root in [
+                        Some(mapping.root.clone()),
+                        std::fs::canonicalize(&mapping.root).ok(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        // A prefix map rewrites text, so `/repo` also rewrites
+                        // `/repo-target`: match the textual prefix and keep
+                        // the suffix as written.
+                        // On Unix a backslash can be part of a name, so only
+                        // Windows paths get their separators unified.
+                        let text = |path: &Path| {
+                            let text = path.to_string_lossy().into_owned();
+                            if cfg!(windows) {
+                                text.replace('\\', "/")
+                            } else {
+                                text
+                            }
+                        };
+                        let root_text = text(&root);
+                        let value_text = text(&value);
+                        let Some(rest) = root_text.strip_prefix(value_text.as_str()) else {
+                            continue;
+                        };
+                        if rest.is_empty() {
+                            continue;
+                        }
+                        spellings
+                            .entry(format!("{mapped}{rest}"))
+                            .or_default()
+                            .insert(&mapping.placeholder);
+                    }
+                }
             }
         }
         if spellings.is_empty() {

@@ -390,7 +390,8 @@ crate rebuilt in a second checkout then comes out byte-identical, so the crates
 that depend on it still share cached results. The setting suits a machine that
 builds many checkouts of one repository. The cost is that debug information,
 `file!()`, and panic locations name the placeholder instead of the real source
-path. See
+path. C and C++ that build scripts compile get the same map; with `cl.exe` it
+also rewrites `__FILE__`. See
 [A rebuilt workspace crate records its checkout](/limits#a-rebuilt-workspace-crate-records-its-checkout).
 
 ## Build-script C and C++

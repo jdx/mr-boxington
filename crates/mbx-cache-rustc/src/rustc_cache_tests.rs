@@ -3971,6 +3971,229 @@ fn msvc_exports_are_keyed_on_a_native_executable() {
     }
 }
 
+/// What a build script that embeds an icon (`winresource`, `embed-resource`)
+/// hands the linker, written the way `rc.exe` writes it.
+fn write_compiled_resource(path: &Path, marker: &str) {
+    let mut bytes = EMPTY_RESOURCE_ENTRY.to_vec();
+    bytes.extend_from_slice(marker.as_bytes());
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn only_a_file_starting_with_the_empty_resource_entry_is_a_compiled_resource() {
+    let directory = tempfile::tempdir().unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = directory.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let resource = directory.path().join("app_res.res");
+    write_compiled_resource(&resource, "icon");
+    assert!(is_compiled_resource(&resource));
+    // `embed-resource` names the same data `.lib`.
+    let library = directory.path().join("app.LIB");
+    write_compiled_resource(&library, "icon");
+    assert!(is_compiled_resource(&library));
+    // An object or an archive can carry `/DEFAULTLIB:` directives.
+    assert!(!is_compiled_resource(&write(
+        "real.lib",
+        b"!<arch>\nrest of an archive, long enough"
+    )));
+    assert!(!is_compiled_resource(&write(
+        "text.res",
+        b"not a resource, but longer than a header"
+    )));
+    assert!(!is_compiled_resource(&write(
+        "short.res",
+        &EMPTY_RESOURCE_ENTRY[..31]
+    )));
+    let object = directory.path().join("app.obj");
+    write_compiled_resource(&object, "icon");
+    assert!(!is_compiled_resource(&object), "only .res and .lib qualify");
+    assert!(!is_compiled_resource(&directory.path().join("missing.res")));
+    // A resource past the size bound is never read whole into the key builder.
+    let huge = directory.path().join("huge.res");
+    write_compiled_resource(&huge, "icon");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&huge)
+        .unwrap()
+        .set_len(MAX_RESOURCE_BYTES + 1)
+        .unwrap();
+    assert!(!is_compiled_resource(&huge));
+}
+
+/// A resource handed to an MSVC link is a required input, keyed by content,
+/// and nothing else that names a file is. Off MSVC it still bypasses.
+#[test]
+fn a_compiled_resource_link_argument_is_a_required_input_on_msvc() {
+    let directory = tempfile::tempdir().unwrap();
+    let resource = directory.path().join("viewer_res.res");
+    write_compiled_resource(&resource, "icon");
+    let text = directory.path().join("notes.res");
+    std::fs::write(&text, "text").unwrap();
+    let link = |path: &Path| {
+        args(&[
+            "--crate-name=viewer",
+            "--crate-type=bin",
+            "--emit=dep-info,link",
+            "--out-dir=target/debug/deps",
+            &format!("-Clink-arg={}", path.display()),
+            "src/main.rs",
+        ])
+    };
+    let parsed = RustcInvocation::parse_with(&link(&resource), native_links());
+    if !cfg!(target_env = "msvc") {
+        assert!(matches!(
+            parsed,
+            Err(BypassReason::UnmodeledLinkArgument(_))
+        ));
+        return;
+    }
+    let parsed = parsed.unwrap();
+    assert!(parsed.links_natively());
+    assert!(parsed.required_inputs_in(&workspace()).contains(&resource));
+    assert!(matches!(
+        RustcInvocation::parse_with(&link(&text), native_links()),
+        Err(BypassReason::UnmodeledLinkArgument(_))
+    ));
+    // A relative path is never modeled.
+    assert!(matches!(
+        RustcInvocation::parse_with(
+            &args(&[
+                "--crate-name=viewer",
+                "--crate-type=bin",
+                "--emit=dep-info,link",
+                "--out-dir=target/debug/deps",
+                "-Clink-arg=out/viewer_res.res",
+                "src/main.rs",
+            ]),
+            native_links()
+        ),
+        Err(BypassReason::UnmodeledLinkArgument(_))
+    ));
+}
+
+/// Only the resource differs between these actions: the invocation, the source
+/// and the linker are the same, so the key must follow its content, and two
+/// checkouts holding the same resource must agree on it.
+#[cfg(target_env = "msvc")]
+#[test]
+fn a_compiled_resource_is_keyed_by_content_and_not_by_checkout() {
+    let key = |checkout: &str, icon: &str| {
+        let directory = tempfile::tempdir().unwrap();
+        let resource = directory.path().join("out").join("viewer_res.res");
+        std::fs::create_dir_all(resource.parent().unwrap()).unwrap();
+        write_compiled_resource(&resource, icon);
+        let resource_text = resource.to_str().unwrap().to_owned();
+        let invocation = RustcInvocation::parse_with(
+            &args(&[
+                "--crate-name=viewer",
+                "--crate-type=bin",
+                "--emit=dep-info,link",
+                "--out-dir=target/debug/deps",
+                &format!("-Clink-arg={resource_text}"),
+                "src/main.rs",
+            ]),
+            native_links(),
+        )
+        .unwrap();
+        let mut context = context(&[("src/main.rs", "source")]);
+        context.inputs.push(ActionInput {
+            path: resource.clone(),
+            digest: CacheDigest::blake3(&std::fs::read(&resource).unwrap()),
+        });
+        context
+            .path_mappings
+            .push(PathMapping::new(directory.path().join("out"), "out_dir"));
+        let action = invocation
+            .action_linked_by(context, Some(test_linker()))
+            .unwrap();
+        // The checkout's own directory never reaches the key.
+        let json = String::from_utf8(action.bytes).unwrap();
+        assert!(
+            !json.contains(directory.path().to_str().unwrap()),
+            "{checkout}: {json}"
+        );
+        assert!(json.contains("${out_dir}"), "{checkout}: {json}");
+        action.digest
+    };
+
+    assert_eq!(key("first", "icon"), key("second", "icon"));
+    assert_ne!(key("first", "icon"), key("third", "other icon"));
+}
+
+/// The file is read again when the key is built: one swapped for an archive
+/// after the parse, or changed since it was hashed, bypasses.
+#[cfg(target_env = "msvc")]
+#[test]
+fn a_resource_replaced_after_parsing_bypasses() {
+    let directory = tempfile::tempdir().unwrap();
+    let resource = directory.path().join("viewer_res.res");
+    write_compiled_resource(&resource, "icon");
+    let resource_text = resource.to_str().unwrap().to_owned();
+    let invocation = RustcInvocation::parse_with(
+        &args(&[
+            "--crate-name=viewer",
+            "--crate-type=bin",
+            "--emit=dep-info,link",
+            "--out-dir=target/debug/deps",
+            &format!("-Clink-arg={resource_text}"),
+            "src/main.rs",
+        ]),
+        native_links(),
+    )
+    .unwrap();
+    let keyed = |digest_of: &[u8]| {
+        let mut context = context(&[("src/main.rs", "source")]);
+        context.inputs.push(ActionInput {
+            path: resource.clone(),
+            digest: CacheDigest::blake3(digest_of),
+        });
+        context
+            .path_mappings
+            .push(PathMapping::new(directory.path(), "out_dir"));
+        invocation.action_linked_by(context, Some(test_linker()))
+    };
+    assert!(keyed(&std::fs::read(&resource).unwrap()).is_ok());
+    // Hashed bytes that are not the file's.
+    assert!(matches!(
+        keyed(b"something else"),
+        Err(BypassReason::InputChanged(_))
+    ));
+    // The file turned into an archive before it was hashed: a valid result
+    // that must stay out of the cache, not one to discard.
+    std::fs::write(&resource, b"!<arch>\nlong enough to be read as an archive").unwrap();
+    assert!(matches!(
+        keyed(&std::fs::read(&resource).unwrap()),
+        Err(BypassReason::UnmodeledLinkArgument(_))
+    ));
+    // A file that grew past the size bound is never read whole: it stays out
+    // of the cache, whatever digest was keyed, and the result is kept.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&resource)
+        .unwrap()
+        .set_len(MAX_RESOURCE_BYTES + 1)
+        .unwrap();
+    let grown = CacheDigest::blake3(b"any digest at all");
+    let keyed_with = |digest: CacheDigest| {
+        let mut context = context(&[("src/main.rs", "source")]);
+        context.inputs.push(ActionInput {
+            path: resource.clone(),
+            digest,
+        });
+        context
+            .path_mappings
+            .push(PathMapping::new(directory.path(), "out_dir"));
+        invocation.action_linked_by(context, Some(test_linker()))
+    };
+    assert!(matches!(
+        keyed_with(grown),
+        Err(BypassReason::UnmodeledLinkArgument(_))
+    ));
+}
+
 /// The grammar behind that: a number after `/STACK:` and `/Brepro`, with the
 /// case and the `-` spelling the linker itself accepts.
 #[test]
