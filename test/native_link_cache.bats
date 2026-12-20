@@ -89,6 +89,27 @@ without_carried_state() {
   assert_success
   run cmp "$first.objects" "$third.objects"
   assert_success
+
+  # Editing in place in a directory that already has restored `.rcgu.dwo` files
+  # clears stale sidecars and publishes the new result for another target dir.
+  printf '\npub fn edited_helper() -> u32 { 7 }\n' >>"$PROJECT/src/lib.rs"
+  run env CARGO_TARGET_DIR="$second" \
+    MBX_LEARNED_INCREMENTAL=0 \
+    RUSTFLAGS="-Zunstable-options --remap-path-scope=all --remap-path-prefix=$second=/cargo/build-dir" \
+    MBX_STATS_REPORT="$second-edited.json" \
+    "$MBX_BIN" test --lib --offline --manifest-path "$PROJECT/Cargo.toml"
+  assert_success
+  assert_output --partial "1 passed"
+  local fourth="$BATS_TEST_TMPDIR/fourth"
+  run env CARGO_TARGET_DIR="$fourth" \
+    MBX_LEARNED_INCREMENTAL=0 \
+    RUSTFLAGS="-Zunstable-options --remap-path-scope=all --remap-path-prefix=$fourth=/cargo/build-dir" \
+    MBX_STATS_REPORT="$fourth.json" \
+    "$MBX_BIN" test --lib --offline --manifest-path "$PROJECT/Cargo.toml"
+  assert_success
+  assert_output --partial "1 passed"
+  run grep -E '"hits"[[:space:]]*:[[:space:]]*1' "$fourth.json"
+  assert_success
 }
 
 @test "a linked test binary restores into a distinct target directory" {

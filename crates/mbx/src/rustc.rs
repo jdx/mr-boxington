@@ -885,6 +885,16 @@ fn compile_cached(
             .chain(std::iter::once(&outputs.dep_info))
             .map(PathBuf::as_path),
     );
+    // Clear pre-existing split DWARF sidecars belonging to this unit before
+    // compiling so subsequent edits in the same unit directory do not leave
+    // stale or read-only `.rcgu.dwo` files behind.
+    if invocation.has_split_dwarf()
+        && let Ok(existing) = split_dwarf_objects(&outputs)
+    {
+        for path in existing {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     // The unit's objects from earlier compilations, recorded last so that
     // everything older than this compilation is in it.
     let old_dwarf = invocation.has_split_dwarf()
