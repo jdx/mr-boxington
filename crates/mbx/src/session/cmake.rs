@@ -1,7 +1,7 @@
 //! Cache CMake's C and C++ compiles through `CMAKE_<LANG>_COMPILER_LAUNCHER`.
 //!
 //! Under `mbx build`, cmake-rs inherits mbx's CC shims, and CMake discards
-//! configuration options when CMAKE_<LANG>_COMPILER changes. Translate our
+//! configuration options when `CMAKE_<LANG>_COMPILER` changes. Translate our
 //! compiler paths to their real drivers before configuration, and cache C/C++
 //! through launchers instead. ASM keeps its real driver too, but CMake does not
 //! support an ASM compiler launcher.
@@ -98,7 +98,7 @@ pub(super) fn environment(
 /// The compiler shims on `PATH` reach only a build that finds its compiler by
 /// one of their names, on a fresh configure. A launcher reaches the compiler
 /// CMake already recorded, and one the build chose by path or by a versioned
-/// name, without changing CMAKE_<LANG>_COMPILER and so without discarding the
+/// name, without changing `CMAKE_<LANG>_COMPILER` and so without discarding the
 /// build directory's configuration.
 ///
 /// Only the command `mbx exec` was given, not a `cmake` on `PATH`: a version

@@ -5,7 +5,6 @@ description = "Shared wire contract for mbx remote cache clients and servers"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-homepage.workspace = true
 repository.workspace = true
 keywords = ["cache", "build-cache", "protocol", "wire-format"]
 categories = ["development-tools::build-utils", "caching", "network-programming"]

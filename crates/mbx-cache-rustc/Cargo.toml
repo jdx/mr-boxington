@@ -5,7 +5,6 @@ description = "mbx internals: conservative rustc action analysis and key constru
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-homepage.workspace = true
 repository.workspace = true
 keywords = ["cache", "build-cache", "rustc", "cargo"]
 categories = ["development-tools::build-utils", "caching"]

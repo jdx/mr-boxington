@@ -2,7 +2,7 @@
 //!
 //! mbx has no daemon, so there is nothing to ask what a build is doing. Instead
 //! every build appends its decisions to a stream under the store (see
-//! [`crate::events`]), and this reads them: any number of builds, in any number
+//! `crate::events`), and this reads them: any number of builds, in any number
 //! of terminals, including ones that started before this did.
 //!
 //! Polling rather than filesystem notifications. A stream is an append-only

@@ -210,7 +210,7 @@ pub(super) fn near_task_manifest_byte_budget<'a>(
 /// update's position in the supplied order. If `updates` repeats an invocation,
 /// its last value and position win. Invocations in `protected` are not retired;
 /// protecting more entries than the manifest limit, or than fit in
-/// [`MAX_TASK_MANIFEST_BYTES`], returns an error.
+/// `MAX_TASK_MANIFEST_BYTES`, returns an error.
 pub fn update_task_predictions_in_order(
     predictions: Vec<ActionPrediction>,
     mut updates: Vec<ActionPrediction>,

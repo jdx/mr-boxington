@@ -489,7 +489,7 @@ pub struct RestoreStats {
 
 /// One accounted cache decision, as it happens.
 ///
-/// The agent already folds every one of these into [`AgentStats`]; an observer
+/// The agent already folds every one of these into [`super::AgentStats`]; an observer
 /// sees the same decisions individually, before that summing loses the crate
 /// they belong to. Delivered synchronously from the request handler, so an
 /// observer that blocks slows the build it is watching.

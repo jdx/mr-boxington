@@ -63,7 +63,7 @@ const _: () = assert!(std::mem::size_of::<LinuxStatx>() == 256);
 
 /// The on-disk identity a recorded file digest describes.
 ///
-/// The same trade [`VerifiedBlob`] makes for CAS reads, offered to shims for
+/// The same trade `VerifiedBlob` makes for CAS reads, offered to shims for
 /// the files they hash: an overwrite moves the modification time and a
 /// truncation changes the length, so a digest recorded against both stands
 /// until either does. Where the platform reports a metadata-change time the
@@ -121,7 +121,7 @@ impl FileIdentity {
     ///
     /// Linux NFS may revise cached change times without a write, so it uses a
     /// cached object/length/mtime identity that deliberately omits ctime. This
-    /// is the same timestamp-freshness contract as Cargo and [`VerifiedBlob`];
+    /// is the same timestamp-freshness contract as Cargo and `VerifiedBlob`;
     /// forcing a server round trip per input would serialize large NFS builds.
     /// If the kernel cannot supply every required field, callers hash instead.
     pub fn for_digest_cache(path: &Path, metadata: &std::fs::Metadata) -> io::Result<Option<Self>> {
@@ -597,7 +597,7 @@ const VALIDATED_READ_ATTEMPTS: usize = 6;
 /// the pathname still names that same file after the read.
 ///
 /// A read the file changed under is not trusted; it is retried, up to
-/// [`VALIDATED_READ_ATTEMPTS`] reads in all, and the last error is returned
+/// `VALIDATED_READ_ATTEMPTS` reads in all, and the last error is returned
 /// if none was stable.
 pub fn digest_file_validated(
     scope: FileDigestScope,
