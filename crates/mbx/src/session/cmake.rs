@@ -225,20 +225,40 @@ pub fn dispatch() -> Option<ExitCode> {
 /// command line overrides the cache, and the last of repeated ones wins, as
 /// CMake reads them.
 fn named_compilers(arguments: &[OsString]) -> Vec<OsString> {
+    // What follows `--` belongs to the native build tool, not to CMake.
+    let arguments = match arguments.iter().position(|argument| argument == "--") {
+        Some(end) => &arguments[..end],
+        None => arguments,
+    };
     let mut chosen: BTreeMap<&'static str, OsString> = BTreeMap::new();
     let mut tree = None;
+    let mut positional = None;
+    let mut fresh = false;
     let mut remaining = arguments.iter();
     while let Some(argument) = remaining.next() {
-        if argument == "--build" || argument == "-B" {
-            tree = remaining.next().map(PathBuf::from);
-        } else if let Some(directory) = argument.to_str().and_then(|text| text.strip_prefix("-B")) {
-            tree = Some(PathBuf::from(directory));
+        let text = argument.to_string_lossy();
+        match text.as_ref() {
+            "--build" | "-B" => tree = remaining.next().map(PathBuf::from),
+            "--fresh" => fresh = true,
+            // Options whose value is the next argument.
+            "-S" | "-D" | "-U" | "-C" | "-G" | "-T" | "-A" | "-P" | "-W" => {
+                remaining.next();
+            }
+            other => {
+                if let Some(directory) = other.strip_prefix("-B") {
+                    tree = Some(PathBuf::from(directory));
+                } else if !other.starts_with('-')
+                    && Path::new(other).join("CMakeCache.txt").is_file()
+                {
+                    // A path to an existing build tree, which CMake reconfigures.
+                    positional = Some(PathBuf::from(other));
+                }
+            }
         }
     }
     // `--fresh` makes CMake discard the cache, so what it recorded is not a
     // choice this configure keeps.
-    let fresh = arguments.iter().any(|argument| argument == "--fresh");
-    let tree = tree.or_else(|| std::env::current_dir().ok());
+    let tree = tree.or(positional).or_else(|| std::env::current_dir().ok());
     if !fresh
         && let Some(tree) = tree
         && let Ok(cache) = std::fs::read_to_string(tree.join("CMakeCache.txt"))
@@ -252,27 +272,58 @@ fn named_compilers(arguments: &[OsString]) -> Vec<OsString> {
             }
         }
     }
-    let mut after_define = false;
+    let mut after: Option<&str> = None;
     for argument in arguments {
         let Some(text) = argument.to_str() else {
-            after_define = false;
+            after = None;
             continue;
         };
-        let definition = if let Some(value) = text.strip_prefix("-D") {
-            value
-        } else if after_define {
-            text
-        } else {
-            continue;
+        let (flag, definition) = match (text.strip_prefix("-D"), text.strip_prefix("-U"), after) {
+            (Some(value), _, _) if !value.is_empty() => ('D', value),
+            (_, Some(value), _) if !value.is_empty() => ('U', value),
+            (_, _, Some("-D")) => ('D', text),
+            (_, _, Some("-U")) => ('U', text),
+            _ => {
+                after =
+                    matches!(text, "-D" | "-U").then_some(if text == "-D" { "-D" } else { "-U" });
+                continue;
+            }
         };
-        after_define = text == "-D";
-        if let Some((key, value)) = definition.split_once('=')
+        after = None;
+        if flag == 'U' {
+            // `-U` removes cache entries by glob; a compiler it matches is
+            // detected again.
+            for (key, language) in [("CMAKE_C_COMPILER", "c"), ("CMAKE_CXX_COMPILER", "cxx")] {
+                if glob_matches(definition, key) {
+                    chosen.remove(language);
+                }
+            }
+        } else if let Some((key, value)) = definition.split_once('=')
             && let Some(language) = compiler_language(key)
         {
             chosen.insert(language, value.into());
         }
     }
     chosen.into_values().collect()
+}
+
+/// CMake's `-U` globbing: `*` matches any run and `?` one character.
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    match pattern.split_once('*') {
+        None => {
+            pattern.len() == text.len()
+                && pattern
+                    .chars()
+                    .zip(text.chars())
+                    .all(|(p, t)| p == '?' || p == t)
+        }
+        Some((head, tail)) => {
+            text.len() >= head.len()
+                && glob_matches(head, &text[..head.len()])
+                && (0..=text.len() - head.len())
+                    .any(|skip| glob_matches(tail, &text[head.len() + skip..]))
+        }
+    }
 }
 
 /// Which language a cache or definition key chooses a compiler for.
@@ -569,6 +620,39 @@ mod tests {
             &build,
             "-DCMAKE_C_COMPILER=/vs/cl.exe"
         ]));
+    }
+
+    #[test]
+    fn arguments_for_the_native_tool_are_not_cmake_options() {
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tree.path().join("CMakeCache.txt"),
+            "CMAKE_C_COMPILER:FILEPATH=/other/gcc\n",
+        )
+        .unwrap();
+        let build = tree.path().display().to_string();
+        assert!(!keeps_environment(&[
+            "--build",
+            &build,
+            "--",
+            "-DCMAKE_C_COMPILER=/vs/cl.exe",
+            "--fresh"
+        ]));
+    }
+
+    #[test]
+    fn a_positional_build_tree_and_an_unset_are_honoured() {
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tree.path().join("CMakeCache.txt"),
+            "CMAKE_C_COMPILER:FILEPATH=/other/gcc\n",
+        )
+        .unwrap();
+        let build = tree.path().display().to_string();
+        assert!(!keeps_environment(&[&build]));
+        assert!(keeps_environment(&["-U", "CMAKE_*_COMPILER", &build]));
+        assert!(keeps_environment(&["-UCMAKE_C_COMPILER", &build]));
+        assert!(!keeps_environment(&["-UCMAKE_CXX_COMPILER", &build]));
     }
 
     #[test]
