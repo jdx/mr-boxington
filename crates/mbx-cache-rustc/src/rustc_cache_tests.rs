@@ -4168,6 +4168,18 @@ fn a_resource_replaced_after_parsing_bypasses() {
         keyed(&std::fs::read(&resource).unwrap()),
         Err(BypassReason::UnmodeledLinkArgument(_))
     ));
+    // A file that grew past the size bound since it was modeled is a changed
+    // input, and is never read whole.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&resource)
+        .unwrap()
+        .set_len(MAX_RESOURCE_BYTES + 1)
+        .unwrap();
+    assert!(matches!(
+        keyed(b"whatever was hashed"),
+        Err(BypassReason::InputChanged(_))
+    ));
 }
 
 /// The grammar behind that: a number after `/STACK:` and `/Brepro`, with the
