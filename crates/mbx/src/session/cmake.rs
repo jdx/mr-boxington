@@ -235,8 +235,12 @@ fn named_compilers(arguments: &[OsString]) -> Vec<OsString> {
             tree = Some(PathBuf::from(directory));
         }
     }
+    // `--fresh` makes CMake discard the cache, so what it recorded is not a
+    // choice this configure keeps.
+    let fresh = arguments.iter().any(|argument| argument == "--fresh");
     let tree = tree.or_else(|| std::env::current_dir().ok());
-    if let Some(tree) = tree
+    if !fresh
+        && let Some(tree) = tree
         && let Ok(cache) = std::fs::read_to_string(tree.join("CMakeCache.txt"))
     {
         for line in cache.lines() {
@@ -565,6 +569,18 @@ mod tests {
             &build,
             "-DCMAKE_C_COMPILER=/vs/cl.exe"
         ]));
+    }
+
+    #[test]
+    fn a_fresh_configure_ignores_the_cache_it_discards() {
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tree.path().join("CMakeCache.txt"),
+            "CMAKE_C_COMPILER:FILEPATH=/other/gcc\n",
+        )
+        .unwrap();
+        let build = tree.path().display().to_string();
+        assert!(keeps_environment(&["--fresh", "-S", "src", "-B", &build]));
     }
 
     #[test]
