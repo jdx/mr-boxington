@@ -360,20 +360,24 @@ and to every crate that depends on it, and each of those compilations bypasses
 as `unsupported-search-path`, even when it links nothing. Write the directive
 as `cargo:rustc-link-search=native=PATH` to avoid this bypass.
 
-Explicit external `-L native` directories, including Homebrew installations,
-are tracked by their location and file contents. Predictions rescan those
-directories, so changing, adding, or removing an archive invalidates reuse even
-when the library is named by a source-level `#[link]` attribute. Regular-file
-symlinks within the searched tree are hashed through their referents. Directory
-aliases within that tree are walked under their searched names, so retargeting
-an alias changes the key even when both destinations already existed. Cycles,
-chains exceeding 63 directory aliases, dangling links, and links escaping the
-searched tree still bypass. The search root itself may be a symlink, such as a
+Explicit external `-L native` directories, including Homebrew and pixi/conda
+installations, are tracked by their location and direct file contents.
+Predictions rescan those directories, so changing, adding, or removing an
+archive or shared library invalidates reuse even when the library is named by a
+source-level `#[link]` attribute. Regular-file symlinks within the searched tree
+are hashed through their referents under each searched entry name, so
+retargeting or removing a symlink changes the key while each physical file is
+charged only once against the native input byte budget. Subdirectories and directory symlinks under `-L native` are ignored because
+neither `rustc` nor the linker searches them (if a `#[link(..., modifiers = "+verbatim")]`
+attribute names a relative subdirectory path such as `subdir/libfoo.a`, pass
+that subdirectory itself via `-L native=` so its files are tracked). Dangling
+links, regular-file symlinks escaping or hopping outside the searched tree, thin
+archives (`!<thin>\n`), and linker scripts referencing other directories still
+bypass. The search root itself may be a symlink, such as a
 Homebrew `opt` path. A result is not published if an entry was added to,
-removed from, or renamed within a searched directory during compilation.
-Directory expansion is bounded as well as file count and bytes. Installation paths
-remain part of the key, so different installations do not share artifacts just
-because their files match.
+removed from, or renamed within a searched directory during compilation. File
+count and total bytes are bounded. Installation paths remain part of the key, so
+different installations do not share artifacts just because their files match.
 
 A workspace crate that bypasses for one of these reasons, such as a dependent of
 a `-sys` crate that found a system library through pkg-config, still gets

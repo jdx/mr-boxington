@@ -1087,21 +1087,18 @@ impl RustcInvocation {
         let mut inputs = BTreeSet::new();
         for input in &discovered.inputs {
             // Skip path normalization (and its per-component lstat calls) for
-            // native-only files strictly beneath a recorded search directory:
+            // native-only files directly inside a recorded search directory:
             // they are always omitted in favor of `@native-directory:`.
             if discovered.is_native_only(&input.path)
                 && input.path.to_str().is_some()
-                && native_directory_paths.iter().any(|directory| {
-                    input
-                        .path
-                        .strip_prefix(directory)
-                        .is_ok_and(|relative| !relative.as_os_str().is_empty())
-                })
+                && native_directory_paths
+                    .iter()
+                    .any(|directory| input.path.parent() == Some(directory.as_path()))
             {
                 continue;
             }
             let normalized = builder.normalize_file_path(&input.path)?;
-            if !under_any_directory(&normalized, &native_directories)
+            if !directly_in_any_directory(&normalized, &native_directories)
                 || !discovered.is_native_only(&input.path)
             {
                 inputs.insert(normalized);
@@ -3630,14 +3627,14 @@ impl<'a> ActionBuilder<'a> {
     }
 }
 
-/// Whether a normalized path names something strictly beneath one of
-/// `directories`, which are normalized the same way and so share its `/`
-/// separator regardless of platform.
-fn under_any_directory(path: &str, directories: &BTreeSet<String>) -> bool {
+/// Whether a normalized path names a direct child of one of `directories`,
+/// which are normalized the same way and so share its `/` separator regardless
+/// of platform.
+fn directly_in_any_directory(path: &str, directories: &BTreeSet<String>) -> bool {
     directories.iter().any(|directory| {
-        path.len() > directory.len()
-            && path.as_bytes()[directory.len()] == b'/'
-            && path.starts_with(directory)
+        path.strip_prefix(directory.as_str())
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|name| !name.is_empty() && !name.contains('/'))
     })
 }
 

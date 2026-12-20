@@ -153,13 +153,14 @@ pub struct DiscoveredInputs {
     native_walk: NativeWalk,
 }
 
-/// The directories and directory aliases a native search walk went through.
+/// The directories and traversed symlink aliases a native search scan depended on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct NativeWalk {
+    /// Symlink paths traversed when resolving native file symlinks.
     aliases: BTreeSet<PathBuf>,
-    /// Every directory listed, under the name it was searched by. An entry
-    /// renamed into or removed from one changes its modification time, which
-    /// nothing about the entries found afterwards need show.
+    /// Every directory listed or traversed, under the name it was searched by.
+    /// An entry renamed into or removed from one changes its modification time,
+    /// which nothing about the entries found afterwards need show.
     directories: BTreeSet<PathBuf>,
 }
 
@@ -170,8 +171,6 @@ impl NativeWalk {
     }
 
     fn verify_not_modified_since(&self, started_at: SystemTime) -> Result<(), BypassReason> {
-        // Aliases first, so a retarget is reported by the name that moved
-        // rather than by the directory holding it.
         let aliases = self
             .aliases
             .iter()
@@ -193,6 +192,73 @@ impl NativeWalk {
         }
         Ok(())
     }
+}
+
+/// Physical file identity used to deduplicate native search byte budgets
+/// across versioned symlinks, hardlinks, and overlapping `-L native=` paths.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum NativeFileKey {
+    #[cfg(unix)]
+    Inode {
+        dev: u64,
+        ino: u64,
+    },
+    CanonicalPath(PathBuf),
+}
+
+#[cfg(unix)]
+fn native_file_key(
+    metadata: &std::fs::Metadata,
+    canonical_path: impl FnOnce() -> PathBuf,
+) -> NativeFileKey {
+    use std::os::unix::fs::MetadataExt;
+    let ino = metadata.ino();
+    if ino != 0 {
+        NativeFileKey::Inode {
+            dev: metadata.dev(),
+            ino,
+        }
+    } else {
+        NativeFileKey::CanonicalPath(canonical_path())
+    }
+}
+
+#[cfg(not(unix))]
+fn native_file_key(
+    _metadata: &std::fs::Metadata,
+    canonical_path: impl FnOnce() -> PathBuf,
+) -> NativeFileKey {
+    NativeFileKey::CanonicalPath(canonical_path())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ObjectDigestKey {
+    object: mbx_cache_core::FileObjectIdentity,
+    len: u64,
+    modified: SystemTime,
+    changed: Option<(i64, i64)>,
+}
+
+impl ObjectDigestKey {
+    fn from_identity(identity: &FileIdentity) -> Option<Self> {
+        let object = identity.object.as_ref()?;
+        if object.inode == 0 {
+            return None;
+        }
+        Some(Self {
+            object: object.clone(),
+            len: identity.len,
+            modified: identity.modified,
+            changed: identity.changed,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DigestQuerySlot {
+    None,
+    Direct(usize),
+    AliasOf(usize),
 }
 
 impl DiscoveredInputs {
@@ -253,32 +319,61 @@ impl DiscoveredInputs {
             })?;
             identified.push((path, identity));
         }
-        let queries = identified
-            .iter()
-            .filter_map(|(_, identity)| identity.clone())
-            .collect::<Vec<_>>();
-        let mut recorded = digests
-            .resolve(FileDigestScope::Content, &queries)
-            .into_iter();
+        // Deduplicate queries by physical file object identity before calling
+        // `digests.resolve`, so versioned symlinks and hardlinks pointing at
+        // the same file are resolved and hashed once rather than once per alias.
+        let mut key_to_query = BTreeMap::<ObjectDigestKey, usize>::new();
+        let mut queries = Vec::with_capacity(identified.len());
+        let mut slots = Vec::with_capacity(identified.len());
+        for (_, identity) in &identified {
+            match identity {
+                None => slots.push(DigestQuerySlot::None),
+                Some(identity) => {
+                    if let Some(key) = ObjectDigestKey::from_identity(identity) {
+                        if let Some(&query_index) = key_to_query.get(&key) {
+                            slots.push(DigestQuerySlot::AliasOf(query_index));
+                        } else {
+                            let query_index = queries.len();
+                            queries.push(identity.clone());
+                            key_to_query.insert(key, query_index);
+                            slots.push(DigestQuerySlot::Direct(query_index));
+                        }
+                    } else {
+                        let query_index = queries.len();
+                        queries.push(identity.clone());
+                        slots.push(DigestQuerySlot::Direct(query_index));
+                    }
+                }
+            }
+        }
+        let recorded = digests.resolve(FileDigestScope::Content, &queries);
+        let mut resolved_digests: Vec<Option<mbx_cache_core::CacheDigest>> =
+            vec![None; queries.len()];
         let mut inputs = Vec::with_capacity(identified.len());
         let mut identities = Vec::with_capacity(identified.len());
         let mut fresh = Vec::new();
-        for (path, identity) in identified {
-            let resolution = identity
-                .as_ref()
-                .and_then(|_| recorded.next())
-                .unwrap_or(FileDigestResolution::Unresolved);
-            let cached = match resolution {
-                FileDigestResolution::Digest(digest)
-                    if identity.as_ref().is_some_and(|identity| {
-                        identity.len == digest.size && identity.still_describes().unwrap_or(false)
-                    }) =>
-                {
-                    Some(digest)
+        for ((path, identity), slot) in identified.into_iter().zip(slots) {
+            let cached = match slot {
+                DigestQuerySlot::Direct(query_index) => match recorded.get(query_index) {
+                    Some(FileDigestResolution::Digest(digest))
+                        if identity.as_ref().is_some_and(|identity| {
+                            identity.len == digest.size
+                                && identity.still_describes().unwrap_or(false)
+                        }) =>
+                    {
+                        resolved_digests[query_index] = Some(digest.clone());
+                        Some(digest.clone())
+                    }
+                    _ => None,
+                },
+                DigestQuerySlot::AliasOf(query_index) => {
+                    resolved_digests[query_index].as_ref().and_then(|digest| {
+                        let identity = identity.as_ref()?;
+                        (identity.len == digest.size && identity.still_describes().unwrap_or(false))
+                            .then(|| digest.clone())
+                    })
                 }
-                FileDigestResolution::Digest(_)
-                | FileDigestResolution::EmbeddedTimestampMacro
-                | FileDigestResolution::Unresolved => None,
+                DigestQuerySlot::None => None,
             };
             let digest = if let Some(digest) = cached {
                 identities.push(identity);
@@ -301,6 +396,17 @@ impl DiscoveredInputs {
                     if let Some(file) = observed.cache_identity.clone()
                         && file.len == digest.size
                     {
+                        if let DigestQuerySlot::Direct(query_index) = slot
+                            && identity
+                                .as_ref()
+                                .and_then(ObjectDigestKey::from_identity)
+                                .is_some_and(|expected| {
+                                    ObjectDigestKey::from_identity(&file).as_ref()
+                                        == Some(&expected)
+                                })
+                        {
+                            resolved_digests[query_index] = Some(digest.clone());
+                        }
                         fresh.push(RecordedFileDigest {
                             file,
                             digest: digest.clone(),
@@ -698,7 +804,11 @@ impl RustcInvocation {
             .collect::<Vec<_>>();
         let native_only: BTreeSet<_> = paths
             .difference(&sources)
-            .filter(|path| native_directories.iter().any(|root| path.starts_with(root)))
+            .filter(|path| {
+                native_directories
+                    .iter()
+                    .any(|root| path.parent() == Some(root.as_path()))
+            })
             .cloned()
             .collect();
         if matches!(discovery, Discovery::Churn) {
@@ -728,16 +838,21 @@ pub(super) fn native_input_roots(
         .collect()
 }
 
-/// Add regular files beneath an admitted native search directory, enforcing
-/// the prediction input count and the caller's cumulative native byte budget.
-/// `counted` holds the files already charged to that budget, so overlapping
-/// walks charge each file once even when `paths` already names it.
+/// Add direct regular files (and symlinks to regular files within the
+/// directory tree) in an admitted native search directory, enforcing the
+/// prediction input count and the caller's cumulative native byte budget.
+///
+/// Neither `rustc` nor the linker searches subdirectories of `-L native=`, so
+/// subdirectories and directory symlinks are ignored. `counted` holds the
+/// physical file identities already charged to the byte budget, so versioned
+/// `.so` symlinks, hardlinks, and overlapping `-L native=` entries charge each
+/// physical file once while still recording every entry name in `paths`.
 pub(super) fn collect_native_directory(
     directory: &Path,
     admitted_roots: &[PathBuf],
     paths: &mut BTreeSet<PathBuf>,
     native_bytes: &mut u64,
-    counted: &mut BTreeSet<PathBuf>,
+    counted: &mut BTreeSet<NativeFileKey>,
     prefetched_metadata: &mut BTreeMap<PathBuf, std::fs::Metadata>,
 ) -> Result<NativeWalk, BypassReason> {
     let directory = normalize_components(directory);
@@ -760,110 +875,394 @@ pub(super) fn collect_native_directory(
             });
         }
     };
-    let mut pending = vec![(directory, vec![canonical_root.clone()])];
-    let mut directories = 0;
-    let mut walk = NativeWalk::default();
-    while let Some((directory, aliases)) = pending.pop() {
-        directories += 1;
-        if directories > MAX_PREDICTED_INPUTS {
-            return Err(BypassReason::UnsupportedSearchPath("native".into()));
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(NativeWalk::default());
         }
-        let entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(BypassReason::InputRead {
-                    path: directory,
-                    message: error.to_string(),
-                });
-            }
-        };
-        walk.directories.insert(directory.clone());
-        for entry in entries {
-            let entry = entry.map_err(|error| BypassReason::InputRead {
-                path: directory.clone(),
+        Err(error) => {
+            return Err(BypassReason::InputRead {
+                path: directory,
                 message: error.to_string(),
-            })?;
-            let path = entry.path();
-            let file_type = entry.file_type().map_err(|error| BypassReason::InputRead {
-                path: path.clone(),
-                message: error.to_string(),
-            })?;
-            if file_type.is_dir() {
-                if !is_linker_irrelevant_directory(&path) {
-                    pending.push((path, aliases.clone()));
-                }
-            } else if is_linker_irrelevant_file(&path) {
-                continue;
-            } else if file_type.is_file() || file_type.is_symlink() {
-                // Homebrew's versionless dylibs are symlinks. Hash their
-                // referents under the searched name. Directory aliases need
-                // the same treatment: canonicalizing their children would
-                // hide a retarget between two directories already in the tree.
-                if file_type.is_symlink() {
-                    let resolved =
-                        path.canonicalize()
-                            .map_err(|error| BypassReason::InputRead {
-                                path: path.clone(),
-                                message: error.to_string(),
-                            })?;
-                    if !resolved.starts_with(&canonical_root) {
-                        return Err(BypassReason::UnsupportedSearchPath("native".into()));
-                    }
-                    if resolved.is_dir() {
-                        // Keep the cycle check local to this walk's ancestry:
-                        // separate aliases may legitimately name the same tree.
-                        if aliases.contains(&resolved) || aliases.len() >= 64 {
-                            return Err(BypassReason::UnsupportedSearchPath("native".into()));
-                        }
-                        if !is_linker_irrelevant_directory(&path) {
-                            let mut aliases = aliases.clone();
-                            aliases.push(resolved);
-                            walk.aliases.insert(path.clone());
-                            pending.push((path, aliases));
-                        }
-                        continue;
-                    }
-                    if !resolved.is_file() {
-                        return Err(BypassReason::UnsupportedSearchPath("native".into()));
-                    }
-                }
-                let metadata =
-                    std::fs::metadata(&path).map_err(|error| BypassReason::InputRead {
+            });
+        }
+    };
+    let mut walk = NativeWalk::default();
+    walk.directories.insert(directory.clone());
+    for entry in entries {
+        let entry = entry.map_err(|error| BypassReason::InputRead {
+            path: directory.clone(),
+            message: error.to_string(),
+        })?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|error| BypassReason::InputRead {
+            path: path.clone(),
+            message: error.to_string(),
+        })?;
+        if file_type.is_dir() || is_linker_irrelevant_file(&path) {
+            continue;
+        }
+        if file_type.is_file() || file_type.is_symlink() {
+            // Homebrew and conda/pixi expose versionless/versioned shared
+            // libraries as symlinks. Hash their referents under each searched
+            // entry name so retargeting or removing a symlink invalidates the
+            // key, while ignoring directory symlinks (even those pointing
+            // outside the searched directory) since linkers never descend into
+            // subdirectories of `-L native=`.
+            let resolved_path = if file_type.is_symlink() {
+                let resolved = path
+                    .canonicalize()
+                    .map_err(|error| BypassReason::InputRead {
                         path: path.clone(),
                         message: error.to_string(),
                     })?;
-                let len = metadata.len();
-                // A directory named by several `-L native=` arguments, or nested
-                // under another one, is walked more than once; count each file
-                // against the budget only the first time it is seen.
-                paths.insert(path.clone());
-                prefetched_metadata.entry(path.clone()).or_insert(metadata);
-                if counted.insert(path) {
-                    *native_bytes = native_bytes
-                        .checked_add(len)
-                        .ok_or_else(|| BypassReason::UnsupportedSearchPath("native".into()))?;
+                if resolved.is_dir() {
+                    continue;
                 }
+                if !resolved.starts_with(&canonical_root) || !resolved.is_file() {
+                    return Err(BypassReason::UnsupportedSearchPath("native".into()));
+                }
+                record_symlink_chain(&path, &directory, &canonical_root, &mut walk)?;
+                Some(resolved)
             } else {
+                None
+            };
+            let metadata = std::fs::metadata(&path).map_err(|error| BypassReason::InputRead {
+                path: path.clone(),
+                message: error.to_string(),
+            })?;
+            let len = metadata.len();
+            if is_untrackable_native_library(&path, resolved_path.as_deref(), len)? {
                 return Err(BypassReason::UnsupportedSearchPath("native".into()));
             }
-            if paths.len() > MAX_PREDICTED_INPUTS || *native_bytes > MAX_NATIVE_INPUT_BYTES {
-                return Err(BypassReason::UnsupportedSearchPath("native".into()));
+            let key = native_file_key(&metadata, || {
+                resolved_path.unwrap_or_else(|| canonical_root.join(entry.file_name()))
+            });
+            paths.insert(path.clone());
+            prefetched_metadata.entry(path).or_insert(metadata);
+            if counted.insert(key) {
+                *native_bytes = native_bytes
+                    .checked_add(len)
+                    .ok_or_else(|| BypassReason::UnsupportedSearchPath("native".into()))?;
             }
+        } else {
+            return Err(BypassReason::UnsupportedSearchPath("native".into()));
+        }
+        if paths.len() > MAX_PREDICTED_INPUTS || *native_bytes > MAX_NATIVE_INPUT_BYTES {
+            return Err(BypassReason::UnsupportedSearchPath("native".into()));
         }
     }
     Ok(walk)
 }
 
-/// Directories that build scripts leave beside libraries but that a linker
-/// never reads. They often record the absolute output path (`prefix=` in
-/// pkg-config files, `binary-path:` in dSYM relocation YAML), so hashing them
-/// would make the key depend on the target directory.
-fn is_linker_irrelevant_directory(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
+const THIN_ARCHIVE_MAGIC: &[u8; 8] = b"!<thin>\n";
+const ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
+const MAX_LINKER_SCRIPT_BYTES: u64 = 64 * 1024;
+
+fn has_archive_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["a", "lib", "rlib"]
+                .iter()
+                .any(|ext| extension.eq_ignore_ascii_case(ext))
+        })
+}
+
+fn has_linker_script_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["so", "a"]
+                .iter()
+                .any(|ext| extension.eq_ignore_ascii_case(ext))
+        })
+}
+
+fn has_binary_object_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x7fELF")
+        || bytes.starts_with(ARCHIVE_MAGIC)
+        || bytes.starts_with(b"MZ")
+        || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
+        || bytes.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
+        || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+        || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+        || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+        || bytes.starts_with(&[0xbe, 0xba, 0xfe, 0xca])
+}
+
+/// Strip `/* ... */` block comments and `# ...` line comments from a GNU ld
+/// linker script while preserving quoted strings.
+fn strip_linker_script_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut in_quote = false;
+    while i < bytes.len() {
+        if in_quote {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            if ch == '"' {
+                in_quote = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_quote = true;
+            out.push('"');
+            i += 1;
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            out.push(' ');
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+        } else if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                out.push('\n');
+                i += 1;
+            }
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn contains_linker_keyword(text: &str, keyword: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find(keyword) {
+        let start = offset + pos;
+        let end = start + keyword.len();
+        let before_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let after_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+/// Refuse top-level files that pull in untracked files from subdirectories or
+/// outside the searched directory:
+/// - Thin archives (`!<thin>\n`), which reference external `.o` files.
+/// - GNU ld linker scripts (`.so` / `.a` text files) that use `SEARCH_DIR`,
+///   `INCLUDE`, or `INPUT`/`GROUP` with a path separator (`/` or `\`).
+///   Same-directory linker scripts like pixi/conda `INPUT(libncursesw.so.6)`
+///   remain cacheable because all referenced siblings live in the same `-L` dir.
+fn is_untrackable_native_library(
+    path: &Path,
+    resolved_path: Option<&Path>,
+    len: u64,
+) -> Result<bool, BypassReason> {
+    use std::io::Read;
+
+    let check_archive = len >= THIN_ARCHIVE_MAGIC.len() as u64
+        && (has_archive_extension(path) || resolved_path.is_some_and(has_archive_extension));
+    let check_script = len > 0
+        && (has_linker_script_extension(path)
+            || resolved_path.is_some_and(has_linker_script_extension));
+    if !check_archive && !check_script {
+        return Ok(false);
+    }
+
+    let mut file = std::fs::File::open(path).map_err(|error| BypassReason::InputRead {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })?;
+    let mut header = [0_u8; THIN_ARCHIVE_MAGIC.len()];
+    let mut read_len = 0;
+    while read_len < header.len() {
+        let n = file
+            .read(&mut header[read_len..])
+            .map_err(|error| BypassReason::InputRead {
+                path: path.to_path_buf(),
+                message: error.to_string(),
+            })?;
+        if n == 0 {
+            break;
+        }
+        read_len += n;
+    }
+    let prefix = &header[..read_len];
+    if check_archive && prefix == THIN_ARCHIVE_MAGIC {
+        return Ok(true);
+    }
+    if !check_script || prefix.is_empty() || has_binary_object_magic(prefix) {
+        return Ok(false);
+    }
+    // Fail closed on oversized non-binary `.so`/`.a` files so a large linker
+    // script cannot hide directives past the read cap.
+    if len > MAX_LINKER_SCRIPT_BYTES {
+        return Ok(true);
+    }
+
+    let mut bytes = Vec::with_capacity(len as usize);
+    bytes.extend_from_slice(prefix);
+    file.take(MAX_LINKER_SCRIPT_BYTES - read_len as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| BypassReason::InputRead {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })?;
+    // Fail closed on non-UTF-8 non-binary `.so`/`.a` files.
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(true);
     };
-    name == "pkgconfig" || name == "cmake" || name.ends_with(".dSYM")
+    let uncommented = strip_linker_script_comments(text);
+    if contains_linker_keyword(&uncommented, "SEARCH_DIR")
+        || contains_linker_keyword(&uncommented, "INCLUDE")
+    {
+        return Ok(true);
+    }
+    if (contains_linker_keyword(&uncommented, "INPUT")
+        || contains_linker_keyword(&uncommented, "GROUP"))
+        && uncommented.contains(['/', '\\'])
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Record every symlink and intermediate directory inside `canonical_root`
+/// traversed when resolving a native file symlink, so retargeting or replacing
+/// an intermediate component during compilation is caught by
+/// [`NativeWalk::verify_not_modified_since`] without watching unrelated parent
+/// directories outside `canonical_root` (e.g. `/tmp` for absolute symlinks).
+///
+/// Intermediate symlinks that are strict ancestor prefixes of `canonical_root`
+/// (such as macOS `/tmp -> /private/tmp` or a symlinked workspace parent) or
+/// the searched `directory` root itself are traversed without refusing caching;
+/// any other intermediate symlink living outside `canonical_root` is refused.
+fn record_symlink_chain(
+    path: &Path,
+    directory: &Path,
+    canonical_root: &Path,
+    walk: &mut NativeWalk,
+) -> Result<(), BypassReason> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+
+    enum OwnedComponent {
+        Prefix(OsString),
+        RootDir,
+        CurDir,
+        ParentDir,
+        Normal(OsString),
+    }
+
+    fn owned_components(path: &Path) -> Vec<OwnedComponent> {
+        path.components()
+            .map(|component| match component {
+                Component::Prefix(prefix) => {
+                    OwnedComponent::Prefix(prefix.as_os_str().to_os_string())
+                }
+                Component::RootDir => OwnedComponent::RootDir,
+                Component::CurDir => OwnedComponent::CurDir,
+                Component::ParentDir => OwnedComponent::ParentDir,
+                Component::Normal(name) => OwnedComponent::Normal(name.to_os_string()),
+            })
+            .collect()
+    }
+
+    let canonical_in_root = |candidate: &Path| -> Result<bool, BypassReason> {
+        let canonical = candidate
+            .canonicalize()
+            .map_err(|error| BypassReason::InputRead {
+                path: candidate.to_path_buf(),
+                message: error.to_string(),
+            })?;
+        Ok(canonical.starts_with(canonical_root))
+    };
+
+    let Some(file_name) = path.file_name() else {
+        return Ok(());
+    };
+    let mut cursor = path.parent().unwrap_or(Path::new("")).to_path_buf();
+    let mut pending = VecDeque::from([OwnedComponent::Normal(file_name.to_os_string())]);
+    let mut expansions = 0_usize;
+    while let Some(component) = pending.pop_front() {
+        match component {
+            OwnedComponent::Prefix(prefix) => cursor.push(prefix),
+            OwnedComponent::RootDir => cursor.push(std::path::MAIN_SEPARATOR_STR),
+            OwnedComponent::CurDir => {}
+            OwnedComponent::ParentDir => {
+                cursor = normalize_components(&cursor.join(".."));
+            }
+            OwnedComponent::Normal(name) => {
+                cursor.push(name);
+                let meta = std::fs::symlink_metadata(&cursor).map_err(|error| {
+                    BypassReason::InputRead {
+                        path: cursor.clone(),
+                        message: error.to_string(),
+                    }
+                })?;
+                if meta.file_type().is_symlink() {
+                    expansions += 1;
+                    if expansions > 64 {
+                        return Err(BypassReason::UnsupportedSearchPath("native".into()));
+                    }
+                    let parent = cursor.parent().filter(|p| !p.as_os_str().is_empty());
+                    if let Some(parent) = parent
+                        && canonical_in_root(parent)?
+                    {
+                        walk.directories.insert(parent.to_path_buf());
+                        walk.aliases.insert(cursor.clone());
+                    } else {
+                        let target_canonical =
+                            cursor
+                                .canonicalize()
+                                .map_err(|error| BypassReason::InputRead {
+                                    path: cursor.clone(),
+                                    message: error.to_string(),
+                                })?;
+                        let is_root_ancestor = cursor == directory
+                            || (canonical_root != target_canonical
+                                && canonical_root.starts_with(&target_canonical));
+                        if !is_root_ancestor {
+                            return Err(BypassReason::UnsupportedSearchPath("native".into()));
+                        }
+                    }
+                    let target =
+                        std::fs::read_link(&cursor).map_err(|error| BypassReason::InputRead {
+                            path: cursor.clone(),
+                            message: error.to_string(),
+                        })?;
+                    if target.is_absolute() {
+                        cursor = PathBuf::new();
+                    } else {
+                        cursor.pop();
+                    }
+                    for part in owned_components(&target).into_iter().rev() {
+                        pending.push_front(part);
+                    }
+                } else if !pending.is_empty() && meta.is_dir() && canonical_in_root(&cursor)? {
+                    walk.directories.insert(cursor.clone());
+                }
+            }
+        }
+    }
+    if let Some(parent) = cursor.parent()
+        && !parent.as_os_str().is_empty()
+        && canonical_in_root(parent)?
+    {
+        walk.directories.insert(parent.to_path_buf());
+    }
+    Ok(())
 }
 
 /// pkg-config and CMake metadata. Headers stay hashed: linker scripts can
@@ -1223,7 +1622,91 @@ mod tests {
 
         assert_eq!(
             paths.into_iter().collect::<Vec<_>>(),
-            vec![native.join("lib/libz.so.1"), native.join("libz.a")]
+            vec![native.join("libz.a")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_directory_ignores_subdirectories_and_directory_symlinks_outside_root() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let env_root = directory.path().join("env");
+        let native = env_root.join("lib");
+        let share_terminfo = env_root.join("share/terminfo/x");
+        let include = env_root.join("include");
+        let clang_include = native.join("clang/19/include");
+        std::fs::create_dir_all(&share_terminfo).unwrap();
+        std::fs::create_dir_all(&include).unwrap();
+        std::fs::create_dir_all(&clang_include).unwrap();
+        std::fs::write(share_terminfo.join("xterm"), b"terminfo").unwrap();
+        std::fs::write(include.join("omp.h"), b"// omp").unwrap();
+        std::fs::write(native.join("libudev.so.1"), b"elf").unwrap();
+        symlink("../share/terminfo", native.join("terminfo")).unwrap();
+        symlink("../../../../include/omp.h", clang_include.join("omp.h")).unwrap();
+        symlink(".", native.join("loop")).unwrap();
+
+        let roots = native_input_roots(directory.path(), &[]);
+        let mut paths = BTreeSet::new();
+        let mut native_bytes = 0;
+        let mut counted = BTreeSet::new();
+
+        collect_native_directory(
+            &native,
+            &roots,
+            &mut paths,
+            &mut native_bytes,
+            &mut counted,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            paths.into_iter().collect::<Vec<_>>(),
+            vec![native.join("libudev.so.1")]
+        );
+        assert_eq!(native_bytes, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_directory_deduplicates_versioned_symlinks_and_hardlinks_in_budget() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let native = directory.path().join("native");
+        std::fs::create_dir_all(&native).unwrap();
+        let real = native.join("libfoo.so.1.2");
+        std::fs::write(&real, b"0123456789").unwrap();
+        symlink("libfoo.so.1.2", native.join("libfoo.so.1")).unwrap();
+        symlink("libfoo.so.1", native.join("libfoo.so")).unwrap();
+        std::fs::hard_link(&real, native.join("libfoo_hard.so")).unwrap();
+
+        let roots = native_input_roots(directory.path(), &[]);
+        let mut paths = BTreeSet::new();
+        // Leave room for exactly one copy of the 10-byte library. Counting the
+        // symlink aliases or hardlink separately would exceed the 2 GiB cap.
+        let mut native_bytes = MAX_NATIVE_INPUT_BYTES - 10;
+        let mut counted = BTreeSet::new();
+
+        collect_native_directory(
+            &native,
+            &roots,
+            &mut paths,
+            &mut native_bytes,
+            &mut counted,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+
+        assert_eq!(native_bytes, MAX_NATIVE_INPUT_BYTES);
+        assert_eq!(
+            paths.into_iter().collect::<Vec<_>>(),
+            vec![
+                native.join("libfoo.so"),
+                native.join("libfoo.so.1"),
+                native.join("libfoo.so.1.2"),
+                native.join("libfoo_hard.so"),
+            ]
         );
     }
 
@@ -2152,20 +2635,23 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn native_directory_aliases_preserve_searched_names_on_prediction() {
+    fn native_subdirectories_and_directory_symlinks_do_not_affect_action_keys() {
         use std::os::unix::fs::symlink;
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let source = root.join("lib.rs");
-        let native = root.join("native");
-        for version in ["first", "second"] {
-            std::fs::create_dir_all(native.join(version)).unwrap();
-            std::fs::write(native.join(version).join("libwidget.a"), version).unwrap();
-            std::fs::write(native.join(version).join("widget.h"), version).unwrap();
-        }
+        let native = root.join("env/lib");
+        let share = root.join("env/share/terminfo");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::create_dir_all(&share).unwrap();
         std::fs::write(&source, "pub fn value() {}\n").unwrap();
-        let alias = native.join("current");
-        symlink("first", &alias).unwrap();
+        std::fs::write(native.join("libudev.so.1"), "v1").unwrap();
+        symlink("libudev.so.1", native.join("libudev.so")).unwrap();
+        std::fs::write(share.join("xterm"), "terminfo-v1").unwrap();
+        symlink("../share/terminfo", native.join("terminfo")).unwrap();
+        std::fs::create_dir_all(native.join("clang/19")).unwrap();
+        std::fs::write(native.join("clang/19/omp.h"), "header-v1").unwrap();
+
         let invocation = library_with_native_search(&source, &native);
         let mappings = vec![PathMapping::new(root, "workspace")];
         let dep_info = RustcDepInfo {
@@ -2187,7 +2673,8 @@ mod tests {
             original
                 .inputs
                 .iter()
-                .any(|input| input.path == alias.join("libwidget.a"))
+                .all(|input| !input.path.starts_with(native.join("terminfo"))
+                    && !input.path.starts_with(native.join("clang")))
         );
         let mut context = library_context(root, mappings.clone());
         original.clone().apply_to(&mut context).unwrap();
@@ -2195,109 +2682,37 @@ mod tests {
         let prediction = invocation.prediction(&context, &original).unwrap();
         context.inputs.clear();
 
-        let mut previous = initial.digest;
-        let mut retargeted = None;
-        for change in ["library", "header", "retarget", "remove", "return"] {
-            match change {
-                "library" => std::fs::write(native.join("first/libwidget.a"), "other").unwrap(),
-                "header" => std::fs::write(native.join("first/widget.h"), "other").unwrap(),
-                "retarget" => {
-                    // Both destinations already exist. Only the searched alias
-                    // changes; canonicalizing its inputs would miss this.
-                    std::fs::remove_file(&alias).unwrap();
-                    symlink("second", &alias).unwrap();
-                }
-                "remove" => std::fs::remove_file(&alias).unwrap(),
-                _ => symlink("second", &alias).unwrap(),
-            }
-            let predicted = prediction
-                .discover(root, &mappings, &mbx_cache_core::NoFileDigestCache)
-                .unwrap();
-            let mut predicted_context = context.clone();
-            predicted.apply_to(&mut predicted_context).unwrap();
-            let after = invocation.action(predicted_context).unwrap();
-            assert_ne!(after.digest, previous, "{change}");
-            let mut discovered_context = context.clone();
-            discover().apply_to(&mut discovered_context).unwrap();
-            assert_eq!(after, invocation.action(discovered_context).unwrap());
-            if change == "retarget" {
-                retargeted = Some(after.digest.clone());
-            } else if change == "return" {
-                assert_eq!(Some(after.digest.clone()), retargeted);
-            }
-            previous = after.digest;
-        }
+        // Editing files inside ignored subdirectories or directory symlinks
+        // pointing outside `lib/` leaves the action key unchanged.
+        std::fs::write(share.join("xterm"), "terminfo-v2").unwrap();
+        std::fs::write(native.join("clang/19/omp.h"), "header-v2").unwrap();
+        let predicted = prediction
+            .discover(root, &mappings, &mbx_cache_core::NoFileDigestCache)
+            .unwrap();
+        let mut predicted_context = context.clone();
+        predicted.apply_to(&mut predicted_context).unwrap();
+        assert_eq!(invocation.action(predicted_context).unwrap(), initial);
 
-        // Directory aliases cannot bring untracked files into the search tree.
-        let outside = root.join("outside");
-        std::fs::create_dir(&outside).unwrap();
-        std::fs::write(outside.join("libwidget.a"), "outside").unwrap();
-        std::fs::remove_file(&alias).unwrap();
-        symlink(&outside, &alias).unwrap();
-        assert!(
-            prediction
-                .discover(root, &mappings, &mbx_cache_core::NoFileDigestCache)
-                .is_err()
-        );
+        // Retargeting a versioned file symlink invalidates the action key even
+        // though the physical file bytes were deduplicated during scanning.
+        std::fs::write(native.join("libudev.so.2"), "v2").unwrap();
+        std::fs::remove_file(native.join("libudev.so")).unwrap();
+        symlink("libudev.so.2", native.join("libudev.so")).unwrap();
+        let predicted = prediction
+            .discover(root, &mappings, &mbx_cache_core::NoFileDigestCache)
+            .unwrap();
+        let mut predicted_context = context.clone();
+        predicted.apply_to(&mut predicted_context).unwrap();
+        let retargeted = invocation.action(predicted_context).unwrap();
+        assert_ne!(retargeted.digest, initial.digest);
+        let mut discovered_context = context;
+        discover().apply_to(&mut discovered_context).unwrap();
+        assert_eq!(retargeted, invocation.action(discovered_context).unwrap());
     }
 
     #[cfg(unix)]
     #[test]
-    fn native_directory_alias_retarget_during_compilation_is_not_published() {
-        use std::os::unix::fs::symlink;
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        let source = root.join("lib.rs");
-        let native = root.join("native");
-        std::fs::write(&source, "pub fn value() {}\n").unwrap();
-        for version in ["first", "second"] {
-            std::fs::create_dir_all(native.join(version)).unwrap();
-            std::fs::write(native.join(version).join("libwidget.a"), version).unwrap();
-        }
-        for path in [
-            &source,
-            &native.join("first/libwidget.a"),
-            &native.join("second/libwidget.a"),
-        ] {
-            std::fs::File::options()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_times(std::fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
-                .unwrap();
-        }
-        let alias = native.join("current");
-        symlink("first", &alias).unwrap();
-        let started_at = std::fs::symlink_metadata(&alias)
-            .unwrap()
-            .modified()
-            .unwrap();
-        std::fs::remove_file(&alias).unwrap();
-        symlink("second", &alias).unwrap();
-        let invocation = library_with_native_search(&source, &native);
-        let discovered = invocation
-            .discover_inputs_with_mappings(
-                &RustcDepInfo {
-                    files: vec![source],
-                    environment: BTreeMap::new(),
-                },
-                root,
-                &[PathMapping::new(root, "workspace")],
-                &mbx_cache_core::NoFileDigestCache,
-            )
-            .unwrap();
-        assert_eq!(
-            discovered.verify_not_modified_since(started_at),
-            Err(BypassReason::InputModifiedDuringCompilation(alias))
-        );
-        discovered
-            .verify_not_modified_since(SystemTime::now() + std::time::Duration::from_secs(1))
-            .unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn native_directory_alias_replaced_or_removed_during_compilation_is_not_published() {
+    fn native_directory_entry_replaced_or_removed_during_compilation_is_not_published() {
         use std::os::unix::fs::symlink;
         for change in ["replace", "remove"] {
             let directory = tempfile::tempdir().unwrap();
@@ -2305,16 +2720,15 @@ mod tests {
             let source = root.join("lib.rs");
             let native = root.join("native");
             std::fs::write(&source, "pub fn value() {}\n").unwrap();
-            for version in ["first", "second"] {
-                std::fs::create_dir_all(native.join(version)).unwrap();
-                std::fs::write(native.join(version).join("libwidget.a"), version).unwrap();
-            }
-            let alias = native.join("current");
-            symlink("first", &alias).unwrap();
+            std::fs::create_dir_all(&native).unwrap();
+            std::fs::write(native.join("libwidget.so.1"), "first").unwrap();
+            std::fs::write(native.join("libwidget.so.2"), "second").unwrap();
+            let alias = native.join("libwidget.so");
+            symlink("libwidget.so.1", &alias).unwrap();
             // Made before the compilation starts, so renaming it over the
             // alias leaves no timestamp on the link that postdates the start.
             let older = root.join("older");
-            symlink("second", &older).unwrap();
+            symlink("libwidget.so.2", &older).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(50));
             let started_at = SystemTime::now();
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -2380,7 +2794,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn native_directory_alias_cycles_are_refused() {
+    fn native_directory_alias_cycles_in_subdirectories_are_ignored() {
         use std::os::unix::fs::symlink;
         let directory = tempfile::tempdir().unwrap();
         let native = directory.path().join("native");
@@ -2389,17 +2803,20 @@ mod tests {
         }
         symlink("../second", native.join("first/next")).unwrap();
         symlink("../first", native.join("second/next")).unwrap();
-        assert_eq!(
-            collect_native_directory(
-                &native,
-                &native_input_roots(directory.path(), &[]),
-                &mut BTreeSet::new(),
-                &mut 0,
-                &mut BTreeSet::new(),
-                &mut BTreeMap::new(),
-            ),
-            Err(BypassReason::UnsupportedSearchPath("native".into())),
-        );
+        let mut paths = BTreeSet::new();
+        let mut native_bytes = 0;
+        let mut counted = BTreeSet::new();
+        collect_native_directory(
+            &native,
+            &native_input_roots(directory.path(), &[]),
+            &mut paths,
+            &mut native_bytes,
+            &mut counted,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(paths.is_empty());
+        assert_eq!(native_bytes, 0);
     }
 
     #[cfg(unix)]
@@ -2482,7 +2899,341 @@ mod tests {
         assert!(
             prediction
                 .discover(&workspace, &mappings, &mbx_cache_core::NoFileDigestCache)
-                .is_err()
+                .is_ok()
         );
+    }
+
+    #[test]
+    fn native_thin_archives_are_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let native = directory.path().join("native");
+        std::fs::create_dir_all(native.join("objects")).unwrap();
+        std::fs::write(native.join("objects/foo.o"), b"obj").unwrap();
+        std::fs::write(native.join("libfoo.a"), b"!<thin>\nobjects/foo.o\n").unwrap();
+        let roots = native_input_roots(directory.path(), &[]);
+        assert_eq!(
+            collect_native_directory(
+                &native,
+                &roots,
+                &mut BTreeSet::new(),
+                &mut 0,
+                &mut BTreeSet::new(),
+                &mut BTreeMap::new(),
+            ),
+            Err(BypassReason::UnsupportedSearchPath("native".into())),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_file_symlink_through_intermediate_directory_catches_retarget() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let source = root.join("lib.rs");
+        let native = root.join("native");
+        let versions = native.join("versions");
+        std::fs::write(&source, "pub fn value() {}\n").unwrap();
+        for version in ["v1", "v2"] {
+            std::fs::create_dir_all(versions.join(version)).unwrap();
+            let archive = versions.join(version).join("libwidget.a");
+            std::fs::write(&archive, version).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&archive)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+                .unwrap();
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .unwrap();
+        let current = versions.join("current");
+        symlink("v1", &current).unwrap();
+        symlink("versions/current/libwidget.a", native.join("libwidget.a")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let started_at = SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Retargeting the intermediate symlink updates `versions` and `current`
+        // without touching `native`'s mtime or `v2/libwidget.a`'s old mtime.
+        std::fs::remove_file(&current).unwrap();
+        symlink("v2", &current).unwrap();
+        let discovered = library_with_native_search(&source, &native)
+            .discover_inputs_with_mappings(
+                &RustcDepInfo {
+                    files: vec![source],
+                    environment: BTreeMap::new(),
+                },
+                root,
+                &[PathMapping::new(root, "workspace")],
+                &mbx_cache_core::NoFileDigestCache,
+            )
+            .unwrap();
+        assert!(matches!(
+            discovered.verify_not_modified_since(started_at),
+            Err(BypassReason::InputModifiedDuringCompilation(path))
+                if path == current || path == versions
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_deduplicates_versioned_symlinks_before_digest_cache_resolve() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Mutex;
+
+        struct CountingDigestCache {
+            resolved_paths: Mutex<Vec<PathBuf>>,
+        }
+
+        impl FileDigestCache for CountingDigestCache {
+            fn find(
+                &self,
+                _scope: FileDigestScope,
+                files: &[FileIdentity],
+            ) -> Vec<Option<CacheDigest>> {
+                vec![None; files.len()]
+            }
+
+            fn resolve(
+                &self,
+                _scope: FileDigestScope,
+                files: &[FileIdentity],
+            ) -> Vec<FileDigestResolution> {
+                self.resolved_paths
+                    .lock()
+                    .unwrap()
+                    .extend(files.iter().map(|file| file.path.clone()));
+                files
+                    .iter()
+                    .map(|file| {
+                        FileDigestResolution::Digest(CacheDigest::blake3_file(&file.path).unwrap())
+                    })
+                    .collect()
+            }
+
+            fn record(&self, _scope: FileDigestScope, _digests: Vec<RecordedFileDigest>) {}
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let native = directory.path().join("native");
+        std::fs::create_dir_all(&native).unwrap();
+        let real = native.join("libfoo.so.1.2");
+        std::fs::write(&real, b"shared-object-bytes").unwrap();
+        let link1 = native.join("libfoo.so.1");
+        let link0 = native.join("libfoo.so");
+        symlink("libfoo.so.1.2", &link1).unwrap();
+        symlink("libfoo.so.1", &link0).unwrap();
+
+        let cache = CountingDigestCache {
+            resolved_paths: Mutex::new(Vec::new()),
+        };
+        let discovered = DiscoveredInputs::from_paths(
+            directory.path(),
+            BTreeSet::from([link0.clone(), link1.clone(), real.clone()]),
+            BTreeMap::new(),
+            &cache,
+        )
+        .unwrap();
+
+        assert_eq!(cache.resolved_paths.lock().unwrap().len(), 1);
+        assert_eq!(discovered.inputs.len(), 3);
+        let expected = CacheDigest::blake3(b"shared-object-bytes");
+        for input in &discovered.inputs {
+            assert_eq!(input.digest, expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_absolute_symlink_does_not_watch_directories_outside_search_root() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let source = root.join("lib.rs");
+        let native = root.join("native");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::write(&source, "pub fn value() {}\n").unwrap();
+        let target = native.join("libfoo.so.1");
+        std::fs::write(&target, b"elf").unwrap();
+        let canonical_target = target.canonicalize().unwrap();
+        symlink(&canonical_target, native.join("libfoo.so")).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let started_at = SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Mutating a sibling file in `root` (outside `native/`) changes
+        // `root`'s mtime, which must not fail `verify_not_modified_since`.
+        std::fs::write(root.join("unrelated.txt"), b"churn").unwrap();
+
+        let discovered = library_with_native_search(&source, &native)
+            .discover_inputs_with_mappings(
+                &RustcDepInfo {
+                    files: vec![source],
+                    environment: BTreeMap::new(),
+                },
+                root,
+                &[PathMapping::new(root, "workspace")],
+                &mbx_cache_core::NoFileDigestCache,
+            )
+            .unwrap();
+        discovered.verify_not_modified_since(started_at).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_file_symlink_hopping_through_external_symlink_is_refused() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let native = root.join("native");
+        let v1 = native.join("versions/v1");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::write(v1.join("libfoo.a"), b"!<arch>\n").unwrap();
+        // External symlink outside `native/` that points back into `native/`.
+        let external_link = root.join("current");
+        symlink(&v1, &external_link).unwrap();
+        symlink(external_link.join("libfoo.a"), native.join("libfoo.a")).unwrap();
+
+        let roots = native_input_roots(root, &[]);
+        assert_eq!(
+            collect_native_directory(
+                &native,
+                &roots,
+                &mut BTreeSet::new(),
+                &mut 0,
+                &mut BTreeSet::new(),
+                &mut BTreeMap::new(),
+            ),
+            Err(BypassReason::UnsupportedSearchPath("native".into())),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_absolute_symlink_through_symlinked_ancestor_succeeds() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let real_parent = root.join("real_parent");
+        let real_native = real_parent.join("native");
+        std::fs::create_dir_all(&real_native).unwrap();
+        std::fs::write(real_native.join("libfoo.so.1"), b"\x7fELF").unwrap();
+        // Symlinked ancestor directory (like macOS `/tmp -> /private/tmp`).
+        let link_parent = root.join("link_parent");
+        symlink(&real_parent, &link_parent).unwrap();
+        let linked_native = link_parent.join("native");
+        symlink(
+            linked_native.join("libfoo.so.1"),
+            linked_native.join("libfoo.so"),
+        )
+        .unwrap();
+
+        let roots = native_input_roots(root, &[]);
+        let mut paths = BTreeSet::new();
+        let mut native_bytes = 0;
+        let mut counted = BTreeSet::new();
+        collect_native_directory(
+            &linked_native,
+            &roots,
+            &mut paths,
+            &mut native_bytes,
+            &mut counted,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(native_bytes, 4);
+    }
+
+    #[test]
+    fn native_linker_scripts_allow_same_dir_and_refuse_other_dirs() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let roots = native_input_roots(root, &[]);
+
+        // Pixi/conda-style same-directory linker script is cacheable.
+        let same_dir = root.join("same_dir");
+        std::fs::create_dir_all(&same_dir).unwrap();
+        std::fs::write(same_dir.join("libncursesw.so.6"), b"\x7fELF").unwrap();
+        std::fs::write(
+            same_dir.join("libncursesw.so"),
+            b"/* GNU ld script: https://example.invalid/doc */\nINPUT(libncursesw.so.6 -ltinfo)\n",
+        )
+        .unwrap();
+        let mut paths = BTreeSet::new();
+        collect_native_directory(
+            &same_dir,
+            &roots,
+            &mut paths,
+            &mut 0,
+            &mut BTreeSet::new(),
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(paths.len(), 2);
+
+        // Linker scripts referencing subdirectories or external paths bypass,
+        // including after `# /*` line comments, and oversized or non-UTF-8
+        // non-binary `.so` files fail closed.
+        let large_script = format!("{}INPUT(sub/libfoo.so.1)\n", " ".repeat(70 * 1024));
+        for (name, bytes) in [
+            ("subdir_input", b"INPUT(sub/libfoo.so.1)\n".as_slice()),
+            (
+                "abs_group",
+                b"GROUP ( /lib/x86_64-linux-gnu/libc.so.6 )\n".as_slice(),
+            ),
+            (
+                "search_dir",
+                b"SEARCH_DIR(sub)\nINPUT(libfoo.so.1)\n".as_slice(),
+            ),
+            ("include_dir", b"INCLUDE extra.ld\n".as_slice()),
+            (
+                "hash_comment_with_block_open",
+                b"# /* not a block comment\nINPUT(sub/libfoo.so.1)\n".as_slice(),
+            ),
+            ("oversized_non_binary", large_script.as_bytes()),
+            (
+                "non_utf8_non_binary",
+                b"\xff\xfeINPUT(sub/libfoo.so)\n".as_slice(),
+            ),
+        ] {
+            let native = root.join(name);
+            std::fs::create_dir_all(&native).unwrap();
+            std::fs::write(native.join("libfoo.so"), bytes).unwrap();
+            assert_eq!(
+                collect_native_directory(
+                    &native,
+                    &roots,
+                    &mut BTreeSet::new(),
+                    &mut 0,
+                    &mut BTreeSet::new(),
+                    &mut BTreeMap::new(),
+                ),
+                Err(BypassReason::UnsupportedSearchPath("native".into())),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn object_digest_key_rejects_zero_inode() {
+        let identity = FileIdentity {
+            path: PathBuf::from("/tmp/libfoo.so"),
+            len: 42,
+            modified: SystemTime::UNIX_EPOCH,
+            changed: Some((1, 2)),
+            object: Some(mbx_cache_core::FileObjectIdentity {
+                device_major: 1,
+                device_minor: 2,
+                mount_id: 3,
+                inode: 0,
+            }),
+        };
+        assert_eq!(ObjectDigestKey::from_identity(&identity), None);
     }
 }
