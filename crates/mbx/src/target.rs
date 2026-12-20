@@ -760,7 +760,8 @@ pub fn can_remove_existing(
     config.target.views
         && !requested
         && target_dir == workspace_root.join("target")
-        && std::fs::symlink_metadata(target_dir).is_ok_and(|metadata| is_real_dir(&metadata))
+        && std::fs::symlink_metadata(target_dir)
+            .is_ok_and(|metadata| is_real_dir(target_dir, &metadata))
 }
 
 /// Replace a confirmed existing target directory without risking its outputs.
@@ -787,7 +788,9 @@ fn migrate_existing_with(
     requested: bool,
     place_target: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<MigrationOutcome> {
-    if !std::fs::symlink_metadata(target_dir).is_ok_and(|metadata| is_real_dir(&metadata)) {
+    if !std::fs::symlink_metadata(target_dir)
+        .is_ok_and(|metadata| is_real_dir(target_dir, &metadata))
+    {
         eyre::bail!(
             "{} is no longer a real target directory, so it was not migrated",
             target_dir.display()
@@ -888,7 +891,9 @@ fn adopt_existing_with(
     place_target: impl FnOnce() -> Option<PathBuf>,
     _lease: &ViewLease,
 ) -> Result<AdoptionOutcome> {
-    if !std::fs::symlink_metadata(target_dir).is_ok_and(|metadata| is_real_dir(&metadata)) {
+    if !std::fs::symlink_metadata(target_dir)
+        .is_ok_and(|metadata| is_real_dir(target_dir, &metadata))
+    {
         eyre::bail!(
             "{} is no longer a real target directory, so it was not adopted",
             target_dir.display()
@@ -1006,7 +1011,7 @@ fn move_into_view(target_dir: &Path, managed: &Path) -> Result<()> {
 fn restore_backup(target_dir: &Path, managed: &Path, backup: &Path) -> Result<()> {
     match std::fs::symlink_metadata(target_dir) {
         Ok(metadata)
-            if is_directory_link(&metadata)
+            if is_directory_link(target_dir, &metadata)
                 && std::fs::read_link(target_dir)
                     .is_ok_and(|link| same_link_target(&link, managed)) =>
         {
@@ -1631,19 +1636,23 @@ fn remove_link(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Whether `metadata` describes a symlink (or, on Windows, a reparse point
-/// such as an NTFS junction). Callers still confirm the link target with
-/// `std::fs::read_link`, which fails for unrelated reparse points.
-pub(crate) fn is_directory_link(metadata: &std::fs::Metadata) -> bool {
+/// Whether `metadata` describes a symlink (or, on Windows, a directory
+/// junction). On Windows, unrelated reparse points such as cloud-files
+/// placeholders also carry `FILE_ATTRIBUTE_REPARSE_POINT`, so we confirm with
+/// `std::fs::read_link(path)`, which succeeds only for symlinks and mount
+/// points (`IO_REPARSE_TAG_SYMLINK` / `IO_REPARSE_TAG_MOUNT_POINT`).
+pub(crate) fn is_directory_link(path: &Path, metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
         metadata.file_type().is_symlink()
-            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                && std::fs::read_link(path).is_ok())
     }
     #[cfg(not(windows))]
     {
+        let _ = path;
         metadata.file_type().is_symlink()
     }
 }
@@ -1653,9 +1662,10 @@ pub(crate) fn is_directory_link(metadata: &std::fs::Metadata) -> bool {
 ///
 /// On Windows, `symlink_metadata(junction).is_dir()` is `true` while
 /// `is_symlink()` is `false`, so callers checking for an ordinary directory
-/// must exclude directory links.
-pub(crate) fn is_real_dir(metadata: &std::fs::Metadata) -> bool {
-    metadata.is_dir() && !is_directory_link(metadata)
+/// must exclude directory links while leaving unrelated reparse-point
+/// directories (such as cloud-files placeholders) intact.
+pub(crate) fn is_real_dir(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    metadata.is_dir() && !is_directory_link(path, metadata)
 }
 
 /// Whether two link target paths refer to the same location.
@@ -1762,25 +1772,17 @@ fn junction_on_privilege_error(
 ///
 /// Unlike `std::fs::rename` (which sets `ReplaceIfExists = TRUE` on Windows
 /// and can overwrite an existing junction), `MoveFileW` fails with
-/// `ERROR_ALREADY_EXISTS` if `to` already exists.
+/// `ERROR_ALREADY_EXISTS` if `to` already exists. Both paths are resolved to
+/// verbatim (`\\?\`) wide strings so moves past `MAX_PATH` (260 chars) succeed.
 #[cfg(windows)]
 fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Storage::FileSystem::MoveFileW;
 
     let encode = |path: &Path| -> std::io::Result<Vec<u16>> {
-        let mut wide = Vec::new();
-        for unit in path.as_os_str().encode_wide() {
-            if unit == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "path contains an interior NUL",
-                ));
-            }
-            wide.push(unit);
-        }
-        wide.push(0);
-        Ok(wide)
+        let abs = std::path::absolute(path)?;
+        let raw_utf16: Vec<u16> = abs.as_os_str().encode_wide().collect();
+        windows_verbatim_wide_nul(&raw_utf16)
     };
     let from_wide = encode(from)?;
     let to_wide = encode(to)?;
@@ -1791,8 +1793,65 @@ fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Format an absolute Windows UTF-16 path as a NUL-terminated verbatim
+/// (`\\?\` or `\\?\UNC\`) path for direct Win32 API calls like `MoveFileW`.
+#[cfg(any(windows, test))]
+fn windows_verbatim_wide_nul(raw_utf16: &[u16]) -> std::io::Result<Vec<u16>> {
+    const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const VERBATIM_UNC: [u16; 8] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+
+    if raw_utf16.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains an interior NUL",
+        ));
+    }
+    let normalized: Vec<u16> = raw_utf16
+        .iter()
+        .map(|&unit| {
+            if unit == b'/' as u16 {
+                b'\\' as u16
+            } else {
+                unit
+            }
+        })
+        .collect();
+    let mut wide = if starts_with_ascii_ignore_case(&normalized, br"\\?\")
+        || starts_with_ascii_ignore_case(&normalized, br"\\.\")
+    {
+        normalized
+    } else if starts_with_ascii_ignore_case(&normalized, br"\??\UNC\") {
+        let mut out = VERBATIM_UNC.to_vec();
+        out.extend_from_slice(&normalized[8..]);
+        out
+    } else if starts_with_ascii_ignore_case(&normalized, br"\??\") {
+        let mut out = VERBATIM_PREFIX.to_vec();
+        out.extend_from_slice(&normalized[4..]);
+        out
+    } else if starts_with_ascii_ignore_case(&normalized, br"\\") {
+        let mut out = VERBATIM_UNC.to_vec();
+        out.extend_from_slice(&normalized[2..]);
+        out
+    } else {
+        let mut out = VERBATIM_PREFIX.to_vec();
+        out.extend_from_slice(&normalized);
+        out
+    };
+    wide.push(0);
+    Ok(wide)
+}
+
 #[cfg(windows)]
-fn create_junction(target: &Path, link: &Path) -> std::io::Result<()> {
+pub(crate) fn create_junction(target: &Path, link: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::os::windows::io::AsRawHandle as _;

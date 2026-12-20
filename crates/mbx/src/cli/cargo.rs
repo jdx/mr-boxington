@@ -292,7 +292,7 @@ fn cargo_with_settings_bypass_log_and_roots(
         require_local_build_dir(build_dir)?;
     }
     if std::fs::symlink_metadata(&roots.target_dir)
-        .is_ok_and(|metadata| crate::target::is_real_dir(&metadata))
+        .is_ok_and(|metadata| crate::target::is_real_dir(&roots.target_dir, &metadata))
     {
         crate::storage::require_local(
             &roots.target_dir,
@@ -1482,7 +1482,7 @@ pub(super) fn adoption_failure(error: &eyre::Report, roots: &Roots) -> AdoptionF
     if error.downcast_ref::<target::StrandedAdoption>().is_some() {
         AdoptionFailure::Stranded
     } else if std::fs::symlink_metadata(&roots.target_dir)
-        .is_ok_and(|metadata| crate::target::is_real_dir(&metadata))
+        .is_ok_and(|metadata| crate::target::is_real_dir(&roots.target_dir, &metadata))
     {
         AdoptionFailure::LeftInPlace
     } else {

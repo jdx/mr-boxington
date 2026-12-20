@@ -42,6 +42,21 @@ fn a_search_includes_its_own_root_and_ignores_links() {
     assert_eq!(find_checkouts(&root).unwrap(), vec![root.clone()]);
 }
 
+#[cfg(windows)]
+#[test]
+fn a_search_ignores_junction_targets_and_junction_subdirectories() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = checkout(directory.path(), "project", true);
+    let managed_view = directory.path().join("managed-view");
+    checkout(&managed_view, "nested-inside-view", true);
+    let linked = checkout(&root, "linked", false);
+    crate::target::create_junction(&managed_view, &linked.join("target")).unwrap();
+    let elsewhere = checkout(directory.path(), "elsewhere", true);
+    crate::target::create_junction(&elsewhere, &root.join("junction-dir")).unwrap();
+
+    assert_eq!(find_checkouts(&root).unwrap(), vec![root]);
+}
+
 #[test]
 fn a_search_of_a_missing_directory_is_an_error() {
     let directory = tempfile::tempdir().unwrap();

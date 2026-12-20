@@ -135,6 +135,40 @@ fn windows_link_target_comparison_normalizes_verbatim_and_case() {
 }
 
 #[test]
+fn windows_verbatim_wide_nul_prefixes_drive_unc_and_rejects_nul() {
+    let encode = |value: &str| value.encode_utf16().collect::<Vec<u16>>();
+    let encode_nul = |value: &str| {
+        value
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let long_path = format!(r"C:\{}\target", "a".repeat(300));
+    let long_expected = format!(r"\\?\{long_path}");
+    for (input, expected) in [
+        (r"C:\views\target", r"\\?\C:\views\target"),
+        (r"C:/views/target", r"\\?\C:\views\target"),
+        (r"\\?\C:\views\target", r"\\?\C:\views\target"),
+        (r"\??\C:\views\target", r"\\?\C:\views\target"),
+        (r"\\server\share\target", r"\\?\UNC\server\share\target"),
+        (
+            r"\??\unc\server\share\target",
+            r"\\?\UNC\server\share\target",
+        ),
+        (long_path.as_str(), long_expected.as_str()),
+    ] {
+        assert_eq!(
+            windows_verbatim_wide_nul(&encode(input)).unwrap(),
+            encode_nul(expected),
+            "verbatim encoding for {input}"
+        );
+    }
+    let with_nul = vec![b'C' as u16, b':' as u16, 0, b'a' as u16];
+    let error = windows_verbatim_wide_nul(&with_nul).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
 fn junction_reparse_buffer_encodes_layout_and_rejects_oversized_paths() {
     const MOUNT_POINT_TAG: u32 = 0xA000_0003;
     const MAX_REPARSE_BYTES: usize = 16 * 1024;
@@ -238,8 +272,8 @@ fn existing_junction_to_empty_view_is_not_treated_as_real_directory() {
     create_junction(&managed, &target).unwrap();
 
     let metadata = std::fs::symlink_metadata(&target).unwrap();
-    assert!(is_directory_link(&metadata));
-    assert!(!is_real_dir(&metadata));
+    assert!(is_directory_link(&target, &metadata));
+    assert!(!is_real_dir(&target, &metadata));
     assert!(!can_remove_existing(&config, &workspace, &target, false));
 
     assert!(adopt_existing(&config, &workspace, &target, false).is_err());
