@@ -2033,9 +2033,23 @@ fn compiler_on_path(name: &str) -> Result<OsString> {
 fn pinned_path_shim(name: &str) -> Option<PathBuf> {
     let pins = std::env::var(PATH_SHIMS_ENV).ok()?;
     let pins: BTreeMap<String, PathBuf> = serde_json::from_str(&pins).ok()?;
-    let compiler = pins.get(name)?;
+    let compiler = lookup_pinned_path_shim(&pins, name)?;
     pin_names_a_compiler(compiler, std::env::current_exe().ok().as_deref())
         .then(|| compiler.clone())
+}
+
+fn lookup_pinned_path_shim<'a>(
+    pins: &'a BTreeMap<String, PathBuf>,
+    name: &str,
+) -> Option<&'a PathBuf> {
+    pins.get(name).or_else(|| {
+        let stem_len = name.len().checked_sub(4)?;
+        if name.is_char_boundary(stem_len) && name[stem_len..].eq_ignore_ascii_case(".exe") {
+            pins.get(&name[..stem_len])
+        } else {
+            None
+        }
+    })
 }
 
 /// Whether a recorded pin names something other than a shim.

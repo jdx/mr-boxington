@@ -2,7 +2,7 @@
 use super::shims::remove_stranded_binary_shims;
 #[cfg(unix)]
 use super::shims::{ShimLease, first_in_path};
-use super::shims::{binary_identity, installation_identity};
+use super::shims::{binary_identity, installation_identity, targeted_shim_name};
 use super::shims::{is_shim_directory, mark_shim_directory};
 use super::*;
 use crate::config::{SummaryStyle, SweepTriggers};
@@ -2353,23 +2353,30 @@ fn a_cross_compiler_is_pinned_under_its_pre_rename_name_too() {
 /// variable can carry has to stay clear of both suffixes.
 #[test]
 fn no_shim_name_can_be_read_as_a_cross_compiler_prefix() {
-    let targeted = |variable: &str, language: CcLanguage| {
-        format!(
-            "{}-{}",
-            language.shim_stem(),
-            variable.to_ascii_lowercase().replace(['.', '/'], "_")
-        )
-    };
-    let names = [
-        CC_SHIM_STEM.to_string(),
-        CXX_SHIM_STEM.to_string(),
-        targeted("TARGET_CC", CcLanguage::C),
-        targeted("TARGET_CXX", CcLanguage::Cxx),
-        targeted("CC_aarch64-unknown-linux-musl", CcLanguage::C),
-        targeted("CXX_aarch64-unknown-linux-musl", CcLanguage::Cxx),
-    ]
-    .into_iter()
-    .chain(PATH_SHIM_NAMES.iter().map(|(name, _)| (*name).to_string()));
+    let compilers = [
+        Path::new("/usr/bin/gcc"),
+        Path::new("/usr/bin/cc"),
+        Path::new("/usr/bin/clang"),
+        Path::new("/usr/bin/clang-cl"),
+        Path::new("/usr/bin/zig-cc"),
+        Path::new("/msvc/cl.exe"),
+    ];
+    let variables = [
+        ("TARGET_CC", CcLanguage::C),
+        ("TARGET_CXX", CcLanguage::Cxx),
+        ("CC_aarch64-unknown-linux-musl", CcLanguage::C),
+        ("CXX_aarch64-unknown-linux-musl", CcLanguage::Cxx),
+        ("CC_x86_64_pc_windows_msvc", CcLanguage::C),
+        ("CXX_x86_64_pc_windows_msvc", CcLanguage::Cxx),
+    ];
+    let names = [CC_SHIM_STEM.to_string(), CXX_SHIM_STEM.to_string()]
+        .into_iter()
+        .chain(variables.into_iter().flat_map(|(variable, language)| {
+            compilers
+                .into_iter()
+                .map(move |compiler| targeted_shim_name(language, variable, compiler))
+        }))
+        .chain(PATH_SHIM_NAMES.iter().map(|(name, _)| (*name).to_string()));
     for name in names {
         // The absolute form is what a build script reads, and it is the whole
         // path that the suffix is stripped from.
@@ -2381,6 +2388,123 @@ fn no_shim_name_can_be_read_as_a_cross_compiler_prefix() {
             );
         }
     }
+}
+
+#[test]
+fn targeted_shim_name_preserves_cc_rs_fallback_compiler_hints() {
+    let cases = [
+        (
+            CcLanguage::C,
+            "CC_x86_64_pc_windows_msvc",
+            "clang-cl",
+            "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc",
+        ),
+        (
+            CcLanguage::C,
+            "CC_x86_64_pc_windows_msvc",
+            "/usr/bin/clang-cl",
+            "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc",
+        ),
+        (
+            CcLanguage::C,
+            "CC_x86_64_pc_windows_msvc",
+            "/opt/llvm/bin/clang-cl-18",
+            "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc",
+        ),
+        (
+            CcLanguage::C,
+            "CC_x86_64_pc_windows_msvc",
+            "/opt/llvm/bin/clang-cl.exe",
+            "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc",
+        ),
+        (
+            CcLanguage::Cxx,
+            "CXX_x86_64_pc_windows_msvc",
+            "CLANG-CL.EXE",
+            "mbx-cxx-clang-cl-cxx_x86_64_pc_windows_msvc",
+        ),
+        (
+            CcLanguage::C,
+            "TARGET_CC",
+            "/usr/bin/clang-cl",
+            "mbx-c-clang-cl-target_cc",
+        ),
+        (
+            CcLanguage::C,
+            "CC_aarch64_unknown_linux_gnu",
+            "/usr/bin/clang-19",
+            "mbx-c-clang-cc_aarch64_unknown_linux_gnu",
+        ),
+        (
+            CcLanguage::Cxx,
+            "CXX_aarch64_unknown_linux_gnu",
+            "/usr/bin/clang++",
+            "mbx-cxx-clang-cxx_aarch64_unknown_linux_gnu",
+        ),
+        (
+            CcLanguage::C,
+            "CC_x86_64_unknown_linux_gnu",
+            "/usr/bin/zig-cc",
+            "mbx-c-zig-cc_x86_64_unknown_linux_gnu",
+        ),
+        (
+            CcLanguage::C,
+            "CC_x86_64_pc_windows_msvc",
+            "/msvc/cl.exe",
+            "mbx-c-cc_x86_64_pc_windows_msvc-cl",
+        ),
+        (
+            CcLanguage::C,
+            "CC_aarch64-unknown-linux-musl",
+            "/usr/bin/aarch64-linux-musl-gcc",
+            "mbx-c-cc_aarch64-unknown-linux-musl",
+        ),
+    ];
+    for (language, variable, real, expected) in cases {
+        let name = targeted_shim_name(language, variable, Path::new(real));
+        assert_eq!(name, expected, "{variable}={real}");
+        assert_eq!(cc_shim_language(&name), Some(language), "{name}");
+        assert_ne!(
+            name, CLANG_CL_ALIAS,
+            "targeted shim must dispatch through the cached cc shim, not the uncached alias"
+        );
+    }
+}
+
+#[test]
+fn hinted_targeted_compiler_pins_both_hinted_and_legacy_names() {
+    let real = PathBuf::from("/usr/bin/clang-cl");
+    let shim_name = targeted_shim_name(CcLanguage::C, "CC_x86_64_pc_windows_msvc", &real);
+    let shims = CcShims {
+        msvc: None,
+        cc: None,
+        cxx: None,
+        targeted: vec![TargetedCompiler {
+            variable: "CC_x86_64_pc_windows_msvc".into(),
+            shim_name: shim_name.clone(),
+            shim: PathBuf::from(format!("/session/{shim_name}")),
+            real: real.clone(),
+        }],
+    };
+    let pins = shims.pins();
+    assert_eq!(
+        pins.get("mbx-c-clang-cl-cc_x86_64_pc_windows_msvc"),
+        Some(&real)
+    );
+    assert_eq!(pins.get("mbx-c-cc_x86_64_pc_windows_msvc"), Some(&real));
+    assert_eq!(pins.get("mbx-cc-cc_x86_64_pc_windows_msvc"), Some(&real));
+    assert_eq!(
+        lookup_pinned_path_shim(&pins, "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc"),
+        Some(&real)
+    );
+    assert_eq!(
+        lookup_pinned_path_shim(&pins, "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc.exe"),
+        Some(&real)
+    );
+    assert_eq!(
+        lookup_pinned_path_shim(&pins, "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc.EXE"),
+        Some(&real)
+    );
 }
 
 #[test]
