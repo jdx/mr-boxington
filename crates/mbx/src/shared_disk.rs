@@ -396,9 +396,14 @@ mod unix {
         let mut found: Vec<Neighbor> = records(root, &directory)
             .into_iter()
             .filter(|(_, record)| record.uid != uid)
-            .flat_map(|(_, record)| {
+            .filter_map(|(_, record)| {
+                // A time past what this machine can represent is no record.
+                let collected =
+                    UNIX_EPOCH.checked_add(Duration::from_secs(record.collected_unix_secs))?;
+                Some((record, collected))
+            })
+            .flat_map(|(record, collected)| {
                 let owner = owner(record.uid);
-                let collected = UNIX_EPOCH + Duration::from_secs(record.collected_unix_secs);
                 record
                     .holdings
                     .into_iter()

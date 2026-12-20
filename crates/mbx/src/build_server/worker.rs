@@ -171,7 +171,13 @@ pub(crate) fn serve(config: &Config, input_budget: Option<u64>) -> Result<ExitCo
     };
     // After the client has its answer, and after a failure too: a compilation
     // that failed may still have received inputs.
-    if let Some(pruned) = super::inputs::prune(&state, input_budget)
+    let pruned = super::inputs::prune(&state, input_budget);
+    if let Some(pruned) = &pruned {
+        // Named to other accounts on this disk: a machine that only serves
+        // never runs `mbx gc`, which would otherwise.
+        super::inputs::record_holding(&state, pruned.remaining_bytes);
+    }
+    if let Some(pruned) = pruned
         && pruned.removed_bytes > 0
     {
         // Counted as `mbx gc` counts what it collects here.

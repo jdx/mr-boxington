@@ -306,6 +306,19 @@ pub(super) fn run(
                 }
             }
             if !dry_run {
+                // What the store holds is unknown, so its record stays as it
+                // was; what the build server holds is not.
+                let state = build_server::state_dir(&config.cache_dir);
+                if state.is_dir() {
+                    build_server::record_holding(
+                        &state,
+                        merged_build_server_report(
+                            build_server.as_ref(),
+                            low_disk.build_server.as_ref(),
+                        )
+                        .remaining_bytes,
+                    );
+                }
                 warn_if_still_low(config, retention);
             }
             return Err(error);
@@ -513,7 +526,17 @@ pub(super) fn collect_build_server(
         Some(build_server::INPUT_RETENTION),
         dry_run,
     ) {
-        Ok(outcome) => Some(outcome),
+        Ok(outcome) => {
+            if outcome.unlisted > 0 {
+                log::warn!(
+                    "{} build-server input directories under {} could not be listed; what they hold is not counted{}",
+                    outcome.unlisted,
+                    state.display(),
+                    if dry_run { "" } else { " or collected" }
+                );
+            }
+            Some(outcome)
+        }
         Err(error) => {
             log::warn!("build-server inputs were not collected: {error:#}");
             build_server::stats(&state)
@@ -1073,7 +1096,12 @@ fn record_holdings(
     let Some(root) = crate::shared_disk::root() else {
         return;
     };
-    let mut cache_bytes = store_bytes.saturating_add(build_server_bytes);
+    let state = build_server::state_dir(&config.cache_dir);
+    if state.is_dir() {
+        // A record of its own, which a server's own prune keeps current.
+        build_server::record_holding(&state, build_server_bytes);
+    }
+    let mut cache_bytes = store_bytes;
     let mut targets = None;
     if let Some(non_store) = non_store_bytes {
         if crate::util::same_disk(&config.cache_dir, &config.target.root) {
@@ -1634,7 +1662,7 @@ fn collect_low_disk_build_server(
     if !state.is_dir() {
         return false;
     }
-    let Some(usage) = build_server::stats(&state).map(|stats| stats.remaining_bytes) else {
+    let Some(usage) = build_server::listable(&state).map(|stats| stats.remaining_bytes) else {
         log::warn!("build-server inputs could not be measured during low-disk collection");
         return false;
     };
@@ -2213,7 +2241,7 @@ pub(super) fn build_server_limit(config: &Config, retention: &RetentionSettings)
     if !state.is_dir() {
         return budget;
     }
-    let usage = build_server::stats(&state).map_or(0, |stats| stats.remaining_bytes);
+    let usage = build_server::listable(&state).map_or(0, |stats| stats.remaining_bytes);
     relieve(budget, usage, disk.shortfall())
 }
 

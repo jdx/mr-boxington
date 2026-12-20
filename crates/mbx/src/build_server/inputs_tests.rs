@@ -50,6 +50,7 @@ fn inputs_past_the_budget_go_least_recently_used_first() {
             removed_bytes: 200,
             remaining_inputs: 2,
             remaining_bytes: 200,
+            unlisted: 0,
         }
     );
 }
@@ -233,7 +234,7 @@ fn an_abandoned_sandbox_gives_back_each_file_once_whatever_its_names() {
 
 #[cfg(unix)]
 #[test]
-fn inputs_that_cannot_all_be_listed_have_no_size() {
+fn inputs_that_cannot_all_be_listed_have_no_size_but_are_still_collected() {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
     let state = directory.path();
@@ -253,10 +254,16 @@ fn inputs_that_cannot_all_be_listed_have_no_size() {
     std::fs::set_permissions(shard, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     assert_eq!(measured, None, "a part is not reported as the whole");
-    assert!(projected.is_err());
+    let projected = projected.unwrap();
     assert_eq!(
-        collected.unwrap().removed_inputs,
-        1,
+        (projected.removed_inputs, projected.unlisted),
+        (1, 1),
+        "a dry run projects what it can list, and says what it could not"
+    );
+    let collected = collected.unwrap();
+    assert_eq!(
+        (collected.removed_inputs, collected.unlisted),
+        (1, 1),
         "a collection still removes what it can list"
     );
     assert!(hidden.exists());

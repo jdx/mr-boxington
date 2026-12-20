@@ -86,6 +86,9 @@ pub(crate) struct PruneOutcome {
     pub remaining_inputs: u64,
     /// Inputs and transfers still in progress.
     pub remaining_bytes: u64,
+    /// Directories of inputs that could not be listed. What they hold is in
+    /// none of the counts above.
+    pub unlisted: u64,
 }
 
 impl PruneOutcome {
@@ -103,6 +106,7 @@ impl PruneOutcome {
         self.removed_bytes = self.removed_bytes.saturating_add(later.removed_bytes);
         self.remaining_inputs = later.remaining_inputs;
         self.remaining_bytes = later.remaining_bytes;
+        self.unlisted = later.unlisted;
     }
 }
 
@@ -115,14 +119,26 @@ impl PruneOutcome {
 /// it holds a link of its own, so it is not disturbed.
 ///
 /// A dry run with neither limit only measures; one with a limit projects what
-/// a collection would remove. Either fails when part of the inputs cannot be
-/// listed, rather than report a part as the whole. A real collection removes
-/// what it can list. The caller holds [`lock`] for a real one.
+/// a collection would remove. Both go on past a directory of inputs that
+/// cannot be listed, and count it in [`PruneOutcome::unlisted`]. The caller
+/// holds [`lock`] for a real one.
 pub(crate) fn collect(
     state: &Path,
     max_bytes: Option<u64>,
     max_age: Option<Duration>,
     dry_run: bool,
+) -> Result<PruneOutcome> {
+    walk(state, max_bytes, max_age, dry_run, false)
+}
+
+/// [`collect`], failing at a directory of inputs that cannot be listed when
+/// `strict`.
+fn walk(
+    state: &Path,
+    max_bytes: Option<u64>,
+    max_age: Option<Duration>,
+    dry_run: bool,
+    strict: bool,
 ) -> Result<PruneOutcome> {
     let mut outcome = PruneOutcome::default();
     let measuring = dry_run && max_bytes.is_none() && max_age.is_none();
@@ -150,9 +166,10 @@ pub(crate) fn collect(
     for shard in entries(&inputs_dir(state))? {
         let files = match entries(&shard) {
             Ok(files) => files,
-            Err(error) if dry_run => return Err(error),
+            Err(error) if strict => return Err(error),
             Err(error) => {
                 log::debug!("build-server inputs were not all listed: {error:#}");
+                outcome.unlisted += 1;
                 continue;
             }
         };
@@ -252,7 +269,26 @@ pub(crate) fn collect(
 /// `None` when the inputs cannot be listed: a caller reporting a size must
 /// know it is missing a number rather than be handed a zero.
 pub(crate) fn stats(state: &Path) -> Option<PruneOutcome> {
+    walk(state, None, None, true, true).ok()
+}
+
+/// The inputs that can be listed, for deciding how far to collect them:
+/// those are all a collection can remove.
+pub(crate) fn listable(state: &Path) -> Option<PruneOutcome> {
     collect(state, None, None, true).ok()
+}
+
+/// Name this machine's build-server inputs, at `bytes`, to other accounts
+/// whose disk they share. A record of their own, apart from the rest of the
+/// cache: a machine that only serves never records the rest.
+pub(crate) fn record_holding(state: &Path, bytes: u64) {
+    let Some(root) = crate::shared_disk::root() else {
+        return;
+    };
+    let holding: Vec<_> = crate::shared_disk::Holding::at(state, bytes)
+        .into_iter()
+        .collect();
+    crate::shared_disk::record(&root, &holding);
 }
 
 /// Take the lock a collection of the inputs holds; `None` when there is

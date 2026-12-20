@@ -154,4 +154,28 @@ mod unix_records {
         assert_eq!((found[0].path.clone(), found[0].bytes), (kept, 2));
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
     }
+
+    #[test]
+    fn a_record_from_a_time_no_clock_can_hold_is_ignored() {
+        let (scratch, root) = shared();
+        let cache = scratch.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        record(&root, &[Holding::at(&cache, 1 << 30).unwrap()]);
+        let written = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .unwrap();
+        let mut forged: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&written).unwrap()).unwrap();
+        forged["collected_unix_secs"] = serde_json::json!(u64::MAX);
+        std::fs::write(&written, serde_json::to_vec(&forged).unwrap()).unwrap();
+
+        let found = unix::neighbors_of(&root, scratch.path(), me().wrapping_add(1));
+
+        assert!(found.is_empty(), "{found:?}");
+    }
 }
