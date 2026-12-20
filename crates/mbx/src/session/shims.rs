@@ -549,10 +549,20 @@ fn install_path_shims_with(
             continue;
         }
         if let Err(error) = link_shim(executable, &destination) {
-            let _ = std::fs::remove_file(&destination);
+            if is_usable_shared_shim(&destination, executable) {
+                debug!(
+                    "keeping existing working shim at {} after update failed: {error:#}",
+                    destination.display()
+                );
+                compilers.insert((*name).to_string(), real);
+                continue;
+            }
+            if is_incomplete_shim(&destination) {
+                let _ = std::fs::remove_file(&destination);
+            }
             if !matches!(
                 std::fs::symlink_metadata(&destination),
-                Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound
             ) {
                 warn!(
                     "leaving standalone compiler caching off for this command because {} could not be repaired: {error:#}",
@@ -617,7 +627,62 @@ pub(super) fn link_path_shim(executable: &Path, destination: &Path) -> Result<()
 
 #[cfg(unix)]
 pub(super) fn link_shared_path_shim(executable: &Path, destination: &Path) -> Result<()> {
-    link_path_shim(executable, destination)
+    match link_path_shim(executable, destination) {
+        Ok(()) => Ok(()),
+        Err(_) if is_usable_shared_shim(destination, executable) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn is_usable_shared_shim(destination: &Path, _executable: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(destination)
+        .is_ok_and(|metadata| metadata.is_file() && (metadata.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(windows)]
+fn is_usable_shared_shim(destination: &Path, executable: &Path) -> bool {
+    let expected_len = std::fs::metadata(executable).ok().map(|m| m.len());
+    std::fs::metadata(destination).is_ok_and(|existing| {
+        existing.is_file()
+            && (Some(existing.len()) == expected_len || is_complete_pe_executable(destination))
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_usable_shared_shim(_destination: &Path, _executable: &Path) -> bool {
+    false
+}
+
+/// Whether `destination` is confirmed to be a broken partial file or dangling
+/// symlink rather than a working shim installed by another `mbx` process.
+fn is_incomplete_shim(destination: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(destination) else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() {
+        return matches!(
+            std::fs::metadata(destination),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+    }
+    if !metadata.file_type().is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        !is_complete_pe_executable(destination)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.len() == 0 || (metadata.permissions().mode() & 0o111 == 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -1458,9 +1523,36 @@ mod tests {
             }
         };
 
-        // A failed repair whose broken partial file can be removed omits only
-        // that compiler so the remaining shims still cache.
+        // A working existing shim (such as another mbx installation's symlink)
+        // is kept intact when replacing it fails.
         std::fs::create_dir_all(&shims_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let other_mbx = directory.path().join("other-mbx");
+            std::fs::write(&other_mbx, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&other_mbx, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(&other_mbx, shims_dir.join(first)).unwrap();
+            let shims =
+                install_path_shims_with(&shims_dir, &executable, resolve, |_, destination| {
+                    if destination.file_name().and_then(|n| n.to_str()) == Some(first) {
+                        eyre::bail!("simulated disk-full symlink update failure")
+                    }
+                    std::fs::write(destination, b"mbx")?;
+                    Ok(())
+                })
+                .unwrap()
+                .expect("working existing shim should stay enabled");
+            assert_eq!(shims.compilers.get(first), Some(&real_first));
+            assert_eq!(
+                std::fs::read_link(shims_dir.join(first)).unwrap(),
+                other_mbx
+            );
+            std::fs::remove_file(shims_dir.join(first)).unwrap();
+        }
+
+        // A failed repair whose confirmed-incomplete file can be removed omits
+        // only that compiler so the remaining shims still cache.
         std::fs::write(shims_dir.join(first), b"partial").unwrap();
         let shims = install_path_shims_with(&shims_dir, &executable, resolve, |_, destination| {
             if destination.file_name().and_then(|n| n.to_str()) == Some(first) {

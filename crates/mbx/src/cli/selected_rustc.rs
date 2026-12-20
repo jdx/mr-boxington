@@ -40,30 +40,46 @@ pub(crate) fn host_triple(
     environment: &BTreeMap<String, String>,
 ) -> Option<String> {
     let env = |name: &str| lookup_env(environment, name);
-    // Checked before alias expansion: Cargo reads `+toolchain` and `-C` before
-    // aliases, and `RUSTC` overrides `build.rustc` in any alias or `include`.
+    let expanded = expand_aliases(working_dir, arguments, environment);
     let program = match env("RUSTC") {
         Some(program) => program,
-        None => match configured_rustc(working_dir, arguments, environment) {
-            Configured::Unresolvable => return None,
-            Configured::Program(program) => program,
-            Configured::No => "rustc".into(),
-        },
+        None => {
+            let expanded = expanded.as_deref()?;
+            match configured_rustc_expanded(working_dir, expanded, environment) {
+                Configured::Unresolvable => return None,
+                Configured::Program(program) => program,
+                Configured::No => "rustc".into(),
+            }
+        }
     };
-    let toolchain = arguments
-        .first()
-        .and_then(|argument| argument.strip_prefix('+'))
-        .map(OsString::from)
-        .or_else(|| env("RUSTUP_TOOLCHAIN"));
-    // Where Cargo runs the compiler: `-C` / `--directory` is a top-level Cargo
-    // option before the subcommand, so program arguments after `cargo r` or
-    // another alias are never mistaken for Cargo's directory change.
-    let directory = invocation_dir(working_dir, cargo_globals(arguments));
     // A drive-relative path (`C:tools\\rustc.exe`) is relative to a per-drive
     // directory that joining cannot name, so it cannot be resolved here.
     if is_drive_relative(Path::new(&program)) {
         return None;
     }
+    let toolchain = arguments
+        .first()
+        .and_then(|argument| argument.strip_prefix('+'))
+        .map(OsString::from)
+        .or_else(|| env("RUSTUP_TOOLCHAIN"));
+    // Where Cargo runs the compiler: from the alias-expanded invocation when
+    // aliases resolve (so `-C` in or after an alias is honoured while program
+    // arguments after `run` are excluded). When an alias cannot be expanded,
+    // only an explicit non-relative `RUSTC` can safely proceed.
+    let directory = match expanded.as_deref() {
+        Some(expanded) => invocation_dir(working_dir, expanded),
+        None => {
+            if Path::new(&program).is_relative() {
+                return None;
+            }
+            let dir = invocation_dir(working_dir, cargo_globals(arguments));
+            if dir.is_dir() {
+                dir
+            } else {
+                working_dir.to_path_buf()
+            }
+        }
+    };
     let program =
         if Path::new(&program).components().count() > 1 && Path::new(&program).is_relative() {
             directory.join(&program).into_os_string()
@@ -222,17 +238,16 @@ fn default_alias(command: &str) -> Option<&'static str> {
 }
 
 /// Expand Cargo aliases so compiler options inside an alias (`--config
-/// build.rustc=...`, `install --path ...`) are visible before deciding which
-/// `rustc` Cargo will invoke. Returns `None` when a non-builtin command's alias
-/// definition cannot be safely resolved.
+/// build.rustc=...`, `-C <dir>`, `install --path ...`) are visible before
+/// deciding which `rustc` Cargo will invoke. Returns `None` when a non-builtin
+/// command's alias definition cannot be safely resolved.
 fn expand_aliases(
-    invoked_dir: &Path,
+    working_dir: &Path,
     arguments: &[String],
     environment: &BTreeMap<String, String>,
 ) -> Option<Vec<String>> {
     let mut current = arguments.to_vec();
     let mut expanded = BTreeSet::new();
-    let home = super::launch::cargo_home_for(invoked_dir, environment);
     loop {
         let (index, command) = super::launch::cargo_subcommand_at(&current)?;
         let command = command.to_owned();
@@ -256,10 +271,12 @@ fn expand_aliases(
                 return None;
             }
         }
-        if config_files_include_others(invoked_dir, home.as_deref()) {
+        let directory = invocation_dir(working_dir, &current[..index]);
+        let home = super::launch::cargo_home_for(&directory, environment);
+        if config_files_include_others(&directory, home.as_deref()) {
             return None;
         }
-        let config = super::launch::load_de_config_for(invoked_dir, environment).ok()?;
+        let config = super::launch::load_de_config_for(&directory, environment).ok()?;
         let mut configured: BTreeMap<String, Alias> =
             serde_json::from_value(serde_json::to_value(config.alias).ok()?).ok()?;
         let env_key = format!("CARGO_ALIAS_{}", command.replace('-', "_").to_uppercase());
@@ -303,16 +320,23 @@ fn expand_aliases(
     }
 }
 
+#[cfg(test)]
 fn configured_rustc(
     working_dir: &Path,
     arguments: &[String],
     environment: &BTreeMap<String, String>,
 ) -> Configured {
-    let invoked_dir = invocation_dir(working_dir, cargo_globals(arguments));
-    let Some(expanded) = expand_aliases(&invoked_dir, arguments, environment) else {
+    let Some(expanded) = expand_aliases(working_dir, arguments, environment) else {
         return Configured::Unresolvable;
     };
-    let arguments = expanded.as_slice();
+    configured_rustc_expanded(working_dir, &expanded, environment)
+}
+
+fn configured_rustc_expanded(
+    working_dir: &Path,
+    arguments: &[String],
+    environment: &BTreeMap<String, String>,
+) -> Configured {
     let mut configured = None;
     let mut remaining = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(argument) = remaining.next() {
@@ -350,6 +374,7 @@ fn configured_rustc(
     if let Some(program) = configured {
         return Configured::Program(program);
     }
+    let invoked_dir = invocation_dir(working_dir, arguments);
     // Where Cargo starts reading configuration: not the caller's directory
     // for `cargo install`, which starts at `--path` or at Cargo home.
     let directory = super::launch::config_root_for(&invoked_dir, arguments, environment);
@@ -569,6 +594,15 @@ mod tests {
             .as_deref(),
             Some("x86_64-pc-windows-msvc")
         );
+        assert_eq!(
+            host_triple(
+                directory.path(),
+                &arguments(&["build", "-C", "project"]),
+                &environment
+            )
+            .as_deref(),
+            Some("x86_64-pc-windows-msvc")
+        );
     }
 
     #[test]
@@ -639,7 +673,9 @@ mod tests {
             "[alias]\n\
              gnu-build = [\"build\", \"--config\", \"build.rustc='/opt/gnu-rustc'\"]\n\
              clippy = [\"check\", \"--config\", \"build.rustc='/opt/clippy-rustc'\"]\n\
-             install-pkg = \"install --path pkg\"\n",
+             install-pkg = \"install --path pkg\"\n\
+             sub-before = [\"-C\", \"pkg\", \"build\"]\n\
+             sub-after = [\"build\", \"-C\", \"pkg\"]\n",
         )
         .unwrap();
         let pkg = directory.path().join("pkg");
@@ -671,6 +707,57 @@ mod tests {
             Path::new(&program).ends_with("opt/pkg-rustc"),
             "{program:?}"
         );
+        for sub_alias in ["sub-before", "sub-after"] {
+            let Configured::Program(program) =
+                configured_rustc(directory.path(), &arguments(&[sub_alias]), &environment)
+            else {
+                panic!("alias `{sub_alias}` moving to `pkg` should read pkg's config");
+            };
+            assert!(
+                Path::new(&program).ends_with("opt/pkg-rustc"),
+                "{sub_alias}: {program:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(pkg.join("bin")).unwrap();
+            let pkg_rustc = pkg.join("bin/rustc");
+            std::fs::write(
+                &pkg_rustc,
+                "#!/bin/sh\necho 'host: x86_64-pc-windows-msvc'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&pkg_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut relative_rustc = environment.clone();
+            relative_rustc.insert("RUSTC".into(), "bin/rustc".into());
+            for sub_alias in ["sub-before", "sub-after"] {
+                assert_eq!(
+                    host_triple(directory.path(), &arguments(&[sub_alias]), &relative_rustc)
+                        .as_deref(),
+                    Some("x86_64-pc-windows-msvc"),
+                    "{sub_alias}"
+                );
+            }
+            // Program arguments after `r` must not shift a relative `RUSTC`.
+            std::fs::create_dir_all(directory.path().join("bin")).unwrap();
+            let root_rustc = directory.path().join("bin/rustc");
+            std::fs::write(
+                &root_rustc,
+                "#!/bin/sh\necho 'host: x86_64-pc-windows-gnu'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&root_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                host_triple(
+                    directory.path(),
+                    &arguments(&["r", "demo", "-C", "pkg"]),
+                    &relative_rustc,
+                )
+                .as_deref(),
+                Some("x86_64-pc-windows-gnu")
+            );
+        }
 
         // Unresolvable alias configuration (`include`) declines rather than
         // falling back to the default `rustc`, unless `RUSTC` already settles it.
