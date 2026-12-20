@@ -664,7 +664,8 @@ pub fn remove_dangling_link(root: &Path, workspace_root: &Path) -> Result<bool> 
     let directory = view_dir(root, workspace_root);
     let link = workspace_root.join("target");
     if directory.try_exists()?
-        || !std::fs::read_link(&link).is_ok_and(|destination| destination == directory)
+        || !std::fs::read_link(&link)
+            .is_ok_and(|destination| same_link_target(&destination, &directory))
     {
         return Ok(false);
     }
@@ -675,7 +676,8 @@ pub fn remove_dangling_link(root: &Path, workspace_root: &Path) -> Result<bool> 
     // Re-read under the reservation: only the link this checkout's own view
     // owns may go, and a placement for another root could have replaced it.
     if directory.try_exists()?
-        || !std::fs::read_link(&link).is_ok_and(|destination| destination == directory)
+        || !std::fs::read_link(&link)
+            .is_ok_and(|destination| same_link_target(&destination, &directory))
     {
         return Ok(false);
     }
@@ -727,7 +729,8 @@ pub fn remove_workspace(root: &Path, workspace_root: &Path) -> Result<RemoveOutc
             .ok_or(error)
     })?;
     let link = workspace_root.join("target");
-    if std::fs::read_link(&link).is_ok_and(|destination| destination == directory) {
+    if std::fs::read_link(&link).is_ok_and(|destination| same_link_target(&destination, &directory))
+    {
         remove_link(&link)?;
     }
     drop(reservation);
@@ -757,7 +760,8 @@ pub fn can_remove_existing(
     config.target.views
         && !requested
         && target_dir == workspace_root.join("target")
-        && std::fs::symlink_metadata(target_dir).is_ok_and(|metadata| metadata.is_dir())
+        && std::fs::symlink_metadata(target_dir)
+            .is_ok_and(|metadata| is_real_dir(target_dir, &metadata))
 }
 
 /// Replace a confirmed existing target directory without risking its outputs.
@@ -784,7 +788,9 @@ fn migrate_existing_with(
     requested: bool,
     place_target: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<MigrationOutcome> {
-    if !std::fs::symlink_metadata(target_dir).is_ok_and(|metadata| metadata.is_dir()) {
+    if !std::fs::symlink_metadata(target_dir)
+        .is_ok_and(|metadata| is_real_dir(target_dir, &metadata))
+    {
         eyre::bail!(
             "{} is no longer a real target directory, so it was not migrated",
             target_dir.display()
@@ -885,7 +891,9 @@ fn adopt_existing_with(
     place_target: impl FnOnce() -> Option<PathBuf>,
     _lease: &ViewLease,
 ) -> Result<AdoptionOutcome> {
-    if !std::fs::symlink_metadata(target_dir).is_ok_and(|metadata| metadata.is_dir()) {
+    if !std::fs::symlink_metadata(target_dir)
+        .is_ok_and(|metadata| is_real_dir(target_dir, &metadata))
+    {
         eyre::bail!(
             "{} is no longer a real target directory, so it was not adopted",
             target_dir.display()
@@ -1003,8 +1011,9 @@ fn move_into_view(target_dir: &Path, managed: &Path) -> Result<()> {
 fn restore_backup(target_dir: &Path, managed: &Path, backup: &Path) -> Result<()> {
     match std::fs::symlink_metadata(target_dir) {
         Ok(metadata)
-            if metadata.file_type().is_symlink()
-                && std::fs::read_link(target_dir).is_ok_and(|link| link == managed) =>
+            if is_directory_link(target_dir, &metadata)
+                && std::fs::read_link(target_dir)
+                    .is_ok_and(|link| same_link_target(&link, managed)) =>
         {
             remove_link(target_dir).wrap_err("could not remove the failed managed link")?;
         }
@@ -1033,7 +1042,8 @@ pub(crate) fn placement_candidate(
     let managed = view_dir(&config.target.root, workspace_root);
     match std::fs::read_link(target_dir) {
         Ok(existing) => {
-            existing == managed || replaceable_managed_link(&existing, &managed, workspace_root)
+            same_link_target(&existing, &managed)
+                || replaceable_managed_link(&existing, &managed, workspace_root)
         }
         Err(_) => !target_dir.exists(),
     }
@@ -1393,7 +1403,7 @@ fn lock_replaced_view(
     let Ok(existing) = std::fs::read_link(target_dir) else {
         return Ok(ReplacedViewLocks::default());
     };
-    if existing == managed
+    if same_link_target(&existing, managed)
         || !replaceable_managed_link(&existing, managed, workspace_root)
         || !existing.parent().is_some_and(Path::exists)
     {
@@ -1481,9 +1491,8 @@ pub(crate) fn is_profile_output_dir(name: &std::ffi::OsStr) -> bool {
 ///
 /// A missing link is not fatal on its own -- cargo is told where to write
 /// either way -- but it is refused rather than forced when something real is
-/// already there, and Windows only allows a symlink to be created by a
-/// privileged or developer-mode process, where the honest answer is to leave
-/// the outputs where cargo would have put them.
+/// already there. Windows falls back to an NTFS junction when it refuses a
+/// symlink for lack of privilege.
 fn link_view(target_dir: &Path, managed: &Path, workspace_root: &Path) -> Result<Link> {
     link_view_with(target_dir, managed, workspace_root, || {})
 }
@@ -1497,7 +1506,7 @@ fn link_view_with(
     let replaced = match std::fs::read_link(target_dir) {
         // Already pointing where it should. Re-linking would race a concurrent
         // build for no gain.
-        Ok(existing) if existing == managed => return Ok(Link::Existing),
+        Ok(existing) if same_link_target(&existing, managed) => return Ok(Link::Existing),
         Ok(existing) if replaceable_managed_link(&existing, managed, workspace_root) => {
             // This is one of our links, but no longer the view this checkout
             // should use. That happens after a checkout moves, its old view is
@@ -1528,7 +1537,8 @@ fn link_view_with(
     before_link();
     if let Err(error) = symlink_dir(managed, target_dir) {
         if error.kind() == std::io::ErrorKind::AlreadyExists
-            && std::fs::read_link(target_dir).is_ok_and(|destination| destination == managed)
+            && std::fs::read_link(target_dir)
+                .is_ok_and(|destination| same_link_target(&destination, managed))
         {
             return Ok(Link::Existing);
         }
@@ -1625,10 +1635,16 @@ fn replaceable_managed_link(existing: &Path, managed: &Path, workspace_root: &Pa
     // left, a digest-shaped dangling link under this root is safe to recover;
     // a directory with a missing or corrupt record is not evidence of ours to
     // move, and uncertainty must leave it alone.
-    existing.parent() == managed.parent() && matches!(existing.try_exists(), Ok(false))
+    existing
+        .parent()
+        .zip(managed.parent())
+        .is_some_and(|(existing_parent, managed_parent)| {
+            same_link_target(existing_parent, managed_parent)
+        })
+        && matches!(existing.try_exists(), Ok(false))
 }
 
-/// Unlink a directory symlink without following it.
+/// Unlink a directory symlink or junction without following it.
 ///
 /// Windows unlinks one with `remove_dir` -- it removes the link, never what the
 /// link points at -- while `remove_file` refuses. Unix is the other way round.
@@ -1643,6 +1659,96 @@ fn remove_link(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Whether `metadata` describes a symlink (or, on Windows, a directory
+/// junction). On Windows, unrelated reparse points such as cloud-files
+/// placeholders also carry `FILE_ATTRIBUTE_REPARSE_POINT`, so we confirm with
+/// `std::fs::read_link(path)`, which succeeds only for symlinks and mount
+/// points (`IO_REPARSE_TAG_SYMLINK` / `IO_REPARSE_TAG_MOUNT_POINT`).
+pub(crate) fn is_directory_link(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.file_type().is_symlink()
+            || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                && std::fs::read_link(path).is_ok())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Whether `metadata` from `symlink_metadata` describes a real directory
+/// rather than a symlink or Windows NTFS junction.
+///
+/// On Windows, `symlink_metadata(junction).is_dir()` is `true` while
+/// `is_symlink()` is `false`, so callers checking for an ordinary directory
+/// must exclude directory links while leaving unrelated reparse-point
+/// directories (such as cloud-files placeholders) intact.
+pub(crate) fn is_real_dir(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    metadata.is_dir() && !is_directory_link(path, metadata)
+}
+
+/// Whether two link target paths refer to the same location.
+///
+/// On Windows, `std::fs::read_link` on a junction can return a `\\?\` verbatim
+/// prefix (or differ in drive/path case) relative to the plain path passed when
+/// creating the junction.
+fn same_link_target(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        let a_utf16: Vec<u16> = a.as_os_str().encode_wide().collect();
+        let b_utf16: Vec<u16> = b.as_os_str().encode_wide().collect();
+        same_windows_path_utf16(&a_utf16, &b_utf16)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+#[cfg(any(windows, test))]
+fn same_windows_path_utf16(a: &[u16], b: &[u16]) -> bool {
+    normalize_windows_path_utf16(a) == normalize_windows_path_utf16(b)
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_path_utf16(units: &[u16]) -> Vec<u16> {
+    let mut normalized: Vec<u16> = units
+        .iter()
+        .map(|&unit| {
+            let unit = if unit == b'/' as u16 {
+                b'\\' as u16
+            } else {
+                unit
+            };
+            if (b'A' as u16..=b'Z' as u16).contains(&unit) {
+                unit + (b'a' - b'A') as u16
+            } else {
+                unit
+            }
+        })
+        .collect();
+    if starts_with_ascii_ignore_case(&normalized, br"\\?\UNC\")
+        || starts_with_ascii_ignore_case(&normalized, br"\??\UNC\")
+    {
+        let mut unc = vec![b'\\' as u16, b'\\' as u16];
+        unc.extend_from_slice(&normalized[8..]);
+        normalized = unc;
+    } else if starts_with_ascii_ignore_case(&normalized, br"\\?\")
+        || starts_with_ascii_ignore_case(&normalized, br"\??\")
+    {
+        normalized = normalized[4..].to_vec();
+    }
+    while normalized.len() > 3 && normalized.last() == Some(&(b'\\' as u16)) {
+        normalized.pop();
+    }
+    normalized
+}
+
 #[cfg(unix)]
 fn symlink_dir(source: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(source, link)
@@ -1650,7 +1756,290 @@ fn symlink_dir(source: &Path, link: &Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn symlink_dir(source: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_dir(source, link)
+    let result = std::os::windows::fs::symlink_dir(source, link);
+    junction_on_privilege_error(source, link, result)
+}
+
+#[cfg(windows)]
+fn junction_on_privilege_error(
+    source: &Path,
+    link: &Path,
+    result: std::io::Result<()>,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+
+    match result {
+        Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32) => {}
+        result => return result,
+    }
+
+    // Stage the reparse point on the same volume. A failed junction creation
+    // can leave an ordinary directory behind, and a concurrent build must
+    // never see that directory at the final target path.
+    let parent = link
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let staging = tempfile::Builder::new()
+        .prefix(".mbx-target-link-")
+        .tempdir_in(parent.unwrap_or_else(|| Path::new(".")))?;
+    let staged_link = staging.path().join("link");
+    create_junction(source, &staged_link)?;
+    if let Err(error) = move_without_replacing(&staged_link, link) {
+        let _ = remove_link(&staged_link);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Atomically move `from` to `to` without replacing an existing destination.
+///
+/// Unlike `std::fs::rename` (which sets `ReplaceIfExists = TRUE` on Windows
+/// and can overwrite an existing junction), `MoveFileW` fails with
+/// `ERROR_ALREADY_EXISTS` if `to` already exists. Both paths are resolved to
+/// verbatim (`\\?\`) wide strings so moves past `MAX_PATH` (260 chars) succeed.
+#[cfg(windows)]
+fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    let encode = |path: &Path| -> std::io::Result<Vec<u16>> {
+        let abs = std::path::absolute(path)?;
+        let raw_utf16: Vec<u16> = abs.as_os_str().encode_wide().collect();
+        windows_verbatim_wide_nul(&raw_utf16)
+    };
+    let from_wide = encode(from)?;
+    let to_wide = encode(to)?;
+    let ok = unsafe { MoveFileW(from_wide.as_ptr(), to_wide.as_ptr()) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Format an absolute Windows UTF-16 path as a NUL-terminated verbatim
+/// (`\\?\` or `\\?\UNC\`) path for direct Win32 API calls like `MoveFileW`.
+#[cfg(any(windows, test))]
+fn windows_verbatim_wide_nul(raw_utf16: &[u16]) -> std::io::Result<Vec<u16>> {
+    const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const VERBATIM_UNC: [u16; 8] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+
+    if raw_utf16.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains an interior NUL",
+        ));
+    }
+    let normalized: Vec<u16> = raw_utf16
+        .iter()
+        .map(|&unit| {
+            if unit == b'/' as u16 {
+                b'\\' as u16
+            } else {
+                unit
+            }
+        })
+        .collect();
+    let mut wide = if starts_with_ascii_ignore_case(&normalized, br"\\?\")
+        || starts_with_ascii_ignore_case(&normalized, br"\\.\")
+    {
+        normalized
+    } else if starts_with_ascii_ignore_case(&normalized, br"\??\UNC\") {
+        let mut out = VERBATIM_UNC.to_vec();
+        out.extend_from_slice(&normalized[8..]);
+        out
+    } else if starts_with_ascii_ignore_case(&normalized, br"\??\") {
+        let mut out = VERBATIM_PREFIX.to_vec();
+        out.extend_from_slice(&normalized[4..]);
+        out
+    } else if starts_with_ascii_ignore_case(&normalized, br"\\") {
+        let mut out = VERBATIM_UNC.to_vec();
+        out.extend_from_slice(&normalized[2..]);
+        out
+    } else {
+        let mut out = VERBATIM_PREFIX.to_vec();
+        out.extend_from_slice(&normalized);
+        out
+    };
+    wide.push(0);
+    Ok(wide)
+}
+
+#[cfg(windows)]
+pub(crate) fn create_junction(target: &Path, link: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+    use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
+
+    // `std::path::absolute` preserves non-existent targets (unlike
+    // `canonicalize`), matching symlink creation before the view exists.
+    let abs_target = std::path::absolute(target)?;
+    let raw_utf16: Vec<u16> = abs_target
+        .as_os_str()
+        .encode_wide()
+        .map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u })
+        .collect();
+    let buffer = junction_reparse_buffer(
+        &raw_utf16,
+        IO_REPARSE_TAG_MOUNT_POINT,
+        MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize,
+    )?;
+    let buffer_len = u32::try_from(buffer.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction reparse buffer exceeds u32::MAX",
+        )
+    })?;
+
+    std::fs::create_dir(link)?;
+    let set_result = (|| -> std::io::Result<()> {
+        let dir = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(link)?;
+        let mut bytes_returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                dir.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                buffer.as_ptr().cast(),
+                buffer_len,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if set_result.is_err() {
+        let _ = std::fs::remove_dir(link);
+    }
+    set_result
+}
+
+#[cfg(any(windows, test))]
+fn junction_reparse_buffer(
+    target_utf16: &[u16],
+    reparse_tag: u32,
+    max_buffer_size: usize,
+) -> std::io::Result<Vec<u8>> {
+    let (substitute_utf16, print_utf16) = junction_reparse_names(target_utf16);
+    let too_long = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target path exceeds maximum NTFS reparse buffer size",
+        )
+    };
+    let sub_bytes = substitute_utf16.len().checked_mul(2).ok_or_else(too_long)?;
+    let print_bytes = print_utf16.len().checked_mul(2).ok_or_else(too_long)?;
+    let print_offset = sub_bytes.checked_add(2).ok_or_else(too_long)?;
+    let path_buf_len = print_offset
+        .checked_add(print_bytes)
+        .and_then(|length| length.checked_add(2))
+        .ok_or_else(too_long)?;
+    // REPARSE_DATA_BUFFER header (8 bytes) + mount point header (8 bytes) + path buffer.
+    let reparse_data_length = 8usize.checked_add(path_buf_len).ok_or_else(too_long)?;
+    let total_len = 8usize
+        .checked_add(reparse_data_length)
+        .ok_or_else(too_long)?;
+    if total_len > max_buffer_size {
+        return Err(too_long());
+    }
+    let reparse_data_length_u16 = u16::try_from(reparse_data_length).map_err(|_| too_long())?;
+    let sub_bytes_u16 = u16::try_from(sub_bytes).map_err(|_| too_long())?;
+    let print_offset_u16 = u16::try_from(print_offset).map_err(|_| too_long())?;
+    let print_bytes_u16 = u16::try_from(print_bytes).map_err(|_| too_long())?;
+
+    let mut buffer = Vec::with_capacity(total_len);
+    buffer.extend_from_slice(&reparse_tag.to_le_bytes());
+    buffer.extend_from_slice(&reparse_data_length_u16.to_le_bytes());
+    buffer.extend_from_slice(&0u16.to_le_bytes()); // Reserved
+    buffer.extend_from_slice(&0u16.to_le_bytes()); // SubstituteNameOffset
+    buffer.extend_from_slice(&sub_bytes_u16.to_le_bytes()); // SubstituteNameLength
+    buffer.extend_from_slice(&print_offset_u16.to_le_bytes()); // PrintNameOffset
+    buffer.extend_from_slice(&print_bytes_u16.to_le_bytes()); // PrintNameLength
+    for unit in substitute_utf16 {
+        buffer.extend_from_slice(&unit.to_le_bytes());
+    }
+    buffer.extend_from_slice(&0u16.to_le_bytes());
+    for unit in print_utf16 {
+        buffer.extend_from_slice(&unit.to_le_bytes());
+    }
+    buffer.extend_from_slice(&0u16.to_le_bytes());
+    Ok(buffer)
+}
+
+#[cfg(any(windows, test))]
+fn starts_with_ascii_ignore_case(haystack: &[u16], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len()
+        && haystack
+            .iter()
+            .zip(prefix.iter())
+            .all(|(&unit, &byte)| u8::try_from(unit).is_ok_and(|b| b.eq_ignore_ascii_case(&byte)))
+}
+
+#[cfg(any(windows, test))]
+fn junction_reparse_names(target_utf16: &[u16]) -> (Vec<u16>, Vec<u16>) {
+    const NT_PREFIX: [u16; 4] = [b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16];
+    const UNC_PREFIX: [u16; 2] = [b'\\' as u16, b'\\' as u16];
+    const NT_UNC: [u16; 8] = [
+        b'\\' as u16,
+        b'?' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+
+    if starts_with_ascii_ignore_case(target_utf16, br"\??\UNC\") {
+        let mut sub = NT_UNC.to_vec();
+        sub.extend_from_slice(&target_utf16[8..]);
+        let mut print = UNC_PREFIX.to_vec();
+        print.extend_from_slice(&target_utf16[8..]);
+        (sub, print)
+    } else if starts_with_ascii_ignore_case(target_utf16, br"\??\") {
+        let print = target_utf16[4..].to_vec();
+        (target_utf16.to_vec(), print)
+    } else if starts_with_ascii_ignore_case(target_utf16, br"\\?\UNC\") {
+        let mut sub = NT_UNC.to_vec();
+        sub.extend_from_slice(&target_utf16[8..]);
+        let mut print = UNC_PREFIX.to_vec();
+        print.extend_from_slice(&target_utf16[8..]);
+        (sub, print)
+    } else if starts_with_ascii_ignore_case(target_utf16, br"\\?\") {
+        let mut sub = NT_PREFIX.to_vec();
+        sub.extend_from_slice(&target_utf16[4..]);
+        let print = target_utf16[4..].to_vec();
+        (sub, print)
+    } else if starts_with_ascii_ignore_case(target_utf16, br"\\") {
+        let mut sub = NT_UNC.to_vec();
+        sub.extend_from_slice(&target_utf16[2..]);
+        (sub, target_utf16.to_vec())
+    } else {
+        let mut sub = NT_PREFIX.to_vec();
+        sub.extend_from_slice(target_utf16);
+        (sub, target_utf16.to_vec())
+    }
 }
 
 /// Mark an existing managed view as used when this build wrote into it.

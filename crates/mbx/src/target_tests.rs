@@ -68,6 +68,224 @@ fn places_the_default_target_directory_under_the_managed_root() {
 }
 
 #[test]
+fn junction_reparse_names_handles_drive_verbatim_and_unc_paths() {
+    let encode = |value: &str| value.encode_utf16().collect::<Vec<u16>>();
+    for (input, expected_sub, expected_print) in [
+        (r"C:\views\abc", r"\??\C:\views\abc", r"C:\views\abc"),
+        (r"\??\C:\views\abc", r"\??\C:\views\abc", r"C:\views\abc"),
+        (r"\\?\C:\views\abc", r"\??\C:\views\abc", r"C:\views\abc"),
+        (
+            r"\\server\share\views\abc",
+            r"\??\UNC\server\share\views\abc",
+            r"\\server\share\views\abc",
+        ),
+        (
+            r"\\?\UNC\server\share\views\abc",
+            r"\??\UNC\server\share\views\abc",
+            r"\\server\share\views\abc",
+        ),
+        (
+            r"\\?\unc\server\share\views\abc",
+            r"\??\UNC\server\share\views\abc",
+            r"\\server\share\views\abc",
+        ),
+        (
+            r"\\?\Unc\server\share\views\abc",
+            r"\??\UNC\server\share\views\abc",
+            r"\\server\share\views\abc",
+        ),
+        (
+            r"\??\unc\server\share\views\abc",
+            r"\??\UNC\server\share\views\abc",
+            r"\\server\share\views\abc",
+        ),
+    ] {
+        let (sub, print) = junction_reparse_names(&encode(input));
+        assert_eq!(sub, encode(expected_sub), "substitute name for {input}");
+        assert_eq!(print, encode(expected_print), "print name for {input}");
+    }
+}
+
+#[test]
+fn windows_link_target_comparison_normalizes_verbatim_and_case() {
+    let encode = |value: &str| value.encode_utf16().collect::<Vec<u16>>();
+    for (left, right) in [
+        (r"C:\views\abc", r"\\?\C:\views\abc"),
+        (r"C:\views\abc", r"\??\C:\views\abc"),
+        (r"c:\Views\abc\", r"C:\views\abc"),
+        (r"C:/views/abc", r"\\?\C:\views\abc"),
+        (
+            r"\\server\share\views\abc",
+            r"\\?\UNC\server\share\views\abc",
+        ),
+        (
+            r"\\SERVER\share\views\abc",
+            r"\\?\unc\server\share\views\abc",
+        ),
+    ] {
+        assert!(
+            same_windows_path_utf16(&encode(left), &encode(right)),
+            "expected {left} and {right} to match"
+        );
+    }
+    assert!(!same_windows_path_utf16(
+        &encode(r"C:\views\abc"),
+        &encode(r"C:\views\def")
+    ));
+}
+
+#[test]
+fn windows_verbatim_wide_nul_prefixes_drive_unc_and_rejects_nul() {
+    let encode = |value: &str| value.encode_utf16().collect::<Vec<u16>>();
+    let encode_nul = |value: &str| {
+        value
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let long_path = format!(r"C:\{}\target", "a".repeat(300));
+    let long_expected = format!(r"\\?\{long_path}");
+    for (input, expected) in [
+        (r"C:\views\target", r"\\?\C:\views\target"),
+        (r"C:/views/target", r"\\?\C:\views\target"),
+        (r"\\?\C:\views\target", r"\\?\C:\views\target"),
+        (r"\??\C:\views\target", r"\\?\C:\views\target"),
+        (r"\\server\share\target", r"\\?\UNC\server\share\target"),
+        (
+            r"\??\unc\server\share\target",
+            r"\\?\UNC\server\share\target",
+        ),
+        (long_path.as_str(), long_expected.as_str()),
+    ] {
+        assert_eq!(
+            windows_verbatim_wide_nul(&encode(input)).unwrap(),
+            encode_nul(expected),
+            "verbatim encoding for {input}"
+        );
+    }
+    let with_nul = vec![b'C' as u16, b':' as u16, 0, b'a' as u16];
+    let error = windows_verbatim_wide_nul(&with_nul).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn junction_reparse_buffer_encodes_layout_and_rejects_oversized_paths() {
+    const MOUNT_POINT_TAG: u32 = 0xA000_0003;
+    const MAX_REPARSE_BYTES: usize = 16 * 1024;
+
+    let target: Vec<u16> = r"C:\a".encode_utf16().collect();
+    let buffer = junction_reparse_buffer(&target, MOUNT_POINT_TAG, MAX_REPARSE_BYTES).unwrap();
+    let sub_bytes = r"\??\C:\a".len() * 2;
+    let print_bytes = r"C:\a".len() * 2;
+    let reparse_data_length = 8 + sub_bytes + 2 + print_bytes + 2;
+    assert_eq!(buffer.len(), 8 + reparse_data_length);
+    assert_eq!(
+        u32::from_le_bytes(buffer[0..4].try_into().unwrap()),
+        MOUNT_POINT_TAG
+    );
+    assert_eq!(
+        u16::from_le_bytes(buffer[4..6].try_into().unwrap()) as usize,
+        reparse_data_length
+    );
+    assert_eq!(u16::from_le_bytes(buffer[6..8].try_into().unwrap()), 0);
+    assert_eq!(u16::from_le_bytes(buffer[8..10].try_into().unwrap()), 0);
+    assert_eq!(
+        u16::from_le_bytes(buffer[10..12].try_into().unwrap()) as usize,
+        sub_bytes
+    );
+    assert_eq!(
+        u16::from_le_bytes(buffer[12..14].try_into().unwrap()) as usize,
+        sub_bytes + 2
+    );
+    assert_eq!(
+        u16::from_le_bytes(buffer[14..16].try_into().unwrap()) as usize,
+        print_bytes
+    );
+    assert_eq!(
+        &buffer[16 + sub_bytes..16 + sub_bytes + 2],
+        &0u16.to_le_bytes()
+    );
+    assert_eq!(&buffer[buffer.len() - 2..], &0u16.to_le_bytes());
+
+    let oversized = vec![b'a' as u16; MAX_REPARSE_BYTES / 2];
+    let error =
+        junction_reparse_buffer(&oversized, MOUNT_POINT_TAG, MAX_REPARSE_BYTES).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[cfg(windows)]
+#[test]
+fn falls_back_to_a_junction_only_when_symlink_privilege_is_missing() {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD};
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("managed");
+    let link = directory.path().join("target");
+    let denied = std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+    let error = junction_on_privilege_error(&source, &link, Err(denied)).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+    assert!(!link.exists());
+
+    let no_privilege = || {
+        Err(std::io::Error::from_raw_os_error(
+            ERROR_PRIVILEGE_NOT_HELD as i32,
+        ))
+    };
+    junction_on_privilege_error(&source, &link, no_privilege()).unwrap();
+    assert_eq!(std::fs::read_link(&link).unwrap(), source);
+
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(link.join("artifact"), b"cached").unwrap();
+    let existing_error = junction_on_privilege_error(&source, &link, no_privilege()).unwrap_err();
+    assert_eq!(existing_error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(source.join("artifact")).unwrap(), b"cached");
+    remove_link(&link).unwrap();
+    assert!(source.join("artifact").is_file());
+}
+
+#[cfg(windows)]
+#[test]
+fn restore_backup_removes_a_managed_junction() {
+    let directory = tempfile::tempdir().unwrap();
+    let managed = directory.path().join("managed");
+    let target_dir = directory.path().join("target");
+    let backup = directory.path().join("target-backup");
+    std::fs::create_dir(&managed).unwrap();
+    std::fs::create_dir(&backup).unwrap();
+    std::fs::write(backup.join("old"), b"keep-me").unwrap();
+    create_junction(&managed, &target_dir).unwrap();
+
+    restore_backup(&target_dir, &managed, &backup).unwrap();
+    assert_eq!(std::fs::read(target_dir.join("old")).unwrap(), b"keep-me");
+    assert!(managed.is_dir());
+}
+
+#[cfg(windows)]
+#[test]
+fn existing_junction_to_empty_view_is_not_treated_as_real_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let target = workspace.join("target");
+    let managed = view_dir(&config.target.root, &workspace);
+    std::fs::create_dir_all(&managed).unwrap();
+    create_junction(&managed, &target).unwrap();
+
+    let metadata = std::fs::symlink_metadata(&target).unwrap();
+    assert!(is_directory_link(&target, &metadata));
+    assert!(!is_real_dir(&target, &metadata));
+    assert!(!can_remove_existing(&config, &workspace, &target, false));
+
+    assert!(adopt_existing(&config, &workspace, &target, false).is_err());
+    assert!(managed.is_dir());
+    assert!(same_link_target(
+        &std::fs::read_link(&target).unwrap(),
+        &managed
+    ));
+    assert_eq!(place(&config, &workspace, &target, false).unwrap(), managed);
+}
+
+#[test]
 fn concurrent_retirements_get_distinct_staging_paths() {
     let directory = tempfile::tempdir().unwrap();
     let view = directory.path().join("v1/0123456789abcdef");

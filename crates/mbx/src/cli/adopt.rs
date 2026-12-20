@@ -129,7 +129,7 @@ pub(super) fn adopt_checkout(
         })
     };
     match std::fs::symlink_metadata(&target) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+        Ok(metadata) if crate::target::is_directory_link(&target, &metadata) => {
             return skipped("it is a link, not a directory of outputs".to_string());
         }
         Ok(metadata) if metadata.is_dir() => {}
@@ -259,10 +259,21 @@ pub(super) fn find_checkouts(root: &Path) -> Result<Vec<PathBuf>> {
             };
             if name == "Cargo.toml" && kind.is_file() {
                 has_manifest = true;
-            } else if name == "target" && kind.is_dir() {
-                has_target = true;
+            } else if name == "target" {
+                let path = entry.path();
+                if kind.is_dir()
+                    && std::fs::symlink_metadata(&path)
+                        .is_ok_and(|metadata| crate::target::is_real_dir(&path, &metadata))
+                {
+                    has_target = true;
+                }
             } else if kind.is_dir() && !name.to_string_lossy().starts_with('.') {
-                children.push(entry.path());
+                let path = entry.path();
+                if std::fs::symlink_metadata(&path)
+                    .is_ok_and(|metadata| crate::target::is_real_dir(&path, &metadata))
+                {
+                    children.push(path);
+                }
             }
         }
         if has_manifest && has_target {

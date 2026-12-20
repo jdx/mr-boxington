@@ -481,7 +481,7 @@ fn drop_dangling_managed_link(real_cargo: &OsStr, arguments: &[OsString]) {
     };
     if roots.target_dir != roots.workspace_root.join("target")
         || !std::fs::symlink_metadata(&roots.target_dir)
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            .is_ok_and(|metadata| crate::target::is_directory_link(&roots.target_dir, &metadata))
     {
         return;
     }
