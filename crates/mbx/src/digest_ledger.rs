@@ -477,7 +477,8 @@ fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for (slot, pair) in out.iter_mut().zip(pairs) {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
         *slot = (hi << 4) | lo;
