@@ -484,6 +484,32 @@ fn an_object_under_a_nested_target_stays_bound_to_it_when_the_root_is_mapped() {
     );
 }
 
+/// A prefix map is textual: `/repo` also rewrites `/repo-target`, which is
+/// still the target's object.
+#[test]
+fn a_sibling_target_sharing_the_root_text_stays_bound_when_the_root_is_mapped() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repo");
+    let target = directory.path().join("repo-target");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    let mappings = [
+        PathMapping::new(&root, "workspace"),
+        PathMapping::new(&target, "target"),
+    ];
+    let portable = Portable::from_values(
+        &mappings,
+        CcCompilerFamily::Gcc,
+        [root.to_str().unwrap().to_owned()],
+    );
+    let object = directory.path().join("generated.o");
+    std::fs::write(&object, b"\0${workspace}-target/gen.c\0").unwrap();
+    assert_eq!(
+        portable.retained(&object, &mappings),
+        Retained::Roots(BTreeSet::from(["target".to_owned()]))
+    );
+}
+
 /// The root the compiler was given can be a link to the directory the
 /// mappings name, as `/var` is to `/private/var`; the binding still holds.
 #[cfg(unix)]

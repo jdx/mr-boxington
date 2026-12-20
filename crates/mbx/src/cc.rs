@@ -902,15 +902,19 @@ impl Portable {
                     .into_iter()
                     .flatten()
                     {
-                        let Ok(relative) = root.strip_prefix(&value) else {
+                        // A prefix map rewrites text, so `/repo` also rewrites
+                        // `/repo-target`: match the textual prefix and keep
+                        // the suffix as written.
+                        let root_text = root.to_string_lossy().replace('\\', "/");
+                        let value_text = value.to_string_lossy().replace('\\', "/");
+                        let Some(rest) = root_text.strip_prefix(value_text.as_str()) else {
                             continue;
                         };
-                        if relative.as_os_str().is_empty() {
+                        if rest.is_empty() {
                             continue;
                         }
-                        let relative = relative.to_string_lossy().replace('\\', "/");
                         spellings
-                            .entry(format!("{mapped}/{relative}"))
+                            .entry(format!("{mapped}{rest}"))
                             .or_default()
                             .insert(&mapping.placeholder);
                     }

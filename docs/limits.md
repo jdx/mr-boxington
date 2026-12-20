@@ -728,6 +728,11 @@ derives from source paths, identical in every checkout. With GCC and Clang, mbx
 adds `-fdebug-prefix-map`, which does not touch `__FILE__`: debug information
 is shared, but an object that expands `__FILE__` stays tied to its checkout.
 
+The root map also covers a build script's `OUT_DIR` when it lies under the
+workspace, even with [`share_out_dir`](/configuration#share-out-dir) off: debug
+information then names `${workspace}/...` for generated sources instead of their
+literal path. Such an object stays tied to the checkout's target directory.
+
 Builds with `-C instrument-coverage` (for example `cargo llvm-cov`) are the
 exception. The coverage mapping records absolute source paths that `llvm-cov`
 reads back, so a restored artifact would report another checkout's files. Each
