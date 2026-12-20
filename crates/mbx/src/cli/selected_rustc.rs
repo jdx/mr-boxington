@@ -113,7 +113,13 @@ fn configured_rustc(
     if let Some(program) = configured {
         return Configured::Program(program);
     }
-    let directory = invocation_dir(working_dir, arguments);
+    // Where Cargo starts reading configuration: not the caller's directory
+    // for `cargo install`, which starts at `--path` or at Cargo home.
+    let directory = super::launch::config_root_for(
+        &invocation_dir(working_dir, arguments),
+        arguments,
+        environment,
+    );
     // `cargo-config2` does not follow `include`, and an included file can
     // name the compiler.
     if config_files_include_others(
@@ -231,6 +237,26 @@ mod tests {
         assert_eq!(
             configured_rustc(directory.path(), &arguments(&["build"]), &environment),
             Configured::Unresolvable
+        );
+    }
+
+    #[test]
+    fn an_install_reads_the_configuration_of_its_package_not_the_callers() {
+        let caller = tempfile::tempdir().unwrap();
+        std::fs::create_dir(caller.path().join(".cargo")).unwrap();
+        std::fs::write(
+            caller.path().join(".cargo/config.toml"),
+            "[build]\nrustc = \"/opt/callers\"\n",
+        )
+        .unwrap();
+        let package = tempfile::tempdir().unwrap();
+        let arguments = arguments(&["install", "--path", &package.path().display().to_string()]);
+        let home = tempfile::tempdir().unwrap();
+        let environment =
+            BTreeMap::from([("CARGO_HOME".to_string(), home.path().display().to_string())]);
+        assert_eq!(
+            configured_rustc(caller.path(), &arguments, &environment),
+            Configured::No
         );
     }
 

@@ -358,6 +358,17 @@ fn cargo_home(cwd: &Path, environment: &Environment) -> Option<PathBuf> {
 /// Where Cargo starts configuration discovery. `cargo install` skips the
 /// caller's directory: it starts at the package `--path` names, or at
 /// `CARGO_HOME` without one.
+/// [`config_root`] for an invocation in `cwd`, with Cargo home read the way
+/// the wrapper resolver reads it.
+pub(super) fn config_root_for(
+    cwd: &Path,
+    arguments: &[String],
+    overlay: &BTreeMap<String, String>,
+) -> PathBuf {
+    let home = cargo_home_for(cwd, overlay);
+    config_root(cwd, arguments, home.as_deref())
+}
+
 fn config_root(cwd: &Path, arguments: &[String], cargo_home: Option<&Path>) -> PathBuf {
     let Some((index, "install")) = cargo_subcommand_at(arguments) else {
         return cwd.to_path_buf();
