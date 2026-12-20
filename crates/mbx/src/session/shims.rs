@@ -635,19 +635,29 @@ pub(super) fn link_shared_path_shim(executable: &Path, destination: &Path) -> Re
 }
 
 #[cfg(unix)]
-fn is_usable_shared_shim(destination: &Path, _executable: &Path) -> bool {
+fn is_usable_shared_shim(destination: &Path, executable: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(destination)
-        .is_ok_and(|metadata| metadata.is_file() && (metadata.permissions().mode() & 0o111 != 0))
+    if !std::fs::symlink_metadata(destination).is_ok_and(|link| link.file_type().is_symlink()) {
+        return false;
+    }
+    let Ok(target) = std::fs::read_link(destination) else {
+        return false;
+    };
+    if !target
+        .file_name()
+        .is_some_and(|name| name == "mbx" || Some(name) == executable.file_name())
+    {
+        return false;
+    }
+    std::fs::metadata(destination).is_ok_and(|metadata| {
+        metadata.is_file() && metadata.len() > 0 && (metadata.permissions().mode() & 0o111 != 0)
+    })
 }
 
 #[cfg(windows)]
-fn is_usable_shared_shim(destination: &Path, executable: &Path) -> bool {
-    let expected_len = std::fs::metadata(executable).ok().map(|m| m.len());
-    std::fs::metadata(destination).is_ok_and(|existing| {
-        existing.is_file()
-            && (Some(existing.len()) == expected_len || is_complete_pe_executable(destination))
-    })
+fn is_usable_shared_shim(destination: &Path, _executable: &Path) -> bool {
+    std::fs::metadata(destination)
+        .is_ok_and(|existing| existing.is_file() && is_complete_pe_executable(destination))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1529,7 +1539,9 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let other_mbx = directory.path().join("other-mbx");
+            let other_dir = directory.path().join("other-install");
+            std::fs::create_dir_all(&other_dir).unwrap();
+            let other_mbx = other_dir.join("mbx");
             std::fs::write(&other_mbx, b"#!/bin/sh\nexit 0\n").unwrap();
             std::fs::set_permissions(&other_mbx, std::fs::Permissions::from_mode(0o755)).unwrap();
             std::os::unix::fs::symlink(&other_mbx, shims_dir.join(first)).unwrap();
@@ -1549,6 +1561,39 @@ mod tests {
                 other_mbx
             );
             std::fs::remove_file(shims_dir.join(first)).unwrap();
+
+            // An empty executable file is never accepted as a working shim.
+            let empty_exec = shims_dir.join(first);
+            std::fs::write(&empty_exec, b"").unwrap();
+            std::fs::set_permissions(&empty_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let shims =
+                install_path_shims_with(&shims_dir, &executable, resolve, |_, destination| {
+                    if destination.file_name().and_then(|n| n.to_str()) == Some(first) {
+                        eyre::bail!("simulated update failure")
+                    }
+                    std::fs::write(destination, b"mbx")?;
+                    Ok(())
+                })
+                .unwrap()
+                .expect("empty stub should be removed so remaining shims stay enabled");
+            assert!(!shims.compilers.contains_key(first));
+            assert!(!empty_exec.exists());
+
+            // A non-empty regular executable (not a symlink to mbx) is neither
+            // trusted as an mbx shim nor deleted, so `shims_dir` stays off `PATH`.
+            std::fs::write(&empty_exec, b"#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&empty_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let shims =
+                install_path_shims_with(&shims_dir, &executable, resolve, |_, destination| {
+                    if destination.file_name().and_then(|n| n.to_str()) == Some(first) {
+                        eyre::bail!("simulated update failure")
+                    }
+                    std::fs::write(destination, b"mbx")?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(shims.is_none());
+            std::fs::remove_file(&empty_exec).unwrap();
         }
 
         // A failed repair whose confirmed-incomplete file can be removed omits
