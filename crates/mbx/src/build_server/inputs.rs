@@ -169,7 +169,7 @@ pub(crate) fn collect(
             remaining_bytes = remaining_bytes.saturating_add(bytes);
         }
     }
-    inputs.sort_by(|left, right| right.0.cmp(&left.0));
+    inputs.sort_by_key(|input| std::cmp::Reverse(input.0));
     let mut remaining_inputs = inputs.len() as u64;
     for (unused, path, bytes) in &inputs {
         let expired = max_age.is_some_and(|max_age| *unused > max_age);
