@@ -204,7 +204,7 @@ pub fn dispatch() -> Option<ExitCode> {
     // toolset's or SDK's headers there, as a cross target cmake-rs set up does,
     // or named a compiler of its own that is not the one these belong to.
     if let Some(msvc) = super::msvc::MsvcEnvironment::from_process()
-        && !names_only_other_compilers(&arguments, &msvc)
+        && !names_only_other_compilers(&named_compilers(&arguments), &msvc)
     {
         if std::env::var_os("INCLUDE")
             .is_some_and(|include| super::msvc::MsvcEnvironment::include_has_headers(&include))
@@ -217,12 +217,12 @@ pub fn dispatch() -> Option<ExitCode> {
     Some(run_cmake(command, arguments))
 }
 
-/// Whether a configure names C or C++ compilers and none of them is `msvc`'s,
-/// so that the directories found for `msvc` are not what it compiles against.
-/// One language on `msvc` and another on a different compiler still needs them.
-fn names_only_other_compilers(arguments: &[OsString], msvc: &super::msvc::MsvcEnvironment) -> bool {
+/// The C and C++ compilers this invocation chose: the ones a configure names,
+/// or for `--build <dir>` the ones that tree's cache recorded, since a build
+/// step does not repeat them.
+fn named_compilers(arguments: &[OsString]) -> Vec<OsString> {
+    let mut compilers = Vec::new();
     let mut after_define = false;
-    let mut named = false;
     for argument in arguments {
         let Some(text) = argument.to_str() else {
             after_define = false;
@@ -236,20 +236,46 @@ fn names_only_other_compilers(arguments: &[OsString], msvc: &super::msvc::MsvcEn
             continue;
         };
         after_define = text == "-D";
-        let Some((key, value)) = definition.split_once('=') else {
-            continue;
-        };
-        if matches!(
-            key.split(':').next().unwrap(),
-            "CMAKE_C_COMPILER" | "CMAKE_CXX_COMPILER"
-        ) {
-            if msvc.is_for(OsStr::new(value)) {
-                return false;
-            }
-            named = true;
+        if let Some((key, value)) = definition.split_once('=')
+            && matches!(
+                key.split(':').next().unwrap(),
+                "CMAKE_C_COMPILER" | "CMAKE_CXX_COMPILER"
+            )
+        {
+            compilers.push(value.into());
         }
     }
-    named
+    let mut remaining = arguments.iter();
+    while let Some(argument) = remaining.next() {
+        if argument == "--build"
+            && let Some(directory) = remaining.next()
+            && let Ok(cache) = std::fs::read_to_string(Path::new(directory).join("CMakeCache.txt"))
+        {
+            for line in cache.lines() {
+                let Some((key, value)) = line.split_once('=') else {
+                    continue;
+                };
+                if matches!(
+                    key.split(':').next().unwrap(),
+                    "CMAKE_C_COMPILER" | "CMAKE_CXX_COMPILER"
+                ) && !value.is_empty()
+                {
+                    compilers.push(value.into());
+                }
+            }
+        }
+    }
+    compilers
+}
+
+/// Whether `compilers` is not empty and none of them is `msvc`'s, so that the
+/// directories found for `msvc` are not what the build compiles against. One
+/// language on `msvc` and another on a different compiler still needs them.
+fn names_only_other_compilers(compilers: &[OsString], msvc: &super::msvc::MsvcEnvironment) -> bool {
+    !compilers.is_empty()
+        && !compilers
+            .iter()
+            .any(|compiler| msvc.names_compiler(compiler))
 }
 
 /// Whether a CMake command line configures a build tree.
@@ -472,34 +498,49 @@ fn rewrite_compilers(
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_compiler_of_its_own_keeps_the_caller_environment() {
+    fn keeps_environment(values: &[&str]) -> bool {
         let msvc = super::super::msvc::MsvcEnvironment {
             compiler: "/vs/cl.exe".into(),
             ..Default::default()
         };
-        let arguments =
-            |values: &[&str]| -> Vec<OsString> { values.iter().map(OsString::from).collect() };
-        assert!(!names_only_other_compilers(
-            &arguments(&["-S", "src"]),
-            &msvc
-        ));
-        assert!(!names_only_other_compilers(
-            &arguments(&["-DCMAKE_C_COMPILER:FILEPATH=/vs/cl.exe"]),
-            &msvc
-        ));
-        assert!(names_only_other_compilers(
-            &arguments(&["-D", "CMAKE_CXX_COMPILER=/other/g++"]),
-            &msvc
-        ));
+        let arguments: Vec<OsString> = values.iter().map(OsString::from).collect();
+        !names_only_other_compilers(&named_compilers(&arguments), &msvc)
+    }
+
+    #[test]
+    fn a_compiler_of_its_own_keeps_the_caller_environment() {
+        assert!(keeps_environment(&["-S", "src"]));
+        assert!(keeps_environment(&[
+            "-DCMAKE_C_COMPILER:FILEPATH=/vs/cl.exe"
+        ]));
+        assert!(keeps_environment(&["-DCMAKE_C_COMPILER=cl"]));
+        assert!(keeps_environment(&["-D", "CMAKE_CXX_COMPILER=CL.EXE"]));
+        assert!(!keeps_environment(&["-D", "CMAKE_CXX_COMPILER=/other/g++"]));
         // One language on cl.exe still needs its environment.
-        assert!(!names_only_other_compilers(
-            &arguments(&[
-                "-DCMAKE_C_COMPILER=/vs/cl.exe",
-                "-DCMAKE_CXX_COMPILER=/other/clang-cl.exe"
-            ]),
-            &msvc
-        ));
+        assert!(keeps_environment(&[
+            "-DCMAKE_C_COMPILER=/vs/cl.exe",
+            "-DCMAKE_CXX_COMPILER=/other/clang-cl.exe"
+        ]));
+    }
+
+    #[test]
+    fn a_build_step_reads_the_compilers_its_tree_recorded() {
+        let tree = tempfile::tempdir().unwrap();
+        let build = tree.path().display().to_string();
+        std::fs::write(
+            tree.path().join("CMakeCache.txt"),
+            "CMAKE_CXX_COMPILER:FILEPATH=/other/g++\nCMAKE_C_COMPILER:FILEPATH=/other/gcc\n",
+        )
+        .unwrap();
+        assert!(!keeps_environment(&["--build", &build]));
+        std::fs::write(
+            tree.path().join("CMakeCache.txt"),
+            "CMAKE_C_COMPILER:FILEPATH=/vs/cl.exe\n",
+        )
+        .unwrap();
+        assert!(keeps_environment(&["--build", &build]));
+        // No cache to read: the environment is supplied.
+        assert!(keeps_environment(&["--build", "/no/such/tree"]));
     }
 
     #[test]

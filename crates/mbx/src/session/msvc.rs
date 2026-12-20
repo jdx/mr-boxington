@@ -72,6 +72,21 @@ impl MsvcEnvironment {
         same_path(&self.compiler, Path::new(candidate))
     }
 
+    /// Whether a compiler a build names -- a path, or a bare name that
+    /// CMake would look for -- is this environment's compiler.
+    pub(crate) fn names_compiler(&self, name: &OsStr) -> bool {
+        if self.is_for(name) {
+            return true;
+        }
+        let path = Path::new(name);
+        let bare = path.components().count() == 1;
+        let ours = self.compiler.file_name().map(OsStr::to_ascii_lowercase);
+        bare && ours.is_some_and(|ours| {
+            let given = name.to_ascii_lowercase();
+            given == ours || Path::new(&given).file_stem() == Path::new(&ours).file_stem()
+        })
+    }
+
     /// Whether `include` already lists a toolset's or a Windows SDK's headers,
     /// as the environment of a cross build that set up its own MSVC does.
     pub(crate) fn include_has_headers(include: &OsStr) -> bool {
@@ -400,6 +415,19 @@ mod tests {
         assert!(!found.lists.contains_key("INCLUDE"));
         assert!(found.values.contains_key("VCINSTALLDIR"));
         assert!(found.values.contains_key("UniversalCRTSdkDir"));
+    }
+
+    #[test]
+    fn a_bare_name_can_be_this_compiler() {
+        let environment = MsvcEnvironment {
+            compiler: "/vs/VC/bin/cl.exe".into(),
+            ..MsvcEnvironment::default()
+        };
+        assert!(environment.names_compiler(OsStr::new("cl")));
+        assert!(environment.names_compiler(OsStr::new("CL.EXE")));
+        assert!(environment.names_compiler(OsStr::new("/vs/VC/bin/cl.exe")));
+        assert!(!environment.names_compiler(OsStr::new("clang-cl")));
+        assert!(!environment.names_compiler(OsStr::new("/other/cl.exe")));
     }
 
     #[test]
