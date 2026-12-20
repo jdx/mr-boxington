@@ -433,9 +433,17 @@ fn wrap_targeted_compilers(
     executable: &Path,
     native: &NativeShims,
 ) -> Result<Vec<TargetedCompiler>> {
+    wrap_targeted_compilers_from(executable, native, std::env::vars())
+}
+
+pub(super) fn wrap_targeted_compilers_from(
+    executable: &Path,
+    native: &NativeShims,
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> Result<Vec<TargetedCompiler>> {
     let shims_dir = native.installation.as_path();
     let mut wrapped = Vec::new();
-    for (variable, value) in std::env::vars() {
+    for (variable, value) in vars {
         let Some(language) = targeted_compiler_language(&variable) else {
             continue;
         };
@@ -445,6 +453,14 @@ fn wrap_targeted_compilers(
         };
         let shim_name = targeted_shim_name(language, &variable, &real);
         let shim = native.install(executable, &shim_name)?;
+        // Also install the unhinted shim name in this installation so a
+        // previously configured build invoking `stable/mbx-c-<variable>` still
+        // finds an executable shim after mbx upgrades to a new installation
+        // path and the old installation is removed.
+        let base_name = base_targeted_shim_name(language, &variable);
+        if base_name != shim_name {
+            native.install(executable, &base_name)?;
+        }
         wrapped.push(TargetedCompiler {
             variable,
             shim_name,
