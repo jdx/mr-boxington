@@ -946,22 +946,25 @@ fn path_without_shim(shim: &Path, path: &OsStr) -> Result<OsString> {
     // on WSL. Only an alias of the shim directory can have the same file ID.
     #[cfg(unix)]
     let shim_metadata = shim_dir.metadata().ok();
-    std::env::join_paths(std::env::split_paths(path).filter(|directory| {
-        if directory == shim_dir {
-            return false;
-        }
-        #[cfg(unix)]
-        if let Some(shim) = &shim_metadata {
-            use std::os::unix::fs::MetadataExt;
-            let Ok(entry) = directory.metadata() else {
-                return true;
-            };
-            if (entry.dev(), entry.ino()) != (shim.dev(), shim.ino()) {
-                return true;
+    std::env::join_paths(crate::util::filter_paths(
+        std::env::split_paths(path),
+        |directory| {
+            if directory == shim_dir {
+                return false;
             }
-        }
-        !same_path(directory, shim_dir)
-    }))
+            #[cfg(unix)]
+            if let Some(shim) = &shim_metadata {
+                use std::os::unix::fs::MetadataExt;
+                let Ok(entry) = directory.metadata() else {
+                    return true;
+                };
+                if (entry.dev(), entry.ino()) != (shim.dev(), shim.ino()) {
+                    return true;
+                }
+            }
+            !same_path(directory, shim_dir)
+        },
+    ))
     .map_err(Into::into)
 }
 

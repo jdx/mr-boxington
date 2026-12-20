@@ -5,6 +5,57 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Preserve PATH order and duplicates. Only overlap independent probes once
+/// the scan has spent a millisecond on I/O, as on a network or WSL mount.
+pub(crate) fn filter_paths(
+    paths: impl Iterator<Item = PathBuf>,
+    keep: impl Fn(&Path) -> bool + Sync,
+) -> Vec<PathBuf> {
+    let started = std::time::Instant::now();
+    let mut kept = Vec::new();
+    let mut paths = paths;
+    for path in paths.by_ref() {
+        if keep(&path) {
+            kept.push(path);
+        }
+        if started.elapsed() >= Duration::from_millis(1) {
+            break;
+        }
+    }
+    let remaining: Vec<_> = paths.collect();
+    if remaining.len() < 8 {
+        kept.extend(remaining.into_iter().filter(|path| keep(path)));
+        return kept;
+    }
+    let mut decisions = vec![None; remaining.len()];
+    std::thread::scope(|scope| {
+        let size = remaining.len().div_ceil(4);
+        let mut workers = Vec::with_capacity(4);
+        for (chunk, results) in remaining.chunks(size).zip(decisions.chunks_mut(size)) {
+            let keep = &keep;
+            // A refused thread leaves the chunk for the caller.
+            if let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                for (path, result) in chunk.iter().zip(results) {
+                    *result = Some(keep(path));
+                }
+            }) {
+                workers.push(worker);
+            }
+        }
+        // The shim mutates PATH next. Explicit joins wait for TLS destructors.
+        for worker in workers {
+            worker.join().expect("PATH probe panicked");
+        }
+    });
+    kept.extend(
+        remaining
+            .into_iter()
+            .zip(decisions)
+            .filter_map(|(path, result)| result.unwrap_or_else(|| keep(&path)).then_some(path)),
+    );
+    kept
+}
+
 /// Capture clock-independent snapshots for compiler inputs known up front.
 ///
 /// A source file is snapshotted by its metadata change token, which catches a
@@ -841,6 +892,23 @@ pub fn random_string(length: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slow_path_probes_preserve_order_and_duplicate_entries() {
+        let paths = (0..37).map(|i| std::path::PathBuf::from((i % 5).to_string()));
+        let kept = super::filter_paths(paths.clone(), |path| {
+            if path == std::path::Path::new("0") {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            path != std::path::Path::new("2")
+        });
+        assert_eq!(
+            kept,
+            paths
+                .filter(|p| p != std::path::Path::new("2"))
+                .collect::<Vec<_>>()
+        );
+    }
+
     use super::*;
 
     #[cfg(unix)]

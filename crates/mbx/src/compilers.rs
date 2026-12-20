@@ -396,11 +396,10 @@ fn installed() -> Vec<PathBuf> {
         found.push(compiler);
     }
     if let Some(paths) = std::env::var_os("PATH") {
-        found.extend(
-            std::env::split_paths(&paths)
-                .map(|directory| directory.join(&executable))
-                .filter(|compiler| compiler.is_absolute() && compiler.is_file()),
-        );
+        found.extend(crate::util::filter_paths(
+            std::env::split_paths(&paths).map(|directory| directory.join(&executable)),
+            |compiler| compiler.is_absolute() && compiler.is_file(),
+        ));
     }
     // A rustup proxy or a version manager's shim picks a compiler when it
     // runs, and a proxy asked for its version can install the toolchain a
