@@ -80,17 +80,28 @@ impl CcShims {
     ///
     /// Each C compiler is pinned under its pre-rename name as well, because the
     /// name a build invokes is the one its makefiles recorded, which an older
-    /// mbx may have written. See [`legacy_cc_shim_name`].
+    /// mbx may have written. See [`legacy_cc_shim_name`]. Likewise, a hinted
+    /// shim name (`mbx-c-clang-cl-...`) also pins the unhinted name
+    /// (`mbx-c-...`) so builds configured before the hint was added keep
+    /// reaching the same compiler.
     pub(super) fn pins(&self) -> BTreeMap<String, PathBuf> {
-        self.targeted
-            .iter()
-            .flat_map(|targeted| {
-                legacy_cc_shim_name(&targeted.shim_name)
-                    .into_iter()
-                    .chain(std::iter::once(targeted.shim_name.clone()))
-                    .map(|name| (name, targeted.real.clone()))
-            })
-            .collect()
+        let mut pins = BTreeMap::new();
+        for targeted in &self.targeted {
+            let mut insert = |name: String| {
+                if let Some(legacy) = legacy_cc_shim_name(&name) {
+                    pins.insert(legacy, targeted.real.clone());
+                }
+                pins.insert(name, targeted.real.clone());
+            };
+            if let Some(language) = targeted_compiler_language(&targeted.variable) {
+                let base = base_targeted_shim_name(language, &targeted.variable);
+                if base != targeted.shim_name {
+                    insert(base);
+                }
+            }
+            insert(targeted.shim_name.clone());
+        }
+        pins
     }
 }
 
@@ -422,9 +433,17 @@ fn wrap_targeted_compilers(
     executable: &Path,
     native: &NativeShims,
 ) -> Result<Vec<TargetedCompiler>> {
+    wrap_targeted_compilers_from(executable, native, std::env::vars())
+}
+
+pub(super) fn wrap_targeted_compilers_from(
+    executable: &Path,
+    native: &NativeShims,
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> Result<Vec<TargetedCompiler>> {
     let shims_dir = native.installation.as_path();
     let mut wrapped = Vec::new();
-    for (variable, value) in std::env::vars() {
+    for (variable, value) in vars {
         let Some(language) = targeted_compiler_language(&variable) else {
             continue;
         };
@@ -432,14 +451,16 @@ fn wrap_targeted_compilers(
             debug!("{variable} does not name a single executable; it is left as it is");
             continue;
         };
-        // Named for the variable so one shim binary can serve several
-        // compilers, telling them apart by the name it was invoked under.
-        let shim_name = format!(
-            "{}-{}",
-            language.shim_stem(),
-            variable.to_ascii_lowercase().replace(['.', '/'], "_")
-        );
+        let shim_name = targeted_shim_name(language, &variable, &real);
         let shim = native.install(executable, &shim_name)?;
+        // Also install the unhinted shim name in this installation so a
+        // previously configured build invoking `stable/mbx-c-<variable>` still
+        // finds an executable shim after mbx upgrades to a new installation
+        // path and the old installation is removed.
+        let base_name = base_targeted_shim_name(language, &variable);
+        if base_name != shim_name {
+            native.install(executable, &base_name)?;
+        }
         wrapped.push(TargetedCompiler {
             variable,
             shim_name,
@@ -449,6 +470,61 @@ fn wrap_targeted_compilers(
     }
     wrapped.sort_by(|left, right| left.variable.cmp(&right.variable));
     Ok(wrapped)
+}
+
+/// The unhinted shim stem for a targeted compiler variable, such as
+/// `mbx-c-cc_aarch64-unknown-linux-musl`.
+pub(super) fn base_targeted_shim_name(language: CcLanguage, variable: &str) -> String {
+    format!(
+        "{}-{}",
+        language.shim_stem(),
+        variable.to_ascii_lowercase().replace(['.', '/'], "_")
+    )
+}
+
+/// Compiler family hint extracted from a compiler executable's file name so
+/// `cc-rs` can still identify the compiler family if its `-E` probe fails and
+/// it falls back to inspecting the compiler's basename.
+///
+/// For example, `clang-cl` on Unix treats probe paths starting with `/w`, `/o`,
+/// or `/c` (such as `/work/...` or `/opt/...`) as MSVC options and exits 1 with
+/// `error: no input files`. `cc-rs` handles that failure by checking the
+/// compiler executable's basename for `"clang-cl"`, trailing `"cl"`, `"clang"`,
+/// or `"zig"`.
+fn compiler_family_hint(real: &Path) -> Option<&'static str> {
+    let name = real.file_name()?.to_str()?;
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("clang-cl") {
+        return Some("clang-cl");
+    }
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if stem == "cl" {
+        return Some("cl");
+    }
+    if lower.contains("clang") {
+        return Some("clang");
+    }
+    if lower.contains("zig") {
+        return Some("zig");
+    }
+    None
+}
+
+/// File stem of the shim installed for a targeted compiler variable.
+///
+/// Named for the variable so one shim binary can serve several compilers,
+/// telling them apart by the name it was invoked under. When the underlying
+/// compiler's basename carries a family hint that `cc-rs` inspects on probe
+/// fallback, that hint is preserved in the shim stem while keeping clear of
+/// suffixes (`-cc`, `-gcc`) that `autotools` reads as cross-compiler prefixes.
+pub(super) fn targeted_shim_name(language: CcLanguage, variable: &str, real: &Path) -> String {
+    let var = variable.to_ascii_lowercase().replace(['.', '/'], "_");
+    let stem = language.shim_stem();
+    match compiler_family_hint(real) {
+        Some("cl") => format!("{stem}-msvc-{var}-cl"),
+        Some(hint) => format!("{stem}-{hint}-{var}"),
+        None => format!("{stem}-{var}"),
+    }
 }
 
 /// Resolve a compiler a build named, rejecting anything that is not one path.

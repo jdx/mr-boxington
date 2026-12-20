@@ -1,8 +1,10 @@
 #[cfg(unix)]
 use super::shims::remove_stranded_binary_shims;
 #[cfg(unix)]
-use super::shims::{ShimLease, first_in_path};
-use super::shims::{binary_identity, installation_identity};
+use super::shims::{NATIVE_SHIMS_ENV, ShimLease, first_in_path};
+use super::shims::{
+    binary_identity, installation_identity, targeted_shim_name, wrap_targeted_compilers_from,
+};
 use super::shims::{is_shim_directory, mark_shim_directory};
 use super::*;
 use crate::config::{SummaryStyle, SweepTriggers};
@@ -2353,23 +2355,30 @@ fn a_cross_compiler_is_pinned_under_its_pre_rename_name_too() {
 /// variable can carry has to stay clear of both suffixes.
 #[test]
 fn no_shim_name_can_be_read_as_a_cross_compiler_prefix() {
-    let targeted = |variable: &str, language: CcLanguage| {
-        format!(
-            "{}-{}",
-            language.shim_stem(),
-            variable.to_ascii_lowercase().replace(['.', '/'], "_")
-        )
-    };
-    let names = [
-        CC_SHIM_STEM.to_string(),
-        CXX_SHIM_STEM.to_string(),
-        targeted("TARGET_CC", CcLanguage::C),
-        targeted("TARGET_CXX", CcLanguage::Cxx),
-        targeted("CC_aarch64-unknown-linux-musl", CcLanguage::C),
-        targeted("CXX_aarch64-unknown-linux-musl", CcLanguage::Cxx),
-    ]
-    .into_iter()
-    .chain(PATH_SHIM_NAMES.iter().map(|(name, _)| (*name).to_string()));
+    let compilers = [
+        Path::new("/usr/bin/gcc"),
+        Path::new("/usr/bin/cc"),
+        Path::new("/usr/bin/clang"),
+        Path::new("/usr/bin/clang-cl"),
+        Path::new("/usr/bin/zig-cc"),
+        Path::new("/msvc/cl.exe"),
+    ];
+    let variables = [
+        ("TARGET_CC", CcLanguage::C),
+        ("TARGET_CXX", CcLanguage::Cxx),
+        ("CC_aarch64-unknown-linux-musl", CcLanguage::C),
+        ("CXX_aarch64-unknown-linux-musl", CcLanguage::Cxx),
+        ("CC_x86_64_pc_windows_msvc", CcLanguage::C),
+        ("CXX_x86_64_pc_windows_msvc", CcLanguage::Cxx),
+    ];
+    let names = [CC_SHIM_STEM.to_string(), CXX_SHIM_STEM.to_string()]
+        .into_iter()
+        .chain(variables.into_iter().flat_map(|(variable, language)| {
+            compilers
+                .into_iter()
+                .map(move |compiler| targeted_shim_name(language, variable, compiler))
+        }))
+        .chain(PATH_SHIM_NAMES.iter().map(|(name, _)| (*name).to_string()));
     for name in names {
         // The absolute form is what a build script reads, and it is the whole
         // path that the suffix is stripped from.
@@ -2380,6 +2389,270 @@ fn no_shim_name_can_be_read_as_a_cross_compiler_prefix() {
                 "{installed} ends in {suffix}, which autoconf tooling reads as a machine triple"
             );
         }
+    }
+}
+
+#[test]
+fn targeted_shim_name_preserves_cc_rs_fallback_compiler_hints() {
+    let cases = [
+        (
+            CcLanguage::C,
+            "CC_x86_64_pc_windows_msvc",
+            "clang-cl",
+            "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc",
+        ),
+        (
+            CcLanguage::C,
+            "CC_x86_64_pc_windows_msvc",
+            "/usr/bin/clang-cl",
+            "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc",
+        ),
+        (
+            CcLanguage::C,
+            "CC_x86_64_pc_windows_msvc",
+            "/opt/llvm/bin/clang-cl-18",
+            "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc",
+        ),
+        (
+            CcLanguage::C,
+            "CC_x86_64_pc_windows_msvc",
+            "/opt/llvm/bin/clang-cl.exe",
+            "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc",
+        ),
+        (
+            CcLanguage::Cxx,
+            "CXX_x86_64_pc_windows_msvc",
+            "CLANG-CL.EXE",
+            "mbx-cxx-clang-cl-cxx_x86_64_pc_windows_msvc",
+        ),
+        (
+            CcLanguage::C,
+            "TARGET_CC",
+            "/usr/bin/clang-cl",
+            "mbx-c-clang-cl-target_cc",
+        ),
+        (
+            CcLanguage::C,
+            "CC_aarch64_unknown_linux_gnu",
+            "/usr/bin/clang-19",
+            "mbx-c-clang-cc_aarch64_unknown_linux_gnu",
+        ),
+        (
+            CcLanguage::Cxx,
+            "CXX_aarch64_unknown_linux_gnu",
+            "/usr/bin/clang++",
+            "mbx-cxx-clang-cxx_aarch64_unknown_linux_gnu",
+        ),
+        (
+            CcLanguage::C,
+            "CC_x86_64_unknown_linux_gnu",
+            "/usr/bin/zig-cc",
+            "mbx-c-zig-cc_x86_64_unknown_linux_gnu",
+        ),
+        (
+            CcLanguage::C,
+            "CC_x86_64_pc_windows_msvc",
+            "/msvc/cl.exe",
+            "mbx-c-msvc-cc_x86_64_pc_windows_msvc-cl",
+        ),
+        (
+            CcLanguage::Cxx,
+            "CXX_x86_64_pc_windows_msvc",
+            "/msvc/cl.exe",
+            "mbx-cxx-msvc-cxx_x86_64_pc_windows_msvc-cl",
+        ),
+        (
+            CcLanguage::C,
+            "CC_aarch64-unknown-linux-musl",
+            "/usr/bin/aarch64-linux-musl-gcc",
+            "mbx-c-cc_aarch64-unknown-linux-musl",
+        ),
+    ];
+    for (language, variable, real, expected) in cases {
+        let name = targeted_shim_name(language, variable, Path::new(real));
+        assert_eq!(name, expected, "{variable}={real}");
+        assert_eq!(cc_shim_language(&name), Some(language), "{name}");
+        assert_ne!(
+            name, CLANG_CL_ALIAS,
+            "targeted shim must dispatch through the cached cc shim, not the uncached alias"
+        );
+    }
+}
+
+#[test]
+fn hinted_targeted_compiler_pins_both_hinted_and_legacy_names() {
+    let real = PathBuf::from("/usr/bin/clang-cl");
+    let shim_name = targeted_shim_name(CcLanguage::C, "CC_x86_64_pc_windows_msvc", &real);
+    let shims = CcShims {
+        msvc: None,
+        cc: None,
+        cxx: None,
+        targeted: vec![TargetedCompiler {
+            variable: "CC_x86_64_pc_windows_msvc".into(),
+            shim_name: shim_name.clone(),
+            shim: PathBuf::from(format!("/session/{shim_name}")),
+            real: real.clone(),
+        }],
+    };
+    let pins = shims.pins();
+    assert_eq!(
+        pins.get("mbx-c-clang-cl-cc_x86_64_pc_windows_msvc"),
+        Some(&real)
+    );
+    assert_eq!(pins.get("mbx-c-cc_x86_64_pc_windows_msvc"), Some(&real));
+    assert_eq!(pins.get("mbx-cc-cc_x86_64_pc_windows_msvc"), Some(&real));
+    assert_eq!(
+        lookup_pinned_path_shim(&pins, "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc"),
+        Some(&real)
+    );
+    assert_eq!(
+        lookup_pinned_path_shim(&pins, "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc.exe"),
+        Some(&real)
+    );
+    assert_eq!(
+        lookup_pinned_path_shim(&pins, "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc.EXE"),
+        Some(&real)
+    );
+}
+
+#[test]
+fn upgraded_installation_keeps_unhinted_targeted_forwarder_resolvable() {
+    let directory = tempfile::tempdir().unwrap();
+    let persistent_shims = directory.path().join("shims");
+    let old_install = persistent_shims.join("native").join("install-old");
+    let new_install = persistent_shims.join("native").join("install-new");
+    std::fs::create_dir_all(&old_install).unwrap();
+    std::fs::create_dir_all(&new_install).unwrap();
+
+    let compiler = directory.path().join("clang-cl");
+    std::fs::write(&compiler, b"#!/bin/sh\nexit 0\n").unwrap();
+
+    let old_exe = directory.path().join("mbx-old");
+    let new_exe = directory.path().join("mbx-new");
+    std::fs::write(&old_exe, b"#!/bin/sh\necho old \"$0\"\n").unwrap();
+    std::fs::write(&new_exe, b"#!/bin/sh\necho new \"$0\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [&compiler, &old_exe, &new_exe] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    // Simulate a pre-upgrade mbx that installed only the unhinted shim name.
+    let old_native = NativeShims::new(&persistent_shims, old_install.clone());
+    let recorded_path = old_native
+        .install(&old_exe, "mbx-c-cc_x86_64_pc_windows_msvc")
+        .unwrap();
+    assert!(recorded_path.exists());
+
+    // Remove the old installation (upgrade to a new path).
+    std::fs::remove_dir_all(&old_install).unwrap();
+
+    // The upgraded mbx wraps the same variable with the hinted shim name.
+    let new_native = NativeShims::new(&persistent_shims, new_install.clone());
+    let wrapped = wrap_targeted_compilers_from(
+        &new_exe,
+        &new_native,
+        [(
+            "CC_x86_64_pc_windows_msvc".to_string(),
+            compiler.to_string_lossy().into_owned(),
+        )],
+    )
+    .unwrap();
+    assert_eq!(wrapped.len(), 1);
+    assert_eq!(
+        wrapped[0].shim_name,
+        "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc"
+    );
+    assert!(
+        new_install
+            .join(shim_file_name("mbx-c-cc_x86_64_pc_windows_msvc"))
+            .exists(),
+        "upgraded installation must also provide the unhinted shim name"
+    );
+
+    #[cfg(unix)]
+    {
+        // Invoking the previously recorded stable forwarder must resolve to the
+        // new installation both inside a session (with MBX_NATIVE_SHIMS_DIR)
+        // and outside one (scanning native/*).
+        let with_env = Command::new(&recorded_path)
+            .env(NATIVE_SHIMS_ENV, &new_install)
+            .output()
+            .unwrap();
+        assert!(
+            with_env.status.success(),
+            "forwarder failed with env: {}",
+            String::from_utf8_lossy(&with_env.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&with_env.stdout).contains("new "),
+            "unexpected output: {}",
+            String::from_utf8_lossy(&with_env.stdout)
+        );
+
+        let without_env = Command::new(&recorded_path)
+            .env_remove(NATIVE_SHIMS_ENV)
+            .output()
+            .unwrap();
+        assert!(
+            without_env.status.success(),
+            "forwarder failed without env: {}",
+            String::from_utf8_lossy(&without_env.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&without_env.stdout).contains("new "),
+            "unexpected output: {}",
+            String::from_utf8_lossy(&without_env.stdout)
+        );
+    }
+}
+
+#[test]
+fn unpinned_targeted_shim_fails_instead_of_falling_back_to_host_compiler() {
+    for (language, name) in [
+        (CcLanguage::C, "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc"),
+        (
+            CcLanguage::C,
+            "mbx-c-clang-cl-cc_x86_64_pc_windows_msvc.exe",
+        ),
+        (
+            CcLanguage::Cxx,
+            "mbx-cxx-clang-cl-cxx_x86_64_pc_windows_msvc",
+        ),
+        (CcLanguage::C, "mbx-cc-cc_aarch64-unknown-linux-musl"),
+    ] {
+        let error = real_compiler_with(
+            language,
+            Some(name),
+            None,
+            Some(OsString::from("/usr/bin/cc")),
+            |_| Ok(OsString::from("/usr/bin/cc")),
+        )
+        .expect_err("unpinned targeted shim must not fall back to host compiler");
+        assert!(
+            error.to_string().contains(name),
+            "error should name the unpinned targeted shim: {error}"
+        );
+    }
+
+    // Plain host shims still fall back to MBX_REAL_CC / MBX_REAL_CXX.
+    for (language, name, host) in [
+        (CcLanguage::C, "mbx-c", "/usr/bin/cc"),
+        (CcLanguage::C, "mbx-c.exe", "cl.exe"),
+        (CcLanguage::C, "mbx-cc", "/usr/bin/cc"),
+        (CcLanguage::Cxx, "mbx-cxx", "/usr/bin/c++"),
+    ] {
+        let resolved = real_compiler_with(
+            language,
+            Some(name),
+            None,
+            Some(OsString::from(host)),
+            |_| panic!("host pin should satisfy lookup"),
+        )
+        .unwrap();
+        assert_eq!(resolved, OsString::from(host), "{name}");
     }
 }
 
