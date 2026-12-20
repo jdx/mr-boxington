@@ -1003,7 +1003,7 @@ fn move_into_view(target_dir: &Path, managed: &Path) -> Result<()> {
 fn restore_backup(target_dir: &Path, managed: &Path, backup: &Path) -> Result<()> {
     match std::fs::symlink_metadata(target_dir) {
         Ok(metadata)
-            if metadata.file_type().is_symlink()
+            if is_directory_link(&metadata)
                 && std::fs::read_link(target_dir).is_ok_and(|link| link == managed) =>
         {
             remove_link(target_dir).wrap_err("could not remove the failed managed link")?;
@@ -1458,9 +1458,8 @@ pub(crate) fn is_profile_output_dir(name: &std::ffi::OsStr) -> bool {
 ///
 /// A missing link is not fatal on its own -- cargo is told where to write
 /// either way -- but it is refused rather than forced when something real is
-/// already there, and Windows only allows a symlink to be created by a
-/// privileged or developer-mode process, where the honest answer is to leave
-/// the outputs where cargo would have put them.
+/// already there. Windows falls back to an NTFS junction when it refuses a
+/// symlink for lack of privilege.
 fn link_view(target_dir: &Path, managed: &Path, workspace_root: &Path) -> Result<Link> {
     link_view_with(target_dir, managed, workspace_root, || {})
 }
@@ -1605,7 +1604,7 @@ fn replaceable_managed_link(existing: &Path, managed: &Path, workspace_root: &Pa
     existing.parent() == managed.parent() && matches!(existing.try_exists(), Ok(false))
 }
 
-/// Unlink a directory symlink without following it.
+/// Unlink a directory symlink or junction without following it.
 ///
 /// Windows unlinks one with `remove_dir` -- it removes the link, never what the
 /// link points at -- while `remove_file` refuses. Unix is the other way round.
@@ -1620,6 +1619,23 @@ fn remove_link(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Whether `metadata` describes a symlink (or, on Windows, a reparse point
+/// such as an NTFS junction). Callers still confirm the link target with
+/// `std::fs::read_link`, which fails for unrelated reparse points.
+pub(crate) fn is_directory_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
 #[cfg(unix)]
 fn symlink_dir(source: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(source, link)
@@ -1627,7 +1643,216 @@ fn symlink_dir(source: &Path, link: &Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn symlink_dir(source: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_dir(source, link)
+    let result = std::os::windows::fs::symlink_dir(source, link);
+    junction_on_privilege_error(source, link, result)
+}
+
+#[cfg(windows)]
+fn junction_on_privilege_error(
+    source: &Path,
+    link: &Path,
+    result: std::io::Result<()>,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+
+    match result {
+        Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32) => {}
+        result => return result,
+    }
+
+    // Stage the reparse point on the same volume. A failed junction creation
+    // can leave an ordinary directory behind, and a concurrent build must
+    // never see that directory at the final target path.
+    let parent = link
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let staging = tempfile::Builder::new()
+        .prefix(".mbx-target-link-")
+        .tempdir_in(parent.unwrap_or_else(|| Path::new(".")))?;
+    let staged_link = staging.path().join("link");
+    create_junction(source, &staged_link)?;
+    if let Err(error) = std::fs::rename(&staged_link, link) {
+        let _ = remove_link(&staged_link);
+        // Renaming a directory/junction onto an existing path fails with
+        // ERROR_ACCESS_DENIED on Windows rather than ERROR_ALREADY_EXISTS.
+        // Normalize that so callers handle a concurrent link race like
+        // `symlink_dir`.
+        if error.kind() == std::io::ErrorKind::PermissionDenied
+            && std::fs::symlink_metadata(link).is_ok()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                error,
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_junction(target: &Path, link: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+    use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
+
+    // `std::path::absolute` preserves non-existent targets (unlike
+    // `canonicalize`), matching symlink creation before the view exists.
+    let abs_target = std::path::absolute(target)?;
+    let raw_utf16: Vec<u16> = abs_target
+        .as_os_str()
+        .encode_wide()
+        .map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u })
+        .collect();
+    let buffer = junction_reparse_buffer(
+        &raw_utf16,
+        IO_REPARSE_TAG_MOUNT_POINT,
+        MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize,
+    )?;
+    let buffer_len = u32::try_from(buffer.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction reparse buffer exceeds u32::MAX",
+        )
+    })?;
+
+    std::fs::create_dir(link)?;
+    let set_result = (|| -> std::io::Result<()> {
+        let dir = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(link)?;
+        let mut bytes_returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                dir.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                buffer.as_ptr().cast(),
+                buffer_len,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if set_result.is_err() {
+        let _ = std::fs::remove_dir(link);
+    }
+    set_result
+}
+
+#[cfg(any(windows, test))]
+fn junction_reparse_buffer(
+    target_utf16: &[u16],
+    reparse_tag: u32,
+    max_buffer_size: usize,
+) -> std::io::Result<Vec<u8>> {
+    let (substitute_utf16, print_utf16) = junction_reparse_names(target_utf16);
+    let too_long = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target path exceeds maximum NTFS reparse buffer size",
+        )
+    };
+    let sub_bytes = substitute_utf16.len().checked_mul(2).ok_or_else(too_long)?;
+    let print_bytes = print_utf16.len().checked_mul(2).ok_or_else(too_long)?;
+    let print_offset = sub_bytes.checked_add(2).ok_or_else(too_long)?;
+    let path_buf_len = print_offset
+        .checked_add(print_bytes)
+        .and_then(|length| length.checked_add(2))
+        .ok_or_else(too_long)?;
+    // REPARSE_DATA_BUFFER header (8 bytes) + mount point header (8 bytes) + path buffer.
+    let reparse_data_length = 8usize.checked_add(path_buf_len).ok_or_else(too_long)?;
+    let total_len = 8usize
+        .checked_add(reparse_data_length)
+        .ok_or_else(too_long)?;
+    if total_len > max_buffer_size {
+        return Err(too_long());
+    }
+    let reparse_data_length_u16 = u16::try_from(reparse_data_length).map_err(|_| too_long())?;
+    let sub_bytes_u16 = u16::try_from(sub_bytes).map_err(|_| too_long())?;
+    let print_offset_u16 = u16::try_from(print_offset).map_err(|_| too_long())?;
+    let print_bytes_u16 = u16::try_from(print_bytes).map_err(|_| too_long())?;
+
+    let mut buffer = Vec::with_capacity(total_len);
+    buffer.extend_from_slice(&reparse_tag.to_le_bytes());
+    buffer.extend_from_slice(&reparse_data_length_u16.to_le_bytes());
+    buffer.extend_from_slice(&0u16.to_le_bytes()); // Reserved
+    buffer.extend_from_slice(&0u16.to_le_bytes()); // SubstituteNameOffset
+    buffer.extend_from_slice(&sub_bytes_u16.to_le_bytes()); // SubstituteNameLength
+    buffer.extend_from_slice(&print_offset_u16.to_le_bytes()); // PrintNameOffset
+    buffer.extend_from_slice(&print_bytes_u16.to_le_bytes()); // PrintNameLength
+    for unit in substitute_utf16 {
+        buffer.extend_from_slice(&unit.to_le_bytes());
+    }
+    buffer.extend_from_slice(&0u16.to_le_bytes());
+    for unit in print_utf16 {
+        buffer.extend_from_slice(&unit.to_le_bytes());
+    }
+    buffer.extend_from_slice(&0u16.to_le_bytes());
+    Ok(buffer)
+}
+
+#[cfg(any(windows, test))]
+fn junction_reparse_names(target_utf16: &[u16]) -> (Vec<u16>, Vec<u16>) {
+    const NT_PREFIX: [u16; 4] = [b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16];
+    const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const VERBATIM_UNC: [u16; 8] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+    const UNC_PREFIX: [u16; 2] = [b'\\' as u16, b'\\' as u16];
+    const NT_UNC: [u16; 8] = [
+        b'\\' as u16,
+        b'?' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+
+    if target_utf16.starts_with(&NT_PREFIX) {
+        let print = target_utf16[4..].to_vec();
+        (target_utf16.to_vec(), print)
+    } else if target_utf16.starts_with(&VERBATIM_UNC) {
+        let mut sub = NT_UNC.to_vec();
+        sub.extend_from_slice(&target_utf16[8..]);
+        let mut print = UNC_PREFIX.to_vec();
+        print.extend_from_slice(&target_utf16[8..]);
+        (sub, print)
+    } else if target_utf16.starts_with(&VERBATIM_PREFIX) {
+        let mut sub = NT_PREFIX.to_vec();
+        sub.extend_from_slice(&target_utf16[4..]);
+        let print = target_utf16[4..].to_vec();
+        (sub, print)
+    } else if target_utf16.starts_with(&UNC_PREFIX) {
+        let mut sub = NT_UNC.to_vec();
+        sub.extend_from_slice(&target_utf16[2..]);
+        (sub, target_utf16.to_vec())
+    } else {
+        let mut sub = NT_PREFIX.to_vec();
+        sub.extend_from_slice(target_utf16);
+        (sub, target_utf16.to_vec())
+    }
 }
 
 /// Mark an existing managed view as used when this build wrote into it.
