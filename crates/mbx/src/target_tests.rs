@@ -84,11 +84,54 @@ fn junction_reparse_names_handles_drive_verbatim_and_unc_paths() {
             r"\??\UNC\server\share\views\abc",
             r"\\server\share\views\abc",
         ),
+        (
+            r"\\?\unc\server\share\views\abc",
+            r"\??\UNC\server\share\views\abc",
+            r"\\server\share\views\abc",
+        ),
+        (
+            r"\\?\Unc\server\share\views\abc",
+            r"\??\UNC\server\share\views\abc",
+            r"\\server\share\views\abc",
+        ),
+        (
+            r"\??\unc\server\share\views\abc",
+            r"\??\UNC\server\share\views\abc",
+            r"\\server\share\views\abc",
+        ),
     ] {
         let (sub, print) = junction_reparse_names(&encode(input));
         assert_eq!(sub, encode(expected_sub), "substitute name for {input}");
         assert_eq!(print, encode(expected_print), "print name for {input}");
     }
+}
+
+#[test]
+fn windows_link_target_comparison_normalizes_verbatim_and_case() {
+    let encode = |value: &str| value.encode_utf16().collect::<Vec<u16>>();
+    for (left, right) in [
+        (r"C:\views\abc", r"\\?\C:\views\abc"),
+        (r"C:\views\abc", r"\??\C:\views\abc"),
+        (r"c:\Views\abc\", r"C:\views\abc"),
+        (r"C:/views/abc", r"\\?\C:\views\abc"),
+        (
+            r"\\server\share\views\abc",
+            r"\\?\UNC\server\share\views\abc",
+        ),
+        (
+            r"\\SERVER\share\views\abc",
+            r"\\?\unc\server\share\views\abc",
+        ),
+    ] {
+        assert!(
+            same_windows_path_utf16(&encode(left), &encode(right)),
+            "expected {left} and {right} to match"
+        );
+    }
+    assert!(!same_windows_path_utf16(
+        &encode(r"C:\views\abc"),
+        &encode(r"C:\views\def")
+    ));
 }
 
 #[test]
@@ -181,6 +224,31 @@ fn restore_backup_removes_a_managed_junction() {
     restore_backup(&target_dir, &managed, &backup).unwrap();
     assert_eq!(std::fs::read(target_dir.join("old")).unwrap(), b"keep-me");
     assert!(managed.is_dir());
+}
+
+#[cfg(windows)]
+#[test]
+fn existing_junction_to_empty_view_is_not_treated_as_real_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let target = workspace.join("target");
+    let managed = view_dir(&config.target.root, &workspace);
+    std::fs::create_dir_all(&managed).unwrap();
+    create_junction(&managed, &target).unwrap();
+
+    let metadata = std::fs::symlink_metadata(&target).unwrap();
+    assert!(is_directory_link(&metadata));
+    assert!(!is_real_dir(&metadata));
+    assert!(!can_remove_existing(&config, &workspace, &target, false));
+
+    assert!(adopt_existing(&config, &workspace, &target, false).is_err());
+    assert!(managed.is_dir());
+    assert!(same_link_target(
+        &std::fs::read_link(&target).unwrap(),
+        &managed
+    ));
+    assert_eq!(place(&config, &workspace, &target, false).unwrap(), managed);
 }
 
 #[test]

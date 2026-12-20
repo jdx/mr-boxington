@@ -291,7 +291,9 @@ fn cargo_with_settings_bypass_log_and_roots(
     {
         require_local_build_dir(build_dir)?;
     }
-    if std::fs::symlink_metadata(&roots.target_dir).is_ok_and(|metadata| metadata.is_dir()) {
+    if std::fs::symlink_metadata(&roots.target_dir)
+        .is_ok_and(|metadata| crate::target::is_real_dir(&metadata))
+    {
         crate::storage::require_local(
             &roots.target_dir,
             "Cargo target directory",
@@ -1479,7 +1481,9 @@ pub(super) enum AdoptionFailure {
 pub(super) fn adoption_failure(error: &eyre::Report, roots: &Roots) -> AdoptionFailure {
     if error.downcast_ref::<target::StrandedAdoption>().is_some() {
         AdoptionFailure::Stranded
-    } else if std::fs::symlink_metadata(&roots.target_dir).is_ok_and(|metadata| metadata.is_dir()) {
+    } else if std::fs::symlink_metadata(&roots.target_dir)
+        .is_ok_and(|metadata| crate::target::is_real_dir(&metadata))
+    {
         AdoptionFailure::LeftInPlace
     } else {
         AdoptionFailure::NotMoved
