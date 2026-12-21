@@ -11,7 +11,8 @@ mod view;
 
 use eyre::{Context, Result};
 use mbx_cache_core::AgentStats;
-use model::{Model, strip_ansi};
+use model::Model;
+pub(super) use model::strip_ansi;
 use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
 use ratatui::crossterm::{
     SynchronizedUpdate, cursor,

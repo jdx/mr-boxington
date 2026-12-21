@@ -779,12 +779,26 @@ fn cargo_with_settings_bypass_log_and_roots(
                 Ok(None) => run_cargo(&cargo, cargo_arguments, environment),
                 Err(error) => Err(error),
             }
-        } else if super::plain_progress::eligible(arguments, std::env::var("CARGO_TERM_PROGRESS_WHEN").ok().as_deref())
+        } else if super::plain_progress::eligible(
+            arguments,
+            std::env::var("CARGO_TERM_PROGRESS_WHEN").ok().as_deref(),
+            super::plain_progress::cargo_term_quiet(
+                &invocation_dir(&working_dir, &expanded),
+                arguments,
+                &environment,
+            ),
+        )
             && !matches!(settings.summary, SummaryStyle::Off)
             && log::max_level() < log::LevelFilter::Debug
             && (settings.plain_output || !std::io::stderr().is_terminal())
         {
-            super::plain_progress::run(&cargo, cargo_arguments, environment, || session.progress_stats())
+            super::plain_progress::run(
+                &cargo,
+                &invocation_dir(&working_dir, &expanded),
+                cargo_arguments,
+                environment,
+                || session.progress_stats(),
+            )
         } else {
             run_cargo(&cargo, cargo_arguments, environment)
         };
@@ -1714,7 +1728,7 @@ pub(super) fn run_cargo(
 pub(super) struct SurviveInterrupt;
 
 /// The conventional exit code for a command ended by Ctrl+C.
-const INTERRUPTED_EXIT_CODE: u8 = 130;
+pub(super) const INTERRUPTED_EXIT_CODE: u8 = 130;
 
 #[cfg(windows)]
 static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

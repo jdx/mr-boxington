@@ -367,7 +367,7 @@ impl Model {
     }
 }
 
-pub(super) fn strip_ansi(text: &str) -> String {
+pub(in crate::cli) fn strip_ansi(text: &str) -> String {
     let mut output = String::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
