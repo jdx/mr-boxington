@@ -165,10 +165,17 @@ fn same_path(left: &Path, right: &Path) -> bool {
 }
 
 /// The architecture `find_msvc_tools` takes for a host triple, when that host
-/// is MSVC.
+/// is MSVC and safe to pin to `cl.exe` via `HOST_CC`.
+///
+/// Windows ARM64 (`aarch64`, `arm64ec`) is excluded: crates with ARM64 `.S`
+/// assembly (such as `aws-lc-sys`) cannot be compiled by `cl.exe` and rely on
+/// `HOST_CC` and `CC` remaining unset so they can auto-select `clang-cl`.
+/// Pinning `HOST_CC` to a `cl.exe` shim forces them onto `cl.exe`, which
+/// ignores `.S` inputs and fails when archiving with `LNK1181`.
 pub(crate) fn msvc_host_architecture(host: &str) -> Option<&str> {
     let (architecture, rest) = host.split_once('-')?;
-    rest.ends_with("-msvc").then_some(architecture)
+    (rest.ends_with("-msvc") && !matches!(architecture, "aarch64" | "arm64ec"))
+        .then_some(architecture)
 }
 
 /// Find the host `cl.exe` the way the `cc` crate does, for a build whose
@@ -310,10 +317,9 @@ mod tests {
             msvc_host_architecture("x86_64-pc-windows-msvc"),
             Some("x86_64")
         );
-        assert_eq!(
-            msvc_host_architecture("aarch64-pc-windows-msvc"),
-            Some("aarch64")
-        );
+        assert_eq!(msvc_host_architecture("i686-pc-windows-msvc"), Some("i686"));
+        assert_eq!(msvc_host_architecture("aarch64-pc-windows-msvc"), None);
+        assert_eq!(msvc_host_architecture("arm64ec-pc-windows-msvc"), None);
         assert_eq!(msvc_host_architecture("x86_64-pc-windows-gnu"), None);
         assert_eq!(msvc_host_architecture("x86_64-unknown-linux-gnu"), None);
         assert_eq!(msvc_host_architecture("x86_64-apple-darwin"), None);
@@ -322,6 +328,12 @@ mod tests {
     #[test]
     fn a_windows_gnu_host_finds_nothing() {
         assert!(find("x86_64-pc-windows-gnu").is_none());
+    }
+
+    #[test]
+    fn a_windows_arm64_msvc_host_finds_nothing() {
+        assert!(find("aarch64-pc-windows-msvc").is_none());
+        assert!(find("arm64ec-pc-windows-msvc").is_none());
     }
 
     #[test]
