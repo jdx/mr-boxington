@@ -2232,6 +2232,30 @@ async fn a_blob_that_expired_and_cannot_be_stored_again_is_not_published() {
     refused.assert_async().await;
 }
 
+/// Match a zstd upload by what it decodes to, not by its exact bytes.
+///
+/// Streaming a file through the zstd encoder does not always frame its blocks
+/// the same way: depending on how the reads of the file are split, the last
+/// block of data is sometimes followed by an empty final block. Both are valid
+/// frames of the same contents, so a test that compares compressed bytes fails
+/// at random. The request must still declare the length it sends, and the body
+/// must actually be compressed.
+fn zstd_body_decoding_to(contents: Vec<u8>) -> impl Fn(&mockito::Request) -> bool + Send + Sync {
+    move |request| {
+        let Ok(body) = request.body() else {
+            return false;
+        };
+        let declared = request
+            .header("content-length")
+            .first()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok());
+        declared == Some(body.len())
+            && body.len() < contents.len()
+            && zstd::decode_all(body.as_slice()).is_ok_and(|decoded| decoded == contents)
+    }
+}
+
 fn zstd_store(server: &mockito::ServerGuard, level: i32) -> S3RemoteCache {
     S3RemoteCache::new(S3RemoteCacheConfig {
         compression: S3Compression::Zstd,
@@ -2333,11 +2357,7 @@ async fn zstd_blob_bytes_and_file_round_trip_with_content_encoding_zstd() {
         .mock("PUT", blob_path(&file_digest).as_str())
         .match_header("content-encoding", "zstd")
         .match_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
-        .match_header(
-            "content-length",
-            mockito::Matcher::Exact(expected_file_compressed.len().to_string()),
-        )
-        .match_body(expected_file_compressed.clone())
+        .match_request(zstd_body_decoding_to(file_contents.clone()))
         .with_status(200)
         .expect(1)
         .create_async()
@@ -2609,23 +2629,11 @@ async fn zstd_file_upload_rewinds_and_sends_full_body_on_retry() {
     let path = dir.path().join("artifact.rlib");
     std::fs::write(&path, &contents).unwrap();
 
-    let (mut staged, compressed_len, verified) =
-        compress_zstd_file(&path, &digest, 1).await.unwrap();
-    assert!(verified);
-    let mut expected_compressed = Vec::new();
-    std::io::Seek::seek(&mut staged, std::io::SeekFrom::Start(0)).unwrap();
-    std::io::Read::read_to_end(&mut staged, &mut expected_compressed).unwrap();
-    assert_eq!(expected_compressed.len() as u64, compressed_len);
-
     let first_attempt = server
         .mock("PUT", blob_path(&digest).as_str())
         .match_header("content-encoding", "zstd")
         .match_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
-        .match_header(
-            "content-length",
-            mockito::Matcher::Exact(expected_compressed.len().to_string()),
-        )
-        .match_body(expected_compressed.clone())
+        .match_request(zstd_body_decoding_to(contents.clone()))
         .with_status(503)
         .with_body(s3_error_body("ServiceUnavailable"))
         .expect(1)
@@ -2635,11 +2643,7 @@ async fn zstd_file_upload_rewinds_and_sends_full_body_on_retry() {
         .mock("PUT", blob_path(&digest).as_str())
         .match_header("content-encoding", "zstd")
         .match_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
-        .match_header(
-            "content-length",
-            mockito::Matcher::Exact(expected_compressed.len().to_string()),
-        )
-        .match_body(expected_compressed)
+        .match_request(zstd_body_decoding_to(contents.clone()))
         .with_status(200)
         .expect(1)
         .create_async()
