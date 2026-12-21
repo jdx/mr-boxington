@@ -6,12 +6,17 @@ use mbx_cache_core::AgentStats;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{IsTerminal, Read, Write};
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const MAX_SCAN_LINE_BYTES: usize = 4096;
+/// Upper bound on bytes forwarded after Cargo exits, well above any OS pipe
+/// buffer + channel queue Cargo could leave behind, so a slow consumer never
+/// loses Cargo's final diagnostics while a flooding grandchild cannot hang mbx.
+const MAX_POST_EXIT_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) fn eligible(arguments: &[String], progress: Option<&str>, quiet: bool) -> bool {
     !quiet
@@ -31,14 +36,17 @@ pub(super) fn eligible(arguments: &[String], progress: Option<&str>, quiet: bool
             })
 }
 
-pub(super) fn cargo_term_quiet() -> bool {
-    if let Ok(value) = std::env::var("CARGO_TERM_QUIET") {
-        return value == "true";
-    }
-    super::launch::load_cargo_config()
+pub(super) fn cargo_term_quiet(
+    cwd: &Path,
+    arguments: &[String],
+    environment: &BTreeMap<String, String>,
+) -> bool {
+    let mut quiet = super::launch::load_invocation_config(cwd, arguments, environment)
         .ok()
         .and_then(|config| config.term.quiet)
-        .unwrap_or(false)
+        .unwrap_or(false);
+    apply_term_config_overrides(cwd, arguments, Some(&mut quiet), None);
+    quiet
 }
 
 fn runs_tests(arguments: &[String]) -> bool {
@@ -64,6 +72,7 @@ fn short_opt_out(flags: &str) -> bool {
 
 pub(super) fn run(
     cargo: &OsStr,
+    cwd: &Path,
     arguments: &[String],
     environment: BTreeMap<String, String>,
     stats: impl Fn() -> AgentStats + Sync,
@@ -75,7 +84,7 @@ pub(super) fn run(
         |line| crate::logging::note(&line),
         |stop_progress| {
             if watch_stderr {
-                run_cargo_watching_stderr(cargo, arguments, environment, stop_progress)
+                run_cargo_watching_stderr(cargo, cwd, arguments, environment, stop_progress)
             } else {
                 super::cargo::run_cargo(cargo, arguments, environment)
             }
@@ -112,6 +121,7 @@ impl Drop for StopOnDrop {
 
 fn run_cargo_watching_stderr(
     cargo: &OsStr,
+    cwd: &Path,
     arguments: &[String],
     mut environment: BTreeMap<String, String>,
     stop_progress: ProgressStop,
@@ -121,7 +131,7 @@ fn run_cargo_watching_stderr(
     }
     // Preserve Cargo's automatic stderr colors when piping stderr from a real
     // terminal, without overriding explicit color settings or Cargo config.
-    if should_preserve_terminal_color(arguments, &environment) {
+    if should_preserve_terminal_color(cwd, arguments, &environment) {
         environment.insert("CARGO_TERM_COLOR".into(), "always".into());
     }
     let mut command = Command::new(cargo);
@@ -163,6 +173,7 @@ fn run_cargo_watching_stderr(
     let mut exit_status = None;
     let mut post_exit_idle = Duration::ZERO;
     let mut post_exit_wait = Duration::ZERO;
+    let mut post_exit_bytes = 0usize;
     loop {
         if exit_status.is_none()
             && let Some(status) = child
@@ -174,20 +185,19 @@ fn run_cargo_watching_stderr(
         let wait_started = Instant::now();
         match chunks_rx.recv_timeout(Duration::from_millis(20)) {
             Ok(chunk) => {
-                // Only count time spent waiting for new input after Cargo
-                // exits, never time spent writing already-buffered output to a
-                // slow stderr consumer.
+                // Only count wait time and post-exit volume, never time spent
+                // writing already-buffered output to a slow stderr consumer.
                 if exit_status.is_some() {
                     post_exit_wait += wait_started.elapsed();
                     post_exit_idle = Duration::ZERO;
+                    post_exit_bytes = post_exit_bytes.saturating_add(chunk.len());
                 }
                 let _ = out.write_all(&chunk);
                 let _ = out.flush();
-                if exit_status.is_some() && post_exit_wait >= Duration::from_secs(5) {
-                    while let Ok(queued) = chunks_rx.try_recv() {
-                        let _ = out.write_all(&queued);
-                        let _ = out.flush();
-                    }
+                if exit_status.is_some()
+                    && (post_exit_wait >= Duration::from_secs(5)
+                        || post_exit_bytes >= MAX_POST_EXIT_BYTES)
+                {
                     break;
                 }
             }
@@ -217,7 +227,12 @@ fn run_cargo_watching_stderr(
     Ok(super::cargo::exit_code(status))
 }
 
-fn config_arg_may_set_color(arguments: &[String]) -> bool {
+fn apply_term_config_overrides(
+    cwd: &Path,
+    arguments: &[String],
+    mut quiet: Option<&mut bool>,
+    mut color: Option<&mut Option<cargo_config2::Color>>,
+) {
     let mut iter = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(arg) = iter.next() {
         let value = if let Some(value) = arg.strip_prefix("--config=") {
@@ -227,33 +242,67 @@ fn config_arg_may_set_color(arguments: &[String]) -> bool {
         } else {
             None
         };
-        if let Some(value) = value
-            && (!value.contains('=') || value.contains("term"))
+        let Some(value) = value else { continue };
+        let parsed = if value.contains('=') {
+            value.parse::<toml_edit::DocumentMut>().ok()
+        } else {
+            let path = Path::new(value);
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                cwd.join(path)
+            };
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
+        };
+        let Some(term) = parsed
+            .as_ref()
+            .and_then(|doc| doc.get("term"))
+            .and_then(toml_edit::Item::as_table_like)
+        else {
+            continue;
+        };
+        if let Some(quiet_slot) = quiet.as_deref_mut()
+            && let Some(value) = term.get("quiet").and_then(toml_edit::Item::as_bool)
         {
-            return true;
+            *quiet_slot = value;
+        }
+        if let Some(color_slot) = color.as_deref_mut()
+            && let Some(value) = term.get("color").and_then(toml_edit::Item::as_str)
+        {
+            *color_slot = match value {
+                "auto" => Some(cargo_config2::Color::Auto),
+                "always" => Some(cargo_config2::Color::Always),
+                "never" => Some(cargo_config2::Color::Never),
+                _ => *color_slot,
+            };
         }
     }
-    false
 }
 
 fn should_preserve_terminal_color(
+    cwd: &Path,
     arguments: &[String],
     environment: &BTreeMap<String, String>,
 ) -> bool {
-    std::io::stderr().is_terminal()
-        && !environment.contains_key("CARGO_TERM_COLOR")
-        && std::env::var_os("CARGO_TERM_COLOR").is_none()
-        && std::env::var_os("NO_COLOR").is_none()
-        && std::env::var("TERM").as_deref() != Ok("dumb")
-        && !mbx_cache_cargo::cargo_arguments(arguments)
+    if !std::io::stderr().is_terminal()
+        || environment.contains_key("CARGO_TERM_COLOR")
+        || std::env::var_os("CARGO_TERM_COLOR").is_some()
+        || std::env::var_os("NO_COLOR").is_some()
+        || std::env::var("TERM").as_deref() == Ok("dumb")
+        || mbx_cache_cargo::cargo_arguments(arguments)
             .iter()
             .any(|arg| arg == "--color" || arg.starts_with("--color="))
-        && !config_arg_may_set_color(arguments)
-        && super::launch::load_cargo_config()
-            .ok()
-            .is_some_and(|config| {
-                matches!(config.term.color, None | Some(cargo_config2::Color::Auto))
-            })
+    {
+        return false;
+    }
+    let Ok(config) = super::launch::load_invocation_config(cwd, arguments, environment) else {
+        return false;
+    };
+    let mut color = config.term.color;
+    apply_term_config_overrides(cwd, arguments, None, Some(&mut color));
+    matches!(color, None | Some(cargo_config2::Color::Auto))
 }
 
 #[derive(Default)]
@@ -544,21 +593,37 @@ mod policy_tests {
         assert!(runs_tests(&["test".into(), "--".into(), "--no-run".into()]));
         assert!(!runs_tests(&["test".into(), "--no-run".into()]));
         assert!(!runs_tests(&["build".into()]));
-        assert!(!config_arg_may_set_color(&[
-            "test".into(),
-            "--config".into(),
-            "build.jobs=2".into(),
-            "--config=build.target-dir=\"/tmp/t\"".into(),
-        ]));
-        assert!(config_arg_may_set_color(&[
-            "test".into(),
-            "--config".into(),
-            "term.color='never'".into(),
-        ]));
-        assert!(config_arg_may_set_color(&[
-            "test".into(),
-            "--config=extra.toml".into(),
-        ]));
+
+        let cwd = Path::new(".");
+        let mut quiet = true;
+        let mut color = None;
+        apply_term_config_overrides(
+            cwd,
+            &[
+                "test".into(),
+                "--config".into(),
+                "build.jobs=2".into(),
+                "--config=build.target-dir=\"/tmp/term/target\"".into(),
+                "--config".into(),
+                "term.quiet=false".into(),
+            ],
+            Some(&mut quiet),
+            Some(&mut color),
+        );
+        assert!(!quiet);
+        assert_eq!(color, None);
+
+        apply_term_config_overrides(
+            cwd,
+            &[
+                "test".into(),
+                "--config".into(),
+                "term.color='never'".into(),
+            ],
+            None,
+            Some(&mut color),
+        );
+        assert_eq!(color, Some(cargo_config2::Color::Never));
     }
 }
 

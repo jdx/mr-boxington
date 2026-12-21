@@ -782,13 +782,13 @@ fn cargo_with_settings_bypass_log_and_roots(
         } else if super::plain_progress::eligible(
             arguments,
             std::env::var("CARGO_TERM_PROGRESS_WHEN").ok().as_deref(),
-            super::plain_progress::cargo_term_quiet(),
+            super::plain_progress::cargo_term_quiet(&working_dir, arguments, &environment),
         )
             && !matches!(settings.summary, SummaryStyle::Off)
             && log::max_level() < log::LevelFilter::Debug
             && (settings.plain_output || !std::io::stderr().is_terminal())
         {
-            super::plain_progress::run(&cargo, cargo_arguments, environment, || session.progress_stats())
+            super::plain_progress::run(&cargo, &working_dir, cargo_arguments, environment, || session.progress_stats())
         } else {
             run_cargo(&cargo, cargo_arguments, environment)
         };
