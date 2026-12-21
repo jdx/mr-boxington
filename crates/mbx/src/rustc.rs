@@ -4214,7 +4214,9 @@ fn record_prediction(
             compilation.portable,
             compilation.invocation,
         )?;
-        let invocation_digest = compilation.invocation_digest_with(&context)?;
+        // Recompute after compilation so a symlink retargeted while waiting
+        // for scheduler admission does not record under a stale pre-wait key.
+        let invocation_digest = invocation.invocation_digest(&context)?;
         let mut prediction = invocation.prediction(&context, discovered)?;
         prediction.compiler_duration_ns = timing.duration_ns;
         prediction.compiler_cpu_ns = timing.cpu_ns;
