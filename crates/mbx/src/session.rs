@@ -1063,7 +1063,13 @@ impl CacheSession {
             self.agent.wait_for_file_digests().await;
             if self.agent.has_recorded_file_digests() {
                 let stamp = self.task.ledger_stamp.get().copied().flatten();
-                match crate::digest_ledger::save(ledger_dir, self.agent.file_digests(), stamp) {
+                let cas_dir = self.agent.store_dir().join("cas");
+                match crate::digest_ledger::save_for_boot(
+                    ledger_dir,
+                    &cas_dir,
+                    self.agent.file_digests(),
+                    stamp,
+                ) {
                     Ok(count) => debug!("file-digest ledger saved with {count} entries"),
                     Err(error) => warn!("the file-digest ledger was not saved: {error:#}"),
                 }
