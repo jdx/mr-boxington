@@ -2629,11 +2629,24 @@ async fn zstd_file_upload_rewinds_and_sends_full_body_on_retry() {
     let path = dir.path().join("artifact.rlib");
     std::fs::write(&path, &contents).unwrap();
 
+    // The retry has to resend the very frame the first attempt sent, from the
+    // start of the staged file, so the first body is kept to compare.
+    let first_body = Arc::new(std::sync::OnceLock::<Vec<u8>>::new());
+    let first_matches = zstd_body_decoding_to(contents.clone());
+    let recorded = Arc::clone(&first_body);
     let first_attempt = server
         .mock("PUT", blob_path(&digest).as_str())
         .match_header("content-encoding", "zstd")
         .match_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
-        .match_request(zstd_body_decoding_to(contents.clone()))
+        .match_request(move |request| {
+            if !first_matches(request) {
+                return false;
+            }
+            if let Ok(body) = request.body() {
+                let _ = recorded.set(body.clone());
+            }
+            true
+        })
         .with_status(503)
         .with_body(s3_error_body("ServiceUnavailable"))
         .expect(1)
@@ -2643,7 +2656,11 @@ async fn zstd_file_upload_rewinds_and_sends_full_body_on_retry() {
         .mock("PUT", blob_path(&digest).as_str())
         .match_header("content-encoding", "zstd")
         .match_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
-        .match_request(zstd_body_decoding_to(contents.clone()))
+        .match_request(move |request| {
+            request
+                .body()
+                .is_ok_and(|body| first_body.get() == Some(body))
+        })
         .with_status(200)
         .expect(1)
         .create_async()
