@@ -7,9 +7,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{IsTerminal, Read, Write};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const MAX_SCAN_LINE_BYTES: usize = 4096;
@@ -76,12 +75,18 @@ pub(super) fn run(
 #[derive(Clone)]
 struct ProgressStop {
     flag: Arc<AtomicBool>,
+    gate: Arc<Mutex<()>>,
     signal: mpsc::Sender<()>,
 }
 
 impl ProgressStop {
     fn stop(&self) {
         self.flag.store(true, Ordering::Release);
+        drop(
+            self.gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
         let _ = self.signal.send(());
     }
 }
@@ -103,13 +108,9 @@ fn run_cargo_watching_stderr(
     if super::cargo::interrupted() {
         return Ok(ExitCode::from(super::cargo::INTERRUPTED_EXIT_CODE));
     }
-    // Preserve Cargo's stderr colors when piping stderr from a real terminal.
-    if std::io::stderr().is_terminal()
-        && !environment.contains_key("CARGO_TERM_COLOR")
-        && std::env::var_os("CARGO_TERM_COLOR").is_none()
-        && std::env::var_os("NO_COLOR").is_none()
-        && std::env::var("TERM").as_deref() != Ok("dumb")
-    {
+    // Preserve Cargo's automatic stderr colors when piping stderr from a real
+    // terminal, without overriding explicit color settings or Cargo config.
+    if should_preserve_terminal_color(arguments, &environment) {
         environment.insert("CARGO_TERM_COLOR".into(), "always".into());
     }
     let mut command = Command::new(cargo);
@@ -144,6 +145,7 @@ fn run_cargo_watching_stderr(
     let mut stopped = false;
     let mut out = std::io::stderr();
     let mut exit_status = None;
+    let mut exited_at = None;
     let mut last_output = Instant::now();
     loop {
         if exit_status.is_none()
@@ -152,7 +154,9 @@ fn run_cargo_watching_stderr(
                 .wrap_err_with(|| format!("failed to wait for {}", cargo.to_string_lossy()))?
         {
             exit_status = Some(status);
-            last_output = Instant::now();
+            let now = Instant::now();
+            exited_at = Some(now);
+            last_output = now;
         }
         match chunks_rx.recv_timeout(Duration::from_millis(20)) {
             Ok(chunk) => {
@@ -163,12 +167,18 @@ fn run_cargo_watching_stderr(
                 }
                 let _ = out.write_all(&chunk);
                 let _ = out.flush();
+                if exited_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(5)) {
+                    break;
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Drain every available chunk regardless of consumer speed.
-                // Only an idle pipe after Cargo exits ends a retained stream.
-                if exit_status.is_some() && last_output.elapsed() >= Duration::from_secs(1) {
+                // Drain buffered output after Cargo exits, but cap both idle
+                // silence and continuous logging from detached grandchildren.
+                if exited_at.is_some_and(|at| {
+                    last_output.elapsed() >= Duration::from_secs(1)
+                        || at.elapsed() >= Duration::from_secs(5)
+                }) {
                     break;
                 }
             }
@@ -181,6 +191,29 @@ fn run_cargo_watching_stderr(
             .wrap_err_with(|| format!("failed to wait for {}", cargo.to_string_lossy()))?,
     };
     Ok(super::cargo::exit_code(status))
+}
+
+fn should_preserve_terminal_color(
+    arguments: &[String],
+    environment: &BTreeMap<String, String>,
+) -> bool {
+    std::io::stderr().is_terminal()
+        && !environment.contains_key("CARGO_TERM_COLOR")
+        && std::env::var_os("CARGO_TERM_COLOR").is_none()
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var("TERM").as_deref() != Ok("dumb")
+        && !mbx_cache_cargo::cargo_arguments(arguments)
+            .iter()
+            .any(|arg| {
+                matches!(arg.as_str(), "--config" | "--color")
+                    || arg.starts_with("--config=")
+                    || arg.starts_with("--color=")
+            })
+        && super::launch::load_cargo_config()
+            .ok()
+            .is_some_and(|config| {
+                matches!(config.term.color, None | Some(cargo_config2::Color::Auto))
+            })
 }
 
 #[derive(Default)]
@@ -250,13 +283,16 @@ fn with_progress<T>(
     std::thread::scope(|scope| {
         let (signal, stopped) = mpsc::channel::<()>();
         let flag = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(Mutex::new(()));
         let stop = ProgressStop {
             flag: Arc::clone(&flag),
+            gate: Arc::clone(&gate),
             signal,
         };
         let stats = &stats;
         let report = &report;
         let flag_for_thread = Arc::clone(&flag);
+        let gate_for_thread = Arc::clone(&gate);
         scope.spawn(move || {
             let started = Instant::now();
             // The gap is measured from what the build has already spent, so a
@@ -265,6 +301,9 @@ fn with_progress<T>(
                 stopped.recv_timeout(cadence(started.elapsed())),
                 Err(mpsc::RecvTimeoutError::Timeout)
             ) {
+                let _turn = gate_for_thread
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if flag_for_thread.load(Ordering::Acquire) {
                     break;
                 }
