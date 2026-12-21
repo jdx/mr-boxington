@@ -194,6 +194,30 @@ struct Compilation<'a> {
     /// under, for a unit that shares its state through the cache; see
     /// [`LookupFirst::EagerPublish`].
     incremental_state: Option<String>,
+    /// Memoized invocation digest so repeated callers within one compilation
+    /// (incremental identity, predictions, flights) avoid re-normalizing every
+    /// `--extern` and required input path from scratch.
+    invocation_digest: std::cell::OnceCell<CacheDigest>,
+}
+
+impl Compilation<'_> {
+    fn invocation_digest(&self) -> Result<CacheDigest> {
+        if let Some(digest) = self.invocation_digest.get() {
+            return Ok(digest.clone());
+        }
+        let context =
+            base_action_context(self.rustc, self.working_dir, self.portable, self.invocation)?;
+        self.invocation_digest_with(&context)
+    }
+
+    fn invocation_digest_with(&self, context: &ActionContext) -> Result<CacheDigest> {
+        if let Some(digest) = self.invocation_digest.get() {
+            return Ok(digest.clone());
+        }
+        let digest = self.invocation.invocation_digest(context)?;
+        let _ = self.invocation_digest.set(digest.clone());
+        Ok(digest)
+    }
 }
 
 /// Restore a compilation or run rustc and publish a validated result. Cargo's
@@ -395,6 +419,7 @@ fn compile_cached(
         portable: &portable,
         linker: linker_for(&invocation, rustc)?,
         incremental_state: None,
+        invocation_digest: std::cell::OnceCell::new(),
     };
     // Verification may select a consumer of an unsampled private artifact,
     // and Cargo may also retain such an artifact from an earlier build. The
@@ -414,6 +439,7 @@ fn compile_cached(
             &compilation,
             &outputs,
             learned_enabled,
+            private_inputs,
             ChangedEnvironment::LookUp,
         )
     };
@@ -646,6 +672,7 @@ fn compile_cached(
             &compilation,
             &outputs,
             learned_enabled,
+            private_inputs,
             ChangedEnvironment::Edit,
         );
     }
@@ -2068,6 +2095,7 @@ fn compile_execution_only_build_script(
                     portable,
                     linker: linker_for(invocation, rustc)?,
                     incremental_state: None,
+                    invocation_digest: std::cell::OnceCell::new(),
                 };
                 Ok(
                     action_from_current_dep_info(&compilation, &outputs.dep_info)?
@@ -2311,14 +2339,8 @@ fn incremental_unit_path(unit: &CacheDigest) -> Option<PathBuf> {
 }
 
 fn incremental_unit_identity(compilation: &Compilation<'_>) -> Result<CacheDigest> {
-    let context = base_action_context(
-        compilation.rustc,
-        compilation.working_dir,
-        compilation.portable,
-        compilation.invocation,
-    )?;
     Ok(current_incremental_generation(
-        &compilation.invocation.invocation_digest(&context)?,
+        &compilation.invocation_digest()?,
     ))
 }
 
@@ -3074,6 +3096,7 @@ fn reuse_hot_workspace_plan(
     compilation: &Compilation<'_>,
     outputs: &RustcOutputs,
     enabled: bool,
+    private_inputs: bool,
     environment: ChangedEnvironment,
 ) -> LearnedPlan {
     if !enabled || !outputs.dep_info.is_file() || !source_is_in_workspace(compilation) {
@@ -3097,7 +3120,7 @@ fn reuse_hot_workspace_plan(
         let sources = churn_fingerprint(compilation, &discovered, &absent);
         let changed = recorded.sources != sources.key();
         let edited = changed && recorded.streak >= WORKSPACE_HOT_STREAK_THRESHOLD;
-        if !edited && !links_private_artifact(compilation) {
+        if !edited && !private_inputs {
             return Ok(LearnedPlan::default());
         }
         // The streak keeps counting this unit's own sources, as the slower
@@ -3147,7 +3170,7 @@ fn current_manifest_inputs(
             compilation.portable,
             compilation.invocation,
         )?;
-        let invocation_digest = compilation.invocation.invocation_digest(&context)?;
+        let invocation_digest = compilation.invocation_digest_with(&context)?;
         let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
             task: prediction_task(&invocation_digest),
             invocation: invocation_digest.clone(),
@@ -3326,6 +3349,13 @@ fn links_private_artifact_in(root: &Path, inputs: &[PathBuf]) -> bool {
 /// were. A marker from before producers were recorded still makes the inputs
 /// private but names nobody.
 fn private_artifact_inputs_in(root: &Path, inputs: &[PathBuf]) -> (bool, Vec<String>, Option<u64>) {
+    let has_markers = std::fs::read_dir(root.join("private"))
+        .ok()
+        .and_then(|mut entries| entries.next())
+        .is_some();
+    if !has_markers {
+        return (false, Vec::new(), None);
+    }
     let mut found = false;
     let mut names = BTreeSet::new();
     for input in inputs {
@@ -3505,7 +3535,7 @@ fn restore_predicted_result(
         ..
     } = compilation;
     let context = base_action_context(compilation.rustc, working_dir, portable, invocation)?;
-    let invocation_digest = invocation.invocation_digest(&context)?;
+    let invocation_digest = compilation.invocation_digest_with(&context)?;
     let task = prediction_task(&invocation_digest);
     let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
         task,
@@ -4180,7 +4210,7 @@ fn record_prediction(
             compilation.portable,
             compilation.invocation,
         )?;
-        let invocation_digest = invocation.invocation_digest(&context)?;
+        let invocation_digest = compilation.invocation_digest_with(&context)?;
         let mut prediction = invocation.prediction(&context, discovered)?;
         prediction.compiler_duration_ns = timing.duration_ns;
         prediction.compiler_cpu_ns = timing.cpu_ns;
@@ -4233,16 +4263,7 @@ fn join_flight(compilation: &Compilation<'_>) -> Option<InvocationFlight> {
     if session::workspace::compiling_member() {
         return None;
     }
-    let invocation = (|| -> Result<CacheDigest> {
-        let context = base_action_context(
-            compilation.rustc,
-            compilation.working_dir,
-            compilation.portable,
-            compilation.invocation,
-        )?;
-        Ok(compilation.invocation.invocation_digest(&context)?)
-    })()
-    .ok()?;
+    let invocation = compilation.invocation_digest().ok()?;
     let flight = crate::scheduler::flight(
         "rustc",
         &invocation.hash,
@@ -4304,7 +4325,7 @@ fn refresh_prediction(
         compilation.portable,
         compilation.invocation,
     )?;
-    let invocation_digest = compilation.invocation.invocation_digest(&context)?;
+    let invocation_digest = compilation.invocation_digest_with(&context)?;
     let task = prediction_task(&invocation_digest);
     let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
         task,
@@ -6194,13 +6215,7 @@ enum PreviousState {
 /// [`PreviousState::Absent`]; an error means something was there and could
 /// not be read or unpacked, or the agent could not be asked.
 fn fetch_shared_state(compilation: &Compilation<'_>, unit: &Path) -> Result<PreviousState> {
-    let context = base_action_context(
-        compilation.rustc,
-        compilation.working_dir,
-        compilation.portable,
-        compilation.invocation,
-    )?;
-    let invocation = compilation.invocation.invocation_digest(&context)?;
+    let invocation = compilation.invocation_digest()?;
     let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
         task: prediction_task(&invocation),
         invocation: invocation.clone(),

@@ -110,6 +110,7 @@ pub struct PathAliases {
     #[cfg(unix)]
     directories:
         std::cell::RefCell<std::collections::HashMap<PathBuf, std::rc::Rc<ResolvedDirectory>>>,
+    files: std::cell::RefCell<std::collections::HashMap<PathBuf, PathBuf>>,
 }
 
 /// Maximum names remembered per directory. Large stores must not make a
@@ -261,6 +262,18 @@ impl PathAliases {
     /// `std::fs::canonicalize`, through the directories already resolved.
     #[cfg(unix)]
     fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        if let Some(resolved) = self.files.borrow().get(path) {
+            return Ok(resolved.clone());
+        }
+        let result = self.canonicalize_uncached(path)?;
+        self.files
+            .borrow_mut()
+            .insert(path.to_path_buf(), result.clone());
+        Ok(result)
+    }
+
+    #[cfg(unix)]
+    fn canonicalize_uncached(&self, path: &Path) -> std::io::Result<PathBuf> {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return std::fs::canonicalize(path);
         };
@@ -299,7 +312,14 @@ impl PathAliases {
     /// junction is not what `is_symlink` reports.
     #[cfg(windows)]
     fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
-        std::fs::canonicalize(path)
+        if let Some(resolved) = self.files.borrow().get(path) {
+            return Ok(resolved.clone());
+        }
+        let result = std::fs::canonicalize(path)?;
+        self.files
+            .borrow_mut()
+            .insert(path.to_path_buf(), result.clone());
+        Ok(result)
     }
 }
 
@@ -530,6 +550,32 @@ mod unix_tests {
             normalize_resolved_mapped_path_with(&PathAliases::default(), &input, &root, &mappings)
                 .unwrap(),
             "${two}/src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn repeated_file_normalizations_are_memoized() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(directory.path()).unwrap();
+        let out_dir = root.join("build/serde/abc123/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let artifact = out_dir.join("libserde.rlib");
+        std::fs::write(&artifact, "rlib").unwrap();
+        let mappings = [PathMapping::new(root.clone(), "target")];
+
+        let aliases = PathAliases::default();
+        assert_eq!(
+            normalize_resolved_mapped_path_with(&aliases, &artifact, &root, &mappings).unwrap(),
+            "${target}/build/serde/abc123/out/libserde.rlib"
+        );
+        assert_eq!(
+            aliases.files.borrow().get(&artifact),
+            Some(&artifact),
+            "resolved file path should be memoized for repeated normalizations"
+        );
+        assert_eq!(
+            normalize_resolved_mapped_path_with(&aliases, &artifact, &root, &mappings).unwrap(),
+            "${target}/build/serde/abc123/out/libserde.rlib"
         );
     }
 }
