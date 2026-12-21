@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.1](https://github.com/jdx/mr-boxington/compare/v2.5.0...v2.5.1) - 2026-12-21
+
+### Fixed
+
+- *(cli)* stop plain progress lines once cargo test finishes building ([#1296](https://github.com/jdx/mr-boxington/pull/1296))
+- *(cc)* skip automatic cl.exe discovery on Windows ARM64 ([#1298](https://github.com/jdx/mr-boxington/pull/1298))
+
 ## [2.5.0](https://github.com/jdx/mr-boxington/compare/v2.4.0...v2.5.0) - 2026-12-20
 
 ### Added
