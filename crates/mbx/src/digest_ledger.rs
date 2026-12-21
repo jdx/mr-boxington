@@ -133,6 +133,58 @@ pub(crate) fn load(state_dir: &Path) -> Vec<(FileDigestScope, RecordedFileDigest
     read_entries(state_dir).unwrap_or_default()
 }
 
+/// Load the ledger for a build session, discarding persisted CAS blob entries
+/// whenever the host boot ID has changed (or is unavailable).
+///
+/// Local CAS blobs are published by rename without `fsync`, so a power-loss
+/// crash could leave an unsynced blob damaged while preserving its size,
+/// inode, and timestamps. Any crash changes the host boot ID, so dropping
+/// persisted CAS entries across boots ensures damaged blobs are re-verified in
+/// full while still avoiding re-hashing unchanged CAS blobs within the same
+/// boot.
+pub(crate) fn load_for_boot(
+    state_dir: &Path,
+    cas_dir: &Path,
+) -> Vec<(FileDigestScope, RecordedFileDigest)> {
+    let mut entries = load(state_dir);
+    if !cas_boot_id_matches(state_dir) {
+        entries.retain(|(_, record)| !record.file.path.starts_with(cas_dir));
+    }
+    entries
+}
+
+fn cas_boot_id_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("cas-boot-id")
+}
+
+fn current_boot_id() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        static BOOT_ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        BOOT_ID
+            .get_or_init(|| {
+                std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                    .ok()
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty())
+            })
+            .as_deref()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn cas_boot_id_matches(state_dir: &Path) -> bool {
+    let Some(current) = current_boot_id() else {
+        return false;
+    };
+    std::fs::read_to_string(cas_boot_id_path(state_dir))
+        .ok()
+        .is_some_and(|recorded| recorded.trim() == current)
+}
+
 /// Leave `entries` in `state_dir` for the next session.
 ///
 /// Merged with whatever is there now rather than replacing it: two sessions
@@ -201,6 +253,9 @@ fn save_sweeping_above(
     let bytes = encode_binary(&entries)?;
     crate::util::write_advisory(&path, &bytes)
         .wrap_err_with(|| format!("failed to write the file-digest ledger {}", path.display()))?;
+    if let Some(boot_id) = current_boot_id() {
+        let _ = crate::util::write_advisory(&cas_boot_id_path(state_dir), boot_id.as_bytes());
+    }
     Ok(count)
 }
 

@@ -8876,6 +8876,11 @@ async fn background_file_digest_seed_blocks_ledger_requests_until_complete() {
             }])
             .await
     });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !lookup.is_finished(),
+        "ledger lookup must remain pending while the background seed is still blocked"
+    );
     release_tx.send(()).unwrap();
     let responses = lookup.await.unwrap();
     assert!(matches!(

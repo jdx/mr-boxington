@@ -328,7 +328,7 @@ pub(super) struct SessionTask {
     /// Whether any shim connected, which is what makes a run worth committing.
     connected: std::sync::atomic::AtomicBool,
     ledger_dir: std::sync::OnceLock<PathBuf>,
-    ledger_seed_started: std::sync::Once,
+    ledger_seed_started: std::sync::OnceLock<()>,
     ledger_stamp: std::sync::OnceLock<Option<crate::digest_ledger::Stamp>>,
 }
 
@@ -345,10 +345,13 @@ impl SessionTask {
         // waiting; ledger operations await completion inside `CacheAgent`.
         let root = root.clone();
         let task = Arc::clone(self);
-        self.ledger_seed_started.call_once(|| {
+        self.ledger_seed_started.get_or_init(|| {
             agent.start_file_digest_seed(move |agent| {
                 let stamp = crate::digest_ledger::stamp(&root);
-                let seeded = agent.seed_file_digests_with(|| crate::digest_ledger::load(&root));
+                let cas_dir = agent.store_dir().join("cas");
+                let seeded = agent.seed_file_digests_with(|| {
+                    crate::digest_ledger::load_for_boot(&root, &cas_dir)
+                });
                 let _ = task.ledger_stamp.set(stamp);
                 debug!("file-digest ledger seeded with {seeded} entries");
             });

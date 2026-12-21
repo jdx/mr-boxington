@@ -3596,6 +3596,11 @@ impl CacheAgent {
     /// the recorded one exactly. The caller statted the file to build the
     /// identity, so this is the [`VerifiedBlob`] freshness check with the
     /// stat moved to the side that was already making it.
+    /// Root directory of the local content and action store.
+    pub fn store_dir(&self) -> &Path {
+        self.cas.root()
+    }
+
     /// Start seeding the file-digest ledger in the background so early
     /// requests that do not consult the ledger (such as `hello` and compiler
     /// identity lookups) proceed immediately while the ledger loads.
@@ -3659,6 +3664,7 @@ impl CacheAgent {
         }
         self.wait_for_file_digests().await;
         let mut results: Vec<Option<FileDigestResolution>> = vec![None; files.len()];
+        let mut candidates = Vec::new();
         let mut misses = Vec::new();
         {
             let ledger = self.file_digests.lock().unwrap();
@@ -3667,14 +3673,21 @@ impl CacheAgent {
                     .get(&(scope, file.path.clone()))
                     .filter(|recorded| recorded.file == file)
                     .map(|recorded| recorded.digest.clone())
-                    .filter(|digest| {
-                        digest.size == file.len && file.still_describes().unwrap_or(false)
-                    })
+                    .filter(|digest| digest.size == file.len)
                 {
-                    results[index] = Some(FileDigestResolution::Digest(digest));
+                    candidates.push((index, file, digest));
                 } else {
                     misses.push((index, file));
                 }
+            }
+        }
+        // Validate filesystem metadata after releasing the ledger lock so
+        // large batches on slow or NFS storage do not block other compilers.
+        for (index, file, digest) in candidates {
+            if file.still_describes().unwrap_or(false) {
+                results[index] = Some(FileDigestResolution::Digest(digest));
+            } else {
+                misses.push((index, file));
             }
         }
         if !misses.is_empty() {
