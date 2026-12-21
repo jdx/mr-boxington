@@ -557,8 +557,8 @@ is looked up. A `windows-gnu` toolchain is never given `cl.exe`. Windows ARM64
 MSVC hosts (`aarch64-pc-windows-msvc`, `arm64ec-pc-windows-msvc`) also skip
 automatic `cl.exe` discovery because crates with ARM64 `.S` assembly such as
 `aws-lc-sys` cannot be built with `cl.exe` and rely on `HOST_CC` remaining
-unset to auto-select `clang-cl` (set `CC_aarch64_pc_windows_msvc=clang-cl` to
-cache those builds through a targeted shim).
+unset to auto-select `clang-cl` (set `CC_aarch64_pc_windows_msvc=clang-cl.exe`
+to cache those builds through a targeted shim).
 
 The shim gives the compiler it found the `INCLUDE`, `LIB`, `LIBPATH` and `PATH`
 entries the `cc` crate would, plus the `VCINSTALLDIR`, `WindowsSdkDir` and
