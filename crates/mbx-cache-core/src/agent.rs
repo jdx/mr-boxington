@@ -9,7 +9,7 @@ use eyre::{Context, Result, bail};
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream};
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -485,8 +485,12 @@ pub struct CacheAgent {
     space_refusal_reported: Arc<AtomicBool>,
     /// Digests of files shims hashed or wrote this session, keyed by scope and
     /// path, each entry standing while its recorded identity matches the disk.
-    file_digests: Arc<Mutex<BTreeMap<(FileDigestScope, PathBuf), RecordedFileDigest>>>,
+    file_digests: Arc<Mutex<HashMap<(FileDigestScope, PathBuf), RecordedFileDigest>>>,
     file_digests_recorded: Arc<AtomicBool>,
+    /// True while a background ledger seed is in progress so file-digest
+    /// operations wait for it without blocking unrelated early requests.
+    file_digests_seeding: Arc<AtomicBool>,
+    file_digests_seed: Arc<Mutex<Option<tokio::sync::watch::Receiver<bool>>>>,
     /// Per-identity flights that make concurrent cold lookups share one read.
     file_digest_locks: Arc<Mutex<FileDigestFlights>>,
     file_digest_permits: Arc<tokio::sync::Semaphore>,
@@ -1135,8 +1139,10 @@ impl CacheAgent {
             progress_reporter: None,
             progress_busy: Arc::default(),
             space_refusal_reported: Arc::default(),
-            file_digests: Arc::new(Mutex::new(BTreeMap::new())),
+            file_digests: Arc::new(Mutex::new(HashMap::new())),
             file_digests_recorded: Arc::default(),
+            file_digests_seeding: Arc::default(),
+            file_digests_seed: Arc::new(Mutex::new(None)),
             file_digest_locks: Arc::new(Mutex::new(BTreeMap::new())),
             file_digest_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FILE_DIGESTS)),
             blob_verification_permits: Arc::new(tokio::sync::Semaphore::new(
@@ -2733,7 +2739,10 @@ impl CacheAgent {
             AgentRequest::RecordError { message } => {
                 self.record_diagnostic(DiagnosticLevel::Error, message)
             }
-            AgentRequest::FindFileDigests { scope, files } => self.find_file_digests(scope, files),
+            AgentRequest::FindFileDigests { scope, files } => {
+                self.wait_for_file_digests().await;
+                self.find_file_digests(scope, files)
+            }
             AgentRequest::JoinActionPromise {
                 adapter,
                 invocation,
@@ -2745,6 +2754,7 @@ impl CacheAgent {
                 self.resolve_file_digests(scope, files).await
             }
             AgentRequest::RecordFileDigests { scope, entries } => {
+                self.wait_for_file_digests().await;
                 self.record_file_digests(scope, entries)
             }
             AgentRequest::RecordWrapperTiming { timing } => (|| {
@@ -2952,6 +2962,7 @@ impl CacheAgent {
                 let path = stored.inspect_err(|error| self.report_space_refusal(error))?;
                 drop(timer);
                 self.remember_verified_blob(digest, &path);
+                self.record_verified_cas_blob(&path, digest);
                 self.stats.stores.fetch_add(1, Ordering::Relaxed);
                 self.stats
                     .stored_bytes
@@ -3007,14 +3018,70 @@ impl CacheAgent {
         &self,
         digest: CacheDigest,
     ) -> Result<(CacheDigest, Option<PathBuf>)> {
+        self.wait_for_file_digests().await;
+        if let Some(path) = self.find_ledger_verified_cas_blob(&digest) {
+            self.remember_verified_blob(&digest, &path);
+            return Ok((digest, Some(path)));
+        }
         let _permit = self.blob_verification_permits.acquire().await?;
         let cas = self.cas.clone();
         let lookup = digest.clone();
         let path = tokio::task::spawn_blocking(move || find_stored_blob(&cas, &lookup)).await?;
         if let Some(path) = &path {
             self.remember_verified_blob(&digest, path);
+            self.record_verified_cas_blob(path, &digest);
         }
         Ok((digest, path))
+    }
+
+    fn find_ledger_verified_cas_blob(&self, digest: &CacheDigest) -> Option<PathBuf> {
+        let path = self.cas.path_for(digest).ok()?;
+        let metadata = fs::metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() != digest.size {
+            return None;
+        }
+        let identity = FileIdentity::for_digest_cache(&path, &metadata).ok()??;
+        let ledger = self.file_digests.lock().unwrap();
+        let recorded = ledger.get(&(FileDigestScope::Content, path.clone()))?;
+        // Match `VerifiedBlob::is_unchanged`: compare `(path, len, modified, object)`
+        // rather than `ctime` (`changed`), because hardlinking and unlinking a
+        // restored output changes `nlink` and updates `ctime` on the shared CAS
+        // inode without altering its contents.
+        let unchanged = recorded.file.path == identity.path
+            && recorded.file.len == identity.len
+            && recorded.file.modified == identity.modified
+            && recorded.file.object == identity.object
+            && recorded.digest == *digest;
+        unchanged.then_some(path)
+    }
+
+    fn record_verified_cas_blob(&self, path: &Path, digest: &CacheDigest) {
+        let Ok(metadata) = fs::metadata(path) else {
+            return;
+        };
+        if !metadata.is_file() || metadata.len() != digest.size {
+            return;
+        }
+        let Ok(Some(file)) = FileIdentity::for_digest_cache(path, &metadata) else {
+            return;
+        };
+        let entry = RecordedFileDigest {
+            file,
+            digest: digest.clone(),
+        };
+        if validate_file_digest_record(&entry).is_err() {
+            return;
+        }
+        let mut ledger = self.file_digests.lock().unwrap();
+        let key = (FileDigestScope::Content, entry.file.path.clone());
+        if ledger.len() >= MAX_FILE_DIGEST_ENTRIES && !ledger.contains_key(&key) {
+            return;
+        }
+        if ledger.get(&key) == Some(&entry) {
+            return;
+        }
+        ledger.insert(key, entry);
+        self.file_digests_recorded.store(true, Ordering::Relaxed);
     }
 
     fn find_remembered_blob(&self, digest: &CacheDigest) -> Option<PathBuf> {
@@ -3529,6 +3596,33 @@ impl CacheAgent {
     /// the recorded one exactly. The caller statted the file to build the
     /// identity, so this is the [`VerifiedBlob`] freshness check with the
     /// stat moved to the side that was already making it.
+    /// Start seeding the file-digest ledger in the background so early
+    /// requests that do not consult the ledger (such as `hello` and compiler
+    /// identity lookups) proceed immediately while the ledger loads.
+    pub fn start_file_digest_seed(&self, seed: impl FnOnce(&CacheAgent) + Send + 'static) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        *self.file_digests_seed.lock().unwrap() = Some(rx);
+        self.file_digests_seeding.store(true, Ordering::Release);
+        let agent = self.clone();
+        tokio::task::spawn_blocking(move || {
+            seed(&agent);
+            let _ = tx.send(true);
+            agent.file_digests_seeding.store(false, Ordering::Release);
+            *agent.file_digests_seed.lock().unwrap() = None;
+        });
+    }
+
+    /// Wait for any in-progress background file-digest ledger seed to finish.
+    pub async fn wait_for_file_digests(&self) {
+        if !self.file_digests_seeding.load(Ordering::Acquire) {
+            return;
+        }
+        let rx = self.file_digests_seed.lock().unwrap().clone();
+        if let Some(mut rx) = rx {
+            let _ = rx.wait_for(|&ready| ready).await;
+        }
+    }
+
     fn find_file_digests(
         &self,
         scope: FileDigestScope,
@@ -3563,14 +3657,41 @@ impl CacheAgent {
                 bail!("file-digest resolutions need absolute paths");
             }
         }
-        let resolutions = stream::iter(
-            files
-                .into_iter()
-                .map(|file| async move { self.resolve_file_digest(scope, file).await }),
-        )
-        .buffered(MAX_CONCURRENT_FILE_DIGESTS)
-        .collect()
-        .await;
+        self.wait_for_file_digests().await;
+        let mut results: Vec<Option<FileDigestResolution>> = vec![None; files.len()];
+        let mut misses = Vec::new();
+        {
+            let ledger = self.file_digests.lock().unwrap();
+            for (index, file) in files.into_iter().enumerate() {
+                if let Some(digest) = ledger
+                    .get(&(scope, file.path.clone()))
+                    .filter(|recorded| recorded.file == file)
+                    .map(|recorded| recorded.digest.clone())
+                    .filter(|digest| {
+                        digest.size == file.len && file.still_describes().unwrap_or(false)
+                    })
+                {
+                    results[index] = Some(FileDigestResolution::Digest(digest));
+                } else {
+                    misses.push((index, file));
+                }
+            }
+        }
+        if !misses.is_empty() {
+            let resolved = stream::iter(misses.into_iter().map(|(index, file)| async move {
+                (index, self.resolve_file_digest(scope, file).await)
+            }))
+            .buffered(MAX_CONCURRENT_FILE_DIGESTS)
+            .collect::<Vec<_>>()
+            .await;
+            for (index, resolution) in resolved {
+                results[index] = Some(resolution);
+            }
+        }
+        let resolutions = results
+            .into_iter()
+            .map(|r| r.unwrap_or(FileDigestResolution::Unresolved))
+            .collect();
         Ok(AgentResponse::FileDigestsResolved { resolutions })
     }
 
@@ -3705,6 +3826,7 @@ impl CacheAgent {
     ) -> usize {
         let mut ledger = self.file_digests.lock().unwrap();
         let entries = load();
+        ledger.reserve(entries.len().min(MAX_FILE_DIGEST_ENTRIES));
         let mut seeded = 0;
         for (scope, entry) in entries {
             if ledger.len() >= MAX_FILE_DIGEST_ENTRIES {
@@ -3713,7 +3835,7 @@ impl CacheAgent {
             if validate_file_digest_record(&entry).is_err() {
                 continue;
             }
-            if let std::collections::btree_map::Entry::Vacant(slot) =
+            if let std::collections::hash_map::Entry::Vacant(slot) =
                 ledger.entry((scope, entry.file.path.clone()))
             {
                 slot.insert(entry);

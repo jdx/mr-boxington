@@ -169,7 +169,7 @@ pub(super) async fn spawn_server(
                     let agent = agent.clone();
                     let task = Arc::clone(&task);
                     connections.spawn(async move {
-                        task.connect(&agent).await;
+                        task.connect(&agent);
                         if let Err(error) = agent.handle_connection(stream).await {
                             debug!("cache agent connection failed: {error}");
                         }
@@ -235,7 +235,7 @@ fn spawn_fifo_server(
                                 let result = (|| {
                                     let (reader, writer) = accept_fifo_client(&connection_path)?;
                                     runtime.block_on(async {
-                                        task.connect(&agent).await;
+                                        task.connect(&agent);
                                         let stream = tokio::io::join(
                                             BlockingFifoReader(reader),
                                             BlockingFifoWriter(writer),
@@ -628,7 +628,7 @@ pub(super) async fn spawn_server(
                     let agent = agent.clone();
                     let task = Arc::clone(&task);
                     connections.spawn(async move {
-                        task.connect(&agent).await;
+                        task.connect(&agent);
                         if let Err(error) = agent.handle_connection(pipe).await {
                             debug!("cache agent connection failed: {error}");
                         }

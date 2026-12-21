@@ -190,6 +190,11 @@ fn save_sweeping_above(
         // Nothing here says which entries matter more, so the newest write is
         // simply the one that has to fit: keep what sorts last, which for
         // outputs in one target directory is the most recently named.
+        entries.sort_by(|(a_scope, a), (b_scope, b)| {
+            a_scope
+                .cmp(b_scope)
+                .then_with(|| a.file.path.cmp(&b.file.path))
+        });
         entries.drain(..entries.len() - MAX_PERSISTED_ENTRIES);
     }
     let count = entries.len();

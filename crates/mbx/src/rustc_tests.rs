@@ -1813,6 +1813,22 @@ fn a_ledger_answer_decides_in_place_without_reading() {
         &destination,
         &FixedLedger(other),
     ));
+
+    // When hashing is disabled (for fast hardlink replacement), a ledger hit
+    // still reuses the output in place while a ledger miss returns false
+    // without reading the file from disk.
+    assert!(output_already_in_place_checked(
+        &node,
+        &destination,
+        &FixedLedger(node.digest.clone()),
+        false,
+    ));
+    assert!(!output_already_in_place_checked(
+        &node,
+        &destination,
+        &mbx_cache_core::NoFileDigestCache,
+        false,
+    ));
 }
 
 /// The aggregate backstop changes compilation policy without deleting state.
