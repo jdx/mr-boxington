@@ -132,6 +132,7 @@ pub(crate) fn stamp(state_dir: &Path) -> Option<Stamp> {
 ///
 /// A ledger this version cannot read is no ledger: the cost is rehashing what
 /// one session would have hashed anyway.
+#[cfg(test)]
 pub(crate) fn load(state_dir: &Path) -> Vec<(FileDigestScope, RecordedFileDigest)> {
     read_entries_for_boot(state_dir, None).unwrap_or_default()
 }
@@ -185,7 +186,7 @@ fn current_boot_tag() -> Option<[u8; 16]> {
 /// is gone are dropped here, once per session, so a checkout that keeps
 /// rebuilding its outputs under new names does not carry every old name
 /// forever.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn save(
     state_dir: &Path,
     entries: Vec<(FileDigestScope, RecordedFileDigest)>,
