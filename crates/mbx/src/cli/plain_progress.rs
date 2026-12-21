@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 const MAX_SCAN_LINE_BYTES: usize = 4096;
 
-pub(super) fn eligible(arguments: &[String], progress: Option<&str>) -> bool {
-    progress != Some("never")
+pub(super) fn eligible(arguments: &[String], progress: Option<&str>, quiet: bool) -> bool {
+    !quiet
+        && progress != Some("never")
         && matches!(
             super::launch::cargo_subcommand(arguments),
             Some("build" | "b" | "check" | "c" | "clippy" | "run" | "r" | "test" | "t")
@@ -28,6 +29,16 @@ pub(super) fn eligible(arguments: &[String], progress: Option<&str>) -> bool {
                 ) || arg.starts_with("--message-format=")
                     || (arg.starts_with('-') && !arg.starts_with("--") && short_opt_out(&arg[1..]))
             })
+}
+
+pub(super) fn cargo_term_quiet() -> bool {
+    if let Ok(value) = std::env::var("CARGO_TERM_QUIET") {
+        return value == "true";
+    }
+    super::launch::load_cargo_config()
+        .ok()
+        .and_then(|config| config.term.quiet)
+        .unwrap_or(false)
 }
 
 fn runs_tests(arguments: &[String]) -> bool {
@@ -124,11 +135,18 @@ fn run_cargo_watching_stderr(
     if let Some(mut stderr) = child.stderr.take() {
         std::thread::spawn(move || {
             let mut buffer = [0u8; 8192];
+            let mut scanner = BuildPhaseScanner::default();
+            let mut stopped = false;
             loop {
                 match stderr.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if chunks_tx.send(buffer[..n].to_vec()).is_err() {
+                        let chunk = &buffer[..n];
+                        if !stopped && scanner.feed(chunk) {
+                            stopped = true;
+                            stop_progress.stop();
+                        }
+                        if chunks_tx.send(chunk.to_vec()).is_err() {
                             break;
                         }
                     }
@@ -141,12 +159,10 @@ fn run_cargo_watching_stderr(
         drop(chunks_tx);
     }
 
-    let mut scanner = BuildPhaseScanner::default();
-    let mut stopped = false;
     let mut out = std::io::stderr();
     let mut exit_status = None;
-    let mut exited_at = None;
-    let mut last_output = Instant::now();
+    let mut post_exit_idle = Duration::ZERO;
+    let mut post_exit_wait = Duration::ZERO;
     loop {
         if exit_status.is_none()
             && let Some(status) = child
@@ -154,32 +170,40 @@ fn run_cargo_watching_stderr(
                 .wrap_err_with(|| format!("failed to wait for {}", cargo.to_string_lossy()))?
         {
             exit_status = Some(status);
-            let now = Instant::now();
-            exited_at = Some(now);
-            last_output = now;
         }
+        let wait_started = Instant::now();
         match chunks_rx.recv_timeout(Duration::from_millis(20)) {
             Ok(chunk) => {
-                last_output = Instant::now();
-                if !stopped && scanner.feed(&chunk) {
-                    stopped = true;
-                    stop_progress.stop();
+                // Only count time spent waiting for new input after Cargo
+                // exits, never time spent writing already-buffered output to a
+                // slow stderr consumer.
+                if exit_status.is_some() {
+                    post_exit_wait += wait_started.elapsed();
+                    post_exit_idle = Duration::ZERO;
                 }
                 let _ = out.write_all(&chunk);
                 let _ = out.flush();
-                if exited_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(5)) {
+                if exit_status.is_some() && post_exit_wait >= Duration::from_secs(5) {
+                    while let Ok(queued) = chunks_rx.try_recv() {
+                        let _ = out.write_all(&queued);
+                        let _ = out.flush();
+                    }
                     break;
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Drain buffered output after Cargo exits, but cap both idle
-                // silence and continuous logging from detached grandchildren.
-                if exited_at.is_some_and(|at| {
-                    last_output.elapsed() >= Duration::from_secs(1)
-                        || at.elapsed() >= Duration::from_secs(5)
-                }) {
-                    break;
+                if exit_status.is_some() {
+                    let waited = wait_started.elapsed();
+                    post_exit_idle += waited;
+                    post_exit_wait += waited;
+                    // Cap both idle silence and continuous logging from
+                    // detached grandchildren holding stderr open.
+                    if post_exit_idle >= Duration::from_secs(1)
+                        || post_exit_wait >= Duration::from_secs(5)
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -193,6 +217,25 @@ fn run_cargo_watching_stderr(
     Ok(super::cargo::exit_code(status))
 }
 
+fn config_arg_may_set_color(arguments: &[String]) -> bool {
+    let mut iter = mbx_cache_cargo::cargo_arguments(arguments).iter();
+    while let Some(arg) = iter.next() {
+        let value = if let Some(value) = arg.strip_prefix("--config=") {
+            Some(value)
+        } else if arg == "--config" {
+            iter.next().map(String::as_str)
+        } else {
+            None
+        };
+        if let Some(value) = value
+            && (!value.contains('=') || value.contains("term"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn should_preserve_terminal_color(
     arguments: &[String],
     environment: &BTreeMap<String, String>,
@@ -204,11 +247,8 @@ fn should_preserve_terminal_color(
         && std::env::var("TERM").as_deref() != Ok("dumb")
         && !mbx_cache_cargo::cargo_arguments(arguments)
             .iter()
-            .any(|arg| {
-                matches!(arg.as_str(), "--config" | "--color")
-                    || arg.starts_with("--config=")
-                    || arg.starts_with("--color=")
-            })
+            .any(|arg| arg == "--color" || arg.starts_with("--color="))
+        && !config_arg_may_set_color(arguments)
         && super::launch::load_cargo_config()
             .ok()
             .is_some_and(|config| {
@@ -484,23 +524,41 @@ mod policy_tests {
     #[test]
     fn plain_progress_honors_opt_out_and_allows_cargo_presentation_flags() {
         let args = ["build", "--color=always", "--config", "build.jobs=2"].map(str::to_string);
-        assert!(eligible(&args, None));
-        assert!(!eligible(&args, Some("never")));
+        assert!(eligible(&args, None, false));
+        assert!(!eligible(&args, Some("never"), false));
+        assert!(!eligible(&args, None, true));
         assert!(!eligible(
             &["build".into(), "--message-format=json".into()],
-            None
+            None,
+            false
         ));
-        assert!(!eligible(&["build".into(), "-q".into()], None));
+        assert!(!eligible(&["build".into(), "-q".into()], None, false));
         assert!(eligible(
             &["run".into(), "--".into(), "--quiet".into()],
-            None
+            None,
+            false
         ));
-        assert!(eligible(&["test".into()], None));
+        assert!(eligible(&["test".into()], None, false));
         assert!(runs_tests(&["test".into()]));
         assert!(runs_tests(&["t".into(), "--lib".into()]));
         assert!(runs_tests(&["test".into(), "--".into(), "--no-run".into()]));
         assert!(!runs_tests(&["test".into(), "--no-run".into()]));
         assert!(!runs_tests(&["build".into()]));
+        assert!(!config_arg_may_set_color(&[
+            "test".into(),
+            "--config".into(),
+            "build.jobs=2".into(),
+            "--config=build.target-dir=\"/tmp/t\"".into(),
+        ]));
+        assert!(config_arg_may_set_color(&[
+            "test".into(),
+            "--config".into(),
+            "term.color='never'".into(),
+        ]));
+        assert!(config_arg_may_set_color(&[
+            "test".into(),
+            "--config=extra.toml".into(),
+        ]));
     }
 }
 
@@ -517,11 +575,12 @@ mod argument_tests {
         ] {
             assert!(eligible(
                 &arguments.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-                None
+                None,
+                false
             ));
         }
         for flag in ["-q", "-vv", "-vq", "-vFchrono", "--verbose"] {
-            assert!(!eligible(&["build".into(), flag.into()], None));
+            assert!(!eligible(&["build".into(), flag.into()], None, false));
         }
     }
 }

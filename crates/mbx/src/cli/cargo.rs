@@ -779,7 +779,11 @@ fn cargo_with_settings_bypass_log_and_roots(
                 Ok(None) => run_cargo(&cargo, cargo_arguments, environment),
                 Err(error) => Err(error),
             }
-        } else if super::plain_progress::eligible(arguments, std::env::var("CARGO_TERM_PROGRESS_WHEN").ok().as_deref())
+        } else if super::plain_progress::eligible(
+            arguments,
+            std::env::var("CARGO_TERM_PROGRESS_WHEN").ok().as_deref(),
+            super::plain_progress::cargo_term_quiet(),
+        )
             && !matches!(settings.summary, SummaryStyle::Off)
             && log::max_level() < log::LevelFilter::Debug
             && (settings.plain_output || !std::io::stderr().is_terminal())
