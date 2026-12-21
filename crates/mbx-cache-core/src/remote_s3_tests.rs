@@ -2634,6 +2634,7 @@ async fn zstd_file_upload_rewinds_and_sends_full_body_on_retry() {
     let first_body = Arc::new(std::sync::OnceLock::<Vec<u8>>::new());
     let first_matches = zstd_body_decoding_to(contents.clone());
     let recorded = Arc::clone(&first_body);
+    let retry_matches = zstd_body_decoding_to(contents.clone());
     let first_attempt = server
         .mock("PUT", blob_path(&digest).as_str())
         .match_header("content-encoding", "zstd")
@@ -2657,9 +2658,10 @@ async fn zstd_file_upload_rewinds_and_sends_full_body_on_retry() {
         .match_header("content-encoding", "zstd")
         .match_header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
         .match_request(move |request| {
-            request
-                .body()
-                .is_ok_and(|body| first_body.get() == Some(body))
+            retry_matches(request)
+                && request
+                    .body()
+                    .is_ok_and(|body| first_body.get() == Some(body))
         })
         .with_status(200)
         .expect(1)
