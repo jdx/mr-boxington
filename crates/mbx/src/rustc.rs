@@ -3349,12 +3349,16 @@ fn links_private_artifact_in(root: &Path, inputs: &[PathBuf]) -> bool {
 /// were. A marker from before producers were recorded still makes the inputs
 /// private but names nobody.
 fn private_artifact_inputs_in(root: &Path, inputs: &[PathBuf]) -> (bool, Vec<String>, Option<u64>) {
-    let has_markers = std::fs::read_dir(root.join("private"))
-        .ok()
-        .and_then(|mut entries| entries.next())
-        .is_some();
-    if !has_markers {
-        return (false, Vec::new(), None);
+    match std::fs::read_dir(root.join("private")) {
+        Ok(mut entries) => {
+            if entries.next().is_none() {
+                return (false, Vec::new(), None);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (false, Vec::new(), None);
+        }
+        Err(_) => {}
     }
     let mut found = false;
     let mut names = BTreeSet::new();
