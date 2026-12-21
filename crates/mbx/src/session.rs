@@ -328,35 +328,34 @@ pub(super) struct SessionTask {
     /// Whether any shim connected, which is what makes a run worth committing.
     connected: std::sync::atomic::AtomicBool,
     ledger_dir: std::sync::OnceLock<PathBuf>,
-    ledger_stamp: tokio::sync::OnceCell<Option<crate::digest_ledger::Stamp>>,
+    ledger_seed_started: std::sync::OnceLock<()>,
+    ledger_stamp: std::sync::OnceLock<Option<crate::digest_ledger::Stamp>>,
 }
 
 impl SessionTask {
-    async fn connect(&self, agent: &CacheAgent) {
+    fn connect(self: &Arc<Self>, agent: &CacheAgent) {
         self.connected
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let Some(root) = self.ledger_dir.get() else {
             return;
         };
-        // An up-to-date Cargo build never connects. Concurrent shims must all
-        // see the same seed before they can record changes to the ledger.
-        self.ledger_stamp
-            .get_or_init(|| async {
-                let root = root.clone();
-                let agent = agent.clone();
-                tokio::task::spawn_blocking(move || {
-                    let stamp = crate::digest_ledger::stamp(&root);
-                    let seeded = agent.seed_file_digests_with(|| crate::digest_ledger::load(&root));
-                    debug!("file-digest ledger seeded with {seeded} entries");
-                    stamp
-                })
-                .await
-                .unwrap_or_else(|error| {
-                    warn!("file-digest ledger was not loaded: {error}");
-                    None
-                })
-            })
-            .await;
+        // An up-to-date Cargo build never connects. Start seeding in the
+        // background on the first shim connection so early requests that do
+        // not touch the ledger (`hello`, executable identity) proceed without
+        // waiting; ledger operations await completion inside `CacheAgent`.
+        let root = root.clone();
+        let task = Arc::clone(self);
+        self.ledger_seed_started.get_or_init(|| {
+            agent.start_file_digest_seed(move |agent| {
+                let stamp = crate::digest_ledger::stamp(&root);
+                let cas_dir = agent.store_dir().join("cas");
+                let seeded = agent.seed_file_digests_with(|| {
+                    crate::digest_ledger::load_for_boot(&root, &cas_dir)
+                });
+                let _ = task.ledger_stamp.set(stamp);
+                debug!("file-digest ledger seeded with {seeded} entries");
+            });
+        });
     }
 }
 
@@ -1060,14 +1059,20 @@ impl CacheSession {
         // Saved after the shims are done and before the summary, so the next
         // session in this checkout starts from everything this one hashed.
         // Best-effort like the ledger itself.
-        if draining_server
-            && let Some(ledger_dir) = self.task.ledger_dir.get()
-            && self.agent.has_recorded_file_digests()
-        {
-            let stamp = self.task.ledger_stamp.get().copied().flatten();
-            match crate::digest_ledger::save(ledger_dir, self.agent.file_digests(), stamp) {
-                Ok(count) => debug!("file-digest ledger saved with {count} entries"),
-                Err(error) => warn!("the file-digest ledger was not saved: {error:#}"),
+        if draining_server && let Some(ledger_dir) = self.task.ledger_dir.get() {
+            self.agent.wait_for_file_digests().await;
+            if self.agent.has_recorded_file_digests() {
+                let stamp = self.task.ledger_stamp.get().copied().flatten();
+                let cas_dir = self.agent.store_dir().join("cas");
+                match crate::digest_ledger::save_for_boot(
+                    ledger_dir,
+                    &cas_dir,
+                    self.agent.file_digests(),
+                    stamp,
+                ) {
+                    Ok(count) => debug!("file-digest ledger saved with {count} entries"),
+                    Err(error) => warn!("the file-digest ledger was not saved: {error:#}"),
+                }
             }
         }
         self.incremental_leases.lock().unwrap().clear();

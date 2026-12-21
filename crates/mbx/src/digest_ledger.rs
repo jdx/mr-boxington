@@ -33,11 +33,14 @@ const LEDGER_MAGIC: [u8; 4] = *b"MBXL";
 /// bytes a later same-tick write replaced.
 const LEGACY_JSON_LEDGER_VERSION: u8 = 4;
 /// Version 5 encodes the ledger in a compact binary format (`file-digests.bin`).
-/// Version 4 JSON ledgers (`file-digests.json`) are still read as a fallback
-/// when no binary ledger exists yet so existing caches migrate on the next save.
-const LEDGER_VERSION: u8 = 5;
+const LEGACY_BINARY_LEDGER_VERSION: u8 = 5;
+/// Version 6 embeds a 16-byte host boot tag in the header so persisted CAS
+/// blob entries are atomically bound to the boot that verified them.
+/// Version 5 binary ledgers and version 4 JSON ledgers (`file-digests.json`)
+/// are still read as fallbacks (without a boot tag) and migrate on next save.
+const LEDGER_VERSION: u8 = 6;
 
-const HEADER_LEN: usize = 12;
+const HEADER_LEN: usize = 12 + 16;
 const MIN_RECORD_BYTES: usize = 1 + 4 + 8 + 12 + 8;
 
 #[cfg(unix)]
@@ -129,8 +132,48 @@ pub(crate) fn stamp(state_dir: &Path) -> Option<Stamp> {
 ///
 /// A ledger this version cannot read is no ledger: the cost is rehashing what
 /// one session would have hashed anyway.
+#[cfg(test)]
 pub(crate) fn load(state_dir: &Path) -> Vec<(FileDigestScope, RecordedFileDigest)> {
-    read_entries(state_dir).unwrap_or_default()
+    read_entries_for_boot(state_dir, None).unwrap_or_default()
+}
+
+/// Load the ledger for a build session, discarding persisted CAS blob entries
+/// whenever the snapshot's embedded host boot tag does not match the current
+/// boot (or is unavailable).
+///
+/// Local CAS blobs are published by rename without `fsync`, so a power-loss
+/// crash could leave an unsynced blob damaged while preserving its size,
+/// inode, and timestamps. Any crash changes the host boot ID, so binding the
+/// boot tag atomically in the ledger header and dropping persisted CAS entries
+/// across boots ensures damaged blobs are re-verified in full while still
+/// avoiding re-hashing unchanged CAS blobs within the same boot.
+pub(crate) fn load_for_boot(
+    state_dir: &Path,
+    cas_dir: &Path,
+) -> Vec<(FileDigestScope, RecordedFileDigest)> {
+    read_entries_for_boot(state_dir, Some(cas_dir)).unwrap_or_default()
+}
+
+fn current_boot_tag() -> Option<[u8; 16]> {
+    #[cfg(target_os = "linux")]
+    {
+        static BOOT_TAG: std::sync::OnceLock<Option<[u8; 16]>> = std::sync::OnceLock::new();
+        *BOOT_TAG.get_or_init(|| {
+            let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let digest = blake3::hash(trimmed.as_bytes());
+            let mut tag = [0u8; 16];
+            tag.copy_from_slice(&digest.as_bytes()[..16]);
+            (tag != [0u8; 16]).then_some(tag)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Leave `entries` in `state_dir` for the next session.
@@ -143,16 +186,46 @@ pub(crate) fn load(state_dir: &Path) -> Vec<(FileDigestScope, RecordedFileDigest
 /// is gone are dropped here, once per session, so a checkout that keeps
 /// rebuilding its outputs under new names does not carry every old name
 /// forever.
+#[cfg(test)]
 pub(crate) fn save(
     state_dir: &Path,
     entries: Vec<(FileDigestScope, RecordedFileDigest)>,
     loaded: Option<Stamp>,
 ) -> Result<usize> {
-    save_sweeping_above(state_dir, entries, loaded, SWEEP_ABOVE_ENTRIES)
+    save_sweeping_above_for_boot(state_dir, None, entries, loaded, SWEEP_ABOVE_ENTRIES)
 }
 
+/// Like [`save`], dropping any old-boot CAS entries when merging with a
+/// concurrent ledger snapshot so stale CAS rows are never re-stamped under
+/// the current boot tag.
+pub(crate) fn save_for_boot(
+    state_dir: &Path,
+    cas_dir: &Path,
+    entries: Vec<(FileDigestScope, RecordedFileDigest)>,
+    loaded: Option<Stamp>,
+) -> Result<usize> {
+    save_sweeping_above_for_boot(
+        state_dir,
+        Some(cas_dir),
+        entries,
+        loaded,
+        SWEEP_ABOVE_ENTRIES,
+    )
+}
+
+#[cfg(test)]
 fn save_sweeping_above(
     state_dir: &Path,
+    entries: Vec<(FileDigestScope, RecordedFileDigest)>,
+    loaded: Option<Stamp>,
+    sweep_above: usize,
+) -> Result<usize> {
+    save_sweeping_above_for_boot(state_dir, None, entries, loaded, sweep_above)
+}
+
+fn save_sweeping_above_for_boot(
+    state_dir: &Path,
+    cas_dir: Option<&Path>,
     entries: Vec<(FileDigestScope, RecordedFileDigest)>,
     loaded: Option<Stamp>,
     sweep_above: usize,
@@ -168,7 +241,7 @@ fn save_sweeping_above(
         entries
     } else {
         let mut merged: BTreeMap<(FileDigestScope, PathBuf), RecordedFileDigest> =
-            read_entries(state_dir)
+            read_entries_for_boot(state_dir, cas_dir)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(scope, record)| ((scope, record.file.path.clone()), record))
@@ -190,23 +263,38 @@ fn save_sweeping_above(
         // Nothing here says which entries matter more, so the newest write is
         // simply the one that has to fit: keep what sorts last, which for
         // outputs in one target directory is the most recently named.
+        entries.sort_by(|(a_scope, a), (b_scope, b)| {
+            a_scope
+                .cmp(b_scope)
+                .then_with(|| a.file.path.cmp(&b.file.path))
+        });
         entries.drain(..entries.len() - MAX_PERSISTED_ENTRIES);
     }
     let count = entries.len();
-    let bytes = encode_binary(&entries)?;
+    let bytes = encode_binary(&entries, current_boot_tag())?;
     crate::util::write_advisory(&path, &bytes)
         .wrap_err_with(|| format!("failed to write the file-digest ledger {}", path.display()))?;
     Ok(count)
 }
 
-fn read_entries(state_dir: &Path) -> Option<Vec<(FileDigestScope, RecordedFileDigest)>> {
-    match std::fs::read(path(state_dir)) {
-        Ok(bytes) => decode_binary(&bytes),
+fn read_entries_for_boot(
+    state_dir: &Path,
+    cas_dir: Option<&Path>,
+) -> Option<Vec<(FileDigestScope, RecordedFileDigest)>> {
+    let (boot_tag, mut entries) = match std::fs::read(path(state_dir)) {
+        Ok(bytes) => decode_binary(&bytes)?,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            read_legacy_json(&legacy_path(state_dir))
+            (None, read_legacy_json(&legacy_path(state_dir))?)
         }
-        Err(_) => None,
+        Err(_) => return None,
+    };
+    if let Some(cas_dir) = cas_dir {
+        let boot_matches = boot_tag.is_some() && boot_tag == current_boot_tag();
+        if !boot_matches {
+            entries.retain(|(_, record)| !record.file.path.starts_with(cas_dir));
+        }
     }
+    Some(entries)
 }
 
 fn read_legacy_json(path: &Path) -> Option<Vec<(FileDigestScope, RecordedFileDigest)>> {
@@ -221,7 +309,10 @@ fn read_legacy_json(path: &Path) -> Option<Vec<(FileDigestScope, RecordedFileDig
     })
 }
 
-fn encode_binary(entries: &[(FileDigestScope, RecordedFileDigest)]) -> Result<Vec<u8>> {
+fn encode_binary(
+    entries: &[(FileDigestScope, RecordedFileDigest)],
+    boot_tag: Option<[u8; 16]>,
+) -> Result<Vec<u8>> {
     let count = u32::try_from(entries.len()).wrap_err("ledger entry count exceeds u32")?;
     let mut out = Vec::with_capacity(HEADER_LEN + entries.len().saturating_mul(240));
     out.extend_from_slice(&LEDGER_MAGIC);
@@ -229,6 +320,7 @@ fn encode_binary(entries: &[(FileDigestScope, RecordedFileDigest)]) -> Result<Ve
     out.push(NATIVE_PATH_ENCODING);
     out.extend_from_slice(&[0, 0]);
     out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&boot_tag.unwrap_or([0u8; 16]));
 
     for (scope, record) in entries {
         let mut flags = 0u8;
@@ -295,12 +387,15 @@ fn encode_binary(entries: &[(FileDigestScope, RecordedFileDigest)]) -> Result<Ve
     Ok(out)
 }
 
-fn decode_binary(bytes: &[u8]) -> Option<Vec<(FileDigestScope, RecordedFileDigest)>> {
+type DecodedLedger = (Option<[u8; 16]>, Vec<(FileDigestScope, RecordedFileDigest)>);
+
+fn decode_binary(bytes: &[u8]) -> Option<DecodedLedger> {
     let mut reader = Reader::new(bytes);
     if reader.take_array::<4>()? != LEDGER_MAGIC {
         return None;
     }
-    if reader.read_u8()? != LEDGER_VERSION {
+    let version = reader.read_u8()?;
+    if version != LEDGER_VERSION && version != LEGACY_BINARY_LEDGER_VERSION {
         return None;
     }
     let path_encoding = reader.read_u8()?;
@@ -312,6 +407,12 @@ fn decode_binary(bytes: &[u8]) -> Option<Vec<(FileDigestScope, RecordedFileDiges
     }
 
     let count = reader.read_u32()? as usize;
+    let boot_tag = if version == LEDGER_VERSION {
+        let tag = reader.take_array::<16>()?;
+        (tag != [0u8; 16]).then_some(tag)
+    } else {
+        None
+    };
     if count > MAX_PERSISTED_ENTRIES || count > reader.remaining() / MIN_RECORD_BYTES {
         return None;
     }
@@ -403,7 +504,7 @@ fn decode_binary(bytes: &[u8]) -> Option<Vec<(FileDigestScope, RecordedFileDiges
         ));
     }
 
-    reader.is_empty().then_some(entries)
+    reader.is_empty().then_some((boot_tag, entries))
 }
 
 fn encode_bytes(bytes: &[u8], out: &mut Vec<u8>) -> Result<()> {
@@ -658,25 +759,25 @@ mod tests {
         assert!(load(state.path()).is_empty());
 
         // Wrong version in binary ledger
-        let mut wrong_ver = encode_binary(&[]).unwrap();
+        let mut wrong_ver = encode_binary(&[], None).unwrap();
         wrong_ver[4] = 99;
         std::fs::write(path(state.path()), &wrong_ver).unwrap();
         assert!(load(state.path()).is_empty());
 
         // Wrong path encoding in binary ledger
-        let mut wrong_enc = encode_binary(&[]).unwrap();
+        let mut wrong_enc = encode_binary(&[], None).unwrap();
         wrong_enc[5] = 0;
         std::fs::write(path(state.path()), &wrong_enc).unwrap();
         assert!(load(state.path()).is_empty());
 
         // Claimed huge entry count in tiny file (must not OOM)
-        let mut huge_count = encode_binary(&[]).unwrap();
+        let mut huge_count = encode_binary(&[], None).unwrap();
         huge_count[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         std::fs::write(path(state.path()), &huge_count).unwrap();
         assert!(load(state.path()).is_empty());
 
         // Trailing garbage bytes after a valid ledger
-        let mut trailing = encode_binary(&[]).unwrap();
+        let mut trailing = encode_binary(&[], None).unwrap();
         trailing.push(0x42);
         std::fs::write(path(state.path()), &trailing).unwrap();
         assert!(load(state.path()).is_empty());
@@ -698,7 +799,7 @@ mod tests {
         let file = files.path().join("libtrunc.rlib");
         std::fs::write(&file, b"truncation test").unwrap();
         let entry = (FileDigestScope::Content, record(&file));
-        let encoded = encode_binary(&[entry]).unwrap();
+        let encoded = encode_binary(&[entry], None).unwrap();
 
         for cut in 0..encoded.len() {
             std::fs::write(path(state.path()), &encoded[..cut]).unwrap();

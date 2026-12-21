@@ -8773,6 +8773,123 @@ fn seeded_file_digests_answer_lookups_and_yield_to_this_sessions_records() {
 }
 
 #[tokio::test]
+async fn cold_cas_blob_reuses_seeded_ledger_across_sessions_and_ctime_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let source = directory.path().join("artifact.bin");
+    let bytes = b"cached compiled artifact bytes";
+    std::fs::write(&source, bytes).unwrap();
+    let digest = CacheDigest::blake3(bytes);
+
+    let writer = CacheAgent::new(&cache, "test-version");
+    let responses = writer
+        .handle_requests([AgentRequest::StoreBlob {
+            digest: digest.clone(),
+            source,
+            link: false,
+        }])
+        .await;
+    assert!(matches!(
+        responses.as_slice(),
+        [AgentResponse::Stored { .. }]
+    ));
+    let saved_ledger = writer.file_digests();
+    assert!(
+        saved_ledger
+            .iter()
+            .any(|(scope, entry)| *scope == FileDigestScope::Content && entry.digest == digest),
+        "storing a CAS blob should record its identity in the ledger"
+    );
+
+    // Simulate a hardlink/unlink cycle (which updates ctime without changing
+    // mtime, size, or inode) before a new session looks up the blob.
+    let cas_path = writer.cas.path_for(&digest).unwrap();
+    let hardlink = directory.path().join("hardlink.bin");
+    std::fs::hard_link(&cas_path, &hardlink).unwrap();
+    std::fs::remove_file(&hardlink).unwrap();
+
+    let reader = CacheAgent::new(&cache, "test-version");
+    reader.seed_file_digests(saved_ledger);
+    let path = reader
+        .find_ledger_verified_cas_blob(&digest)
+        .expect("seeded ledger should match CAS blob even after ctime changes");
+    assert_eq!(path, cas_path);
+
+    // Changing mtime invalidates the ledger shortcut so verify_cold_blob falls
+    // back to full verification.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .open(&cas_path)
+        .unwrap();
+    let _ = file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+    if std::fs::metadata(&cas_path).unwrap().modified().unwrap()
+        == std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    {
+        assert!(
+            reader.find_ledger_verified_cas_blob(&digest).is_none(),
+            "mtime change must invalidate the CAS ledger shortcut"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_file_digest_seed_blocks_ledger_requests_until_complete() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("input.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let identity = FileIdentity::describe(&file, &file.metadata().unwrap()).unwrap();
+    let digest = CacheDigest::blake3_file(&file).unwrap();
+    let record = RecordedFileDigest {
+        file: identity.clone(),
+        digest: digest.clone(),
+    };
+
+    let agent = CacheAgent::new(directory.path().join("cache"), "test-version");
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let record_for_seed = record.clone();
+    agent.start_file_digest_seed(move |agent| {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+        agent.seed_file_digests(vec![(FileDigestScope::Content, record_for_seed)]);
+    });
+    entered_rx.recv().unwrap();
+
+    // A non-ledger request completes immediately while seeding is blocked.
+    let non_ledger = agent
+        .handle_requests([AgentRequest::FindActionResult {
+            action: CacheDigest::blake3(b"missing-action"),
+        }])
+        .await;
+    assert!(matches!(
+        non_ledger.as_slice(),
+        [AgentResponse::ActionResult { result: None }]
+    ));
+
+    // A ledger request waits for the background seed and sees the seeded entry.
+    let agent_for_lookup = agent.clone();
+    let lookup = tokio::spawn(async move {
+        agent_for_lookup
+            .handle_requests([AgentRequest::FindFileDigests {
+                scope: FileDigestScope::Content,
+                files: vec![identity],
+            }])
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !lookup.is_finished(),
+        "ledger lookup must remain pending while the background seed is still blocked"
+    );
+    release_tx.send(()).unwrap();
+    let responses = lookup.await.unwrap();
+    assert!(matches!(
+        responses.as_slice(),
+        [AgentResponse::FileDigests { digests }] if digests == &[Some(digest)]
+    ));
+}
+
+#[tokio::test]
 async fn wrapper_timing_aggregates_without_changing_action_counters() {
     let directory = tempfile::tempdir().unwrap();
     let agent = CacheAgent::new(directory.path().join("cache"), "test-version");

@@ -10,9 +10,9 @@ use eyre::{Context, Result, bail};
 use mbx_cache_core::{
     ActionDiagnostic, ActionPrediction, AgentRequest, AgentResponse, COMPILATION_RECORDED,
     COMPILATION_UNCONSULTED, CacheDigest, CacheDirectory, CacheFileNode, CompilationRecord,
-    CompileMetadata, FileDigestResolution, FileDigestScope, FileIdentity, FileSnapshot,
-    IncrementalState, PinnedFile, RecordedFileDigest, RemoteActionResult, RestoreStats,
-    RustcMetadata, SharedStateMetrics, canonical_json,
+    CompileMetadata, FileDigestScope, FileIdentity, FileSnapshot, IncrementalState, PinnedFile,
+    RecordedFileDigest, RemoteActionResult, RestoreStats, RustcMetadata, SharedStateMetrics,
+    canonical_json,
 };
 use mbx_cache_rustc::{
     ActionContext, ActionInput, BypassReason, CompilerIdentity, DiscoveredInputs, LinkerIdentity,
@@ -500,18 +500,29 @@ fn compile_cached(
                     }
                 }
                 if learned_enabled && source_is_in_workspace(&compilation) {
-                    record_learned_baseline(&compilation, &discovered);
-                    save_dep_info(&compilation, &outputs);
+                    record_learned_baseline_with_dep_info(
+                        &compilation,
+                        &discovered,
+                        Some(&outputs.dep_info),
+                    );
                 }
                 if verify {
                     verification = Some(cached);
                 } else {
-                    let diagnostic = candidates
+                    let diagnostic = if candidates
                         .ordered()
-                        .find(|candidate| candidate.digest == action)
-                        .and_then(|candidate| {
-                            compilation_action_diagnostic(&compilation, candidate).ok()
-                        });
+                        .next()
+                        .is_some_and(|candidate| candidate.digest == action)
+                    {
+                        current_diagnostic.take()
+                    } else {
+                        candidates
+                            .ordered()
+                            .find(|candidate| candidate.digest == action)
+                            .and_then(|candidate| {
+                                compilation_action_diagnostic(&compilation, candidate).ok()
+                            })
+                    };
                     record_action_hit_with_metadata(
                         &action,
                         cached.restore,
@@ -3201,6 +3212,14 @@ fn source_is_in_workspace(compilation: &Compilation<'_>) -> bool {
 /// Also a use of the unit's state, if this checkout has any: a hit restores
 /// it from the cache without running rustc, so no new session shows it.
 fn record_learned_baseline(compilation: &Compilation<'_>, discovered: &DiscoveredInputs) {
+    record_learned_baseline_with_dep_info(compilation, discovered, None);
+}
+
+fn record_learned_baseline_with_dep_info(
+    compilation: &Compilation<'_>,
+    discovered: &DiscoveredInputs,
+    dep_info_path: Option<&Path>,
+) {
     let recorded = (|| {
         let unit = incremental_unit_identity(compilation)?;
         if let Some(directory) = incremental_unit_path(&unit) {
@@ -3210,12 +3229,15 @@ fn record_learned_baseline(compilation: &Compilation<'_>, discovered: &Discovere
             return Result::<()>::Ok(());
         };
         let sources = churn_fingerprint(compilation, discovered, &[]);
-        if read_churn_state(&path)
-            .is_some_and(|recorded| recorded.sources == sources.key() && recorded.streak == 0)
+        let dep_info = dep_info_path.and_then(|p| std::fs::read_to_string(p).ok());
+        if let Some(existing) = read_churn_state(&path)
+            && existing.sources == sources.key()
+            && existing.streak == 0
+            && (dep_info.is_none() || existing.dep_info == dep_info)
         {
             return Ok(());
         }
-        write_churn_state(&path, &sources, 0, None)
+        write_churn_state(&path, &sources, 0, dep_info)
     })();
     if let Err(error) = recorded {
         session::report_shim_warning(&format!("initial churn state was not recorded: {error:#}"));
@@ -3614,10 +3636,11 @@ fn restore_prediction_payload(
             cached.restore.avoided_compiler_duration_ns = input_prediction.compiler_duration_ns;
             cached.restore.avoided_compiler_cpu_ns = input_prediction.compiler_cpu_ns;
             if learned_enabled && source_is_in_workspace(compilation) {
-                record_learned_baseline(compilation, &discovered);
-                if restore_outputs {
-                    save_dep_info(compilation, outputs);
-                }
+                record_learned_baseline_with_dep_info(
+                    compilation,
+                    &discovered,
+                    restore_outputs.then_some(outputs.dep_info.as_path()),
+                );
             }
             if restore_outputs {
                 let diagnostic = candidates
@@ -4641,6 +4664,7 @@ fn restore_result(
         ..RestoreStats::default()
     };
     let mut cached_outputs = Vec::with_capacity(files.len());
+    let mut restamped_sources: Vec<(PathBuf, CacheDigest)> = Vec::new();
     for (index, ((node, destination), source)) in files.into_iter().zip(&blobs[2..]).enumerate() {
         // The dep-info was stored in placeholder form, so it is written out
         // rather than cloned: what belongs on disk is this checkout's spelling
@@ -4690,6 +4714,8 @@ fn restore_result(
             executable: node.executable,
             mode: node.mode,
         });
+        let may_link = output_may_be_linked(unit_kind, outputs, &destination);
+        let fast_replace = may_link && session::restore_hardlink_requested();
         // Avoid copying bytes that are already here, but still make the output
         // look freshly produced. Cargo only invoked rustc because this unit
         // was stale; leaving its old mtime behind lets a newer dependency keep
@@ -4697,26 +4723,26 @@ fn restore_result(
         // logically. Cargo writes the unit fingerprint after rustc returns, so
         // touching it here preserves the same ordering as a real compilation.
         if restore_outputs
-            && output_already_in_place(&node, &destination, session::file_digest_cache())
             // One linked into another target directory too is replaced
-            // instead, so the new time stays in this one.
+            // instead, so the new time stays in this one. Check this before
+            // consulting the ledger or hashing the destination.
             && crate::materialize::may_restamp(&destination, source)
+            && output_already_in_place_checked(
+                &node,
+                &destination,
+                session::file_digest_cache(),
+                !fast_replace,
+            )
         {
             mark_output_restored(&destination)?;
+            restamped_sources.push((source.clone(), node.digest.clone()));
             restore.reused_output_files = restore.reused_output_files.saturating_add(1);
             restore.reused_output_bytes =
                 restore.reused_output_bytes.saturating_add(node.digest.size);
             continue;
         }
-        let (temporary, materialization) = stage_stored_output(
-            staging.path(),
-            index,
-            source,
-            &node,
-            &destination,
-            outputs,
-            unit_kind,
-        )?;
+        let (temporary, materialization) =
+            stage_verified_cached_output(staging.path(), index, source, &node, may_link)?;
         match materialization {
             Materialization::Reflink => {
                 restore.reflinked_output_files = restore.reflinked_output_files.saturating_add(1);
@@ -4725,6 +4751,7 @@ fn restore_result(
                     .saturating_add(node.digest.size);
             }
             Materialization::Hardlink => {
+                restamped_sources.push((source.clone(), node.digest.clone()));
                 restore.hardlinked_output_files = restore.hardlinked_output_files.saturating_add(1);
                 restore.hardlinked_output_bytes = restore
                     .hardlinked_output_bytes
@@ -4753,7 +4780,7 @@ fn restore_result(
     verify_environment(&discovered.environment)?;
     finalize_restored_outputs(staged, restore_outputs)?;
     if restore_outputs {
-        record_output_digests(&cached_outputs);
+        record_output_digests_with_sources(&cached_outputs, &restamped_sources);
     }
     if let Some(snapshot) = superseded {
         snapshot.remove_superseded(&std::process::ExitStatus::default());
@@ -4794,6 +4821,15 @@ pub(crate) fn output_already_in_place(
     destination: &Path,
     digests: &dyn mbx_cache_core::FileDigestCache,
 ) -> bool {
+    output_already_in_place_checked(node, destination, digests, true)
+}
+
+fn output_already_in_place_checked(
+    node: &CacheFileNode,
+    destination: &Path,
+    digests: &dyn mbx_cache_core::FileDigestCache,
+    allow_hash: bool,
+) -> bool {
     let Ok(metadata) = std::fs::metadata(destination) else {
         return false;
     };
@@ -4803,12 +4839,17 @@ pub(crate) fn output_already_in_place(
     {
         return false;
     }
-    if let Ok(Some(identity)) = FileIdentity::for_digest_cache(destination, &metadata) {
-        match digests.resolve(FileDigestScope::Content, &[identity]).pop() {
-            Some(FileDigestResolution::Digest(recorded)) => return recorded == node.digest,
-            Some(FileDigestResolution::EmbeddedTimestampMacro) => return false,
-            Some(FileDigestResolution::Unresolved) | None => {}
-        }
+    if let Ok(Some(identity)) = FileIdentity::for_digest_cache(destination, &metadata)
+        && let Some(recorded) = digests
+            .find(FileDigestScope::Content, &[identity])
+            .into_iter()
+            .next()
+            .flatten()
+    {
+        return recorded == node.digest;
+    }
+    if !allow_hash {
+        return false;
     }
     CacheDigest::blake3_file(destination).is_ok_and(|digest| digest == node.digest)
 }
@@ -4837,7 +4878,14 @@ fn stage_stored_output(
 /// one of these artifacts can then key it without reading it back. Best-effort
 /// throughout: a file that cannot be described is simply not recorded.
 fn record_output_digests(outputs: &[CachedOutput]) {
-    let entries = outputs
+    record_output_digests_with_sources(outputs, &[]);
+}
+
+fn record_output_digests_with_sources(
+    outputs: &[CachedOutput],
+    restamped_sources: &[(PathBuf, CacheDigest)],
+) {
+    let mut entries = outputs
         .iter()
         .filter_map(|output| {
             let metadata = std::fs::metadata(&output.path).ok()?;
@@ -4850,6 +4898,23 @@ fn record_output_digests(outputs: &[CachedOutput]) {
             })
         })
         .collect::<Vec<_>>();
+    // Hardlinked restores move the shared CAS blob's mtime to now; record the
+    // updated identity so later sessions reuse it from the ledger instead of
+    // re-hashing the blob on disk.
+    for (source, digest) in restamped_sources {
+        let Ok(metadata) = std::fs::metadata(source) else {
+            continue;
+        };
+        if metadata.len() != digest.size {
+            continue;
+        }
+        if let Ok(Some(file)) = FileIdentity::for_digest_cache(source, &metadata) {
+            entries.push(RecordedFileDigest {
+                file,
+                digest: digest.clone(),
+            });
+        }
+    }
     session::record_file_digests(FileDigestScope::Content, entries);
 }
 

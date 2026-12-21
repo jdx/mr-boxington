@@ -527,7 +527,7 @@ pub struct RecordedFileDigest {
 /// a digest recorded by the rustc adapter never checked. Scoping the ledger
 /// keeps one adapter's shortcut from resting on a property another adapter
 /// never established.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileDigestScope {
     /// The digest describes the file's contents and nothing more.
