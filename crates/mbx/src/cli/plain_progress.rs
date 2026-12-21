@@ -198,6 +198,13 @@ fn run_cargo_watching_stderr(
                     && (post_exit_wait >= Duration::from_secs(5)
                         || post_exit_bytes >= MAX_POST_EXIT_BYTES)
                 {
+                    for _ in 0..32 {
+                        let Ok(queued) = chunks_rx.try_recv() else {
+                            break;
+                        };
+                        let _ = out.write_all(&queued);
+                        let _ = out.flush();
+                    }
                     break;
                 }
             }
