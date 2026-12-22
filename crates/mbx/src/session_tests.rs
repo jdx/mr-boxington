@@ -3264,3 +3264,14 @@ fn a_forwarder_that_cannot_run_hands_out_the_installation_path() {
         installation.join(CC_SHIM_STEM)
     );
 }
+
+#[test]
+fn only_an_informational_print_leaves_nothing_to_compile() {
+    let only =
+        |arguments: &[&str]| only_prints(&arguments.iter().map(OsString::from).collect::<Vec<_>>());
+    assert!(only(&["-", "--crate-name", "___", "--print=file-names"]));
+    assert!(only(&["--print", "cfg"]));
+    assert!(!only(&["-", "--crate-type", "lib"]));
+    assert!(!only(&["src/lib.rs", "--print", "native-static-libs"]));
+    assert!(!only(&["src/lib.rs", "--print=link-args=out.txt"]));
+}

@@ -3167,3 +3167,153 @@ fn a_dep_info_record_of_the_bootstrap_variable_is_noticed() {
         assert_eq!(reads_bootstrap(&dep_info), read, "{text}");
     }
 }
+
+#[test]
+fn a_bypassed_compilation_unlinks_the_read_only_outputs_it_will_write() {
+    let directory = tempfile::tempdir().unwrap();
+    let dylib = format!(
+        "{}demo-0a1b{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let mut names = vec![dylib, "demo-0a1b.d".into(), "libdemo-0a1b.rmeta".into()];
+    names.push("libother-0a1b.rlib".into());
+    let store = directory.path().join("store");
+    std::fs::write(&store, b"object").unwrap();
+    let mut permissions = std::fs::metadata(&store).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&store, permissions).unwrap();
+    for name in &names {
+        std::fs::hard_link(&store, directory.path().join(name)).unwrap();
+    }
+
+    let mut arguments = [
+        "--crate-name",
+        "demo",
+        "--crate-type",
+        "proc-macro",
+        "--emit=dep-info,link",
+        "-C",
+        "extra-filename=-0a1b",
+        // Unknown to the parser, which is one way to bypass.
+        "-Zunmodelled",
+        "--out-dir",
+    ]
+    .map(OsString::from)
+    .to_vec();
+    arguments.push(directory.path().into());
+    clear_linked_outputs_before_bypass(OsStr::new("rustc"), &arguments);
+
+    let left: Vec<bool> = names
+        .iter()
+        .map(|name| directory.path().join(name).exists())
+        .collect();
+    // Metadata was not asked for, and the last file is another unit's.
+    assert_eq!(left, [false, false, true, true]);
+    assert_eq!(std::fs::read(&store).unwrap(), b"object");
+}
+
+#[test]
+fn a_bypass_asks_rustc_what_only_the_source_declares() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("lib.rs");
+    std::fs::write(
+        &source,
+        "#![crate_name = \"real\"]\n#![crate_type = \"rlib\"]\n",
+    )
+    .unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let arguments = [source.into_os_string()];
+    assert_eq!(
+        declared_in_source(&rustc, &arguments),
+        ["--crate-name", "real", "--crate-type", "rlib"].map(OsString::from)
+    );
+}
+
+#[test]
+fn a_bypass_reads_output_paths_in_every_spelling() {
+    let paths = |arguments: &[&str]| {
+        bypassed_output_paths(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        paths(&[
+            "--crate-name=demo",
+            "--codegen=extra-filename=-1",
+            "--out-dir=out",
+            "--emit",
+            "metadata,dep-info=deps/demo.d",
+        ]),
+        [
+            PathBuf::from("out").join("libdemo-1.rmeta"),
+            PathBuf::from("deps/demo.d"),
+        ]
+    );
+    let linked =
+        |target: &str| paths(&["src/my-tool.rs", "--crate-type", "bin", "--target", target]);
+    assert_eq!(
+        linked("x86_64-unknown-linux-gnu"),
+        [PathBuf::from("my_tool")]
+    );
+    assert!(linked("my-board").contains(&PathBuf::from("my_tool.exe")));
+    assert_eq!(
+        linked("x86_64-pc-windows-msvc"),
+        ["my_tool.exe", "my_tool.lib", "my_tool.exp", "my_tool.pdb"].map(PathBuf::from)
+    );
+    assert_eq!(
+        paths(&["--crate-name", "demo", "-o", "bin/demo"]),
+        [PathBuf::from("bin/demo")]
+    );
+    assert_eq!(
+        paths(&["src/demo.rs", "-obin/demo"]),
+        [PathBuf::from("bin/demo")]
+    );
+    let remapped = paths(&[
+        "demo.rs",
+        "--remap-path-prefix",
+        "/a=b.rs",
+        "--emit=metadata",
+    ]);
+    assert_eq!(remapped, [PathBuf::from("libdemo.rmeta")]);
+    let rlib = paths(&["demo.rs", "--sysroot", "tools.rs", "--crate-type", "rlib"]);
+    assert_eq!(rlib, [PathBuf::from("libdemo.rlib")]);
+    assert_eq!(
+        paths(&["demo.rs", "--emit=metadata=out/a.rmeta", "-o", "unused"]),
+        [PathBuf::from("out/a.rmeta")]
+    );
+    assert!(paths(&["demo.rs", "-o", "-", "--emit=dep-info=-,link"]).is_empty());
+    assert_eq!(
+        paths(&["demo.rs", "--emit=dep-info,metadata", "-o", "out/name.bin"]),
+        [
+            PathBuf::from("out").join("name.d"),
+            PathBuf::from("out").join("libname.rmeta"),
+        ]
+    );
+    assert_eq!(
+        paths(&[
+            "demo.rs",
+            "--crate-type=rlib",
+            "--emit=metadata,link",
+            "-oout/name"
+        ]),
+        [
+            PathBuf::from("out").join("libname.rmeta"),
+            PathBuf::from("out").join("libdemo.rlib"),
+        ]
+    );
+    assert_eq!(
+        paths(&["demo.rs", "--emit=metadata=old", "--emit=metadata=new"]),
+        [PathBuf::from("new")]
+    );
+    assert_eq!(
+        paths(&[
+            "demo.rs",
+            "--emit=metadata,dep-info",
+            "-oout/name",
+            "-Cextra-filename=-abc"
+        ]),
+        [
+            PathBuf::from("out").join("libname-abc.rmeta"),
+            PathBuf::from("out").join("name-abc.d"),
+        ]
+    );
+}

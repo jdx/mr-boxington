@@ -716,6 +716,11 @@ fn explain_compilation(
             .filter_map(|name| name.strip_prefix(RETAINED_ROOT_COMPONENT))
             .collect::<Vec<_>>();
         crate::session::note(&path_specific_note(roots.iter().copied()));
+        if value.components.contains_key(UNSHARED_WORKSPACE_COMPONENT)
+            && let Some(hint) = share_workspace_root_hint(&roots)
+        {
+            crate::session::note(hint);
+        }
         // The setting skips only objects no other checkout can reuse.
         if roots.is_empty()
             || roots
@@ -1044,6 +1049,21 @@ fn checkout_hint(previous: &ActionDiagnostic, current: &ActionDiagnostic) -> Vec
 /// object retains, one component per root.
 pub(crate) const RETAINED_ROOT_COMPONENT: &str = "path-specific root: ";
 
+/// Marks a path-specific C object compiled while `share_workspace_root` was off
+/// and able to change it.
+pub(crate) const UNSHARED_WORKSPACE_COMPONENT: &str = "workspace root not shared";
+
+/// The setting that lets other checkouts reuse an object naming the workspace.
+///
+/// Quiet when the object also names the target directory or an outside package,
+/// which mapping the workspace root does not promise to remove.
+fn share_workspace_root_hint(roots: &[&str]) -> Option<&'static str> {
+    let names = |root| roots.contains(&root);
+    (names("workspace") && !names("target") && !names("package")).then_some(
+        "  `MBX_SHARE_WORKSPACE_ROOT=1` (or `share_workspace_root = true`) records ${workspace} in place of the checkout path, which can let other checkouts reuse this object; GCC and Clang map debug information only, so an object that keeps a `__FILE__` path under ${workspace} stays tied to its checkout",
+    )
+}
+
 /// Why a C object that embeds absolute paths missed, and where it can hit.
 fn path_specific_note<'a>(roots: impl Iterator<Item = &'a str>) -> String {
     let roots = roots.map(|root| format!("${{{root}}}")).collect::<Vec<_>>();
@@ -1344,6 +1364,20 @@ mod tests {
         // A record that does not say which roots keeps the earlier wording.
         let note = path_specific_note(std::iter::empty());
         assert!(note.contains("a new checkout cannot reuse"), "{note}");
+    }
+
+    #[test]
+    fn sharing_the_workspace_root_is_suggested_only_where_it_can_help() {
+        let hint = share_workspace_root_hint(&["msvc", "windows_sdk", "workspace"]);
+        assert!(hint.is_some_and(|hint| hint.contains("MBX_SHARE_WORKSPACE_ROOT=1")));
+        for roots in [
+            &["msvc"][..],
+            &["target", "workspace"],
+            &["package", "workspace"],
+            &[],
+        ] {
+            assert_eq!(share_workspace_root_hint(roots), None, "{roots:?}");
+        }
     }
 
     #[test]

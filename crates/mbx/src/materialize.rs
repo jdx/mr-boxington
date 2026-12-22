@@ -1159,6 +1159,24 @@ pub(crate) fn json_escaped(text: &str) -> String {
         .unwrap_or_else(|_| text.to_owned())
 }
 
+/// The ways a tool writes one path into text, each with the suffix its
+/// placeholder takes.
+///
+/// The literal spelling comes first, so a platform whose separator needs no
+/// escaping keeps the plain placeholder rather than an escaped one that means
+/// the same thing.
+pub(crate) fn written_spellings(path: &str) -> [(String, &'static str); 4] {
+    [
+        (path.to_string(), ""),
+        // `{:?}`, the usual way generated Rust quotes a path.
+        (path.replace('\\', "\\\\"), ":escaped"),
+        (path.replace('\\', "/"), ":slash"),
+        // The spelling inside a JSON string, which also escapes quotes and
+        // control characters. Equal to the escaped one for a plain backslash.
+        (json_escaped(path), ":json"),
+    ]
+}
+
 /// Every spelling a root can take in these outputs, paired with the
 /// placeholder that stands for it.
 ///
@@ -1188,18 +1206,7 @@ fn root_spellings(mappings: &[PathMapping]) -> Vec<(String, String)> {
         if root.is_empty() {
             continue;
         }
-        // The literal spelling first, so a platform whose separator needs no
-        // escaping keeps the plain placeholder rather than an escaped one that
-        // means the same thing.
-        for (spelling, suffix) in [
-            (root.to_string(), ""),
-            (root.replace('\\', "\\\\"), ":escaped"),
-            (root.replace('\\', "/"), ":slash"),
-            // The spelling inside a JSON string, which also escapes quotes
-            // and control characters. Equal to the escaped one for a plain
-            // backslash, and skipped below when it is.
-            (json_escaped(root), ":json"),
-        ] {
+        for (spelling, suffix) in written_spellings(root) {
             // Two variants can share a spelling here and still stand for
             // different placeholders in stored text, which a receiving root
             // that needs no escaping must restore all the same.

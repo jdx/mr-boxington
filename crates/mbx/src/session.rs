@@ -2474,6 +2474,28 @@ fn is_compiler_query(described: &[OsString]) -> bool {
     })
 }
 
+/// Whether `--print` leaves this invocation with nothing to compile. Narrower
+/// than [`is_compiler_query`]: standard input is compiled, and so is a crate
+/// whose link arguments or native libraries are printed along the way.
+fn only_prints(described: &[OsString]) -> bool {
+    let mut arguments = described.iter().filter_map(|argument| argument.to_str());
+    let mut prints = false;
+    while let Some(argument) = arguments.next() {
+        let value = match argument.strip_prefix("--print") {
+            Some("") => arguments.next(),
+            Some(value) => value.strip_prefix('='),
+            None => continue,
+        };
+        if value.is_some_and(|value| {
+            value.starts_with("native-static-libs") || value.starts_with("link-args")
+        }) {
+            return false;
+        }
+        prints = true;
+    }
+    prints
+}
+
 /// Count a workspace crate that a wrapper other than clippy-driver compiles,
 /// under the wrapper's name: mbx defers to it rather than keying work it cannot
 /// see, and without this the crate is missing from the summary altogether.
@@ -2535,6 +2557,11 @@ fn run_transparent_rustc(
     // Most probes carry no --crate-name; the target-info queries carry the
     // placeholder name `___` alongside `--print`, and compile nothing.
     let is_query = is_compiler_query(described);
+    if !only_prints(described) {
+        // An earlier restore may have left read-only links where this
+        // compiler is about to write.
+        crate::rustc::clear_linked_outputs_before_bypass(&rustc, described);
+    }
     let (incremental_flag, incremental_state) = bypassed
         .and_then(|bypass| crate::rustc::bypassed_library_incremental(&rustc, described, bypass))
         .map_or((None, None), |(flag, state)| (Some(flag), state));
@@ -2645,8 +2672,11 @@ fn run_transparent_rustc(
         use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 
         let compiler = crate::phase_timing::phase("compiler");
+        let run = crate::scheduler::CompilerRun::start();
         let waited = command.spawn().and_then(|mut child| {
+            crate::scheduler::note_compiler_spawned(&child);
             let status = child.wait()?;
+            crate::scheduler::note_compiler_exited();
             let mut exit_code = 1;
             // SAFETY: the child owns a valid process handle until it is
             // dropped, and `exit_code` is a valid out pointer.
@@ -2657,14 +2687,15 @@ fn run_transparent_rustc(
                 Ok((exit_code, status))
             }
         });
+        let run = run.finish();
         drop(compiler);
         match waited {
             Ok((exit_code, status)) => {
-                // Windows reports no CPU time of reaped children, so there is
-                // no core count to learn here.
+                let own_permit = permit.is_some();
                 drop(permit);
                 if let Some(demand) = &demand {
                     crate::scheduler::record_compiler_memory(demand, &status);
+                    crate::scheduler::record_compiler_cpu(demand, &status, run, own_permit);
                 }
                 if let Some(objects) = objects {
                     objects.remove_superseded(&status);
