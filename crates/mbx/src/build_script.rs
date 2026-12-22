@@ -45,14 +45,12 @@ pub(crate) const PREDICTION_VERSION: u8 = 6;
 /// schema newer than the one it knows.
 pub(crate) const ACTION_SCHEMA_VERSION: u8 = 6;
 
-/// The version of the key a build script's prediction is filed under.
-///
-/// A prediction says whether the output was portable but not how that was
-/// searched, so a change to the search moves this number and every script runs
-/// once more. Version 1 searched each root only as the environment and
-/// `canonicalize` spell it, and called an output that escaped a Windows path
-/// portable. Results that are portable keep their action keys.
-const INVOCATION_VERSION: u8 = 2;
+/// Which search for embedded paths approved a result. It is in the action key
+/// as well as the invocation key: an older mbx sharing the cache would
+/// otherwise store its unchecked result under the same action key, over one
+/// that was checked. This is not the schema version, which a cache server
+/// refuses when it is newer than the one it knows.
+const PORTABILITY_VERSION: u8 = 2;
 
 #[derive(Debug, Serialize)]
 struct Invocation<'a> {
@@ -101,6 +99,8 @@ struct Action<'a> {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     link_dirs: &'a BTreeMap<&'a str, bool>,
     out_dir: Option<&'a str>,
+    /// [`PORTABILITY_VERSION`].
+    portability: u8,
     /// The profile directory the script runs for, such as `${target}/debug`.
     /// `OUT_DIR`'s placeholder hides it and the binary's own key is the same
     /// in every profile that compiles it identically, yet a script can read
@@ -766,7 +766,7 @@ pub(crate) fn run() -> Result<ExitCode> {
     let invocation_bytes = canonical_json(&Invocation {
         binary_action: &binary_action,
         kind: ADAPTER,
-        version: INVOCATION_VERSION,
+        version: PORTABILITY_VERSION,
     })?;
     let invocation = CacheDigest::blake3(&invocation_bytes);
     let head = checkout_head();
@@ -1399,6 +1399,7 @@ fn build_action(
         kind: ADAPTER,
         link_dirs: &link_dirs,
         out_dir: out_dir.as_deref(),
+        portability: PORTABILITY_VERSION,
         profile: &profile,
         version: ACTION_SCHEMA_VERSION,
     })?;
