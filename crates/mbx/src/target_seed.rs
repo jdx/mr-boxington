@@ -248,8 +248,23 @@ fn copy_cache_tag(source: &Path, destination: &Path) -> std::io::Result<()> {
     let created = !destination.exists();
     std::fs::create_dir_all(destination)?;
     // Renamed into place, so an interrupted copy leaves no partial tag.
-    // An interrupted copy leaves its staging file, which no other cleanup reaches.
     let prefix = format!(".CACHEDIR.TAG{STAGING_SUFFIX}");
+    let staging = destination.join(format!("{prefix}{}", std::process::id()));
+    let copied = std::fs::copy(tag, &staging).and_then(|_| std::fs::rename(&staging, &copy));
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    if !copy.exists() {
+        // Left behind, the directory would stay untagged: Cargo builds into
+        // it next and tags only one it creates.
+        if created {
+            let _ = std::fs::remove_dir(destination);
+        }
+        return copied;
+    }
+    // An interrupted copy leaves its staging file, which no other cleanup
+    // reaches. Swept only once the tag is there, so a build whose own file
+    // this takes finds the tag in place.
     if let Ok(listing) = std::fs::read_dir(destination) {
         for entry in listing.flatten() {
             if entry.file_name().to_string_lossy().starts_with(&prefix) {
@@ -257,17 +272,7 @@ fn copy_cache_tag(source: &Path, destination: &Path) -> std::io::Result<()> {
             }
         }
     }
-    let staging = destination.join(format!("{prefix}{}", std::process::id()));
-    let copied = std::fs::copy(tag, &staging).and_then(|_| std::fs::rename(&staging, copy));
-    if copied.is_err() {
-        let _ = std::fs::remove_file(&staging);
-        // Left behind, the directory would stay untagged: Cargo builds into
-        // it next and tags only one it creates.
-        if created {
-            let _ = std::fs::remove_dir(destination);
-        }
-    }
-    copied
+    Ok(())
 }
 
 /// Where Cargo keeps what the compiler answered to its probes, at the top of
