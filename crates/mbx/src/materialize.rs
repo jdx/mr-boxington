@@ -769,13 +769,20 @@ pub(crate) fn clear_linked_outputs<'a>(paths: impl IntoIterator<Item = &'a Path>
 /// rather than removed because Cargo may consider its unit fresh, and its
 /// modification time is kept for the same reason.
 ///
-/// Each profile is changed under Cargo's locks for it, waiting for a build
-/// that holds them. Without them a copy taken from an old output could be
-/// renamed over the one a concurrent build has just written.
+/// Each profile is changed under Cargo's locks for it. Without them a copy
+/// taken from an old output could be renamed over the one a concurrent build
+/// has just written. Only a profile in `wanted`, relative to `directory` and
+/// written by this command, is waited for. Another may be held by a Cargo that
+/// is waiting on this very command, as when a build script starts it, so it is
+/// changed only if it is free.
 ///
 /// Best effort: a file that cannot be replaced is left for the compiler to
 /// report.
-pub(crate) fn unshare_readonly_outputs(directory: &Path) {
+pub(crate) fn unshare_readonly_outputs(directory: &Path, wanted: &[PathBuf]) {
+    unshare_below(directory, directory, wanted);
+}
+
+fn unshare_below(root: &Path, directory: &Path, wanted: &[PathBuf]) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
@@ -786,7 +793,7 @@ pub(crate) fn unshare_readonly_outputs(directory: &Path) {
         .collect::<Vec<_>>();
     if !is_profile(directory, &children) {
         for child in children {
-            unshare_readonly_outputs(&child);
+            unshare_below(root, &child, wanted);
         }
         return;
     }
@@ -794,8 +801,12 @@ pub(crate) fn unshare_readonly_outputs(directory: &Path) {
     if readonly_outputs(directory).is_empty() {
         return;
     }
-    let _locks = match lock_profile(directory) {
-        Ok(locks) => locks,
+    let wait = directory
+        .strip_prefix(root)
+        .is_ok_and(|relative| wanted.iter().any(|wanted| wanted == relative));
+    let _locks = match lock_profile(directory, wait) {
+        Ok(Some(locks)) => locks,
+        Ok(None) => return,
         Err(error) => {
             log::debug!("could not lock {}: {error:#}", directory.display());
             return;
@@ -832,9 +843,10 @@ fn is_profile(directory: &Path, children: &[PathBuf]) -> bool {
 /// releases have only the first.
 const CARGO_LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
 
-/// Take all of a profile's locks. None is held while waiting for another, so
+/// Take all of a profile's locks, or `None` when one is busy and `wait` is
+/// unset. None is held while waiting for another, so
 /// the order Cargo takes them in cannot deadlock with this.
-fn lock_profile(profile: &Path) -> Result<Vec<fslock::LockFile>> {
+fn lock_profile(profile: &Path, wait: bool) -> Result<Option<Vec<fslock::LockFile>>> {
     let mut waited = false;
     'retry: loop {
         let mut held = Vec::new();
@@ -842,6 +854,9 @@ fn lock_profile(profile: &Path) -> Result<Vec<fslock::LockFile>> {
             let mut lock = fslock::LockFile::open(&profile.join(name))?;
             if !lock.try_lock()? {
                 drop(held);
+                if !wait {
+                    return Ok(None);
+                }
                 if !waited {
                     crate::session::note(&format!(
                         "mbx: waiting for another build in {}",
@@ -854,7 +869,7 @@ fn lock_profile(profile: &Path) -> Result<Vec<fslock::LockFile>> {
             }
             held.push(lock);
         }
-        return Ok(held);
+        return Ok(Some(held));
     }
 }
 
@@ -2055,7 +2070,7 @@ mod materialization_tests {
         let (rlib_object, rlib) = linked("libfixture-0123456789abcdef.rlib");
         let modified = std::fs::metadata(&metadata).unwrap().modified().unwrap();
 
-        unshare_readonly_outputs(root.path());
+        unshare_readonly_outputs(root.path(), &[]);
 
         let unshared = std::fs::metadata(&metadata).unwrap();
         assert_ne!(unshared.ino(), std::fs::metadata(&object).unwrap().ino());
@@ -2080,8 +2095,10 @@ mod materialization_tests {
         let lock = std::fs::File::create(profile.join(".cargo-build-lock")).unwrap();
         lock.lock().unwrap();
 
+        let root = root.path();
         std::thread::scope(|scope| {
-            let sweep = scope.spawn(|| unshare_readonly_outputs(root.path()));
+            let wanted = [PathBuf::from("debug")];
+            let sweep = scope.spawn(move || unshare_readonly_outputs(root, &wanted));
             std::thread::sleep(std::time::Duration::from_millis(200));
             assert!(!sweep.is_finished(), "the sweep should wait for the build");
             // The build replaces the output before it lets go.
@@ -2091,6 +2108,22 @@ mod materialization_tests {
         });
 
         assert_eq!(std::fs::read(&output).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsharing_leaves_a_busy_profile_the_command_does_not_build() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("release");
+        std::fs::create_dir_all(profile.join("deps")).unwrap();
+        let output = blob(&profile.join("deps"), "libfixture.rmeta", b"old", 0o444);
+        let lock = std::fs::File::create(profile.join(".cargo-build-lock")).unwrap();
+        lock.lock().unwrap();
+
+        // Returns with the lock still held.
+        unshare_readonly_outputs(root.path(), &[PathBuf::from("debug")]);
+
+        assert!(!owner_can_write(&std::fs::metadata(&output).unwrap()));
     }
 
     #[test]

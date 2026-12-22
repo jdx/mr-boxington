@@ -1196,11 +1196,12 @@ fn unshare_for_unwrapped_compilers(roots: &Roots, arguments: &[String]) {
     if !starts_compilers_unwrapped(arguments) {
         return;
     }
-    crate::materialize::unshare_readonly_outputs(&roots.target_dir);
+    let wanted = crate::target_seed::profile_directories(arguments);
+    crate::materialize::unshare_readonly_outputs(&roots.target_dir, &wanted);
     if let Some(build_dir) = &roots.build_dir
         && !build_dir.starts_with(&roots.target_dir)
     {
-        crate::materialize::unshare_readonly_outputs(build_dir);
+        crate::materialize::unshare_readonly_outputs(build_dir, &wanted);
     }
 }
 
