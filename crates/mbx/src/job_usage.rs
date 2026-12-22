@@ -141,6 +141,7 @@ mod tests {
         // job, so that PowerShell cannot start outside it.
         let mut child = std::process::Command::new("cmd")
             .args([
+                "/e:on",
                 "/c",
                 "set /p go= & powershell -NoProfile -NonInteractive -Command $block = New-Object byte[] 268435456",
             ])
