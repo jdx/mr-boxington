@@ -317,7 +317,7 @@ fn cargo_with_settings_bypass_log_and_roots(
         #[cfg(unix)]
         repair_launchers_for_plain_launch(&roots, &expanded);
         // An earlier build may have restored outputs here.
-        unshare_for_unwrapped_compilers(&roots, &expanded);
+        unshare_for_unwrapped_compilers(&roots, &working_dir, &expanded);
         // `arguments` carries any install scratch directory checked above.
         let outcome = super::launch::plain_launch(&cargo, arguments, rustc.as_deref());
         if view_lease.is_some() {
@@ -597,7 +597,7 @@ fn cargo_with_settings_bypass_log_and_roots(
     }
     let runtime = runtime.enable_all().build()?;
 
-    unshare_for_unwrapped_compilers(&roots, &expanded);
+    unshare_for_unwrapped_compilers(&roots, &working_dir, &expanded);
 
     // Compared once Cargo is done, so a lockfile that changed underneath the
     // build is not taken for the one it compiled.
@@ -1192,11 +1192,11 @@ fn repair_launchers_for_plain_launch(roots: &Roots, arguments: &[String]) {
 
 /// Prepare the output directories of a command whose compilers may skip the
 /// shim. `arguments` are what Cargo will run, with any alias expanded.
-fn unshare_for_unwrapped_compilers(roots: &Roots, arguments: &[String]) {
+fn unshare_for_unwrapped_compilers(roots: &Roots, working_dir: &Path, arguments: &[String]) {
     if !starts_compilers_unwrapped(arguments) {
         return;
     }
-    let wanted = crate::target_seed::profile_directories(arguments);
+    let wanted = built_profile_directories(&invocation_dir(working_dir, arguments), arguments);
     // A build directory is walked from itself even when it is inside the
     // target: its profiles are waited for, and a link to it is not followed.
     if let Some(build_dir) = &roots.build_dir
@@ -1205,6 +1205,28 @@ fn unshare_for_unwrapped_compilers(roots: &Roots, arguments: &[String]) {
         crate::materialize::unshare_readonly_outputs(build_dir, &wanted);
     }
     crate::materialize::unshare_readonly_outputs(&roots.target_dir, &wanted);
+}
+
+/// [`crate::target_seed::profile_directories`], with the targets Cargo takes
+/// from `CARGO_BUILD_TARGET`, `build.target` or `host-tuple` named as the
+/// directories it builds them in.
+pub(super) fn built_profile_directories(cwd: &Path, arguments: &[String]) -> Vec<PathBuf> {
+    let mut directories = crate::target_seed::profile_directories(arguments);
+    let Some(profile) = directories.first().cloned() else {
+        return directories;
+    };
+    let mut targets = crate::managed_linker::cargo_targets(arguments);
+    if targets.is_empty() {
+        targets = configured_build_targets(cwd, arguments);
+    }
+    for target in targets {
+        let target =
+            crate::managed_linker::normalize_cargo_target(&target, arguments).unwrap_or(target);
+        if let Some(stem) = Path::new(target.trim()).file_stem() {
+            directories.push(Path::new(stem).join(&profile));
+        }
+    }
+    directories
 }
 
 /// Place the editor's explicit target inside the checkout's managed view.

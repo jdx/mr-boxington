@@ -1466,3 +1466,23 @@ fn nextest_compiles_only_when_it_builds_the_tests_it_uses() {
         );
     }
 }
+
+#[test]
+fn a_configured_target_is_among_the_profiles_a_command_builds() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir(workspace.path().join(".cargo")).unwrap();
+    std::fs::write(
+        workspace.path().join(".cargo/config.toml"),
+        "[build]\ntarget = \"wasm32-unknown-unknown\"\n",
+    )
+    .unwrap();
+    let arguments = ["clippy".to_owned(), "--fix".to_owned()];
+    let built = cargo::built_profile_directories(workspace.path(), &arguments);
+    // `CARGO_BUILD_TARGET`, where a test run sets it, outranks the file.
+    let target =
+        std::env::var("CARGO_BUILD_TARGET").unwrap_or_else(|_| "wasm32-unknown-unknown".to_owned());
+    assert!(
+        built.contains(&Path::new(&target).join("debug")),
+        "{built:?}"
+    );
+}
