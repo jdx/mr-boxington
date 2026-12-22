@@ -1009,3 +1009,46 @@ fn windows_crt_objects_still_fails_when_crt_libs_are_missing() {
         "kernel32.lib alone must not satisfy the required vcruntime/ucrt check"
     );
 }
+
+/// A `cl.exe /Bv` report in the given words, as bytes of the given encoding.
+fn bv_report(banner: &[u8], word: &[u8], language: &str, version: &str) -> String {
+    let bin = r"C:\VS\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64";
+    let mut report = banner.to_vec();
+    for name in ["cl.exe", "c2.dll", &format!(r"{language}\clui.dll")] {
+        report.extend(format!("\r\n {bin}\\{name}:        ").into_bytes());
+        report.extend(word);
+        report.extend(format!(" {version}").into_bytes());
+    }
+    String::from_utf8_lossy(&report).into_owned()
+}
+
+#[test]
+fn the_msvc_toolset_identity_ignores_language_and_code_page() {
+    let english = bv_report(
+        b"Microsoft (R) C/C++ Optimizing Compiler Version 19.44.35229 for x64",
+        b"Version",
+        "1033",
+        "19.44.35229.0",
+    );
+    let identity = msvc_toolset_identity(&english).unwrap();
+    assert_eq!(
+        identity,
+        "hostx64/x64/cl.exe 19.44.35229.0\nhostx64/x64/c2.dll 19.44.35229.0\n"
+    );
+
+    // "Version" in Chinese, encoded as GBK (code page 936) and as UTF-8.
+    for word in [&b"\xb0\xe6\xb1\xbe"[..], "版本".as_bytes()] {
+        let chinese = bv_report(word, word, "2052", "19.44.35229.0");
+        assert_eq!(msvc_toolset_identity(&chinese).unwrap(), identity);
+    }
+
+    let updated = bv_report(b"", b"Version", "1033", "19.44.35230.0");
+    assert_ne!(msvc_toolset_identity(&updated).unwrap(), identity);
+}
+
+#[test]
+fn a_report_without_compiler_passes_has_no_toolset_identity() {
+    assert!(
+        msvc_toolset_identity("cl : Command line error D8003 : missing source filename").is_none()
+    );
+}
