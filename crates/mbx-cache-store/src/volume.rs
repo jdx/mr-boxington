@@ -125,13 +125,29 @@ pub(crate) fn volume_id(path: &Path) -> Option<String> {
 /// are named. Others, XFS and tmpfs among them, derive it from the device
 /// number, which is handed out at mount time, and another volume may hold it
 /// next.
+///
+/// Btrfs mixes the subvolume into `f_fsid`, so there the root of the mount
+/// stands for everything reached through it. A subvolume deleted from inside a
+/// mount leaves a parent with the same name, while one with a mount of its own
+/// leaves a parent with another name once it is unmounted.
 #[cfg(target_os = "linux")]
 pub(crate) fn volume_id(path: &Path) -> Option<String> {
-    use std::os::unix::ffi::OsStrExt as _;
-
     const EXT: u32 = 0xef53;
     const BTRFS: u32 = 0x9123_683e;
     const ZFS: u32 = 0x2fc1_2fc1;
+
+    let (kind, id) = filesystem(path)?;
+    match kind {
+        EXT | ZFS => identifier(&id),
+        BTRFS => identifier(&filesystem(&mount_root(path)?)?.1),
+        _ => None,
+    }
+}
+
+/// The magic number and `f_fsid` of the filesystem holding an existing path.
+#[cfg(target_os = "linux")]
+fn filesystem(path: &Path) -> Option<(u32, [u8; 8])> {
+    use std::os::unix::ffi::OsStrExt as _;
 
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stats = std::mem::MaybeUninit::<libc::statfs>::zeroed();
@@ -142,17 +158,54 @@ pub(crate) fn volume_id(path: &Path) -> Option<String> {
     }
     // SAFETY: statfs succeeded, and the storage was zeroed before that.
     let stats = unsafe { stats.assume_init() };
-    // The type's width and sign vary by target; its magic number is 32 bits.
-    if !matches!(stats.f_type as u32, EXT | BTRFS | ZFS) {
-        return None;
-    }
     // SAFETY: `fsid_t` is two C integers whose field libc keeps private, and
     // the compiler checks that the sizes agree.
     let id = unsafe { std::mem::transmute::<libc::fsid_t, [libc::c_int; 2]>(stats.f_fsid) };
     let mut bytes = [0; 8];
     bytes[..4].copy_from_slice(&id[0].to_be_bytes());
     bytes[4..].copy_from_slice(&id[1].to_be_bytes());
-    identifier(&bytes)
+    // The type's width and sign vary by target; its magic number is 32 bits.
+    Some((stats.f_type as u32, bytes))
+}
+
+/// The highest directory reached through the same mount as an existing path.
+#[cfg(target_os = "linux")]
+fn mount_root(path: &Path) -> Option<std::path::PathBuf> {
+    let path = path.canonicalize().ok()?;
+    let mount = mount_id(&path)?;
+    path.ancestors()
+        .take_while(|ancestor| mount_id(ancestor) == Some(mount))
+        .last()
+        .map(Path::to_path_buf)
+}
+
+/// The kernel's number for the mount holding an existing path. Only good for
+/// comparing paths now: numbers are reused. Nothing before Linux 5.8.
+#[cfg(target_os = "linux")]
+fn mount_id(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // `struct statx` is 256 bytes with `stx_mask` first and `stx_mnt_id` at
+    // byte 144 on every architecture. libc leaves it out for some musl targets.
+    const STATX_MNT_ID: u32 = 0x1000;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut status = [0_u64; 32];
+    // SAFETY: `path` is nul-terminated and `status` is writable, aligned
+    // storage of the size statx fills.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            0,
+            STATX_MNT_ID,
+            status.as_mut_ptr(),
+        )
+    };
+    let bytes = status[0].to_ne_bytes();
+    let mask = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    (result == 0 && mask & STATX_MNT_ID != 0).then_some(status[18])
 }
 
 /// Name the volume holding an existing path, the same way after a remount or a

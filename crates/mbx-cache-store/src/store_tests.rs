@@ -3494,6 +3494,34 @@ fn believes_a_missing_checkout_only_on_the_volume_it_was_recorded_on() {
     ));
 }
 
+/// Runs only with the temporary directory on Btrfs and its tools installed.
+#[cfg(target_os = "linux")]
+#[test]
+fn finds_a_checkout_deleted_along_with_its_btrfs_subvolume() {
+    let directory = tempfile::tempdir().unwrap();
+    let subvolume = directory.path().join("subvolume");
+    let created = std::process::Command::new("btrfs")
+        .args(["subvolume", "create"])
+        .arg(&subvolume)
+        .output();
+    if !created.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped: cannot create a Btrfs subvolume");
+        return;
+    }
+    let store = directory.path().join("store");
+    let checkout = subvolume.join("project");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let volume = checkout_volume(&store, &checkout);
+    assert!(volume.is_some());
+
+    std::fs::remove_dir_all(&subvolume).unwrap();
+    assert!(!recorded_checkout_is_live(
+        &store,
+        &checkout,
+        volume.as_deref()
+    ));
+}
+
 #[test]
 fn records_no_volume_for_a_checkout_beside_the_store() {
     let directory = tempfile::tempdir().unwrap();
