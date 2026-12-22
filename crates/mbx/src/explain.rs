@@ -1060,7 +1060,7 @@ pub(crate) const UNSHARED_WORKSPACE_COMPONENT: &str = "workspace root not shared
 fn share_workspace_root_hint(roots: &[&str]) -> Option<&'static str> {
     let names = |root| roots.contains(&root);
     (names("workspace") && !names("target") && !names("package")).then_some(
-        "  `MBX_SHARE_WORKSPACE_ROOT=1` (or `share_workspace_root = true`) records ${workspace} in place of the checkout path, which can let other checkouts reuse this object; GCC and Clang map debug information only, so an object that keeps a `__FILE__` path stays tied to its checkout",
+        "  `MBX_SHARE_WORKSPACE_ROOT=1` (or `share_workspace_root = true`) records ${workspace} in place of the checkout path, which can let other checkouts reuse this object; GCC and Clang map debug information only, so an object that keeps a `__FILE__` path under ${workspace} stays tied to its checkout",
     )
 }
 
