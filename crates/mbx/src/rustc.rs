@@ -5841,7 +5841,10 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
         };
         let (flag, attached) = match argument.split_once('=') {
             Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
-            _ => (argument, None),
+            _ => match argument.strip_prefix("-o") {
+                Some(path) if !path.is_empty() => ("-o", Some(path)),
+                _ => (argument, None),
+            },
         };
         let mut value = || {
             attached
@@ -5860,6 +5863,21 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
                         None => (emit.to_owned(), None),
                     }
                 }));
+            }
+            // Their operand is not the source file, however it is spelled.
+            "--cfg"
+            | "--check-cfg"
+            | "--extern"
+            | "--remap-path-prefix"
+            | "--env-set"
+            | "-L"
+            | "-l"
+            | "-Z"
+            | "-A"
+            | "-W"
+            | "-D"
+            | "-F" => {
+                value();
             }
             _ => {
                 // What names the outputs when `--crate-name` is absent.
@@ -5908,6 +5926,7 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
             // any target's suffix, and what an MSVC link writes beside it.
             "link" => [
                 format!("lib{stem}.rlib"),
+                format!("lib{stem}.a"),
                 format!("lib{stem}.so"),
                 format!("lib{stem}.dylib"),
                 format!("{stem}.dll"),

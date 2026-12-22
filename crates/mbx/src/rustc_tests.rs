@@ -3205,4 +3205,15 @@ fn a_bypass_reads_output_paths_in_every_spelling() {
         paths(&["--crate-name", "demo", "-o", "bin/demo"]),
         [PathBuf::from("bin/demo")]
     );
+    assert_eq!(
+        paths(&["src/demo.rs", "-obin/demo"]),
+        [PathBuf::from("bin/demo")]
+    );
+    let remapped = paths(&[
+        "demo.rs",
+        "--remap-path-prefix",
+        "/a=b.rs",
+        "--emit=metadata",
+    ]);
+    assert_eq!(remapped, [PathBuf::from("libdemo.rmeta")]);
 }
