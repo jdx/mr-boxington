@@ -3230,4 +3230,20 @@ fn a_bypass_reads_output_paths_in_every_spelling() {
             PathBuf::from("out").join("libname.rmeta"),
         ]
     );
+    assert_eq!(
+        paths(&[
+            "demo.rs",
+            "--crate-type=rlib",
+            "--emit=metadata,link",
+            "-oout/name"
+        ]),
+        [
+            PathBuf::from("out").join("libname.rmeta"),
+            PathBuf::from("out").join("libdemo.rlib"),
+        ]
+    );
+    assert_eq!(
+        paths(&["demo.rs", "--emit=metadata=old", "--emit=metadata=new"]),
+        [PathBuf::from("new")]
+    );
 }

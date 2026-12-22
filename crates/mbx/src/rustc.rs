@@ -5939,6 +5939,11 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
     } else if crate_types.is_empty() {
         crate_types = vec!["bin".to_owned(), "lib".to_owned()];
     }
+    // The last request for a kind is the one rustc follows.
+    let mut seen = std::collections::HashSet::new();
+    emits.reverse();
+    emits.retain(|(kind, _)| seen.insert(kind.clone()));
+    emits.reverse();
     // `-o` names the file of the one emit without a path of its own. With
     // several, rustc adapts the name for each, and with none, ignores it.
     let unnamed = emits.iter().filter(|(_, path)| path.is_none()).count();
@@ -5946,6 +5951,8 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
     let mut stem = crate_name
         .or(source_stem)
         .map(|name| format!("{name}{extra_filename}"));
+    // Libraries keep this name even where `-o` renames the other outputs.
+    let library_stem = stem.clone();
     let mut paths = Vec::new();
     if let Some(explicit) = explicit.filter(|_| unnamed > 0) {
         // `-o -` is standard output.
@@ -5977,7 +5984,13 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
             "metadata" => vec![format!("lib{stem}.rmeta")],
             "link" => crate_types
                 .iter()
-                .flat_map(|crate_type| link_output_names(crate_type, stem))
+                .flat_map(|crate_type| {
+                    let stem = match crate_type.as_str() {
+                        "bin" => stem,
+                        _ => library_stem.as_deref().unwrap_or(stem),
+                    };
+                    link_output_names(crate_type, stem)
+                })
                 .collect(),
             _ => continue,
         };
