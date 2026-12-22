@@ -316,6 +316,8 @@ fn cargo_with_settings_bypass_log_and_roots(
         // a profile the arguments as given do not.
         #[cfg(unix)]
         repair_launchers_for_plain_launch(&roots, &expanded);
+        // An earlier build may have restored outputs here.
+        unshare_for_unwrapped_compilers(&roots, &expanded);
         // `arguments` carries any install scratch directory checked above.
         let outcome = super::launch::plain_launch(&cargo, arguments, rustc.as_deref());
         if view_lease.is_some() {
@@ -595,14 +597,7 @@ fn cargo_with_settings_bypass_log_and_roots(
     }
     let runtime = runtime.enable_all().build()?;
 
-    if starts_compilers_unwrapped(&expanded) {
-        crate::materialize::unshare_readonly_outputs(&roots.target_dir);
-        if let Some(build_dir) = &roots.build_dir
-            && !build_dir.starts_with(&roots.target_dir)
-        {
-            crate::materialize::unshare_readonly_outputs(build_dir);
-        }
-    }
+    unshare_for_unwrapped_compilers(&roots, &expanded);
 
     // Compared once Cargo is done, so a lockfile that changed underneath the
     // build is not taken for the one it compiled.
@@ -1193,6 +1188,20 @@ fn repair_launchers_for_plain_launch(roots: &Roots, arguments: &[String]) {
         roots.build_dir.as_deref().unwrap_or(&roots.target_dir),
         &crate::target_seed::profile_directories(arguments),
     );
+}
+
+/// Prepare the output directories of a command whose compilers may skip the
+/// shim. `arguments` are what Cargo will run, with any alias expanded.
+fn unshare_for_unwrapped_compilers(roots: &Roots, arguments: &[String]) {
+    if !starts_compilers_unwrapped(arguments) {
+        return;
+    }
+    crate::materialize::unshare_readonly_outputs(&roots.target_dir);
+    if let Some(build_dir) = &roots.build_dir
+        && !build_dir.starts_with(&roots.target_dir)
+    {
+        crate::materialize::unshare_readonly_outputs(build_dir);
+    }
 }
 
 /// Place the editor's explicit target inside the checkout's managed view.

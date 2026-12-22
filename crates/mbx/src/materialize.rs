@@ -769,29 +769,121 @@ pub(crate) fn clear_linked_outputs<'a>(paths: impl IntoIterator<Item = &'a Path>
 /// rather than removed because Cargo may consider its unit fresh, and its
 /// modification time is kept for the same reason.
 ///
+/// Each profile is changed under Cargo's locks for it, waiting for a build
+/// that holds them. Without them a copy taken from an old output could be
+/// renamed over the one a concurrent build has just written.
+///
 /// Best effort: a file that cannot be replaced is left for the compiler to
 /// report.
 pub(crate) fn unshare_readonly_outputs(directory: &Path) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if kind.is_dir() {
-            unshare_readonly_outputs(&path);
-        } else if kind.is_file()
-            && rewritten_by_a_check(&path)
-            && entry
-                .metadata()
-                .is_ok_and(|metadata| !owner_can_write(&metadata))
-            && let Err(error) = replace_with_writable_copy(&path)
-        {
+    let children = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    if !is_profile(directory, &children) {
+        for child in children {
+            unshare_readonly_outputs(&child);
+        }
+        return;
+    }
+    // Looked for first, so a profile with nothing to change is not waited for.
+    if readonly_outputs(directory).is_empty() {
+        return;
+    }
+    let _locks = match lock_profile(directory) {
+        Ok(locks) => locks,
+        Err(error) => {
+            log::debug!("could not lock {}: {error:#}", directory.display());
+            return;
+        }
+    };
+    // Listed again: the build just waited for may have replaced some.
+    for path in readonly_outputs(directory) {
+        if let Err(error) = replace_with_writable_copy(&path) {
             log::debug!("could not unshare {}: {error:#}", path.display());
         }
     }
+}
+
+/// Whether Cargo builds in this directory: it holds one of Cargo's locks, or
+/// the output directories of a profile whose locks were not kept, as after a
+/// partial cache restore. A custom profile may be named like one of those
+/// directories, and then holds a lock of its own.
+fn is_profile(directory: &Path, children: &[PathBuf]) -> bool {
+    let locked = |directory: &Path| {
+        CARGO_LOCKS
+            .iter()
+            .any(|name| directory.join(name).is_file())
+    };
+    locked(directory)
+        || children.iter().any(|child| {
+            matches!(
+                child.file_name().and_then(OsStr::to_str),
+                Some("deps" | "build" | "examples" | ".fingerprint")
+            ) && !locked(child)
+        })
+}
+
+/// The files in a profile directory Cargo locks while it builds there. Older
+/// releases have only the first.
+const CARGO_LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
+
+/// Take all of a profile's locks. None is held while waiting for another, so
+/// the order Cargo takes them in cannot deadlock with this.
+fn lock_profile(profile: &Path) -> Result<Vec<fslock::LockFile>> {
+    let mut waited = false;
+    'retry: loop {
+        let mut held = Vec::new();
+        for name in CARGO_LOCKS {
+            let mut lock = fslock::LockFile::open(&profile.join(name))?;
+            if !lock.try_lock()? {
+                drop(held);
+                if !waited {
+                    crate::session::note(&format!(
+                        "mbx: waiting for another build in {}",
+                        profile.display()
+                    ));
+                    waited = true;
+                }
+                lock.lock()?;
+                continue 'retry;
+            }
+            held.push(lock);
+        }
+        return Ok(held);
+    }
+}
+
+/// The read-only outputs under a directory that a check build may rewrite.
+fn readonly_outputs(directory: &Path) -> Vec<PathBuf> {
+    let mut outputs = Vec::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file()
+                && rewritten_by_a_check(&path)
+                && entry
+                    .metadata()
+                    .is_ok_and(|metadata| !owner_can_write(&metadata))
+            {
+                outputs.push(path);
+            }
+        }
+    }
+    outputs
 }
 
 /// Whether a check build writes a file of this name: metadata, dep-info, proc
@@ -1975,6 +2067,30 @@ mod materialization_tests {
             std::fs::metadata(&rlib).unwrap().ino(),
             std::fs::metadata(&rlib_object).unwrap().ino()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsharing_waits_for_the_build_holding_a_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("debug");
+        std::fs::create_dir_all(profile.join("deps")).unwrap();
+        let output = blob(&profile.join("deps"), "libfixture.rmeta", b"old", 0o444);
+        // Locked as Cargo locks it.
+        let lock = std::fs::File::create(profile.join(".cargo-build-lock")).unwrap();
+        lock.lock().unwrap();
+
+        std::thread::scope(|scope| {
+            let sweep = scope.spawn(|| unshare_readonly_outputs(root.path()));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!sweep.is_finished(), "the sweep should wait for the build");
+            // The build replaces the output before it lets go.
+            std::fs::remove_file(&output).unwrap();
+            blob(&profile.join("deps"), "libfixture.rmeta", b"new", 0o644);
+            lock.unlock().unwrap();
+        });
+
+        assert_eq!(std::fs::read(&output).unwrap(), b"new");
     }
 
     #[test]

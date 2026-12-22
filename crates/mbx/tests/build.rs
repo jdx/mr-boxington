@@ -638,6 +638,28 @@ fn clippy_fix_rewrites_outputs_a_cache_hit_restored() {
     clippy(first.path(), "cold.json", &["clippy", "--offline"]);
     let (warm, _) = clippy(second.path(), "warm.json", &["clippy", "--offline"]);
     assert!(count(&warm, "hits") > 0, "clippy should restore: {warm}");
+    // A reflink restores a writable file, so make every filesystem start from
+    // the read-only output a hard link leaves.
+    // Clippy builds in a lane of its own below the target.
+    let mut pending = vec![second.path().join("target")];
+    let mut readonly = 0;
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "rmeta")
+            {
+                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(&path, permissions).unwrap();
+                readonly += 1;
+            }
+        }
+    }
+    assert!(readonly > 0, "clippy should leave metadata in the target");
     // Fails the run itself if the restored metadata is still read-only.
     clippy(
         second.path(),
