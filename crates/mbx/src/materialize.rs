@@ -783,27 +783,26 @@ pub(crate) fn unshare_readonly_outputs(directory: &Path, wanted: &[PathBuf]) {
 }
 
 fn unshare_below(root: &Path, directory: &Path, wanted: &[PathBuf]) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    let children = entries
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| entry.path())
-        .collect::<Vec<_>>();
+    let children = subdirectories(directory);
     if !is_profile(directory, &children) {
         for child in children {
             unshare_below(root, &child, wanted);
         }
         return;
     }
-    // Looked for first, so a profile with nothing to change is not waited for.
-    if readonly_outputs(directory).is_empty() {
-        return;
-    }
     let wait = directory
         .strip_prefix(root)
         .is_ok_and(|relative| wanted.iter().any(|wanted| wanted == relative));
+    let (outputs, nested) = readonly_outputs(directory);
+    // A target directory nested in this one has locks of its own.
+    for nested in nested {
+        unshare_below(root, &nested, wanted);
+    }
+    // A profile this command builds is waited for even with nothing to change
+    // yet: the build holding it may be about to restore read-only outputs.
+    if !wait && outputs.is_empty() {
+        return;
+    }
     let _locks = match lock_profile(directory, wait) {
         Ok(Some(locks)) => locks,
         Ok(None) => return,
@@ -813,30 +812,50 @@ fn unshare_below(root: &Path, directory: &Path, wanted: &[PathBuf]) {
         }
     };
     // Listed again: the build just waited for may have replaced some.
-    for path in readonly_outputs(directory) {
+    for path in readonly_outputs(directory).0 {
         if let Err(error) = replace_with_writable_copy(&path) {
             log::debug!("could not unshare {}: {error:#}", path.display());
         }
     }
 }
 
+fn subdirectories(directory: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn holds_cargo_lock(directory: &Path) -> bool {
+    CARGO_LOCKS
+        .iter()
+        .any(|name| directory.join(name).is_file())
+}
+
 /// Whether Cargo builds in this directory: it holds one of Cargo's locks, or
 /// the output directories of a profile whose locks were not kept, as after a
 /// partial cache restore. A custom profile may be named like one of those
-/// directories, and then holds a lock of its own.
+/// directories, and is told apart by holding a lock or outputs of its own.
 fn is_profile(directory: &Path, children: &[PathBuf]) -> bool {
-    let locked = |directory: &Path| {
-        CARGO_LOCKS
-            .iter()
-            .any(|name| directory.join(name).is_file())
-    };
-    locked(directory)
+    holds_cargo_lock(directory)
         || children.iter().any(|child| {
-            matches!(
-                child.file_name().and_then(OsStr::to_str),
-                Some("deps" | "build" | "examples" | ".fingerprint")
-            ) && !locked(child)
+            is_output_directory_name(child)
+                && !holds_cargo_lock(child)
+                && !subdirectories(child)
+                    .iter()
+                    .any(|grandchild| is_output_directory_name(grandchild))
         })
+}
+
+fn is_output_directory_name(directory: &Path) -> bool {
+    matches!(
+        directory.file_name().and_then(OsStr::to_str),
+        Some("deps" | "build" | "examples" | ".fingerprint")
+    )
 }
 
 /// The files in a profile directory Cargo locks while it builds there. Older
@@ -873,10 +892,12 @@ fn lock_profile(profile: &Path, wait: bool) -> Result<Option<Vec<fslock::LockFil
     }
 }
 
-/// The read-only outputs under a directory that a check build may rewrite.
-fn readonly_outputs(directory: &Path) -> Vec<PathBuf> {
+/// The read-only outputs under a profile that a check build may rewrite, and
+/// the directories below it that hold Cargo locks of their own.
+fn readonly_outputs(profile: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut outputs = Vec::new();
-    let mut pending = vec![directory.to_path_buf()];
+    let mut nested = Vec::new();
+    let mut pending = vec![profile.to_path_buf()];
     while let Some(directory) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(directory) else {
             continue;
@@ -887,7 +908,11 @@ fn readonly_outputs(directory: &Path) -> Vec<PathBuf> {
             };
             let path = entry.path();
             if kind.is_dir() {
-                pending.push(path);
+                if holds_cargo_lock(&path) {
+                    nested.push(path);
+                } else {
+                    pending.push(path);
+                }
             } else if kind.is_file()
                 && rewritten_by_a_check(&path)
                 && entry
@@ -898,7 +923,7 @@ fn readonly_outputs(directory: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    outputs
+    (outputs, nested)
 }
 
 /// Whether a check build writes a file of this name: metadata, dep-info, proc
@@ -2090,7 +2115,7 @@ mod materialization_tests {
         let root = tempfile::tempdir().unwrap();
         let profile = root.path().join("debug");
         std::fs::create_dir_all(profile.join("deps")).unwrap();
-        let output = blob(&profile.join("deps"), "libfixture.rmeta", b"old", 0o444);
+        let output = profile.join("deps/libfixture.rmeta");
         // Locked as Cargo locks it.
         let lock = std::fs::File::create(profile.join(".cargo-build-lock")).unwrap();
         lock.lock().unwrap();
@@ -2101,12 +2126,12 @@ mod materialization_tests {
             let sweep = scope.spawn(move || unshare_readonly_outputs(root, &wanted));
             std::thread::sleep(std::time::Duration::from_millis(200));
             assert!(!sweep.is_finished(), "the sweep should wait for the build");
-            // The build replaces the output before it lets go.
-            std::fs::remove_file(&output).unwrap();
-            blob(&profile.join("deps"), "libfixture.rmeta", b"new", 0o644);
+            // The build restores a read-only output before it lets go.
+            blob(&profile.join("deps"), "libfixture.rmeta", b"new", 0o444);
             lock.unlock().unwrap();
         });
 
+        assert!(owner_can_write(&std::fs::metadata(&output).unwrap()));
         assert_eq!(std::fs::read(&output).unwrap(), b"new");
     }
 
@@ -2124,6 +2149,25 @@ mod materialization_tests {
         unshare_readonly_outputs(root.path(), &[PathBuf::from("debug")]);
 
         assert!(!owner_can_write(&std::fs::metadata(&output).unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsharing_takes_a_nested_targets_own_locks() {
+        let root = tempfile::tempdir().unwrap();
+        let outer = root.path().join("debug/deps");
+        let nested = root.path().join("debug/intermediate/debug");
+        std::fs::create_dir_all(&outer).unwrap();
+        std::fs::create_dir_all(nested.join("deps")).unwrap();
+        let ours = blob(&outer, "libfixture.rmeta", b"ours", 0o444);
+        let theirs = blob(&nested.join("deps"), "libnested.rmeta", b"theirs", 0o444);
+        let lock = std::fs::File::create(nested.join(".cargo-build-lock")).unwrap();
+        lock.lock().unwrap();
+
+        unshare_readonly_outputs(root.path(), &[PathBuf::from("debug")]);
+
+        assert!(owner_can_write(&std::fs::metadata(&ours).unwrap()));
+        assert!(!owner_can_write(&std::fs::metadata(&theirs).unwrap()));
     }
 
     #[test]
