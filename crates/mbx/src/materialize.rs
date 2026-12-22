@@ -760,6 +760,227 @@ pub(crate) fn clear_linked_outputs<'a>(paths: impl IntoIterator<Item = &'a Path>
     }
 }
 
+/// Give the target directory its own writable copy of every read-only output
+/// a check build may rewrite, for a command whose compilers mbx does not see.
+///
+/// [`clear_linked_outputs`] runs in the rustc shim, and `cargo fix` can start
+/// the compiler without it: its proxy runs the workspace wrapper directly, and
+/// `cargo clippy --fix` sets that wrapper itself. A restored output is copied
+/// rather than removed because Cargo may consider its unit fresh, and its
+/// modification time is kept for the same reason.
+///
+/// Each profile is changed under Cargo's locks for it. Without them a copy
+/// taken from an old output could be renamed over the one a concurrent build
+/// has just written. Only a profile this command may build, going by the
+/// `wanted` profiles relative to `directory`, is waited for. Another may be held by a Cargo that
+/// is waiting on this very command, as when a build script starts it, so it is
+/// changed only if it is free.
+///
+/// Best effort: a file that cannot be replaced is left for the compiler to
+/// report.
+///
+/// `build` is where the command keeps intermediates, which is `directory`
+/// unless it has a separate build directory.
+pub(crate) fn unshare_readonly_outputs(directory: &Path, build: &Path, wanted: &[PathBuf]) {
+    unshare_below(directory, build, directory, wanted);
+}
+
+fn unshare_below(root: &Path, build: &Path, directory: &Path, wanted: &[PathBuf]) {
+    let children = subdirectories(directory);
+    if !is_profile(directory, &children) {
+        for child in children {
+            unshare_below(root, build, &child, wanted);
+        }
+        return;
+    }
+    let wait = directory
+        .strip_prefix(root)
+        .is_ok_and(|relative| builds(root, build, relative, wanted));
+    let (outputs, nested) = readonly_outputs(directory);
+    // A target directory nested in this one has locks of its own.
+    for nested in nested {
+        unshare_below(root, build, &nested, wanted);
+    }
+    // A profile this command builds is waited for even with nothing to change
+    // yet: the build holding it may be about to restore read-only outputs.
+    if !wait && outputs.is_empty() {
+        return;
+    }
+    let _locks = match lock_profile(directory, wait) {
+        Ok(Some(locks)) => locks,
+        Ok(None) => return,
+        Err(error) => {
+            log::debug!("could not lock {}: {error:#}", directory.display());
+            return;
+        }
+    };
+    // Listed again: the build just waited for may have replaced some.
+    for path in readonly_outputs(directory).0 {
+        if let Err(error) = replace_with_writable_copy(&path) {
+            log::debug!("could not unshare {}: {error:#}", path.display());
+        }
+    }
+}
+
+/// Whether a command building the `wanted` profiles may build `profile`,
+/// relative to a target or build directory. The first of `wanted` is the host's,
+/// and Cargo may build the same profile for any target its configuration names,
+/// so each directory laid out that way counts rather than the configuration
+/// being read again here. A target has intermediates under `build`; a target
+/// directory nested in `root` does not, or Cargo recorded its compiler in it.
+/// Its build may be the one running this command.
+fn builds(root: &Path, build: &Path, profile: &Path, wanted: &[PathBuf]) -> bool {
+    if wanted.iter().any(|wanted| wanted == profile) {
+        return true;
+    }
+    let mut components = profile.components();
+    let (Some(triple), Some(name), None) =
+        (components.next(), components.next(), components.next())
+    else {
+        return false;
+    };
+    wanted
+        .first()
+        .is_some_and(|host| host == Path::new(name.as_os_str()))
+        && build.join(triple).is_dir()
+        && [root, build]
+            .iter()
+            .all(|directory| !directory.join(triple).join(".rustc_info.json").exists())
+}
+
+fn subdirectories(directory: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn holds_cargo_lock(directory: &Path) -> bool {
+    CARGO_LOCKS
+        .iter()
+        .any(|name| directory.join(name).is_file())
+}
+
+/// Whether Cargo builds in this directory: it holds one of Cargo's locks, or
+/// the output directories of a profile whose locks were not kept, as after a
+/// partial cache restore. A custom profile may be named like one of those
+/// directories, and is told apart by holding a lock or outputs of its own.
+fn is_profile(directory: &Path, children: &[PathBuf]) -> bool {
+    holds_cargo_lock(directory)
+        || children.iter().any(|child| {
+            is_output_directory_name(child)
+                && !holds_cargo_lock(child)
+                && !subdirectories(child)
+                    .iter()
+                    .any(|grandchild| is_output_directory_name(grandchild))
+        })
+}
+
+fn is_output_directory_name(directory: &Path) -> bool {
+    matches!(
+        directory.file_name().and_then(OsStr::to_str),
+        Some("deps" | "build" | "examples" | ".fingerprint")
+    )
+}
+
+/// The files in a profile directory Cargo locks while it builds there. Older
+/// releases have only the first.
+const CARGO_LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
+
+/// Take all of a profile's locks, or `None` when one is busy and `wait` is
+/// unset. None is held while waiting for another, so
+/// the order Cargo takes them in cannot deadlock with this.
+fn lock_profile(profile: &Path, wait: bool) -> Result<Option<Vec<fslock::LockFile>>> {
+    let mut waited = false;
+    'retry: loop {
+        let mut held = Vec::new();
+        for name in CARGO_LOCKS {
+            let mut lock = fslock::LockFile::open(&profile.join(name))?;
+            if !lock.try_lock()? {
+                drop(held);
+                if !wait {
+                    return Ok(None);
+                }
+                if !waited {
+                    crate::session::note(&format!(
+                        "mbx: waiting for another build in {}",
+                        profile.display()
+                    ));
+                    waited = true;
+                }
+                lock.lock()?;
+                continue 'retry;
+            }
+            held.push(lock);
+        }
+        return Ok(Some(held));
+    }
+}
+
+/// The read-only outputs under a profile that a check build may rewrite, and
+/// the directories below it that hold Cargo locks of their own.
+fn readonly_outputs(profile: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut outputs = Vec::new();
+    let mut nested = Vec::new();
+    let mut pending = vec![profile.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if holds_cargo_lock(&path) {
+                    nested.push(path);
+                } else {
+                    pending.push(path);
+                }
+            } else if kind.is_file()
+                && rewritten_by_a_check(&path)
+                && entry
+                    .metadata()
+                    .is_ok_and(|metadata| !owner_can_write(&metadata))
+            {
+                outputs.push(path);
+            }
+        }
+    }
+    (outputs, nested)
+}
+
+/// Whether a check build writes a file of this name: metadata, dep-info, proc
+/// macros and build scripts. Rlibs and test programs are left shared, since
+/// copying them would cost most of the space the links save.
+fn rewritten_by_a_check(path: &Path) -> bool {
+    let extension = path.extension().and_then(OsStr::to_str);
+    matches!(extension, Some("rmeta" | "d" | "so" | "dylib"))
+        || path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.starts_with("build_script_"))
+}
+
+fn replace_with_writable_copy(path: &Path) -> Result<()> {
+    let modified = std::fs::metadata(path)?.modified()?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| eyre::eyre!("output has no parent"))?;
+    let temporary = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+    // Takes the source's mode along, executable bit included.
+    std::fs::copy(path, &temporary)?;
+    make_owner_writable(&temporary)?;
+    set_modified(&temporary, modified)?;
+    persist_staged_file(temporary, path)?;
+    Ok(())
+}
+
 #[cfg(unix)]
 fn owner_can_write(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1890,6 +2111,129 @@ mod materialization_tests {
         set_modified_now(&staged).expect("a linked output can be marked restored");
 
         assert!(std::fs::metadata(&staged).unwrap().modified().unwrap() > before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsharing_gives_check_outputs_a_private_writable_copy() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let unit = root.path().join("debug/build/fixture/0123456789abcdef/out");
+        std::fs::create_dir_all(&unit).unwrap();
+        let linked = |name: &str| {
+            let object = blob(root.path(), &format!("{name}.object"), b"bytes", 0o444);
+            let output = unit.join(name);
+            std::fs::hard_link(&object, &output).unwrap();
+            (object, output)
+        };
+        let (object, metadata) = linked("libfixture-0123456789abcdef.rmeta");
+        let (rlib_object, rlib) = linked("libfixture-0123456789abcdef.rlib");
+        let modified = std::fs::metadata(&metadata).unwrap().modified().unwrap();
+
+        unshare_readonly_outputs(root.path(), root.path(), &[]);
+
+        let unshared = std::fs::metadata(&metadata).unwrap();
+        assert_ne!(unshared.ino(), std::fs::metadata(&object).unwrap().ino());
+        assert!(owner_can_write(&unshared));
+        assert_eq!(unshared.modified().unwrap(), modified);
+        assert_eq!(std::fs::read(&metadata).unwrap(), b"bytes");
+        assert!(!owner_can_write(&std::fs::metadata(&object).unwrap()));
+        assert_eq!(
+            std::fs::metadata(&rlib).unwrap().ino(),
+            std::fs::metadata(&rlib_object).unwrap().ino()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsharing_waits_for_the_build_holding_a_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("debug");
+        std::fs::create_dir_all(profile.join("deps")).unwrap();
+        let output = profile.join("deps/libfixture.rmeta");
+        // Locked as Cargo locks it.
+        let lock = std::fs::File::create(profile.join(".cargo-build-lock")).unwrap();
+        lock.lock().unwrap();
+
+        let root = root.path();
+        std::thread::scope(|scope| {
+            let wanted = [PathBuf::from("debug")];
+            let sweep = scope.spawn(move || unshare_readonly_outputs(root, root, &wanted));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!sweep.is_finished(), "the sweep should wait for the build");
+            // The build restores a read-only output before it lets go.
+            blob(&profile.join("deps"), "libfixture.rmeta", b"new", 0o444);
+            lock.unlock().unwrap();
+        });
+
+        assert!(owner_can_write(&std::fs::metadata(&output).unwrap()));
+        assert_eq!(std::fs::read(&output).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsharing_leaves_a_busy_profile_the_command_does_not_build() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("release");
+        std::fs::create_dir_all(profile.join("deps")).unwrap();
+        let output = blob(&profile.join("deps"), "libfixture.rmeta", b"old", 0o444);
+        let lock = std::fs::File::create(profile.join(".cargo-build-lock")).unwrap();
+        lock.lock().unwrap();
+
+        // Returns with the lock still held.
+        unshare_readonly_outputs(root.path(), root.path(), &[PathBuf::from("debug")]);
+
+        assert!(!owner_can_write(&std::fs::metadata(&output).unwrap()));
+    }
+
+    #[test]
+    fn a_fix_command_builds_its_profile_for_any_target() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(root.path().join("wasm32-unknown-unknown")).unwrap();
+        std::fs::write(nested.join(".rustc_info.json"), "{}").unwrap();
+        let wanted = [PathBuf::from("debug")];
+        let builds = |profile: &str| builds(root.path(), root.path(), Path::new(profile), &wanted);
+
+        assert!(builds("debug"));
+        assert!(builds("wasm32-unknown-unknown/debug"));
+        assert!(!builds("release"));
+        assert!(!builds("wasm32-unknown-unknown/release"));
+        assert!(!builds("nested/debug"));
+        assert!(!builds("debug/intermediate/debug"));
+        // With a separate build directory a nested target has no record of its
+        // own, and nothing there either.
+        assert!(!builds("split/debug"));
+        // Its record counts even where the build directory has the same name.
+        let build = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(build.path().join("nested")).unwrap();
+        assert!(!super::builds(
+            root.path(),
+            build.path(),
+            Path::new("nested/debug"),
+            &wanted
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsharing_takes_a_nested_targets_own_locks() {
+        let root = tempfile::tempdir().unwrap();
+        let outer = root.path().join("debug/deps");
+        let nested = root.path().join("debug/intermediate/debug");
+        std::fs::create_dir_all(&outer).unwrap();
+        std::fs::create_dir_all(nested.join("deps")).unwrap();
+        let ours = blob(&outer, "libfixture.rmeta", b"ours", 0o444);
+        let theirs = blob(&nested.join("deps"), "libnested.rmeta", b"theirs", 0o444);
+        let lock = std::fs::File::create(nested.join(".cargo-build-lock")).unwrap();
+        lock.lock().unwrap();
+
+        unshare_readonly_outputs(root.path(), root.path(), &[PathBuf::from("debug")]);
+
+        assert!(owner_can_write(&std::fs::metadata(&ours).unwrap()));
+        assert!(!owner_can_write(&std::fs::metadata(&theirs).unwrap()));
     }
 
     #[test]

@@ -316,6 +316,8 @@ fn cargo_with_settings_bypass_log_and_roots(
         // a profile the arguments as given do not.
         #[cfg(unix)]
         repair_launchers_for_plain_launch(&roots, &expanded);
+        // An earlier build may have restored outputs here.
+        unshare_for_unwrapped_compilers(&roots.target_dir, roots.build_dir.as_deref(), &expanded);
         // `arguments` carries any install scratch directory checked above.
         let outcome = super::launch::plain_launch(&cargo, arguments, rustc.as_deref());
         if view_lease.is_some() {
@@ -594,6 +596,12 @@ fn cargo_with_settings_bypass_log_and_roots(
         runtime.worker_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(2)));
     }
     let runtime = runtime.enable_all().build()?;
+
+    // A lane is only used without a separate build directory, and the one Cargo
+    // reported is then the target directory the lane left, which this command
+    // neither writes nor should wait for.
+    let build_dir = roots.build_dir.as_deref().filter(|_| check_lane.is_none());
+    unshare_for_unwrapped_compilers(&roots.target_dir, build_dir, &expanded);
 
     // Compared once Cargo is done, so a lockfile that changed underneath the
     // build is not taken for the one it compiled.
@@ -985,6 +993,19 @@ pub(super) fn moves_the_build(typed: &[String], expanded: &[String]) -> bool {
     count(expanded) > count(typed)
 }
 
+/// Whether Cargo may run a compiler that skips the shim, and with it the
+/// unlinking of restored outputs: `cargo fix`, and `cargo clippy --fix`, which
+/// runs it under Clippy's own workspace wrapper.
+pub(super) fn starts_compilers_unwrapped(arguments: &[String]) -> bool {
+    match super::launch::cargo_subcommand(arguments) {
+        Some("fix") => true,
+        Some("clippy") => mbx_cache_cargo::cargo_arguments(arguments)
+            .iter()
+            .any(|argument| argument == "--fix"),
+        _ => false,
+    }
+}
+
 /// Make `cargo fix` compile its primary units through the shim.
 ///
 /// Cargo runs those units through a proxy of its own that starts the real
@@ -1171,6 +1192,29 @@ fn repair_launchers_for_plain_launch(roots: &Roots, arguments: &[String]) {
         roots.build_dir.as_deref().unwrap_or(&roots.target_dir),
         &crate::target_seed::profile_directories(arguments),
     );
+}
+
+/// Prepare the output directories of a command whose compilers may skip the
+/// shim. `arguments` are what Cargo will run, with any alias expanded.
+/// `build_dir` is the separate build directory the command may be using.
+fn unshare_for_unwrapped_compilers(
+    target_dir: &Path,
+    build_dir: Option<&Path>,
+    arguments: &[String],
+) {
+    if !starts_compilers_unwrapped(arguments) {
+        return;
+    }
+    let wanted = crate::target_seed::profile_directories(arguments);
+    let build = build_dir.unwrap_or(target_dir);
+    // A build directory is walked from itself even when it is inside the
+    // target: its profiles are waited for, and a link to it is not followed.
+    if let Some(build_dir) = build_dir
+        && build_dir != target_dir
+    {
+        crate::materialize::unshare_readonly_outputs(build_dir, build, &wanted);
+    }
+    crate::materialize::unshare_readonly_outputs(target_dir, build, &wanted);
 }
 
 /// Place the editor's explicit target inside the checkout's managed view.

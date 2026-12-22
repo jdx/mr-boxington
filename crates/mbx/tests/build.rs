@@ -607,6 +607,82 @@ fn a_cargo_alias_for_fix_compiles_its_primary_unit_through_the_cache() {
     );
 }
 
+/// `cargo clippy --fix` runs clippy-driver on the crates it fixes without the
+/// shim, so outputs an earlier hit linked read-only have to be writable before
+/// Cargo starts.
+#[test]
+fn clippy_fix_rewrites_outputs_a_cache_hit_restored() {
+    if !Command::new(cargo())
+        .args(["clippy", "--version"])
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    write_project(first.path());
+    write_project(second.path());
+    let clippy = |project: &Path, report: &str, arguments: &[&str]| {
+        cargo_with(
+            project,
+            store.path(),
+            &reports.path().join(report),
+            arguments,
+            &[],
+        )
+    };
+
+    clippy(first.path(), "cold.json", &["clippy", "--offline"]);
+    let (warm, _) = clippy(second.path(), "warm.json", &["clippy", "--offline"]);
+    assert!(count(&warm, "hits") > 0, "clippy should restore: {warm}");
+    // A reflink restores a writable file, so make every filesystem start from
+    // the read-only output a hard link leaves.
+    // Clippy builds in a lane of its own below the target.
+    let mut pending = vec![second.path().join("target")];
+    let mut readonly = 0;
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "rmeta")
+            {
+                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(&path, permissions).unwrap();
+                readonly += 1;
+            }
+        }
+    }
+    assert!(readonly > 0, "clippy should leave metadata in the target");
+    // A build in the profile the lane left must not hold the lane up.
+    let profile = second.path().join("target/debug");
+    std::fs::create_dir_all(&profile).unwrap();
+    let lock = std::fs::File::create(profile.join(".cargo-lock")).unwrap();
+    lock.lock().unwrap();
+    let (finished, done) = std::sync::mpsc::channel();
+    let watchdog = std::thread::spawn(move || {
+        let waited = done
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .is_err();
+        drop(lock);
+        waited
+    });
+    // Fails the run itself if the restored metadata is still read-only.
+    clippy(
+        second.path(),
+        "fix.json",
+        &["clippy", "--offline", "--fix", "--allow-no-vcs"],
+    );
+    finished.send(()).unwrap();
+    assert!(!watchdog.join().unwrap(), "the fix waited for target/debug");
+}
+
 #[cfg(unix)]
 #[test]
 fn rustc_workspace_wrapper_is_preserved_without_becoming_the_compiler() {
