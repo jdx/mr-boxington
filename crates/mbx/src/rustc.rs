@@ -5813,6 +5813,345 @@ fn replay_unforwarded(output: &Output) -> Result<()> {
     replay_bytes(&output.stdout, &stderr)
 }
 
+/// Unlink what an earlier restore linked where a compilation about to run
+/// outside the cache will write, as [`crate::materialize::clear_linked_outputs`]
+/// does for a cached one.
+///
+/// A bypass may be for arguments the parser does not model, so the paths are
+/// read off the command line here rather than asked of [`RustcInvocation`].
+/// `described` is the command line with any `@argfile` expanded.
+pub(crate) fn clear_linked_outputs_before_bypass(rustc: &OsStr, described: &[OsString]) {
+    let mut arguments = described.to_vec();
+    arguments.extend(declared_in_source(rustc, described));
+    let outputs = bypassed_output_paths(&arguments);
+    crate::materialize::clear_linked_outputs(outputs.iter().map(PathBuf::as_path));
+}
+
+/// The `--crate-name` and `--crate-type` that only the source declares, as
+/// arguments. rustc is asked, since attributes can be conditional. Cargo
+/// passes both, so only a compiler run by hand pays for this.
+fn declared_in_source(rustc: &OsStr, described: &[OsString]) -> Vec<OsString> {
+    let has = |flag: &str| {
+        described.iter().any(|argument| {
+            argument.to_str().is_some_and(|argument| {
+                argument
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+            })
+        })
+    };
+    let names_crate = has("--crate-name");
+    let names_type = has("--crate-type") || has("--test");
+    // Without a source file there is nothing to ask about, and asking about
+    // standard input would consume what the compilation is to read.
+    let has_source = described.iter().any(|argument| {
+        let argument = argument.to_string_lossy();
+        !argument.starts_with('-') && argument.ends_with(".rs")
+    });
+    if names_crate && names_type || !has_source {
+        return Vec::new();
+    }
+    let Ok(output) = std::process::Command::new(rustc)
+        .args(described)
+        .args(["--print=crate-name", "--print=file-names"])
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let output = String::from_utf8_lossy(&output.stdout);
+    let mut lines = output.lines();
+    let mut declared = Vec::new();
+    if let Some(name) = lines.next().filter(|_| !names_crate) {
+        declared.extend(["--crate-name".into(), name.into()]);
+    }
+    if !names_type {
+        let aix = cfg!(target_os = "aix")
+            || described
+                .iter()
+                .any(|argument| argument.to_string_lossy().contains("-aix"));
+        for file in lines {
+            // Kinds that write the same files need not be told apart.
+            let kind = match Path::new(file).extension().and_then(OsStr::to_str) {
+                Some("rlib") => "rlib",
+                // AIX names its dynamic libraries `.a` too.
+                Some("a") if aix => "staticlib,dylib",
+                Some("a" | "lib") => "staticlib",
+                Some("so" | "dylib" | "dll") => "dylib",
+                _ => "bin",
+            };
+            declared.extend(["--crate-type".into(), kind.into()]);
+        }
+    }
+    declared
+}
+
+/// The files a restore may have linked that rustc writes for `arguments`.
+/// Some need not exist.
+fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
+    let mut out_dir = None;
+    let mut explicit = None;
+    let mut crate_name = None;
+    let mut extra_filename = String::new();
+    let mut source_stem = None;
+    let mut emits = Vec::new();
+    let mut crate_types = Vec::new();
+    let mut test = false;
+    let mut target = None;
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let Some(argument) = argument.to_str() else {
+            continue;
+        };
+        let (flag, attached) = match argument.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+            _ => match argument.strip_prefix("-o") {
+                Some(path) if !path.is_empty() => ("-o", Some(path)),
+                _ => (argument, None),
+            },
+        };
+        let mut value = || {
+            attached
+                .map(OsString::from)
+                .or_else(|| arguments.next().cloned())
+        };
+        match flag {
+            "--out-dir" => out_dir = value().map(PathBuf::from),
+            "-o" => explicit = value().map(PathBuf::from),
+            "--crate-name" => crate_name = value().and_then(|name| name.into_string().ok()),
+            "--emit" => {
+                let kinds = value().and_then(|kinds| kinds.into_string().ok());
+                emits.extend(kinds.iter().flat_map(|kinds| kinds.split(',')).map(|emit| {
+                    match emit.split_once('=') {
+                        Some((kind, path)) => (kind.to_owned(), Some(PathBuf::from(path))),
+                        None => (emit.to_owned(), None),
+                    }
+                }));
+            }
+            "--crate-type" => {
+                let kinds = value().and_then(|kinds| kinds.into_string().ok());
+                crate_types.extend(
+                    kinds
+                        .iter()
+                        .flat_map(|kinds| kinds.split(','))
+                        .map(str::to_owned),
+                );
+            }
+            "--test" => test = true,
+            "--target" => target = value().and_then(|target| target.into_string().ok()),
+            // Their operand is not the source file, however it is spelled.
+            "--allow"
+            | "--cap-lints"
+            | "--cfg"
+            | "--check-cfg"
+            | "--color"
+            | "--deny"
+            | "--diagnostic-width"
+            | "--edition"
+            | "--env-set"
+            | "--error-format"
+            | "--explain"
+            | "--extern"
+            | "--forbid"
+            | "--force-warn"
+            | "--json"
+            | "--print"
+            | "--remap-path-prefix"
+            | "--remap-path-scope"
+            | "--sysroot"
+            | "--warn"
+            | "-A"
+            | "-D"
+            | "-F"
+            | "-L"
+            | "-W"
+            | "-Z"
+            | "-l" => {
+                value();
+            }
+            _ => {
+                // What names the outputs when `--crate-name` is absent.
+                if !argument.starts_with('-') && argument.ends_with(".rs") {
+                    source_stem = Path::new(argument)
+                        .file_stem()
+                        .and_then(OsStr::to_str)
+                        .map(|stem| stem.replace('-', "_"));
+                }
+                let codegen = match argument {
+                    "-C" | "--codegen" => arguments.next().and_then(|value| value.to_str()),
+                    _ => argument
+                        .strip_prefix("--codegen=")
+                        .or_else(|| argument.strip_prefix("-C")),
+                };
+                if let Some(value) =
+                    codegen.and_then(|codegen| codegen.strip_prefix("extra-filename="))
+                {
+                    extra_filename = value.to_owned();
+                }
+            }
+        }
+    }
+    if emits.is_empty() {
+        emits.push(("link".to_owned(), None));
+    }
+    // rustc builds a program when nothing says otherwise, though an attribute
+    // in the source may ask for a library.
+    if test {
+        crate_types = vec!["bin".to_owned()];
+    } else if crate_types.is_empty() {
+        crate_types = vec!["bin".to_owned(), "lib".to_owned()];
+    }
+    // The last request for a kind is the one rustc follows.
+    let mut seen = std::collections::HashSet::new();
+    emits.reverse();
+    emits.retain(|(kind, _)| seen.insert(kind.clone()));
+    emits.reverse();
+    // `-o` names the file of the one emit without a path of its own. With
+    // several, rustc adapts the name for each, and with none, ignores it.
+    let unnamed = emits.iter().filter(|(_, path)| path.is_none()).count();
+    let mut directory = out_dir.unwrap_or_default();
+    let mut stem = crate_name
+        .or(source_stem)
+        .map(|name| format!("{name}{extra_filename}"));
+    // Libraries keep this name even where `-o` renames the other outputs.
+    let library_stem = stem.clone();
+    let mut paths = Vec::new();
+    if let Some(explicit) = explicit.filter(|_| unnamed > 0) {
+        // `-o -` is standard output.
+        stem = None;
+        if explicit.as_os_str() != "-" {
+            if unnamed == 1 {
+                paths.push(explicit);
+            } else {
+                directory = explicit.parent().map(PathBuf::from).unwrap_or_default();
+                stem = explicit
+                    .file_stem()
+                    .and_then(OsStr::to_str)
+                    .map(|stem| format!("{stem}{extra_filename}"));
+            }
+        }
+    }
+    for (kind, path) in emits {
+        if let Some(path) = path {
+            if path.as_os_str() != "-" {
+                paths.push(path);
+            }
+            continue;
+        }
+        let Some(stem) = stem.as_deref() else {
+            continue;
+        };
+        let names = match kind.as_str() {
+            "dep-info" => vec![format!("{stem}.d")],
+            "metadata" => vec![format!("lib{stem}.rmeta")],
+            "link" => crate_types
+                .iter()
+                .flat_map(|crate_type| {
+                    let stem = match crate_type.as_str() {
+                        "bin" => stem,
+                        _ => library_stem.as_deref().unwrap_or(stem),
+                    };
+                    link_output_names(crate_type, stem, target.as_deref())
+                })
+                .collect(),
+            _ => continue,
+        };
+        paths.extend(names.into_iter().map(|name| directory.join(name)));
+    }
+    paths
+}
+
+/// What linking a `crate_type` for `target`, or else the host, may write, with
+/// what an MSVC link writes beside it. A target specification file, or a name
+/// that shows no known system, says too little, so it gets every suffix.
+fn link_output_names(crate_type: &str, stem: &str, target: Option<&str>) -> Vec<String> {
+    let target = target.unwrap_or(if cfg!(target_env = "msvc") {
+        "windows-msvc"
+    } else if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_vendor = "apple") {
+        "apple"
+    } else if cfg!(target_os = "aix") {
+        "aix"
+    } else {
+        "unix"
+    });
+    // A custom target may also be named without its file, which rustc then
+    // finds along `RUST_TARGET_PATH` or in the sysroot.
+    let specification = format!("{target}.json");
+    let custom = target.ends_with(".json")
+        || std::env::var_os("RUST_TARGET_PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|path| path.join(&specification).is_file())
+        })
+        || ![
+            "aix",
+            "android",
+            "apple",
+            "bsd",
+            "cygwin",
+            "emscripten",
+            "fuchsia",
+            "illumos",
+            "linux",
+            "none",
+            "redox",
+            "solaris",
+            "uefi",
+            "unix",
+            "wasm",
+            "windows",
+        ]
+        .iter()
+        .any(|system| target.contains(system));
+    let windows = custom || target.contains("windows") || target.contains("cygwin");
+    let wasm = custom || target.contains("wasm") || target.contains("emscripten");
+    let uefi = custom || target.contains("uefi");
+    let apple = custom || target.contains("apple");
+    let aix = custom || target.contains("aix");
+    let unix = custom || !(windows || wasm || uefi || apple || aix);
+    let names = match crate_type {
+        "lib" | "rlib" => vec![(true, format!("lib{stem}.rlib"))],
+        "staticlib" => vec![
+            // MSVC names a static library `.lib` alone.
+            (custom || !target.contains("msvc"), format!("lib{stem}.a")),
+            (windows, format!("{stem}.lib")),
+        ],
+        "dylib" | "cdylib" | "proc-macro" => vec![
+            (unix, format!("lib{stem}.so")),
+            (apple, format!("lib{stem}.dylib")),
+            // AIX names its dynamic libraries `.a`.
+            (aix, format!("lib{stem}.a")),
+            (windows, format!("{stem}.dll")),
+            (windows, format!("{stem}.dll.lib")),
+            (windows, format!("{stem}.dll.exp")),
+            (windows, format!("{stem}.pdb")),
+            (wasm, format!("{stem}.wasm")),
+        ],
+        "bin" => vec![
+            (unix || apple || aix, stem.to_owned()),
+            (windows, format!("{stem}.exe")),
+            (windows, format!("{stem}.lib")),
+            (windows, format!("{stem}.exp")),
+            (windows || uefi, format!("{stem}.pdb")),
+            (uefi, format!("{stem}.efi")),
+            (wasm, format!("{stem}.wasm")),
+            (
+                custom || target.contains("emscripten"),
+                format!("{stem}.js"),
+            ),
+            (custom || target.contains("-vita-"), format!("{stem}.elf")),
+        ],
+        _ => Vec::new(),
+    };
+    names
+        .into_iter()
+        .filter_map(|(written, name)| written.then_some(name))
+        .collect()
+}
+
 /// Whether the store and a restore may share `path` with the target directory
 /// by hard link, which leaves it read-only.
 ///
