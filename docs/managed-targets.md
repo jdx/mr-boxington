@@ -412,7 +412,9 @@ program loads from `deps/` or `build/` stays too.
 
 A target directory is removed when any of these is true:
 
-- Its checkout is gone. This happens regardless of the limits below.
+- Its checkout is gone. This happens regardless of the limits below. A checkout
+  on a drive that is unplugged or not mounted is
+  [not treated as gone](#checkouts-on-another-volume).
 - It has gone unused for `target.max_age`, 30 days by default. The next build
   in that checkout can restore matching cached outputs. Evicted or unsupported
   work must compile again.
@@ -444,6 +446,21 @@ budget or relieve a short cache disk, and losing one costs a recompile.
 This changes only the order. Nothing is removed while the store fits its
 budget, and switching back to an earlier lockfile still restores whatever has
 not been evicted.
+
+### Checkouts on another volume
+
+A checkout's path can be missing because someone deleted the checkout or because
+its drive is not mounted. When a checkout is on a different volume from the
+cache, each build records that volume's ID. mbx then treats the checkout as
+deleted only if the closest parent directory that still exists is on the
+recorded volume. After you unplug an external drive, that parent is on another
+volume, so mbx keeps the checkout's records and target directory. The age, size,
+and low-disk limits still apply to them.
+
+mbx reads volume IDs on macOS, on Windows, and on ext4, Btrfs, and ZFS on Linux.
+For other filesystems, and for checkouts not built since mbx started recording
+the ID, it uses the cache's volume instead: a missing checkout counts as deleted
+only if its closest existing parent is on the same volume as the cache.
 
 ### Unused build units
 

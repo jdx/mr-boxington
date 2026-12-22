@@ -79,6 +79,17 @@ struct ViewRecord {
     version: u8,
     workspace_root: PathBuf,
     updated_secs: u64,
+    /// The checkout's volume, when it is not the one this record is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume: Option<String>,
+}
+
+impl ViewRecord {
+    /// Whether the checkout is still on disk, or may be on a volume that is
+    /// not mounted now.
+    fn checkout_is_live(&self, root: &Path) -> bool {
+        crate::store::recorded_checkout_is_live(root, &self.workspace_root, self.volume.as_deref())
+    }
 }
 
 /// Checkouts whose managed targets collection treats apart from the rest:
@@ -1626,10 +1637,7 @@ fn replaceable_managed_link(existing: &Path, managed: &Path, workspace_root: &Pa
         && view_key(&record.workspace_root) == name
     {
         return record.workspace_root == workspace_root
-            || !crate::store::checkout_is_live_on(
-                managed.parent().unwrap_or(managed),
-                &record.workspace_root,
-            );
+            || !record.checkout_is_live(managed.parent().unwrap_or(managed));
     }
     // A collector removes the record and directory together. With neither
     // left, a digest-shaped dangling link under this root is safe to recover;
@@ -2091,10 +2099,10 @@ pub(crate) fn finish_managed(
     }
 }
 
-fn is_placeholder(root: &Path, workspace: &Path, directory: &Path) -> bool {
+fn is_placeholder(root: &Path, record: &ViewRecord, directory: &Path) -> bool {
     // Emptiness first: it is local, while checking the checkout can touch a
     // slow network mount.
-    is_empty_dir(directory) && crate::store::checkout_is_live_on(root, workspace)
+    is_empty_dir(directory) && record.checkout_is_live(root)
 }
 
 fn is_empty_dir(directory: &Path) -> bool {
@@ -2347,7 +2355,7 @@ fn collect_with(
         };
         // A recorded empty directory is a stable placeholder, not a live
         // view. Keep its ownership record so abandonment can collect it.
-        if is_placeholder(root, &record.workspace_root, &directory) {
+        if is_placeholder(root, &record, &directory) {
             total_views -= 1;
             continue;
         }
@@ -2369,7 +2377,7 @@ fn collect_with(
             // budget's order go by.
             record.updated_secs.max(last_run.min(now)).max(last_write),
             files,
-            crate::store::checkout_is_live_on(root, &record.workspace_root),
+            record.checkout_is_live(root),
             precedence.standing(&record.workspace_root),
             // When a build last claimed it, which tells a build arriving
             // during the removal apart.
@@ -2866,8 +2874,7 @@ fn recently_claimed(root: &Path, record: &ViewRecord, updated: u64, now: u64) ->
     if record.updated_secs > updated {
         return true;
     }
-    now.saturating_sub(record.updated_secs) <= RECENTLY_CLAIMED
-        && crate::store::checkout_is_live_on(root, &record.workspace_root)
+    now.saturating_sub(record.updated_secs) <= RECENTLY_CLAIMED && record.checkout_is_live(root)
 }
 
 /// Where a view goes while its files are removed.
@@ -3000,6 +3007,7 @@ fn record_view(root: &Path, workspace_root: &Path) -> Result<()> {
         version: VIEW_RECORD_VERSION,
         workspace_root: workspace_root.to_path_buf(),
         updated_secs: now_secs(),
+        volume: crate::store::checkout_volume(root, workspace_root),
     };
     let mut contents = serde_json::to_vec(&record)?;
     contents.push(b'\n');

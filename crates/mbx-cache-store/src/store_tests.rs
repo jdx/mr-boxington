@@ -517,6 +517,7 @@ fn project_usage_excludes_expired_claims() {
             .as_secs()
             - CHECKOUT_RETENTION.as_secs()
             - 1,
+        volume: None,
     };
     write_atomic(
         &checkout_record_path(directory.path(), &identity, &workspace),
@@ -1567,6 +1568,7 @@ fn grouped_export_keeps_each_commands_predictions_and_newest_conflicts() {
         completed_nanos,
         group: Some("job".into()),
         restored: None,
+        volume: None,
         predictions,
     };
     let archive = source.path().join("job.tar");
@@ -1746,6 +1748,7 @@ fn equal_timestamp_exports_ignore_receipt_enumeration_order() {
         completed_nanos: 1,
         group: Some("job".into()),
         restored: None,
+        volume: None,
         predictions: vec![ActionPrediction {
             invocation: CacheDigest::blake3(b"shared invocation"),
             action: store_result(source.path(), name, &[]),
@@ -3375,6 +3378,7 @@ fn forgets_a_claim_no_build_has_renewed() {
             .as_secs()
             - CHECKOUT_RETENTION.as_secs()
             - 1,
+        volume: None,
     };
     write_atomic(
         &checkout_record_path(&store, &identity, &checkout),
@@ -3449,6 +3453,99 @@ fn keeps_a_missing_checkout_beneath_a_different_filesystem() {
         directory.path(),
         Path::new("/proc/mbx-checkout-that-does-not-exist")
     ));
+}
+
+/// Tests run on whatever filesystem holds the temporary directory, and some,
+/// such as tmpfs, have no identifier to record.
+fn named_volume(path: &Path) -> Option<String> {
+    let id = volume::volume_id(path);
+    if id.is_none() {
+        eprintln!("skipped: {} is on a volume without an ID", path.display());
+    }
+    id
+}
+
+#[test]
+fn believes_a_missing_checkout_only_on_the_volume_it_was_recorded_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let removed = directory.path().join("gone/deeper/still");
+
+    // The parent that is left is on some other volume, as `/Volumes` is once
+    // a drive is unplugged. That the store is on it too proves nothing.
+    assert!(recorded_checkout_is_live(&store, &removed, Some("another")));
+    assert!(!recorded_checkout_is_live(&store, &removed, None));
+
+    let Some(volume) = named_volume(directory.path()) else {
+        return;
+    };
+    assert!(!recorded_checkout_is_live(&store, &removed, Some(&volume)));
+    // Where the store is has no say once the record names a volume.
+    assert!(!recorded_checkout_is_live(
+        Path::new("/proc/no-store-here"),
+        &removed,
+        Some(&volume)
+    ));
+    assert!(recorded_checkout_is_live(
+        &store,
+        directory.path(),
+        Some("another")
+    ));
+}
+
+#[test]
+fn records_no_volume_for_a_checkout_beside_the_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let checkout = directory.path().join("project");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let identity = "5".repeat(64);
+    // The store does not exist yet, as before a first build.
+    assert_eq!(checkout_volume(&store, &checkout), None);
+    record_checkout(&store, &identity, &checkout, &checkout.join("target")).unwrap();
+
+    // An older mbx sharing the store refuses a record with a field it does not
+    // know, so the usual setup must not write one.
+    let record =
+        std::fs::read_to_string(checkout_record_path(&store, &identity, &checkout)).unwrap();
+    assert!(!record.contains("volume"), "{record}");
+}
+
+#[test]
+fn sweeps_a_checkout_by_the_volume_its_record_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let identity = "6".repeat(64);
+    let record = |name: &str, volume: Option<String>| {
+        let workspace_root = directory.path().join(name);
+        let path = checkout_record_path(&store, &identity, &workspace_root);
+        let record = CheckoutRecord {
+            version: CHECKOUT_RECORD_VERSION,
+            target_dir: workspace_root.join("target"),
+            workspace_root,
+            updated_secs: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            volume,
+        };
+        write_atomic(&path, &serde_json::to_vec(&record).unwrap()).unwrap();
+        path
+    };
+    let unmounted = record("unmounted", Some("another".into()));
+    assert_eq!(
+        checkout_volumes(&store),
+        BTreeMap::from([(directory.path().join("unmounted"), "another".to_owned())])
+    );
+    let deleted = named_volume(directory.path()).map(|volume| record("deleted", Some(volume)));
+
+    let found = stats(&store).unwrap();
+    assert_eq!(found.live_checkouts, 1);
+    assert_eq!(found.stale_checkouts, u64::from(deleted.is_some()));
+    gc(&store, u64::MAX).unwrap();
+    assert!(unmounted.exists());
+    assert!(deleted.is_none_or(|path| !path.exists()));
 }
 
 #[test]
