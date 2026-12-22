@@ -457,8 +457,8 @@ recorded volume. After you unplug an external drive, that parent is on another
 volume, so mbx keeps the checkout's records and target directory. The age, size,
 and low-disk limits still apply to them.
 
-mbx reads volume IDs on macOS, on Windows, and on ext4, Btrfs, and ZFS on Linux.
-For other filesystems, and for checkouts not built since mbx started recording
+mbx reads volume IDs on macOS, on Windows, and on ext4, Btrfs, and ZFS on Linux
+5.8 or later. For other filesystems, for older Linux kernels, and for checkouts not built since mbx started recording
 the ID, it uses the cache's volume instead: a missing checkout counts as deleted
 only if its closest existing parent is on the same volume as the cache.
 
