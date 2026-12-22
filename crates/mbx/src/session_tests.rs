@@ -2363,6 +2363,7 @@ fn no_shim_name_can_be_read_as_a_cross_compiler_prefix() {
         Path::new("/usr/bin/clang-cl"),
         Path::new("/usr/bin/zig-cc"),
         Path::new("/msvc/cl.exe"),
+        Path::new("/ndk/bin/armv7a-linux-androideabi24-clang"),
     ];
     let variables = [
         ("TARGET_CC", CcLanguage::C),
@@ -2477,6 +2478,100 @@ fn targeted_shim_name_preserves_cc_rs_fallback_compiler_hints() {
             name, CLANG_CL_ALIAS,
             "targeted shim must dispatch through the cached cc shim, not the uncached alias"
         );
+    }
+}
+
+/// `cc-rs` leaves out its own `--target` for a compiler whose name has
+/// `android` before the last hyphen, because the NDK's wrappers pass one. A
+/// shim that hides the wrapper's name gets a second `--target`, which for armv7
+/// drops the instruction set baseline and fails to assemble `ring`.
+#[cfg(not(windows))]
+#[test]
+fn an_ndk_wrapper_shim_keeps_the_name_shape_cc_rs_recognises() {
+    let passes_its_own_target = |name: &str| {
+        name.rsplit_once('-')
+            .is_some_and(|(prefix, _)| prefix.contains("android"))
+    };
+    for (language, variable, real, expected) in [
+        (
+            CcLanguage::C,
+            "CC_armv7_linux_androideabi",
+            "/ndk/bin/armv7a-linux-androideabi24-clang",
+            "mbx-c-android-cc_armv7_linux_androideabi-clang",
+        ),
+        (
+            CcLanguage::Cxx,
+            "CXX_aarch64-linux-android",
+            "/ndk/bin/aarch64-linux-android24-clang++",
+            "mbx-cxx-android-cxx_aarch64-linux-android-clang",
+        ),
+        (
+            CcLanguage::C,
+            "TARGET_CC",
+            "/ndk/bin/armv7a-linux-androideabi24-clang",
+            "mbx-c-android-target_cc-clang",
+        ),
+        // A plain clang passes no target of its own, so `cc-rs` still has to.
+        (
+            CcLanguage::C,
+            "CC_armv7_linux_androideabi",
+            "/ndk/bin/clang",
+            "mbx-c-clang-cc_armv7_linux_androideabi",
+        ),
+        (
+            CcLanguage::C,
+            "CC_armv7-linux-androideabi",
+            "/ndk/bin/clang",
+            "mbx-c-clang-cc_armv7-linux-androideabi",
+        ),
+    ] {
+        let name = targeted_shim_name(language, variable, Path::new(real));
+        assert_eq!(name, expected, "{variable}={real}");
+        assert_eq!(cc_shim_language(&name), Some(language), "{name}");
+        assert_eq!(
+            passes_its_own_target(&name),
+            passes_its_own_target(real),
+            "{name} stands in for {real}"
+        );
+    }
+}
+
+/// A build configured by an earlier mbx recorded one of the earlier names, so
+/// each has to stay installed and pinned to the same compiler.
+#[cfg(not(windows))]
+#[test]
+fn an_ndk_wrapper_is_still_reached_by_its_earlier_shim_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let installation = directory.path().join("shims/native/install");
+    std::fs::create_dir_all(&installation).unwrap();
+    let executable = directory.path().join("mbx");
+    let real = directory.path().join("armv7a-linux-androideabi24-clang");
+    std::fs::write(&executable, b"mbx").unwrap();
+    std::fs::write(&real, b"wrapper").unwrap();
+
+    let targeted = wrap_targeted_compilers_from(
+        &executable,
+        &NativeShims::new(&directory.path().join("shims"), installation.clone()),
+        [(
+            "CC_armv7_linux_androideabi".to_string(),
+            real.to_string_lossy().into_owned(),
+        )],
+    )
+    .unwrap();
+    let pins = CcShims {
+        msvc: None,
+        cc: None,
+        cxx: None,
+        targeted,
+    }
+    .pins();
+    for name in [
+        "mbx-c-android-cc_armv7_linux_androideabi-clang",
+        "mbx-c-clang-cc_armv7_linux_androideabi",
+        "mbx-c-cc_armv7_linux_androideabi",
+    ] {
+        assert!(installation.join(name).is_symlink(), "{name}");
+        assert_eq!(pins.get(name), Some(&real), "{name}");
     }
 }
 

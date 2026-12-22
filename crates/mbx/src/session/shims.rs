@@ -80,10 +80,8 @@ impl CcShims {
     ///
     /// Each C compiler is pinned under its pre-rename name as well, because the
     /// name a build invokes is the one its makefiles recorded, which an older
-    /// mbx may have written. See [`legacy_cc_shim_name`]. Likewise, a hinted
-    /// shim name (`mbx-c-clang-cl-...`) also pins the unhinted name
-    /// (`mbx-c-...`) so builds configured before the hint was added keep
-    /// reaching the same compiler.
+    /// mbx may have written. See [`legacy_cc_shim_name`]. The names in
+    /// [`earlier_targeted_shim_names`] are pinned for the same reason.
     pub(super) fn pins(&self) -> BTreeMap<String, PathBuf> {
         let mut pins = BTreeMap::new();
         for targeted in &self.targeted {
@@ -94,9 +92,10 @@ impl CcShims {
                 pins.insert(name, targeted.real.clone());
             };
             if let Some(language) = targeted_compiler_language(&targeted.variable) {
-                let base = base_targeted_shim_name(language, &targeted.variable);
-                if base != targeted.shim_name {
-                    insert(base);
+                for name in
+                    earlier_targeted_shim_names(language, &targeted.variable, &targeted.real)
+                {
+                    insert(name);
                 }
             }
             insert(targeted.shim_name.clone());
@@ -453,13 +452,12 @@ pub(super) fn wrap_targeted_compilers_from(
         };
         let shim_name = targeted_shim_name(language, &variable, &real);
         let shim = native.install(executable, &shim_name)?;
-        // Also install the unhinted shim name in this installation so a
-        // previously configured build invoking `stable/mbx-c-<variable>` still
-        // finds an executable shim after mbx upgrades to a new installation
-        // path and the old installation is removed.
-        let base_name = base_targeted_shim_name(language, &variable);
-        if base_name != shim_name {
-            native.install(executable, &base_name)?;
+        // Also install the earlier names in this installation so a previously
+        // configured build invoking `stable/mbx-c-<variable>` still finds an
+        // executable shim after mbx upgrades to a new installation path and
+        // the old installation is removed.
+        for name in earlier_targeted_shim_names(language, &variable, &real) {
+            native.install(executable, &name)?;
         }
         wrapped.push(TargetedCompiler {
             variable,
@@ -510,6 +508,47 @@ fn compiler_family_hint(real: &Path) -> Option<&'static str> {
     None
 }
 
+/// Whether `cc-rs` takes `real` for an Android NDK wrapper, such as
+/// `armv7a-linux-androideabi24-clang`, which passes its own `--target`.
+///
+/// This is `cc-rs`'s own test: `android` somewhere before the last hyphen.
+/// It leaves out its `--target` for a compiler named that way. Without the
+/// hint it appends one that overrides the wrapper's, and for armv7 that one
+/// drops the ARMv7 baseline.
+///
+/// Never on Windows, where `cc-rs` replaces a compiler so named with the
+/// `clang.exe` beside it and reads the target out of the name. A shim has
+/// neither to offer.
+fn is_ndk_clang_wrapper(real: &Path) -> bool {
+    !cfg!(windows)
+        && real
+            .file_name()
+            .and_then(OsStr::to_str)
+            .map(str::to_ascii_lowercase)
+            .is_some_and(|name| {
+                name.contains("clang")
+                    && name
+                        .rsplit_once('-')
+                        .is_some_and(|(prefix, _)| prefix.contains("android"))
+            })
+}
+
+/// Names earlier versions of mbx gave the shim for a targeted compiler, where
+/// they differ from [`targeted_shim_name`].
+///
+/// A configured build records the path of its compiler, so these have to keep
+/// reaching the same one.
+fn earlier_targeted_shim_names(language: CcLanguage, variable: &str, real: &Path) -> Vec<String> {
+    let current = targeted_shim_name(language, variable, real);
+    let mut names = vec![
+        base_targeted_shim_name(language, variable),
+        family_targeted_shim_name(language, variable, real),
+    ];
+    names.dedup();
+    names.retain(|name| *name != current);
+    names
+}
+
 /// File stem of the shim installed for a targeted compiler variable.
 ///
 /// Named for the variable so one shim binary can serve several compilers,
@@ -517,7 +556,18 @@ fn compiler_family_hint(real: &Path) -> Option<&'static str> {
 /// compiler's basename carries a family hint that `cc-rs` inspects on probe
 /// fallback, that hint is preserved in the shim stem while keeping clear of
 /// suffixes (`-cc`, `-gcc`) that `autotools` reads as cross-compiler prefixes.
+/// An Android NDK wrapper keeps the shape `cc-rs` knows it by; see
+/// [`is_ndk_clang_wrapper`].
 pub(super) fn targeted_shim_name(language: CcLanguage, variable: &str, real: &Path) -> String {
+    if is_ndk_clang_wrapper(real) {
+        let var = variable.to_ascii_lowercase().replace(['.', '/'], "_");
+        return format!("{}-android-{var}-clang", language.shim_stem());
+    }
+    family_targeted_shim_name(language, variable, real)
+}
+
+/// The shim stem carrying only the [`compiler_family_hint`].
+fn family_targeted_shim_name(language: CcLanguage, variable: &str, real: &Path) -> String {
     let var = variable.to_ascii_lowercase().replace(['.', '/'], "_");
     let stem = language.shim_stem();
     match compiler_family_hint(real) {
