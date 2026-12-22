@@ -2,9 +2,10 @@
 
 use crate::ar::ArDeterminism;
 use crate::materialize::{
-    apply_file_mode, denormalize_output_text, file_mode, find_blobs,
+    apply_file_mode, denormalize_output_text, file_mode, find_blobs, normalize_output_text,
     normalize_output_text_with_aliases, read_canonical_blob, read_verified_blob, record_action_hit,
-    replay_bytes, staging_directory, validate_file_mode, written_spellings,
+    replay_bytes, staging_directory, validate_file_mode, with_resolved_root_aliases,
+    written_spellings,
 };
 use crate::session;
 use eyre::{Context as _, Result, bail};
@@ -2598,26 +2599,34 @@ fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Whether either stream still names a root once it is normalized. That is the
-/// resolved path without its `\\?\` prefix, where it differs from the root as
-/// Cargo names it: through a junction, for one. It is not rewritten, because
-/// declared watches are normalized the same way and `..` after a junction means
-/// something else than after the directory it points to.
+/// Whether either stream names a root by its resolved path without its `\\?\`
+/// prefix, where that differs from the root as Cargo names it: through a
+/// junction, for one. It is not rewritten, because declared watches are
+/// normalized the same way and `..` after a junction means something else than
+/// after the directory it points to.
 fn streams_keep_a_root(stdout: &[u8], stderr: &[u8], mappings: &[PathMapping]) -> bool {
-    let needles = mappings
+    let plain = mappings
         .iter()
         .filter_map(|mapping| mapping.root.canonicalize().ok())
         .filter_map(|resolved| resolved.to_str().and_then(without_verbatim_prefix))
-        .flat_map(|plain| written_spellings(&plain).map(|(spelling, _)| spelling))
-        .collect::<BTreeSet<_>>();
-    [stdout, stderr].into_iter().any(|stream| {
-        let normalized = normalize_output_text_with_aliases(stream, mappings);
-        needles.iter().any(|needle| {
-            normalized
-                .windows(needle.len())
-                .any(|window| window == needle.as_bytes())
-        })
-    })
+        .collect::<Vec<_>>();
+    [stdout, stderr]
+        .into_iter()
+        .any(|stream| names_unmapped_path(stream, mappings, &plain))
+}
+
+/// Whether normalizing `stream` would leave one of `paths` to be restored as
+/// written. Each is marked in the same pass that rewrites the roots, longest
+/// first, so a path under another root is seen before that root replaces its
+/// start, and a path that is itself a root is still rewritten.
+fn names_unmapped_path(stream: &[u8], mappings: &[PathMapping], paths: &[String]) -> bool {
+    const MARKER: &str = "mbx_unmapped_path";
+    let mut marked = with_resolved_root_aliases(mappings);
+    marked.extend(paths.iter().map(|path| PathMapping::new(path, MARKER)));
+    let opening = format!("${{{MARKER}");
+    normalize_output_text(stream, &marked)
+        .windows(opening.len())
+        .any(|window| window == opening.as_bytes())
 }
 
 fn publish(action: &CacheDigest, action_bytes: &[u8], stdout: &[u8], stderr: &[u8]) -> Result<()> {
@@ -3970,6 +3979,23 @@ mod tests {
             let (found, _) = search_output_tree(out_dir.path(), &roots, None).unwrap();
             assert_eq!(found, ["CARGO_MANIFEST_DIR"], "{written}");
         }
+    }
+
+    #[test]
+    fn an_unmapped_path_under_another_root_is_still_seen() {
+        let mappings = [
+            PathMapping::new("/physical", "target"),
+            PathMapping::new("/logical/checkout", "build_script_manifest_dir"),
+        ];
+        let paths = ["/physical/checkout".to_string()];
+        let names = |text: &str| names_unmapped_path(text.as_bytes(), &mappings, &paths);
+
+        assert!(names("cargo:rustc-env=HERE=/physical/checkout/data"));
+        assert!(!names("cargo:rustc-env=HERE=/logical/checkout/data"));
+        assert!(!names("cargo:rustc-env=HERE=/physical/other"));
+        // A path that is a root itself is rewritten as that root.
+        let root = ["/physical".to_string()];
+        assert!(!names_unmapped_path(b"/physical/x", &mappings, &root));
     }
 
     #[test]
