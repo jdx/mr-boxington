@@ -827,6 +827,121 @@ fn state_from_another_checkout_path_warns_once_and_is_not_used() {
 }
 
 /// CI turns the mode on unless the setting turns it off.
+/// Whether this rustc can be remapped: `-Zremap-cwd-prefix` carries state
+/// only where rustc leaves a finished session untouched.
+fn rustc_remaps_carried_state() -> bool {
+    let output = Command::new("rustc").arg("-vV").output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let release = text
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .unwrap();
+    let mut numbers = release.split(['.', '-']);
+    let prerelease = release.ends_with("-nightly") || release.ends_with("-dev");
+    let major: u32 = numbers.next().unwrap().parse().unwrap();
+    let minor: u32 = numbers.next().unwrap().parse().unwrap();
+    (major, minor) > (1, 100) || ((major, minor) == (1, 100) && !prerelease)
+}
+
+#[test]
+fn shared_incremental_any_path_carries_state_to_another_checkout() {
+    if !rustc_remaps_carried_state() {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let anywhere = [
+        SHARED[0],
+        SHARED[1],
+        ("MBX_SHARED_INCREMENTAL_ANY_PATH", "1"),
+    ];
+    write_shared_project(first.path());
+    let (seed, _) = build_with(
+        first.path(),
+        store.path(),
+        &reports.path().join("seed.json"),
+        &anywhere,
+    );
+    assert_eq!(
+        seed["shared_state_packed_units"].as_u64(),
+        Some(3),
+        "{seed}"
+    );
+
+    write_shared_project(second.path());
+    forget_private_state(store.path());
+    edit_base(second.path(), 21);
+    let (moved, stderr) = build_with(
+        second.path(),
+        store.path(),
+        &reports.path().join("moved.json"),
+        &anywhere,
+    );
+    assert!(warnings(&stderr).is_empty(), "{stderr}");
+    assert_restored(&moved, 3);
+    for krate in ["base", "above"] {
+        let states = incremental_states_of(store.path(), krate);
+        assert_eq!(
+            states.last().unwrap()["source"],
+            "fetched",
+            "{krate} should start from the other checkout's state: {states:?}"
+        );
+    }
+    assert_eq!(run_above(second.path()), "42");
+
+    // Without the setting the same store's results have other keys, and its
+    // state is not this build's to use.
+    fresh_runner(second.path(), store.path());
+    let (plain, stderr) = build_with(
+        second.path(),
+        store.path(),
+        &reports.path().join("plain.json"),
+        &SHARED,
+    );
+    assert_eq!(plain["hits"].as_u64(), Some(0), "{plain}");
+    assert_restored(&plain, 0);
+    assert!(warnings(&stderr).is_empty(), "{stderr}");
+}
+
+/// A crate that reads the variable mbx sets for the flag must see the build's
+/// environment, so it compiles again without the remap.
+#[test]
+fn shared_incremental_any_path_hides_its_bootstrap_variable() {
+    if !rustc_remaps_carried_state() {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let anywhere = [
+        SHARED[0],
+        SHARED[1],
+        ("MBX_SHARED_INCREMENTAL_ANY_PATH", "1"),
+    ];
+    write_shared_project(project.path());
+    std::fs::write(
+        project.path().join("above/src/main.rs"),
+        "fn main() { println!(\"{:?}\", option_env!(\"RUSTC_BOOTSTRAP\")); }\n",
+    )
+    .unwrap();
+    // A crate that does not compile while the variable is set.
+    std::fs::write(
+        project.path().join("base/src/lib.rs"),
+        "const _: () = assert!(option_env!(\"RUSTC_BOOTSTRAP\").is_none());\n\
+         pub fn value() -> u32 { 0 }\n",
+    )
+    .unwrap();
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("seed.json"),
+        &anywhere,
+    );
+    assert_eq!(run_above(project.path()), "None");
+}
+
 #[test]
 fn shared_incremental_is_on_in_ci_unless_turned_off() {
     let project = tempfile::tempdir().unwrap();

@@ -745,6 +745,16 @@ Carry workspace crates' incremental state inside cached results.
 
 On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or `yes`) and off elsewhere; `true` turns it on anywhere and `false` off anywhere. It turns on `eager_incremental`, with the same limits, and changes what an eligible crate stores: the result of compiling it with private state is stored under a key of its own, with the finished incremental session attached. A later build at the same workspace path that misses fetches the state of the previous result and compiles from it. A hit restores the outputs only, and the state is never downloaded unless a compile needs it. State recorded at another workspace path is not used. A state that cannot be used never fails the build. Off under `MBX_VERIFY`. Outside CI, `false` also keeps `learned_incremental` from compiling a workspace crate with state the first time, so nothing compiled with state is stored. This may also be set in workspace `.mbx.toml`; the environment variable wins.
 
+### `shared_incremental_any_path`
+
+- **Type:** `bool`
+- **Default:** `false`
+- **Set with:** `MBX_SHARED_INCREMENTAL_ANY_PATH`
+
+Let a checkout at another path start from carried incremental state.
+
+rustc normally discards state compiled in another directory. With this on, a workspace crate that carries state under `shared_incremental` compiles with `-Zremap-cwd-prefix=.`, so its state fits any checkout. On stable and beta, mbx sets `RUSTC_BOOTSTRAP=1` for those rustc processes only, with language features still refused. Debug info records `.` as the working directory, so a debugger started outside the checkout needs a source path mapping. Needs rustc 1.100 or newer and `shared_incremental`; it does nothing for Clippy, for a build that sets `RUSTC_BOOTSTRAP` itself, or, on stable and beta, for one that passes a `-Z` flag. Results compiled this way have keys of their own. This may also be set in workspace `.mbx.toml`; the environment variable wins.
+
 ### `shims_dir`
 
 - **Type:** `option<path>`

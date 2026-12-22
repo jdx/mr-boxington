@@ -124,6 +124,9 @@ pub(crate) const EAGER_INCREMENTAL_ENV: &str = "MBX_SESSION_EAGER_INCREMENTAL";
 /// `1` when the build carries incremental state inside cached results; see
 /// [`shared_incremental_requested`].
 pub(crate) const SHARED_INCREMENTAL_ENV: &str = "MBX_SESSION_SHARED_INCREMENTAL";
+/// `1` when carried state is compiled to fit any checkout path; see
+/// [`shared_incremental_any_path_requested`].
+pub(crate) const SHARED_INCREMENTAL_ANY_PATH_ENV: &str = "MBX_SESSION_SHARED_INCREMENTAL_ANY_PATH";
 /// `0` when shared incremental state is fetched but never packed; see
 /// [`incremental_state_packing_requested`].
 pub(crate) const PACK_INCREMENTAL_ENV: &str = "MBX_SESSION_PACK_INCREMENTAL";
@@ -3060,6 +3063,13 @@ pub(crate) fn eager_incremental_requested() -> bool {
 /// meaningful in eager mode.
 pub(crate) fn shared_incremental_requested() -> bool {
     std::env::var_os(SHARED_INCREMENTAL_ENV).is_some_and(|value| value == "1")
+}
+
+/// Whether carried state is compiled with its working directory remapped, so a
+/// checkout at another path can use it. Only meaningful with
+/// [`shared_incremental_requested`].
+pub(crate) fn shared_incremental_any_path_requested() -> bool {
+    std::env::var_os(SHARED_INCREMENTAL_ANY_PATH_ENV).is_some_and(|value| value == "1")
 }
 
 /// Whether a learned build compiles a workspace unit with private state from

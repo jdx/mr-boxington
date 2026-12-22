@@ -713,6 +713,15 @@ fn cargo_with_settings_bypass_log_and_roots(
             if shared_incremental { "1" } else { "0" }.into(),
         );
         environment.insert(
+            session::SHARED_INCREMENTAL_ANY_PATH_ENV.into(),
+            if config.shared_incremental_any_path {
+                "1"
+            } else {
+                "0"
+            }
+            .into(),
+        );
+        environment.insert(
             session::PACK_INCREMENTAL_ENV.into(),
             if pack_incremental { "1" } else { "0" }.into(),
         );

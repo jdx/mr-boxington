@@ -37,11 +37,11 @@ impl Fixture {
     fn pack(&self, unit: &str) -> Option<u64> {
         std::fs::create_dir_all(self.packed.parent().unwrap()).unwrap();
         let mut file = std::fs::File::create(&self.packed).unwrap();
-        pack_unit(&self.unit(unit), &self.workspace, &mut file).unwrap()
+        pack_unit(&self.unit(unit), &self.workspace, false, &mut file).unwrap()
     }
 
     fn unpack(&self, unit: &str, packed: &Path) -> Result<Unpacked> {
-        unpack_unit(&self.unit(unit), "demo", &self.workspace, packed)
+        unpack_unit(&self.unit(unit), "demo", &self.workspace, false, packed)
     }
 }
 
@@ -217,6 +217,7 @@ fn round_trip_restores_only_the_newest_finished_session() {
         &target.unit(UNIT_A),
         "demo",
         &source.workspace,
+        false,
         &source.packed,
     )
     .unwrap();
@@ -292,7 +293,7 @@ fn packing_refuses_a_directory_that_is_not_a_unit() {
         source.unit(UNIT_A).join(CRATE),
         source.workspace.join(UNIT_A),
     ] {
-        let _ = pack_unit(&directory, &source.workspace, &mut file)
+        let _ = pack_unit(&directory, &source.workspace, false, &mut file)
             .expect_err(&format!("{} was packed", directory.display()));
     }
 }
@@ -309,6 +310,7 @@ fn unpacking_leaves_a_unit_with_finished_state_alone() {
         &target.unit(UNIT_A),
         "demo",
         &source.workspace,
+        false,
         &source.packed,
     )
     .unwrap();
@@ -339,6 +341,28 @@ fn state_from_another_checkout_path_writes_nothing() {
 }
 
 #[test]
+fn remapped_state_fits_any_checkout_and_only_a_remapping_build() {
+    let source = fixture();
+    let target = fixture();
+    let record = describe(&source.workspace, true, None).unwrap();
+    let fit = |root: &Path, remapped| check_description(&record, root, remapped).unwrap().fit;
+    assert_eq!(fit(&source.workspace, true), Fit::Usable);
+    assert_eq!(fit(&target.workspace, true), Fit::Usable);
+    assert_eq!(fit(&source.workspace, false), Fit::OtherRemap);
+    assert_eq!(fit(&target.workspace, false), Fit::OtherRemap);
+
+    // What an mbx that knows nothing of the remap compares.
+    let generation = |remapped| Manifest::current(&source.workspace, remapped).state_generation;
+    assert_ne!(generation(true), generation(false));
+
+    let record = describe(&source.workspace, false, None).unwrap();
+    let fit = check_description(&record, &target.workspace, true)
+        .unwrap()
+        .fit;
+    assert_eq!(fit, Fit::OtherRemap);
+}
+
+#[test]
 fn state_of_another_generation_writes_nothing() {
     let target = fixture();
     for change in [
@@ -347,7 +371,7 @@ fn state_of_another_generation_writes_nothing() {
         |manifest: &mut Manifest| manifest.action_schema = manifest.action_schema.wrapping_add(1),
         |manifest: &mut Manifest| manifest.rustc_adapter = manifest.rustc_adapter.wrapping_add(1),
     ] {
-        let mut manifest = Manifest::current(&target.workspace);
+        let mut manifest = Manifest::current(&target.workspace, false);
         manifest.mbx_version = "0.0.1".into();
         change(&mut manifest);
         craft(
@@ -370,16 +394,16 @@ fn state_of_another_generation_writes_nothing() {
 fn a_state_record_names_its_packed_state_and_checkout() {
     let target = fixture();
     let packed = mbx_cache_core::CacheDigest::blake3(b"packed state");
-    let record = describe(&target.workspace, Some(&packed)).unwrap();
+    let record = describe(&target.workspace, false, Some(&packed)).unwrap();
     assert_eq!(
-        check_description(&record, &target.workspace).unwrap(),
+        check_description(&record, &target.workspace, false).unwrap(),
         Description {
             fit: Fit::Usable,
             packed_state: Some(packed.clone()),
         }
     );
     assert_eq!(
-        check_description(&record, &target.workspace.join("other")).unwrap(),
+        check_description(&record, &target.workspace.join("other"), false).unwrap(),
         Description {
             fit: Fit::OtherWorkspace {
                 packed_at: target.workspace.clone()
@@ -387,9 +411,9 @@ fn a_state_record_names_its_packed_state_and_checkout() {
             packed_state: Some(packed),
         }
     );
-    let record = describe(&target.workspace, None).unwrap();
+    let record = describe(&target.workspace, false, None).unwrap();
     assert_eq!(
-        check_description(&record, &target.workspace)
+        check_description(&record, &target.workspace, false)
             .unwrap()
             .packed_state,
         None
@@ -402,12 +426,12 @@ fn a_state_record_names_its_packed_state_and_checkout() {
 fn state_of_an_older_or_newer_format_does_not_fit() {
     let target = fixture();
     for version in [FORMAT_VERSION - 1, FORMAT_VERSION + 1] {
-        let mut other = Manifest::current(&target.workspace);
+        let mut other = Manifest::current(&target.workspace, false);
         other.version = version;
         other.mbx_version = "0.0.1".into();
         other.packed_state = Some(mbx_cache_core::CacheDigest::blake3(b"packed state"));
         assert_eq!(
-            check_description(&manifest_json(&other), &target.workspace).unwrap(),
+            check_description(&manifest_json(&other), &target.workspace, false).unwrap(),
             Description {
                 fit: Fit::OtherStateFormat {
                     mbx_version: "0.0.1".into()
@@ -436,10 +460,10 @@ fn state_of_an_older_or_newer_format_does_not_fit() {
 #[test]
 fn a_state_record_of_a_foreign_format_is_refused() {
     let target = fixture();
-    let mut foreign = Manifest::current(&target.workspace);
+    let mut foreign = Manifest::current(&target.workspace, false);
     foreign.format = "something-else".into();
-    let _ = check_description(&manifest_json(&foreign), &target.workspace).unwrap_err();
-    let _ = check_description(b"not json", &target.workspace).unwrap_err();
+    let _ = check_description(&manifest_json(&foreign), &target.workspace, false).unwrap_err();
+    let _ = check_description(b"not json", &target.workspace, false).unwrap_err();
 }
 
 #[test]
@@ -452,6 +476,7 @@ fn state_for_another_unit_is_refused() {
         &target.unit(UNIT_B),
         "demo",
         &source.workspace,
+        false,
         &source.packed,
     )
     .unwrap_err();
@@ -510,7 +535,7 @@ fn unpacking_rejects_entries_outside_the_unit() {
         entries.push((name.clone(), raw));
         craft(
             &target.packed,
-            &manifest_json(&Manifest::current(&target.workspace)),
+            &manifest_json(&Manifest::current(&target.workspace, false)),
             &borrowed(&entries),
         );
         let error = target
@@ -537,7 +562,7 @@ fn an_incomplete_session_is_refused() {
     let entries = good_entries().into_iter().skip(1).collect::<Vec<_>>();
     craft(
         &target.packed,
-        &manifest_json(&Manifest::current(&target.workspace)),
+        &manifest_json(&Manifest::current(&target.workspace, false)),
         &borrowed(&entries),
     );
     let error = target.unpack(UNIT_A, &target.packed).unwrap_err();
@@ -578,6 +603,7 @@ fn damaged_or_cut_state_writes_nothing() {
             &target.unit(UNIT_A),
             "demo",
             &source.workspace,
+            false,
             &target.packed,
         )
         .expect_err(&format!("{label} state was unpacked"));
@@ -602,6 +628,7 @@ fn unpacking_removes_what_a_killed_unpack_left() {
         &target.unit(UNIT_A),
         "demo",
         &source.workspace,
+        false,
         &source.packed,
     )
     .unwrap();
@@ -630,6 +657,7 @@ fn unpacking_leaves_a_staging_directory_another_import_just_made() {
         &target.unit(UNIT_A),
         "demo",
         &source.workspace,
+        false,
         &source.packed,
     )
     .unwrap();
@@ -654,6 +682,7 @@ fn unpacking_writes_nothing_through_a_linked_unit_directory() {
             &target.unit(UNIT_A),
             "demo",
             &source.workspace,
+            false,
             &source.packed,
         )
         .unwrap();
@@ -674,7 +703,7 @@ fn many_files(fixture: &Fixture, files: usize, size: usize) {
     }
     craft(
         &fixture.packed,
-        &manifest_json(&Manifest::current(&fixture.workspace)),
+        &manifest_json(&Manifest::current(&fixture.workspace, false)),
         &borrowed(&entries),
     );
 }
@@ -684,6 +713,7 @@ fn unpack_within(fixture: &Fixture, limits: Limits) -> Result<Unpacked> {
         &fixture.unit(UNIT_A),
         "demo",
         &fixture.workspace,
+        false,
         &fixture.packed,
         limits,
     )
@@ -747,6 +777,7 @@ fn unpacking_stops_at_its_limit_on_zeros_after_the_end() {
             &target.unit(UNIT_A),
             "demo",
             &source.workspace,
+            false,
             &target.packed,
             Limits {
                 trailing_bytes,
@@ -774,6 +805,7 @@ fn state_for_another_crate_in_the_same_unit_is_refused() {
             &target.unit(UNIT_A),
             crate_name,
             &source.workspace,
+            false,
             &source.packed,
         )
         .expect_err(crate_name);
@@ -792,6 +824,7 @@ fn unpacking_stops_at_its_limit_on_the_whole_stream() {
         &target.unit(UNIT_A),
         "demo",
         &source.workspace,
+        false,
         &source.packed,
         Limits {
             stream_bytes: 2048,
