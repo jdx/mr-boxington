@@ -6115,12 +6115,9 @@ fn link_output_names(crate_type: &str, stem: &str, target: Option<&str>) -> Vec<
     let names = match crate_type {
         "lib" | "rlib" => vec![(true, format!("lib{stem}.rlib"))],
         "staticlib" => vec![
-            // MSVC and UEFI name a static library `.lib` alone.
-            (
-                custom || !(uefi || target.contains("msvc")),
-                format!("lib{stem}.a"),
-            ),
-            (windows || uefi, format!("{stem}.lib")),
+            // MSVC names a static library `.lib` alone.
+            (custom || !target.contains("msvc"), format!("lib{stem}.a")),
+            (windows, format!("{stem}.lib")),
         ],
         "dylib" | "cdylib" | "proc-macro" => vec![
             (unix, format!("lib{stem}.so")),
