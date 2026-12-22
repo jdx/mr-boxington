@@ -1197,14 +1197,15 @@ fn unshare_for_unwrapped_compilers(roots: &Roots, arguments: &[String]) {
         return;
     }
     let wanted = crate::target_seed::profile_directories(arguments);
+    let build = roots.build_dir.as_deref().unwrap_or(&roots.target_dir);
     // A build directory is walked from itself even when it is inside the
     // target: its profiles are waited for, and a link to it is not followed.
     if let Some(build_dir) = &roots.build_dir
         && *build_dir != roots.target_dir
     {
-        crate::materialize::unshare_readonly_outputs(build_dir, &wanted);
+        crate::materialize::unshare_readonly_outputs(build_dir, build, &wanted);
     }
-    crate::materialize::unshare_readonly_outputs(&roots.target_dir, &wanted);
+    crate::materialize::unshare_readonly_outputs(&roots.target_dir, build, &wanted);
 }
 
 /// Place the editor's explicit target inside the checkout's managed view.

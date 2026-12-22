@@ -778,25 +778,28 @@ pub(crate) fn clear_linked_outputs<'a>(paths: impl IntoIterator<Item = &'a Path>
 ///
 /// Best effort: a file that cannot be replaced is left for the compiler to
 /// report.
-pub(crate) fn unshare_readonly_outputs(directory: &Path, wanted: &[PathBuf]) {
-    unshare_below(directory, directory, wanted);
+///
+/// `build` is where the command keeps intermediates, which is `directory`
+/// unless it has a separate build directory.
+pub(crate) fn unshare_readonly_outputs(directory: &Path, build: &Path, wanted: &[PathBuf]) {
+    unshare_below(directory, build, directory, wanted);
 }
 
-fn unshare_below(root: &Path, directory: &Path, wanted: &[PathBuf]) {
+fn unshare_below(root: &Path, build: &Path, directory: &Path, wanted: &[PathBuf]) {
     let children = subdirectories(directory);
     if !is_profile(directory, &children) {
         for child in children {
-            unshare_below(root, &child, wanted);
+            unshare_below(root, build, &child, wanted);
         }
         return;
     }
     let wait = directory
         .strip_prefix(root)
-        .is_ok_and(|relative| builds(root, relative, wanted));
+        .is_ok_and(|relative| builds(build, relative, wanted));
     let (outputs, nested) = readonly_outputs(directory);
     // A target directory nested in this one has locks of its own.
     for nested in nested {
-        unshare_below(root, &nested, wanted);
+        unshare_below(root, build, &nested, wanted);
     }
     // A profile this command builds is waited for even with nothing to change
     // yet: the build holding it may be about to restore read-only outputs.
@@ -820,12 +823,13 @@ fn unshare_below(root: &Path, directory: &Path, wanted: &[PathBuf]) {
 }
 
 /// Whether a command building the `wanted` profiles may build `profile`,
-/// relative to the target directory `root`. The first of `wanted` is the host's,
+/// relative to a target or build directory. The first of `wanted` is the host's,
 /// and Cargo may build the same profile for any target its configuration names,
 /// so each directory laid out that way counts rather than the configuration
-/// being read again here. One Cargo recorded its compiler in is a target
-/// directory of its own, whose build may be the one running this command.
-fn builds(root: &Path, profile: &Path, wanted: &[PathBuf]) -> bool {
+/// being read again here. A target has intermediates under `build`; a target
+/// directory nested in this one does not, or Cargo recorded its compiler there.
+/// Its build may be the one running this command.
+fn builds(build: &Path, profile: &Path, wanted: &[PathBuf]) -> bool {
     if wanted.iter().any(|wanted| wanted == profile) {
         return true;
     }
@@ -838,7 +842,8 @@ fn builds(root: &Path, profile: &Path, wanted: &[PathBuf]) -> bool {
     wanted
         .first()
         .is_some_and(|host| host == Path::new(name.as_os_str()))
-        && !root.join(triple).join(".rustc_info.json").exists()
+        && build.join(triple).is_dir()
+        && !build.join(triple).join(".rustc_info.json").exists()
 }
 
 fn subdirectories(directory: &Path) -> Vec<PathBuf> {
@@ -2117,7 +2122,7 @@ mod materialization_tests {
         let (rlib_object, rlib) = linked("libfixture-0123456789abcdef.rlib");
         let modified = std::fs::metadata(&metadata).unwrap().modified().unwrap();
 
-        unshare_readonly_outputs(root.path(), &[]);
+        unshare_readonly_outputs(root.path(), root.path(), &[]);
 
         let unshared = std::fs::metadata(&metadata).unwrap();
         assert_ne!(unshared.ino(), std::fs::metadata(&object).unwrap().ino());
@@ -2145,7 +2150,7 @@ mod materialization_tests {
         let root = root.path();
         std::thread::scope(|scope| {
             let wanted = [PathBuf::from("debug")];
-            let sweep = scope.spawn(move || unshare_readonly_outputs(root, &wanted));
+            let sweep = scope.spawn(move || unshare_readonly_outputs(root, root, &wanted));
             std::thread::sleep(std::time::Duration::from_millis(200));
             assert!(!sweep.is_finished(), "the sweep should wait for the build");
             // The build restores a read-only output before it lets go.
@@ -2168,7 +2173,7 @@ mod materialization_tests {
         lock.lock().unwrap();
 
         // Returns with the lock still held.
-        unshare_readonly_outputs(root.path(), &[PathBuf::from("debug")]);
+        unshare_readonly_outputs(root.path(), root.path(), &[PathBuf::from("debug")]);
 
         assert!(!owner_can_write(&std::fs::metadata(&output).unwrap()));
     }
@@ -2178,6 +2183,7 @@ mod materialization_tests {
         let root = tempfile::tempdir().unwrap();
         let nested = root.path().join("nested");
         std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(root.path().join("wasm32-unknown-unknown")).unwrap();
         std::fs::write(nested.join(".rustc_info.json"), "{}").unwrap();
         let wanted = [PathBuf::from("debug")];
         let builds = |profile: &str| builds(root.path(), Path::new(profile), &wanted);
@@ -2188,6 +2194,9 @@ mod materialization_tests {
         assert!(!builds("wasm32-unknown-unknown/release"));
         assert!(!builds("nested/debug"));
         assert!(!builds("debug/intermediate/debug"));
+        // With a separate build directory a nested target has no record of its
+        // own, and nothing there either.
+        assert!(!builds("split/debug"));
     }
 
     #[cfg(unix)]
@@ -2203,7 +2212,7 @@ mod materialization_tests {
         let lock = std::fs::File::create(nested.join(".cargo-build-lock")).unwrap();
         lock.lock().unwrap();
 
-        unshare_readonly_outputs(root.path(), &[PathBuf::from("debug")]);
+        unshare_readonly_outputs(root.path(), root.path(), &[PathBuf::from("debug")]);
 
         assert!(owner_can_write(&std::fs::metadata(&ours).unwrap()));
         assert!(!owner_can_write(&std::fs::metadata(&theirs).unwrap()));
