@@ -343,9 +343,13 @@ is published, without its state. Under the
 default in CI, mbx stores them with the state they were compiled with, under
 keys that results compiled without it never share.
 
-A proc macro's dependents are keyed by the compilation that produced it, not
-by the bytes of its library, because two links of the same macro need not be
-identical. mbx leaves a `.mbx-action` file beside each proc macro it builds or
+A proc macro's dependents are keyed by the compilation that produced it and the
+crate metadata rustc embedded in its library, not by all of the library's bytes,
+because two links of the same macro need not be identical. The metadata holds
+the crate hash that rustc checks when it loads a dependent. That hash can depend
+on where the macro was compiled, so a workspace proc macro compiled separately
+in two checkouts does not share its dependents. One restored from the cache
+does. mbx leaves a `.mbx-action` file beside each proc macro it builds or
 restores, except one compiled with private incremental state. A library without
 one, or one rebuilt since without mbx, is keyed by its bytes.
 
