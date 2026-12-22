@@ -696,8 +696,8 @@ fn same_volume(left: std::path::Prefix<'_>, right: std::path::Prefix<'_>) -> boo
             UNC(left_server, left_share) | VerbatimUNC(left_server, left_share),
             UNC(right_server, right_share) | VerbatimUNC(right_server, right_share),
         ) => {
-            left_server.eq_ignore_ascii_case(right_server)
-                && left_share.eq_ignore_ascii_case(right_share)
+            let folded = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
+            folded(left_server) == folded(right_server) && folded(left_share) == folded(right_share)
         }
         _ => left == right,
     }

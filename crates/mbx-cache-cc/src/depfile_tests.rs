@@ -161,16 +161,26 @@ fn spellings_of_one_windows_directory_share_one_manifest_in_any_order() {
 /// The 8.3 spelling of an existing path, or `None` on a volume without them.
 #[cfg(windows)]
 fn short_spelling(path: &Path) -> Option<PathBuf> {
-    use std::os::windows::process::CommandExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
 
-    let output = std::process::Command::new("cmd")
-        .raw_arg(format!(
-            "/d /c for %I in (\"{}\") do @echo %~sI",
-            path.display()
-        ))
-        .output()
-        .expect("run cmd");
-    let short = PathBuf::from(String::from_utf8(output.stdout).expect("short path").trim());
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut short = vec![0_u16; 32_768];
+    // SAFETY: `wide` ends in a null, and the length passed is that of `short`.
+    let length = unsafe {
+        GetShortPathNameW(
+            wide.as_ptr(),
+            short.as_mut_ptr(),
+            u32::try_from(short.len()).expect("buffer length"),
+        )
+    };
+    let length = usize::try_from(length).expect("path length");
+    assert!(
+        length > 0 && length < short.len(),
+        "short path: {}",
+        std::io::Error::last_os_error()
+    );
+    let short = PathBuf::from(std::ffi::OsString::from_wide(&short[..length]));
     (short.file_name() != path.file_name()).then_some(short)
 }
 
@@ -241,6 +251,7 @@ fn only_spellings_of_one_volume_and_path_are_worth_resolving() {
     assert!(may(r"C:\LONGNA~1\inc", r"C:\long name\inc\sub"));
     assert!(may(r"C:\work", r"\\?\C:\work\sub"));
     assert!(may(r"\\server\share\inc", r"\\?\UNC\Server\share\inc"));
+    assert!(may(r"\\server\ÉTÉ\inc", r"\\server\été\inc\sub"));
     assert!(!may(r"C:\work", r"\\?\D:\work\sub"));
     assert!(!may(r"\\server\share\inc", r"\\server\other\inc"));
     assert!(!may(r"C:\LONGNA~1\inc", r"C:\long name\src"));

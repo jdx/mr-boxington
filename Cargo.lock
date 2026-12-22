@@ -1485,6 +1485,7 @@ dependencies = [
  "strum",
  "tempfile",
  "thiserror 2.0.21",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

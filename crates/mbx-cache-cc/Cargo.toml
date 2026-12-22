@@ -24,6 +24,9 @@ thiserror = "2"
 [dev-dependencies]
 tempfile = "3"
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem"] }
+
 [features]
 default = ["rustls"]
 native-tls = ["mbx-cache-core/native-tls"]
