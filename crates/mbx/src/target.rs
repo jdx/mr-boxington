@@ -2689,8 +2689,12 @@ fn collect_with(
         };
         let mut retirement_locks = None;
         if !dry_run {
-            let claimed_since = read_view_record(&record_path)
-                .is_some_and(|record| recently_claimed(root, &record, updated, now));
+            // A checkout that was missing at the selection may be back by now,
+            // moved or mounted again. The next sweep weighs its view anew.
+            let claimed_since = read_view_record(&record_path).is_some_and(|record| {
+                recently_claimed(root, &record, updated, now)
+                    || (!live && record.checkout_is_live(root))
+            });
             // Before Cargo's locks are taken: releasing them truncates the
             // lock files, which would date this sweep's own touch as a build.
             // Selected on the age it had then. A build that took no lease can

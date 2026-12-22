@@ -3535,9 +3535,9 @@ fn records_no_volume_for_a_checkout_beside_the_store() {
 
     // An older mbx sharing the store refuses a record with a field it does not
     // know, so the usual setup must not write one.
-    let record =
-        std::fs::read_to_string(checkout_record_path(&store, &identity, &checkout)).unwrap();
-    assert!(!record.contains("volume"), "{record}");
+    let record = std::fs::read(checkout_record_path(&store, &identity, &checkout)).unwrap();
+    let record = serde_json::from_slice::<serde_json::Value>(&record).unwrap();
+    assert!(record.get("volume").is_none(), "{record}");
 }
 
 #[test]
@@ -3632,8 +3632,9 @@ fn leaves_the_volume_out_of_group_receipts() {
     .unwrap();
     let latest = read_build_receipt(&latest_receipt_path(store.path(), checkout.path())).unwrap();
     assert_eq!(latest.volume, volume);
-    let group = std::fs::read_to_string(group_receipt_path(store.path(), "job", &run)).unwrap();
-    assert!(!group.contains("volume"), "{group}");
+    let group = std::fs::read(group_receipt_path(store.path(), "job", &run)).unwrap();
+    let group = serde_json::from_slice::<serde_json::Value>(&group).unwrap();
+    assert!(group.get("volume").is_none(), "{group}");
 }
 
 #[test]
