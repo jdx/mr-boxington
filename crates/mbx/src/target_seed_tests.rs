@@ -793,6 +793,8 @@ fn a_target_triple_directory_cargo_tagged_is_seeded() {
         "Signature: 8a477f597d28d172789f06886806bc55",
     )
     .unwrap();
+    // A seed interrupted before it tagged the directory left this behind.
+    std::fs::create_dir_all(to.path().join("x86_64-unknown-linux-gnu/debug")).unwrap();
 
     let outcome = seed(
         to.path(),

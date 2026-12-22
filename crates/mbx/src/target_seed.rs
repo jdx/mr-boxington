@@ -201,7 +201,10 @@ pub(crate) fn seed(
             if profile.components().count() > 1
                 && let Err(error) = copy_cache_tag(&source, &destination)
             {
+                // Units are copied only below a tagged directory, so a later
+                // build finds no `build/` here and tries again.
                 log::debug!("could not tag {}: {error}", destination.display());
+                continue;
             }
             match seed_profile(
                 donor,
@@ -232,18 +235,28 @@ pub(crate) fn seed(
 }
 
 /// Tag the directory holding the `destination` profile as the donor's is
-/// tagged, when this creates it. Cargo tags only a directory it creates, and
+/// tagged, if it is not yet. Cargo tags only a directory it creates, and
 /// `cargo clean --target-dir` refuses one without the tag.
 fn copy_cache_tag(source: &Path, destination: &Path) -> std::io::Result<()> {
     let (Some(source), Some(destination)) = (source.parent(), destination.parent()) else {
         return Ok(());
     };
     let tag = source.join("CACHEDIR.TAG");
-    if destination.exists() || !tag.is_file() {
+    let copy = destination.join("CACHEDIR.TAG");
+    if copy.exists() || !tag.is_file() {
         return Ok(());
     }
     std::fs::create_dir_all(destination)?;
-    std::fs::copy(tag, destination.join("CACHEDIR.TAG")).map(drop)
+    // Renamed into place, so an interrupted copy leaves no partial tag.
+    let staging = destination.join(format!(
+        "CACHEDIR.TAG{STAGING_SUFFIX}{}",
+        std::process::id()
+    ));
+    let copied = std::fs::copy(tag, &staging).and_then(|_| std::fs::rename(&staging, copy));
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    copied
 }
 
 /// Where Cargo keeps what the compiler answered to its probes, at the top of
