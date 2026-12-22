@@ -2,9 +2,10 @@
 
 use crate::ar::ArDeterminism;
 use crate::materialize::{
-    apply_file_mode, denormalize_output_text, file_mode, find_blobs,
+    apply_file_mode, denormalize_output_text, file_mode, find_blobs, normalize_output_text,
     normalize_output_text_with_aliases, read_canonical_blob, read_verified_blob, record_action_hit,
-    replay_bytes, staging_directory, validate_file_mode,
+    replay_bytes, staging_directory, validate_file_mode, with_resolved_root_aliases,
+    written_spellings,
 };
 use crate::session;
 use eyre::{Context as _, Result, bail};
@@ -43,6 +44,13 @@ pub(crate) const PREDICTION_VERSION: u8 = 6;
 /// its shape, the keys differ anyway, and a cache server refuses uploads of a
 /// schema newer than the one it knows.
 pub(crate) const ACTION_SCHEMA_VERSION: u8 = 6;
+
+/// Which search for embedded paths approved a result. It is in the action key
+/// as well as the invocation key: an older mbx sharing the cache would
+/// otherwise store its unchecked result under the same action key, over one
+/// that was checked. This is not the schema version, which a cache server
+/// refuses when it is newer than the one it knows.
+const PORTABILITY_VERSION: u8 = 2;
 
 #[derive(Debug, Serialize)]
 struct Invocation<'a> {
@@ -91,6 +99,8 @@ struct Action<'a> {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     link_dirs: &'a BTreeMap<&'a str, bool>,
     out_dir: Option<&'a str>,
+    /// [`PORTABILITY_VERSION`].
+    portability: u8,
     /// The profile directory the script runs for, such as `${target}/debug`.
     /// `OUT_DIR`'s placeholder hides it and the binary's own key is the same
     /// in every profile that compiles it identically, yet a script can read
@@ -756,7 +766,7 @@ pub(crate) fn run() -> Result<ExitCode> {
     let invocation_bytes = canonical_json(&Invocation {
         binary_action: &binary_action,
         kind: ADAPTER,
-        version: 1,
+        version: PORTABILITY_VERSION,
     })?;
     let invocation = CacheDigest::blake3(&invocation_bytes);
     let head = checkout_head();
@@ -857,6 +867,12 @@ pub(crate) fn run() -> Result<ExitCode> {
             // script read them as they were before. Cargo runs it again, and
             // that run starts from the tree this one left.
             record_bypass("build-script-wrote-its-inputs");
+            return Ok(());
+        }
+        if streams_keep_a_root(&output.stdout, &output.stderr, &build_script_mappings()) {
+            // Restored as written, the text would name this checkout in
+            // another one.
+            record_bypass("build-script-unportable-output");
             return Ok(());
         }
         publish(&action, &action_bytes, &output.stdout, &output.stderr)?;
@@ -1383,6 +1399,7 @@ fn build_action(
         kind: ADAPTER,
         link_dirs: &link_dirs,
         out_dir: out_dir.as_deref(),
+        portability: PORTABILITY_VERSION,
         profile: &profile,
         version: ACTION_SCHEMA_VERSION,
     })?;
@@ -2226,8 +2243,20 @@ const EMBEDDABLE_ROOTS: [&str; 5] = [
     "CARGO_HOME",
 ];
 
+/// A Windows verbatim path as most programs write it: `\\?\C:\work` as
+/// `C:\work`, and `\\?\UNC\server\share` as `\\server\share`. `canonicalize`
+/// returns the verbatim form there, which a script may well strip.
+fn without_verbatim_prefix(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    if let Some(share) = rest.strip_prefix(r"UNC\") {
+        return Some(format!(r"\\{share}"));
+    }
+    (rest.as_bytes().get(1) == Some(&b':')).then(|| rest.to_string())
+}
+
 /// Each set root with its spellings: the value as given and, where it
-/// differs, the symlink-resolved path a script gets from `canonicalize`.
+/// differs, the symlink-resolved path a script gets from `canonicalize`, with
+/// and without the prefix Windows puts on it.
 ///
 /// The managed target directory is a symlink, so a script that canonicalizes a
 /// path under `OUT_DIR` writes the resolved spelling, which names the managed
@@ -2244,7 +2273,9 @@ fn embedded_root_needles(
         };
         let mut needles = BTreeSet::new();
         if let Ok(resolved) = std::fs::canonicalize(&value) {
-            needles.insert(resolved.to_string_lossy().into_owned());
+            let resolved = resolved.to_string_lossy().into_owned();
+            needles.extend(without_verbatim_prefix(&resolved));
+            needles.insert(resolved);
         }
         needles.insert(value.to_string_lossy().into_owned());
         roots.push((name, needles));
@@ -2275,6 +2306,26 @@ fn search_output_tree(
     roots: &[(&'static str, BTreeSet<String>)],
     commit: Option<&str>,
 ) -> Result<(Vec<String>, bool)> {
+    // A script writes a path however its format does: `{:?}` doubles every
+    // Windows separator and writes a control character as `\u{1b}`, and some
+    // write forward slashes. The action key keeps
+    // the unescaped spellings, so these are only searched for.
+    let written = roots
+        .iter()
+        .map(|(name, needles)| {
+            let written = needles
+                .iter()
+                .flat_map(|needle| {
+                    let debug = format!("{needle:?}");
+                    written_spellings(needle)
+                        .into_iter()
+                        .map(|(spelling, _)| spelling)
+                        .chain([debug[1..debug.len() - 1].to_string()])
+                })
+                .collect::<BTreeSet<_>>();
+            (*name, written)
+        })
+        .collect::<Vec<_>>();
     let mut found = BTreeSet::new();
     let mut found_commit = false;
     let mut search = |haystack: &[u8]| {
@@ -2283,7 +2334,7 @@ fn search_output_tree(
         {
             found_commit = embeds_commit(haystack, commit);
         }
-        for (name, needles) in roots {
+        for (name, needles) in &written {
             if !found.contains(name)
                 && needles
                     .iter()
@@ -2553,6 +2604,40 @@ fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(files)
+}
+
+/// Whether either stream names a root by its resolved path without its `\\?\`
+/// prefix, where that differs from the root as Cargo names it: through a
+/// junction, for one. It is not rewritten, because declared watches are
+/// normalized the same way and `..` after a junction means something else than
+/// after the directory it points to.
+fn streams_keep_a_root(stdout: &[u8], stderr: &[u8], mappings: &[PathMapping]) -> bool {
+    let plain = mappings
+        .iter()
+        .filter_map(|mapping| mapping.root.canonicalize().ok())
+        .filter_map(|resolved| resolved.to_str().and_then(without_verbatim_prefix))
+        .collect::<Vec<_>>();
+    [stdout, stderr]
+        .into_iter()
+        .any(|stream| names_unmapped_path(stream, mappings, &plain))
+}
+
+/// Whether normalizing `stream` would leave one of `paths` to be restored as
+/// written. Each is marked in the same pass that rewrites the roots, longest
+/// first, so a path under another root is seen before that root replaces its
+/// start, and a path that is itself a root is still rewritten.
+fn names_unmapped_path(stream: &[u8], mappings: &[PathMapping], paths: &[String]) -> bool {
+    const MARKER: &str = "mbx_unmapped_path";
+    let mut marked = with_resolved_root_aliases(mappings);
+    marked.extend(paths.iter().map(|path| PathMapping::new(path, MARKER)));
+    let opening = format!("${{{MARKER}");
+    let count = |text: &[u8]| {
+        text.windows(opening.len())
+            .filter(|window| *window == opening.as_bytes())
+            .count()
+    };
+    // Only what the rewrite adds: a script may print the marker's text itself.
+    count(&normalize_output_text(stream, &marked)) > count(stream)
 }
 
 fn publish(action: &CacheDigest, action_bytes: &[u8], stdout: &[u8], stderr: &[u8]) -> Result<()> {
@@ -3886,6 +3971,66 @@ mod tests {
 
         assert!(needles.contains(&out_dir.to_string_lossy().into_owned()));
         assert!(needles.contains(&managed.join("out").to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn embedded_roots_are_found_however_a_script_writes_them() {
+        let root = r#"C:\work "a"\package"#;
+        let roots = [("CARGO_MANIFEST_DIR", BTreeSet::from([root.to_string()]))];
+        for written in [
+            root.to_string(),
+            // `{:?}`, which also escapes the quotes.
+            format!("include_str!({:?});", format!(r"{root}\data.txt")),
+            root.replace('\\', r"\\"),
+            root.replace('\\', "/"),
+            serde_json::to_string(root).unwrap(),
+        ] {
+            let out_dir = tempfile::tempdir().unwrap();
+            std::fs::write(out_dir.path().join("generated.rs"), &written).unwrap();
+            let (found, _) = search_output_tree(out_dir.path(), &roots, None).unwrap();
+            assert_eq!(found, ["CARGO_MANIFEST_DIR"], "{written}");
+        }
+
+        // `{:?}` escapes a control character differently from JSON.
+        let root = "/work/\u{1b}/package";
+        let roots = [("CARGO_MANIFEST_DIR", BTreeSet::from([root.to_string()]))];
+        let out_dir = tempfile::tempdir().unwrap();
+        std::fs::write(out_dir.path().join("generated.rs"), format!("{root:?}")).unwrap();
+        let (found, _) = search_output_tree(out_dir.path(), &roots, None).unwrap();
+        assert_eq!(found, ["CARGO_MANIFEST_DIR"]);
+    }
+
+    #[test]
+    fn an_unmapped_path_under_another_root_is_still_seen() {
+        let mappings = [
+            PathMapping::new("/physical", "target"),
+            PathMapping::new("/logical/checkout", "build_script_manifest_dir"),
+        ];
+        let paths = ["/physical/checkout".to_string()];
+        let names = |text: &str| names_unmapped_path(text.as_bytes(), &mappings, &paths);
+
+        assert!(names("cargo:rustc-env=HERE=/physical/checkout/data"));
+        assert!(!names("cargo:rustc-env=HERE=/logical/checkout/data"));
+        assert!(!names("cargo:rustc-env=HERE=/physical/other"));
+        assert!(!names("cargo:warning=${mbx_unmapped_path}"));
+        // A path that is a root itself is rewritten as that root.
+        let root = ["/physical".to_string()];
+        assert!(!names_unmapped_path(b"/physical/x", &mappings, &root));
+    }
+
+    #[test]
+    fn verbatim_prefixes_are_removed_from_drive_and_share_paths() {
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\C:\work").as_deref(),
+            Some(r"C:\work")
+        );
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\UNC\server\share").as_deref(),
+            Some(r"\\server\share")
+        );
+        // A volume name is not a path without its prefix.
+        assert_eq!(without_verbatim_prefix(r"\\?\Volume{0}\work"), None);
+        assert_eq!(without_verbatim_prefix("/work"), None);
     }
 
     #[test]
