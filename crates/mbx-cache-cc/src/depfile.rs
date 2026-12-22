@@ -627,30 +627,80 @@ fn folded_directory(directory: &Path) -> PathBuf {
     }
 }
 
-/// Whether `ancestor` covers `descendant` although the two spell a shared
-/// prefix with different case.
+/// Whether `ancestor` covers `descendant` although the two spell their shared
+/// prefix differently.
+///
+/// Windows has several names for one directory: any letter case, the 8.3 short
+/// name a build script passes to stay under `MAX_PATH`, and the verbatim form
+/// `canonicalize` returns. The key resolves them all to one name, so a
+/// directory kept here only because of its spelling would be published in a
+/// key that a lookup, which starts from the resolved names, never computes.
 ///
 /// Two spellings are one directory only when the filesystem resolves them to
 /// the same place: a case-sensitive directory keeps `Include` and `include`
-/// apart, and nothing is merged on a platform that does not fold case.
+/// apart, and nothing is merged on other platforms.
 fn spelled_differently_covers(ancestor: &Path, descendant: &Path) -> bool {
-    if !cfg!(windows) {
+    if !cfg!(windows) || !may_spell_a_prefix_of(ancestor, descendant) {
         return false;
     }
-    if !folded_directory(descendant).starts_with(folded_directory(ancestor)) {
-        return false;
-    }
-    // The same components, spelled the way the ancestor spells its own.
-    let depth = ancestor.components().count();
-    let mut respelled = ancestor.to_path_buf();
-    respelled.extend(descendant.components().skip(depth));
-    let (Ok(respelled_place), Ok(descendant_place)) = (
+    // The ancestor, spelled the way the descendant spells it.
+    let respelled = descendant
+        .components()
+        .take(ancestor.components().count())
+        .collect::<PathBuf>();
+    let (Ok(ancestor_place), Ok(respelled_place)) = (
+        std::fs::canonicalize(ancestor),
         std::fs::canonicalize(&respelled),
-        std::fs::canonicalize(descendant),
     ) else {
         return false;
     };
-    respelled_place == descendant_place && manifest_covers(ancestor, &respelled)
+    ancestor_place == respelled_place && manifest_covers(&respelled, descendant)
+}
+
+/// Whether the leading components of `descendant` could be another Windows
+/// spelling of `ancestor`.
+///
+/// This reads only the text, to spare unrelated pairs a filesystem lookup. A
+/// short name says too little about the long one to compare them, so any
+/// component with a `~` might match.
+fn may_spell_a_prefix_of(ancestor: &Path, descendant: &Path) -> bool {
+    use std::path::Component;
+
+    let mut descendant = descendant.components();
+    ancestor
+        .components()
+        .all(|ancestor| match (ancestor, descendant.next()) {
+            (Component::Prefix(left), Some(Component::Prefix(right))) => {
+                same_volume(left.kind(), right.kind())
+            }
+            (Component::Normal(left), Some(Component::Normal(right))) => {
+                let left = left.to_string_lossy();
+                let right = right.to_string_lossy();
+                left.contains('~')
+                    || right.contains('~')
+                    || left.to_lowercase() == right.to_lowercase()
+            }
+            (left, right) => Some(left) == right,
+        })
+}
+
+/// Whether two path prefixes name one drive or share, verbatim or not.
+fn same_volume(left: std::path::Prefix<'_>, right: std::path::Prefix<'_>) -> bool {
+    use std::path::Prefix::{Disk, UNC, VerbatimDisk, VerbatimUNC};
+
+    match (left, right) {
+        (Disk(left) | VerbatimDisk(left), Disk(right) | VerbatimDisk(right)) => {
+            left.eq_ignore_ascii_case(&right)
+        }
+        (
+            UNC(left_server, left_share) | VerbatimUNC(left_server, left_share),
+            UNC(right_server, right_share) | VerbatimUNC(right_server, right_share),
+        ) => {
+            left_server.eq_ignore_ascii_case(right_server)
+                && left_share.eq_ignore_ascii_case(right_share)
+        }
+        _ => left == right,
+    }
 }
 
 /// Lexical parent removal is safe only when the removed directory exists and

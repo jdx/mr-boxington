@@ -158,6 +158,95 @@ fn spellings_of_one_windows_directory_share_one_manifest_in_any_order() {
     assert_eq!(nested, [caller]);
 }
 
+/// The 8.3 spelling of an existing path, or `None` on a volume without them.
+#[cfg(windows)]
+fn short_spelling(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+
+    let output = std::process::Command::new("cmd")
+        .raw_arg(format!(
+            "/d /c for %I in (\"{}\") do @echo %~sI",
+            path.display()
+        ))
+        .output()
+        .expect("run cmd");
+    let short = PathBuf::from(String::from_utf8(output.stdout).expect("short path").trim());
+    (short.file_name() != path.file_name()).then_some(short)
+}
+
+/// aws-lc-sys passes `/I` by its 8.3 name and `/sourceDependencies` reports
+/// the headers beneath it by their long names. A replay knows only the long
+/// names, so publication must keep the same directories it does.
+#[cfg(windows)]
+#[test]
+fn a_short_named_directory_covers_its_long_named_children() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let long = workspace.path().join("a long include directory");
+    let child = long.join("openssl");
+    let other = workspace.path().join("a long include directory too");
+    std::fs::create_dir_all(&child).expect("include directory");
+    std::fs::create_dir_all(other.join("openssl")).expect("other directory");
+    let Some(short) = short_spelling(&long) else {
+        eprintln!("skipped: this volume has no 8.3 names");
+        return;
+    };
+
+    assert_eq!(
+        minimal_manifest_directories(BTreeSet::from([short.clone(), child.clone()])),
+        std::slice::from_ref(&short)
+    );
+    assert_eq!(
+        minimal_manifest_directories(BTreeSet::from([long.clone(), short.join("openssl")])),
+        std::slice::from_ref(&long)
+    );
+    assert_eq!(
+        minimal_manifest_directories(BTreeSet::from([long, short.clone()])).len(),
+        1
+    );
+    // A short name could stand for any long one, but this one does not.
+    let unrelated = other.join("openssl");
+    assert_eq!(
+        minimal_manifest_directories(BTreeSet::from([short.clone(), unrelated.clone()])),
+        [short, unrelated]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_verbatim_directory_and_its_ordinary_spelling_cover_each_other() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let plain = workspace.path().join("include");
+    std::fs::create_dir_all(plain.join("sub")).expect("include directory");
+    let verbatim = std::fs::canonicalize(&plain).expect("canonical directory");
+    assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+
+    for (ancestor, descendant) in [(&plain, &verbatim), (&verbatim, &plain)] {
+        assert_eq!(
+            minimal_manifest_directories(BTreeSet::from([
+                ancestor.clone(),
+                descendant.join("sub")
+            ])),
+            std::slice::from_ref(ancestor)
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn only_spellings_of_one_volume_and_path_are_worth_resolving() {
+    let may = |ancestor: &str, descendant: &str| {
+        may_spell_a_prefix_of(Path::new(ancestor), Path::new(descendant))
+    };
+    assert!(may(r"C:\Work", r"c:\work\sub"));
+    assert!(may(r"C:\LONGNA~1\inc", r"C:\long name\inc\sub"));
+    assert!(may(r"C:\work", r"\\?\C:\work\sub"));
+    assert!(may(r"\\server\share\inc", r"\\?\UNC\Server\share\inc"));
+    assert!(!may(r"C:\work", r"\\?\D:\work\sub"));
+    assert!(!may(r"\\server\share\inc", r"\\server\other\inc"));
+    assert!(!may(r"C:\LONGNA~1\inc", r"C:\long name\src"));
+    assert!(!may(r"C:\work\sub", r"C:\work"));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_parent_manifest_does_not_claim_a_directory_reached_through_a_symlink() {
