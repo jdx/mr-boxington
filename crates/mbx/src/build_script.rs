@@ -4,8 +4,7 @@ use crate::ar::ArDeterminism;
 use crate::materialize::{
     apply_file_mode, denormalize_output_text, file_mode, find_blobs,
     normalize_output_text_with_aliases, read_canonical_blob, read_verified_blob, record_action_hit,
-    replay_bytes, staging_directory, validate_file_mode, without_verbatim_prefix,
-    written_spellings,
+    replay_bytes, staging_directory, validate_file_mode, written_spellings,
 };
 use crate::session;
 use eyre::{Context as _, Result, bail};
@@ -2235,6 +2234,17 @@ const EMBEDDABLE_ROOTS: [&str; 5] = [
     session::TARGET_DIR_ENV,
     "CARGO_HOME",
 ];
+
+/// A Windows verbatim path as most programs write it: `\\?\C:\work` as
+/// `C:\work`, and `\\?\UNC\server\share` as `\\server\share`. `canonicalize`
+/// returns the verbatim form there, which a script may well strip.
+fn without_verbatim_prefix(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    if let Some(share) = rest.strip_prefix(r"UNC\") {
+        return Some(format!(r"\\{share}"));
+    }
+    (rest.as_bytes().get(1) == Some(&b':')).then(|| rest.to_string())
+}
 
 /// Each set root with its spellings: the value as given and, where it
 /// differs, the symlink-resolved path a script gets from `canonicalize`, with

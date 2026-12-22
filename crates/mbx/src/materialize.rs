@@ -1115,15 +1115,9 @@ pub(crate) fn normalize_output_text_with_aliases(
 pub(crate) fn with_resolved_root_aliases(mappings: &[PathMapping]) -> Vec<PathMapping> {
     let mut aliases = mappings.to_vec();
     for mapping in mappings {
-        let Ok(resolved) = mapping.root.canonicalize() else {
-            continue;
-        };
-        if let Some(plain) = resolved.to_str().and_then(without_verbatim_prefix)
-            && mapping.root != Path::new(&plain)
+        if let Ok(resolved) = mapping.root.canonicalize()
+            && resolved != mapping.root
         {
-            aliases.push(PathMapping::new(plain, &mapping.placeholder));
-        }
-        if resolved != mapping.root {
             aliases.push(PathMapping::new(resolved, &mapping.placeholder));
         }
     }
@@ -1181,17 +1175,6 @@ pub(crate) fn written_spellings(path: &str) -> [(String, &'static str); 4] {
         // control characters. Equal to the escaped one for a plain backslash.
         (json_escaped(path), ":json"),
     ]
-}
-
-/// A Windows verbatim path as most programs write it: `\\?\C:\work` as
-/// `C:\work`, and `\\?\UNC\server\share` as `\\server\share`. `canonicalize`
-/// returns the verbatim form there, which a script may well strip.
-pub(crate) fn without_verbatim_prefix(path: &str) -> Option<String> {
-    let rest = path.strip_prefix(r"\\?\")?;
-    if let Some(share) = rest.strip_prefix(r"UNC\") {
-        return Some(format!(r"\\{share}"));
-    }
-    (rest.as_bytes().get(1) == Some(&b':')).then(|| rest.to_string())
 }
 
 /// Every spelling a root can take in these outputs, paired with the
