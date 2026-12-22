@@ -1499,4 +1499,18 @@ fn a_configured_target_is_among_the_profiles_a_command_builds() {
         built.contains(&PathBuf::from("wasm32-unknown-unknown/debug")),
         "{built:?}"
     );
+
+    let arguments = [
+        "clippy".to_owned(),
+        "--fix".to_owned(),
+        "--config=build.target='riscv64gc-unknown-linux-gnu'".to_owned(),
+    ];
+    let built = cargo::built_profile_directories(workspace.path(), &arguments);
+    assert_eq!(
+        built,
+        [
+            PathBuf::from("debug"),
+            PathBuf::from("riscv64gc-unknown-linux-gnu/debug")
+        ]
+    );
 }

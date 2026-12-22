@@ -1208,14 +1208,17 @@ fn unshare_for_unwrapped_compilers(roots: &Roots, working_dir: &Path, arguments:
 }
 
 /// [`crate::target_seed::profile_directories`], with the targets Cargo takes
-/// from `CARGO_BUILD_TARGET`, `build.target` or `host-tuple` named as the
-/// directories it builds them in.
+/// from `--config`, `CARGO_BUILD_TARGET`, `build.target` or `host-tuple` named
+/// as the directories it builds them in.
 pub(super) fn built_profile_directories(cwd: &Path, arguments: &[String]) -> Vec<PathBuf> {
     let mut directories = crate::target_seed::profile_directories(arguments);
     let Some(profile) = directories.first().cloned() else {
         return directories;
     };
     let mut targets = crate::managed_linker::cargo_targets(arguments);
+    if targets.is_empty() {
+        targets = command_line_build_targets(cwd, arguments);
+    }
     if targets.is_empty() {
         targets = configured_build_targets(cwd, arguments);
     }
@@ -1698,6 +1701,54 @@ fn selected_compiler(cargo: &std::ffi::OsStr, arguments: &[String]) -> Option<Pa
     (!build_rustc_configured(&std::env::current_dir().ok()?, arguments)).then_some(rustc)
 }
 
+/// The tables `--config` adds, in order. `cwd` is where Cargo runs, which a
+/// file a `--config` names is relative to.
+fn command_line_config<'a>(
+    cwd: &'a Path,
+    arguments: &'a [String],
+) -> impl Iterator<Item = toml::Table> + 'a {
+    let mut remaining = mbx_cache_cargo::cargo_arguments(arguments).iter();
+    std::iter::from_fn(move || {
+        loop {
+            let argument = remaining.next()?;
+            let value = match argument.strip_prefix("--config=") {
+                Some(value) => value,
+                None if argument == "--config" => remaining.next()?,
+                None => continue,
+            };
+            // Cargo reads a value with `=` as TOML and anything else as a file.
+            let table = if value.contains('=') {
+                value.parse::<toml::Table>().ok()
+            } else {
+                std::fs::read_to_string(cwd.join(value))
+                    .ok()
+                    .and_then(|text| text.parse::<toml::Table>().ok())
+            };
+            if table.is_some() {
+                return table;
+            }
+        }
+    })
+}
+
+/// The `build.target` the last `--config` that sets one names, which Cargo
+/// puts over the environment and its configuration files.
+fn command_line_build_targets(cwd: &Path, arguments: &[String]) -> Vec<String> {
+    command_line_config(cwd, arguments)
+        .filter_map(|table| {
+            let target = table.get("build")?.get("target")?;
+            Some(match target {
+                toml::Value::Array(targets) => targets
+                    .iter()
+                    .filter_map(|target| Some(target.as_str()?.to_owned()))
+                    .collect(),
+                target => vec![target.as_str()?.to_owned()],
+            })
+        })
+        .last()
+        .unwrap_or_default()
+}
+
 /// Whether Cargo's configuration names a compiler: `build.rustc` set by a
 /// `--config` value, in a file a `--config` names, or in a configuration file.
 /// Other settings, `build.rustc-wrapper` included, do not choose a compiler.
@@ -1710,28 +1761,11 @@ pub(super) fn build_rustc_configured(working_dir: &Path, arguments: &[String]) -
                 .and_then(toml::Value::as_table)
                 .is_some_and(|build| build.contains_key("rustc"))
     };
-    let mut remaining = mbx_cache_cargo::cargo_arguments(arguments).iter();
-    while let Some(argument) = remaining.next() {
-        let value = match argument.strip_prefix("--config=") {
-            Some(value) => value,
-            None if argument == "--config" => match remaining.next() {
-                Some(value) => value,
-                None => return false,
-            },
-            None => continue,
-        };
-        // Cargo reads a value with `=` as TOML and anything else as a file.
-        let table = if value.contains('=') {
-            value.parse::<toml::Table>().ok()
-        } else {
-            // Relative to where Cargo runs, which `-C` moves.
-            std::fs::read_to_string(invocation_dir(working_dir, arguments).join(value))
-                .ok()
-                .and_then(|text| text.parse::<toml::Table>().ok())
-        };
-        if table.as_ref().is_some_and(sets_rustc) {
-            return true;
-        }
+    // Relative to where Cargo runs, which `-C` moves.
+    if command_line_config(&invocation_dir(working_dir, arguments), arguments)
+        .any(|t| sets_rustc(&t))
+    {
+        return true;
     }
     match cargo_config2::Config::load_with_cwd(invocation_dir(working_dir, arguments)) {
         Ok(config) => config.build.rustc.is_some(),
