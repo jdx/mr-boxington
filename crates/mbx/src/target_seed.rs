@@ -201,8 +201,7 @@ pub(crate) fn seed(
             if profile.components().count() > 1
                 && let Err(error) = copy_cache_tag(&source, &destination)
             {
-                // Units are copied only below a tagged directory, so a later
-                // build finds no `build/` here and tries again.
+                // Units are copied only below a tagged directory.
                 log::debug!("could not tag {}: {error}", destination.display());
                 continue;
             }
@@ -246,6 +245,7 @@ fn copy_cache_tag(source: &Path, destination: &Path) -> std::io::Result<()> {
     if copy.exists() || !tag.is_file() {
         return Ok(());
     }
+    let created = !destination.exists();
     std::fs::create_dir_all(destination)?;
     // Renamed into place, so an interrupted copy leaves no partial tag.
     let staging = destination.join(format!(
@@ -255,6 +255,11 @@ fn copy_cache_tag(source: &Path, destination: &Path) -> std::io::Result<()> {
     let copied = std::fs::copy(tag, &staging).and_then(|_| std::fs::rename(&staging, copy));
     if copied.is_err() {
         let _ = std::fs::remove_file(&staging);
+        // Left behind, the directory would stay untagged: Cargo builds into
+        // it next and tags only one it creates.
+        if created {
+            let _ = std::fs::remove_dir(destination);
+        }
     }
     copied
 }

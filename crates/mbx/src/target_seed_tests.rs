@@ -816,6 +816,35 @@ fn a_target_triple_directory_cargo_tagged_is_seeded() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_directory_that_cannot_be_tagged_is_left_for_cargo_to_create() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    unit(&from.path().join("debug"), "serde", "0123456789abcdef");
+    let triple = from.path().join("x86_64-unknown-linux-gnu");
+    unit(&triple.join("debug"), "serde", "fedcba9876543210");
+    let tag = triple.join("CACHEDIR.TAG");
+    std::fs::write(&tag, "Signature: 8a477f597d28d172789f06886806bc55").unwrap();
+    std::fs::set_permissions(&tag, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads it regardless.
+    if std::fs::read(&tag).is_ok() {
+        return;
+    }
+
+    let outcome = seed(
+        to.path(),
+        &[PathBuf::from("debug")],
+        &registry(),
+        &[donor(from.path())],
+    );
+
+    assert_eq!(outcome.units, 1);
+    assert!(!to.path().join("x86_64-unknown-linux-gnu").exists());
+}
+
 #[test]
 fn a_nested_target_directory_in_the_donor_is_not_mirrored() {
     let from = tempfile::tempdir().unwrap();
