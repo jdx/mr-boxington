@@ -688,7 +688,9 @@ fn probe_windows(linker: &Path) -> Result<LinkerIdentity> {
         || {
             let cl = msvc_tool("cl.exe")
                 .wrap_err("failed to find `cl.exe` for the MSVC toolchain identity")?;
-            run_allowing_status(&cl, &["/Bv"])
+            let report = run_allowing_status(&cl, &["/Bv"])?;
+            msvc_toolset_identity(&report)
+                .ok_or_else(|| eyre::eyre!("{} did not report its compiler passes", cl.display()))
         },
         windows_sdk_identity,
     )?;
@@ -703,6 +705,51 @@ fn probe_windows(linker: &Path) -> Result<LinkerIdentity> {
         sdk: Some(sdk),
         deployment_target: None,
     })
+}
+
+/// Reduce a `cl.exe /Bv` report to the compiler passes it lists and their
+/// versions, or `None` when it does not list `cl.exe`.
+///
+/// The rest of the report is prose in the toolset's language, written in the
+/// console's code page, so hashing it gave one compiler a different identity in
+/// each console. Only the file names, the directories naming the host and
+/// target architectures, and the version numbers are read.
+fn msvc_toolset_identity(report: &str) -> Option<String> {
+    let mut identity = String::new();
+    let mut lists_cl = false;
+    for line in report.lines() {
+        let line = line.trim();
+        // ASCII lowercasing keeps every byte offset.
+        let lower = line.to_ascii_lowercase();
+        // The last one: a directory can carry either extension too.
+        let Some(end) = [".exe", ".dll"]
+            .iter()
+            .flat_map(|extension| lower.match_indices(extension))
+            .map(|(start, extension)| start + extension.len())
+            .filter(|&end| {
+                !lower[end..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '\\')
+            })
+            .max()
+        else {
+            continue;
+        };
+        let Some(version) = lower[end..]
+            .split(|c: char| !c.is_ascii_digit() && c != '.')
+            .rfind(|run| run.split('.').filter(|part| !part.is_empty()).count() >= 3)
+        else {
+            continue;
+        };
+        let mut components: Vec<&str> = lower[..end].rsplit(['\\', '/']).take(3).collect();
+        let name = components[0];
+        // The message resources carry the language, not the compiler.
+        if components.len() < 2 || name == "clui.dll" {
+            continue;
+        }
+        lists_cl |= name == "cl.exe";
+        components.reverse();
+        identity.push_str(&format!("{} {version}\n", components.join("/")));
+    }
+    lists_cl.then_some(identity)
 }
 
 /// Locate one MSVC tool in the developer environment rustc itself uses.
