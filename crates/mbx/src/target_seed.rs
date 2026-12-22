@@ -196,6 +196,13 @@ pub(crate) fn seed(
             if !has_units(&source.join("build")) {
                 continue;
             }
+            // A profile below a target triple, or below a directory that
+            // passed for one.
+            if profile.components().count() > 1
+                && let Err(error) = copy_cache_tag(&source, &destination)
+            {
+                log::debug!("could not tag {}: {error}", destination.display());
+            }
             match seed_profile(
                 donor,
                 &source,
@@ -222,6 +229,21 @@ pub(crate) fn seed(
         }
     }
     outcome
+}
+
+/// Tag the directory holding the `destination` profile as the donor's is
+/// tagged, when this creates it. Cargo tags only a directory it creates, and
+/// `cargo clean --target-dir` refuses one without the tag.
+fn copy_cache_tag(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let (Some(source), Some(destination)) = (source.parent(), destination.parent()) else {
+        return Ok(());
+    };
+    let tag = source.join("CACHEDIR.TAG");
+    if destination.exists() || !tag.is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(destination)?;
+    std::fs::copy(tag, destination.join("CACHEDIR.TAG")).map(drop)
 }
 
 /// Where Cargo keeps what the compiler answered to its probes, at the top of

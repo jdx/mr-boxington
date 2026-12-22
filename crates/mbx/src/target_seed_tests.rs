@@ -807,6 +807,11 @@ fn a_target_triple_directory_cargo_tagged_is_seeded() {
             .join("x86_64-unknown-linux-gnu/debug/build/serde/fedcba9876543210")
             .is_dir()
     );
+    assert!(
+        to.path()
+            .join("x86_64-unknown-linux-gnu/CACHEDIR.TAG")
+            .is_file()
+    );
 }
 
 #[test]
