@@ -173,11 +173,13 @@ pub(crate) fn seed(
         candidates.extend(
             subdirectories(&donor_lane)
                 .into_iter()
-                // A directory Cargo tagged is a target directory of its own,
-                // such as one made by `--target-dir target/nested`, not a
-                // target triple. Seeding it would create it untagged, and
-                // `cargo clean --target-dir` refuses such a directory.
-                .filter(|directory| !directory.join("CACHEDIR.TAG").exists())
+                // A directory with a compiler record is a target directory of
+                // its own, such as one made by `--target-dir target/nested`,
+                // not a target triple. Seeding it would create it untagged,
+                // and `cargo clean --target-dir` refuses such a directory.
+                // Cargo's `CACHEDIR.TAG` cannot tell them apart: it tags the
+                // triple directories it creates too.
+                .filter(|directory| !directory.join(COMPILER_RECORD).exists())
                 .filter_map(|triple| Some(Path::new(triple.file_name()?).join(host)))
                 .filter(|candidate| candidate != host),
         );
@@ -192,6 +194,15 @@ pub(crate) fn seed(
             }
             let source = donor_lane.join(&profile);
             if !has_units(&source.join("build")) {
+                continue;
+            }
+            // A profile below a target triple, or below a directory that
+            // passed for one.
+            if profile.components().count() > 1
+                && let Err(error) = copy_cache_tag(&source, &destination)
+            {
+                // Units are copied only below a tagged directory.
+                log::debug!("could not tag {}: {error}", destination.display());
                 continue;
             }
             match seed_profile(
@@ -220,6 +231,48 @@ pub(crate) fn seed(
         }
     }
     outcome
+}
+
+/// Tag the directory holding the `destination` profile as the donor's is
+/// tagged, if it is not yet. Cargo tags only a directory it creates, and
+/// `cargo clean --target-dir` refuses one without the tag.
+fn copy_cache_tag(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let (Some(source), Some(destination)) = (source.parent(), destination.parent()) else {
+        return Ok(());
+    };
+    let tag = source.join("CACHEDIR.TAG");
+    let copy = destination.join("CACHEDIR.TAG");
+    if copy.exists() || !tag.is_file() {
+        return Ok(());
+    }
+    let created = !destination.exists();
+    std::fs::create_dir_all(destination)?;
+    // Renamed into place, so an interrupted copy leaves no partial tag.
+    let prefix = format!(".CACHEDIR.TAG{STAGING_SUFFIX}");
+    let staging = destination.join(format!("{prefix}{}", std::process::id()));
+    let copied = std::fs::copy(tag, &staging).and_then(|_| std::fs::rename(&staging, &copy));
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    if !copy.exists() {
+        // Left behind, the directory would stay untagged: Cargo builds into
+        // it next and tags only one it creates.
+        if created {
+            let _ = std::fs::remove_dir(destination);
+        }
+        return copied;
+    }
+    // An interrupted copy leaves its staging file, which no other cleanup
+    // reaches. Swept only once the tag is there, so a build whose own file
+    // this takes finds the tag in place.
+    if let Ok(listing) = std::fs::read_dir(destination) {
+        for entry in listing.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Where Cargo keeps what the compiler answered to its probes, at the top of
