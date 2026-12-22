@@ -1217,10 +1217,11 @@ pub(super) fn built_profile_directories(cwd: &Path, arguments: &[String]) -> Vec
     };
     let mut targets = crate::managed_linker::cargo_targets(arguments);
     if targets.is_empty() {
-        targets = command_line_build_targets(cwd, arguments);
-    }
-    if targets.is_empty() {
-        targets = configured_build_targets(cwd, arguments);
+        let (replaces, added) = command_line_build_targets(cwd, arguments);
+        if !replaces {
+            targets = configured_build_targets(cwd, arguments);
+        }
+        targets.extend(added);
     }
     for target in targets {
         let target =
@@ -1731,22 +1732,27 @@ fn command_line_config<'a>(
     })
 }
 
-/// The `build.target` the last `--config` that sets one names, which Cargo
-/// puts over the environment and its configuration files.
-fn command_line_build_targets(cwd: &Path, arguments: &[String]) -> Vec<String> {
-    command_line_config(cwd, arguments)
-        .filter_map(|table| {
-            let target = table.get("build")?.get("target")?;
-            Some(match target {
-                toml::Value::Array(targets) => targets
+/// What the `--config` values make of `build.target`. A string replaces what
+/// the environment and configuration files name, which the flag reports, and
+/// an array adds to it, as Cargo merges arrays.
+fn command_line_build_targets(cwd: &Path, arguments: &[String]) -> (bool, Vec<String>) {
+    let mut replaces = false;
+    let mut targets = Vec::new();
+    for table in command_line_config(cwd, arguments) {
+        match table.get("build").and_then(|build| build.get("target")) {
+            Some(toml::Value::String(target)) => {
+                replaces = true;
+                targets = vec![target.clone()];
+            }
+            Some(toml::Value::Array(added)) => targets.extend(
+                added
                     .iter()
-                    .filter_map(|target| Some(target.as_str()?.to_owned()))
-                    .collect(),
-                target => vec![target.as_str()?.to_owned()],
-            })
-        })
-        .last()
-        .unwrap_or_default()
+                    .filter_map(|target| Some(target.as_str()?.to_owned())),
+            ),
+            _ => {}
+        }
+    }
+    (replaces, targets)
 }
 
 /// Whether Cargo's configuration names a compiler: `build.rustc` set by a
