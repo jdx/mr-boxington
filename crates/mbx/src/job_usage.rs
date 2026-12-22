@@ -137,13 +137,14 @@ mod tests {
         let usage = JobUsage::new().unwrap();
         assert_eq!(usage.cpu_time(), Some(Duration::ZERO));
         // cmd waits for PowerShell, which holds 256 MiB the way a linker
-        // started by a compiler would. `set /p` holds cmd until it is in the
-        // job, so that PowerShell cannot start outside it.
+        // started by a compiler would, then uses two seconds of CPU, far more
+        // than cmd does itself. `set /p` holds cmd until it is in the job, so
+        // that PowerShell cannot start outside it.
         let mut child = std::process::Command::new("cmd")
             .args([
                 "/e:on",
                 "/c",
-                "set /p go= & powershell -NoProfile -NonInteractive -Command $block = New-Object byte[] 268435456",
+                "set /p go= & powershell -NoProfile -NonInteractive -Command $block = New-Object byte[] 268435456; $me = [Diagnostics.Process]::GetCurrentProcess(); while ($me.TotalProcessorTime.TotalSeconds -lt 2) { $me.Refresh() }",
             ])
             .stdin(std::process::Stdio::piped())
             .spawn()
@@ -153,6 +154,7 @@ mod tests {
         assert!(child.wait().unwrap().success());
         let peak = usage.peak_process_bytes().unwrap();
         assert!(peak >= 256 * 1024 * 1024, "{peak}");
-        assert!(usage.cpu_time().unwrap() > Duration::ZERO);
+        let cpu = usage.cpu_time().unwrap();
+        assert!(cpu >= Duration::from_secs(1), "{cpu:?}");
     }
 }
