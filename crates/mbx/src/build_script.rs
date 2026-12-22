@@ -2625,9 +2625,13 @@ fn names_unmapped_path(stream: &[u8], mappings: &[PathMapping], paths: &[String]
     let mut marked = with_resolved_root_aliases(mappings);
     marked.extend(paths.iter().map(|path| PathMapping::new(path, MARKER)));
     let opening = format!("${{{MARKER}");
-    normalize_output_text(stream, &marked)
-        .windows(opening.len())
-        .any(|window| window == opening.as_bytes())
+    let count = |text: &[u8]| {
+        text.windows(opening.len())
+            .filter(|window| *window == opening.as_bytes())
+            .count()
+    };
+    // Only what the rewrite adds: a script may print the marker's text itself.
+    count(&normalize_output_text(stream, &marked)) > count(stream)
 }
 
 fn publish(action: &CacheDigest, action_bytes: &[u8], stdout: &[u8], stderr: &[u8]) -> Result<()> {
@@ -3994,6 +3998,7 @@ mod tests {
         assert!(names("cargo:rustc-env=HERE=/physical/checkout/data"));
         assert!(!names("cargo:rustc-env=HERE=/logical/checkout/data"));
         assert!(!names("cargo:rustc-env=HERE=/physical/other"));
+        assert!(!names("cargo:warning=${mbx_unmapped_path}"));
         // A path that is a root itself is rewritten as that root.
         let root = ["/physical".to_string()];
         assert!(!names_unmapped_path(b"/physical/x", &mappings, &root));
