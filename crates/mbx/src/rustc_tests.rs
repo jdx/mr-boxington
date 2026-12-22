@@ -3133,3 +3133,72 @@ fn only_compilers_with_fresh_sessions_are_recognized() {
         assert!(!release_builds_sessions_from_scratch(version), "{version}");
     }
 }
+
+#[test]
+fn a_bypassed_compilation_unlinks_the_read_only_outputs_it_will_write() {
+    let directory = tempfile::tempdir().unwrap();
+    let dylib = format!(
+        "{}demo-0a1b{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let mut names = vec![dylib, "demo-0a1b.d".into(), "libdemo-0a1b.rmeta".into()];
+    names.push("libother-0a1b.rlib".into());
+    let store = directory.path().join("store");
+    std::fs::write(&store, b"object").unwrap();
+    let mut permissions = std::fs::metadata(&store).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&store, permissions).unwrap();
+    for name in &names {
+        std::fs::hard_link(&store, directory.path().join(name)).unwrap();
+    }
+
+    let mut arguments = [
+        "--crate-name",
+        "demo",
+        "--crate-type",
+        "proc-macro",
+        "--emit=dep-info,link",
+        "-C",
+        "extra-filename=-0a1b",
+        // Unknown to the parser, which is one way to bypass.
+        "-Zunmodelled",
+        "--out-dir",
+    ]
+    .map(OsString::from)
+    .to_vec();
+    arguments.push(directory.path().into());
+    clear_linked_outputs_before_bypass(&arguments);
+
+    let left: Vec<bool> = names
+        .iter()
+        .map(|name| directory.path().join(name).exists())
+        .collect();
+    // Metadata was not asked for, and the last file is another unit's.
+    assert_eq!(left, [false, false, true, true]);
+    assert_eq!(std::fs::read(&store).unwrap(), b"object");
+}
+
+#[test]
+fn a_bypass_reads_output_paths_in_every_spelling() {
+    let paths = |arguments: &[&str]| {
+        bypassed_output_paths(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        paths(&[
+            "--crate-name=demo",
+            "--codegen=extra-filename=-1",
+            "--out-dir=out",
+            "--emit",
+            "metadata,dep-info=deps/demo.d",
+        ]),
+        [
+            PathBuf::from("out").join("libdemo-1.rmeta"),
+            PathBuf::from("deps/demo.d"),
+        ]
+    );
+    assert_eq!(
+        paths(&["--crate-name", "demo", "-o", "bin/demo"]),
+        [PathBuf::from("bin/demo")]
+    );
+}

@@ -2532,6 +2532,11 @@ fn run_transparent_rustc(
     // Most probes carry no --crate-name; the target-info queries carry the
     // placeholder name `___` alongside `--print`, and compile nothing.
     let is_query = is_compiler_query(described);
+    if !is_query {
+        // An earlier restore may have left read-only links where this
+        // compiler is about to write.
+        crate::rustc::clear_linked_outputs_before_bypass(described);
+    }
     let (incremental_flag, incremental_state) = bypassed
         .and_then(|bypass| crate::rustc::bypassed_library_incremental(&rustc, described, bypass))
         .map_or((None, None), |(flag, state)| (Some(flag), state));

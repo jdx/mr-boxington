@@ -157,6 +157,30 @@ without_carried_state() {
   assert_success
 }
 
+@test "a bypassed link replaces the test binary an earlier build restored" {
+  [[ "$(uname -s)" == Linux ]] || skip "a Linux linker override"
+  local first="$BATS_TEST_TMPDIR/first" second="$BATS_TEST_TMPDIR/second" target
+  for target in "$first" "$second"; do
+    run env CARGO_TARGET_DIR="$target" \
+      "$MBX_BIN" test --no-run --offline --manifest-path "$PROJECT/Cargo.toml"
+    assert_success
+  done
+  # A linker mbx cannot identify, so the link is compiled outside the cache.
+  local linker="$BATS_TEST_TMPDIR/linker.sh" host variable
+  printf '#!/bin/sh\nexec cc "$@"\n' >"$linker"
+  chmod +x "$linker"
+  host=$(rustc -vV | sed -n 's/^host: //p')
+  variable="CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<<"$host")_LINKER"
+
+  local report="$BATS_TEST_TMPDIR/bypassed.json"
+  run env CARGO_TARGET_DIR="$second" "$variable=$linker" MBX_STATS_REPORT="$report" \
+    "$MBX_BIN" test --offline --manifest-path "$PROJECT/Cargo.toml"
+  assert_success
+  assert_output --partial "1 passed"
+  run grep -E '"unportable-native-link"' "$report"
+  assert_success
+}
+
 @test "a linked test binary is cached without being asked for" {
   local first_target="$BATS_TEST_TMPDIR/default-first"
   local second_target="$BATS_TEST_TMPDIR/default-second"

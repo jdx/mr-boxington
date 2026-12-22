@@ -5813,6 +5813,105 @@ fn replay_unforwarded(output: &Output) -> Result<()> {
     replay_bytes(&output.stdout, &stderr)
 }
 
+/// Unlink what an earlier restore linked where a compilation about to run
+/// outside the cache will write, as [`crate::materialize::clear_linked_outputs`]
+/// does for a cached one.
+///
+/// A bypass may be for arguments the parser does not model, so the paths are
+/// read off the command line here rather than asked of [`RustcInvocation`].
+/// `described` is the command line with any `@argfile` expanded.
+pub(crate) fn clear_linked_outputs_before_bypass(described: &[OsString]) {
+    let outputs = bypassed_output_paths(described);
+    crate::materialize::clear_linked_outputs(outputs.iter().map(PathBuf::as_path));
+}
+
+/// The files a restore may have linked that rustc writes for `arguments`.
+/// Some need not exist: a crate type this does not look at only adds names.
+fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
+    let mut out_dir = None;
+    let mut explicit = None;
+    let mut crate_name = None;
+    let mut extra_filename = String::new();
+    let mut emits = Vec::new();
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let Some(argument) = argument.to_str() else {
+            continue;
+        };
+        let (flag, attached) = match argument.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+            _ => (argument, None),
+        };
+        let mut value = || {
+            attached
+                .map(OsString::from)
+                .or_else(|| arguments.next().cloned())
+        };
+        match flag {
+            "--out-dir" => out_dir = value().map(PathBuf::from),
+            "-o" => explicit = value().map(PathBuf::from),
+            "--crate-name" => crate_name = value().and_then(|name| name.into_string().ok()),
+            "--emit" => {
+                let kinds = value().and_then(|kinds| kinds.into_string().ok());
+                emits.extend(kinds.iter().flat_map(|kinds| kinds.split(',')).map(|emit| {
+                    match emit.split_once('=') {
+                        Some((kind, path)) => (kind.to_owned(), Some(PathBuf::from(path))),
+                        None => (emit.to_owned(), None),
+                    }
+                }));
+            }
+            _ => {
+                let codegen = match argument {
+                    "-C" | "--codegen" => arguments.next().and_then(|value| value.to_str()),
+                    _ => argument
+                        .strip_prefix("--codegen=")
+                        .or_else(|| argument.strip_prefix("-C")),
+                };
+                if let Some(value) =
+                    codegen.and_then(|codegen| codegen.strip_prefix("extra-filename="))
+                {
+                    extra_filename = value.to_owned();
+                }
+            }
+        }
+    }
+    if emits.is_empty() {
+        emits.push(("link".to_owned(), None));
+    }
+    let stem = crate_name.map(|name| format!("{name}{extra_filename}"));
+    let directory = out_dir.unwrap_or_default();
+    let mut paths = Vec::new();
+    paths.extend(explicit.clone());
+    for (kind, path) in emits {
+        if let Some(path) = path {
+            paths.push(path);
+            continue;
+        }
+        // `-o` names the files of every emit without a path of its own.
+        let Some(stem) = stem.as_deref().filter(|_| explicit.is_none()) else {
+            continue;
+        };
+        let names = match kind.as_str() {
+            "dep-info" => vec![format!("{stem}.d")],
+            "metadata" => vec![format!("lib{stem}.rmeta")],
+            // A library, a proc macro, or a program Cargo runs itself.
+            "link" => vec![
+                format!("lib{stem}.rlib"),
+                format!(
+                    "{}{stem}{}",
+                    std::env::consts::DLL_PREFIX,
+                    std::env::consts::DLL_SUFFIX
+                ),
+                format!("{stem}{}", std::env::consts::EXE_SUFFIX),
+                format!("{stem}.wasm"),
+            ],
+            _ => continue,
+        };
+        paths.extend(names.into_iter().map(|name| directory.join(name)));
+    }
+    paths
+}
+
 /// Whether the store and a restore may share `path` with the target directory
 /// by hard link, which leaves it read-only.
 ///
