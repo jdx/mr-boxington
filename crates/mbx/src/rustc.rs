@@ -198,17 +198,9 @@ struct Compilation<'a> {
     /// (incremental identity, predictions, flights) avoid re-normalizing every
     /// `--extern` and required input path from scratch.
     invocation_digest: std::cell::OnceCell<CacheDigest>,
-    /// What the last lookup that missed was keyed by, for a workspace crate's
+    /// The action key of the last lookup that missed, for a workspace crate's
     /// flight; see [`join_flight`].
-    missed: std::cell::RefCell<Option<MissedLookup>>,
-}
-
-/// An action key the cache had no result for.
-#[derive(Clone)]
-struct MissedLookup {
-    action: CacheDigest,
-    /// How long the compilation that left the prediction behind this key took.
-    compiler_duration: Option<std::time::Duration>,
+    missed: std::cell::RefCell<Option<CacheDigest>>,
 }
 
 impl Compilation<'_> {
@@ -577,10 +569,9 @@ fn compile_cached(
                 }
             }
             Ok(None) => {
-                compilation.missed.replace(Some(MissedLookup {
-                    action: candidates.publishable().digest.clone(),
-                    compiler_duration: None,
-                }));
+                compilation
+                    .missed
+                    .replace(Some(candidates.publishable().digest.clone()));
                 // The fast plan already measured this unit for this compile.
                 if !learned.backstop_rejected && hot_after_lookup.is_none() {
                     learned = plan_learned_reuse(&compilation, &discovered, &[], learned_enabled);
@@ -3735,12 +3726,9 @@ fn restore_prediction_payload(
             Ok(Some(cached))
         }
         None => {
-            compilation.missed.replace(Some(MissedLookup {
-                action: candidates.publishable().digest.clone(),
-                compiler_duration: (input_prediction.compiler_duration_ns > 0).then(|| {
-                    std::time::Duration::from_nanos(input_prediction.compiler_duration_ns)
-                }),
-            }));
+            compilation
+                .missed
+                .replace(Some(candidates.publishable().digest.clone()));
             // A plan an earlier lookup already made carries this checkout's
             // churn record; replacing it would only repeat the work.
             if learned.record.is_none() {
@@ -4306,6 +4294,24 @@ fn record_prediction(
     }
 }
 
+/// How long the compilation behind this invocation's prediction took.
+fn predicted_compiler_duration(invocation: &CacheDigest) -> Option<std::time::Duration> {
+    let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
+        task: prediction_task(invocation),
+        invocation: invocation.clone(),
+    }])
+    .ok()?;
+    let Some(AgentResponse::ActionPrediction {
+        prediction: Some(prediction),
+    }) = responses.into_iter().next()
+    else {
+        return None;
+    };
+    let payload: RustcInputPrediction = serde_json::from_str(&prediction.payload).ok()?;
+    (payload.compiler_duration_ns > 0)
+        .then(|| std::time::Duration::from_nanos(payload.compiler_duration_ns))
+}
+
 /// The machine-wide flight this compilation occupies, and the invocation
 /// digest its prediction is recorded under.
 struct InvocationFlight {
@@ -4332,10 +4338,12 @@ fn join_flight(compilation: &Compilation<'_>) -> Option<InvocationFlight> {
     let workspace = session::workspace::compiling_member();
     let flight = if workspace {
         let missed = compilation.missed.borrow().clone()?;
+        // A lookup keyed from dep-info read no prediction, so fetch the
+        // duration here: it sets how long a waiter waits for a new key.
         crate::scheduler::workspace_flight(
-            &missed.action.hash,
+            &missed.hash,
             crate_name,
-            missed.compiler_duration,
+            predicted_compiler_duration(&invocation),
         )?
     } else {
         crate::scheduler::flight("rustc", &invocation.hash, crate_name)?
