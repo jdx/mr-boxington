@@ -11927,6 +11927,20 @@ fn a_dependent_is_not_restored_beside_a_proc_macro_with_another_crate_hash() {
     // The store is evicted, but the first checkout keeps the macro it built.
     std::fs::rename(&store, directory.path().join("evicted")).unwrap();
     build(&two, &["-p", "other"]);
+    // Without a record the dependents are keyed by bytes, which would avoid the
+    // bad restore without reading the metadata of a real library.
+    let record = |project: &Path| -> serde_json::Value {
+        let records = find_files(&project.join("target"), |path| {
+            file_name_is(path, |name| name.ends_with(".mbx-action"))
+                && path.to_string_lossy().contains("macros")
+        });
+        assert_eq!(records.len(), 1, "{records:?}");
+        serde_json::from_slice(&std::fs::read(&records[0]).unwrap()).unwrap()
+    };
+    let (first, second) = (record(&one), record(&two));
+    assert_eq!(first["action"], second["action"]);
+    assert!(first["metadata"].is_object() || first["metadata"].is_string());
+    assert_ne!(first["metadata"], second["metadata"]);
     build(&one, &["-p", "user"]);
     build(&two, &["--tests"]);
 }
