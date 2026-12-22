@@ -771,8 +771,8 @@ pub(crate) fn clear_linked_outputs<'a>(paths: impl IntoIterator<Item = &'a Path>
 ///
 /// Each profile is changed under Cargo's locks for it. Without them a copy
 /// taken from an old output could be renamed over the one a concurrent build
-/// has just written. Only a profile in `wanted`, relative to `directory` and
-/// written by this command, is waited for. Another may be held by a Cargo that
+/// has just written. Only a profile this command may build, going by the
+/// `wanted` profiles relative to `directory`, is waited for. Another may be held by a Cargo that
 /// is waiting on this very command, as when a build script starts it, so it is
 /// changed only if it is free.
 ///
@@ -792,7 +792,7 @@ fn unshare_below(root: &Path, directory: &Path, wanted: &[PathBuf]) {
     }
     let wait = directory
         .strip_prefix(root)
-        .is_ok_and(|relative| wanted.iter().any(|wanted| wanted == relative));
+        .is_ok_and(|relative| builds(root, relative, wanted));
     let (outputs, nested) = readonly_outputs(directory);
     // A target directory nested in this one has locks of its own.
     for nested in nested {
@@ -817,6 +817,28 @@ fn unshare_below(root: &Path, directory: &Path, wanted: &[PathBuf]) {
             log::debug!("could not unshare {}: {error:#}", path.display());
         }
     }
+}
+
+/// Whether a command building the `wanted` profiles may build `profile`,
+/// relative to the target directory `root`. The first of `wanted` is the host's,
+/// and Cargo may build the same profile for any target its configuration names,
+/// so each directory laid out that way counts rather than the configuration
+/// being read again here. One Cargo recorded its compiler in is a target
+/// directory of its own, whose build may be the one running this command.
+fn builds(root: &Path, profile: &Path, wanted: &[PathBuf]) -> bool {
+    if wanted.iter().any(|wanted| wanted == profile) {
+        return true;
+    }
+    let mut components = profile.components();
+    let (Some(triple), Some(name), None) =
+        (components.next(), components.next(), components.next())
+    else {
+        return false;
+    };
+    wanted
+        .first()
+        .is_some_and(|host| host == Path::new(name.as_os_str()))
+        && !root.join(triple).join(".rustc_info.json").exists()
 }
 
 fn subdirectories(directory: &Path) -> Vec<PathBuf> {
@@ -2149,6 +2171,23 @@ mod materialization_tests {
         unshare_readonly_outputs(root.path(), &[PathBuf::from("debug")]);
 
         assert!(!owner_can_write(&std::fs::metadata(&output).unwrap()));
+    }
+
+    #[test]
+    fn a_fix_command_builds_its_profile_for_any_target() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join(".rustc_info.json"), "{}").unwrap();
+        let wanted = [PathBuf::from("debug")];
+        let builds = |profile: &str| builds(root.path(), Path::new(profile), &wanted);
+
+        assert!(builds("debug"));
+        assert!(builds("wasm32-unknown-unknown/debug"));
+        assert!(!builds("release"));
+        assert!(!builds("wasm32-unknown-unknown/release"));
+        assert!(!builds("nested/debug"));
+        assert!(!builds("debug/intermediate/debug"));
     }
 
     #[cfg(unix)]

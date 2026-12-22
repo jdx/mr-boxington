@@ -594,7 +594,7 @@ pub(crate) fn cargo_targets(arguments: &[String]) -> Vec<String> {
 }
 
 /// Match Cargo's target spelling before using it as a rustc routing key.
-pub(crate) fn normalize_cargo_target(target: &str, cargo_arguments: &[String]) -> Result<String> {
+fn normalize_cargo_target(target: &str, cargo_arguments: &[String]) -> Result<String> {
     // Cargo substitutes this directive before trimming ordinary target names.
     if target == "host-tuple" {
         let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
