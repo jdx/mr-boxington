@@ -248,10 +248,16 @@ fn copy_cache_tag(source: &Path, destination: &Path) -> std::io::Result<()> {
     let created = !destination.exists();
     std::fs::create_dir_all(destination)?;
     // Renamed into place, so an interrupted copy leaves no partial tag.
-    let staging = destination.join(format!(
-        "CACHEDIR.TAG{STAGING_SUFFIX}{}",
-        std::process::id()
-    ));
+    // An interrupted copy leaves its staging file, which no other cleanup reaches.
+    let prefix = format!(".CACHEDIR.TAG{STAGING_SUFFIX}");
+    if let Ok(listing) = std::fs::read_dir(destination) {
+        for entry in listing.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let staging = destination.join(format!("{prefix}{}", std::process::id()));
     let copied = std::fs::copy(tag, &staging).and_then(|_| std::fs::rename(&staging, copy));
     if copied.is_err() {
         let _ = std::fs::remove_file(&staging);

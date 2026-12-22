@@ -796,6 +796,12 @@ fn a_target_triple_directory_cargo_tagged_is_seeded() {
     // A seed interrupted before it tagged the directory left this behind.
     std::fs::create_dir_all(to.path().join("x86_64-unknown-linux-gnu/debug")).unwrap();
 
+    let abandoned = to
+        .path()
+        .join("x86_64-unknown-linux-gnu")
+        .join(format!(".CACHEDIR.TAG{STAGING_SUFFIX}1"));
+    std::fs::write(&abandoned, "").unwrap();
+
     let outcome = seed(
         to.path(),
         &[PathBuf::from("debug")],
@@ -814,6 +820,7 @@ fn a_target_triple_directory_cargo_tagged_is_seeded() {
             .join("x86_64-unknown-linux-gnu/CACHEDIR.TAG")
             .is_file()
     );
+    assert!(!abandoned.exists());
 }
 
 #[cfg(unix)]
