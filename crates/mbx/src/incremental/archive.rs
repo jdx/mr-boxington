@@ -176,7 +176,13 @@ impl Manifest {
             workspace_root: workspace_root.to_path_buf(),
             cwd_remapped,
             mbx_version: env!("CARGO_PKG_VERSION").into(),
-            state_generation: STATE_GENERATION.into(),
+            // An mbx too old to know `cwd_remapped` reads this as state of another
+            // generation and leaves it alone.
+            state_generation: if cwd_remapped {
+                format!("{STATE_GENERATION}{CWD_REMAP_SUFFIX}")
+            } else {
+                STATE_GENERATION.into()
+            },
             state_epoch: COPY_STATE_EPOCH,
             action_schema: mbx_cache_rustc::ACTION_SCHEMA_VERSION,
             rustc_adapter: mbx_cache_rustc::ADAPTER_VERSION,
@@ -215,6 +221,10 @@ impl Manifest {
             && self.rustc_adapter == current.rustc_adapter
     }
 }
+
+/// Appended to the state generation, in action keys and in manifests, for
+/// state compiled with its working directory remapped.
+pub(crate) const CWD_REMAP_SUFFIX: &str = "+cwd-remap";
 
 /// Whether described state is any use to a build of this mbx at a checkout.
 #[derive(Debug, PartialEq, Eq)]

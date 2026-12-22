@@ -837,9 +837,10 @@ fn rustc_remaps_carried_state() -> bool {
         .find_map(|line| line.strip_prefix("release: "))
         .unwrap();
     let mut numbers = release.split(['.', '-']);
+    let prerelease = release.ends_with("-nightly") || release.ends_with("-dev");
     let major: u32 = numbers.next().unwrap().parse().unwrap();
     let minor: u32 = numbers.next().unwrap().parse().unwrap();
-    (major, minor) >= (1, 100)
+    (major, minor) > (1, 100) || ((major, minor) == (1, 100) && !prerelease)
 }
 
 #[test]
@@ -923,6 +924,13 @@ fn shared_incremental_any_path_hides_its_bootstrap_variable() {
     std::fs::write(
         project.path().join("above/src/main.rs"),
         "fn main() { println!(\"{:?}\", option_env!(\"RUSTC_BOOTSTRAP\")); }\n",
+    )
+    .unwrap();
+    // A crate that does not compile while the variable is set.
+    std::fs::write(
+        project.path().join("base/src/lib.rs"),
+        "const _: () = assert!(option_env!(\"RUSTC_BOOTSTRAP\").is_none());\n\
+         pub fn value() -> u32 { 0 }\n",
     )
     .unwrap();
     build_with(

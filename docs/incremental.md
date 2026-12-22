@@ -409,6 +409,9 @@ store or [remote cache](/remote-cache) as the build that stored it.
 - **Results have keys of their own.** Turning the setting on or off compiles
   the crates that carry state once, and builds with and without it do not
   restore each other's results for them.
+- **Give jobs that share a cache the same setting.** mbx remembers one previous
+  result for each crate, so a build of the other kind can replace it, and the
+  next edit then compiles that crate without carried state.
 
 State restored at another path is still subject to the other limits above: it
 helps as far as rustc would have reused it in the directory it came from.

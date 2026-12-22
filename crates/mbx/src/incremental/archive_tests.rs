@@ -351,6 +351,10 @@ fn remapped_state_fits_any_checkout_and_only_a_remapping_build() {
     assert_eq!(fit(&source.workspace, false), Fit::OtherRemap);
     assert_eq!(fit(&target.workspace, false), Fit::OtherRemap);
 
+    // What an mbx that knows nothing of the remap compares.
+    let generation = |remapped| Manifest::current(&source.workspace, remapped).state_generation;
+    assert_ne!(generation(true), generation(false));
+
     let record = describe(&source.workspace, false, None).unwrap();
     let fit = check_description(&record, &target.workspace, true)
         .unwrap()

@@ -493,7 +493,9 @@ fn compile_cached(
     .flatten();
     if publish_eager || workspace_baseline {
         compilation.incremental_state = Some(if cwd_remap.is_some() {
-            format!("{}{CWD_REMAP_KEY}", incremental::STATE_GENERATION)
+            // Its debug info differs from a result compiled without the flag.
+            let suffix = incremental::archive::CWD_REMAP_SUFFIX;
+            format!("{}{suffix}", incremental::STATE_GENERATION)
         } else {
             incremental::STATE_GENERATION.into()
         });
@@ -886,11 +888,11 @@ fn compile_cached(
     // it is about to perform, not to the overlap this snapshot detects.
     let required_inputs = invocation.required_inputs_in(&working_dir);
     let source = working_dir.join(invocation.source());
-    let input_snapshots = crate::util::snapshot_compiler_inputs(
+    let mut input_snapshots = crate::util::snapshot_compiler_inputs(
         required_inputs.iter().map(PathBuf::as_path),
         Some(&source),
     );
-    let compilation_started = SystemTime::now();
+    let mut compilation_started = SystemTime::now();
     let compiler_timer = Instant::now();
     let mut command = compiler_command(rustc, wrapper_argument);
     command.args(&arguments).current_dir(&working_dir);
@@ -937,6 +939,9 @@ fn compile_cached(
     // A crate can read the bootstrap variable and then has to compile again
     // without it, so Cargo must not give dependents this attempt's metadata.
     let bootstrapped = cwd_remap.is_some_and(|remap| remap.bootstrap);
+    // Whether Cargo has heard nothing of the output being held back, so that
+    // releasing it includes the artifact notifications.
+    let mut unsent = false;
     // An earlier hit may have linked these very paths to the store's objects,
     // which are read-only so that nothing rewrites them in place. rustc would
     // refuse them rather than overwrite them.
@@ -1024,8 +1029,11 @@ fn compile_cached(
             // nothing is forwarded live, and everything but the announcements
             // is released below like a deferred run's.
             let live = forwarded && !announced && !bootstrapped;
-            if announced || (forwarded && bootstrapped) {
+            if announced {
                 deferred = true;
+            } else if forwarded && bootstrapped {
+                deferred = true;
+                unsent = true;
             }
             let output = crate::phase_timing::measure("compiler", || {
                 run_compiler_with(
@@ -1037,12 +1045,24 @@ fn compile_cached(
                 )
             })
             .wrap_err("failed to execute rustc")?;
-            if bootstrapped && reads_bootstrap(&working_dir.join(&outputs.dep_info)) {
+            // A crate that fails only while the variable is set may stop
+            // before rustc writes its dep-info; its diagnostic names it.
+            if bootstrapped
+                && (reads_bootstrap(&working_dir.join(&outputs.dep_info))
+                    || (!output.status.success() && names_bootstrap(&output.stderr)))
+            {
                 session::report_shim_debug(&format!(
                     "{} reads RUSTC_BOOTSTRAP; compiling it again without the remap",
                     invocation.crate_name()
                 ));
                 cwd_remapped = false;
+                // The first attempt's snapshot would blame this one for an
+                // edit made while that attempt ran.
+                input_snapshots = crate::util::snapshot_compiler_inputs(
+                    required_inputs.iter().map(PathBuf::as_path),
+                    Some(&source),
+                );
+                compilation_started = SystemTime::now();
                 let mut command = compiler_command(rustc, wrapper_argument);
                 command.args(&arguments).current_dir(&working_dir);
                 if let Some(flag) = &incremental_flag {
@@ -1056,6 +1076,7 @@ fn compile_cached(
                 })
                 .wrap_err("failed to execute rustc")?;
                 deferred = forwarded;
+                unsent = forwarded && !announced;
                 (output, None)
             } else {
                 (output, None)
@@ -1077,7 +1098,7 @@ fn compile_cached(
     if deferred && retry_out_dir.is_none() {
         // No retry: release the diagnostics held back, so that from here on
         // the output counts as forwarded like any other.
-        let _ = replay_unforwarded(&output);
+        let _ = release_held(&output, unsent);
     }
     if let Some(original) = retry_out_dir {
         // The first attempt's snapshot would blame the retry for an edit made
@@ -1164,7 +1185,7 @@ fn compile_cached(
             return Ok(ExitCode::FAILURE);
         }
         if deferred && std::ptr::eq(final_output, &output) {
-            replay_unforwarded(final_output)?;
+            release_held(final_output, unsent)?;
         } else {
             replay_output(final_output)?;
         }
@@ -2609,11 +2630,6 @@ fn release_builds_sessions_from_scratch(rustc_version: &str) -> bool {
     }
 }
 
-/// Appended to the state generation in the key of a result compiled with its
-/// working directory remapped: its debug info differs from one compiled
-/// without the flag.
-const CWD_REMAP_KEY: &str = "+cwd-remap";
-
 /// How `shared_incremental_any_path` compiles a unit that carries state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CwdRemap {
@@ -2686,6 +2702,13 @@ fn reads_bootstrap(dep_info: &Path) -> bool {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
         })
     })
+}
+
+/// Whether a compiler's diagnostics mention `RUSTC_BOOTSTRAP`.
+fn names_bootstrap(stderr: &[u8]) -> bool {
+    stderr
+        .windows(b"RUSTC_BOOTSTRAP".len())
+        .any(|window| window == b"RUSTC_BOOTSTRAP")
 }
 
 /// Whether a `-C` switch's value leaves it off, as rustc reads a boolean.
@@ -5913,6 +5936,16 @@ fn add_mapping(
 
 fn replay_output(output: &Output) -> Result<()> {
     replay_bytes(&output.stdout, &output.stderr)
+}
+
+/// Release output that was held back: all of it if `unsent`, and otherwise
+/// without the artifact notifications, which Cargo has already had.
+fn release_held(output: &Output, unsent: bool) -> Result<()> {
+    if unsent {
+        replay_output(output)
+    } else {
+        replay_unforwarded(output)
+    }
 }
 
 /// A line of the JSON message stream that tells Cargo a crate's metadata or
