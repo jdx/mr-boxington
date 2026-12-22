@@ -305,8 +305,7 @@ this machine's recent links. Each test binary has its own crate name, so this
 window helps a cold `cargo test --no-run` whose links have no per-crate history.
 A compilation the Linux OOM killer stops is recorded heavier than it measured,
 so its retry runs with more room. These are scheduling estimates, not operating
-system memory limits. Compiler memory use is measured only on Unix; Windows
-keeps the unmeasured guesses.
+system memory limits.
 
 The pool size, memory budget, and priority are settings; see
 [machine-wide compile scheduling](/scheduling#machine-wide-compile-scheduling).

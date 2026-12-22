@@ -79,6 +79,8 @@ mod elastic;
 #[cfg(test)]
 mod filetime_compat;
 mod incremental;
+#[cfg(windows)]
+mod job_usage;
 mod linker;
 mod managed_linker;
 mod materialize;

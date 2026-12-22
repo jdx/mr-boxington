@@ -68,8 +68,7 @@ by one core per lower one, so a cold compile's width survives the light
 incremental ones between them. Only the compiler's own run is measured, not a
 build server's attempt before it or the wait for a permit. Compiles shorter
 than two seconds, failed ones, ones a [build server](/build-servers) ran, and
-ones nested inside another compiler's permit are not measured, and Windows,
-which does not report the CPU time of finished child processes, measures none.
+ones nested inside another compiler's permit are not measured.
 Without a memory budget, CPU learning is off: other compiles stay at one core,
 while native links keep their two-core floor. Memory charges use predicted
 bytes from past measurements. A compile predicted to use 24 GiB on one core therefore
@@ -86,11 +85,16 @@ shared pool and each build's own CPUs. Ordinary single-threaded
 compiles start at one such share, native links at two, and unmeasured nextest
 tests at two. Higher thread counts retain at least their old memory guess.
 Measurements refine later admissions and use raw predicted bytes, without
-rounding to CPU shares. mbx measures compiler memory on Unix only, so on
-Windows, compilations keep the starting guesses. Set
-`scheduler.memory = "none"` for CPU-only scheduling.
+rounding to CPU shares. Set `scheduler.memory = "none"` for CPU-only scheduling.
 Cargo's `-j` or `CARGO_BUILD_JOBS` adds a CPU ceiling for one build; it does
 not impose another memory ceiling.
+
+On Windows, mbx adds each compiler and test binary it runs to a job object and
+reads the peak and the CPU time from that, which covers the linker and anything
+else they start. The peak is committed memory rather than the resident memory
+Unix reports, so it is usually a little higher for the same work. Windows has no
+out-of-memory killer, so a compiler that fails to allocate is recorded at what
+it reached, without the doubling a killed one gets on Unix.
 
 For compiles, mbx keeps separate histories for each set of emitted outputs,
 crate types, explicit targets, test compilation, optimization, LTO, codegen
@@ -446,9 +450,6 @@ For Cargo test, only complete suite runs are measured; a run narrowed by a
 test name, `--skip`, or `--ignored` is not. A run under a second is too short
 to average, so the binary is recorded as one core. A recorded core count only goes up,
 because a suite measured on a busy machine gets fewer cores than it would use.
-mbx measures CPU and memory on Unix only. On Windows, a Cargo test binary asks
-for its stated thread count or half the pool; an unmeasured nextest test asks
-for one core and, when memory scheduling is on, two default memory shares.
 
 On Linux, a running test gives back cores it is not using. Every second, mbx
 measures the CPU time of the test binary and every process it starts. It
