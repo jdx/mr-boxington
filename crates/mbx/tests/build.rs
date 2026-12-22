@@ -11263,6 +11263,131 @@ fn workspace_compilation_skips_flight(as_dependency: bool) {
     assert!(warm["hits"].as_u64().unwrap() > 0, "{warm}\n{stderr}");
 }
 
+/// Two checkouts of one workspace wait for each other only when the workspace
+/// crate's inputs match and it compiles without incremental state.
+#[cfg(unix)]
+#[test]
+fn workspace_flights_are_shared_only_by_identical_stateless_compiles() {
+    use std::time::{Duration, Instant};
+
+    struct ReleaseCompiler(PathBuf);
+    impl Drop for ReleaseCompiler {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "");
+        }
+    }
+
+    // (learned incremental, the second checkout's edit, whether it waits)
+    let edit = "pub fn changed() -> u32 { 42 }\n";
+    let other = "pub fn changed() -> u32 { 43 }\n";
+    for (learned, second_edit, waits) in
+        [("0", edit, true), ("0", other, false), ("1", edit, false)]
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("store");
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        write_project(&first);
+        write_project(&second);
+        let wrapper = directory.path().join("gated-rustc");
+        std::fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+case " $* " in
+  *" --crate-name fixture "*)
+    : > "$TEST_GATE.entered"
+    while [ ! -e "$TEST_GATE.release" ]; do sleep 0.02; done
+    ;;
+esac
+exec "$TEST_REAL_RUSTC" "$@"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let real_rustc = which::which("rustc").unwrap();
+        let gate = |name: &str| directory.path().join(name);
+        let settings = |gate: &Path| {
+            [
+                ("MBX_LOG", "debug".to_string()),
+                ("MBX_TARGET_VIEWS", "0".to_string()),
+                ("MBX_SHARE_WORKSPACE_ROOT", "1".to_string()),
+                ("MBX_LEARNED_INCREMENTAL", learned.to_string()),
+                ("CARGO_INCREMENTAL", "0".to_string()),
+                ("RUSTC", wrapper.display().to_string()),
+                ("TEST_REAL_RUSTC", real_rustc.display().to_string()),
+                ("TEST_GATE", gate.display().to_string()),
+            ]
+        };
+        let command = |project: &Path, name: &str| {
+            let settings = settings(&gate(name));
+            let settings = settings
+                .each_ref()
+                .map(|(key, value)| (*key, value.as_str()));
+            let mut command = isolated_cargo_command(
+                mbx_command(),
+                project,
+                &store,
+                &gate(&format!("{name}.json")),
+                &["build", "--offline"],
+                &settings,
+            );
+            command
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(gate(&format!("{name}.stderr"))).unwrap());
+            command
+        };
+        let log = |name: &str| std::fs::read_to_string(gate(&format!("{name}.stderr"))).unwrap();
+        let open_gate = |name: &str| std::fs::write(gate(&format!("{name}.release")), "").unwrap();
+        let wait_for = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // The seed leaves the prediction both checkouts key their compile by.
+        open_gate("seed");
+        assert!(command(&first, "seed").status().unwrap().success());
+        std::fs::write(first.join("src/lib.rs"), edit).unwrap();
+        std::fs::write(second.join("src/lib.rs"), second_edit).unwrap();
+
+        let leader = BuildChildGuard::spawn_group(&mut command(&first, "leader")).unwrap();
+        let _release_leader = ReleaseCompiler(gate("leader.release"));
+        wait_for("the first compiler", &mut || {
+            gate("leader.entered").exists()
+        });
+        let mut follower = BuildChildGuard::spawn_group(&mut command(&second, "follower")).unwrap();
+        let _release_follower = ReleaseCompiler(gate("follower.release"));
+        if waits {
+            wait_for("the second build to join the flight", &mut || {
+                log("follower").contains("waiting for flight rustc-action-")
+            });
+            open_gate("leader");
+        } else {
+            // It reaches its own compiler while the first is still in its.
+            wait_for("the second compiler", &mut || {
+                gate("follower.entered").exists()
+            });
+        }
+        open_gate("follower");
+        wait_for("the second build", &mut || {
+            follower.try_wait().unwrap().is_some()
+        });
+        open_gate("leader");
+        for (child, name) in [(leader, "leader"), (follower, "follower")] {
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{}", log(name));
+        }
+        assert_eq!(
+            !gate("follower.entered").exists(),
+            waits,
+            "learned={learned}: {}",
+            log("follower")
+        );
+    }
+}
+
 /// A dependency waiter with different inputs must not serialize the builds behind it.
 /// With no new publication it must retain occupancy, so the next build can
 /// reuse its own result. Compiler and flight barriers make both cases exact.

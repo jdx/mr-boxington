@@ -198,6 +198,9 @@ struct Compilation<'a> {
     /// (incremental identity, predictions, flights) avoid re-normalizing every
     /// `--extern` and required input path from scratch.
     invocation_digest: std::cell::OnceCell<CacheDigest>,
+    /// The action key of the last lookup that missed, for a workspace crate's
+    /// flight; see [`join_flight`].
+    missed: std::cell::RefCell<Option<CacheDigest>>,
 }
 
 impl Compilation<'_> {
@@ -420,6 +423,7 @@ fn compile_cached(
         linker: linker_for(&invocation, rustc)?,
         incremental_state: None,
         invocation_digest: std::cell::OnceCell::new(),
+        missed: Default::default(),
     };
     // Verification may select a consumer of an unsampled private artifact,
     // and Cargo may also retain such an artifact from an earlier build. The
@@ -565,6 +569,9 @@ fn compile_cached(
                 }
             }
             Ok(None) => {
+                compilation
+                    .missed
+                    .replace(Some(candidates.publishable().digest.clone()));
                 // The fast plan already measured this unit for this compile.
                 if !learned.backstop_rejected && hot_after_lookup.is_none() {
                     learned = plan_learned_reuse(&compilation, &discovered, &[], learned_enabled);
@@ -687,8 +694,16 @@ fn compile_cached(
             ChangedEnvironment::Edit,
         );
     }
+    // A workspace crate that now compiles with private state publishes nothing
+    // another checkout could restore, so it must not keep one waiting.
+    if learned.engaged() && flight.as_ref().is_some_and(|flight| flight.workspace) {
+        flight = None;
+    }
     let mut remote_claim = None;
     if let Some(flight) = &flight
+        // A fleet promise is claimed by invocation, before any input is
+        // hashed, so edited checkouts would wait on each other's edits.
+        && !flight.workspace
         // Incremental artifacts are deliberately never published, so they
         // must not acquire a fleet lease whose promise they cannot fulfill.
         && !learned.engaged()
@@ -2107,6 +2122,7 @@ fn compile_execution_only_build_script(
                     linker: linker_for(invocation, rustc)?,
                     incremental_state: None,
                     invocation_digest: std::cell::OnceCell::new(),
+                    missed: Default::default(),
                 };
                 Ok(
                     action_from_current_dep_info(&compilation, &outputs.dep_info)?
@@ -3710,6 +3726,9 @@ fn restore_prediction_payload(
             Ok(Some(cached))
         }
         None => {
+            compilation
+                .missed
+                .replace(Some(candidates.publishable().digest.clone()));
             // A plan an earlier lookup already made carries this checkout's
             // churn record; replacing it would only repeat the work.
             if learned.record.is_none() {
@@ -4275,30 +4294,65 @@ fn record_prediction(
     }
 }
 
+/// How long the compilation behind this invocation's prediction took.
+fn predicted_compiler_duration(invocation: &CacheDigest) -> Option<std::time::Duration> {
+    let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
+        task: prediction_task(invocation),
+        invocation: invocation.clone(),
+    }])
+    .ok()?;
+    let Some(AgentResponse::ActionPrediction {
+        prediction: Some(prediction),
+    }) = responses.into_iter().next()
+    else {
+        return None;
+    };
+    let payload: RustcInputPrediction = serde_json::from_str(&prediction.payload).ok()?;
+    (payload.compiler_duration_ns > 0)
+        .then(|| std::time::Duration::from_nanos(payload.compiler_duration_ns))
+}
+
 /// The machine-wide flight this compilation occupies, and the invocation
-/// digest that keys it.
+/// digest its prediction is recorded under.
 struct InvocationFlight {
     flight: crate::scheduler::Flight,
     invocation: CacheDigest,
+    /// Whether this is a workspace crate's flight, keyed by action.
+    workspace: bool,
 }
 
-/// Join the flight for a dependency outside the workspace, when one can be keyed.
+/// Join the flight for this compilation, when one can be keyed.
 ///
-/// Workspace crates still use cache lookups and scheduler admission, but edits
-/// in different worktrees must not wait behind the same invocation arguments.
-/// `None` also covers an invocation whose digest cannot be built or a machine
-/// with scheduling off.
+/// A dependency outside the workspace is keyed by its invocation. Edited
+/// checkouts pass a workspace crate the same arguments, so its flight is keyed
+/// by the action key the lookup missed: builds wait only for one whose
+/// predicted inputs match theirs. A crate that compiles with incremental state
+/// joins no flight, since a restored result carries none.
+///
+/// `None` also covers a workspace crate with nothing to predict its inputs
+/// from, an invocation whose digest cannot be built, and a machine with
+/// scheduling off.
 fn join_flight(compilation: &Compilation<'_>) -> Option<InvocationFlight> {
-    if session::workspace::compiling_member() {
-        return None;
-    }
     let invocation = compilation.invocation_digest().ok()?;
-    let flight = crate::scheduler::flight(
-        "rustc",
-        &invocation.hash,
-        compilation.invocation.crate_name(),
-    )?;
-    Some(InvocationFlight { flight, invocation })
+    let crate_name = compilation.invocation.crate_name();
+    let workspace = session::workspace::compiling_member();
+    let flight = if workspace {
+        let missed = compilation.missed.borrow().clone()?;
+        // A lookup keyed from dep-info read no prediction, so fetch the
+        // duration here: it sets how long a waiter waits for a new key.
+        crate::scheduler::workspace_flight(
+            &missed.hash,
+            crate_name,
+            predicted_compiler_duration(&invocation),
+        )?
+    } else {
+        crate::scheduler::flight("rustc", &invocation.hash, crate_name)?
+    };
+    Some(InvocationFlight {
+        flight,
+        invocation,
+        workspace,
+    })
 }
 
 /// Restore through the prediction a flight left behind.
