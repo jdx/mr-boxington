@@ -58,6 +58,64 @@ fn main() {
         $warm | Should -Match 'mbx\[cache\]: (?:object cache: )?[1-9][0-9]* hits'
     }
 
+    # `{:?}` doubles every Windows separator, so a search for the path as
+    # written called this output portable and handed one checkout another's.
+    It 'reruns a build script that embeds an escaped checkout path, shared root <Share>' -ForEach @(
+        @{ Share = '0' }
+        @{ Share = '1' }
+    ) {
+        New-Item -ItemType Directory -Path A\src, A\data | Out-Null
+        @'
+[package]
+name = "escaped-path-fixture"
+version = "0.1.0"
+edition = "2024"
+'@ | Set-Content -Encoding utf8 A\Cargo.toml
+        @'
+fn main() {
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").unwrap();
+    let data = std::path::Path::new(&manifest).join("data").join("msg.txt");
+    println!("cargo:rerun-if-changed={}", data.display());
+    let generated = format!("pub static MSG: &str = include_str!({:?});", data.to_str().unwrap());
+    let out_dir = std::env::var_os("OUT_DIR").unwrap();
+    std::fs::write(std::path::Path::new(&out_dir).join("gen.rs"), generated).unwrap();
+}
+'@ | Set-Content -Encoding utf8 A\build.rs
+        'include!(concat!(env!("OUT_DIR"), "/gen.rs")); fn main() { print!("{}", MSG); }' |
+            Set-Content -Encoding utf8 A\src\main.rs
+        'original' | Set-Content -NoNewline A\data\msg.txt
+
+        $originalShare = [Environment]::GetEnvironmentVariable('MBX_SHARE_WORKSPACE_ROOT', 'Process')
+        $env:MBX_SHARE_WORKSPACE_ROOT = $Share
+        try {
+            Set-Location A
+            $lockfile = & cargo generate-lockfile 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $lockfile
+            Set-Location ..
+            Copy-Item -Recurse A B
+
+            Set-Location A
+            $first = & mbx build 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $first
+            Set-Location ..
+
+            # A's copy now differs, and B's source changes so that its crate
+            # compiles rather than restoring A's binary.
+            'edited' | Set-Content -NoNewline A\data\msg.txt
+            Add-Content B\src\main.rs '// second checkout'
+            Set-Location B
+            $second = & mbx build 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $second
+            (& target\debug\escaped-path-fixture.exe) | Should -Be 'original' -Because $second
+        } finally {
+            if ($null -eq $originalShare) {
+                Remove-Item Env:MBX_SHARE_WORKSPACE_ROOT -ErrorAction Ignore
+            } else {
+                $env:MBX_SHARE_WORKSPACE_ROOT = $originalShare
+            }
+        }
+    }
+
     It 'restores a natively linked executable' {
         New-Item -ItemType Directory -Path src | Out-Null
         @'
