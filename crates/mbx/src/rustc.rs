@@ -5869,13 +5869,17 @@ fn declared_in_source(rustc: &OsStr, described: &[OsString]) -> Vec<OsString> {
         declared.extend(["--crate-name".into(), name.into()]);
     }
     if !names_type {
+        let aix = cfg!(target_os = "aix")
+            || described
+                .iter()
+                .any(|argument| argument.to_string_lossy().contains("-aix"));
         for file in lines {
             // Kinds that write the same files need not be told apart.
             let kind = match Path::new(file).extension().and_then(OsStr::to_str) {
                 Some("rlib") => "rlib",
                 // AIX names its dynamic libraries `.a` too.
-                Some("a") => "staticlib,dylib",
-                Some("lib") => "staticlib",
+                Some("a") if aix => "staticlib,dylib",
+                Some("a" | "lib") => "staticlib",
                 Some("so" | "dylib" | "dll") => "dylib",
                 _ => "bin",
             };
@@ -6064,7 +6068,9 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
 /// what an MSVC link writes beside it. A target specification file, or a name
 /// that shows no known system, says too little, so it gets every suffix.
 fn link_output_names(crate_type: &str, stem: &str, target: Option<&str>) -> Vec<String> {
-    let target = target.unwrap_or(if cfg!(windows) {
+    let target = target.unwrap_or(if cfg!(target_env = "msvc") {
+        "windows-msvc"
+    } else if cfg!(windows) {
         "windows"
     } else if cfg!(target_vendor = "apple") {
         "apple"
@@ -6073,8 +6079,13 @@ fn link_output_names(crate_type: &str, stem: &str, target: Option<&str>) -> Vec<
     } else {
         "unix"
     });
-    // A custom target may also be named without its file.
+    // A custom target may also be named without its file, which rustc then
+    // finds along `RUST_TARGET_PATH` or in the sysroot.
+    let specification = format!("{target}.json");
     let custom = target.ends_with(".json")
+        || std::env::var_os("RUST_TARGET_PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|path| path.join(&specification).is_file())
+        })
         || ![
             "aix",
             "android",
@@ -6104,7 +6115,11 @@ fn link_output_names(crate_type: &str, stem: &str, target: Option<&str>) -> Vec<
     let names = match crate_type {
         "lib" | "rlib" => vec![(true, format!("lib{stem}.rlib"))],
         "staticlib" => vec![
-            (true, format!("lib{stem}.a")),
+            // MSVC and UEFI name a static library `.lib` alone.
+            (
+                custom || !(uefi || target.contains("msvc")),
+                format!("lib{stem}.a"),
+            ),
             (windows || uefi, format!("{stem}.lib")),
         ],
         "dylib" | "cdylib" | "proc-macro" => vec![
@@ -6126,6 +6141,11 @@ fn link_output_names(crate_type: &str, stem: &str, target: Option<&str>) -> Vec<
             (windows || uefi, format!("{stem}.pdb")),
             (uefi, format!("{stem}.efi")),
             (wasm, format!("{stem}.wasm")),
+            (
+                custom || target.contains("emscripten"),
+                format!("{stem}.js"),
+            ),
+            (custom || target.contains("-vita-"), format!("{stem}.elf")),
         ],
         _ => Vec::new(),
     };
