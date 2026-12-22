@@ -3198,7 +3198,7 @@ fn a_bypass_reads_output_paths_in_every_spelling() {
         ]
     );
     let linked = paths(&["src/my-tool.rs", "--out-dir", "out"]);
-    for name in ["my_tool", "my_tool.exe", "my_tool.pdb", "libmy_tool.so"] {
+    for name in ["my_tool", "my_tool.exe", "my_tool.pdb", "libmy_tool.rlib"] {
         assert!(linked.contains(&PathBuf::from("out").join(name)), "{name}");
     }
     assert_eq!(
@@ -3216,4 +3216,18 @@ fn a_bypass_reads_output_paths_in_every_spelling() {
         "--emit=metadata",
     ]);
     assert_eq!(remapped, [PathBuf::from("libdemo.rmeta")]);
+    let rlib = paths(&["demo.rs", "--sysroot", "tools.rs", "--crate-type", "rlib"]);
+    assert_eq!(rlib, [PathBuf::from("libdemo.rlib")]);
+    assert_eq!(
+        paths(&["demo.rs", "--emit=metadata=out/a.rmeta", "-o", "unused"]),
+        [PathBuf::from("out/a.rmeta")]
+    );
+    assert!(paths(&["demo.rs", "-o", "-", "--emit=dep-info=-,link"]).is_empty());
+    assert_eq!(
+        paths(&["demo.rs", "--emit=dep-info,metadata", "-o", "out/name.bin"]),
+        [
+            PathBuf::from("out").join("name.d"),
+            PathBuf::from("out").join("libname.rmeta"),
+        ]
+    );
 }

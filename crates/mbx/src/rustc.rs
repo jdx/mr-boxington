@@ -5826,7 +5826,7 @@ pub(crate) fn clear_linked_outputs_before_bypass(described: &[OsString]) {
 }
 
 /// The files a restore may have linked that rustc writes for `arguments`.
-/// Some need not exist: a crate type this does not look at only adds names.
+/// Some need not exist: a target this does not look at only adds names.
 fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
     let mut out_dir = None;
     let mut explicit = None;
@@ -5834,6 +5834,8 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
     let mut extra_filename = String::new();
     let mut source_stem = None;
     let mut emits = Vec::new();
+    let mut crate_types = Vec::new();
+    let mut test = false;
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
         let Some(argument) = argument.to_str() else {
@@ -5864,19 +5866,45 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
                     }
                 }));
             }
+            "--crate-type" => {
+                let kinds = value().and_then(|kinds| kinds.into_string().ok());
+                crate_types.extend(
+                    kinds
+                        .iter()
+                        .flat_map(|kinds| kinds.split(','))
+                        .map(str::to_owned),
+                );
+            }
+            "--test" => test = true,
             // Their operand is not the source file, however it is spelled.
-            "--cfg"
+            "--allow"
+            | "--cap-lints"
+            | "--cfg"
             | "--check-cfg"
-            | "--extern"
-            | "--remap-path-prefix"
+            | "--color"
+            | "--deny"
+            | "--diagnostic-width"
+            | "--edition"
             | "--env-set"
-            | "-L"
-            | "-l"
-            | "-Z"
+            | "--error-format"
+            | "--explain"
+            | "--extern"
+            | "--forbid"
+            | "--force-warn"
+            | "--json"
+            | "--print"
+            | "--remap-path-prefix"
+            | "--remap-path-scope"
+            | "--sysroot"
+            | "--target"
+            | "--warn"
             | "-A"
-            | "-W"
             | "-D"
-            | "-F" => {
+            | "-F"
+            | "-L"
+            | "-W"
+            | "-Z"
+            | "-l" => {
                 value();
             }
             _ => {
@@ -5904,46 +5932,88 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
     if emits.is_empty() {
         emits.push(("link".to_owned(), None));
     }
-    let stem = crate_name
+    // rustc builds a program when nothing says otherwise, though an attribute
+    // in the source may ask for a library.
+    if test {
+        crate_types = vec!["bin".to_owned()];
+    } else if crate_types.is_empty() {
+        crate_types = vec!["bin".to_owned(), "lib".to_owned()];
+    }
+    // `-o` names the file of the one emit without a path of its own. With
+    // several, rustc adapts the name for each, and with none, ignores it.
+    let unnamed = emits.iter().filter(|(_, path)| path.is_none()).count();
+    let mut directory = out_dir.unwrap_or_default();
+    let mut stem = crate_name
         .or(source_stem)
         .map(|name| format!("{name}{extra_filename}"));
-    let directory = out_dir.unwrap_or_default();
     let mut paths = Vec::new();
-    paths.extend(explicit.clone());
+    if let Some(explicit) = explicit.filter(|_| unnamed > 0) {
+        // `-o -` is standard output.
+        stem = None;
+        if explicit.as_os_str() != "-" {
+            if unnamed == 1 {
+                paths.push(explicit);
+            } else {
+                directory = explicit.parent().map(PathBuf::from).unwrap_or_default();
+                stem = explicit
+                    .file_stem()
+                    .and_then(OsStr::to_str)
+                    .map(str::to_owned);
+            }
+        }
+    }
     for (kind, path) in emits {
         if let Some(path) = path {
-            paths.push(path);
+            if path.as_os_str() != "-" {
+                paths.push(path);
+            }
             continue;
         }
-        // `-o` names the files of every emit without a path of its own.
-        let Some(stem) = stem.as_deref().filter(|_| explicit.is_none()) else {
+        let Some(stem) = stem.as_deref() else {
             continue;
         };
         let names = match kind.as_str() {
             "dep-info" => vec![format!("{stem}.d")],
             "metadata" => vec![format!("lib{stem}.rmeta")],
-            // A library, a proc macro, or a program Cargo runs itself, under
-            // any target's suffix, and what an MSVC link writes beside it.
-            "link" => [
-                format!("lib{stem}.rlib"),
-                format!("lib{stem}.a"),
-                format!("lib{stem}.so"),
-                format!("lib{stem}.dylib"),
-                format!("{stem}.dll"),
-                format!("{stem}.exe"),
-                format!("{stem}.wasm"),
-                format!("{stem}.efi"),
-                format!("{stem}.pdb"),
-                format!("{stem}.lib"),
-                format!("{stem}.exp"),
-                stem.to_owned(),
-            ]
-            .to_vec(),
+            "link" => crate_types
+                .iter()
+                .flat_map(|crate_type| link_output_names(crate_type, stem))
+                .collect(),
             _ => continue,
         };
         paths.extend(names.into_iter().map(|name| directory.join(name)));
     }
     paths
+}
+
+/// What linking a `crate_type` may write, under any target's prefix and suffix,
+/// with what an MSVC link writes beside it.
+fn link_output_names(crate_type: &str, stem: &str) -> Vec<String> {
+    match crate_type {
+        "lib" | "rlib" => vec![format!("lib{stem}.rlib")],
+        "staticlib" => vec![format!("lib{stem}.a"), format!("{stem}.lib")],
+        // AIX names its dynamic libraries `.a`.
+        "dylib" | "cdylib" | "proc-macro" => vec![
+            format!("lib{stem}.so"),
+            format!("lib{stem}.dylib"),
+            format!("lib{stem}.a"),
+            format!("{stem}.dll"),
+            format!("{stem}.dll.lib"),
+            format!("{stem}.dll.exp"),
+            format!("{stem}.pdb"),
+            format!("{stem}.wasm"),
+        ],
+        "bin" => vec![
+            stem.to_owned(),
+            format!("{stem}.exe"),
+            format!("{stem}.wasm"),
+            format!("{stem}.efi"),
+            format!("{stem}.pdb"),
+            format!("{stem}.lib"),
+            format!("{stem}.exp"),
+        ],
+        _ => Vec::new(),
+    }
 }
 
 /// Whether the store and a restore may share `path` with the target directory
