@@ -285,7 +285,16 @@ mbx reads depend on the platform:
 - Linux: available-memory headroom and pressure stall information (PSI), the
   kernel's measure of time lost waiting for memory
 - macOS: available-memory headroom only
-- Windows: neither, so pressure control does not pause admissions there
+- Windows: available physical memory and available commit
+
+On Windows, the figure is the smaller of two system-wide ones. Available
+physical memory counts the standby, free and zero lists, so file cache the
+system can reuse does not read as shortage. Available commit is the commit
+limit less the commit charge; when it reaches zero, allocations fail even with
+RAM to spare. Both are compared with the same shares of physical RAM as on
+other platforms. A system-managed page file can grow and raise the commit
+limit, so admissions held for low commit may resume once it has. A memory limit
+on a job object is not read.
 
 On Linux, available memory is the smaller of the host's `MemAvailable` and
 the headroom of the process's memory cgroups. Headroom counts page cache, the
