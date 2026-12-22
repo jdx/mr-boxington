@@ -3246,4 +3246,16 @@ fn a_bypass_reads_output_paths_in_every_spelling() {
         paths(&["demo.rs", "--emit=metadata=old", "--emit=metadata=new"]),
         [PathBuf::from("new")]
     );
+    assert_eq!(
+        paths(&[
+            "demo.rs",
+            "--emit=metadata,dep-info",
+            "-oout/name",
+            "-Cextra-filename=-abc"
+        ]),
+        [
+            PathBuf::from("out").join("libname-abc.rmeta"),
+            PathBuf::from("out").join("name-abc.d"),
+        ]
+    );
 }

@@ -5965,7 +5965,7 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
                 stem = explicit
                     .file_stem()
                     .and_then(OsStr::to_str)
-                    .map(str::to_owned);
+                    .map(|stem| format!("{stem}{extra_filename}"));
             }
         }
     }
