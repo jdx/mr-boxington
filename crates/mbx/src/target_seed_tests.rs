@@ -780,12 +780,42 @@ fn a_target_triple_the_donor_built_is_seeded_too() {
 }
 
 #[test]
+fn a_target_triple_directory_cargo_tagged_is_seeded() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    unit(&from.path().join("debug"), "serde", "0123456789abcdef");
+    // A target chosen by `build.target` is in no argument, and Cargo tags the
+    // directory it creates for it.
+    let triple = from.path().join("x86_64-unknown-linux-gnu");
+    unit(&triple.join("debug"), "serde", "fedcba9876543210");
+    std::fs::write(
+        triple.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55",
+    )
+    .unwrap();
+
+    let outcome = seed(
+        to.path(),
+        &[PathBuf::from("debug")],
+        &registry(),
+        &[donor(from.path())],
+    );
+
+    assert_eq!(outcome.units, 2);
+    assert!(
+        to.path()
+            .join("x86_64-unknown-linux-gnu/debug/build/serde/fedcba9876543210")
+            .is_dir()
+    );
+}
+
+#[test]
 fn a_nested_target_directory_in_the_donor_is_not_mirrored() {
     let from = tempfile::tempdir().unwrap();
     let to = tempfile::tempdir().unwrap();
     unit(&from.path().join("debug"), "serde", "0123456789abcdef");
-    // `cargo build --target-dir target/nested`: Cargo tags the directory it
-    // creates, which a target triple directory never carries.
+    // `cargo build --target-dir target/nested`: Cargo keeps its compiler
+    // record at the root of a target directory.
     let nested = from.path().join("nested");
     unit(&nested.join("debug"), "serde", "fedcba9876543210");
     std::fs::write(
@@ -793,6 +823,8 @@ fn a_nested_target_directory_in_the_donor_is_not_mirrored() {
         "Signature: 8a477f597d28d172789f06886806bc55",
     )
     .unwrap();
+
+    std::fs::write(nested.join(".rustc_info.json"), "{}").unwrap();
 
     let outcome = seed(
         to.path(),
