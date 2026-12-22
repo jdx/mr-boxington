@@ -116,6 +116,47 @@ fn main() {
         }
     }
 
+    # Cargo names the checkout through the junction, so the resolved path is a
+    # spelling that no placeholder replaces.
+    It 'does not share a build script that prints the path behind a junction' {
+        New-Item -ItemType Directory -Path real-a\src | Out-Null
+        @'
+[package]
+name = "junction-path-fixture"
+version = "0.1.0"
+edition = "2024"
+'@ | Set-Content -Encoding utf8 real-a\Cargo.toml
+        @'
+fn main() {
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").unwrap();
+    let resolved = std::fs::canonicalize(manifest).unwrap();
+    let resolved = resolved.to_str().unwrap().trim_start_matches(r"\\?\");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-env=BUILT_IN={resolved}");
+}
+'@ | Set-Content -Encoding utf8 real-a\build.rs
+        'fn main() { print!("{}", env!("BUILT_IN")); }' | Set-Content -Encoding utf8 real-a\src\main.rs
+
+        Set-Location real-a
+        $lockfile = & cargo generate-lockfile 2>&1 | Out-String
+        $LASTEXITCODE | Should -Be 0 -Because $lockfile
+        Set-Location ..
+        Copy-Item -Recurse real-a real-b
+        New-Item -ItemType Junction -Path A -Target (Join-Path $PWD real-a) | Out-Null
+        New-Item -ItemType Junction -Path B -Target (Join-Path $PWD real-b) | Out-Null
+
+        Set-Location A
+        $first = & mbx build 2>&1 | Out-String
+        $LASTEXITCODE | Should -Be 0 -Because $first
+        Set-Location ..
+
+        Add-Content B\src\main.rs '// second checkout'
+        Set-Location B
+        $second = & mbx build 2>&1 | Out-String
+        $LASTEXITCODE | Should -Be 0 -Because $second
+        (& target\debug\junction-path-fixture.exe) | Should -BeLike '*real-b' -Because $second
+    }
+
     It 'restores a natively linked executable' {
         New-Item -ItemType Directory -Path src | Out-Null
         @'

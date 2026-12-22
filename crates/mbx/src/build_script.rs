@@ -868,6 +868,12 @@ pub(crate) fn run() -> Result<ExitCode> {
             record_bypass("build-script-wrote-its-inputs");
             return Ok(());
         }
+        if streams_keep_a_root(&output.stdout, &output.stderr, &build_script_mappings()) {
+            // Restored as written, the text would name this checkout in
+            // another one.
+            record_bypass("build-script-unportable-output");
+            return Ok(());
+        }
         publish(&action, &action_bytes, &output.stdout, &output.stderr)?;
         record_prediction(invocation, action, &prediction)
     })();
@@ -2590,6 +2596,28 @@ fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(files)
+}
+
+/// Whether either stream still names a root once it is normalized. That is the
+/// resolved path without its `\\?\` prefix, where it differs from the root as
+/// Cargo names it: through a junction, for one. It is not rewritten, because
+/// declared watches are normalized the same way and `..` after a junction means
+/// something else than after the directory it points to.
+fn streams_keep_a_root(stdout: &[u8], stderr: &[u8], mappings: &[PathMapping]) -> bool {
+    let needles = mappings
+        .iter()
+        .filter_map(|mapping| mapping.root.canonicalize().ok())
+        .filter_map(|resolved| resolved.to_str().and_then(without_verbatim_prefix))
+        .flat_map(|plain| written_spellings(&plain).map(|(spelling, _)| spelling))
+        .collect::<BTreeSet<_>>();
+    [stdout, stderr].into_iter().any(|stream| {
+        let normalized = normalize_output_text_with_aliases(stream, mappings);
+        needles.iter().any(|needle| {
+            normalized
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+        })
+    })
 }
 
 fn publish(action: &CacheDigest, action_bytes: &[u8], stdout: &[u8], stderr: &[u8]) -> Result<()> {
