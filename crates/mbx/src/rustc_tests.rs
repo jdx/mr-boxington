@@ -3197,6 +3197,10 @@ fn a_bypass_reads_output_paths_in_every_spelling() {
             PathBuf::from("deps/demo.d"),
         ]
     );
+    let linked = paths(&["src/my-tool.rs", "--out-dir", "out"]);
+    for name in ["my_tool", "my_tool.exe", "my_tool.pdb", "libmy_tool.so"] {
+        assert!(linked.contains(&PathBuf::from("out").join(name)), "{name}");
+    }
     assert_eq!(
         paths(&["--crate-name", "demo", "-o", "bin/demo"]),
         [PathBuf::from("bin/demo")]

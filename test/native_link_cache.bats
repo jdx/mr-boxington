@@ -165,6 +165,13 @@ without_carried_state() {
       "$MBX_BIN" test --no-run --offline --manifest-path "$PROJECT/Cargo.toml"
     assert_success
   done
+  # A restore reflinks where the filesystem can, which leaves a writable file.
+  # Link the binary to a read-only copy, as a restore elsewhere does.
+  local binary
+  binary="$(test_binary "$second")"
+  cp "$binary" "$BATS_TEST_TMPDIR/stored"
+  chmod a-w "$BATS_TEST_TMPDIR/stored"
+  ln -f "$BATS_TEST_TMPDIR/stored" "$binary"
   # A linker mbx cannot identify, so the link is compiled outside the cache.
   local linker="$BATS_TEST_TMPDIR/linker.sh" host variable
   printf '#!/bin/sh\nexec cc "$@"\n' >"$linker"

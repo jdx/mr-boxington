@@ -5832,6 +5832,7 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
     let mut explicit = None;
     let mut crate_name = None;
     let mut extra_filename = String::new();
+    let mut source_stem = None;
     let mut emits = Vec::new();
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
@@ -5861,6 +5862,13 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
                 }));
             }
             _ => {
+                // What names the outputs when `--crate-name` is absent.
+                if !argument.starts_with('-') && argument.ends_with(".rs") {
+                    source_stem = Path::new(argument)
+                        .file_stem()
+                        .and_then(OsStr::to_str)
+                        .map(|stem| stem.replace('-', "_"));
+                }
                 let codegen = match argument {
                     "-C" | "--codegen" => arguments.next().and_then(|value| value.to_str()),
                     _ => argument
@@ -5878,7 +5886,9 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
     if emits.is_empty() {
         emits.push(("link".to_owned(), None));
     }
-    let stem = crate_name.map(|name| format!("{name}{extra_filename}"));
+    let stem = crate_name
+        .or(source_stem)
+        .map(|name| format!("{name}{extra_filename}"));
     let directory = out_dir.unwrap_or_default();
     let mut paths = Vec::new();
     paths.extend(explicit.clone());
@@ -5894,17 +5904,22 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
         let names = match kind.as_str() {
             "dep-info" => vec![format!("{stem}.d")],
             "metadata" => vec![format!("lib{stem}.rmeta")],
-            // A library, a proc macro, or a program Cargo runs itself.
-            "link" => vec![
+            // A library, a proc macro, or a program Cargo runs itself, under
+            // any target's suffix, and what an MSVC link writes beside it.
+            "link" => [
                 format!("lib{stem}.rlib"),
-                format!(
-                    "{}{stem}{}",
-                    std::env::consts::DLL_PREFIX,
-                    std::env::consts::DLL_SUFFIX
-                ),
-                format!("{stem}{}", std::env::consts::EXE_SUFFIX),
+                format!("lib{stem}.so"),
+                format!("lib{stem}.dylib"),
+                format!("{stem}.dll"),
+                format!("{stem}.exe"),
                 format!("{stem}.wasm"),
-            ],
+                format!("{stem}.efi"),
+                format!("{stem}.pdb"),
+                format!("{stem}.lib"),
+                format!("{stem}.exp"),
+                stem.to_owned(),
+            ]
+            .to_vec(),
             _ => continue,
         };
         paths.extend(names.into_iter().map(|name| directory.join(name)));

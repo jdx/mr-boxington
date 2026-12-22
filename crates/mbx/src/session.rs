@@ -2471,6 +2471,28 @@ fn is_compiler_query(described: &[OsString]) -> bool {
     })
 }
 
+/// Whether `--print` leaves this invocation with nothing to compile. Narrower
+/// than [`is_compiler_query`]: standard input is compiled, and so is a crate
+/// whose link arguments or native libraries are printed along the way.
+fn only_prints(described: &[OsString]) -> bool {
+    let mut arguments = described.iter().filter_map(|argument| argument.to_str());
+    let mut prints = false;
+    while let Some(argument) = arguments.next() {
+        let value = match argument.strip_prefix("--print") {
+            Some("") => arguments.next(),
+            Some(value) => value.strip_prefix('='),
+            None => continue,
+        };
+        if value.is_some_and(|value| {
+            value.starts_with("native-static-libs") || value.starts_with("link-args")
+        }) {
+            return false;
+        }
+        prints = true;
+    }
+    prints
+}
+
 /// Count a workspace crate that a wrapper other than clippy-driver compiles,
 /// under the wrapper's name: mbx defers to it rather than keying work it cannot
 /// see, and without this the crate is missing from the summary altogether.
@@ -2532,7 +2554,7 @@ fn run_transparent_rustc(
     // Most probes carry no --crate-name; the target-info queries carry the
     // placeholder name `___` alongside `--print`, and compile nothing.
     let is_query = is_compiler_query(described);
-    if !is_query {
+    if !only_prints(described) {
         // An earlier restore may have left read-only links where this
         // compiler is about to write.
         crate::rustc::clear_linked_outputs_before_bypass(described);
