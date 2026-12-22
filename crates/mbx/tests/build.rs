@@ -11921,7 +11921,8 @@ fn a_dependent_is_not_restored_beside_a_proc_macro_with_another_crate_hash() {
                 ("MBX_LEARNED_INCREMENTAL", "0"),
                 ("MBX_SHARED_INCREMENTAL", "0"),
             ],
-        );
+        )
+        .0
     };
     build(&one, &["-p", "other"]);
     // The store is evicted, but the first checkout keeps the macro it built.
@@ -11941,8 +11942,19 @@ fn a_dependent_is_not_restored_beside_a_proc_macro_with_another_crate_hash() {
     assert_eq!(first["action"], second["action"]);
     assert!(first["metadata"].is_object() || first["metadata"].is_string());
     assert_ne!(first["metadata"], second["metadata"]);
-    build(&one, &["-p", "user"]);
-    build(&two, &["--tests"]);
+    // A crate the store has never seen is unconsulted rather than missed.
+    let compiled = |stats: &serde_json::Value| count(stats, "misses") + count(stats, "unconsulted");
+    let stats = build(&one, &["-p", "user"]);
+    assert_eq!(count(&stats, "hits"), 0, "{stats}");
+    assert_eq!(compiled(&stats), 1, "{stats}");
+    let stats = build(&two, &["--tests"]);
+    assert_eq!(count(&stats, "hits"), 0, "{stats}");
+    assert!(compiled(&stats) > 0, "{stats}");
+    // Beside the macro it was compiled against, the same crate is restored.
+    std::fs::remove_dir_all(two.join("target")).unwrap();
+    let stats = build(&two, &["-p", "user"]);
+    assert_eq!(count(&stats, "hits"), 2, "{stats}");
+    assert_eq!(compiled(&stats), 0, "{stats}");
 }
 
 /// A binary whose build script asks the MSVC linker to export symbols is
