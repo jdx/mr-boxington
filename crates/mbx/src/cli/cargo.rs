@@ -595,6 +595,15 @@ fn cargo_with_settings_bypass_log_and_roots(
     }
     let runtime = runtime.enable_all().build()?;
 
+    if starts_compilers_unwrapped(&expanded) {
+        crate::materialize::unshare_readonly_outputs(&roots.target_dir);
+        if let Some(build_dir) = &roots.build_dir
+            && !build_dir.starts_with(&roots.target_dir)
+        {
+            crate::materialize::unshare_readonly_outputs(build_dir);
+        }
+    }
+
     // Compared once Cargo is done, so a lockfile that changed underneath the
     // build is not taken for the one it compiled.
     let lockfile = crate::target_outdated::lockfile_digest(&roots.workspace_root).ok();
@@ -983,6 +992,19 @@ pub(super) fn moves_the_build(typed: &[String], expanded: &[String]) -> bool {
             .count()
     }
     count(expanded) > count(typed)
+}
+
+/// Whether Cargo may run a compiler that skips the shim, and with it the
+/// unlinking of restored outputs: `cargo fix`, and `cargo clippy --fix`, which
+/// runs it under Clippy's own workspace wrapper.
+pub(super) fn starts_compilers_unwrapped(arguments: &[String]) -> bool {
+    match super::launch::cargo_subcommand(arguments) {
+        Some("fix") => true,
+        Some("clippy") => mbx_cache_cargo::cargo_arguments(arguments)
+            .iter()
+            .any(|argument| argument == "--fix"),
+        _ => false,
+    }
 }
 
 /// Make `cargo fix` compile its primary units through the shim.

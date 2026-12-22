@@ -760,6 +760,66 @@ pub(crate) fn clear_linked_outputs<'a>(paths: impl IntoIterator<Item = &'a Path>
     }
 }
 
+/// Give the target directory its own writable copy of every read-only output
+/// a check build may rewrite, for a command whose compilers mbx does not see.
+///
+/// [`clear_linked_outputs`] runs in the rustc shim, and `cargo fix` can start
+/// the compiler without it: its proxy runs the workspace wrapper directly, and
+/// `cargo clippy --fix` sets that wrapper itself. A restored output is copied
+/// rather than removed because Cargo may consider its unit fresh, and its
+/// modification time is kept for the same reason.
+///
+/// Best effort: a file that cannot be replaced is left for the compiler to
+/// report.
+pub(crate) fn unshare_readonly_outputs(directory: &Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if kind.is_dir() {
+            unshare_readonly_outputs(&path);
+        } else if kind.is_file()
+            && rewritten_by_a_check(&path)
+            && entry
+                .metadata()
+                .is_ok_and(|metadata| !owner_can_write(&metadata))
+            && let Err(error) = replace_with_writable_copy(&path)
+        {
+            log::debug!("could not unshare {}: {error:#}", path.display());
+        }
+    }
+}
+
+/// Whether a check build writes a file of this name: metadata, dep-info, proc
+/// macros and build scripts. Rlibs and test programs are left shared, since
+/// copying them would cost most of the space the links save.
+fn rewritten_by_a_check(path: &Path) -> bool {
+    let extension = path.extension().and_then(OsStr::to_str);
+    matches!(extension, Some("rmeta" | "d" | "so" | "dylib"))
+        || path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.starts_with("build_script_"))
+}
+
+fn replace_with_writable_copy(path: &Path) -> Result<()> {
+    let modified = std::fs::metadata(path)?.modified()?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| eyre::eyre!("output has no parent"))?;
+    let temporary = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+    // Takes the source's mode along, executable bit included.
+    std::fs::copy(path, &temporary)?;
+    make_owner_writable(&temporary)?;
+    set_modified(&temporary, modified)?;
+    persist_staged_file(temporary, path)?;
+    Ok(())
+}
+
 #[cfg(unix)]
 fn owner_can_write(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1883,6 +1943,38 @@ mod materialization_tests {
         set_modified_now(&staged).expect("a linked output can be marked restored");
 
         assert!(std::fs::metadata(&staged).unwrap().modified().unwrap() > before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsharing_gives_check_outputs_a_private_writable_copy() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let unit = root.path().join("debug/build/fixture/0123456789abcdef/out");
+        std::fs::create_dir_all(&unit).unwrap();
+        let linked = |name: &str| {
+            let object = blob(root.path(), &format!("{name}.object"), b"bytes", 0o444);
+            let output = unit.join(name);
+            std::fs::hard_link(&object, &output).unwrap();
+            (object, output)
+        };
+        let (object, metadata) = linked("libfixture-0123456789abcdef.rmeta");
+        let (rlib_object, rlib) = linked("libfixture-0123456789abcdef.rlib");
+        let modified = std::fs::metadata(&metadata).unwrap().modified().unwrap();
+
+        unshare_readonly_outputs(root.path());
+
+        let unshared = std::fs::metadata(&metadata).unwrap();
+        assert_ne!(unshared.ino(), std::fs::metadata(&object).unwrap().ino());
+        assert!(owner_can_write(&unshared));
+        assert_eq!(unshared.modified().unwrap(), modified);
+        assert_eq!(std::fs::read(&metadata).unwrap(), b"bytes");
+        assert!(!owner_can_write(&std::fs::metadata(&object).unwrap()));
+        assert_eq!(
+            std::fs::metadata(&rlib).unwrap().ino(),
+            std::fs::metadata(&rlib_object).unwrap().ino()
+        );
     }
 
     #[test]

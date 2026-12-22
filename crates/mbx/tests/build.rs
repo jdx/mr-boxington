@@ -607,6 +607,45 @@ fn a_cargo_alias_for_fix_compiles_its_primary_unit_through_the_cache() {
     );
 }
 
+/// `cargo clippy --fix` runs clippy-driver on the crates it fixes without the
+/// shim, so outputs an earlier hit linked read-only have to be writable before
+/// Cargo starts.
+#[test]
+fn clippy_fix_rewrites_outputs_a_cache_hit_restored() {
+    if !Command::new(cargo())
+        .args(["clippy", "--version"])
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    write_project(first.path());
+    write_project(second.path());
+    let clippy = |project: &Path, report: &str, arguments: &[&str]| {
+        cargo_with(
+            project,
+            store.path(),
+            &reports.path().join(report),
+            arguments,
+            &[],
+        )
+    };
+
+    clippy(first.path(), "cold.json", &["clippy", "--offline"]);
+    let (warm, _) = clippy(second.path(), "warm.json", &["clippy", "--offline"]);
+    assert!(count(&warm, "hits") > 0, "clippy should restore: {warm}");
+    // Fails the run itself if the restored metadata is still read-only.
+    clippy(
+        second.path(),
+        "fix.json",
+        &["clippy", "--offline", "--fix", "--allow-no-vcs"],
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn rustc_workspace_wrapper_is_preserved_without_becoming_the_compiler() {
