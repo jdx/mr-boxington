@@ -849,8 +849,44 @@ pub fn memory_available() -> Option<Available> {
     pages.checked_mul(page_size).map(Available::host)
 }
 
+/// Memory the machine could hand a new process right now, when measurable.
+///
+/// Windows has two ways to run short, so it reports two limits. Without
+/// available physical memory (the standby, free and zero lists) the machine
+/// pages. Without available commit, allocations fail however much RAM is free,
+/// because Windows does not overcommit.
+#[cfg(windows)]
+pub fn memory_available() -> Option<Available> {
+    use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+
+    let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: the struct is a valid out parameter of the size passed.
+    let info = unsafe {
+        let mut info = std::mem::zeroed::<PERFORMANCE_INFORMATION>();
+        if GetPerformanceInfo(&mut info, size) == 0 {
+            return None;
+        }
+        info
+    };
+    // These are system-wide, unlike `GlobalMemoryStatusEx`'s `ullAvailPageFile`,
+    // which is what the calling process may still commit. Every process in the
+    // pool shares one pressure state, so they must all read the same figure.
+    let bytes = |pages: usize| (pages as u64).saturating_mul(info.PageSize as u64);
+    let physical = bytes(info.PhysicalAvailable);
+    let commit = bytes(info.CommitLimit.saturating_sub(info.CommitTotal));
+    Some(Available {
+        bytes: physical.min(commit),
+        limits: [physical, commit]
+            .map(|bytes| Limit {
+                cgroup: None,
+                bytes,
+            })
+            .into(),
+    })
+}
+
 /// Fallback for hosts with no supported probe.
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
 pub fn memory_available() -> Option<Available> {
     None
 }
@@ -937,6 +973,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reports_physical_and_commit_headroom() {
+        let available = memory_available().expect("Windows has a memory probe");
+        assert_eq!(available.limits.len(), 2);
+        assert!(available.limits.iter().all(|limit| limit.cgroup.is_none()));
+        assert_eq!(
+            available.limits.iter().map(|limit| limit.bytes).min(),
+            Some(available.bytes)
+        );
+        // Physical memory cannot exceed what is installed.
+        assert!(available.limits[0].bytes <= memory_total_bytes().unwrap());
+    }
 
     #[cfg(unix)]
     #[test]
