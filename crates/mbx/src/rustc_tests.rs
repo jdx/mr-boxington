@@ -3133,3 +3133,37 @@ fn only_compilers_with_fresh_sessions_are_recognized() {
         assert!(!release_builds_sessions_from_scratch(version), "{version}");
     }
 }
+
+#[test]
+fn the_working_directory_is_remapped_only_where_state_survives_it() {
+    let arguments = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+    let stable = "rustc 1.100.0 (abc 2026-11-12)";
+    let nightly = "rustc 1.101.0-nightly (abc 2026-10-01)";
+    let policy = |version, values: &[&str]| cwd_remap_policy(version, &arguments(values), false);
+    assert_eq!(policy(stable, &[]), Some(CwdRemap { bootstrap: true }));
+    assert_eq!(policy(nightly, &[]), Some(CwdRemap { bootstrap: false }));
+    assert_eq!(
+        policy(nightly, &["-Zthreads=8"]),
+        Some(CwdRemap { bootstrap: false })
+    );
+    assert_eq!(policy("rustc 1.99.0 (abc 2026-10-01)", &[]), None);
+    assert_eq!(policy(stable, &["-Zthreads=8"]), None);
+    assert_eq!(policy(stable, &["-Z", "threads=8"]), None);
+    assert_eq!(policy(nightly, &["-Zremap-cwd-prefix=/x"]), None);
+    assert_eq!(cwd_remap_policy(stable, &[], true), None);
+}
+
+#[test]
+fn a_dep_info_record_of_the_bootstrap_variable_is_noticed() {
+    let directory = tempfile::tempdir().unwrap();
+    let dep_info = directory.path().join("demo.d");
+    for (text, read) in [
+        ("# env-dep:RUSTC_BOOTSTRAP\n", true),
+        ("# env-dep:RUSTC_BOOTSTRAP=1\n", true),
+        ("# env-dep:RUSTC_BOOTSTRAP_X=1\n", false),
+        ("demo.rlib: src/lib.rs\n", false),
+    ] {
+        std::fs::write(&dep_info, text).unwrap();
+        assert_eq!(reads_bootstrap(&dep_info), read, "{text}");
+    }
+}

@@ -262,6 +262,21 @@ pub(crate) struct RawConfig {
     /// set in workspace `.mbx.toml`; the environment variable wins.
     #[usage(env = "MBX_SHARED_INCREMENTAL")]
     shared_incremental: Option<bool>,
+    /// Let a checkout at another path start from carried incremental state.
+    ///
+    /// rustc normally discards state compiled in another directory. With this
+    /// on, a workspace crate that carries state under `shared_incremental`
+    /// compiles with `-Zremap-cwd-prefix=.`, so its state fits any checkout.
+    /// On stable and beta, mbx sets `RUSTC_BOOTSTRAP=1` for those rustc
+    /// processes only, with language features still refused. Debug info
+    /// records `.` as the working directory, so a debugger started outside the
+    /// checkout needs a source path mapping. Needs rustc 1.100 or newer and
+    /// `shared_incremental`; it does nothing for Clippy, for a build that sets
+    /// `RUSTC_BOOTSTRAP` itself, or, on stable and beta, for one that passes a
+    /// `-Z` flag. Results compiled this way have keys of their own. This may
+    /// also be set in workspace `.mbx.toml`; the environment variable wins.
+    #[usage(env = "MBX_SHARED_INCREMENTAL_ANY_PATH", default = false)]
+    shared_incremental_any_path: bool,
     /// Read the parts of the compiler a build uses into memory in the background.
     ///
     /// On by default in CI (`CI` or `GITHUB_ACTIONS` set to `1`, `true`, or
@@ -1057,6 +1072,9 @@ pub struct Config {
     /// Carry incremental state inside cached results. `None` follows CI
     /// detection; see [`Config::shared_incremental_enabled`].
     pub shared_incremental: Option<bool>,
+    /// Compile carried incremental state to fit any checkout path; disabled by
+    /// default.
+    pub shared_incremental_any_path: bool,
     /// Read the compiler into memory in the background at the start of a
     /// build. `None` follows CI detection; see [`Config::compiler_warm_enabled`].
     pub compiler_warm: Option<bool>,
@@ -1187,6 +1205,7 @@ impl Config {
             incremental: false,
             eager_incremental: false,
             shared_incremental: None,
+            shared_incremental_any_path: false,
             compiler_warm: None,
             share_out_dir: false,
             restore_hardlink: true,
@@ -2016,6 +2035,7 @@ impl Config {
             incremental: raw.incremental,
             eager_incremental: raw.eager_incremental,
             shared_incremental: raw.shared_incremental,
+            shared_incremental_any_path: raw.shared_incremental_any_path,
             compiler_warm: raw.compiler_warm,
             share_out_dir: raw.share_out_dir,
             restore_hardlink: raw.restore_hardlink,
@@ -2195,6 +2215,7 @@ impl Config {
                 "incremental"
                     | "eager_incremental"
                     | "shared_incremental"
+                    | "shared_incremental_any_path"
                     | "share_out_dir"
                     | "share_workspace_root"
                     | "build_script_execution"
@@ -2202,7 +2223,7 @@ impl Config {
                     | "wrap_existing_wrapper"
             ) {
                 bail!(
-                    "{} contains unsupported workspace setting {key:?}; only incremental, eager_incremental, shared_incremental, share_out_dir, share_workspace_root, build_script_execution, cc, wrap_existing_wrapper, linker, and scheduler are allowed",
+                    "{} contains unsupported workspace setting {key:?}; only incremental, eager_incremental, shared_incremental, shared_incremental_any_path, share_out_dir, share_workspace_root, build_script_execution, cc, wrap_existing_wrapper, linker, and scheduler are allowed",
                     path.display()
                 );
             }
@@ -2219,6 +2240,11 @@ impl Config {
                 // Verification still turns the mode off, whatever the file says.
                 "shared_incremental" if !environment_contains("MBX_SHARED_INCREMENTAL") => {
                     self.shared_incremental = Some(value);
+                }
+                "shared_incremental_any_path"
+                    if !environment_contains("MBX_SHARED_INCREMENTAL_ANY_PATH") =>
+                {
+                    self.shared_incremental_any_path = value;
                 }
                 "share_out_dir" if !environment_contains("MBX_SHARE_OUT_DIR") => {
                     self.share_out_dir = value;
@@ -2238,6 +2264,7 @@ impl Config {
                 "incremental"
                 | "eager_incremental"
                 | "shared_incremental"
+                | "shared_incremental_any_path"
                 | "share_out_dir"
                 | "share_workspace_root"
                 | "build_script_execution"

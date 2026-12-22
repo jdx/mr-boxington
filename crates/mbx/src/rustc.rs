@@ -484,9 +484,23 @@ fn compile_cached(
     let carry_state = lookup_first == LookupFirst::EagerPublish;
     // A baseline is stored the same way, without its state.
     let publish_eager = carry_state || lookup_first == LookupFirst::Baseline;
+    // With `shared_incremental_any_path`, a unit that carries state compiles
+    // with its working directory remapped, so the state fits any checkout.
+    let cwd_remap = (carry_state
+        && wrapper_argument.is_none()
+        && session::shared_incremental_any_path_requested())
+    .then(|| cwd_remap_for(rustc, &arguments, invocation.crate_name()))
+    .flatten();
     if publish_eager || workspace_baseline {
-        compilation.incremental_state = Some(incremental::STATE_GENERATION.into());
+        compilation.incremental_state = Some(if cwd_remap.is_some() {
+            format!("{}{CWD_REMAP_KEY}", incremental::STATE_GENERATION)
+        } else {
+            incremental::STATE_GENERATION.into()
+        });
     }
+    // Whether the state this compilation leaves was compiled remapped. Unlike
+    // the key, it follows what the compiler was actually given.
+    let mut cwd_remapped = cwd_remap.is_some();
     let hot_after_lookup = if lookup_first == LookupFirst::No {
         None
     } else {
@@ -794,7 +808,7 @@ fn compile_cached(
         && let Some(unit) = learned.directory.clone()
         && !incremental::holds_finished_session(&unit)
     {
-        match fetch_shared_state(&compilation, &unit) {
+        match fetch_shared_state(&compilation, &unit, cwd_remapped) {
             Ok(PreviousState::Absent) => {}
             Ok(PreviousState::Restored(metrics)) => {
                 // The event row says where this compilation's state came
@@ -842,6 +856,7 @@ fn compile_cached(
         && !private_inputs
         && !learned.engaged()
         && incremental_flag.is_none()
+        && cwd_remap.is_none()
         && wrapper_argument.is_none()
         // A wrapper the project runs this inside has controls (a lock, a
         // memory limit) that a build server would not honor.
@@ -882,6 +897,9 @@ fn compile_cached(
     if let Some(flag) = &incremental_flag {
         command.arg(flag);
     }
+    if let Some(remap) = cwd_remap {
+        remap.apply(&mut command);
+    }
     if let Some(permit) = &permit {
         permit.mark_held(&mut command);
     }
@@ -916,6 +934,9 @@ fn compile_cached(
     // it is about to replace.
     let forwarded = session::forward_compiler_notifications_requested();
     let mut deferred = forwarded && retry_out_dir.is_some();
+    // A crate can read the bootstrap variable and then has to compile again
+    // without it, so Cargo must not give dependents this attempt's metadata.
+    let bootstrapped = cwd_remap.is_some_and(|remap| remap.bootstrap);
     // An earlier hit may have linked these very paths to the store's objects,
     // which are read-only so that nothing rewrites them in place. rustc would
     // refuse them rather than overwrite them.
@@ -1002,8 +1023,8 @@ fn compile_cached(
             // server's attempt, and treats hearing it twice as an error. Then
             // nothing is forwarded live, and everything but the announcements
             // is released below like a deferred run's.
-            let live = forwarded && !announced;
-            if announced {
+            let live = forwarded && !announced && !bootstrapped;
+            if announced || (forwarded && bootstrapped) {
                 deferred = true;
             }
             let output = crate::phase_timing::measure("compiler", || {
@@ -1016,7 +1037,29 @@ fn compile_cached(
                 )
             })
             .wrap_err("failed to execute rustc")?;
-            (output, None)
+            if bootstrapped && reads_bootstrap(&working_dir.join(&outputs.dep_info)) {
+                session::report_shim_debug(&format!(
+                    "{} reads RUSTC_BOOTSTRAP; compiling it again without the remap",
+                    invocation.crate_name()
+                ));
+                cwd_remapped = false;
+                let mut command = compiler_command(rustc, wrapper_argument);
+                command.args(&arguments).current_dir(&working_dir);
+                if let Some(flag) = &incremental_flag {
+                    command.arg(flag);
+                }
+                if let Some(permit) = &permit {
+                    permit.mark_held(&mut command);
+                }
+                let output = crate::phase_timing::measure("compiler", || {
+                    run_compiler_with(&mut command, false, false, eligible, &portable.mappings)
+                })
+                .wrap_err("failed to execute rustc")?;
+                deferred = forwarded;
+                (output, None)
+            } else {
+                (output, None)
+            }
         }
     };
     let local_run = local_run.finish();
@@ -1408,7 +1451,7 @@ fn compile_cached(
                         &candidates.literal
                     } else {
                         let state = if state_record_only {
-                            Some(StateToAttach::RecordOnly)
+                            Some(StateToAttach::RecordOnly { cwd_remapped })
                         } else {
                             learned
                                 .directory
@@ -1419,6 +1462,7 @@ fn compile_cached(
                                 .map(|directory| StateToAttach::Unit {
                                     directory,
                                     environment: &discovered.environment,
+                                    cwd_remapped,
                                 })
                         };
                         let (mappings, kind) = (&portable.mappings, unit_kind.as_deref());
@@ -2563,6 +2607,85 @@ fn release_builds_sessions_from_scratch(rustc_version: &str) -> bool {
         (1, minor) => minor > 100,
         (major, _) => major > 1,
     }
+}
+
+/// Appended to the state generation in the key of a result compiled with its
+/// working directory remapped: its debug info differs from one compiled
+/// without the flag.
+const CWD_REMAP_KEY: &str = "+cwd-remap";
+
+/// How `shared_incremental_any_path` compiles a unit that carries state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CwdRemap {
+    /// The compiler needs `RUSTC_BOOTSTRAP` to accept the flag.
+    bootstrap: bool,
+}
+
+impl CwdRemap {
+    /// Add the flag to one rustc command, after its other arguments.
+    fn apply(self, command: &mut Command) {
+        command.arg("-Zremap-cwd-prefix=.");
+        if self.bootstrap {
+            command.env("RUSTC_BOOTSTRAP", "1");
+            // Last, so no earlier list lets the crate turn on a feature.
+            command.arg("-Zallow-features=");
+        }
+    }
+}
+
+/// Whether this compilation can be remapped, and how.
+fn cwd_remap_for(rustc: &OsStr, arguments: &[OsString], crate_name: &str) -> Option<CwdRemap> {
+    let identity = compiler_identity(rustc).ok()?;
+    let arguments = profile_arguments(arguments);
+    // A build script's binary is keyed by the action that compiled it.
+    if session::is_cargo_build_script(crate_name) && session::compiles_only_a_binary(&arguments) {
+        return None;
+    }
+    cwd_remap_policy(
+        &identity.rustc_version,
+        &arguments,
+        std::env::var_os("RUSTC_BOOTSTRAP").is_some(),
+    )
+}
+
+/// Only compilers that leave a finished session untouched qualify, the same as
+/// for state at opt-level 1. A `RUSTC_BOOTSTRAP` the build already set is left
+/// to mean what it says, and on stable a `-Z` flag of the build's own must keep
+/// failing as it does without mbx.
+fn cwd_remap_policy(
+    rustc_version: &str,
+    arguments: &[OsString],
+    bootstrap_set: bool,
+) -> Option<CwdRemap> {
+    if bootstrap_set || !release_builds_sessions_from_scratch(rustc_version) {
+        return None;
+    }
+    let release = rustc_version.split_whitespace().nth(1)?;
+    let bootstrap = !release.ends_with("-nightly") && !release.ends_with("-dev");
+    let unstable = arguments.iter().enumerate().any(|(index, argument)| {
+        let argument = argument.to_string_lossy();
+        let flag = match argument.strip_prefix("-Z") {
+            Some("") => arguments
+                .get(index + 1)
+                .map(|flag| flag.to_string_lossy().into_owned()),
+            Some(flag) => Some(flag.to_string()),
+            None => None,
+        };
+        // A remap the build asked for itself is left as it is.
+        flag.is_some_and(|flag| bootstrap || flag.starts_with("remap-cwd-prefix"))
+    });
+    (!unstable).then_some(CwdRemap { bootstrap })
+}
+
+/// Whether the dep-info says the crate read `RUSTC_BOOTSTRAP` through `env!`
+/// or `option_env!`.
+fn reads_bootstrap(dep_info: &Path) -> bool {
+    std::fs::read_to_string(dep_info).is_ok_and(|text| {
+        text.lines().any(|line| {
+            line.strip_prefix("# env-dep:RUSTC_BOOTSTRAP")
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+        })
+    })
 }
 
 /// Whether a `-C` switch's value leaves it off, as rustc reads a boolean.
@@ -6153,9 +6276,10 @@ enum StateToAttach<'a> {
     Unit {
         directory: &'a Path,
         environment: &'a BTreeMap<String, Option<String>>,
+        cwd_remapped: bool,
     },
     /// Only the record of this checkout, naming no packed state.
-    RecordOnly,
+    RecordOnly { cwd_remapped: bool },
 }
 
 /// A unit's state record, and the packed state it names, ready to publish
@@ -6193,15 +6317,16 @@ fn attach_state<'o>(
 ) -> Result<Option<AttachedState>> {
     let started = Instant::now();
     let workspace_root = state_workspace_root()?;
-    let (unit, environment) = match state {
+    let (unit, environment, cwd_remapped) = match state {
         StateToAttach::Unit {
             directory,
             environment,
-        } => (directory, environment),
-        StateToAttach::RecordOnly => {
+            cwd_remapped,
+        } => (directory, environment, cwd_remapped),
+        StateToAttach::RecordOnly { cwd_remapped } => {
             let (directory, record) = state_directory(
                 staging,
-                &incremental::archive::describe(&workspace_root, None)?,
+                &incremental::archive::describe(&workspace_root, cwd_remapped, None)?,
             )?;
             blobs.push(record);
             blobs.push(directory.clone());
@@ -6215,7 +6340,7 @@ fn attach_state<'o>(
     let archive = staging.join(STATE_ARCHIVE_FILE);
     let mut file = std::fs::File::create(&archive)
         .wrap_err_with(|| format!("could not create {}", archive.display()))?;
-    if incremental::archive::pack_unit(unit, &workspace_root, &mut file)?.is_none() {
+    if incremental::archive::pack_unit(unit, &workspace_root, cwd_remapped, &mut file)?.is_none() {
         return Ok(None);
     }
     drop(file);
@@ -6229,7 +6354,7 @@ fn attach_state<'o>(
     let archive_digest = CacheDigest::blake3_file(&archive)?;
     let (directory, record) = state_directory(
         staging,
-        &incremental::archive::describe(&workspace_root, Some(&archive_digest))?,
+        &incremental::archive::describe(&workspace_root, cwd_remapped, Some(&archive_digest))?,
     )?;
     let report = PackedState {
         packed_bytes: archive_digest.size,
@@ -6285,7 +6410,11 @@ enum PreviousState {
 /// Anything simply not there, evicted or expired included, is
 /// [`PreviousState::Absent`]; an error means something was there and could
 /// not be read or unpacked, or the agent could not be asked.
-fn fetch_shared_state(compilation: &Compilation<'_>, unit: &Path) -> Result<PreviousState> {
+fn fetch_shared_state(
+    compilation: &Compilation<'_>,
+    unit: &Path,
+    cwd_remapped: bool,
+) -> Result<PreviousState> {
     let invocation = compilation.invocation_digest()?;
     let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
         task: prediction_task(&invocation),
@@ -6334,11 +6463,13 @@ fn fetch_shared_state(compilation: &Compilation<'_>, unit: &Path) -> Result<Prev
     let workspace_root = state_workspace_root()?;
     let record =
         std::fs::read(&record).wrap_err_with(|| format!("could not read {}", record.display()))?;
-    let description = incremental::archive::check_description(&record, &workspace_root)?;
+    let description =
+        incremental::archive::check_description(&record, &workspace_root, cwd_remapped)?;
     match description.fit {
         incremental::archive::Fit::Usable => {}
         incremental::archive::Fit::OtherWorkspace { .. } => return Ok(PreviousState::OtherRoot),
-        incremental::archive::Fit::OtherStateFormat { .. } => return Ok(PreviousState::Absent),
+        incremental::archive::Fit::OtherStateFormat { .. }
+        | incremental::archive::Fit::OtherRemap => return Ok(PreviousState::Absent),
     }
     let Some(packed) = description.packed_state else {
         return Ok(PreviousState::Absent);
@@ -6355,6 +6486,7 @@ fn fetch_shared_state(compilation: &Compilation<'_>, unit: &Path) -> Result<Prev
         unit,
         compilation.invocation.crate_name(),
         &workspace_root,
+        cwd_remapped,
         &path,
     )? {
         incremental::archive::Unpacked::Restored { bytes } => {

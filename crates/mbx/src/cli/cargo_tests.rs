@@ -496,6 +496,7 @@ pub(super) fn managed_target_config(root: &Path) -> Config {
         incremental: false,
         eager_incremental: false,
         shared_incremental: None,
+        shared_incremental_any_path: false,
         compiler_warm: None,
         share_out_dir: false,
         restore_hardlink: true,

@@ -136,6 +136,11 @@ struct Manifest {
     /// The checkout the state was compiled in. rustc's state, and mbx's unit
     /// names, only match a build at the same path.
     workspace_root: PathBuf,
+    /// Whether rustc recorded a virtual working directory in the state
+    /// (`-Zremap-cwd-prefix`), which lets a checkout at another path use it.
+    /// See the `shared_incremental_any_path` setting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cwd_remapped: bool,
     mbx_version: String,
     /// What names units on disk; see [`STATE_GENERATION`].
     state_generation: String,
@@ -164,11 +169,12 @@ struct ManifestHeader {
 }
 
 impl Manifest {
-    fn current(workspace_root: &Path) -> Self {
+    fn current(workspace_root: &Path, cwd_remapped: bool) -> Self {
         Self {
             format: FORMAT.into(),
             version: FORMAT_VERSION,
             workspace_root: workspace_root.to_path_buf(),
+            cwd_remapped,
             mbx_version: env!("CARGO_PKG_VERSION").into(),
             state_generation: STATE_GENERATION.into(),
             state_epoch: COPY_STATE_EPOCH,
@@ -179,9 +185,13 @@ impl Manifest {
     }
 
     /// Whether the state this manifest describes fits a build of this mbx at
-    /// `workspace_root`.
-    fn fit(&self, workspace_root: &Path) -> Fit {
-        if self.workspace_root != workspace_root {
+    /// `workspace_root`, one that remaps the working directory if
+    /// `cwd_remapped`.
+    fn fit(&self, workspace_root: &Path, cwd_remapped: bool) -> Fit {
+        // Remapped state records no real path, so only state compiled without
+        // the flag is tied to the checkout that packed it.
+        let anywhere = self.cwd_remapped && cwd_remapped;
+        if !anywhere && self.workspace_root != workspace_root && self.cwd_remapped == cwd_remapped {
             Fit::OtherWorkspace {
                 packed_at: self.workspace_root.clone(),
             }
@@ -189,6 +199,8 @@ impl Manifest {
             Fit::OtherStateFormat {
                 mbx_version: self.mbx_version.clone(),
             }
+        } else if self.cwd_remapped != cwd_remapped {
+            Fit::OtherRemap
         } else {
             Fit::Usable
         }
@@ -196,7 +208,7 @@ impl Manifest {
 
     /// Whether a build by this mbx gives units the names this archive holds.
     fn names_units_as_this_version(&self) -> bool {
-        let current = Self::current(&self.workspace_root);
+        let current = Self::current(&self.workspace_root, self.cwd_remapped);
         self.state_generation == current.state_generation
             && self.state_epoch == current.state_epoch
             && self.action_schema == current.action_schema
@@ -218,6 +230,9 @@ pub(crate) enum Fit {
     OtherStateFormat {
         mbx_version: String,
     },
+    /// Compiled with the working directory remapped for a build that does not
+    /// remap it, or the reverse. rustc would discard it.
+    OtherRemap,
 }
 
 /// What unpacking a unit did.
@@ -252,11 +267,12 @@ struct ExportUnit {
 /// check the state's fit before it fetches it.
 pub(crate) fn describe(
     workspace_root: &Path,
+    cwd_remapped: bool,
     packed_state: Option<&mbx_cache_core::CacheDigest>,
 ) -> Result<Vec<u8>> {
     let manifest = Manifest {
         packed_state: packed_state.cloned(),
-        ..Manifest::current(workspace_root)
+        ..Manifest::current(workspace_root, cwd_remapped)
     };
     Ok(serde_json::to_vec_pretty(&manifest)?)
 }
@@ -273,7 +289,11 @@ pub(crate) struct Description {
 /// Read a state record against a build of this mbx at `workspace_root`. An
 /// error means the record is damaged or not a state record at all; one of
 /// another format version is [`Fit::OtherStateFormat`].
-pub(crate) fn check_description(description: &[u8], workspace_root: &Path) -> Result<Description> {
+pub(crate) fn check_description(
+    description: &[u8],
+    workspace_root: &Path,
+    cwd_remapped: bool,
+) -> Result<Description> {
     let manifest = match parse_manifest(description, Path::new("the state record"))? {
         Ok(manifest) => manifest,
         Err(fit) => {
@@ -284,7 +304,7 @@ pub(crate) fn check_description(description: &[u8], workspace_root: &Path) -> Re
         }
     };
     Ok(Description {
-        fit: manifest.fit(workspace_root),
+        fit: manifest.fit(workspace_root, cwd_remapped),
         packed_state: manifest.packed_state,
     })
 }
@@ -296,6 +316,7 @@ pub(crate) fn check_description(description: &[u8], workspace_root: &Path) -> Re
 pub(crate) fn pack_unit(
     unit_dir: &Path,
     workspace_root: &Path,
+    cwd_remapped: bool,
     file: &mut std::fs::File,
 ) -> Result<Option<u64>> {
     let name = unit_dir
@@ -349,7 +370,7 @@ pub(crate) fn pack_unit(
     };
     let raw_bytes = write_archive(
         file,
-        &Manifest::current(workspace_root),
+        &Manifest::current(workspace_root, cwd_remapped),
         std::slice::from_ref(&unit),
     )?;
     drop(lock);
@@ -367,15 +388,24 @@ pub(crate) fn unpack_unit(
     unit_dir: &Path,
     crate_name: &str,
     workspace_root: &Path,
+    cwd_remapped: bool,
     packed: &Path,
 ) -> Result<Unpacked> {
-    unpack_unit_within(unit_dir, crate_name, workspace_root, packed, UNPACK_LIMITS)
+    unpack_unit_within(
+        unit_dir,
+        crate_name,
+        workspace_root,
+        cwd_remapped,
+        packed,
+        UNPACK_LIMITS,
+    )
 }
 
 fn unpack_unit_within(
     unit_dir: &Path,
     crate_name: &str,
     workspace_root: &Path,
+    cwd_remapped: bool,
     packed: &Path,
     limits: Limits,
 ) -> Result<Unpacked> {
@@ -403,7 +433,7 @@ fn unpack_unit_within(
         Ok(manifest) => manifest,
         Err(fit) => return Ok(Unpacked::Unfit(fit)),
     };
-    let fit = manifest.fit(workspace_root);
+    let fit = manifest.fit(workspace_root, cwd_remapped);
     if fit != Fit::Usable {
         return Ok(Unpacked::Unfit(fit));
     }

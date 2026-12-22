@@ -306,7 +306,8 @@ other failed upload, and the result is still published.
 
 Restored state helps only where rustc would have reused it locally:
 
-- The checkout must be at the same path. State packed in another checkout path
+- The checkout must be at the same path, unless
+  [`shared_incremental_any_path`](#state-that-fits-any-checkout-path) is on. State packed in another checkout path
   is not used: a crate with no state of its own compiles without any, the
   build warns once, and the result it stores records the new path and no
   state. The next build that compiles the crate at the new path stores state
@@ -367,6 +368,50 @@ An older mbx sharing the same store does not know the packed state belongs to
 a result. Its collection removes such objects first, and its
 `mbx cache import` leaves them out. Later builds then compile those crates
 from scratch once.
+
+#### State that fits any checkout path
+
+Where each build gets a checkout of its own, such as a new clone per task or
+runners with different work directories, carried state is never used, because
+rustc discards state compiled in another directory. To let a checkout at
+another path start from it, add:
+
+```toml
+# .mbx.toml
+shared_incremental = true
+shared_incremental_any_path = true
+```
+
+or set `MBX_SHARED_INCREMENTAL_ANY_PATH=1`. It is off by default. CI already
+turns `shared_incremental` on.
+
+A crate that carries state then compiles with rustc's
+`-Zremap-cwd-prefix=.`, which records `.` in place of the working directory.
+State compiled that way fits any path, so the first edit in a new clone starts
+from the state its previous result carried. The new clone needs the same
+store or [remote cache](/remote-cache) as the build that stored it.
+
+- **It needs rustc 1.100 or newer.** With an older compiler the setting does
+  nothing.
+- **It uses `RUSTC_BOOTSTRAP` on stable and beta.** The flag is unstable, so
+  mbx sets `RUSTC_BOOTSTRAP=1` for the rustc processes that take it, with
+  `-Zallow-features=` so a crate cannot turn on language features. A crate that
+  reads the variable with `env!` or `option_env!` is compiled again without
+  the flag, every time it compiles, and so keeps state tied to its path. A
+  build that sets `RUSTC_BOOTSTRAP` itself, or passes a `-Z` flag, is left
+  alone.
+- **Dependents of a crate compiled with `RUSTC_BOOTSTRAP` start later.**
+  Cargo normally starts them as soon as the crate's metadata is written. mbx
+  holds that signal until the compile ends, in case it has to compile the
+  crate again.
+- **Debug info records `.` as the working directory.** A debugger started
+  outside the checkout needs a source path mapping to find the source.
+- **Results have keys of their own.** Turning the setting on or off compiles
+  the crates that carry state once, and builds with and without it do not
+  restore each other's results for them.
+
+State restored at another path is still subject to the other limits above: it
+helps as far as rustc would have reused it in the directory it came from.
 
 ## Cargo incremental mode
 
