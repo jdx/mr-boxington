@@ -1469,6 +1469,23 @@ fn nextest_compiles_only_when_it_builds_the_tests_it_uses() {
 
 #[test]
 fn a_configured_target_is_among_the_profiles_a_command_builds() {
+    // `CARGO_BUILD_TARGET` outranks `build.target`, so check in a child
+    // that does not inherit one.
+    const CHILD: &str = "MBX_TEST_CONFIGURED_PROFILE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::cargo_tests::a_configured_target_is_among_the_profiles_a_command_builds",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("CARGO_BUILD_TARGET")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
     let workspace = tempfile::tempdir().unwrap();
     std::fs::create_dir(workspace.path().join(".cargo")).unwrap();
     std::fs::write(
@@ -1478,11 +1495,8 @@ fn a_configured_target_is_among_the_profiles_a_command_builds() {
     .unwrap();
     let arguments = ["clippy".to_owned(), "--fix".to_owned()];
     let built = cargo::built_profile_directories(workspace.path(), &arguments);
-    // `CARGO_BUILD_TARGET`, where a test run sets it, outranks the file.
-    let target =
-        std::env::var("CARGO_BUILD_TARGET").unwrap_or_else(|_| "wasm32-unknown-unknown".to_owned());
     assert!(
-        built.contains(&Path::new(&target).join("debug")),
+        built.contains(&PathBuf::from("wasm32-unknown-unknown/debug")),
         "{built:?}"
     );
 }
