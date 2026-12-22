@@ -129,7 +129,10 @@ pub(crate) fn volume_id(path: &Path) -> Option<String> {
 /// Btrfs mixes the subvolume into `f_fsid`, so there the root of the mount
 /// stands for everything reached through it. A subvolume deleted from inside a
 /// mount leaves a parent with the same name, while one with a mount of its own
-/// leaves a parent with another name once it is unmounted.
+/// leaves a parent with another name once it is unmounted. Where that mount is
+/// belongs to the name, since a subvolume can be mounted in two places. Seen
+/// through other mounts, as from a container, the name differs, which only
+/// keeps a deleted checkout for longer.
 #[cfg(target_os = "linux")]
 pub(crate) fn volume_id(path: &Path) -> Option<String> {
     const EXT: u32 = 0xef53;
@@ -139,7 +142,11 @@ pub(crate) fn volume_id(path: &Path) -> Option<String> {
     let (kind, id) = filesystem(path)?;
     match kind {
         EXT | ZFS => identifier(&id),
-        BTRFS => identifier(&filesystem(&mount_root(path)?)?.1),
+        BTRFS => {
+            let root = mount_root(path)?;
+            let id = identifier(&filesystem(&root)?.1)?;
+            Some(format!("{id}:{}", root.display()))
+        }
         _ => None,
     }
 }
