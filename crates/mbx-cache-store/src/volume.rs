@@ -126,29 +126,28 @@ pub(crate) fn volume_id(path: &Path) -> Option<String> {
 /// number, which is handed out at mount time, and another volume may hold it
 /// next.
 ///
-/// Btrfs mixes the subvolume into `f_fsid`, so there the root of the mount
-/// stands for everything reached through it. A subvolume deleted from inside a
-/// mount leaves a parent with the same name, while one with a mount of its own
-/// leaves a parent with another name once it is unmounted. Where that mount is
-/// belongs to the name, since a subvolume can be mounted in two places. Seen
-/// through other mounts, as from a container, the name differs, which only
-/// keeps a deleted checkout for longer.
+/// Where the mount is belongs to the name, since one filesystem can be mounted
+/// in two places: with a bind mount gone, the directory it covered may be on
+/// the same filesystem as the checkout that was reached through it. A volume
+/// mounted somewhere else later costs nothing, because the recorded path of its
+/// checkouts is not on it any more. Seen through other mounts, as from a
+/// container, the name differs, which only keeps a deleted checkout for longer.
+///
+/// Btrfs mixes the subvolume into `f_fsid`, so the root of the mount stands for
+/// everything reached through it. A subvolume deleted from inside a mount then
+/// leaves a parent with the same name.
 #[cfg(target_os = "linux")]
 pub(crate) fn volume_id(path: &Path) -> Option<String> {
     const EXT: u32 = 0xef53;
     const BTRFS: u32 = 0x9123_683e;
     const ZFS: u32 = 0x2fc1_2fc1;
 
-    let (kind, id) = filesystem(path)?;
-    match kind {
-        EXT | ZFS => identifier(&id),
-        BTRFS => {
-            let root = mount_root(path)?;
-            let id = identifier(&filesystem(&root)?.1)?;
-            Some(format!("{id}:{}", root.display()))
-        }
-        _ => None,
+    let root = mount_root(path)?;
+    let (kind, id) = filesystem(&root)?;
+    if !matches!(kind, EXT | BTRFS | ZFS) {
+        return None;
     }
+    Some(format!("{}:{}", identifier(&id)?, root.display()))
 }
 
 /// The magic number and `f_fsid` of the filesystem holding an existing path.

@@ -138,8 +138,10 @@ directory on it:
 cache_dir = "/Volumes/mbx/cache"
 ```
 
-Managed targets move with `cache_dir` unless `target.root` is set. Your checkouts
-can stay where they are; see
+Managed targets move with `cache_dir` unless `target.root` is an absolute path. On
+a different volume from the old ones, the next build starts with an empty target
+directory; see [Change target placement](/managed-targets#change-target-placement).
+Your checkouts can stay where they are; see
 [Checkouts on another volume](/managed-targets#checkouts-on-another-volume).
 
 ## Containers sharing a cache

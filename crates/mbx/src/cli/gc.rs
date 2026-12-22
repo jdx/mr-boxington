@@ -999,7 +999,7 @@ fn prune_probe_records(config: &Config) {
         &config.cache_dir,
         |path| {
             let volume = path.ancestors().find_map(|root| volumes.get(root));
-            store::recorded_checkout_is_live(&store, path, volume.map(String::as_str))
+            store::recorded_checkout_is_live(&store, path, volume.and_then(Option::as_deref))
         },
         false,
     );

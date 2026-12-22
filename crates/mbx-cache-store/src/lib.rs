@@ -278,7 +278,7 @@ pub fn record_build_receipt(
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos().try_into().unwrap_or(u64::MAX))
         .unwrap_or_default();
-    let receipt = BuildReceipt {
+    let mut receipt = BuildReceipt {
         version: BUILD_RECEIPT_VERSION,
         workspace_root: workspace_root.to_path_buf(),
         identity: identity.to_owned(),
@@ -291,6 +291,10 @@ pub fn record_build_receipt(
     let bytes = serde_json::to_vec(&receipt)?;
     write_atomic(&latest_receipt_path(store, workspace_root), &bytes)?;
     if let Some(group) = group {
+        // Nothing asks whether a group receipt's checkout is live, and an older
+        // mbx, which refuses the field, may be the one to export or protect it.
+        receipt.volume = None;
+        let bytes = serde_json::to_vec(&receipt)?;
         write_atomic(&group_receipt_path(store, group, run), &bytes)?;
     }
     Ok(())
@@ -3578,15 +3582,23 @@ pub fn checkout_is_live_on(store: &Path, workspace_root: &Path) -> bool {
     recorded_checkout_is_live(store, workspace_root, None)
 }
 
-/// The volume each recorded checkout was on, for those whose record names one.
-pub fn checkout_volumes(store: &Path) -> BTreeMap<PathBuf, String> {
-    let Ok(records) = walk_files(&store.join(CHECKOUTS_DIR)) else {
+/// The volume each recorded checkout was on, or nothing for one on the volume
+/// of `store`.
+///
+/// Different commands leave a checkout several records. The newest one says
+/// where it was last.
+pub fn checkout_volumes(store: &Path) -> BTreeMap<PathBuf, Option<String>> {
+    let Ok(entries) = walk_files(&store.join(CHECKOUTS_DIR)) else {
         return BTreeMap::new();
     };
-    records
+    let mut records = entries
         .into_iter()
         .filter_map(|entry| read_checkout_record(&entry.path))
-        .filter_map(|record| Some((record.workspace_root, record.volume?)))
+        .collect::<Vec<_>>();
+    records.sort_by(|a, b| (a.updated_secs, &a.volume).cmp(&(b.updated_secs, &b.volume)));
+    records
+        .into_iter()
+        .map(|record| (record.workspace_root, record.volume))
         .collect()
 }
 

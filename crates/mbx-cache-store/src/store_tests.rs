@@ -3564,7 +3564,10 @@ fn sweeps_a_checkout_by_the_volume_its_record_names() {
     let unmounted = record("unmounted", Some("another".into()));
     assert_eq!(
         checkout_volumes(&store),
-        BTreeMap::from([(directory.path().join("unmounted"), "another".to_owned())])
+        BTreeMap::from([(
+            directory.path().join("unmounted"),
+            Some("another".to_owned())
+        )])
     );
     let deleted = named_volume(directory.path()).map(|volume| record("deleted", Some(volume)));
 
@@ -3574,6 +3577,63 @@ fn sweeps_a_checkout_by_the_volume_its_record_names() {
     gc(&store, u64::MAX).unwrap();
     assert!(unmounted.exists());
     assert!(deleted.is_none_or(|path| !path.exists()));
+}
+
+#[test]
+fn takes_the_volume_of_a_checkout_from_its_newest_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let workspace_root = directory.path().join("project");
+    let record = |identity: &str, updated_secs: u64, volume: Option<&str>| {
+        let record = CheckoutRecord {
+            version: CHECKOUT_RECORD_VERSION,
+            target_dir: workspace_root.join("target"),
+            workspace_root: workspace_root.clone(),
+            updated_secs,
+            volume: volume.map(str::to_owned),
+        };
+        let path = checkout_record_path(&store, &identity.repeat(64), &workspace_root);
+        write_atomic(&path, &serde_json::to_vec(&record).unwrap()).unwrap();
+    };
+    let volume = || checkout_volumes(&store).remove(&workspace_root);
+    record("1", 10, Some("old"));
+    record("2", 20, Some("new"));
+    record("3", 5, Some("oldest"));
+    assert_eq!(volume(), Some(Some("new".to_owned())));
+    // Moved onto the volume of the store, which a record leaves unsaid.
+    record("0", 30, None);
+    assert_eq!(volume(), Some(None));
+}
+
+/// The store goes on tmpfs, so that a checkout in the temporary directory is on
+/// another volume.
+#[cfg(target_os = "linux")]
+#[test]
+fn leaves_the_volume_out_of_group_receipts() {
+    let checkout = tempfile::tempdir().unwrap();
+    let Ok(store) = tempfile::tempdir_in("/dev/shm") else {
+        eprintln!("skipped: no /dev/shm");
+        return;
+    };
+    let volume = checkout_volume(store.path(), checkout.path());
+    if volume.is_none() {
+        eprintln!("skipped: no second volume with an ID");
+        return;
+    }
+    let (run, identity) = ("a".repeat(64), "b".repeat(64));
+    record_build_receipt(
+        store.path(),
+        &run,
+        &identity,
+        checkout.path(),
+        Some("job"),
+        Vec::new(),
+    )
+    .unwrap();
+    let latest = read_build_receipt(&latest_receipt_path(store.path(), checkout.path())).unwrap();
+    assert_eq!(latest.volume, volume);
+    let group = std::fs::read_to_string(group_receipt_path(store.path(), "job", &run)).unwrap();
+    assert!(!group.contains("volume"), "{group}");
 }
 
 #[test]
