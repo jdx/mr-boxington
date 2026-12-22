@@ -795,7 +795,7 @@ fn unshare_below(root: &Path, build: &Path, directory: &Path, wanted: &[PathBuf]
     }
     let wait = directory
         .strip_prefix(root)
-        .is_ok_and(|relative| builds(build, relative, wanted));
+        .is_ok_and(|relative| builds(root, build, relative, wanted));
     let (outputs, nested) = readonly_outputs(directory);
     // A target directory nested in this one has locks of its own.
     for nested in nested {
@@ -827,9 +827,9 @@ fn unshare_below(root: &Path, build: &Path, directory: &Path, wanted: &[PathBuf]
 /// and Cargo may build the same profile for any target its configuration names,
 /// so each directory laid out that way counts rather than the configuration
 /// being read again here. A target has intermediates under `build`; a target
-/// directory nested in this one does not, or Cargo recorded its compiler there.
+/// directory nested in `root` does not, or Cargo recorded its compiler in it.
 /// Its build may be the one running this command.
-fn builds(build: &Path, profile: &Path, wanted: &[PathBuf]) -> bool {
+fn builds(root: &Path, build: &Path, profile: &Path, wanted: &[PathBuf]) -> bool {
     if wanted.iter().any(|wanted| wanted == profile) {
         return true;
     }
@@ -843,7 +843,9 @@ fn builds(build: &Path, profile: &Path, wanted: &[PathBuf]) -> bool {
         .first()
         .is_some_and(|host| host == Path::new(name.as_os_str()))
         && build.join(triple).is_dir()
-        && !build.join(triple).join(".rustc_info.json").exists()
+        && [root, build]
+            .iter()
+            .all(|directory| !directory.join(triple).join(".rustc_info.json").exists())
 }
 
 fn subdirectories(directory: &Path) -> Vec<PathBuf> {
@@ -2186,7 +2188,7 @@ mod materialization_tests {
         std::fs::create_dir_all(root.path().join("wasm32-unknown-unknown")).unwrap();
         std::fs::write(nested.join(".rustc_info.json"), "{}").unwrap();
         let wanted = [PathBuf::from("debug")];
-        let builds = |profile: &str| builds(root.path(), Path::new(profile), &wanted);
+        let builds = |profile: &str| builds(root.path(), root.path(), Path::new(profile), &wanted);
 
         assert!(builds("debug"));
         assert!(builds("wasm32-unknown-unknown/debug"));
@@ -2197,6 +2199,15 @@ mod materialization_tests {
         // With a separate build directory a nested target has no record of its
         // own, and nothing there either.
         assert!(!builds("split/debug"));
+        // Its record counts even where the build directory has the same name.
+        let build = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(build.path().join("nested")).unwrap();
+        assert!(!super::builds(
+            root.path(),
+            build.path(),
+            Path::new("nested/debug"),
+            &wanted
+        ));
     }
 
     #[cfg(unix)]
