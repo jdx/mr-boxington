@@ -11863,6 +11863,100 @@ fn a_dependent_hits_across_proc_macro_builds_that_differ_by_bytes() {
     assert_eq!(count(&stats, "hits"), 1, "{stats}");
 }
 
+/// rustc gives a proc macro another crate hash in another directory, under the
+/// same key. A crate compiled against one copy must not be restored beside the
+/// other, which rustc refuses to load it with.
+#[test]
+fn a_dependent_is_not_restored_beside_a_proc_macro_with_another_crate_hash() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let one = directory.path().join("one");
+    let two = directory.path().join("two");
+    for project in [&one, &two] {
+        let write = |path: &str, contents: &str| {
+            let path = project.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"macros\", \"other\", \"user\"]\nresolver = \"2\"\n",
+        );
+        write(
+            "macros/Cargo.toml",
+            "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+        );
+        write(
+            "macros/src/lib.rs",
+            "#[proc_macro]\npub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \"42\".parse().unwrap()\n}\n",
+        );
+        for name in ["other", "user"] {
+            write(
+                &format!("{name}/Cargo.toml"),
+                &format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmacros = {{ path = \"../macros\" }}\n"
+                ),
+            );
+            write(
+                &format!("{name}/src/lib.rs"),
+                "pub use macros::answer;\npub const ANSWER: u8 = macros::answer!();\n",
+            );
+        }
+        write(
+            "user/tests/it.rs",
+            "#[test]\nfn answer() {\n    assert_eq!(user::ANSWER, user::answer!());\n}\n",
+        );
+        generate_lockfile(project);
+    }
+    let build = |project: &Path, arguments: &[&str]| {
+        let arguments = [&["build", "--offline"], arguments].concat();
+        // Target views would take the target directories away with the store.
+        cargo_with(
+            project,
+            &store,
+            &directory.path().join("report.json"),
+            &arguments,
+            &[
+                ("MBX_TARGET_VIEWS", "0"),
+                ("MBX_LEARNED_INCREMENTAL", "0"),
+                ("MBX_SHARED_INCREMENTAL", "0"),
+            ],
+        )
+        .0
+    };
+    build(&one, &["-p", "other"]);
+    // The store is evicted, but the first checkout keeps the macro it built.
+    std::fs::rename(&store, directory.path().join("evicted")).unwrap();
+    build(&two, &["-p", "other"]);
+    // Without a record the dependents are keyed by bytes, which would avoid the
+    // bad restore without reading the metadata of a real library.
+    let record = |project: &Path| -> serde_json::Value {
+        let records = find_files(&project.join("target"), |path| {
+            file_name_is(path, |name| name.ends_with(".mbx-action"))
+                && path.to_string_lossy().contains("macros")
+        });
+        assert_eq!(records.len(), 1, "{records:?}");
+        serde_json::from_slice(&std::fs::read(&records[0]).unwrap()).unwrap()
+    };
+    let (first, second) = (record(&one), record(&two));
+    assert_eq!(first["action"], second["action"]);
+    assert!(first["metadata"].is_object() || first["metadata"].is_string());
+    assert_ne!(first["metadata"], second["metadata"]);
+    // A crate the store has never seen is unconsulted rather than missed.
+    let compiled = |stats: &serde_json::Value| count(stats, "misses") + count(stats, "unconsulted");
+    let stats = build(&one, &["-p", "user"]);
+    assert_eq!(count(&stats, "hits"), 0, "{stats}");
+    assert_eq!(compiled(&stats), 1, "{stats}");
+    let stats = build(&two, &["--tests"]);
+    assert_eq!(count(&stats, "hits"), 0, "{stats}");
+    assert!(compiled(&stats) > 0, "{stats}");
+    // Beside the macro it was compiled against, the same crate is restored.
+    std::fs::remove_dir_all(two.join("target")).unwrap();
+    let stats = build(&two, &["-p", "user"]);
+    assert_eq!(count(&stats, "hits"), 2, "{stats}");
+    assert_eq!(compiled(&stats), 0, "{stats}");
+}
+
 /// A binary whose build script asks the MSVC linker to export symbols is
 /// cached with the import library and export file `link.exe` writes beside it,
 /// and a second checkout restores all three.
