@@ -721,6 +721,7 @@ fn msvc_toolset_identity(report: &str) -> Option<String> {
         let line = line.trim();
         // ASCII lowercasing keeps every byte offset.
         let lower = line.to_ascii_lowercase();
+        // The last one: a directory can carry either extension too.
         let Some(end) = [".exe", ".dll"]
             .iter()
             .flat_map(|extension| lower.match_indices(extension))
@@ -728,7 +729,7 @@ fn msvc_toolset_identity(report: &str) -> Option<String> {
             .filter(|&end| {
                 !lower[end..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '\\')
             })
-            .min()
+            .max()
         else {
             continue;
         };

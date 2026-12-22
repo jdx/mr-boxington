@@ -1052,3 +1052,12 @@ fn a_report_without_compiler_passes_has_no_toolset_identity() {
         msvc_toolset_identity("cl : Command line error D8003 : missing source filename").is_none()
     );
 }
+
+#[test]
+fn a_directory_named_like_a_binary_is_not_the_compiler_pass() {
+    let report = r" C:\VS.exe (old.dll)\bin\Hostx64\x64\cl.exe:  Version 19.44.35229.0";
+    assert_eq!(
+        msvc_toolset_identity(report).unwrap(),
+        "hostx64/x64/cl.exe 19.44.35229.0\n"
+    );
+}
