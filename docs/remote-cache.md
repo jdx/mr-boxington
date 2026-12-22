@@ -454,7 +454,8 @@ and all referenced blobs are remotely durable.
 
 Rust workspace crates do not acquire action promises. They still look up and
 publish completed cache results; only dependencies outside the workspace wait
-for another runner's compilation.
+for another runner's compilation. Builds on one machine can also
+[wait for each other's workspace crates](/how-it-works#machine-wide-scheduling).
 
 Claims are keyed by the pre-discovery invocation digest because a cold runner
 does not yet know the compiler-discovered inputs in the final action key. They

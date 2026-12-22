@@ -5566,6 +5566,7 @@ fn stalled_progress_cannot_stop_admission_or_a_flight_timeout() {
                 FlightWait {
                     notice: Duration::from_millis(5),
                     limit: Some(Duration::from_millis(30)),
+                    ..Default::default()
                 },
                 || {},
                 crate::session::report_shim_progress
@@ -5794,6 +5795,7 @@ fn a_flight_wait_repeats_feedback_until_the_holder_finishes() {
         FlightWait {
             notice: interval,
             limit: Some(Duration::from_secs(10)),
+            ..Default::default()
         },
         || {},
         |message| {
@@ -5812,6 +5814,31 @@ fn a_flight_wait_repeats_feedback_until_the_holder_finishes() {
         assert!(message.starts_with("still waiting ("));
         assert!(message.contains("example_crate"));
         assert!(message.contains("reuse its result if it matches"));
+    }
+}
+
+/// A workspace flight's holder that left nothing is not queued behind again.
+#[test]
+fn a_workspace_flight_waiter_releases_when_the_holder_left_nothing() {
+    for (adapter, released) in [(WORKSPACE_FLIGHT, true), ("rustc", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut holder = Some(flight_at(dir.path(), adapter, "failed").unwrap());
+        let mut waiter = flight_at_inner(
+            dir.path(),
+            adapter,
+            "failed",
+            "example_crate",
+            FlightWait {
+                notice: Duration::ZERO,
+                ..Default::default()
+            },
+            || {},
+            |_| drop(holder.take()),
+        )
+        .unwrap();
+        assert!(waiter.waited());
+        waiter.finish_restore(false);
+        assert_eq!(waiter.released(), released, "{adapter}");
     }
 }
 
@@ -5844,6 +5871,7 @@ fn a_flight_wait_times_out_without_a_phantom_holder() {
         FlightWait {
             notice: Duration::MAX,
             limit: Some(Duration::from_millis(35)),
+            ..Default::default()
         },
         || {},
         |message| messages.push(message.to_owned()),

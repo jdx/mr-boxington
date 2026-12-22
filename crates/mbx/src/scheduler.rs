@@ -2066,7 +2066,7 @@ impl Flight {
         }
         let outcome = if hit {
             "restore hit"
-        } else if self.published_while_waiting() {
+        } else if self.published_while_waiting() || self.adapter == WORKSPACE_FLIGHT {
             self.release();
             "restore missed, flight released"
         } else {
@@ -2237,13 +2237,44 @@ impl Drop for Flight {
 /// runs. `None` means flights could not be used or the wait reached its
 /// limit; the compilation just runs.
 pub(crate) fn flight(adapter: &'static str, invocation: &str, label: &str) -> Option<Flight> {
+    join(adapter, invocation, label, FlightWait::default())
+}
+
+/// The adapter of a workspace crate's flight, keyed by action rather than
+/// invocation. Nothing queues behind a miss here: a holder that left nothing
+/// usually failed to compile these exact inputs, and every other checkout
+/// would otherwise repeat that failure in turn.
+const WORKSPACE_FLIGHT: &str = "rustc-action";
+
+/// Join the flight for one workspace crate's action key.
+///
+/// `expected` is how long the compile took when the prediction behind the key
+/// was made. A new key has no record of its own to bound the wait by.
+pub(crate) fn workspace_flight(
+    action: &str,
+    label: &str,
+    expected: Option<Duration>,
+) -> Option<Flight> {
+    let policy = FlightWait {
+        expected,
+        ..Default::default()
+    };
+    join(WORKSPACE_FLIGHT, action, label, policy)
+}
+
+fn join(
+    adapter: &'static str,
+    invocation: &str,
+    label: &str,
+    policy: FlightWait,
+) -> Option<Flight> {
     let pool = pool()?;
     match flight_at_inner(
         &pool.dir,
         adapter,
         invocation,
         label,
-        FlightWait::default(),
+        policy,
         || {},
         crate::session::report_shim_progress,
     ) {
@@ -2261,6 +2292,8 @@ const FLIGHT_WAIT_MIN: Duration = Duration::from_secs(10 * 60);
 struct FlightWait {
     notice: Duration,
     limit: Option<Duration>,
+    /// The compile time to expect when the flight has no record of one.
+    expected: Option<Duration>,
 }
 
 impl Default for FlightWait {
@@ -2268,6 +2301,7 @@ impl Default for FlightWait {
         Self {
             notice: SLOW_WAIT_NOTICE,
             limit: None,
+            expected: None,
         }
     }
 }
@@ -2328,7 +2362,7 @@ fn flight_at_inner(
     let started = Instant::now();
     if waited {
         let previous = std::fs::read(record_path(&path)).ok();
-        let previous_duration = previous_compiler_duration(previous.as_deref());
+        let previous_duration = previous_compiler_duration(previous.as_deref()).or(policy.expected);
         let limit = policy
             .limit
             .unwrap_or_else(|| duration_wait_limit(previous_duration));
