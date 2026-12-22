@@ -3220,6 +3220,7 @@ fn a_bypass_reads_output_paths_in_every_spelling() {
         linked("x86_64-unknown-linux-gnu"),
         [PathBuf::from("my_tool")]
     );
+    assert!(linked("my-board").contains(&PathBuf::from("my_tool.exe")));
     assert_eq!(
         linked("x86_64-pc-windows-msvc"),
         ["my_tool.exe", "my_tool.lib", "my_tool.exp", "my_tool.pdb"].map(PathBuf::from)

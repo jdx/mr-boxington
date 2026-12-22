@@ -6061,8 +6061,8 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
 }
 
 /// What linking a `crate_type` for `target`, or else the host, may write, with
-/// what an MSVC link writes beside it. A custom target specification says too
-/// little, so it gets every suffix.
+/// what an MSVC link writes beside it. A target specification file, or a name
+/// that shows no known system, says too little, so it gets every suffix.
 fn link_output_names(crate_type: &str, stem: &str, target: Option<&str>) -> Vec<String> {
     let target = target.unwrap_or(if cfg!(windows) {
         "windows"
@@ -6073,7 +6073,28 @@ fn link_output_names(crate_type: &str, stem: &str, target: Option<&str>) -> Vec<
     } else {
         "unix"
     });
-    let custom = target.ends_with(".json");
+    // A custom target may also be named without its file.
+    let custom = target.ends_with(".json")
+        || ![
+            "aix",
+            "android",
+            "apple",
+            "bsd",
+            "cygwin",
+            "emscripten",
+            "fuchsia",
+            "illumos",
+            "linux",
+            "none",
+            "redox",
+            "solaris",
+            "uefi",
+            "unix",
+            "wasm",
+            "windows",
+        ]
+        .iter()
+        .any(|system| target.contains(system));
     let windows = custom || target.contains("windows") || target.contains("cygwin");
     let wasm = custom || target.contains("wasm") || target.contains("emscripten");
     let uefi = custom || target.contains("uefi");
