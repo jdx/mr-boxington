@@ -137,7 +137,12 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
         let action = crate::phase_timing::measure("key", || {
             invocation.action_bound_to(candidate, prediction.path_binding())
         })?;
-        lookup.record(&action, &invocation_digest, &prediction);
+        lookup.record(
+            &action,
+            &invocation_digest,
+            &prediction,
+            could_share_workspace(&invocation),
+        );
         // A restore that fails is a miss, not a bypass. Bypassing would leave
         // the compilation uncached and publish nothing, so a partial or corrupt
         // entry would fail the same way on every later build; compiling and
@@ -517,6 +522,7 @@ impl LookupState {
         action: &CcAction,
         invocation: &CacheDigest,
         prediction: &CcInputPrediction,
+        could_share_workspace: bool,
     ) {
         self.attempted = true;
         self.diagnostic = prediction.path_specific.then(|| {
@@ -535,6 +541,12 @@ impl LookupState {
                     CacheDigest::blake3(root.as_bytes()),
                 );
             }
+            if could_share_workspace {
+                components.insert(
+                    crate::explain::UNSHARED_WORKSPACE_COMPONENT.into(),
+                    CacheDigest::blake3(b"unshared"),
+                );
+            }
             mbx_cache_core::ActionDiagnostic {
                 action: action.digest.clone(),
                 components,
@@ -542,6 +554,12 @@ impl LookupState {
             }
         });
     }
+}
+
+/// Whether turning `share_workspace_root` on would change this compilation.
+/// Preprocessed output keeps its literal paths either way.
+fn could_share_workspace(invocation: &CcInvocation) -> bool {
+    !invocation.is_preprocessing() && !session::share_workspace_root_requested()
 }
 
 /// Restore through the prediction a flight left behind.
@@ -575,7 +593,12 @@ fn restore_flight_prediction(
     if recorded_action.is_some_and(|recorded| recorded != &action.digest) {
         bail!("the action promise no longer matches its predicted inputs");
     }
-    lookup.record(&action, invocation_digest, &prediction);
+    lookup.record(
+        &action,
+        invocation_digest,
+        &prediction,
+        could_share_workspace(invocation),
+    );
     let restored = restore_result(
         &action,
         invocation,
