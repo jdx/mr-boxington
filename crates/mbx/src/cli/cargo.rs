@@ -317,7 +317,7 @@ fn cargo_with_settings_bypass_log_and_roots(
         #[cfg(unix)]
         repair_launchers_for_plain_launch(&roots, &expanded);
         // An earlier build may have restored outputs here.
-        unshare_for_unwrapped_compilers(&roots, &expanded);
+        unshare_for_unwrapped_compilers(&roots.target_dir, roots.build_dir.as_deref(), &expanded);
         // `arguments` carries any install scratch directory checked above.
         let outcome = super::launch::plain_launch(&cargo, arguments, rustc.as_deref());
         if view_lease.is_some() {
@@ -597,7 +597,11 @@ fn cargo_with_settings_bypass_log_and_roots(
     }
     let runtime = runtime.enable_all().build()?;
 
-    unshare_for_unwrapped_compilers(&roots, &expanded);
+    // A lane is only used without a separate build directory, and the one Cargo
+    // reported is then the target directory the lane left, which this command
+    // neither writes nor should wait for.
+    let build_dir = roots.build_dir.as_deref().filter(|_| check_lane.is_none());
+    unshare_for_unwrapped_compilers(&roots.target_dir, build_dir, &expanded);
 
     // Compared once Cargo is done, so a lockfile that changed underneath the
     // build is not taken for the one it compiled.
@@ -1192,20 +1196,25 @@ fn repair_launchers_for_plain_launch(roots: &Roots, arguments: &[String]) {
 
 /// Prepare the output directories of a command whose compilers may skip the
 /// shim. `arguments` are what Cargo will run, with any alias expanded.
-fn unshare_for_unwrapped_compilers(roots: &Roots, arguments: &[String]) {
+/// `build_dir` is the separate build directory the command may be using.
+fn unshare_for_unwrapped_compilers(
+    target_dir: &Path,
+    build_dir: Option<&Path>,
+    arguments: &[String],
+) {
     if !starts_compilers_unwrapped(arguments) {
         return;
     }
     let wanted = crate::target_seed::profile_directories(arguments);
-    let build = roots.build_dir.as_deref().unwrap_or(&roots.target_dir);
+    let build = build_dir.unwrap_or(target_dir);
     // A build directory is walked from itself even when it is inside the
     // target: its profiles are waited for, and a link to it is not followed.
-    if let Some(build_dir) = &roots.build_dir
-        && *build_dir != roots.target_dir
+    if let Some(build_dir) = build_dir
+        && build_dir != target_dir
     {
         crate::materialize::unshare_readonly_outputs(build_dir, build, &wanted);
     }
-    crate::materialize::unshare_readonly_outputs(&roots.target_dir, build, &wanted);
+    crate::materialize::unshare_readonly_outputs(target_dir, build, &wanted);
 }
 
 /// Place the editor's explicit target inside the checkout's managed view.

@@ -660,12 +660,27 @@ fn clippy_fix_rewrites_outputs_a_cache_hit_restored() {
         }
     }
     assert!(readonly > 0, "clippy should leave metadata in the target");
+    // A build in the profile the lane left must not hold the lane up.
+    let profile = second.path().join("target/debug");
+    std::fs::create_dir_all(&profile).unwrap();
+    let lock = std::fs::File::create(profile.join(".cargo-lock")).unwrap();
+    lock.lock().unwrap();
+    let (finished, done) = std::sync::mpsc::channel();
+    let watchdog = std::thread::spawn(move || {
+        let waited = done
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .is_err();
+        drop(lock);
+        waited
+    });
     // Fails the run itself if the restored metadata is still read-only.
     clippy(
         second.path(),
         "fix.json",
         &["clippy", "--offline", "--fix", "--allow-no-vcs"],
     );
+    finished.send(()).unwrap();
+    assert!(!watchdog.join().unwrap(), "the fix waited for target/debug");
 }
 
 #[cfg(unix)]
