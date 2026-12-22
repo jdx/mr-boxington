@@ -2307,15 +2307,21 @@ fn search_output_tree(
     commit: Option<&str>,
 ) -> Result<(Vec<String>, bool)> {
     // A script writes a path however its format does: `{:?}` doubles every
-    // Windows separator, and some write forward slashes. The action key keeps
+    // Windows separator and writes a control character as `\u{1b}`, and some
+    // write forward slashes. The action key keeps
     // the unescaped spellings, so these are only searched for.
     let written = roots
         .iter()
         .map(|(name, needles)| {
             let written = needles
                 .iter()
-                .flat_map(|needle| written_spellings(needle))
-                .map(|(spelling, _)| spelling)
+                .flat_map(|needle| {
+                    let debug = format!("{needle:?}");
+                    written_spellings(needle)
+                        .into_iter()
+                        .map(|(spelling, _)| spelling)
+                        .chain([debug[1..debug.len() - 1].to_string()])
+                })
                 .collect::<BTreeSet<_>>();
             (*name, written)
         })
@@ -3984,6 +3990,14 @@ mod tests {
             let (found, _) = search_output_tree(out_dir.path(), &roots, None).unwrap();
             assert_eq!(found, ["CARGO_MANIFEST_DIR"], "{written}");
         }
+
+        // `{:?}` escapes a control character differently from JSON.
+        let root = "/work/\u{1b}/package";
+        let roots = [("CARGO_MANIFEST_DIR", BTreeSet::from([root.to_string()]))];
+        let out_dir = tempfile::tempdir().unwrap();
+        std::fs::write(out_dir.path().join("generated.rs"), format!("{root:?}")).unwrap();
+        let (found, _) = search_output_tree(out_dir.path(), &roots, None).unwrap();
+        assert_eq!(found, ["CARGO_MANIFEST_DIR"]);
     }
 
     #[test]
