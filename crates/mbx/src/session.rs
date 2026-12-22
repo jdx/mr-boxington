@@ -2642,8 +2642,11 @@ fn run_transparent_rustc(
         use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 
         let compiler = crate::phase_timing::phase("compiler");
+        let run = crate::scheduler::CompilerRun::start();
         let waited = command.spawn().and_then(|mut child| {
+            crate::scheduler::note_compiler_spawned(&child);
             let status = child.wait()?;
+            crate::scheduler::note_compiler_exited();
             let mut exit_code = 1;
             // SAFETY: the child owns a valid process handle until it is
             // dropped, and `exit_code` is a valid out pointer.
@@ -2654,14 +2657,15 @@ fn run_transparent_rustc(
                 Ok((exit_code, status))
             }
         });
+        let run = run.finish();
         drop(compiler);
         match waited {
             Ok((exit_code, status)) => {
-                // Windows reports no CPU time of reaped children, so there is
-                // no core count to learn here.
+                let own_permit = permit.is_some();
                 drop(permit);
                 if let Some(demand) = &demand {
                     crate::scheduler::record_compiler_memory(demand, &status);
+                    crate::scheduler::record_compiler_cpu(demand, &status, run, own_permit);
                 }
                 if let Some(objects) = objects {
                     objects.remove_superseded(&status);

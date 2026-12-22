@@ -57,7 +57,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
+use std::process::{Child, ExitStatus};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -2768,8 +2768,20 @@ pub(crate) fn record_compiler_memory(demand: &Demand, status: &ExitStatus) {
 static COMPILER_SPAWNED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 static COMPILER_EXITED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
+/// Count what `child` and the processes it starts use, so that it can be read
+/// back once they have exited. Unix does this itself, for every child.
+pub(crate) fn measure_child(child: &Child) {
+    #[cfg(windows)]
+    if let Some(usage) = crate::job_usage::JobUsage::current() {
+        usage.add(child);
+    }
+    #[cfg(not(windows))]
+    let _ = child;
+}
+
 /// Note that a compiler process has just been started.
-pub(crate) fn note_compiler_spawned() {
+pub(crate) fn note_compiler_spawned(child: &Child) {
+    measure_child(child);
     if let Ok(mut spawned) = COMPILER_SPAWNED.lock() {
         *spawned = Some(Instant::now());
     }
@@ -6274,7 +6286,15 @@ fn child_peak_rss_bytes() -> Option<u64> {
     Some(bytes).filter(|bytes| *bytes > 0)
 }
 
-#[cfg(not(unix))]
+/// On Windows, the peak committed memory of the largest process this shim
+/// ran, the linker a compiler started included. Commit rather than resident
+/// memory is what runs out there.
+#[cfg(windows)]
+fn child_peak_rss_bytes() -> Option<u64> {
+    crate::job_usage::JobUsage::current()?.peak_process_bytes()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn child_peak_rss_bytes() -> Option<u64> {
     None
 }
@@ -6296,7 +6316,12 @@ pub(crate) fn child_cpu_time() -> Option<Duration> {
     Some(time(usage.ru_utime)? + time(usage.ru_stime)?)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn child_cpu_time() -> Option<Duration> {
+    crate::job_usage::JobUsage::current()?.cpu_time()
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn child_cpu_time() -> Option<Duration> {
     None
 }

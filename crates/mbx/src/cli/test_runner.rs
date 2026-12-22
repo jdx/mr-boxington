@@ -574,7 +574,10 @@ pub fn dispatch() -> Option<ExitCode> {
         let started = std::time::Instant::now();
         let status = command
             .spawn()
-            .and_then(|child| wait_following(child, permit.as_ref().map(|(_, permit)| permit)))
+            .and_then(|child| {
+                crate::scheduler::measure_child(&child);
+                wait_following(child, permit.as_ref().map(|(_, permit)| permit))
+            })
             .wrap_err_with(|| format!("failed to run {}", Path::new(&executable).display()))?;
         let wall = started.elapsed();
         if let Some((demand, permit)) = permit {

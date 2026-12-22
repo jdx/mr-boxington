@@ -1740,7 +1740,7 @@ fn run_compiler_deferring(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    crate::scheduler::note_compiler_spawned();
+    crate::scheduler::note_compiler_spawned(&child);
     if let Some(action) = &mut action {
         action.started();
     }
