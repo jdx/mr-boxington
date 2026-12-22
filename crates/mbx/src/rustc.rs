@@ -5826,7 +5826,7 @@ pub(crate) fn clear_linked_outputs_before_bypass(described: &[OsString]) {
 }
 
 /// The files a restore may have linked that rustc writes for `arguments`.
-/// Some need not exist: a target this does not look at only adds names.
+/// Some need not exist.
 fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
     let mut out_dir = None;
     let mut explicit = None;
@@ -5836,6 +5836,7 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
     let mut emits = Vec::new();
     let mut crate_types = Vec::new();
     let mut test = false;
+    let mut target = None;
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
         let Some(argument) = argument.to_str() else {
@@ -5876,6 +5877,7 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
                 );
             }
             "--test" => test = true,
+            "--target" => target = value().and_then(|target| target.into_string().ok()),
             // Their operand is not the source file, however it is spelled.
             "--allow"
             | "--cap-lints"
@@ -5896,7 +5898,6 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
             | "--remap-path-prefix"
             | "--remap-path-scope"
             | "--sysroot"
-            | "--target"
             | "--warn"
             | "-A"
             | "-D"
@@ -5989,7 +5990,7 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
                         "bin" => stem,
                         _ => library_stem.as_deref().unwrap_or(stem),
                     };
-                    link_output_names(crate_type, stem)
+                    link_output_names(crate_type, stem, target.as_deref())
                 })
                 .collect(),
             _ => continue,
@@ -5999,34 +6000,58 @@ fn bypassed_output_paths(arguments: &[OsString]) -> Vec<PathBuf> {
     paths
 }
 
-/// What linking a `crate_type` may write, under any target's prefix and suffix,
-/// with what an MSVC link writes beside it.
-fn link_output_names(crate_type: &str, stem: &str) -> Vec<String> {
-    match crate_type {
-        "lib" | "rlib" => vec![format!("lib{stem}.rlib")],
-        "staticlib" => vec![format!("lib{stem}.a"), format!("{stem}.lib")],
-        // AIX names its dynamic libraries `.a`.
+/// What linking a `crate_type` for `target`, or else the host, may write, with
+/// what an MSVC link writes beside it. A custom target specification says too
+/// little, so it gets every suffix.
+fn link_output_names(crate_type: &str, stem: &str, target: Option<&str>) -> Vec<String> {
+    let target = target.unwrap_or(if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_vendor = "apple") {
+        "apple"
+    } else if cfg!(target_os = "aix") {
+        "aix"
+    } else {
+        "unix"
+    });
+    let custom = target.ends_with(".json");
+    let windows = custom || target.contains("windows") || target.contains("cygwin");
+    let wasm = custom || target.contains("wasm") || target.contains("emscripten");
+    let uefi = custom || target.contains("uefi");
+    let apple = custom || target.contains("apple");
+    let aix = custom || target.contains("aix");
+    let unix = custom || !(windows || wasm || uefi || apple || aix);
+    let names = match crate_type {
+        "lib" | "rlib" => vec![(true, format!("lib{stem}.rlib"))],
+        "staticlib" => vec![
+            (true, format!("lib{stem}.a")),
+            (windows || uefi, format!("{stem}.lib")),
+        ],
         "dylib" | "cdylib" | "proc-macro" => vec![
-            format!("lib{stem}.so"),
-            format!("lib{stem}.dylib"),
-            format!("lib{stem}.a"),
-            format!("{stem}.dll"),
-            format!("{stem}.dll.lib"),
-            format!("{stem}.dll.exp"),
-            format!("{stem}.pdb"),
-            format!("{stem}.wasm"),
+            (unix, format!("lib{stem}.so")),
+            (apple, format!("lib{stem}.dylib")),
+            // AIX names its dynamic libraries `.a`.
+            (aix, format!("lib{stem}.a")),
+            (windows, format!("{stem}.dll")),
+            (windows, format!("{stem}.dll.lib")),
+            (windows, format!("{stem}.dll.exp")),
+            (windows, format!("{stem}.pdb")),
+            (wasm, format!("{stem}.wasm")),
         ],
         "bin" => vec![
-            stem.to_owned(),
-            format!("{stem}.exe"),
-            format!("{stem}.wasm"),
-            format!("{stem}.efi"),
-            format!("{stem}.pdb"),
-            format!("{stem}.lib"),
-            format!("{stem}.exp"),
+            (unix || apple || aix, stem.to_owned()),
+            (windows, format!("{stem}.exe")),
+            (windows, format!("{stem}.lib")),
+            (windows, format!("{stem}.exp")),
+            (windows || uefi, format!("{stem}.pdb")),
+            (uefi, format!("{stem}.efi")),
+            (wasm, format!("{stem}.wasm")),
         ],
         _ => Vec::new(),
-    }
+    };
+    names
+        .into_iter()
+        .filter_map(|(written, name)| written.then_some(name))
+        .collect()
 }
 
 /// Whether the store and a restore may share `path` with the target directory

@@ -3197,10 +3197,16 @@ fn a_bypass_reads_output_paths_in_every_spelling() {
             PathBuf::from("deps/demo.d"),
         ]
     );
-    let linked = paths(&["src/my-tool.rs", "--out-dir", "out"]);
-    for name in ["my_tool", "my_tool.exe", "my_tool.pdb", "libmy_tool.rlib"] {
-        assert!(linked.contains(&PathBuf::from("out").join(name)), "{name}");
-    }
+    let linked =
+        |target: &str| paths(&["src/my-tool.rs", "--crate-type", "bin", "--target", target]);
+    assert_eq!(
+        linked("x86_64-unknown-linux-gnu"),
+        [PathBuf::from("my_tool")]
+    );
+    assert_eq!(
+        linked("x86_64-pc-windows-msvc"),
+        ["my_tool.exe", "my_tool.lib", "my_tool.exp", "my_tool.pdb"].map(PathBuf::from)
+    );
     assert_eq!(
         paths(&["--crate-name", "demo", "-o", "bin/demo"]),
         [PathBuf::from("bin/demo")]
