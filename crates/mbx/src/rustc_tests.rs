@@ -3168,7 +3168,7 @@ fn a_bypassed_compilation_unlinks_the_read_only_outputs_it_will_write() {
     .map(OsString::from)
     .to_vec();
     arguments.push(directory.path().into());
-    clear_linked_outputs_before_bypass(&arguments);
+    clear_linked_outputs_before_bypass(OsStr::new("rustc"), &arguments);
 
     let left: Vec<bool> = names
         .iter()
@@ -3177,6 +3177,23 @@ fn a_bypassed_compilation_unlinks_the_read_only_outputs_it_will_write() {
     // Metadata was not asked for, and the last file is another unit's.
     assert_eq!(left, [false, false, true, true]);
     assert_eq!(std::fs::read(&store).unwrap(), b"object");
+}
+
+#[test]
+fn a_bypass_asks_rustc_what_only_the_source_declares() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("lib.rs");
+    std::fs::write(
+        &source,
+        "#![crate_name = \"real\"]\n#![crate_type = \"rlib\"]\n",
+    )
+    .unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let arguments = [source.into_os_string()];
+    assert_eq!(
+        declared_in_source(&rustc, &arguments),
+        ["--crate-name", "real", "--crate-type", "rlib"].map(OsString::from)
+    );
 }
 
 #[test]

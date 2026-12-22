@@ -2557,7 +2557,7 @@ fn run_transparent_rustc(
     if !only_prints(described) {
         // An earlier restore may have left read-only links where this
         // compiler is about to write.
-        crate::rustc::clear_linked_outputs_before_bypass(described);
+        crate::rustc::clear_linked_outputs_before_bypass(&rustc, described);
     }
     let (incremental_flag, incremental_state) = bypassed
         .and_then(|bypass| crate::rustc::bypassed_library_incremental(&rustc, described, bypass))

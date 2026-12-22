@@ -5820,9 +5820,69 @@ fn replay_unforwarded(output: &Output) -> Result<()> {
 /// A bypass may be for arguments the parser does not model, so the paths are
 /// read off the command line here rather than asked of [`RustcInvocation`].
 /// `described` is the command line with any `@argfile` expanded.
-pub(crate) fn clear_linked_outputs_before_bypass(described: &[OsString]) {
-    let outputs = bypassed_output_paths(described);
+pub(crate) fn clear_linked_outputs_before_bypass(rustc: &OsStr, described: &[OsString]) {
+    let mut arguments = described.to_vec();
+    arguments.extend(declared_in_source(rustc, described));
+    let outputs = bypassed_output_paths(&arguments);
     crate::materialize::clear_linked_outputs(outputs.iter().map(PathBuf::as_path));
+}
+
+/// The `--crate-name` and `--crate-type` that only the source declares, as
+/// arguments. rustc is asked, since attributes can be conditional. Cargo
+/// passes both, so only a compiler run by hand pays for this.
+fn declared_in_source(rustc: &OsStr, described: &[OsString]) -> Vec<OsString> {
+    let has = |flag: &str| {
+        described.iter().any(|argument| {
+            argument.to_str().is_some_and(|argument| {
+                argument
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+            })
+        })
+    };
+    let names_crate = has("--crate-name");
+    let names_type = has("--crate-type") || has("--test");
+    // Without a source file there is nothing to ask about, and asking about
+    // standard input would consume what the compilation is to read.
+    let has_source = described.iter().any(|argument| {
+        let argument = argument.to_string_lossy();
+        !argument.starts_with('-') && argument.ends_with(".rs")
+    });
+    if names_crate && names_type || !has_source {
+        return Vec::new();
+    }
+    let Ok(output) = std::process::Command::new(rustc)
+        .args(described)
+        .args(["--print=crate-name", "--print=file-names"])
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let output = String::from_utf8_lossy(&output.stdout);
+    let mut lines = output.lines();
+    let mut declared = Vec::new();
+    if let Some(name) = lines.next().filter(|_| !names_crate) {
+        declared.extend(["--crate-name".into(), name.into()]);
+    }
+    if !names_type {
+        for file in lines {
+            // Kinds that write the same files need not be told apart.
+            let kind = match Path::new(file).extension().and_then(OsStr::to_str) {
+                Some("rlib") => "rlib",
+                // AIX names its dynamic libraries `.a` too.
+                Some("a") => "staticlib,dylib",
+                Some("lib") => "staticlib",
+                Some("so" | "dylib" | "dll") => "dylib",
+                _ => "bin",
+            };
+            declared.extend(["--crate-type".into(), kind.into()]);
+        }
+    }
+    declared
 }
 
 /// The files a restore may have linked that rustc writes for `arguments`.
