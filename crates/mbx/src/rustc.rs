@@ -2743,7 +2743,10 @@ impl RelativeOutDir {
             })
             .collect();
         if restored != text {
-            std::fs::write(dep_info, restored)?;
+            // Atomically: a write cut short would leave a dep-info that names
+            // too few inputs, and publication reads it next.
+            crate::util::write_advisory(dep_info, restored.as_bytes())
+                .map_err(std::io::Error::other)?;
         }
         Ok(())
     }

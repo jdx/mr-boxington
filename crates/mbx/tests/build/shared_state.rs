@@ -951,7 +951,12 @@ fn shared_incremental_any_path_carries_state_to_another_checkout() {
                 directories.push(path);
             } else if name.starts_with("base-") && name.ends_with(".d") {
                 let text = std::fs::read_to_string(path).unwrap();
-                outputs.push(text.split(": ").next().unwrap().to_string());
+                outputs.extend(
+                    text.lines()
+                        // `# env-dep:` comments can hold a colon too.
+                        .filter(|line| !line.starts_with('#'))
+                        .filter_map(|line| Some(line.split_once(": ")?.0.to_string())),
+                );
             }
         }
     }
