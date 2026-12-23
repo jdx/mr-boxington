@@ -57,6 +57,12 @@ still be recovered from its digest by trying candidates. The script's outputs
 are stored as written, so a value that it prints or writes into `OUT_DIR` is in
 the cache.
 
+A checkout path that the script prints becomes the receiving checkout's own
+path when the result is restored, including one printed as a Windows 8.3 short
+name such as `CHECKO~1`. When a file in `OUT_DIR` names the checkout, the result
+is reused only at that path. mbx does not recognize a path that shortens only
+some of the checkout's directory names.
+
 A script that emits neither kind of rerun directive uses Cargo's package-wide
 default. mbx hashes the package tree into the action key, excluding the target
 directory and version-control metadata. This content key is stricter than

@@ -111,6 +111,13 @@ fn unit(profile: &Path, package: &str, hash: &str) -> PathBuf {
     unit
 }
 
+fn exact(path: &str) -> Spelling {
+    Spelling {
+        text: path.to_owned(),
+        numbered: false,
+    }
+}
+
 fn donor(directory: &Path) -> Donor {
     Donor {
         directory: directory.to_path_buf(),
@@ -271,7 +278,22 @@ fn launcher(unit: &Path, identity: &str) -> PathBuf {
         ),
     )
     .unwrap();
+    preserve_real(&launcher);
     launcher
+}
+
+/// The compiled script mbx keeps beside the one it stands in for.
+fn preserve_real(launcher: &Path) {
+    std::fs::write(
+        crate::session::build_script_real_path(launcher),
+        b"compiled build script",
+    )
+    .unwrap();
+}
+
+/// The name this mbx is pinned under.
+fn running_identity() -> String {
+    crate::build_script::pinned_binary_identity(&std::env::current_exe().unwrap()).unwrap()
 }
 
 /// Pin `content` as the mbx binary `identity` names in `profile`.
@@ -287,42 +309,18 @@ fn pin(profile: &Path, identity: &str, content: &[u8]) {
 
 #[cfg(unix)]
 #[test]
-fn the_pinned_binary_a_copied_launcher_names_comes_along() {
+fn a_copied_launcher_starts_the_running_mbx_and_not_the_donors() {
     let from = tempfile::tempdir().unwrap();
     let to = tempfile::tempdir().unwrap();
     let profile = from.path().join("debug");
-    launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
-    pin(&profile, "0123abcd", b"mbx");
-    // No copied launcher names this one, so it is not worth carrying.
-    pin(&profile, "unreferenced", b"an older mbx");
-
-    let outcome = seed(
-        to.path(),
-        &[PathBuf::from("debug")],
-        &registry(),
-        &[donor(from.path())],
-    );
-
-    assert_eq!(outcome.units, 1);
-    let shims = to.path().join("debug/.mbx-build-script-shims");
-    assert_eq!(std::fs::read(shims.join("0123abcd/mbx")).unwrap(), b"mbx");
-    assert!(!shims.join("unreferenced").exists());
-}
-
-/// A profile can hold pinned binaries and no `build/`: its `build/` was
-/// deleted, or an earlier copy was interrupted. The donor's binaries used to
-/// be renamed into place as one directory, which fails over an existing one,
-/// and the copied launchers were left naming a binary that was not there.
-#[cfg(unix)]
-#[test]
-fn a_profile_that_already_pins_a_binary_gets_the_one_its_launchers_name() {
-    let from = tempfile::tempdir().unwrap();
-    let to = tempfile::tempdir().unwrap();
-    let profile = from.path().join("debug");
-    launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
-    pin(&profile, "0123abcd", b"the donor's mbx");
+    let original = launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
+    let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    crate::materialize::set_modified(&original, modified).unwrap();
+    pin(&profile, "0123abcd", b"an older mbx");
+    // A `build/` that was deleted, or a copy that was interrupted, leaves
+    // binaries behind, and one can have the name the donor's launcher uses.
     let destination = to.path().join("debug");
-    pin(&destination, "89ef4567", b"this checkout's mbx");
+    pin(&destination, "0123abcd", b"an older mbx");
 
     let outcome = seed(
         to.path(),
@@ -332,26 +330,42 @@ fn a_profile_that_already_pins_a_binary_gets_the_one_its_launchers_name() {
     );
 
     assert_eq!(outcome.units, 1);
-    let shims = destination.join(".mbx-build-script-shims");
+    let copied = destination.join("build/serde/0123456789abcdef/out/build_script_build");
+    let identity = running_identity();
     assert_eq!(
-        std::fs::read(shims.join("0123abcd/mbx")).unwrap(),
-        b"the donor's mbx"
+        crate::build_script::pinned_identity(&copied).as_deref(),
+        Some(identity.as_str())
+    );
+    assert_eq!(pinned_len(&destination, &identity), running_len());
+    assert_eq!(
+        std::fs::metadata(&copied).unwrap().modified().unwrap(),
+        modified,
+        "Cargo reads this time for freshness"
     );
     assert_eq!(
-        std::fs::read(shims.join("89ef4567/mbx")).unwrap(),
-        b"this checkout's mbx"
+        crate::build_script::pinned_identity(&original).as_deref(),
+        Some("0123abcd"),
+        "the donor's launcher should be left as it was"
     );
 }
 
-#[cfg(unix)]
+/// An mbx that could not install its launcher leaves a complete copy of
+/// itself at the build script's path.
 #[test]
-fn a_unit_whose_launcher_names_a_binary_the_donor_lost_is_not_copied() {
+fn a_copied_complete_mbx_is_replaced_and_an_unwrapped_script_is_not() {
     let from = tempfile::tempdir().unwrap();
     let to = tempfile::tempdir().unwrap();
     let profile = from.path().join("debug");
-    launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
-    launcher(&unit(&profile, "serde", "fedcba9876543210"), "89ef4567");
-    pin(&profile, "89ef4567", b"mbx");
+    let name = format!("build_script_build{}", std::env::consts::EXE_SUFFIX);
+    let wrapped = unit(&profile, "serde", "0123456789abcdef")
+        .join("out")
+        .join(&name);
+    std::fs::write(&wrapped, b"an older mbx").unwrap();
+    preserve_real(&wrapped);
+    let plain = unit(&profile, "serde", "fedcba9876543210")
+        .join("out")
+        .join(&name);
+    std::fs::write(&plain, b"compiled build script").unwrap();
 
     let outcome = seed(
         to.path(),
@@ -360,21 +374,44 @@ fn a_unit_whose_launcher_names_a_binary_the_donor_lost_is_not_copied() {
         &[donor(from.path())],
     );
 
-    // Cargo compiles the build script of the unit left out, which pins the
-    // binary its new launcher names.
-    assert_eq!(outcome.units, 1);
+    assert_eq!(outcome.units, 2);
+    let units = to.path().join("debug/build/serde");
+    let replaced = std::fs::read(units.join("0123456789abcdef/out").join(&name)).unwrap();
+    #[cfg(unix)]
+    assert!(replaced.starts_with(b"#!"));
+    #[cfg(mbx_build_script_launcher)]
+    assert_eq!(
+        crate::build_script_launcher::trailer_identity(&replaced),
+        Some(running_identity().as_str())
+    );
+    assert_ne!(replaced, b"an older mbx");
+    assert_eq!(
+        std::fs::read(units.join("fedcba9876543210/out").join(&name)).unwrap(),
+        b"compiled build script"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_unit_whose_launcher_cannot_be_given_a_binary_is_not_copied() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    let profile = from.path().join("debug");
+    launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
+    // A file where the pinned binaries go, so none can be put there.
     let destination = to.path().join("debug");
+    std::fs::create_dir_all(&destination).unwrap();
+    std::fs::write(destination.join(".mbx-build-script-shims"), b"").unwrap();
+
+    let outcome = seed(
+        to.path(),
+        &[PathBuf::from("debug")],
+        &registry(),
+        &[donor(from.path())],
+    );
+
+    assert_eq!(outcome.units, 0);
     assert!(!destination.join("build/serde/0123456789abcdef").exists());
-    assert!(destination.join("build/serde/fedcba9876543210").is_dir());
-    assert_eq!(
-        std::fs::read_dir(destination.join(".mbx-build-script-shims"))
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name())
-            .collect::<Vec<_>>(),
-        ["89ef4567"],
-        "nothing should be left of a binary that was never pinned"
-    );
     assert!(
         std::fs::read_dir(&destination)
             .unwrap()
@@ -1314,7 +1351,7 @@ fn a_donor_path_deep_in_a_large_output_file_is_found() {
     contents.splice(at..at, b"/donor/checkout/target".iter().copied());
     std::fs::write(directory.path().join("big.bin"), contents).unwrap();
 
-    let found = donor_path_in_files(directory.path(), &["/donor/checkout/target".to_string()]);
+    let found = donor_path_in_files(directory.path(), &[exact("/donor/checkout/target")]);
 
     assert_eq!(found.as_deref(), Some("/donor/checkout/target"));
 }
@@ -1330,7 +1367,7 @@ fn binary_output_preserves_split_unicode_and_lossy_donor_matches() {
         let mut contents = vec![0xfe; SCAN_CHUNK - 2];
         contents.extend_from_slice(raw);
         std::fs::write(&file, contents).unwrap();
-        let found = donor_path_in_files(directory.path(), &[expected.to_owned()]);
+        let found = donor_path_in_files(directory.path(), &[exact(expected)]);
         assert_eq!(found.as_deref(), Some(expected));
     }
 }
@@ -1344,7 +1381,7 @@ fn a_donor_path_spelled_with_forward_slashes_is_found() {
     )
     .unwrap();
 
-    let found = donor_path_in_files(directory.path(), &[r"C:\work\donor\target".to_string()]);
+    let found = donor_path_in_files(directory.path(), &[exact(r"C:\work\donor\target")]);
 
     assert!(found.is_some());
 }
@@ -1356,7 +1393,7 @@ fn output_past_the_scan_budget_keeps_the_unit_out() {
     let handle = std::fs::File::create(&file).unwrap();
     handle.set_len(SCAN_BUDGET + 1).unwrap();
 
-    let found = donor_path_in_files(directory.path(), &["/donor".to_string()]);
+    let found = donor_path_in_files(directory.path(), &[exact("/donor")]);
 
     assert!(found.is_some_and(|reason| reason.contains("scan budget")));
 }
@@ -1577,62 +1614,6 @@ fn a_lane_takes_the_compiler_record_of_the_same_lane() {
     );
 }
 
-#[cfg(any(unix, mbx_build_script_launcher))]
-#[test]
-fn a_launcher_trailer_pins_the_donors_binary_in_the_receiving_profile() {
-    use crate::build_script_launcher as launcher;
-    let donor_profile = tempfile::tempdir().unwrap();
-    let profile = tempfile::tempdir().unwrap();
-    let staging = tempfile::tempdir().unwrap();
-    let identity = "0123456789abcdef";
-    let pinned = donor_profile
-        .path()
-        .join(launcher::SHIMS_DIRECTORY)
-        .join(identity);
-    std::fs::create_dir_all(&pinned).unwrap();
-    std::fs::write(pinned.join("mbx.exe"), b"donor mbx").unwrap();
-    let mut bytes = b"launcher program".to_vec();
-    bytes.extend(launcher::trailer(identity).unwrap());
-    std::fs::create_dir_all(staging.path().join("out")).unwrap();
-    std::fs::write(staging.path().join("out/build-script-build.exe"), bytes).unwrap();
-    // The preserved script and a complete mbx copy name no binary.
-    std::fs::write(
-        staging.path().join("out/build_script_build-1.exe.mbx-real"),
-        b"real",
-    )
-    .unwrap();
-    std::fs::write(
-        staging.path().join("out/build-script-other.exe"),
-        b"mbx itself",
-    )
-    .unwrap();
-
-    pin_trailer_launchers(
-        staging.path(),
-        profile.path(),
-        donor_profile.path(),
-        "mbx.exe",
-    )
-    .unwrap();
-    assert_eq!(
-        std::fs::read(
-            profile
-                .path()
-                .join(launcher::SHIMS_DIRECTORY)
-                .join(identity)
-                .join("mbx.exe")
-        )
-        .unwrap(),
-        b"donor mbx"
-    );
-
-    // A donor that no longer has the binary leaves the unit uncopied.
-    let empty = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir().unwrap();
-    assert!(pin_trailer_launchers(staging.path(), other.path(), empty.path(), "mbx.exe").is_err());
-    assert!(!other.path().join(launcher::SHIMS_DIRECTORY).exists());
-}
-
 fn msvc_policy(set: bool) -> DatePolicy {
     DatePolicy::new(
         crate::ar::ArDeterminism::Auto,
@@ -1845,4 +1826,76 @@ fn seeding_copies_a_run_with_archives_only_under_a_matching_record() {
     let second = tempfile::tempdir().unwrap();
     assert_eq!(seed_into(second.path()).units, 2);
     assert!(copied(second.path(), "bbbbbbbbbbbbbbbb"));
+}
+
+#[cfg(windows)]
+#[test]
+fn an_earlier_short_name_of_a_donor_in_stdout_is_found() {
+    let from = tempfile::tempdir().unwrap();
+    let checkout = from.path().join("donor-checkout-one");
+    std::fs::create_dir(&checkout).unwrap();
+    let Some(short) = crate::util::short_spelling(&checkout) else {
+        eprintln!("skipped: this volume has no 8.3 names");
+        return;
+    };
+    let unit = from.path().join("unit");
+    std::fs::create_dir_all(unit.join("run")).unwrap();
+    std::fs::write(
+        unit.join("run/stdout"),
+        format!("cargo:include={}\\target\\include\n", short.display()),
+    )
+    .unwrap();
+    let donor = Donor {
+        workspace_root: checkout.clone(),
+        ..donor(&from.path().join("managed"))
+    };
+
+    assert!(foreign_path_in_output(&unit, &donor).is_some());
+    std::fs::remove_dir(&checkout).unwrap();
+    assert!(foreign_path_in_output(&unit, &donor).is_some());
+
+    // Another directory takes the name, so the checkout gets a new one.
+    std::fs::create_dir(from.path().join("donor-checkout-two")).unwrap();
+    std::fs::create_dir(&checkout).unwrap();
+    assert_ne!(crate::util::short_spelling(&checkout), Some(short));
+    assert!(foreign_path_in_output(&unit, &donor).is_some());
+}
+
+#[test]
+fn a_short_name_start_needs_the_number_that_follows() {
+    let start = Spelling {
+        text: r"C:\work\CH".to_owned(),
+        numbered: true,
+    };
+    let names = |text: &str| names_spelling(text.as_bytes(), &start);
+    assert!(names(r"cargo:root=C:\work\CHECKO~2\target"));
+    assert!(names(r"C:\work\CHANGES C:\work\CH1A2B~1"));
+    assert!(!names(r"C:\work\CHANGES\PROGRA~1"));
+    // Nothing is known of a name that starts outside ASCII, and a neighbour
+    // with a long name is still not it.
+    let unknown = Spelling {
+        text: r"C:\work\".to_owned(),
+        numbered: true,
+    };
+    assert!(!names_spelling(br"C:\work\tools\bin", &unknown));
+    assert!(names_spelling(br"C:\work\_CHECK~1\bin", &unknown));
+}
+
+#[test]
+fn a_numbered_short_name_split_across_chunks_is_found() {
+    let directory = tempfile::tempdir().unwrap();
+    let start = Spelling {
+        text: r"C:\work\CH".to_owned(),
+        numbered: true,
+    };
+    let path = br"C:\work\CHECKO~2\target";
+    for before in 1..path.len() {
+        let mut content = vec![b'x'; SCAN_CHUNK - before];
+        content.extend_from_slice(path);
+        std::fs::write(directory.path().join("file"), content).unwrap();
+        assert!(
+            donor_path_in_files(directory.path(), std::slice::from_ref(&start)).is_some(),
+            "{before} bytes before the boundary"
+        );
+    }
 }

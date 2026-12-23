@@ -5,6 +5,115 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// `path` as Windows spells it with 8.3 short names, where that differs from
+/// `path` itself. `None` when the path does not exist or its volume keeps no
+/// short names. Separators stay as they were written.
+#[cfg(windows)]
+pub(crate) fn short_spelling(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut buffer = vec![0u16; wide.len().max(260)];
+    loop {
+        let size = u32::try_from(buffer.len()).ok()?;
+        // SAFETY: `wide` is NUL-terminated, and `size` is the length of the
+        // writable `buffer`.
+        let length =
+            unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), size) } as usize;
+        if length == 0 {
+            return None;
+        }
+        // A buffer that is too small is answered with the size it needs.
+        if length < buffer.len() {
+            let short = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+            return (short.as_os_str() != path.as_os_str()).then_some(short);
+        }
+        buffer.resize(length + 1, 0);
+    }
+}
+
+/// Only Windows has short names.
+#[cfg(not(windows))]
+pub(crate) fn short_spelling(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// The start of a path's 8.3 spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShortStart {
+    pub(crate) text: String,
+    /// Whether `text` ends inside a generated name, so that the rest of that
+    /// name has to hold its `~1`. Otherwise `text` is the whole spelling.
+    pub(crate) numbered: bool,
+}
+
+/// How any 8.3 spelling of a Windows `path` starts, whether the directory is
+/// there, is gone, or was made again, or `None` when it has none of its own.
+///
+/// The number in a short name changes when the directory is made again and
+/// cannot be worked out once it is gone, but Windows keeps the first two
+/// usable characters before a long name's extension in every form it gives
+/// one, so this ends after those.
+pub(crate) fn short_start(
+    path: &str,
+    exists: impl Fn(&Path) -> bool,
+    short_spelling: impl Fn(&Path) -> Option<PathBuf>,
+) -> Option<ShortStart> {
+    let path = path.trim_end_matches(['\\', '/']);
+    // The nearest directory above it that is still there, with its separator so that a
+    // drive means its root.
+    let end = path
+        .rmatch_indices(['\\', '/'])
+        .map(|(index, _)| index + 1)
+        .find(|&end| exists(Path::new(&path[..end])))?;
+    let short = short_spelling(Path::new(&path[..end]));
+    let mut prefix = short.as_ref().map_or_else(
+        || path[..end].to_owned(),
+        |short| short.to_string_lossy().into_owned(),
+    );
+    for name in path[end..].split(['\\', '/']) {
+        if !prefix.ends_with(['\\', '/']) {
+            prefix.push('\\');
+        }
+        if is_short_name(name) {
+            prefix.push_str(name);
+            continue;
+        }
+        // Spaces and dots are dropped, and what else is not allowed replaced.
+        // The part after the last dot is kept apart, as the extension.
+        let name = name.trim_start_matches(['.', ' ']);
+        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        prefix.extend(
+            stem.chars()
+                .filter(|character| !matches!(character, ' ' | '.'))
+                .take(2)
+                .take_while(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+                })
+                .map(|character| character.to_ascii_uppercase()),
+        );
+        return Some(ShortStart {
+            text: prefix,
+            numbered: true,
+        });
+    }
+    short.is_some().then_some(ShortStart {
+        text: prefix,
+        numbered: false,
+    })
+}
+
+/// Whether `name` already fits 8.3, so that Windows gives it no other name.
+fn is_short_name(name: &str) -> bool {
+    let (stem, extension) = name.split_once('.').unwrap_or((name, ""));
+    let plain = |part: &str| {
+        part.chars()
+            .all(|character| character.is_ascii_alphanumeric() || "-_~$!#%&@()".contains(character))
+    };
+    (1..=8).contains(&stem.len()) && extension.len() <= 3 && plain(stem) && plain(extension)
+}
+
 /// Preserve PATH order and duplicates. Only overlap independent probes once
 /// the scan has spent a millisecond on I/O, as on a network or WSL mount.
 pub(crate) fn filter_paths(
@@ -935,6 +1044,92 @@ pub fn random_string(length: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn a_deleted_path_prefix_agrees_with_the_names_windows_gives() {
+        let root = tempfile::tempdir().unwrap();
+        for name in [
+            "checkout-one",
+            "a.checkout",
+            "a.b.checkout",
+            ".hidden-checkout",
+            "a b-checkout",
+            "x+y=checkout",
+            "ab.c",
+            "é-checkout",
+        ] {
+            let path = root.path().join(name);
+            // Later names of one start get a hash in place of most letters.
+            for suffix in ["", "1", "2", "3", "4", "5", "6"] {
+                let path = PathBuf::from(format!("{}{suffix}", path.display()));
+                std::fs::create_dir(&path).unwrap();
+                let Some(short) = short_spelling(&path) else {
+                    continue;
+                };
+                std::fs::remove_dir(&path).unwrap();
+                let start = short_start(&path.to_string_lossy(), Path::exists, short_spelling);
+                std::fs::create_dir(&path).unwrap();
+                assert!(
+                    start.as_ref().is_some_and(|start| {
+                        short
+                            .to_string_lossy()
+                            .strip_prefix(start.text.as_str())
+                            // A name that was short already is known in full.
+                            .is_some_and(|rest| {
+                                if start.numbered {
+                                    rest.contains('~')
+                                } else {
+                                    rest.is_empty()
+                                }
+                            })
+                    }),
+                    "{} is {}, not {start:?}",
+                    path.display(),
+                    short.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_deleted_path_is_recognized_by_how_its_short_name_started() {
+        let prefix = |path: &str, existing: &str, short: Option<&str>| {
+            short_start(
+                path,
+                |candidate| candidate == Path::new(existing),
+                |_| short.map(PathBuf::from),
+            )
+            .map(|start| (start.text, start.numbered))
+        };
+        assert_eq!(
+            prefix(r"C:\work\checkout-one", r"C:\work\", None),
+            Some((r"C:\work\CH".to_owned(), true))
+        );
+        assert_eq!(
+            prefix(
+                r"C:\my work\.a b-checkout\target",
+                r"C:\my work\",
+                Some(r"C:\MYWORK~1\")
+            ),
+            Some((r"C:\MYWORK~1\AB".to_owned(), true))
+        );
+        // The extension is no part of the start.
+        assert_eq!(
+            prefix(r"C:\work\a.checkout", r"C:\work\", None),
+            Some((r"C:\work\A".to_owned(), true))
+        );
+        // The deleted name was short already, and a directory below it was not.
+        assert_eq!(
+            prefix(r"C:\work\a\long-named-app", r"C:\work\", None),
+            Some((r"C:\work\a\LO".to_owned(), true))
+        );
+        assert_eq!(prefix(r"C:\work\a", r"C:\work\", None), None);
+        assert_eq!(
+            prefix(r"C:\my work\a", r"C:\my work\", Some(r"C:\MYWORK~1\")),
+            Some((r"C:\MYWORK~1\a".to_owned(), false))
+        );
+    }
+
     #[test]
     fn slow_path_scan_probes_each_remaining_entry_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};

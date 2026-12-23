@@ -24,9 +24,10 @@
 //! - Each unit is copied beside its final name and renamed into place, so an
 //!   interrupted copy never leaves a fingerprint without its outputs.
 //! - A copied build script is a launcher for the mbx pinned beside its
-//!   profile, and Cargo reruns it without compiling it again. The binary a
-//!   unit's launchers name is pinned in the receiving profile before the unit
-//!   is renamed into place, so no unit is ever there without it.
+//!   profile, and Cargo reruns it without compiling it again. Each is replaced
+//!   with a launcher for the running mbx, pinned in the receiving profile,
+//!   before the unit is renamed into place, so no unit is ever there without
+//!   it.
 //!
 //! A unit copied from the other checkout that this build does not use is
 //! removed later by [`crate::target_units`] like any other unused unit.
@@ -436,7 +437,7 @@ fn seed_profile(
             let Some(hash) = unit.file_name() else {
                 continue;
             };
-            match copy_unit(&unit, source, destination, name, hash, donor, dates) {
+            match copy_unit(&unit, destination, name, hash, donor, dates) {
                 Ok(()) => units += 1,
                 Err(error) => log::debug!("did not copy {}: {error}", unit.display()),
             }
@@ -456,14 +457,14 @@ fn try_lock(path: &Path) -> std::io::Result<Option<fslock::LockFile>> {
 /// next donor this profile has been built.
 ///
 /// A copied build script is a launcher that execs an mbx pinned beside its
-/// profile, and Cargo runs it without compiling it again. So the binary each
-/// launcher names is pinned in `profile`, from `donor_profile`, before the
-/// unit is renamed into place: a copy that is interrupted, or a binary that
-/// cannot be pinned, leaves no unit behind whose build script cannot start.
+/// profile, and Cargo runs it without compiling it again. So each is replaced
+/// with one for the running mbx, pinned in `profile`, before the unit is
+/// renamed into place: a copy that is interrupted, or a binary that cannot be
+/// pinned, leaves no unit behind whose build script cannot start. The donor's
+/// own mbx is not used, since an older one would restore cached runs that this
+/// one refuses.
 fn copy_unit(
     unit: &Path,
-    #[cfg_attr(not(any(unix, mbx_build_script_launcher)), allow(unused_variables))]
-    donor_profile: &Path,
     profile: &Path,
     package: &str,
     hash: &std::ffi::OsStr,
@@ -494,11 +495,8 @@ fn copy_unit(
         donor,
     };
     let copied = copy_tree(unit, &staging, &links).and_then(|()| {
-        #[cfg(unix)]
         // The unit ends up at `build/<package>/<hash>` below the profile.
-        retarget_launchers(&staging, profile, 3, Some(donor_profile))?;
-        #[cfg(all(not(unix), mbx_build_script_launcher))]
-        pin_trailer_launchers(&staging, profile, donor_profile, "mbx.exe")?;
+        replace_launchers(&staging, profile, &std::env::current_exe()?, 3)?;
         std::fs::create_dir_all(profile.join("build").join(package))?;
         std::fs::rename(&staging, &final_path)
     });
@@ -624,7 +622,7 @@ pub(crate) fn repair_launchers(profile: &Path, wait: bool) {
     let (found, mut failure) = launchers(&build);
     for (launcher, depth) in found {
         let repaired = crate::build_script::retarget_launcher(&launcher, profile, depth)
-            .and_then(|()| pin_launcher_binary(&launcher, profile, |_| std::env::current_exe()));
+            .and_then(|()| pin_launcher_binary(&launcher, profile));
         if let Err(error) = repaired {
             failure.get_or_insert(error);
         }
@@ -719,54 +717,45 @@ fn launchers(build: &Path) -> (Vec<(PathBuf, usize)>, Option<std::io::Error>) {
 
 /// Whether a file in a unit directory has the name of a build script Cargo
 /// runs, rather than of the compiled script mbx kept beside it.
-#[cfg(unix)]
 fn is_launcher_name(name: &str) -> bool {
     (name.starts_with("build-script-") || name.starts_with("build_script_"))
         && !name.ends_with(crate::session::BUILD_SCRIPT_REAL_SUFFIX)
 }
 
-/// Point the build-script launchers below `directory` at the mbx pinned in
-/// `profile`, since a launcher names it by absolute path. For launchers copied
-/// from `donor_profile`, the binary each one names is pinned in `profile`
-/// first.
-#[cfg(unix)]
-fn retarget_launchers(
+/// Make each copied build script below `directory` start `mbx`, the running
+/// one, whether the donor left a launcher there or a complete mbx.
+///
+/// The launcher is written anew rather than left with the donor's name for its
+/// mbx: `profile` may already pin an older binary under that name.
+fn replace_launchers(
     directory: &Path,
     profile: &Path,
+    mbx: &Path,
     depth: usize,
-    donor_profile: Option<&Path>,
 ) -> std::io::Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            retarget_launchers(&path, profile, depth + 1, donor_profile)?;
-        } else if kind.is_file() && entry.file_name().to_str().is_some_and(is_launcher_name) {
-            if let Some(donor_profile) = donor_profile {
-                // Fails when the donor does not have the binary either. The
-                // unit is then not copied, and Cargo compiles the build
-                // script here instead.
-                pin_launcher_binary(&path, profile, |pinned| Ok(donor_profile.join(pinned)))?;
-            }
-            crate::build_script::retarget_launcher(&path, profile, depth + 1)?;
+            replace_launchers(&path, profile, mbx, depth + 1)?;
+        } else if kind.is_file()
+            && entry.file_name().to_str().is_some_and(is_launcher_name)
+            // A script mbx never replaced has no preserved original.
+            && crate::session::find_build_script_real_path(&path).is_some()
+        {
+            crate::build_script::replace_launcher(mbx, &path, profile, depth + 1)?;
         }
     }
     Ok(())
 }
 
-/// Pin in `profile` the mbx binary `launcher` execs. `binary` is given the
-/// binary's path below a profile and says where to take it from: the profile
-/// a copied launcher came from, or the running mbx for a profile that lost
-/// its own. One binary serves every launcher that names it, so only the first
-/// of them copies anything, and a binary this profile already pins is left as
-/// it is.
+/// Pin the running mbx in `profile` under the name `launcher` execs, for a
+/// profile that lost its binaries.
+/// One binary serves every launcher that names it, so only the first of them
+/// copies anything, and a binary this profile already pins is left as it is.
 #[cfg(unix)]
-fn pin_launcher_binary(
-    launcher: &Path,
-    profile: &Path,
-    binary: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
-) -> std::io::Result<()> {
+fn pin_launcher_binary(launcher: &Path, profile: &Path) -> std::io::Result<()> {
     let Some(identity) = crate::build_script::pinned_identity(launcher) else {
         return Ok(());
     };
@@ -777,7 +766,7 @@ fn pin_launcher_binary(
     if destination.is_file() {
         return Ok(());
     }
-    let installed = binary(&pinned)
+    let installed = std::env::current_exe()
         .and_then(|source| crate::build_script::install_pinned_binary(&source, &destination));
     if installed.is_err() {
         // Leave no empty directory behind for a binary that never arrived.
@@ -808,19 +797,73 @@ fn foreign_path_in_output(unit: &Path, donor: &Donor) -> Option<String> {
     let spellings = donor
         .spellings()
         .into_iter()
-        .map(|path| path.to_string_lossy().into_owned())
+        .flat_map(|path| {
+            let exact = |path: &Path| Spelling {
+                text: path.to_string_lossy().into_owned(),
+                numbered: false,
+            };
+            // A checkout made again at the same path can have another short
+            // name than when its target directory was built, and one that was
+            // deleted has none to look up. Either is still a donor.
+            let any_short = cfg!(windows)
+                .then(|| {
+                    crate::util::short_start(
+                        &path.to_string_lossy(),
+                        Path::exists,
+                        crate::util::short_spelling,
+                    )
+                })
+                .flatten();
+            [
+                Some(exact(path)),
+                crate::util::short_spelling(path).as_deref().map(exact),
+                any_short,
+            ]
+        })
+        .flatten()
         .collect::<Vec<_>>();
     // Tools such as CMake write a path with forward slashes on Windows, so the
     // stdout check looks for that spelling too.
     let remaining_slashes = remaining.replace('\\', "/");
     spellings
         .iter()
-        .find(|path| {
-            remaining.contains(path.as_str())
-                || remaining_slashes.contains(path.replace('\\', "/").as_str())
+        .find(|spelling| {
+            names_spelling(remaining.as_bytes(), spelling)
+                || names_spelling(remaining_slashes.as_bytes(), &with_slashes(spelling))
         })
-        .cloned()
+        .map(|spelling| spelling.text.clone())
         .or_else(|| donor_path_in_files(&unit.join("out"), &spellings))
+}
+
+/// A way a donor path may be written.
+type Spelling = crate::util::ShortStart;
+
+/// The most bytes a generated 8.3 name can go on for after its known start.
+const SHORT_NAME_REST: usize = 16;
+
+fn with_slashes(spelling: &Spelling) -> Spelling {
+    Spelling {
+        text: spelling.text.replace('\\', "/"),
+        numbered: spelling.numbered,
+    }
+}
+
+/// Whether `text` holds `spelling`, going on to the `~1` of a generated name
+/// where that is only the start of one.
+fn names_spelling(text: &[u8], spelling: &Spelling) -> bool {
+    let needle = spelling.text.as_bytes();
+    memchr::memmem::find_iter(text, needle).any(|start| {
+        !spelling.numbered || {
+            let rest = &text[start + needle.len()..];
+            let rest = &rest[..rest.len().min(SHORT_NAME_REST)];
+            let name = rest
+                .split(|byte| matches!(byte, b'\\' | b'/'))
+                .next()
+                .unwrap_or(rest);
+            name.windows(2)
+                .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
+        }
+    })
 }
 
 /// The most bytes read from one unit's output files while looking for a donor
@@ -839,11 +882,11 @@ const SCAN_CHUNK: usize = 64 * 1024;
 /// chunks, so a large one is checked without being held in memory. Links are
 /// not followed. A file or directory that cannot be read, or output past the
 /// scan budget, keeps the unit out, since nothing can say it is clean.
-fn donor_path_in_files(directory: &Path, spellings: &[String]) -> Option<String> {
+fn donor_path_in_files(directory: &Path, spellings: &[Spelling]) -> Option<String> {
     // A path may be written with either separator, so look for both.
-    let mut needles: Vec<String> = Vec::new();
+    let mut needles: Vec<Spelling> = Vec::new();
     for spelling in spellings {
-        for needle in [spelling.clone(), spelling.replace('\\', "/")] {
+        for needle in [spelling.clone(), with_slashes(spelling)] {
             if !needles.contains(&needle) {
                 needles.push(needle);
             }
@@ -853,7 +896,7 @@ fn donor_path_in_files(directory: &Path, spellings: &[String]) -> Option<String>
     scan_directory(directory, &needles, &mut budget)
 }
 
-fn scan_directory(directory: &Path, needles: &[String], budget: &mut u64) -> Option<String> {
+fn scan_directory(directory: &Path, needles: &[Spelling], budget: &mut u64) -> Option<String> {
     let unreadable = || Some(format!("{} (unreadable)", directory.display()));
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -880,7 +923,7 @@ fn scan_directory(directory: &Path, needles: &[String], budget: &mut u64) -> Opt
     None
 }
 
-fn scan_file(path: &Path, needles: &[String], budget: &mut u64) -> Option<String> {
+fn scan_file(path: &Path, needles: &[Spelling], budget: &mut u64) -> Option<String> {
     use std::io::Read;
     let unreadable = || Some(format!("{} (unreadable)", path.display()));
     let Ok(mut file) = std::fs::File::open(path) else {
@@ -888,7 +931,7 @@ fn scan_file(path: &Path, needles: &[String], budget: &mut u64) -> Option<String
     };
     let overlap = needles
         .iter()
-        .map(String::len)
+        .map(|needle| needle.text.len() + if needle.numbered { SHORT_NAME_REST } else { 0 })
         .max()
         .unwrap_or(0)
         .saturating_sub(1);
@@ -896,7 +939,7 @@ fn scan_file(path: &Path, needles: &[String], budget: &mut u64) -> Option<String
     // can replacing invalid bytes in the output create a match.
     let lossy = needles
         .iter()
-        .any(|name| name.contains(char::REPLACEMENT_CHARACTER));
+        .any(|needle| needle.text.contains(char::REPLACEMENT_CHARACTER));
     let mut window = vec![0u8; SCAN_CHUNK + overlap];
     let mut kept = 0;
     loop {
@@ -915,9 +958,9 @@ fn scan_file(path: &Path, needles: &[String], budget: &mut u64) -> Option<String
         let haystack = text.as_ref().map_or(bytes, |s| s.as_bytes());
         if let Some(found) = needles
             .iter()
-            .find(|needle| memchr::memmem::find(haystack, needle.as_bytes()).is_some())
+            .find(|needle| names_spelling(haystack, needle))
         {
-            return Some(found.clone());
+            return Some(found.text.clone());
         }
         // Keep the tail, so a path split across two chunks is still found.
         kept = overlap.min(end);
@@ -1232,66 +1275,4 @@ fn cargo_home() -> Option<PathBuf> {
             let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
             Some(Path::new(&home).join(".cargo"))
         })
-}
-
-/// Pin in `profile`, from `donor_profile`, the mbx that each launcher below
-/// `directory` names in its trailer, so a copied launcher starts mbx rather
-/// than running its build script directly. Fails when the donor does not have
-/// the binary either; the unit is then not copied and Cargo compiles the
-/// build script here instead.
-#[cfg(any(all(test, unix), mbx_build_script_launcher))]
-fn pin_trailer_launchers(
-    directory: &Path,
-    profile: &Path,
-    donor_profile: &Path,
-    binary: &str,
-) -> std::io::Result<()> {
-    use crate::build_script_launcher as launcher;
-    use std::io::{Read, Seek, SeekFrom};
-
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        let path = entry.path();
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            pin_trailer_launchers(&path, profile, donor_profile, binary)?;
-            continue;
-        }
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !kind.is_file()
-            || !(name.starts_with("build-script-") || name.starts_with("build_script_"))
-            || name.ends_with(launcher::REAL_SUFFIX)
-        {
-            continue;
-        }
-        let mut file = std::fs::File::open(&path)?;
-        let length = file.metadata()?.len();
-        let Some(start) = length.checked_sub(launcher::TRAILER_LENGTH as u64) else {
-            continue;
-        };
-        file.seek(SeekFrom::Start(start))?;
-        let mut trailer = [0; launcher::TRAILER_LENGTH];
-        file.read_exact(&mut trailer)?;
-        let Some(identity) = launcher::trailer_identity(&trailer) else {
-            // A complete mbx at the script's path needs no pinned binary.
-            continue;
-        };
-        let pinned = Path::new(launcher::SHIMS_DIRECTORY)
-            .join(identity)
-            .join(binary);
-        let destination = profile.join(&pinned);
-        if destination.is_file() {
-            continue;
-        }
-        let installed =
-            crate::build_script::install_pinned_binary(&donor_profile.join(&pinned), &destination);
-        if installed.is_err() {
-            for directory in destination.ancestors().skip(1).take(2) {
-                let _ = std::fs::remove_dir(directory);
-            }
-            return installed;
-        }
-    }
-    Ok(())
 }
