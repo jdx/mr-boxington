@@ -863,7 +863,9 @@ fn cargo_with_settings_bypass_log_and_roots(
         // Said here because the counters cannot: cargo-miri replaces mbx's
         // compiler wrapper with its own, so those compilations never reach
         // the session.
+        // An alias can carry `--quiet`, which `summary` did not see.
         if super::launch::cargo_subcommand(&expanded) == Some("miri")
+            && !cargo_is_quiet(&expanded)
             && !matches!(summary.resolve(policy::is_ci()), SummaryStyle::Off)
         {
             crate::session::note(

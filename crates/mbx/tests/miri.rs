@@ -23,7 +23,19 @@ fn cargo_miri_says_it_is_not_cached() {
     std::fs::write(&miri, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&miri, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    for (summary, said) in [("short", true), ("off", false)] {
+    std::fs::create_dir_all(root.join(".cargo")).unwrap();
+    std::fs::write(
+        root.join(".cargo/config.toml"),
+        "[alias]\nmt = 'miri test'\nmtq = 'miri test --quiet'\n",
+    )
+    .unwrap();
+
+    for (arguments, summary, said) in [
+        (&["miri", "test"][..], "short", true),
+        (&["miri", "test"], "off", false),
+        (&["mt"], "short", true),
+        (&["mtq"], "short", false),
+    ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mbx"));
         command.env_clear();
         for name in ["PATH", "HOME", "RUSTUP_HOME", "CARGO", "RUSTUP_TOOLCHAIN"] {
@@ -39,7 +51,7 @@ fn cargo_miri_says_it_is_not_cached() {
             .env("MBX_CACHE_DIR", root.join("cache"))
             .env("MBX_LINKER", "system")
             .env("MBX_SUMMARY", summary)
-            .args(["miri", "test"])
+            .args(arguments)
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
