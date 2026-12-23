@@ -5810,12 +5810,12 @@ impl Portable {
         let shares_working_dir = self.remaps.iter().any(|(_, to)| to == WORKSPACE)
             && normalize_mapped_path(working_dir, working_dir, &self.mappings)
                 .is_ok_and(|path| path == WORKSPACE);
+        // A flag spelling the directory some other way stays: the working
+        // directory's remap would not cover a path written that way.
         let dropped: Vec<OsString> = self
             .remaps
             .iter()
-            .filter(|(from, to)| {
-                from.starts_with(working_dir) || (shares_working_dir && to == WORKSPACE)
-            })
+            .filter(|(from, _)| from.starts_with(working_dir))
             .map(remap_flag)
             .collect();
         let arguments = applied

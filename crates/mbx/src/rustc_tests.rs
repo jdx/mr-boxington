@@ -3178,6 +3178,23 @@ fn a_cwd_remap_below_the_workspace_root_keeps_the_root_flag() {
     );
 }
 
+/// The working directory's remap only covers its own spelling, so a root flag
+/// written another way stays.
+#[test]
+fn a_cwd_remap_keeps_a_root_flag_spelled_another_way() {
+    let root = Path::new("/workspace");
+    let portable = Portable {
+        mappings: vec![PathMapping::new(root, "workspace")],
+        remaps: vec![(PathBuf::from("/alias"), "${workspace}".to_string())],
+        build_script_inputs: None,
+    };
+    let applied = portable.applied_to(&[OsString::from("src/lib.rs")]);
+    assert_eq!(
+        portable.for_cwd_remap(&applied, root),
+        (applied.clone(), "${workspace}")
+    );
+}
+
 #[test]
 fn the_working_directory_is_remapped_only_where_state_survives_it() {
     let arguments = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
