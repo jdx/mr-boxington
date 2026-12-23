@@ -4041,6 +4041,9 @@ fn an_unmeasured_executable_is_not_charged_less_than_the_floor_by_other_links() 
         (plan.source, plan.resources.memory_bytes),
         ("link-window", 3)
     );
+    // `cargo rustc -- --test` names a crate type for its harness too.
+    let harness = link("harness", &["--crate-type", "bin", "--test"]);
+    assert_eq!(pool.demand_vector(&harness).source, "link-window");
     // Its own measurement takes a program below the floor.
     let measured = link("app", &program);
     pool.record_link_peak(

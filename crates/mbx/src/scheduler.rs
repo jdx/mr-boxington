@@ -4782,8 +4782,11 @@ fn ledger_key(name: &str, links: bool) -> String {
 
 /// Whether Cargo asked for a `bin`: a binary, an example, a build script, or a
 /// test or benchmark that brings its own harness. libtest harnesses are built
-/// with `--test` and name no crate type.
+/// with `--test`, which `cargo rustc -- --test` adds beside `--crate-type bin`.
 fn builds_executable(arguments: &[std::ffi::OsString]) -> bool {
+    if arguments.iter().any(|argument| argument == "--test") {
+        return false;
+    }
     let mut arguments = arguments.iter().filter_map(|argument| argument.to_str());
     while let Some(argument) = arguments.next() {
         let kinds = if argument == "--crate-type" {
