@@ -2689,13 +2689,26 @@ fn names_short_child(text: &[u8]) -> bool {
     ]
     .iter()
     .any(|root| {
-        memchr::memmem::find_iter(text, root.as_bytes()).any(|start| {
-            text[start + root.len()..]
-                .split(|byte| byte.is_ascii_whitespace() || b"\"';,|".contains(byte))
-                .next()
-                .is_some_and(has_numbered_short_name)
-        })
+        memchr::memmem::find_iter(text, root.as_bytes())
+            .any(|start| has_numbered_short_name(up_to_next_path(&text[start + root.len()..])))
     })
+}
+
+/// `text`, which starts inside a path, up to the end of its line or the start
+/// of another absolute path. A space or a comma alone may belong to the path.
+fn up_to_next_path(text: &[u8]) -> &[u8] {
+    let line = text.split(|byte| *byte == b'\n').next().unwrap_or(text);
+    let end = (1..line.len()).find(|&index| {
+        let next = &line[index..];
+        (line[index - 1].is_ascii_whitespace() || b"\"';,|=".contains(&line[index - 1]))
+            && (next.starts_with(b"${")
+                || next.starts_with(br"\\")
+                || (next.len() > 2
+                    && next[0].is_ascii_alphabetic()
+                    && next[1] == b':'
+                    && matches!(next[2], b'\\' | b'/')))
+    });
+    &line[..end.unwrap_or(line.len())]
 }
 
 /// Whether `text` holds the `~1` of a numbered 8.3 short name.
@@ -4197,13 +4210,16 @@ mod tests {
             r"cargo:root=${target}\debug\build\AWS-LC~1\out",
             r"cargo:include=${build_script_out_dir:short}\GENERA~1",
             "cargo:include=${workspace:slash}/VENDOR~1/include",
+            r"cargo:include=${build_script_out_dir}\generated headers\VERYL~1\include",
+            r"cargo:include=C:\tool;${target}\it's, here\VERYL~1",
         ] {
             assert!(names_short_child(text.as_bytes()), "{text}");
         }
         for text in [
             r"cargo:include=${build_script_out_dir:short}\include",
             r"cargo:include=${cargo_registry}\src\INDEXC~1.IO-\AWS-LC~1.0",
-            "cargo:warning=${target}/debug took ~2s",
+            r"cargo:flags=-I ${target}\a -I ${cargo_registry}\src\INDEXC~1.IO-",
+            "cargo:root=${target}/debug\ncargo:tool=C:/PROGRA~1/tool",
             r"cargo:root=${target}\a;C:\PROGRA~1\tool",
         ] {
             assert!(!names_short_child(text.as_bytes()), "{text}");

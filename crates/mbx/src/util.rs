@@ -39,6 +39,62 @@ pub(crate) fn short_spelling(_path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// How the 8.3 spelling of a deleted Windows `path` must have started, or
+/// `None` when it had no spelling of its own.
+///
+/// The number in a short name cannot be worked out once the directory is
+/// gone, but Windows keeps the first two usable characters of a long name in
+/// every form it gives one, so this ends after those.
+pub(crate) fn deleted_short_prefix(
+    path: &str,
+    exists: impl Fn(&Path) -> bool,
+    short_spelling: impl Fn(&Path) -> Option<PathBuf>,
+) -> Option<String> {
+    let path = path.trim_end_matches(['\\', '/']);
+    // The nearest directory that is still there, with its separator so that a
+    // drive means its root.
+    let end = path
+        .rmatch_indices(['\\', '/'])
+        .map(|(index, _)| index + 1)
+        .find(|&end| exists(Path::new(&path[..end])))?;
+    let short = short_spelling(Path::new(&path[..end]));
+    let mut prefix = short.as_ref().map_or_else(
+        || path[..end].to_owned(),
+        |short| short.to_string_lossy().into_owned(),
+    );
+    for name in path[end..].split(['\\', '/']) {
+        if !prefix.ends_with(['\\', '/']) {
+            prefix.push('\\');
+        }
+        if is_short_name(name) {
+            prefix.push_str(name);
+            continue;
+        }
+        // Spaces and dots are dropped, and what else is not allowed replaced.
+        prefix.extend(
+            name.chars()
+                .filter(|character| !matches!(character, ' ' | '.'))
+                .take(2)
+                .take_while(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+                })
+                .map(|character| character.to_ascii_uppercase()),
+        );
+        return Some(prefix);
+    }
+    short.is_some().then_some(prefix)
+}
+
+/// Whether `name` already fits 8.3, so that Windows gives it no other name.
+fn is_short_name(name: &str) -> bool {
+    let (stem, extension) = name.split_once('.').unwrap_or((name, ""));
+    let plain = |part: &str| {
+        part.chars()
+            .all(|character| character.is_ascii_alphanumeric() || "-_~$!#%&@()".contains(character))
+    };
+    (1..=8).contains(&stem.len()) && extension.len() <= 3 && plain(stem) && plain(extension)
+}
+
 /// Preserve PATH order and duplicates. Only overlap independent probes once
 /// the scan has spent a millisecond on I/O, as on a network or WSL mount.
 pub(crate) fn filter_paths(
@@ -969,6 +1025,40 @@ pub fn random_string(length: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_deleted_path_is_recognized_by_how_its_short_name_started() {
+        let prefix = |path: &str, existing: &str, short: Option<&str>| {
+            deleted_short_prefix(
+                path,
+                |candidate| candidate == Path::new(existing),
+                |_| short.map(PathBuf::from),
+            )
+        };
+        assert_eq!(
+            prefix(r"C:\work\checkout-one", r"C:\work\", None).as_deref(),
+            Some(r"C:\work\CH")
+        );
+        assert_eq!(
+            prefix(
+                r"C:\my work\.a b-checkout\target",
+                r"C:\my work\",
+                Some(r"C:\MYWORK~1\")
+            )
+            .as_deref(),
+            Some(r"C:\MYWORK~1\AB")
+        );
+        // The deleted name was short already, and a directory below it was not.
+        assert_eq!(
+            prefix(r"C:\work\a\long-named-app", r"C:\work\", None).as_deref(),
+            Some(r"C:\work\a\LO")
+        );
+        assert_eq!(prefix(r"C:\work\a", r"C:\work\", None), None);
+        assert_eq!(
+            prefix(r"C:\my work\a", r"C:\my work\", Some(r"C:\MYWORK~1\")).as_deref(),
+            Some(r"C:\MYWORK~1\a")
+        );
+    }
+
     #[test]
     fn slow_path_scan_probes_each_remaining_entry_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};

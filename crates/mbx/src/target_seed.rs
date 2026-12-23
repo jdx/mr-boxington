@@ -808,9 +808,24 @@ fn foreign_path_in_output(unit: &Path, donor: &Donor) -> Option<String> {
     let spellings = donor
         .spellings()
         .into_iter()
-        .flat_map(|path| [Some(path.to_path_buf()), crate::util::short_spelling(path)])
+        .flat_map(|path| {
+            let short = crate::util::short_spelling(path)
+                .map(|short| short.to_string_lossy().into_owned())
+                .or_else(|| {
+                    // A deleted checkout's target directory is still a donor.
+                    (cfg!(windows) && !path.exists())
+                        .then(|| {
+                            crate::util::deleted_short_prefix(
+                                &path.to_string_lossy(),
+                                Path::exists,
+                                crate::util::short_spelling,
+                            )
+                        })
+                        .flatten()
+                });
+            [Some(path.to_string_lossy().into_owned()), short]
+        })
         .flatten()
-        .map(|path| path.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     // Tools such as CMake write a path with forward slashes on Windows, so the
     // stdout check looks for that spelling too.

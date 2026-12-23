@@ -1846,3 +1846,30 @@ fn seeding_copies_a_run_with_archives_only_under_a_matching_record() {
     assert_eq!(seed_into(second.path()).units, 2);
     assert!(copied(second.path(), "bbbbbbbbbbbbbbbb"));
 }
+
+#[cfg(windows)]
+#[test]
+fn a_deleted_donors_short_name_in_stdout_is_found() {
+    let from = tempfile::tempdir().unwrap();
+    let checkout = from.path().join("donor-checkout-one");
+    std::fs::create_dir(&checkout).unwrap();
+    let Some(short) = crate::util::short_spelling(&checkout) else {
+        eprintln!("skipped: this volume has no 8.3 names");
+        return;
+    };
+    let unit = from.path().join("unit");
+    std::fs::create_dir_all(unit.join("run")).unwrap();
+    std::fs::write(
+        unit.join("run/stdout"),
+        format!("cargo:include={}\\target\\include\n", short.display()),
+    )
+    .unwrap();
+    let donor = Donor {
+        workspace_root: checkout.clone(),
+        ..donor(&from.path().join("managed"))
+    };
+
+    assert!(foreign_path_in_output(&unit, &donor).is_some());
+    std::fs::remove_dir(&checkout).unwrap();
+    assert!(foreign_path_in_output(&unit, &donor).is_some());
+}
