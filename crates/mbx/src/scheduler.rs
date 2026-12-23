@@ -336,6 +336,8 @@ pub(crate) struct Demand {
     /// Whether that link is an executable other than a libtest harness, which
     /// is not charged below the link floor on the strength of other links.
     executable: bool,
+    /// Cargo's build scripts share one crate name across packages.
+    build_script: bool,
     /// Permits the process's threads need whatever its memory, or `None` for
     /// half the pool: a test harness sized to the machine that has not said
     /// how many threads it will really use.
@@ -377,6 +379,7 @@ impl Demand {
             name: name.to_string(),
             links,
             executable: false,
+            build_script: false,
             threads: Some(1),
             learns_cpu: false,
             profile: None,
@@ -399,6 +402,8 @@ impl Demand {
     pub(crate) fn with_link_profile(mut self, arguments: &[std::ffi::OsString]) -> Self {
         if self.links {
             self.executable = builds_executable(arguments);
+            self.build_script = crate::rustc::compiler_unit_kind(arguments, &self.name).as_deref()
+                == Some("build-script");
             let profile = link_profile(arguments);
             self.name = format!("{} [{profile}]", self.name);
             self.profile = Some(profile);
@@ -441,13 +446,10 @@ impl Demand {
     /// The history key of an executable whose link charge, from `source`, is
     /// still a guess: only one copy of it runs until one has been measured.
     /// Concurrent builds of one program would otherwise all be admitted on
-    /// the same low guess. `None` for a build script, whose crate name every
-    /// package's shares.
+    /// the same low guess. `None` for a build script.
     fn unmeasured_program(&self, source: &str) -> Option<String> {
-        (self.executable
-            && matches!(source, "link-window" | "link-floor")
-            && !self.name.starts_with("build_script_build "))
-        .then(|| ledger_key(&self.name, true))
+        (self.executable && matches!(source, "link-window" | "link-floor") && !self.build_script)
+            .then(|| ledger_key(&self.name, true))
     }
 
     /// What a compiler's measured cores are remembered under: its compile
@@ -499,6 +501,7 @@ impl Demand {
             },
             links: false,
             executable: false,
+            build_script: false,
             threads,
             learns_cpu: true,
             profile: None,
@@ -517,6 +520,7 @@ impl Demand {
             name: format!("{binary} {test} [nextest]"),
             links: false,
             executable: false,
+            build_script: false,
             threads: Some(1),
             learns_cpu: true,
             profile: None,
@@ -650,6 +654,9 @@ struct Lease {
     name: Option<String>,
     #[serde(default)]
     mode_key: Option<String>,
+    /// The holder links a program, not a library that may share its name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    executable: bool,
     weight: u64,
     #[serde(default)]
     cpu: Option<u64>,
@@ -3990,7 +3997,7 @@ impl Pool {
         if let Some(program) = &state.unmeasured_program {
             if live
                 .iter()
-                .any(|lease| lease.mode_key.as_ref() == Some(program))
+                .any(|lease| lease.executable && lease.mode_key.as_ref() == Some(program))
             {
                 self.gated(state, FIRST_LINK_GATE, events, || request.clone());
                 return Ok(None);
@@ -4274,6 +4281,7 @@ impl Pool {
             }),
             version: LEASE_VERSION,
             reservation: demand.is_none(),
+            executable: demand.is_some_and(|d| d.executable),
             cpu: Some(resources.cpu),
             memory_bytes: Some(resources.memory_bytes),
             weight,
@@ -4785,25 +4793,30 @@ fn ledger_key(name: &str, links: bool) -> String {
     }
 }
 
-/// Whether Cargo asked for a `bin`: a binary, an example, a build script, or a
-/// test or benchmark that brings its own harness. libtest harnesses are built
-/// with `--test`, which `cargo rustc -- --test` adds beside `--crate-type bin`.
+/// Whether this links a program: a `bin` crate type, which is also rustc's
+/// default. Cargo names none for a test or benchmark that brings its own
+/// harness. libtest harnesses are built with `--test`, which `cargo rustc --
+/// --test` adds beside `--crate-type bin`.
 fn builds_executable(arguments: &[std::ffi::OsString]) -> bool {
     if arguments.iter().any(|argument| argument == "--test") {
         return false;
     }
     let mut arguments = arguments.iter().filter_map(|argument| argument.to_str());
+    let mut named = false;
     while let Some(argument) = arguments.next() {
         let kinds = if argument == "--crate-type" {
             arguments.next()
         } else {
             argument.strip_prefix("--crate-type=")
         };
-        if kinds.is_some_and(|kinds| kinds.split(',').any(|kind| kind == "bin")) {
-            return true;
+        if let Some(kinds) = kinds {
+            if kinds.split(',').any(|kind| kind == "bin") {
+                return true;
+            }
+            named = true;
         }
     }
-    false
+    !named
 }
 
 /// The rustc flags that decide how much memory a link takes: optimization,
@@ -6308,6 +6321,7 @@ fn scan_leases_named(leases: &Path) -> Result<(Vec<Lease>, Vec<std::ffi::OsStrin
                     mode_key: None,
                     version: LEASE_VERSION,
                     reservation: false,
+                    executable: false,
                     weight: 1,
                     cpu: None,
                     memory_bytes: None,

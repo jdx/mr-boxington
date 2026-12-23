@@ -290,6 +290,7 @@ fn a_dead_holders_lease_is_reclaimed() {
     std::fs::write(
         &stale,
         serde_json::to_vec(&Lease {
+            executable: false,
             reservation: false,
             name: None,
             mode_key: None,
@@ -2994,6 +2995,7 @@ fn sim_request(
 
 fn sim_lease(record: &Waiting) -> Lease {
     Lease {
+        executable: false,
         reservation: false,
         version: LEASE_VERSION,
         name: None,
@@ -3963,6 +3965,29 @@ fn executable_link(name: &str) -> Demand {
     Demand::new(name, true).with_link_profile(&["--crate-type".into(), "bin".into()])
 }
 
+/// Admits a copy of `app` on another thread, returning once it has been
+/// refused. The thread returns the memory it was eventually charged.
+fn refused_second_copy(dir: &std::path::Path) -> std::thread::JoinHandle<u64> {
+    let dir = dir.to_path_buf();
+    let (refused, waiting) = std::sync::mpsc::channel();
+    let second = std::thread::spawn(move || {
+        let pool = pool_at(&dir, 32, 100);
+        let demand = executable_link("app");
+        // Called after each refusal, which makes it the signal to wait for.
+        let mut report = move |_| {
+            let _ = refused.send(());
+            None::<()>
+        };
+        let admission = pool.admit_spilling(&demand, None, Some(&mut report), false);
+        assert!(matches!(admission, Admission::Local(Some(_))));
+        demand.observation.get().unwrap().resources.memory_bytes
+    });
+    waiting
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the second copy was never refused");
+    second
+}
+
 #[test]
 fn a_second_copy_of_an_unmeasured_executable_waits_for_the_first_to_be_measured() {
     let dir = tempfile::tempdir().unwrap();
@@ -3977,15 +4002,7 @@ fn a_second_copy_of_an_unmeasured_executable_waits_for_the_first_to_be_measured(
     drop(admit(&executable_link("build_script_build")));
     drop(script);
 
-    let waiting_dir = dir.path().to_path_buf();
-    let second = std::thread::spawn(move || {
-        let pool = pool_at(&waiting_dir, 32, 100);
-        let demand = executable_link("app");
-        let permit = pool.admit_unless_held(&demand, None).unwrap();
-        drop(permit);
-        demand.observation.get().unwrap().resources.memory_bytes
-    });
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    let second = refused_second_copy(dir.path());
     pool.record_link_peak(
         &ledger_key(&first.name, true),
         900,
@@ -4004,15 +4021,45 @@ fn a_second_copy_starts_when_the_first_ends_unmeasured() {
     let held = pool
         .admit_unless_held(&executable_link("app"), None)
         .unwrap();
-    let waiting_dir = dir.path().to_path_buf();
-    let second = std::thread::spawn(move || {
-        let pool = pool_at(&waiting_dir, 32, 100);
-        drop(pool.admit_unless_held(&executable_link("app"), None));
-    });
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    assert!(!second.is_finished());
+    let second = refused_second_copy(dir.path());
     drop(held);
     second.join().unwrap();
+}
+
+#[test]
+fn a_program_does_not_wait_for_a_library_that_shares_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let library =
+        Demand::new("app", true).with_link_profile(&["--crate-type".into(), "cdylib".into()]);
+    let _held = pool.admit_unless_held(&library, None).unwrap();
+    let demand = executable_link("app");
+    let plan = pool.demand_vector(&demand);
+    let mut state = AdmissionState::new(0);
+    state.unmeasured_program = demand.unmeasured_program(plan.source);
+    assert!(state.unmeasured_program.is_some());
+    let attempt = pool
+        .try_admit_state(plan.resources, plan.weight, None, &mut state, Some(&demand))
+        .unwrap();
+    assert!(attempt.is_some());
+}
+
+#[test]
+fn cargo_arguments_decide_which_links_wait_for_a_first_measurement() {
+    let waits = |name: &str, arguments: &[&str]| {
+        let arguments: Vec<_> = arguments.iter().map(std::ffi::OsString::from).collect();
+        Demand::new(name, true)
+            .with_link_profile(&arguments)
+            .unmeasured_program("link-floor")
+            .is_some()
+    };
+    assert!(waits("app", &["--crate-type", "bin"]));
+    // A `harness = false` test or benchmark names no crate type.
+    assert!(waits("own", &["--cfg", "test"]));
+    assert!(!waits("suite", &["--test"]));
+    assert!(!waits("plugin", &["--crate-type", "cdylib"]));
+    // A build script in a file of its own is named after that file.
+    assert!(!waits("build_script_main", &["--crate-type", "bin"]));
 }
 
 #[test]
