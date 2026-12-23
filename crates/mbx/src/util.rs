@@ -39,19 +39,29 @@ pub(crate) fn short_spelling(_path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// How the 8.3 spelling of a deleted Windows `path` must have started, or
-/// `None` when it had no spelling of its own.
+/// The start of a path's 8.3 spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShortStart {
+    pub(crate) text: String,
+    /// Whether `text` ends inside a generated name, so that the rest of that
+    /// name has to hold its `~1`. Otherwise `text` is the whole spelling.
+    pub(crate) numbered: bool,
+}
+
+/// How any 8.3 spelling of a Windows `path` starts, whether the directory is
+/// there, is gone, or was made again, or `None` when it has none of its own.
 ///
-/// The number in a short name cannot be worked out once the directory is
-/// gone, but Windows keeps the first two usable characters before a long
-/// name's extension in every form it gives one, so this ends after those.
-pub(crate) fn deleted_short_prefix(
+/// The number in a short name changes when the directory is made again and
+/// cannot be worked out once it is gone, but Windows keeps the first two
+/// usable characters before a long name's extension in every form it gives
+/// one, so this ends after those.
+pub(crate) fn short_start(
     path: &str,
     exists: impl Fn(&Path) -> bool,
     short_spelling: impl Fn(&Path) -> Option<PathBuf>,
-) -> Option<String> {
+) -> Option<ShortStart> {
     let path = path.trim_end_matches(['\\', '/']);
-    // The nearest directory that is still there, with its separator so that a
+    // The nearest directory above it that is still there, with its separator so that a
     // drive means its root.
     let end = path
         .rmatch_indices(['\\', '/'])
@@ -83,9 +93,15 @@ pub(crate) fn deleted_short_prefix(
                 })
                 .map(|character| character.to_ascii_uppercase()),
         );
-        return Some(prefix);
+        return Some(ShortStart {
+            text: prefix,
+            numbered: true,
+        });
     }
-    short.is_some().then_some(prefix)
+    short.is_some().then_some(ShortStart {
+        text: prefix,
+        numbered: false,
+    })
 }
 
 /// Whether `name` already fits 8.3, so that Windows gives it no other name.
@@ -1051,14 +1067,23 @@ mod tests {
                     continue;
                 };
                 std::fs::remove_dir(&path).unwrap();
-                let prefix =
-                    deleted_short_prefix(&path.to_string_lossy(), Path::exists, short_spelling);
+                let start = short_start(&path.to_string_lossy(), Path::exists, short_spelling);
                 std::fs::create_dir(&path).unwrap();
                 assert!(
-                    prefix
-                        .as_ref()
-                        .is_some_and(|prefix| short.to_string_lossy().starts_with(prefix)),
-                    "{} is {}, not {prefix:?}",
+                    start.as_ref().is_some_and(|start| {
+                        short
+                            .to_string_lossy()
+                            .strip_prefix(start.text.as_str())
+                            // A name that was short already is known in full.
+                            .is_some_and(|rest| {
+                                if start.numbered {
+                                    rest.contains('~')
+                                } else {
+                                    rest.is_empty()
+                                }
+                            })
+                    }),
+                    "{} is {}, not {start:?}",
                     path.display(),
                     short.display()
                 );
@@ -1069,39 +1094,39 @@ mod tests {
     #[test]
     fn a_deleted_path_is_recognized_by_how_its_short_name_started() {
         let prefix = |path: &str, existing: &str, short: Option<&str>| {
-            deleted_short_prefix(
+            short_start(
                 path,
                 |candidate| candidate == Path::new(existing),
                 |_| short.map(PathBuf::from),
             )
+            .map(|start| (start.text, start.numbered))
         };
         assert_eq!(
-            prefix(r"C:\work\checkout-one", r"C:\work\", None).as_deref(),
-            Some(r"C:\work\CH")
+            prefix(r"C:\work\checkout-one", r"C:\work\", None),
+            Some((r"C:\work\CH".to_owned(), true))
         );
         assert_eq!(
             prefix(
                 r"C:\my work\.a b-checkout\target",
                 r"C:\my work\",
                 Some(r"C:\MYWORK~1\")
-            )
-            .as_deref(),
-            Some(r"C:\MYWORK~1\AB")
+            ),
+            Some((r"C:\MYWORK~1\AB".to_owned(), true))
         );
         // The extension is no part of the start.
         assert_eq!(
-            prefix(r"C:\work\a.checkout", r"C:\work\", None).as_deref(),
-            Some(r"C:\work\A")
+            prefix(r"C:\work\a.checkout", r"C:\work\", None),
+            Some((r"C:\work\A".to_owned(), true))
         );
         // The deleted name was short already, and a directory below it was not.
         assert_eq!(
-            prefix(r"C:\work\a\long-named-app", r"C:\work\", None).as_deref(),
-            Some(r"C:\work\a\LO")
+            prefix(r"C:\work\a\long-named-app", r"C:\work\", None),
+            Some((r"C:\work\a\LO".to_owned(), true))
         );
         assert_eq!(prefix(r"C:\work\a", r"C:\work\", None), None);
         assert_eq!(
-            prefix(r"C:\my work\a", r"C:\my work\", Some(r"C:\MYWORK~1\")).as_deref(),
-            Some(r"C:\MYWORK~1\a")
+            prefix(r"C:\my work\a", r"C:\my work\", Some(r"C:\MYWORK~1\")),
+            Some((r"C:\MYWORK~1\a".to_owned(), false))
         );
     }
 

@@ -111,6 +111,13 @@ fn unit(profile: &Path, package: &str, hash: &str) -> PathBuf {
     unit
 }
 
+fn exact(path: &str) -> Spelling {
+    Spelling {
+        text: path.to_owned(),
+        numbered: false,
+    }
+}
+
 fn donor(directory: &Path) -> Donor {
     Donor {
         directory: directory.to_path_buf(),
@@ -1344,7 +1351,7 @@ fn a_donor_path_deep_in_a_large_output_file_is_found() {
     contents.splice(at..at, b"/donor/checkout/target".iter().copied());
     std::fs::write(directory.path().join("big.bin"), contents).unwrap();
 
-    let found = donor_path_in_files(directory.path(), &["/donor/checkout/target".to_string()]);
+    let found = donor_path_in_files(directory.path(), &[exact("/donor/checkout/target")]);
 
     assert_eq!(found.as_deref(), Some("/donor/checkout/target"));
 }
@@ -1360,7 +1367,7 @@ fn binary_output_preserves_split_unicode_and_lossy_donor_matches() {
         let mut contents = vec![0xfe; SCAN_CHUNK - 2];
         contents.extend_from_slice(raw);
         std::fs::write(&file, contents).unwrap();
-        let found = donor_path_in_files(directory.path(), &[expected.to_owned()]);
+        let found = donor_path_in_files(directory.path(), &[exact(expected)]);
         assert_eq!(found.as_deref(), Some(expected));
     }
 }
@@ -1374,7 +1381,7 @@ fn a_donor_path_spelled_with_forward_slashes_is_found() {
     )
     .unwrap();
 
-    let found = donor_path_in_files(directory.path(), &[r"C:\work\donor\target".to_string()]);
+    let found = donor_path_in_files(directory.path(), &[exact(r"C:\work\donor\target")]);
 
     assert!(found.is_some());
 }
@@ -1386,7 +1393,7 @@ fn output_past_the_scan_budget_keeps_the_unit_out() {
     let handle = std::fs::File::create(&file).unwrap();
     handle.set_len(SCAN_BUDGET + 1).unwrap();
 
-    let found = donor_path_in_files(directory.path(), &["/donor".to_string()]);
+    let found = donor_path_in_files(directory.path(), &[exact("/donor")]);
 
     assert!(found.is_some_and(|reason| reason.contains("scan budget")));
 }
@@ -1823,7 +1830,7 @@ fn seeding_copies_a_run_with_archives_only_under_a_matching_record() {
 
 #[cfg(windows)]
 #[test]
-fn a_deleted_donors_short_name_in_stdout_is_found() {
+fn an_earlier_short_name_of_a_donor_in_stdout_is_found() {
     let from = tempfile::tempdir().unwrap();
     let checkout = from.path().join("donor-checkout-one");
     std::fs::create_dir(&checkout).unwrap();
@@ -1846,4 +1853,49 @@ fn a_deleted_donors_short_name_in_stdout_is_found() {
     assert!(foreign_path_in_output(&unit, &donor).is_some());
     std::fs::remove_dir(&checkout).unwrap();
     assert!(foreign_path_in_output(&unit, &donor).is_some());
+
+    // Another directory takes the name, so the checkout gets a new one.
+    std::fs::create_dir(from.path().join("donor-checkout-two")).unwrap();
+    std::fs::create_dir(&checkout).unwrap();
+    assert_ne!(crate::util::short_spelling(&checkout), Some(short));
+    assert!(foreign_path_in_output(&unit, &donor).is_some());
+}
+
+#[test]
+fn a_short_name_start_needs_the_number_that_follows() {
+    let start = Spelling {
+        text: r"C:\work\CH".to_owned(),
+        numbered: true,
+    };
+    let names = |text: &str| names_spelling(text.as_bytes(), &start);
+    assert!(names(r"cargo:root=C:\work\CHECKO~2\target"));
+    assert!(names(r"C:\work\CHANGES C:\work\CH1A2B~1"));
+    assert!(!names(r"C:\work\CHANGES\PROGRA~1"));
+    // Nothing is known of a name that starts outside ASCII, and a neighbour
+    // with a long name is still not it.
+    let unknown = Spelling {
+        text: r"C:\work\".to_owned(),
+        numbered: true,
+    };
+    assert!(!names_spelling(br"C:\work\tools\bin", &unknown));
+    assert!(names_spelling(br"C:\work\_CHECK~1\bin", &unknown));
+}
+
+#[test]
+fn a_numbered_short_name_split_across_chunks_is_found() {
+    let directory = tempfile::tempdir().unwrap();
+    let start = Spelling {
+        text: r"C:\work\CH".to_owned(),
+        numbered: true,
+    };
+    let path = br"C:\work\CHECKO~2\target";
+    for before in 1..path.len() {
+        let mut content = vec![b'x'; SCAN_CHUNK - before];
+        content.extend_from_slice(path);
+        std::fs::write(directory.path().join("file"), content).unwrap();
+        assert!(
+            donor_path_in_files(directory.path(), std::slice::from_ref(&start)).is_some(),
+            "{before} bytes before the boundary"
+        );
+    }
 }

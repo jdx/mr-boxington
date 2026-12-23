@@ -798,21 +798,27 @@ fn foreign_path_in_output(unit: &Path, donor: &Donor) -> Option<String> {
         .spellings()
         .into_iter()
         .flat_map(|path| {
-            let short = crate::util::short_spelling(path)
-                .map(|short| short.to_string_lossy().into_owned())
-                .or_else(|| {
-                    // A deleted checkout's target directory is still a donor.
-                    (cfg!(windows) && !path.exists())
-                        .then(|| {
-                            crate::util::deleted_short_prefix(
-                                &path.to_string_lossy(),
-                                Path::exists,
-                                crate::util::short_spelling,
-                            )
-                        })
-                        .flatten()
-                });
-            [Some(path.to_string_lossy().into_owned()), short]
+            let exact = |path: &Path| Spelling {
+                text: path.to_string_lossy().into_owned(),
+                numbered: false,
+            };
+            // A checkout made again at the same path can have another short
+            // name than when its target directory was built, and one that was
+            // deleted has none to look up. Either is still a donor.
+            let any_short = cfg!(windows)
+                .then(|| {
+                    crate::util::short_start(
+                        &path.to_string_lossy(),
+                        Path::exists,
+                        crate::util::short_spelling,
+                    )
+                })
+                .flatten();
+            [
+                Some(exact(path)),
+                crate::util::short_spelling(path).as_deref().map(exact),
+                any_short,
+            ]
         })
         .flatten()
         .collect::<Vec<_>>();
@@ -821,12 +827,43 @@ fn foreign_path_in_output(unit: &Path, donor: &Donor) -> Option<String> {
     let remaining_slashes = remaining.replace('\\', "/");
     spellings
         .iter()
-        .find(|path| {
-            remaining.contains(path.as_str())
-                || remaining_slashes.contains(path.replace('\\', "/").as_str())
+        .find(|spelling| {
+            names_spelling(remaining.as_bytes(), spelling)
+                || names_spelling(remaining_slashes.as_bytes(), &with_slashes(spelling))
         })
-        .cloned()
+        .map(|spelling| spelling.text.clone())
         .or_else(|| donor_path_in_files(&unit.join("out"), &spellings))
+}
+
+/// A way a donor path may be written.
+type Spelling = crate::util::ShortStart;
+
+/// The most bytes a generated 8.3 name can go on for after its known start.
+const SHORT_NAME_REST: usize = 16;
+
+fn with_slashes(spelling: &Spelling) -> Spelling {
+    Spelling {
+        text: spelling.text.replace('\\', "/"),
+        numbered: spelling.numbered,
+    }
+}
+
+/// Whether `text` holds `spelling`, going on to the `~1` of a generated name
+/// where that is only the start of one.
+fn names_spelling(text: &[u8], spelling: &Spelling) -> bool {
+    let needle = spelling.text.as_bytes();
+    memchr::memmem::find_iter(text, needle).any(|start| {
+        !spelling.numbered || {
+            let rest = &text[start + needle.len()..];
+            let rest = &rest[..rest.len().min(SHORT_NAME_REST)];
+            let name = rest
+                .split(|byte| matches!(byte, b'\\' | b'/'))
+                .next()
+                .unwrap_or(rest);
+            name.windows(2)
+                .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
+        }
+    })
 }
 
 /// The most bytes read from one unit's output files while looking for a donor
@@ -845,11 +882,11 @@ const SCAN_CHUNK: usize = 64 * 1024;
 /// chunks, so a large one is checked without being held in memory. Links are
 /// not followed. A file or directory that cannot be read, or output past the
 /// scan budget, keeps the unit out, since nothing can say it is clean.
-fn donor_path_in_files(directory: &Path, spellings: &[String]) -> Option<String> {
+fn donor_path_in_files(directory: &Path, spellings: &[Spelling]) -> Option<String> {
     // A path may be written with either separator, so look for both.
-    let mut needles: Vec<String> = Vec::new();
+    let mut needles: Vec<Spelling> = Vec::new();
     for spelling in spellings {
-        for needle in [spelling.clone(), spelling.replace('\\', "/")] {
+        for needle in [spelling.clone(), with_slashes(spelling)] {
             if !needles.contains(&needle) {
                 needles.push(needle);
             }
@@ -859,7 +896,7 @@ fn donor_path_in_files(directory: &Path, spellings: &[String]) -> Option<String>
     scan_directory(directory, &needles, &mut budget)
 }
 
-fn scan_directory(directory: &Path, needles: &[String], budget: &mut u64) -> Option<String> {
+fn scan_directory(directory: &Path, needles: &[Spelling], budget: &mut u64) -> Option<String> {
     let unreadable = || Some(format!("{} (unreadable)", directory.display()));
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -886,7 +923,7 @@ fn scan_directory(directory: &Path, needles: &[String], budget: &mut u64) -> Opt
     None
 }
 
-fn scan_file(path: &Path, needles: &[String], budget: &mut u64) -> Option<String> {
+fn scan_file(path: &Path, needles: &[Spelling], budget: &mut u64) -> Option<String> {
     use std::io::Read;
     let unreadable = || Some(format!("{} (unreadable)", path.display()));
     let Ok(mut file) = std::fs::File::open(path) else {
@@ -894,7 +931,7 @@ fn scan_file(path: &Path, needles: &[String], budget: &mut u64) -> Option<String
     };
     let overlap = needles
         .iter()
-        .map(String::len)
+        .map(|needle| needle.text.len() + if needle.numbered { SHORT_NAME_REST } else { 0 })
         .max()
         .unwrap_or(0)
         .saturating_sub(1);
@@ -902,7 +939,7 @@ fn scan_file(path: &Path, needles: &[String], budget: &mut u64) -> Option<String
     // can replacing invalid bytes in the output create a match.
     let lossy = needles
         .iter()
-        .any(|name| name.contains(char::REPLACEMENT_CHARACTER));
+        .any(|needle| needle.text.contains(char::REPLACEMENT_CHARACTER));
     let mut window = vec![0u8; SCAN_CHUNK + overlap];
     let mut kept = 0;
     loop {
@@ -921,9 +958,9 @@ fn scan_file(path: &Path, needles: &[String], budget: &mut u64) -> Option<String
         let haystack = text.as_ref().map_or(bytes, |s| s.as_bytes());
         if let Some(found) = needles
             .iter()
-            .find(|needle| memchr::memmem::find(haystack, needle.as_bytes()).is_some())
+            .find(|needle| names_spelling(haystack, needle))
         {
-            return Some(found.clone());
+            return Some(found.text.clone());
         }
         // Keep the tail, so a path split across two chunks is still found.
         kept = overlap.min(end);
