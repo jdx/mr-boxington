@@ -271,7 +271,12 @@ pub(crate) struct RawConfig {
     /// processes only, with language features still refused. Debug info
     /// records `.` as the working directory, so a debugger started outside the
     /// checkout needs a source path mapping. With `share_workspace_root` it
-    /// records `${workspace}` instead. Needs rustc 1.100 or newer and
+    /// records `${workspace}` instead. rustc also discards state when its
+    /// output directory changes, so these compiles are given `--out-dir`
+    /// relative to the directory rustc runs in. State does not move between
+    /// checkouts when the target directory is outside that directory, or, away
+    /// from Apple platforms, with `split-debuginfo=unpacked`, unless the output
+    /// path is the same. Needs rustc 1.100 or newer and
     /// `shared_incremental`; it does nothing for Clippy, for a build that sets
     /// `RUSTC_BOOTSTRAP` itself, or, on stable and beta, for one that passes a
     /// `-Z` flag. Results compiled this way have keys of their own. This may

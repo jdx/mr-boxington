@@ -498,7 +498,8 @@ fn compile_cached(
     // What the compiler is given beside that flag. The key is not affected.
     let remapped = cwd_remap.map(|remap| {
         let (arguments, prefix) = portable.for_cwd_remap(&arguments, &working_dir);
-        (remap, arguments, prefix)
+        let out_dir = RelativeOutDir::new(arguments, &working_dir, invocation.target());
+        (remap, out_dir, prefix)
     });
     if publish_eager || workspace_baseline {
         compilation.incremental_state = Some(if cwd_remap.is_some() {
@@ -919,7 +920,7 @@ fn compile_cached(
         .args(
             remapped
                 .as_ref()
-                .map_or(&arguments, |(_, arguments, _)| arguments),
+                .map_or(&arguments, |(_, out_dir, _)| &out_dir.arguments),
         )
         .current_dir(&working_dir);
     if let Some(flag) = &incremental_flag {
@@ -1110,6 +1111,15 @@ fn compile_cached(
         }
     };
     let local_run = local_run.finish();
+    // Done here because every exit below can end the process without running
+    // destructors, which would leave the rewritten response files behind.
+    if let Some((_, out_dir, _)) = remapped
+        && let Err(error) = out_dir.finish(&working_dir.join(&outputs.dep_info))
+    {
+        session::report_shim_debug(&format!(
+            "dep-info still names its outputs relatively: {error}"
+        ));
+    }
     // This process reaped rustc, and rustc reaped its linker, so the growth of
     // the children's total is the compiler process tree's. A build server
     // reports the same for the compiler it ran.
@@ -2655,6 +2665,177 @@ fn release_builds_sessions_from_scratch(rustc_version: &str) -> bool {
         (1, minor) => minor > 100,
         (major, _) => major > 1,
     }
+}
+
+/// The arguments of a compile that remaps its working directory, naming an
+/// output directory under it relative to it.
+///
+/// rustc hashes `--out-dir` into the incremental dependency graph, and rebuilds
+/// every codegen unit, without saying so, when it differs. Cargo passes an
+/// absolute one, which differs in every checkout.
+struct RelativeOutDir {
+    arguments: Vec<OsString>,
+    /// What `--out-dir` was rewritten to, and what Cargo passed.
+    rewritten: Option<(OsString, OsString)>,
+    /// Rewritten response files, kept until rustc has read them.
+    response_files: Vec<tempfile::TempPath>,
+}
+
+impl RelativeOutDir {
+    fn new(mut arguments: Vec<OsString>, working_dir: &Path, target: Option<&str>) -> Self {
+        let mut response_files = Vec::new();
+        let mut rewritten = None;
+        if !debug_info_names_out_dir(&profile_arguments(&arguments), target) {
+            rewritten = relativize_out_dir(&mut arguments, working_dir);
+            // Cargo moves a long command line into an `@argfile`.
+            for argument in &mut arguments {
+                let Some(path) = argument.to_str().and_then(|a| a.strip_prefix('@')) else {
+                    continue;
+                };
+                match relativized_response_file(Path::new(path), working_dir) {
+                    Ok(Some((file, out_dir))) => {
+                        rewritten = Some(out_dir);
+                        let mut flag = OsString::from("@");
+                        flag.push(&file);
+                        *argument = flag;
+                        response_files.push(file);
+                    }
+                    Ok(None) => {}
+                    Err(error) => session::report_shim_debug(&format!(
+                        "carried incremental state will not fit another checkout: {error}"
+                    )),
+                }
+            }
+        }
+        Self {
+            arguments,
+            rewritten,
+            response_files,
+        }
+    }
+
+    /// Call once rustc has exited: removes the rewritten response files, and
+    /// puts the absolute directory back into the dep-info's output names. That
+    /// file is cached and can be restored into another target layout, where
+    /// only an absolute path under the target directory is moved to match.
+    fn finish(self, dep_info: &Path) -> std::io::Result<()> {
+        drop(self.response_files);
+        let Some((relative, absolute)) = self.rewritten else {
+            return Ok(());
+        };
+        let (Some(relative), Some(absolute)) = (relative.to_str(), absolute.to_str()) else {
+            return Ok(());
+        };
+        let text = match std::fs::read_to_string(dep_info) {
+            Ok(text) => text,
+            // A compile that failed early wrote none.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let restored: String = text
+            .split_inclusive('\n')
+            .map(|line| match line.strip_prefix(relative) {
+                // rustc writes an output's name unescaped, before its inputs.
+                Some(rest) if rest.starts_with(['/', '\\']) && rest.contains(": ") => {
+                    format!("{absolute}{rest}")
+                }
+                _ => line.to_string(),
+            })
+            .collect();
+        if restored != text {
+            // Atomically: a write cut short would leave a dep-info that names
+            // too few inputs, and publication reads it next.
+            crate::util::write_advisory(dep_info, restored.as_bytes())
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+}
+
+/// Outside Apple platforms, unpacked debug info finds each `.dwo` file by the
+/// path rustc wrote it to, and a debugger cannot follow a relative one from
+/// another directory. ld64 records absolute object paths either way.
+fn debug_info_names_out_dir(arguments: &[OsString], target: Option<&str>) -> bool {
+    let apple = target.map_or(cfg!(target_os = "macos"), |target| {
+        target.contains("-apple-")
+    });
+    !apple
+        && arguments.iter().any(|argument| {
+            argument.to_str().is_some_and(|argument| {
+                argument
+                    .replace('_', "-")
+                    .ends_with("split-debuginfo=unpacked")
+            })
+        })
+}
+
+/// Rewrite an `--out-dir` under `working_dir` as a path relative to it, and
+/// return the new value with the one it replaced.
+fn relativize_out_dir(
+    arguments: &mut [OsString],
+    working_dir: &Path,
+) -> Option<(OsString, OsString)> {
+    let relative = |value: &Path| {
+        let path = value.strip_prefix(working_dir).ok()?;
+        Some(if path.as_os_str().is_empty() {
+            OsString::from(".")
+        } else if path.as_os_str().as_encoded_bytes().starts_with(b"@") {
+            // As an argument of its own this would name a response file.
+            Path::new(".").join(path).into_os_string()
+        } else {
+            path.as_os_str().to_owned()
+        })
+    };
+    let mut changed = None;
+    let mut value_follows = false;
+    for argument in arguments {
+        let replacement = if std::mem::take(&mut value_follows) {
+            relative(Path::new(argument)).map(|value| (value.clone(), value, argument.clone()))
+        } else if argument == "--out-dir" {
+            value_follows = true;
+            None
+        } else {
+            argument
+                .to_str()
+                .and_then(|argument| argument.strip_prefix("--out-dir="))
+                .and_then(|absolute| {
+                    let value = relative(Path::new(absolute))?;
+                    let mut flag = OsString::from("--out-dir=");
+                    flag.push(&value);
+                    Some((flag, value, OsString::from(absolute)))
+                })
+        };
+        if let Some((replacement, value, absolute)) = replacement {
+            *argument = replacement;
+            changed = Some((value, absolute));
+        }
+    }
+    changed
+}
+
+/// A response file rewritten by [`relativized_response_file`], and what
+/// [`relativize_out_dir`] replaced in it.
+type RewrittenResponseFile = (tempfile::TempPath, (OsString, OsString));
+
+/// A copy of a response file with its `--out-dir` made relative, or `None` when
+/// there is nothing in it to change.
+fn relativized_response_file(
+    path: &Path,
+    working_dir: &Path,
+) -> std::io::Result<Option<RewrittenResponseFile>> {
+    let mut lines: Vec<OsString> = std::fs::read_to_string(path)?
+        .lines()
+        .map(OsString::from)
+        .collect();
+    let Some(out_dir) = relativize_out_dir(&mut lines, working_dir) else {
+        return Ok(None);
+    };
+    let mut file = tempfile::NamedTempFile::new()?;
+    for line in lines {
+        file.write_all(line.as_encoded_bytes())?;
+        file.write_all(b"\n")?;
+    }
+    Ok(Some((file.into_temp_path(), out_dir)))
 }
 
 /// How `shared_incremental_any_path` compiles a unit that carries state.
