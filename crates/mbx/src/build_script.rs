@@ -406,9 +406,9 @@ fn profile_depth(executable: &Path) -> usize {
 
 /// Put `mbx` at `destination`, complete from the moment it appears there. One
 /// that is already there stays: a launcher needs some mbx at the path it
-/// names, and any mbx can stand in for a build script. Seeding pins another
-/// checkout's binaries with this too, and a profile that lost its own is
-/// given the running mbx under the names its launchers kept. None is ever
+/// names, and any mbx can stand in for a build script. Seeding, and a profile
+/// that lost its own binaries, pin the running mbx under the names launchers
+/// already have. None is ever
 /// written in place, so sharing an inode with the source is safe.
 #[cfg(unix)]
 pub(crate) fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {

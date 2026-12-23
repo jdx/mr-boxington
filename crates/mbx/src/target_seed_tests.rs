@@ -287,13 +287,13 @@ fn pin(profile: &Path, identity: &str, content: &[u8]) {
 
 #[cfg(unix)]
 #[test]
-fn the_pinned_binary_a_copied_launcher_names_comes_along() {
+fn a_copied_launcher_gets_the_running_mbx_and_not_the_donors() {
     let from = tempfile::tempdir().unwrap();
     let to = tempfile::tempdir().unwrap();
     let profile = from.path().join("debug");
     launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
-    pin(&profile, "0123abcd", b"mbx");
-    // No copied launcher names this one, so it is not worth carrying.
+    pin(&profile, "0123abcd", b"an older mbx");
+    // No copied launcher names this one, so nothing is pinned for it.
     pin(&profile, "unreferenced", b"an older mbx");
 
     let outcome = seed(
@@ -304,15 +304,15 @@ fn the_pinned_binary_a_copied_launcher_names_comes_along() {
     );
 
     assert_eq!(outcome.units, 1);
-    let shims = to.path().join("debug/.mbx-build-script-shims");
-    assert_eq!(std::fs::read(shims.join("0123abcd/mbx")).unwrap(), b"mbx");
+    let destination = to.path().join("debug");
+    assert_eq!(pinned_len(&destination, "0123abcd"), running_len());
+    let shims = destination.join(".mbx-build-script-shims");
     assert!(!shims.join("unreferenced").exists());
 }
 
 /// A profile can hold pinned binaries and no `build/`: its `build/` was
-/// deleted, or an earlier copy was interrupted. The donor's binaries used to
-/// be renamed into place as one directory, which fails over an existing one,
-/// and the copied launchers were left naming a binary that was not there.
+/// deleted, or an earlier copy was interrupted. What it pins stays, and the
+/// name the copied launchers use is added beside it.
 #[cfg(unix)]
 #[test]
 fn a_profile_that_already_pins_a_binary_gets_the_one_its_launchers_name() {
@@ -333,10 +333,7 @@ fn a_profile_that_already_pins_a_binary_gets_the_one_its_launchers_name() {
 
     assert_eq!(outcome.units, 1);
     let shims = destination.join(".mbx-build-script-shims");
-    assert_eq!(
-        std::fs::read(shims.join("0123abcd/mbx")).unwrap(),
-        b"the donor's mbx"
-    );
+    assert_eq!(pinned_len(&destination, "0123abcd"), running_len());
     assert_eq!(
         std::fs::read(shims.join("89ef4567/mbx")).unwrap(),
         b"this checkout's mbx"
@@ -345,13 +342,11 @@ fn a_profile_that_already_pins_a_binary_gets_the_one_its_launchers_name() {
 
 #[cfg(unix)]
 #[test]
-fn a_unit_whose_launcher_names_a_binary_the_donor_lost_is_not_copied() {
+fn a_unit_whose_launcher_names_a_binary_the_donor_lost_is_copied() {
     let from = tempfile::tempdir().unwrap();
     let to = tempfile::tempdir().unwrap();
     let profile = from.path().join("debug");
     launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
-    launcher(&unit(&profile, "serde", "fedcba9876543210"), "89ef4567");
-    pin(&profile, "89ef4567", b"mbx");
 
     let outcome = seed(
         to.path(),
@@ -360,21 +355,34 @@ fn a_unit_whose_launcher_names_a_binary_the_donor_lost_is_not_copied() {
         &[donor(from.path())],
     );
 
-    // Cargo compiles the build script of the unit left out, which pins the
-    // binary its new launcher names.
     assert_eq!(outcome.units, 1);
-    let destination = to.path().join("debug");
-    assert!(!destination.join("build/serde/0123456789abcdef").exists());
-    assert!(destination.join("build/serde/fedcba9876543210").is_dir());
     assert_eq!(
-        std::fs::read_dir(destination.join(".mbx-build-script-shims"))
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name())
-            .collect::<Vec<_>>(),
-        ["89ef4567"],
-        "nothing should be left of a binary that was never pinned"
+        pinned_len(&to.path().join("debug"), "0123abcd"),
+        running_len()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_unit_whose_launcher_cannot_be_given_a_binary_is_not_copied() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    let profile = from.path().join("debug");
+    launcher(&unit(&profile, "serde", "0123456789abcdef"), "0123abcd");
+    // A file where the pinned binaries go, so none can be put there.
+    let destination = to.path().join("debug");
+    std::fs::create_dir_all(&destination).unwrap();
+    std::fs::write(destination.join(".mbx-build-script-shims"), b"").unwrap();
+
+    let outcome = seed(
+        to.path(),
+        &[PathBuf::from("debug")],
+        &registry(),
+        &[donor(from.path())],
+    );
+
+    assert_eq!(outcome.units, 0);
+    assert!(!destination.join("build/serde/0123456789abcdef").exists());
     assert!(
         std::fs::read_dir(&destination)
             .unwrap()
@@ -1579,18 +1587,14 @@ fn a_lane_takes_the_compiler_record_of_the_same_lane() {
 
 #[cfg(any(unix, mbx_build_script_launcher))]
 #[test]
-fn a_launcher_trailer_pins_the_donors_binary_in_the_receiving_profile() {
+fn a_launcher_trailer_pins_the_given_binary_in_the_receiving_profile() {
     use crate::build_script_launcher as launcher;
-    let donor_profile = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
     let profile = tempfile::tempdir().unwrap();
     let staging = tempfile::tempdir().unwrap();
     let identity = "0123456789abcdef";
-    let pinned = donor_profile
-        .path()
-        .join(launcher::SHIMS_DIRECTORY)
-        .join(identity);
-    std::fs::create_dir_all(&pinned).unwrap();
-    std::fs::write(pinned.join("mbx.exe"), b"donor mbx").unwrap();
+    let mbx = source.path().join("mbx.exe");
+    std::fs::write(&mbx, b"running mbx").unwrap();
     let mut bytes = b"launcher program".to_vec();
     bytes.extend(launcher::trailer(identity).unwrap());
     std::fs::create_dir_all(staging.path().join("out")).unwrap();
@@ -1607,13 +1611,7 @@ fn a_launcher_trailer_pins_the_donors_binary_in_the_receiving_profile() {
     )
     .unwrap();
 
-    pin_trailer_launchers(
-        staging.path(),
-        profile.path(),
-        donor_profile.path(),
-        "mbx.exe",
-    )
-    .unwrap();
+    pin_trailer_launchers(staging.path(), profile.path(), &mbx, "mbx.exe").unwrap();
     assert_eq!(
         std::fs::read(
             profile
@@ -1623,13 +1621,13 @@ fn a_launcher_trailer_pins_the_donors_binary_in_the_receiving_profile() {
                 .join("mbx.exe")
         )
         .unwrap(),
-        b"donor mbx"
+        b"running mbx"
     );
 
-    // A donor that no longer has the binary leaves the unit uncopied.
-    let empty = tempfile::tempdir().unwrap();
+    // A binary that cannot be pinned leaves the unit uncopied.
+    let missing = source.path().join("missing.exe");
     let other = tempfile::tempdir().unwrap();
-    assert!(pin_trailer_launchers(staging.path(), other.path(), empty.path(), "mbx.exe").is_err());
+    assert!(pin_trailer_launchers(staging.path(), other.path(), &missing, "mbx.exe").is_err());
     assert!(!other.path().join(launcher::SHIMS_DIRECTORY).exists());
 }
 
