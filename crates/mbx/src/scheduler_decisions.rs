@@ -703,6 +703,7 @@ mod tests {
     fn lease(waiter: &Waiting) -> Lease {
         Lease {
             reservation: false,
+            executable: false,
             version: LEASE_VERSION,
             name: waiter.name.clone(),
             mode_key: waiter.mode_key.clone(),

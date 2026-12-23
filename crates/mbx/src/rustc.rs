@@ -1159,15 +1159,16 @@ fn compile_cached(
             run_compiler(&mut retry, false, eligible, &[])
         });
         let retry_run = retry_run.finish();
-        let own_permit = permit.is_some();
-        drop(permit);
         let final_output = match &retried {
             Ok(result) if result.status.success() || result.status.code().is_none() => result,
             // Preserve the primary diagnostic if writable OUT_DIR did not
             // help. Do not expose speculative artifacts from either attempt.
             _ => &output,
         };
+        // Before the release, as below.
         crate::scheduler::record_compiler_memory(&demand, &final_output.status);
+        let own_permit = permit.is_some();
+        drop(permit);
         // Only the retry's own run is timed; the attempt it replaced failed.
         // It ran Cargo's arguments without mbx's incremental flag, so its
         // cores belong to that compile mode, not the one admitted.
@@ -1234,14 +1235,18 @@ fn compile_cached(
         session::check_disk_after_compile();
         return Ok(exit_code(final_output.status));
     }
+    // What ran elsewhere used no memory or cores here, and the server keeps
+    // its own record; this process's children were only the connection.
+    // The peak is recorded before the permit is released, so that another
+    // copy of this program waiting for it reads it.
+    if !ran_remotely {
+        crate::scheduler::record_compiler_memory(&demand, &output.status);
+    }
     // Released before the outputs are read back and published: hashing and
     // storing cost I/O, not the CPU and memory the permit stands for.
     let own_permit = permit.is_some();
     drop(permit);
-    // What ran elsewhere used no memory or cores here, and the server keeps
-    // its own record; this process's children were only the connection.
     if !ran_remotely {
-        crate::scheduler::record_compiler_memory(&demand, &output.status);
         crate::scheduler::record_compiler_cpu(&demand, &output.status, local_run, own_permit);
     }
     let timing = CompileTiming {
@@ -2150,8 +2155,8 @@ fn compile_execution_only_build_script(
         .wrap_err("failed to execute rustc")?;
     let run = run.finish();
     let own_permit = permit.is_some();
-    drop(permit);
     crate::scheduler::record_compiler_memory(&demand, &output.status);
+    drop(permit);
     crate::scheduler::record_compiler_cpu(&demand, &output.status, run, own_permit);
     session::record_compiler_invocation_with_metadata(
         "bypass",

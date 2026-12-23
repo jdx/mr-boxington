@@ -291,6 +291,9 @@ const PRIORITY_STAMP_INTERVAL: Duration = Duration::from_millis(500);
 const SLOW_WAIT_NOTICE: Duration = Duration::from_secs(60);
 /// How long a reservation holds a compilation back before it says so.
 const RESERVATION_NOTICE: Duration = Duration::from_secs(10);
+/// Why a second copy of an unmeasured program waits, as reported.
+const FIRST_LINK_GATE: &str = "first-link-measurement";
+
 /// How long the available-memory gate may defer one compilation.
 ///
 /// The gate exists to avoid piling predicted-heavy work onto a machine that is
@@ -330,6 +333,11 @@ pub(crate) struct Demand {
     name: String,
     /// Whether the invocation links a native program.
     links: bool,
+    /// Whether that link is an executable other than a libtest harness, which
+    /// is not charged below the link floor on the strength of other links.
+    executable: bool,
+    /// Cargo's build scripts share one crate name across packages.
+    build_script: bool,
     /// Permits the process's threads need whatever its memory, or `None` for
     /// half the pool: a test harness sized to the machine that has not said
     /// how many threads it will really use.
@@ -370,6 +378,8 @@ impl Demand {
         Self {
             name: name.to_string(),
             links,
+            executable: false,
+            build_script: false,
             threads: Some(1),
             learns_cpu: false,
             profile: None,
@@ -391,6 +401,9 @@ impl Demand {
     /// profile name, since a custom profile inherits from `release`.
     pub(crate) fn with_link_profile(mut self, arguments: &[std::ffi::OsString]) -> Self {
         if self.links {
+            self.executable = builds_executable(arguments);
+            self.build_script = crate::rustc::compiler_unit_kind(arguments, &self.name).as_deref()
+                == Some("build-script");
             let profile = link_profile(arguments);
             self.name = format!("{} [{profile}]", self.name);
             self.profile = Some(profile);
@@ -428,6 +441,15 @@ impl Demand {
             ));
         }
         demand
+    }
+
+    /// The history key of an executable whose link charge, from `source`, is
+    /// still a guess: only one copy of it runs until one has been measured.
+    /// Concurrent builds of one program would otherwise all be admitted on
+    /// the same low guess. `None` for a build script.
+    fn unmeasured_program(&self, source: &str) -> Option<String> {
+        (self.executable && matches!(source, "link-window" | "link-floor") && !self.build_script)
+            .then(|| ledger_key(&self.name, true))
     }
 
     /// What a compiler's measured cores are remembered under: its compile
@@ -478,6 +500,8 @@ impl Demand {
                 None => format!("{name} [test]"),
             },
             links: false,
+            executable: false,
+            build_script: false,
             threads,
             learns_cpu: true,
             profile: None,
@@ -495,6 +519,8 @@ impl Demand {
         Self {
             name: format!("{binary} {test} [nextest]"),
             links: false,
+            executable: false,
+            build_script: false,
             threads: Some(1),
             learns_cpu: true,
             profile: None,
@@ -628,6 +654,9 @@ struct Lease {
     name: Option<String>,
     #[serde(default)]
     mode_key: Option<String>,
+    /// The holder links a program, not a library that may share its name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    executable: bool,
     weight: u64,
     #[serde(default)]
     cpu: Option<u64>,
@@ -734,6 +763,10 @@ struct AdmissionState {
     /// refused with `kept_free` set so that it can be offered elsewhere first.
     keep_room: bool,
     kept_free: bool,
+    /// See [`Demand::unmeasured_program`].
+    unmeasured_program: Option<String>,
+    /// The history as of an attempt to admit that program.
+    current_history: Option<LedgerCache>,
 }
 
 impl AdmissionState {
@@ -748,6 +781,8 @@ impl AdmissionState {
             outlook: None,
             keep_room: false,
             kept_free: false,
+            unmeasured_program: None,
+            current_history: None,
         }
     }
 }
@@ -3318,6 +3353,7 @@ impl Pool {
                 predicted,
                 source,
             } = self.admission_plan(demand, &mut ledger_cache);
+            state.unmeasured_program = demand.unmeasured_program(source);
             // Features are refreshed with the plan and retained on admission.
             // The gate stops applying at its deadline so a machine that stays
             // short of memory delays this compilation rather than starving it.
@@ -3768,12 +3804,17 @@ impl Pool {
             demand.memory_features.set(Some(
                 estimate.map_or(memory::Features::COLD, |e| e.features),
             ));
-            memory::link_prediction(
-                ledger,
-                &key,
-                demand.profile.as_deref(),
-                LINK_WEIGHT.saturating_mul(self.bytes_per_permit),
-            )
+            let floor = LINK_WEIGHT.saturating_mul(self.bytes_per_permit);
+            match memory::link_prediction(ledger, &key, demand.profile.as_deref(), floor) {
+                // Other links say little about how small a new program's will
+                // be, and concurrent builds can each be admitted on that
+                // guess. Test harnesses still borrow: a cold `cargo test`
+                // has many, none measured, and most are alike.
+                (Some(peak), "link-window") if demand.executable && peak < floor => {
+                    (Some(floor), "link-floor")
+                }
+                prediction => prediction,
+            }
         } else {
             // cc:<filename> aliases different libraries' same-named sources.
             // All non-mode/non-link keys retain the never-lowered legacy rule.
@@ -3951,6 +3992,25 @@ impl Pool {
         let mut pressure = pressure_state
             .as_ref()
             .and_then(|path| crate::pressure::sample(path, now, self.pressure_probe).ok());
+        // Not limited by the gate deadline: a first link can run for many
+        // minutes, and the guess is no better after two of them.
+        if let Some(program) = &state.unmeasured_program {
+            if live
+                .iter()
+                .any(|lease| lease.executable && lease.mode_key.as_ref() == Some(program))
+            {
+                self.gated(state, FIRST_LINK_GATE, events, || request.clone());
+                return Ok(None);
+            }
+            // A copy records its peak before it releases its lease, so one
+            // that ended since this attempt was planned is in the history now.
+            if demand.is_some_and(|demand| {
+                let plan = self.admission_plan(demand, &mut state.current_history);
+                demand.unmeasured_program(plan.source).is_none()
+            }) {
+                return Ok(None);
+            }
+        }
         if self.pressure
             && self.bytes_per_permit > 0
             && !live.is_empty()
@@ -4221,6 +4281,7 @@ impl Pool {
             }),
             version: LEASE_VERSION,
             reservation: demand.is_none(),
+            executable: demand.is_some_and(|d| d.executable),
             cpu: Some(resources.cpu),
             memory_bytes: Some(resources.memory_bytes),
             weight,
@@ -4730,6 +4791,32 @@ fn ledger_key(name: &str, links: bool) -> String {
     } else {
         name.to_string()
     }
+}
+
+/// Whether this links a program: a `bin` crate type, which is also rustc's
+/// default. Cargo names none for a test or benchmark that brings its own
+/// harness. libtest harnesses are built with `--test`, which `cargo rustc --
+/// --test` adds beside `--crate-type bin`.
+fn builds_executable(arguments: &[std::ffi::OsString]) -> bool {
+    if arguments.iter().any(|argument| argument == "--test") {
+        return false;
+    }
+    let mut arguments = arguments.iter().filter_map(|argument| argument.to_str());
+    let mut named = false;
+    while let Some(argument) = arguments.next() {
+        let kinds = if argument == "--crate-type" {
+            arguments.next()
+        } else {
+            argument.strip_prefix("--crate-type=")
+        };
+        if let Some(kinds) = kinds {
+            if kinds.split(',').any(|kind| kind == "bin") {
+                return true;
+            }
+            named = true;
+        }
+    }
+    !named
 }
 
 /// The rustc flags that decide how much memory a link takes: optimization,
@@ -6234,6 +6321,7 @@ fn scan_leases_named(leases: &Path) -> Result<(Vec<Lease>, Vec<std::ffi::OsStrin
                     mode_key: None,
                     version: LEASE_VERSION,
                     reservation: false,
+                    executable: false,
                     weight: 1,
                     cpu: None,
                     memory_bytes: None,

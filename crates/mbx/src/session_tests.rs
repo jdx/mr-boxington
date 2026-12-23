@@ -2948,6 +2948,21 @@ fn bypassed_incremental_flag_is_in_the_transparent_compiler_demand() {
 }
 
 #[test]
+fn a_bypassed_link_that_names_no_crate_type_is_scheduled_as_a_link() {
+    // A link has no compile mode.
+    let links = |arguments: &[&str]| {
+        let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
+        transparent_compiler_demand("own", &arguments, None, false, false)
+            .compile_mode_key()
+            .is_none()
+    };
+    // A `harness = false` test, as Cargo builds and checks it.
+    assert!(links(&["--emit=dep-info,link", "--cfg", "test"]));
+    assert!(!links(&["--emit=dep-info,metadata", "--cfg", "test"]));
+    assert!(!links(&["--emit=dep-info,link", "--crate-type", "lib"]));
+}
+
+#[test]
 fn only_a_compiler_run_through_another_program_is_wrapped() {
     let rustc = OsStr::new("/toolchain/bin/rustc");
     let clippy = OsStr::new("/toolchain/bin/clippy-driver");
