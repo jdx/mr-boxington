@@ -1,4 +1,19 @@
 Describe 'Cargo command dispatch' {
+    BeforeAll {
+        # Release builds ignore MBX_TEST_SHIM_DIR, so their `mbx setup` would
+        # replace the developer's own Cargo shim. `--status` writes nothing and
+        # names the shim setup would use, so call this before any setup.
+        function Assert-IsolatedSetup {
+            $status = & mbx setup --status 2>&1 | Out-String
+            # Match only the ASCII tail: PowerShell can misdecode a profile path
+            # with non-ASCII characters in the output of a native command.
+            $expected = Join-Path (Split-Path -Leaf $script:TestRoot) 'mbx\bin\cargo.exe'
+            if (-not $status.Contains($expected)) {
+                throw "this test needs a debug build of mbx, but the one on PATH would run ``mbx setup`` on your real profile: $($status.Trim())"
+            }
+        }
+    }
+
     BeforeEach {
         $script:OriginalDir = Get-Location
         $script:OriginalCacheDir = [Environment]::GetEnvironmentVariable('MBX_CACHE_DIR', 'Process')
@@ -87,6 +102,7 @@ mbx-probe = "new --vcs none"
     }
 
     It 'installs and dispatches the cargo.exe shim' {
+        Assert-IsolatedSetup
         $mbx = (Get-Command mbx).Source
         $originalPath = $env:PATH
         $originalDisable = $env:MBX_DISABLE
@@ -128,6 +144,7 @@ mbx-probe = "new --vcs none"
     }
 
     It 'skips the mise mbx shim when the cargo.exe shim forwards' {
+        Assert-IsolatedSetup
         $mbx = (Get-Command mbx).Source
         $originalPath = $env:PATH
         $originalDisable = $env:MBX_DISABLE
