@@ -43,8 +43,8 @@ pub(crate) fn short_spelling(_path: &Path) -> Option<PathBuf> {
 /// `None` when it had no spelling of its own.
 ///
 /// The number in a short name cannot be worked out once the directory is
-/// gone, but Windows keeps the first two usable characters of a long name in
-/// every form it gives one, so this ends after those.
+/// gone, but Windows keeps the first two usable characters before a long
+/// name's extension in every form it gives one, so this ends after those.
 pub(crate) fn deleted_short_prefix(
     path: &str,
     exists: impl Fn(&Path) -> bool,
@@ -71,8 +71,11 @@ pub(crate) fn deleted_short_prefix(
             continue;
         }
         // Spaces and dots are dropped, and what else is not allowed replaced.
+        // The part after the last dot is kept apart, as the extension.
+        let name = name.trim_start_matches(['.', ' ']);
+        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
         prefix.extend(
-            name.chars()
+            stem.chars()
                 .filter(|character| !matches!(character, ' ' | '.'))
                 .take(2)
                 .take_while(|character| {
@@ -1025,6 +1028,44 @@ pub fn random_string(length: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn a_deleted_path_prefix_agrees_with_the_names_windows_gives() {
+        let root = tempfile::tempdir().unwrap();
+        for name in [
+            "checkout-one",
+            "a.checkout",
+            "a.b.checkout",
+            ".hidden-checkout",
+            "a b-checkout",
+            "x+y=checkout",
+            "ab.c",
+            "é-checkout",
+        ] {
+            let path = root.path().join(name);
+            // Later names of one start get a hash in place of most letters.
+            for suffix in ["", "1", "2", "3", "4", "5", "6"] {
+                let path = PathBuf::from(format!("{}{suffix}", path.display()));
+                std::fs::create_dir(&path).unwrap();
+                let Some(short) = short_spelling(&path) else {
+                    continue;
+                };
+                std::fs::remove_dir(&path).unwrap();
+                let prefix =
+                    deleted_short_prefix(&path.to_string_lossy(), Path::exists, short_spelling);
+                std::fs::create_dir(&path).unwrap();
+                assert!(
+                    prefix
+                        .as_ref()
+                        .is_some_and(|prefix| short.to_string_lossy().starts_with(prefix)),
+                    "{} is {}, not {prefix:?}",
+                    path.display(),
+                    short.display()
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_deleted_path_is_recognized_by_how_its_short_name_started() {
         let prefix = |path: &str, existing: &str, short: Option<&str>| {
@@ -1046,6 +1087,11 @@ mod tests {
             )
             .as_deref(),
             Some(r"C:\MYWORK~1\AB")
+        );
+        // The extension is no part of the start.
+        assert_eq!(
+            prefix(r"C:\work\a.checkout", r"C:\work\", None).as_deref(),
+            Some(r"C:\work\A")
         );
         // The deleted name was short already, and a directory below it was not.
         assert_eq!(
