@@ -2510,8 +2510,8 @@ struct MemoryLedger {
     /// Recent link measurements by code-generation profile, newest last.
     #[serde(default)]
     profile_link_peaks: BTreeMap<String, Vec<u64>>,
-    /// Link keys whose only recorded peak is from a failed compile, which may
-    /// never have reached the linker.
+    /// Program link keys that a failed compile, which may never have reached
+    /// the linker, has recorded since a link last succeeded.
     #[serde(default)]
     unlinked: BTreeSet<String>,
     /// Successful non-link samples, capped at the trust threshold. Peaks stay
@@ -3823,9 +3823,6 @@ impl Pool {
                 (Some(peak), "link-window") if program && peak < floor => {
                     (Some(floor), "link-floor")
                 }
-                (Some(peak), "legacy") if program && ledger.unlinked.contains(&key) => {
-                    (Some(peak.max(floor)), "link-floor")
-                }
                 prediction => prediction,
             }
         } else {
@@ -4016,10 +4013,12 @@ impl Pool {
                 return Ok(None);
             }
             // A copy records its peak before it releases its lease, so one
-            // that ended since this attempt was planned is in the history now.
+            // that ended since this attempt was planned is in the history now:
+            // as a measurement, or as a failure that reached further.
             if demand.is_some_and(|demand| {
                 let plan = self.admission_plan(demand, &mut state.current_history);
                 demand.unmeasured_program(plan.source).is_none()
+                    || plan.resources.memory_bytes > resources.memory_bytes
             }) {
                 return Ok(None);
             }
@@ -4479,7 +4478,11 @@ impl Pool {
             demand.links,
             demand.profile.as_deref(),
             sample,
-            status.success() || oom,
+            if status.success() || oom {
+                Some(true)
+            } else {
+                (demand.executable && !demand.build_script).then_some(false)
+            },
         ) {
             debug!("compiler memory was not recorded: {error:#}");
         }
@@ -4655,7 +4658,7 @@ impl Pool {
                 features: None,
                 calibrate: true,
             }),
-            true,
+            Some(true),
         )
     }
 
@@ -4666,7 +4669,7 @@ impl Pool {
         links: bool,
         profile: Option<&str>,
         sample: Option<memory::Sample>,
-        linked: bool,
+        linked: Option<bool>,
     ) -> Result<()> {
         // Plain native keys collide across libraries and never teach windows.
         let sample = sample.filter(|_| links);
@@ -4689,14 +4692,19 @@ impl Pool {
                 sample.calibrate,
             );
         }
-        let first = !ledger.crates.contains_key(name);
         let legacy_changed =
             peak.is_some_and(|peak| update_legacy_link(&mut ledger, name, peak, links, profile));
         if links && peak.is_some() {
-            if linked {
-                ledger.unlinked.remove(name);
-            } else if first {
-                ledger.unlinked.insert(name.to_string());
+            match linked {
+                Some(true) => {
+                    ledger.unlinked.remove(name);
+                }
+                // A peak already here may be from a failure too, recorded by
+                // an mbx that did not say so. A sampled link outranks this.
+                Some(false) => {
+                    ledger.unlinked.insert(name.to_string());
+                }
+                None => {}
             }
         }
         if sample.is_none() && !legacy_changed {

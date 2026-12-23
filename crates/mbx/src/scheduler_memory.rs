@@ -392,6 +392,11 @@ pub(super) fn link_prediction(
             "window",
         );
     }
+    // Only a failed compile vouches for the peak, so it can raise the floor
+    // but not stand in for a measurement below it.
+    if fallback.1 == "legacy" && ledger.unlinked.contains(key) {
+        return (Some(fallback.0.max(floor)), "link-floor");
+    }
     (Some(fallback.0), fallback.1)
 }
 

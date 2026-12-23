@@ -4085,6 +4085,36 @@ fn a_copy_planned_before_the_first_was_measured_is_planned_again() {
 }
 
 #[test]
+fn a_copy_planned_before_a_failure_raised_the_charge_is_planned_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let demand = executable_link("app");
+    let plan = pool.demand_vector(&demand);
+    let attempt = || {
+        let mut state = AdmissionState::new(0);
+        state.unmeasured_program = demand.unmeasured_program(plan.source);
+        pool.try_admit_state(plan.resources, plan.weight, None, &mut state, Some(&demand))
+            .unwrap()
+    };
+    let fail = |peak| {
+        pool.record_link_measurement(
+            &ledger_key(&demand.name, true),
+            Some(peak),
+            true,
+            demand.profile.as_deref(),
+            None,
+            Some(false),
+        )
+        .unwrap();
+    };
+    // Nothing the plan asked for has changed.
+    fail(150);
+    assert!(attempt().is_some());
+    fail(350);
+    assert!(attempt().is_none());
+}
+
+#[test]
 fn neither_a_build_script_nor_a_library_is_held_to_the_executable_floor() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool_at(dir.path(), 32, 100);
@@ -4112,9 +4142,10 @@ fn a_failed_compile_does_not_count_as_a_programs_first_measurement() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool_at(dir.path(), 32, 100);
     let program = executable_link("app");
-    let record = |peak: u64, linked: bool| {
+    let key = ledger_key(&program.name, true);
+    let record = |peak: u64, linked: Option<bool>| {
         pool.record_link_measurement(
-            &ledger_key(&program.name, true),
+            &key,
             Some(peak),
             true,
             program.profile.as_deref(),
@@ -4128,17 +4159,35 @@ fn a_failed_compile_does_not_count_as_a_programs_first_measurement() {
         let waits = program.unmeasured_program(plan.source).is_some();
         (plan.resources.memory_bytes, waits)
     };
-    record(150, false);
+    record(150, Some(false));
     assert_eq!(planned(), (LINK_WEIGHT * 100, true));
-    // What it reached still counts when that is more than the floor.
-    record(350, false);
-    // The floor source charges whole permits.
+    // What it reached still counts when that is more than the floor. The
+    // floor source charges whole permits.
+    record(350, Some(false));
     assert_eq!(planned(), (400, true));
-    record(120, true);
+    // The report shows what admission charges.
+    let report = scheduler_snapshot(dir.path(), 32, 100, true);
+    let entry = report
+        .entries
+        .iter()
+        .find(|entry| entry.key == key)
+        .unwrap();
+    assert_eq!(
+        (entry.source, entry.charge_bytes),
+        ("link-floor", Some(400))
+    );
+    // A successful compile is a measurement, sampled or not.
+    record(120, Some(true));
     assert_eq!(planned(), (350, false));
-    // A later failure does not take the measurement back.
-    record(400, false);
-    assert_eq!(planned(), (400, false));
+    // A later failure restores the protection when nothing else vouches for
+    // the figure, as after an upgrade or an older writer dropping the mark.
+    record(360, Some(false));
+    assert_eq!(planned(), (400, true));
+    // Once a link has been sampled, failures do not take it back.
+    pool.record_link_peak(&key, 120, true, program.profile.as_deref())
+        .unwrap();
+    record(400, Some(false));
+    assert!(!planned().1);
 }
 
 #[test]
@@ -4976,7 +5025,7 @@ fn calibrated_link_hierarchy_and_wrapped_failures_preserve_legacy_windows() {
     let pool = pool_at(dir.path(), 100, 100);
     let demand = Demand::new("crate", true);
     assert_eq!(pool.demand_vector(&demand).source, "link-floor");
-    pool.record_link_measurement("crate [link]", Some(300), true, None, None, true)
+    pool.record_link_measurement("crate [link]", Some(300), true, None, None, Some(true))
         .unwrap();
     assert_eq!(pool.demand_vector(&demand).source, "legacy");
     assert_eq!(pool.demand_vector(&demand).resources.memory_bytes, 300);
@@ -4995,7 +5044,7 @@ fn calibrated_link_hierarchy_and_wrapped_failures_preserve_legacy_windows() {
             features: None,
             calibrate: true,
         }),
-        true,
+        Some(true),
     )
     .unwrap();
     calibrate_kind(&pool, "link");
@@ -5013,7 +5062,7 @@ fn calibrated_link_hierarchy_and_wrapped_failures_preserve_legacy_windows() {
             features: demand.memory_features.take(),
             calibrate: false,
         }),
-        true,
+        Some(true),
     )
     .unwrap();
     let ledger = read_ledger(&pool.ledger_path());
@@ -5078,7 +5127,7 @@ fn native_filename_collisions_keep_the_legacy_maximum_and_never_teach_windows() 
                     features: None,
                     calibrate: true,
                 }),
-                true,
+                Some(true),
             )
             .unwrap();
         }
