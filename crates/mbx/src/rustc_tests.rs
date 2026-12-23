@@ -3282,6 +3282,18 @@ fn a_cwd_remapped_compile_leaves_dep_info_naming_absolute_outputs() {
 }
 
 #[test]
+fn a_relative_output_directory_is_never_read_as_a_response_file() {
+    let root = std::env::temp_dir().join("checkout");
+    let deps = root.join("@target").join("deps");
+    let arguments = vec![OsString::from("--out-dir"), deps.into_os_string()];
+    let given = RelativeOutDir::new(arguments, &root, None);
+    assert_eq!(
+        given.arguments[1],
+        Path::new(".").join("@target").join("deps")
+    );
+}
+
+#[test]
 fn unpacked_debug_info_keeps_an_absolute_output_directory_outside_apple() {
     let root = std::env::temp_dir().join("checkout");
     let arguments = vec![

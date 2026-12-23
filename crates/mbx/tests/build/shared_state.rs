@@ -49,7 +49,8 @@ fn add_unedited_module(project: &Path) {
 
 /// How many objects in the newest session of `krate` are older than the session
 /// itself: rustc links a reused object from the imported state, and writes a
-/// rebuilt one after creating its session.
+/// rebuilt one after creating its session. Equal times could be either, so they
+/// do not count.
 fn reused_objects(store: &Path, krate: &str) -> usize {
     let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
     let prefix = format!("{krate}-");
@@ -77,7 +78,7 @@ fn reused_objects(store: &Path, krate: &str) -> usize {
     });
     objects
         .iter()
-        .filter(|object| modified(object) <= modified(lock))
+        .filter(|object| modified(object) < modified(lock))
         .count()
 }
 

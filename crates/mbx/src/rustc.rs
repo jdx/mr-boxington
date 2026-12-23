@@ -2779,6 +2779,9 @@ fn relativize_out_dir(
         let path = value.strip_prefix(working_dir).ok()?;
         Some(if path.as_os_str().is_empty() {
             OsString::from(".")
+        } else if path.as_os_str().as_encoded_bytes().starts_with(b"@") {
+            // As an argument of its own this would name a response file.
+            Path::new(".").join(path).into_os_string()
         } else {
             path.as_os_str().to_owned()
         })
