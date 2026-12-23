@@ -495,6 +495,11 @@ fn compile_cached(
         && session::shared_incremental_any_path_requested())
     .then(|| cwd_remap_for(rustc, &arguments, invocation.crate_name()))
     .flatten();
+    // What the compiler is given beside that flag. The key is not affected.
+    let remapped = cwd_remap.map(|remap| {
+        let (arguments, prefix) = portable.for_cwd_remap(&arguments, &working_dir);
+        (remap, arguments, prefix)
+    });
     if publish_eager || workspace_baseline {
         compilation.incremental_state = Some(if cwd_remap.is_some() {
             // Its debug info differs from a result compiled without the flag.
@@ -910,12 +915,18 @@ fn compile_cached(
     let mut compilation_started = SystemTime::now();
     let compiler_timer = Instant::now();
     let mut command = compiler_command(rustc, wrapper_argument);
-    command.args(&arguments).current_dir(&working_dir);
+    command
+        .args(
+            remapped
+                .as_ref()
+                .map_or(&arguments, |(_, arguments, _)| arguments),
+        )
+        .current_dir(&working_dir);
     if let Some(flag) = &incremental_flag {
         command.arg(flag);
     }
-    if let Some(remap) = cwd_remap {
-        remap.apply(&mut command);
+    if let Some((remap, _, prefix)) = &remapped {
+        remap.apply(&mut command, prefix);
     }
     if let Some(permit) = &permit {
         permit.mark_held(&mut command);
@@ -2654,9 +2665,10 @@ struct CwdRemap {
 }
 
 impl CwdRemap {
-    /// Add the flag to one rustc command, after its other arguments.
-    fn apply(self, command: &mut Command) {
-        command.arg("-Zremap-cwd-prefix=.");
+    /// Add the flag to one rustc command, after its other arguments, mapping
+    /// the working directory to `prefix`.
+    fn apply(self, command: &mut Command, prefix: &str) {
+        command.arg(format!("-Zremap-cwd-prefix={prefix}"));
         if self.bootstrap {
             command.env("RUSTC_BOOTSTRAP", "1");
             // Last, so no earlier list lets the crate turn on a feature.
@@ -5656,8 +5668,9 @@ const PORTABLE_ENVIRONMENT: &[&str] = &["OUT_DIR"];
 struct Portable {
     /// Path mappings for this compilation, ordered as keys need them.
     mappings: Vec<PathMapping>,
-    /// Flags appended to the real rustc invocation, one per remapped value.
-    arguments: Vec<OsString>,
+    /// The `--remap-path-prefix` flags appended to the real rustc invocation,
+    /// as the path each replaces and what replaces it.
+    remaps: Vec<(PathBuf, String)>,
     /// Cargo's invalidation inputs, captured before OUT_DIR is stabilized.
     build_script_inputs: Option<crate::build_script::CompilationInputs>,
 }
@@ -5688,7 +5701,7 @@ impl Portable {
     fn detect(working_dir: &Path, target_output: Option<&Path>, target: Option<&str>) -> Self {
         let mut portable = Self {
             mappings: PathMapping::ordered(&path_mappings(working_dir, target_output, target)),
-            arguments: Vec::new(),
+            remaps: Vec::new(),
             build_script_inputs: None,
         };
         // Before the values below, because rustc takes the last mapping that
@@ -5712,11 +5725,7 @@ impl Portable {
             else {
                 continue;
             };
-            let mut flag = OsString::from("--remap-path-prefix=");
-            flag.push(&value);
-            flag.push("=");
-            flag.push(&placeholder);
-            portable.arguments.push(flag);
+            portable.remaps.push((value.into(), placeholder));
         }
         portable
     }
@@ -5747,11 +5756,10 @@ impl Portable {
         else {
             return;
         };
-        let mut flag = OsString::from("--remap-path-prefix=");
-        flag.push(&mapping.root);
-        flag.push("=");
-        flag.push(format!("${{{}}}", mapping.placeholder));
-        self.arguments.push(flag);
+        self.remaps.push((
+            mapping.root.clone(),
+            format!("${{{}}}", mapping.placeholder),
+        ));
     }
 
     /// Give the workspace root a placeholder that names this checkout.
@@ -5780,9 +5788,52 @@ impl Portable {
 
     fn applied_to(&self, arguments: &[OsString]) -> Vec<OsString> {
         let mut applied = arguments.to_vec();
-        applied.extend(self.arguments.iter().cloned());
+        applied.extend(self.remaps.iter().map(remap_flag));
         applied
     }
+
+    /// The arguments of a compile that also remaps its working directory, and
+    /// what to remap that directory to. `applied` is what [`Self::applied_to`]
+    /// returned, possibly with more arguments after it.
+    ///
+    /// rustc discards incremental state when a `--remap-path-prefix` differs,
+    /// and one naming a path under the working directory differs in every
+    /// checkout. The working directory's own remap takes precedence over those
+    /// flags, so they are left out. When that directory is the shared
+    /// workspace root, the remap records its placeholder, as the flag did.
+    fn for_cwd_remap(
+        &self,
+        applied: &[OsString],
+        working_dir: &Path,
+    ) -> (Vec<OsString>, &'static str) {
+        const WORKSPACE: &str = "${workspace}";
+        let shares_working_dir = self.remaps.iter().any(|(_, to)| to == WORKSPACE)
+            && normalize_mapped_path(working_dir, working_dir, &self.mappings)
+                .is_ok_and(|path| path == WORKSPACE);
+        // A flag spelling the directory some other way stays: the working
+        // directory's remap would not cover a path written that way.
+        let dropped: Vec<OsString> = self
+            .remaps
+            .iter()
+            .filter(|(from, _)| from.starts_with(working_dir))
+            .map(remap_flag)
+            .collect();
+        let arguments = applied
+            .iter()
+            .filter(|argument| !dropped.contains(argument))
+            .cloned()
+            .collect();
+        let prefix = if shares_working_dir { WORKSPACE } else { "." };
+        (arguments, prefix)
+    }
+}
+
+fn remap_flag((from, to): &(PathBuf, String)) -> OsString {
+    let mut flag = OsString::from("--remap-path-prefix=");
+    flag.push(from);
+    flag.push("=");
+    flag.push(to);
+    flag
 }
 
 fn path_mappings(

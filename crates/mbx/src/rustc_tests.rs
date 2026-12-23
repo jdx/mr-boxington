@@ -1983,7 +1983,7 @@ fn external_native_mappings_preserve_installation_identity() {
     .unwrap();
     let mut portable = Portable {
         mappings: vec![PathMapping::new(&workspace, "workspace")],
-        arguments: vec![],
+        remaps: vec![],
         build_script_inputs: None,
     };
     portable.map_external_native_paths(&invocation, &workspace);
@@ -1993,7 +1993,7 @@ fn external_native_mappings_preserve_installation_identity() {
     assert!(mapped.starts_with("${native_"));
     assert!(mapped.ends_with("/libssl.a"));
     assert!(
-        portable.arguments.is_empty(),
+        portable.remaps.is_empty(),
         "external paths are not remapped in compiler output"
     );
     let other = directory.path().join("other/lib");
@@ -2027,7 +2027,7 @@ fn relative_external_native_paths_are_mapped_from_the_working_directory() {
     .unwrap();
     let mut portable = Portable {
         mappings: vec![PathMapping::new(&workspace, "workspace")],
-        arguments: vec![],
+        remaps: vec![],
         build_script_inputs: None,
     };
     portable.map_external_native_paths(&invocation, &workspace);
@@ -2045,7 +2045,7 @@ fn relative_external_native_paths_are_mapped_from_the_working_directory() {
         )
         .unwrap()
     );
-    assert!(portable.arguments.is_empty());
+    assert!(portable.remaps.is_empty());
     let absolute_invocation = RustcInvocation::parse(&[
         "--crate-type=lib".into(),
         "--emit=metadata,link".into(),
@@ -2055,7 +2055,7 @@ fn relative_external_native_paths_are_mapped_from_the_working_directory() {
     .unwrap();
     let mut absolute_portable = Portable {
         mappings: vec![PathMapping::new(&workspace, "workspace")],
-        arguments: vec![],
+        remaps: vec![],
         build_script_inputs: None,
     };
     absolute_portable.map_external_native_paths(&absolute_invocation, &workspace);
@@ -2865,7 +2865,7 @@ fn a_non_utf8_workspace_root_is_keyed_to_its_checkout() {
                 PathBuf::from(OsStr::from_bytes(name)),
                 "workspace",
             )],
-            arguments: Vec::new(),
+            remaps: Vec::new(),
             build_script_inputs: None,
         };
         portable.key_workspace_to_checkout(false);
@@ -3132,6 +3132,67 @@ fn only_compilers_with_fresh_sessions_are_recognized() {
     ] {
         assert!(!release_builds_sessions_from_scratch(version), "{version}");
     }
+}
+
+#[test]
+fn a_cwd_remapped_compile_is_given_no_argument_naming_its_checkout() {
+    let compile = |root: &str, shared: bool| {
+        let root = Path::new(root);
+        let mut remaps = vec![(
+            root.join("target/debug/build/fixture-1/out"),
+            "${target}/debug/build/fixture-1/out".to_string(),
+        )];
+        if shared {
+            remaps.insert(0, (root.to_path_buf(), "${workspace}".to_string()));
+        }
+        let portable = Portable {
+            mappings: vec![PathMapping::new(root, "workspace")],
+            remaps,
+            build_script_inputs: None,
+        };
+        let applied = portable.applied_to(&[OsString::from("src/lib.rs")]);
+        portable.for_cwd_remap(&applied, root)
+    };
+    for (shared, expected) in [(true, "${workspace}"), (false, ".")] {
+        let (first, prefix) = compile("/first", shared);
+        assert_eq!(prefix, expected);
+        assert_eq!(first, [OsString::from("src/lib.rs")]);
+        assert_eq!(compile("/second", shared), (first, prefix));
+    }
+}
+
+/// A shared root above the working directory is not what the working
+/// directory's remap stands for, so its flag stays.
+#[test]
+fn a_cwd_remap_below_the_workspace_root_keeps_the_root_flag() {
+    let root = Path::new("/workspace");
+    let portable = Portable {
+        mappings: vec![PathMapping::new(root, "workspace")],
+        remaps: vec![(root.to_path_buf(), "${workspace}".to_string())],
+        build_script_inputs: None,
+    };
+    let applied = portable.applied_to(&[OsString::from("src/lib.rs")]);
+    assert_eq!(
+        portable.for_cwd_remap(&applied, &root.join("member")),
+        (applied.clone(), ".")
+    );
+}
+
+/// The working directory's remap only covers its own spelling, so a root flag
+/// written another way stays.
+#[test]
+fn a_cwd_remap_keeps_a_root_flag_spelled_another_way() {
+    let root = Path::new("/workspace");
+    let portable = Portable {
+        mappings: vec![PathMapping::new(root, "workspace")],
+        remaps: vec![(PathBuf::from("/alias"), "${workspace}".to_string())],
+        build_script_inputs: None,
+    };
+    let applied = portable.applied_to(&[OsString::from("src/lib.rs")]);
+    assert_eq!(
+        portable.for_cwd_remap(&applied, root),
+        (applied.clone(), "${workspace}")
+    );
 }
 
 #[test]
