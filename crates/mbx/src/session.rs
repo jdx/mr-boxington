@@ -2527,7 +2527,21 @@ fn transparent_compiler_demand(
     wrapped: bool,
     clippy: bool,
 ) -> crate::scheduler::Demand {
-    crate::scheduler::Demand::new(name, links_natively(described)).with_compiler_execution(
+    // Cargo names no crate type for a `harness = false` test or benchmark,
+    // which leaves rustc's default: a binary.
+    let names_a_crate_type = described.iter().any(|argument| {
+        argument.to_str().is_some_and(|argument| {
+            argument == "--crate-type" || argument.starts_with("--crate-type=")
+        })
+    });
+    let links = if names_a_crate_type {
+        links_natively(described)
+    } else {
+        let mut defaulted = described.to_vec();
+        defaulted.push("--crate-type=bin".into());
+        links_natively(&defaulted)
+    };
+    crate::scheduler::Demand::new(name, links).with_compiler_execution(
         described,
         incremental_flag,
         wrapped,
