@@ -38,6 +38,49 @@ fn edit_base(project: &Path, value: u32) {
     .unwrap();
 }
 
+/// A module [`edit_base`] does not change, so that there is an object for the
+/// next compilation to reuse.
+fn add_unedited_module(project: &Path) {
+    let source = project.join("base/src/lib.rs");
+    let mut text = std::fs::read_to_string(&source).unwrap();
+    text.push_str("pub mod unedited { pub fn value() -> u32 { 7 } }\n");
+    std::fs::write(source, text).unwrap();
+}
+
+/// How many objects in the newest session of `krate` are older than the session
+/// itself: rustc links a reused object from the imported state, and writes a
+/// rebuilt one after creating its session.
+fn reused_objects(store: &Path, krate: &str) -> usize {
+    let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+    let prefix = format!("{krate}-");
+    let locks = find_files(&store.join("incremental"), |path| {
+        path.extension()
+            .is_some_and(|extension| extension == "lock")
+            && path.parent().is_some_and(|parent| {
+                parent
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+            })
+    });
+    let lock = locks
+        .iter()
+        .max_by_key(|path| modified(path))
+        .expect("a session lock");
+    let session = lock.file_stem().unwrap().to_string_lossy().into_owned();
+    let objects = find_files(lock.parent().unwrap(), |path| {
+        path.extension().is_some_and(|extension| extension == "o")
+            && path.parent().is_some_and(|parent| {
+                parent
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&session))
+            })
+    });
+    objects
+        .iter()
+        .filter(|object| modified(object) <= modified(lock))
+        .count()
+}
+
 fn run_above(project: &Path) -> String {
     let binary = format!("target/debug/above{}", std::env::consts::EXE_SUFFIX);
     let output = Command::new(project.join(binary))
@@ -858,6 +901,7 @@ fn shared_incremental_any_path_carries_state_to_another_checkout() {
         ("MBX_SHARED_INCREMENTAL_ANY_PATH", "1"),
     ];
     write_shared_project(first.path());
+    add_unedited_module(first.path());
     let (seed, _) = build_with(
         first.path(),
         store.path(),
@@ -873,6 +917,7 @@ fn shared_incremental_any_path_carries_state_to_another_checkout() {
     write_shared_project(second.path());
     forget_private_state(store.path());
     edit_base(second.path(), 21);
+    add_unedited_module(second.path());
     let (moved, stderr) = build_with(
         second.path(),
         store.path(),
@@ -890,10 +935,14 @@ fn shared_incremental_any_path_carries_state_to_another_checkout() {
         );
     }
     assert_eq!(run_above(second.path()), "42");
-    // rustc names its outputs as it was given `--out-dir`, which has to be the
-    // same in both checkouts for it to reuse codegen units.
+    assert!(
+        reused_objects(store.path(), "base") > 0,
+        "rustc should reuse the unedited module's object"
+    );
+    // Cargo passed an absolute `--out-dir`, and the dep-info says so whatever
+    // rustc itself was given.
     let mut directories = vec![second.path().join("target")];
-    let mut targets = Vec::new();
+    let mut outputs = Vec::new();
     while let Some(directory) = directories.pop() {
         for entry in std::fs::read_dir(directory).unwrap() {
             let path = entry.unwrap().path();
@@ -901,13 +950,14 @@ fn shared_incremental_any_path_carries_state_to_another_checkout() {
             if path.is_dir() {
                 directories.push(path);
             } else if name.starts_with("base-") && name.ends_with(".d") {
-                targets.push(std::fs::read_to_string(path).unwrap());
+                let text = std::fs::read_to_string(path).unwrap();
+                outputs.push(text.split(": ").next().unwrap().to_string());
             }
         }
     }
     assert!(
-        !targets.is_empty() && targets.iter().all(|text| text.starts_with("target")),
-        "{targets:#?}"
+        !outputs.is_empty() && outputs.iter().all(|path| Path::new(path).is_absolute()),
+        "{outputs:#?}"
     );
 
     // Without the setting the same store's results have other keys, and its

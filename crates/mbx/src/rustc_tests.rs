@@ -3256,6 +3256,31 @@ fn a_cwd_remapped_compile_rewrites_its_output_directory_in_a_response_file() {
     assert_eq!(std::fs::read_to_string(&original).unwrap(), contents);
 }
 
+/// The dep-info is cached and restored into other target layouts, so it has to
+/// name its outputs by the path Cargo passed.
+#[test]
+fn a_cwd_remapped_compile_leaves_dep_info_naming_absolute_outputs() {
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let deps = root.join("my target").join("deps");
+    let arguments = vec![OsString::from("--out-dir"), deps.clone().into_os_string()];
+    let given = RelativeOutDir::new(arguments, root, None);
+    let relative = Path::new("my target").join("deps");
+    let dep_info = root.join("demo.d");
+    let written = |out_dir: &Path| {
+        format!(
+            "{}: src/lib.rs\n\n{}: src/lib.rs\n\nsrc/lib.rs:\n",
+            out_dir.join("demo.d").display(),
+            out_dir.join("libdemo.rlib").display(),
+        )
+    };
+    std::fs::write(&dep_info, written(&relative)).unwrap();
+
+    given.finish(&dep_info).unwrap();
+
+    assert_eq!(std::fs::read_to_string(&dep_info).unwrap(), written(&deps));
+}
+
 #[test]
 fn unpacked_debug_info_keeps_an_absolute_output_directory_outside_apple() {
     let root = std::env::temp_dir().join("checkout");
