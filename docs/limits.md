@@ -182,6 +182,15 @@ cache. See
 [Cargo incremental mode](/incremental#cargo-incremental-mode) for the trade-off
 `MBX_INCREMENTAL=1` makes.
 
+## Miri builds are not cached
+
+[Miri](https://github.com/rust-lang/miri) does not support compiler wrappers.
+`cargo miri` replaces mbx's `RUSTC_WRAPPER` with its own and prints
+``WARNING: Ignoring `RUSTC_WRAPPER` environment variable``, so mbx sees none of
+its compilations and caches none of them, including dependency builds. The
+build summary says so. Doctests run by `cargo miri test` can still appear in the
+summary as a `rustdoc` bypass.
+
 ## Native linking is cached only where the linker can be described
 
 Native binaries and dynamic libraries link against an external linker, startup
