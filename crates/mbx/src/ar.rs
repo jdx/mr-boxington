@@ -141,6 +141,32 @@ pub(crate) const DATE_RECORD: &str = ".mbx-archive-dates";
 /// behind by an interrupted rewrite.
 const TEMP_PREFIX: &str = ".mbx-ar-";
 
+/// Where the table of long member names lies in an archive held in memory, if
+/// it is one and has such a table.
+pub(crate) fn long_names(bytes: &[u8]) -> Option<std::ops::Range<usize>> {
+    const HEADER: usize = 60;
+    let mut offset = 8usize;
+    if !bytes.starts_with(b"!<arch>\n") {
+        return None;
+    }
+    // Only symbol tables come before it.
+    loop {
+        let header = bytes.get(offset..offset.checked_add(HEADER)?)?;
+        let size: usize = std::str::from_utf8(&header[48..58])
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        let start = offset + HEADER;
+        let end = start.checked_add(size)?;
+        match header[..16].trim_ascii_end() {
+            b"//" => return (end <= bytes.len()).then_some(start..end),
+            b"/" | b"/SYM64/" => offset = end.checked_add(size & 1)?,
+            _ => return None,
+        }
+    }
+}
+
 const ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
 const HEADER_LENGTH: u64 = 60;
 const DATE_OFFSET: u64 = 16;

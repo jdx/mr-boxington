@@ -808,6 +808,8 @@ fn foreign_path_in_output(unit: &Path, donor: &Donor) -> Option<String> {
     let spellings = donor
         .spellings()
         .into_iter()
+        .flat_map(|path| [Some(path.to_path_buf()), crate::util::short_spelling(path)])
+        .flatten()
         .map(|path| path.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     // Tools such as CMake write a path with forward slashes on Windows, so the

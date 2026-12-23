@@ -50,7 +50,7 @@ pub(crate) const ACTION_SCHEMA_VERSION: u8 = 6;
 /// otherwise store its unchecked result under the same action key, over one
 /// that was checked. This is not the schema version, which a cache server
 /// refuses when it is newer than the one it knows.
-const PORTABILITY_VERSION: u8 = 2;
+const PORTABILITY_VERSION: u8 = 3;
 
 #[derive(Debug, Serialize)]
 struct Invocation<'a> {
@@ -1368,12 +1368,23 @@ fn build_action(
             .iter()
             .any(|name| name == "OUT_DIR")
     };
-    let embedded_roots = embedded_root_needles(|name| std::env::var_os(name))
+    let mut embedded_roots = embedded_root_needles(|name| std::env::var_os(name))
         .into_iter()
         .filter(|(name, _)| {
             *name != "OUT_DIR" && prediction.embedded_roots.iter().any(|root| root == name)
         })
         .collect::<BTreeMap<_, _>>();
+    // `out_dir` keys the literal path. Its short name depends on what was
+    // created beside it, so the same path can get another one after a clean.
+    if out_dir_embedded
+        && let Some(short) = std::env::var_os("OUT_DIR")
+            .and_then(|path| crate::util::short_spelling(Path::new(&path)))
+    {
+        embedded_roots.insert(
+            "OUT_DIR",
+            BTreeSet::from([short.to_string_lossy().into_owned()]),
+        );
+    }
     let out_dir = (out_dir_embedded || checkout_local)
         .then(|| std::env::var("OUT_DIR"))
         .transpose()?;
@@ -2256,7 +2267,7 @@ fn without_verbatim_prefix(path: &str) -> Option<String> {
 
 /// Each set root with its spellings: the value as given and, where it
 /// differs, the symlink-resolved path a script gets from `canonicalize`, with
-/// and without the prefix Windows puts on it.
+/// and without the prefix Windows puts on it, each also by its 8.3 short name.
 ///
 /// The managed target directory is a symlink, so a script that canonicalizes a
 /// path under `OUT_DIR` writes the resolved spelling, which names the managed
@@ -2278,6 +2289,12 @@ fn embedded_root_needles(
             needles.insert(resolved);
         }
         needles.insert(value.to_string_lossy().into_owned());
+        let short = needles
+            .iter()
+            .filter_map(|needle| crate::util::short_spelling(Path::new(needle)))
+            .map(|short| short.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        needles.extend(short);
         roots.push((name, needles));
     }
     roots
@@ -2334,12 +2351,20 @@ fn search_output_tree(
         {
             found_commit = embeds_commit(haystack, commit);
         }
+        // `lib.exe` records the path an object was given by, which for
+        // `aws-lc-sys` is a short name. A linker only labels the member with
+        // it, so it does not tie the archive to this checkout.
+        let labels = crate::ar::long_names(haystack).unwrap_or(0..0);
+        let names = |needle: &str| {
+            let find = |text: &[u8]| memchr::memmem::find(text, needle.as_bytes()).is_some();
+            if has_numbered_short_name(needle.as_bytes()) {
+                find(&haystack[..labels.start]) || find(&haystack[labels.end..])
+            } else {
+                find(haystack)
+            }
+        };
         for (name, needles) in &written {
-            if !found.contains(name)
-                && needles
-                    .iter()
-                    .any(|needle| memchr::memmem::find(haystack, needle.as_bytes()).is_some())
-            {
+            if !found.contains(name) && needles.iter().any(|needle| names(needle)) {
                 found.insert(*name);
             }
         }
@@ -2620,6 +2645,63 @@ fn streams_keep_a_root(stdout: &[u8], stderr: &[u8], mappings: &[PathMapping]) -
     [stdout, stderr]
         .into_iter()
         .any(|stream| names_unmapped_path(stream, mappings, &plain))
+        || directives_keep_a_short_name(stdout, mappings, &plain)
+}
+
+/// Whether a Cargo directive names a checkout by a short name that is not
+/// rewritten: that of one of the resolved paths in `plain`, or one of
+/// something below a root.
+///
+/// Only directives that can affect a build count. `aws-lc-sys` also prints
+/// what `cl.exe` said about files it named that way, plainly and as warnings,
+/// and refusing the result for it would run the script in every checkout.
+fn directives_keep_a_short_name(stdout: &[u8], mappings: &[PathMapping], plain: &[String]) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let directives = String::from_utf8_lossy(stdout)
+        .lines()
+        .filter(|line| cargo_directive(line).is_some_and(|it| !it.starts_with("warning=")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let short = plain
+        .iter()
+        .filter_map(|path| crate::util::short_spelling(Path::new(path)))
+        .filter_map(|short| short.to_str().map(String::from))
+        .collect::<Vec<_>>();
+    names_unmapped_path(directives.as_bytes(), mappings, &short)
+        || names_short_child(&normalize_output_text_with_aliases(
+            directives.as_bytes(),
+            mappings,
+        ))
+}
+
+/// Whether normalized text names something below a checkout's root by a
+/// numbered short name, such as `${target}\debug\build\AWS-LC~1`. Windows
+/// numbers names in the order they were created, so in another checkout the
+/// same name can belong to a different directory.
+fn names_short_child(text: &[u8]) -> bool {
+    [
+        "${build_script_out_dir",
+        "${build_script_manifest_dir",
+        "${workspace",
+        "${target",
+    ]
+    .iter()
+    .any(|root| {
+        memchr::memmem::find_iter(text, root.as_bytes()).any(|start| {
+            text[start + root.len()..]
+                .split(|byte| byte.is_ascii_whitespace() || b"\"';,|".contains(byte))
+                .next()
+                .is_some_and(has_numbered_short_name)
+        })
+    })
+}
+
+/// Whether `text` holds the `~1` of a numbered 8.3 short name.
+fn has_numbered_short_name(text: &[u8]) -> bool {
+    text.windows(2)
+        .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
 }
 
 /// Whether normalizing `stream` would leave one of `paths` to be restored as
@@ -2873,7 +2955,7 @@ fn execution_profile(out_dir: &Path, mappings: &[PathMapping]) -> String {
         None => {
             let mappings = mappings
                 .iter()
-                .filter(|mapping| mapping.placeholder != "build_script_out_dir")
+                .filter(|mapping| !mapping.placeholder.starts_with("build_script_out_dir"))
                 .cloned()
                 .collect::<Vec<_>>();
             normalize_environment_value(&out_dir.to_string_lossy(), &mappings)
@@ -2910,7 +2992,33 @@ fn build_script_mappings_with_env(
         ));
         mappings.push(PathMapping::new(cargo_home, "cargo_home"));
     }
+    if cfg!(windows) {
+        let short = short_name_mappings(&mappings, crate::util::short_spelling);
+        mappings.extend(short);
+    }
     mappings
+}
+
+/// A mapping for each root's 8.3 short name. `aws-lc-sys` prints its `OUT_DIR`
+/// that way to stay under `MAX_PATH`, and the text has to come back as the
+/// receiving checkout's short name.
+///
+/// A root without a short name is mapped as it is, because a result stored
+/// where it had one still has to be restored. These go after the ordinary
+/// mappings, which win where both are spelled alike.
+fn short_name_mappings(
+    mappings: &[PathMapping],
+    short_spelling: impl Fn(&Path) -> Option<PathBuf>,
+) -> Vec<PathMapping> {
+    mappings
+        .iter()
+        .map(|mapping| {
+            PathMapping::new(
+                short_spelling(&mapping.root).unwrap_or_else(|| mapping.root.clone()),
+                format!("{}:short", mapping.placeholder),
+            )
+        })
+        .collect()
 }
 
 fn normalize_environment_value(value: &str, mappings: &[PathMapping]) -> String {
@@ -3998,6 +4106,108 @@ mod tests {
         std::fs::write(out_dir.path().join("generated.rs"), format!("{root:?}")).unwrap();
         let (found, _) = search_output_tree(out_dir.path(), &roots, None).unwrap();
         assert_eq!(found, ["CARGO_MANIFEST_DIR"]);
+    }
+
+    #[test]
+    fn a_short_named_root_is_restored_as_the_receivers_short_name() {
+        let mappings = |out_dir: &str, short: Option<&str>| {
+            let mut mappings = vec![
+                PathMapping::new(out_dir, "build_script_out_dir"),
+                PathMapping::new("/registry", "cargo_registry"),
+            ];
+            let short = short_name_mappings(&mappings, |path| {
+                (path == Path::new(out_dir))
+                    .then(|| short.map(PathBuf::from))
+                    .flatten()
+            });
+            mappings.extend(short);
+            mappings
+        };
+        let donor = mappings("/checkout-one/build/out", Some("/CHECKO~1/build/out"));
+        let printed = b"cargo:root=/CHECKO~1/build/out\ncargo:lib=/checkout-one/build/out/lib\n\
+            cargo:src=/registry/src\n";
+        let stored = normalize_output_text_with_aliases(printed, &donor);
+        assert_eq!(
+            String::from_utf8_lossy(&stored),
+            "cargo:root=${build_script_out_dir:short}\ncargo:lib=${build_script_out_dir}/lib\n\
+             cargo:src=${cargo_registry}/src\n"
+        );
+
+        let restored = |receiver: &[PathMapping]| {
+            String::from_utf8(denormalize_output_text(&stored, receiver)).unwrap()
+        };
+        assert_eq!(
+            restored(&mappings(
+                "/checkout-two/build/out",
+                Some("/CHECKO~2/build/out")
+            )),
+            "cargo:root=/CHECKO~2/build/out\ncargo:lib=/checkout-two/build/out/lib\n\
+             cargo:src=/registry/src\n"
+        );
+        // A volume without short names.
+        assert_eq!(
+            restored(&mappings("/two/build/out", None)),
+            "cargo:root=/two/build/out\ncargo:lib=/two/build/out/lib\ncargo:src=/registry/src\n"
+        );
+    }
+
+    #[test]
+    fn a_short_name_that_only_labels_an_archive_member_is_portable() {
+        let short = r"C:\work\CHECKO~1";
+        let long = r"C:\work\checkout-one";
+        let roots = [(
+            "OUT_DIR",
+            BTreeSet::from([short.to_string(), long.to_string()]),
+        )];
+        let archive = |label: &str, object: &str| {
+            let mut bytes = b"!<arch>\n".to_vec();
+            for (name, body) in [("/", "abc"), ("//", label), ("/0", object)] {
+                bytes.extend(
+                    format!(
+                        "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                        0,
+                        "",
+                        "",
+                        0,
+                        body.len()
+                    )
+                    .bytes(),
+                );
+                bytes.extend(body.bytes());
+                bytes.extend((body.len() % 2 == 1).then_some(b'\n'));
+            }
+            bytes
+        };
+        let found = |bytes: &[u8]| {
+            let out_dir = tempfile::tempdir().unwrap();
+            std::fs::write(out_dir.path().join("generated"), bytes).unwrap();
+            let (found, _) = search_output_tree(out_dir.path(), &roots, None).unwrap();
+            !found.is_empty()
+        };
+
+        assert!(!found(&archive(&format!("{short}\\a.obj\0"), "object")));
+        assert!(found(&archive("a.obj\0", short)));
+        assert!(found(&archive(&format!("{long}\\a.obj\0"), "object")));
+        assert!(found(short.as_bytes()));
+    }
+
+    #[test]
+    fn a_short_name_below_a_checkout_root_is_not_portable() {
+        for text in [
+            r"cargo:root=${target}\debug\build\AWS-LC~1\out",
+            r"cargo:include=${build_script_out_dir:short}\GENERA~1",
+            "cargo:include=${workspace:slash}/VENDOR~1/include",
+        ] {
+            assert!(names_short_child(text.as_bytes()), "{text}");
+        }
+        for text in [
+            r"cargo:include=${build_script_out_dir:short}\include",
+            r"cargo:include=${cargo_registry}\src\INDEXC~1.IO-\AWS-LC~1.0",
+            "cargo:warning=${target}/debug took ~2s",
+            r"cargo:root=${target}\a;C:\PROGRA~1\tool",
+        ] {
+            assert!(!names_short_child(text.as_bytes()), "{text}");
+        }
     }
 
     #[test]

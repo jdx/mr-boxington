@@ -157,6 +157,76 @@ fn main() {
         (& target\debug\junction-path-fixture.exe) | Should -BeLike '*real-b' -Because $second
     }
 
+    # aws-lc-sys prints its OUT_DIR by its 8.3 short name. Restored as written,
+    # that would name the checkout that ran the script.
+    It 'restores a printed short name as the receiving checkout''s own' {
+        New-Item -ItemType Directory -Path short-name-checkout-a\src | Out-Null
+        $fso = New-Object -ComObject Scripting.FileSystemObject
+        if ($fso.GetFolder((Join-Path $PWD short-name-checkout-a)).ShortPath -notmatch 'SHORT-~') {
+            Set-ItResult -Skipped -Because 'this volume keeps no 8.3 short names'
+            return
+        }
+        @'
+[package]
+name = "short-name-fixture"
+version = "0.1.0"
+edition = "2024"
+'@ | Set-Content -Encoding utf8 short-name-checkout-a\Cargo.toml
+        @'
+use std::io::Write as _;
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+unsafe extern "system" {
+    fn GetShortPathNameW(long: *const u16, short: *mut u16, size: u32) -> u32;
+}
+
+fn main() {
+    let out_dir = std::env::var_os("OUT_DIR").unwrap();
+    std::fs::write(std::path::Path::new(&out_dir).join("marker.txt"), "generated").unwrap();
+    let wide: Vec<u16> = out_dir.encode_wide().chain([0]).collect();
+    let mut short = vec![0u16; 1024];
+    let length = unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), 1024) };
+    let short = std::ffi::OsString::from_wide(&short[..length as usize]);
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-env=SHORT_OUT_DIR={}", short.to_str().unwrap());
+    let runs = std::env::var_os("SHORT_NAME_FIXTURE_RUNS").unwrap();
+    let mut runs = std::fs::OpenOptions::new().create(true).append(true).open(runs).unwrap();
+    writeln!(runs, "ran").unwrap();
+}
+'@ | Set-Content -Encoding utf8 short-name-checkout-a\build.rs
+        @'
+fn main() {
+    let marker = std::path::Path::new(env!("SHORT_OUT_DIR")).join("marker.txt");
+    print!("{} {}", env!("SHORT_OUT_DIR"), std::fs::read_to_string(marker).unwrap());
+}
+'@ | Set-Content -Encoding utf8 short-name-checkout-a\src\main.rs
+
+        $env:SHORT_NAME_FIXTURE_RUNS = Join-Path $PWD runs.txt
+        try {
+            Set-Location short-name-checkout-a
+            $lockfile = & cargo generate-lockfile 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $lockfile
+            Set-Location ..
+            Copy-Item -Recurse short-name-checkout-a short-name-checkout-b
+
+            Set-Location short-name-checkout-a
+            $first = & mbx build 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $first
+            (& target\debug\short-name-fixture.exe) | Should -BeLike '*SHORT-~1*generated' -Because $first
+            Set-Location ..
+            Remove-Item -Recurse -Force short-name-checkout-a
+
+            Set-Location short-name-checkout-b
+            $second = & mbx build 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $second
+            (& target\debug\short-name-fixture.exe) | Should -BeLike '*SHORT-~2*generated' -Because $second
+            # The script itself was restored rather than run again.
+            @(Get-Content $env:SHORT_NAME_FIXTURE_RUNS).Count | Should -Be 1 -Because $second
+        } finally {
+            Remove-Item Env:SHORT_NAME_FIXTURE_RUNS -ErrorAction Ignore
+        }
+    }
+
     It 'restores a natively linked executable' {
         New-Item -ItemType Directory -Path src | Out-Null
         @'

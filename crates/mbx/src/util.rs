@@ -5,6 +5,40 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// `path` as Windows spells it with 8.3 short names, where that differs from
+/// `path` itself. `None` when the path does not exist or its volume keeps no
+/// short names. Separators stay as they were written.
+#[cfg(windows)]
+pub(crate) fn short_spelling(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut buffer = vec![0u16; wide.len().max(260)];
+    loop {
+        let size = u32::try_from(buffer.len()).ok()?;
+        // SAFETY: `wide` is NUL-terminated, and `size` is the length of the
+        // writable `buffer`.
+        let length =
+            unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), size) } as usize;
+        if length == 0 {
+            return None;
+        }
+        // A buffer that is too small is answered with the size it needs.
+        if length < buffer.len() {
+            let short = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+            return (short.as_os_str() != path.as_os_str()).then_some(short);
+        }
+        buffer.resize(length + 1, 0);
+    }
+}
+
+/// Only Windows has short names.
+#[cfg(not(windows))]
+pub(crate) fn short_spelling(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
 /// Preserve PATH order and duplicates. Only overlap independent probes once
 /// the scan has spent a millisecond on I/O, as on a network or WSL mount.
 pub(crate) fn filter_paths(
