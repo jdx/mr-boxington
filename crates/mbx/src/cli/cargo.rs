@@ -860,6 +860,16 @@ fn cargo_with_settings_bypass_log_and_roots(
         {
             crate::session::note(&note);
         }
+        // Said here because the counters cannot: cargo-miri replaces mbx's
+        // compiler wrapper with its own, so those compilations never reach
+        // the session.
+        if super::launch::cargo_subcommand(&expanded) == Some("miri")
+            && !matches!(summary.resolve(policy::is_ci()), SummaryStyle::Off)
+        {
+            crate::session::note(
+                "mbx[cache]: cargo miri compilations are not cached; Miri does not support compiler wrappers",
+            );
+        }
         Ok((status, stats))
     });
     // Stops a warm the session never reached the end of.
