@@ -4191,6 +4191,44 @@ fn a_failed_compile_does_not_count_as_a_programs_first_measurement() {
 }
 
 #[test]
+fn a_harness_shares_its_programs_failures_but_not_its_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let link = |arguments: &[&str]| {
+        let arguments: Vec<_> = arguments.iter().map(std::ffi::OsString::from).collect();
+        Demand::new("app", true).with_link_profile(&arguments)
+    };
+    let program = executable_link("app");
+    let harness = link(&["--crate-name", "app", "--test"]);
+    let library = link(&["--crate-name", "app", "--crate-type", "lib"]);
+    assert_eq!(
+        ledger_key(&harness.name, true),
+        ledger_key(&program.name, true)
+    );
+    // A failed harness compile is no measurement of the program either. A
+    // library's history is its own.
+    assert_eq!(harness.link_outcome(false), Some(false));
+    assert_eq!(program.link_outcome(false), Some(false));
+    assert_eq!(library.link_outcome(false), None);
+    assert_eq!(library.link_outcome(true), Some(true));
+
+    pool.record_link_measurement(
+        &ledger_key(&harness.name, true),
+        Some(150),
+        true,
+        harness.profile.as_deref(),
+        None,
+        harness.link_outcome(false),
+    )
+    .unwrap();
+    assert_eq!(pool.demand_vector(&harness).resources.memory_bytes, 150);
+    assert_eq!(
+        pool.demand_vector(&program).resources.memory_bytes,
+        LINK_WEIGHT * 100
+    );
+}
+
+#[test]
 fn an_unmeasured_executable_is_not_charged_less_than_the_floor_by_other_links() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool_at(dir.path(), 32, 100);

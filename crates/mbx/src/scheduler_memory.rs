@@ -371,6 +371,7 @@ pub(super) fn link_prediction(
     key: &str,
     profile: Option<&str>,
     floor: u64,
+    program: bool,
 ) -> (Option<u64>, &'static str) {
     let window = match profile {
         Some(profile) => ledger
@@ -394,7 +395,7 @@ pub(super) fn link_prediction(
     }
     // Only a failed compile vouches for the peak, so it can raise the floor
     // but not stand in for a measurement below it.
-    if fallback.1 == "legacy" && ledger.unlinked.contains(key) {
+    if program && fallback.1 == "legacy" && ledger.unlinked.contains(key) {
         return (Some(fallback.0.max(floor)), "link-floor");
     }
     (Some(fallback.0), fallback.1)
@@ -771,7 +772,7 @@ mod tests {
         let raw = estimate(&legacy, key, "link").unwrap().charge;
         assert!(raw > 200);
         assert_eq!(
-            link_prediction(&legacy, key, None, 50),
+            link_prediction(&legacy, key, None, 50, true),
             (Some(200), "window")
         );
 
@@ -781,7 +782,7 @@ mod tests {
             .insert("release".into(), vec![200]);
         profile.memory_windows.insert(key.into(), vec![100]);
         assert_eq!(
-            link_prediction(&profile, key, Some("release"), 50),
+            link_prediction(&profile, key, Some("release"), 50, true),
             (Some(200), "window")
         );
 
@@ -790,7 +791,7 @@ mod tests {
         let raw = estimate(&floor, key, "link").unwrap().charge;
         assert!(raw > 1000);
         assert_eq!(
-            link_prediction(&floor, key, None, 1000),
+            link_prediction(&floor, key, None, 1000, true),
             (Some(5000), "window"),
             "the charge cannot fall below the largest observed window peak"
         );
@@ -963,7 +964,7 @@ mod tests {
         );
         // One sample: still held to the previous rule's charge.
         assert_eq!(
-            link_prediction(&ledger, key, None, 1000),
+            link_prediction(&ledger, key, None, 1000, true),
             (Some(21_000), "window")
         );
         // With four samples of its own, the key's estimate applies uncapped.
@@ -973,7 +974,7 @@ mod tests {
         prepare(&mut ledger);
         let own = estimate(&ledger, key, "link").unwrap().charge;
         assert_eq!(
-            link_prediction(&ledger, key, None, 1000),
+            link_prediction(&ledger, key, None, 1000, true),
             (Some(own), "window")
         );
     }

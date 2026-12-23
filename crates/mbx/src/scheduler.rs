@@ -451,6 +451,17 @@ impl Demand {
     /// still a guess: only one copy of it runs until one has been measured.
     /// Concurrent builds of one program would otherwise all be admitted on
     /// the same low guess. `None` for a build script.
+    /// What a link's outcome says about its program: `Some(false)` when the
+    /// compile failed, perhaps before reaching the linker. A harness shares
+    /// its program's history, so its failure counts too.
+    fn link_outcome(&self, linked: bool) -> Option<bool> {
+        if linked {
+            Some(true)
+        } else {
+            (!self.build_script && !self.name.contains(" (library) [")).then_some(false)
+        }
+    }
+
     fn unmeasured_program(&self, source: &str) -> Option<String> {
         (self.executable && matches!(source, "link-window" | "link-floor") && !self.build_script)
             .then(|| ledger_key(&self.name, true))
@@ -2511,7 +2522,8 @@ struct MemoryLedger {
     #[serde(default)]
     profile_link_peaks: BTreeMap<String, Vec<u64>>,
     /// Program link keys that a failed compile, which may never have reached
-    /// the linker, has recorded since a link last succeeded.
+    /// the linker, has recorded since a link last succeeded. A harness shares
+    /// the key, but is charged as though it were not here.
     #[serde(default)]
     unlinked: BTreeSet<String>,
     /// Successful non-link samples, capped at the trust threshold. Peaks stay
@@ -3815,7 +3827,8 @@ impl Pool {
             ));
             let floor = LINK_WEIGHT.saturating_mul(self.bytes_per_permit);
             let program = demand.executable && !demand.build_script;
-            match memory::link_prediction(ledger, &key, demand.profile.as_deref(), floor) {
+            let profile = demand.profile.as_deref();
+            match memory::link_prediction(ledger, &key, profile, floor, program) {
                 // Other links say little about how small a new program's will
                 // be, and concurrent builds can each be admitted on that
                 // guess. Test harnesses still borrow: a cold `cargo test`
@@ -4478,11 +4491,7 @@ impl Pool {
             demand.links,
             demand.profile.as_deref(),
             sample,
-            if status.success() || oom {
-                Some(true)
-            } else {
-                (demand.executable && !demand.build_script).then_some(false)
-            },
+            demand.link_outcome(status.success() || oom),
         ) {
             debug!("compiler memory was not recorded: {error:#}");
         }
@@ -5307,6 +5316,8 @@ fn scheduler_snapshot(
                     key,
                     profile,
                     LINK_WEIGHT.saturating_mul(bytes_per_permit),
+                    // What a program by this name would be charged.
+                    true,
                 )
             } else if let Some((name, _)) = mode {
                 memory::compile_prediction(&ledger, name, key, bytes_per_permit)
