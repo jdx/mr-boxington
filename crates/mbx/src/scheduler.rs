@@ -54,7 +54,7 @@ use crate::config::{Config, SchedulerPriority};
 use eyre::{Context, Result};
 use log::debug;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
@@ -405,7 +405,11 @@ impl Demand {
             self.build_script = crate::rustc::compiler_unit_kind(arguments, &self.name).as_deref()
                 == Some("build-script");
             let profile = link_profile(arguments);
-            self.name = format!("{} [{profile}]", self.name);
+            // A library can share its program's crate name, and its peak says
+            // nothing about the program's. A harness stays with its crate.
+            let library = !self.executable && !arguments.iter().any(|arg| arg == "--test");
+            let kind = if library { " (library)" } else { "" };
+            self.name = format!("{}{kind} [{profile}]", self.name);
             self.profile = Some(profile);
         } else {
             self.compile_mode = Some(format!(
@@ -2506,6 +2510,10 @@ struct MemoryLedger {
     /// Recent link measurements by code-generation profile, newest last.
     #[serde(default)]
     profile_link_peaks: BTreeMap<String, Vec<u64>>,
+    /// Link keys whose only recorded peak is from a failed compile, which may
+    /// never have reached the linker.
+    #[serde(default)]
+    unlinked: BTreeSet<String>,
     /// Successful non-link samples, capped at the trust threshold. Peaks stay
     /// in `crates` so old shims preserve them, but dropping counts is safe.
     #[serde(default)]
@@ -2536,6 +2544,7 @@ impl Default for MemoryLedger {
             cpus: BTreeMap::new(),
             compiler_cpus: BTreeMap::new(),
             profile_link_peaks: BTreeMap::new(),
+            unlinked: BTreeSet::new(),
             compile_samples: BTreeMap::new(),
             memory_windows: BTreeMap::new(),
             memory_residuals: BTreeMap::new(),
@@ -3805,13 +3814,17 @@ impl Pool {
                 estimate.map_or(memory::Features::COLD, |e| e.features),
             ));
             let floor = LINK_WEIGHT.saturating_mul(self.bytes_per_permit);
+            let program = demand.executable && !demand.build_script;
             match memory::link_prediction(ledger, &key, demand.profile.as_deref(), floor) {
                 // Other links say little about how small a new program's will
                 // be, and concurrent builds can each be admitted on that
                 // guess. Test harnesses still borrow: a cold `cargo test`
                 // has many, none measured, and most are alike.
-                (Some(peak), "link-window") if demand.executable && peak < floor => {
+                (Some(peak), "link-window") if program && peak < floor => {
                     (Some(floor), "link-floor")
+                }
+                (Some(peak), "legacy") if program && ledger.unlinked.contains(&key) => {
+                    (Some(peak.max(floor)), "link-floor")
                 }
                 prediction => prediction,
             }
@@ -4466,6 +4479,7 @@ impl Pool {
             demand.links,
             demand.profile.as_deref(),
             sample,
+            status.success() || oom,
         ) {
             debug!("compiler memory was not recorded: {error:#}");
         }
@@ -4641,6 +4655,7 @@ impl Pool {
                 features: None,
                 calibrate: true,
             }),
+            true,
         )
     }
 
@@ -4651,6 +4666,7 @@ impl Pool {
         links: bool,
         profile: Option<&str>,
         sample: Option<memory::Sample>,
+        linked: bool,
     ) -> Result<()> {
         // Plain native keys collide across libraries and never teach windows.
         let sample = sample.filter(|_| links);
@@ -4673,13 +4689,24 @@ impl Pool {
                 sample.calibrate,
             );
         }
+        let first = !ledger.crates.contains_key(name);
         let legacy_changed =
             peak.is_some_and(|peak| update_legacy_link(&mut ledger, name, peak, links, profile));
+        if links && peak.is_some() {
+            if linked {
+                ledger.unlinked.remove(name);
+            } else if first {
+                ledger.unlinked.insert(name.to_string());
+            }
+        }
         if sample.is_none() && !legacy_changed {
             return Ok(());
         }
         ledger.version = LEDGER_VERSION;
         trim_compile_ledger(&mut ledger);
+        ledger
+            .unlinked
+            .retain(|key| ledger.crates.contains_key(key));
         let mut contents = serde_json::to_vec(&ledger)?;
         contents.push(b'\n');
         crate::util::write_advisory(&path, &contents)
