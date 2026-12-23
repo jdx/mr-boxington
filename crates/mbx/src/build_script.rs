@@ -220,7 +220,7 @@ pub(crate) fn install(executable: &Path, binary_action: &CacheDigest) -> Result<
 ///
 /// Sixteen hex digits name the binary uniquely enough, and keep the path
 /// short enough for a shebang line.
-fn pinned_binary_identity(mbx: &Path) -> std::io::Result<String> {
+pub(crate) fn pinned_binary_identity(mbx: &Path) -> std::io::Result<String> {
     let metadata = std::fs::metadata(mbx)?;
     let modified = metadata
         .modified()
@@ -235,6 +235,26 @@ fn pinned_binary_identity(mbx: &Path) -> std::io::Result<String> {
     Ok(identity.hash.get(..16).unwrap_or(&identity.hash).to_owned())
 }
 
+/// Replace a stand-in copied from another target directory with one for `mbx`,
+/// which may not be the mbx that made the copy. `executable` will sit `depth`
+/// levels below `profile` once its unit is renamed into place, and keeps its
+/// modification time, which Cargo reads for freshness.
+pub(crate) fn replace_launcher(
+    mbx: &Path,
+    executable: &Path,
+    profile: &Path,
+    depth: usize,
+) -> std::io::Result<()> {
+    let modified = std::fs::metadata(executable)?.modified()?;
+    // Removed first, because the copy may share its inode with the donor's.
+    std::fs::remove_file(executable)?;
+    install_launcher_below(mbx, executable, profile, depth)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(executable)?
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+}
+
 #[cfg(unix)]
 fn install_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
     let depth = profile_depth(executable);
@@ -242,6 +262,26 @@ fn install_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
         .ancestors()
         .nth(depth)
         .ok_or_else(|| std::io::Error::other("build-script path has no Cargo profile directory"))?;
+    install_launcher_below(mbx, executable, profile, depth)?;
+    // Recorded only once the launcher is in place, so a failed install is not
+    // taken for a profile whose launchers are all current. Written on every
+    // install: rewriting a few bytes is cheaper than reading them first, and
+    // it keeps a moved profile's marker current.
+    if let Some(root) = crate::target_seed::launcher_root(profile) {
+        let _ = std::fs::write(profile.join(crate::target_seed::LAUNCHER_ROOT_MARKER), root);
+    }
+    Ok(())
+}
+
+/// Pin `mbx` under `profile` and write its launcher at `executable`, which
+/// sits, or will sit, `depth` levels below the profile.
+#[cfg(unix)]
+fn install_launcher_below(
+    mbx: &Path,
+    executable: &Path,
+    profile: &Path,
+    depth: usize,
+) -> std::io::Result<()> {
     // Put the pinned binary under the profile, which every build script of
     // that profile shares, so the launcher stays portable when a target
     // directory moves between checkouts or CI runners.
@@ -259,15 +299,7 @@ fn install_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
     let launcher = absolute_shebang(&profile.join(&relative))
         .unwrap_or_else(|| shell_launcher(&relative, depth));
     std::fs::write(executable, launcher)?;
-    std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755))?;
-    // Recorded only once the launcher is in place, so a failed install is not
-    // taken for a profile whose launchers are all current. Written on every
-    // install: rewriting a few bytes is cheaper than reading them first, and
-    // it keeps a moved profile's marker current.
-    if let Some(root) = crate::target_seed::launcher_root(profile) {
-        let _ = std::fs::write(profile.join(crate::target_seed::LAUNCHER_ROOT_MARKER), root);
-    }
-    Ok(())
+    std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755))
 }
 
 /// The launcher for a path no shebang can name: a shell script that reaches the
@@ -395,7 +427,6 @@ fn launcher_identity(launcher: &str) -> Option<&str> {
 /// directory: `<profile>/build/<unit>/<name>` before Cargo 1.100, and
 /// `<profile>/build/<package>/<hash>/out/<name>` from it. An old-layout unit
 /// directory is `<package>-<hash>`, so it is never named `out`.
-#[cfg(any(unix, mbx_build_script_launcher))]
 fn profile_depth(executable: &Path) -> usize {
     if executable.parent().and_then(Path::file_name) == Some("out".as_ref()) {
         5
@@ -406,9 +437,9 @@ fn profile_depth(executable: &Path) -> usize {
 
 /// Put `mbx` at `destination`, complete from the moment it appears there. One
 /// that is already there stays: a launcher needs some mbx at the path it
-/// names, and any mbx can stand in for a build script. Seeding, and a profile
-/// that lost its own binaries, pin the running mbx under the names launchers
-/// already have. None is ever
+/// names, and any mbx can stand in for a build script. A profile that lost its
+/// own binaries is given the running mbx under the names its launchers kept.
+/// None is ever
 /// written in place, so sharing an inode with the source is safe.
 #[cfg(unix)]
 pub(crate) fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {
@@ -465,8 +496,26 @@ pub(crate) fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::
 
 #[cfg(not(unix))]
 fn install_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
+    let depth = profile_depth(executable);
+    let profile = executable
+        .ancestors()
+        .nth(depth)
+        .ok_or_else(|| std::io::Error::other("build-script path has no Cargo profile directory"))?;
+    install_launcher_below(mbx, executable, profile, depth)
+}
+
+/// Pin `mbx` under `profile` and write a launcher for it at `executable`. The
+/// launcher searches the directories above it, so it needs no depth.
+#[cfg(not(unix))]
+#[cfg_attr(not(mbx_build_script_launcher), allow(unused_variables))]
+fn install_launcher_below(
+    mbx: &Path,
+    executable: &Path,
+    profile: &Path,
+    _depth: usize,
+) -> std::io::Result<()> {
     #[cfg(mbx_build_script_launcher)]
-    match install_embedded_launcher(mbx, executable) {
+    match install_embedded_launcher(mbx, executable, profile) {
         Ok(()) => return Ok(()),
         Err(error) => log::debug!(
             "copying mbx to {} because its launcher could not be installed: {error}",
@@ -488,13 +537,9 @@ const LAUNCHER: &[u8] = include_bytes!(env!("MBX_BUILD_SCRIPT_LAUNCHER"));
 /// Write the launcher to a build script's path and pin this mbx under the
 /// profile for it to start.
 #[cfg(mbx_build_script_launcher)]
-fn install_embedded_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
+fn install_embedded_launcher(mbx: &Path, executable: &Path, profile: &Path) -> std::io::Result<()> {
     use crate::build_script_launcher as launcher;
 
-    let profile = executable
-        .ancestors()
-        .nth(profile_depth(executable))
-        .ok_or_else(|| std::io::Error::other("build-script path has no Cargo profile directory"))?;
     let identity = pinned_binary_identity(mbx)?;
     // The launcher reads the pinned binary's directory from the end of its
     // own file, and looks for it by a path relative to itself, so a target

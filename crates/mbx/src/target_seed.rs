@@ -24,8 +24,8 @@
 //! - Each unit is copied beside its final name and renamed into place, so an
 //!   interrupted copy never leaves a fingerprint without its outputs.
 //! - A copied build script is a launcher for the mbx pinned beside its
-//!   profile, and Cargo reruns it without compiling it again. The running mbx
-//!   is pinned in the receiving profile under the name a unit's launchers use
+//!   profile, and Cargo reruns it without compiling it again. Each is replaced
+//!   with a launcher for the running mbx, pinned in the receiving profile,
 //!   before the unit is renamed into place, so no unit is ever there without
 //!   it.
 //!
@@ -457,12 +457,12 @@ fn try_lock(path: &Path) -> std::io::Result<Option<fslock::LockFile>> {
 /// next donor this profile has been built.
 ///
 /// A copied build script is a launcher that execs an mbx pinned beside its
-/// profile, and Cargo runs it without compiling it again. So the running mbx
-/// is pinned in `profile` under the name each launcher uses before the unit is
+/// profile, and Cargo runs it without compiling it again. So each is replaced
+/// with one for the running mbx, pinned in `profile`, before the unit is
 /// renamed into place: a copy that is interrupted, or a binary that cannot be
 /// pinned, leaves no unit behind whose build script cannot start. The donor's
-/// own binary is not used, since an older mbx would restore cached runs that
-/// this one refuses.
+/// own mbx is not used, since an older one would restore cached runs that this
+/// one refuses.
 fn copy_unit(
     unit: &Path,
     profile: &Path,
@@ -495,11 +495,8 @@ fn copy_unit(
         donor,
     };
     let copied = copy_tree(unit, &staging, &links).and_then(|()| {
-        #[cfg(unix)]
         // The unit ends up at `build/<package>/<hash>` below the profile.
-        retarget_launchers(&staging, profile, 3)?;
-        #[cfg(all(not(unix), mbx_build_script_launcher))]
-        pin_trailer_launchers(&staging, profile, &std::env::current_exe()?, "mbx.exe")?;
+        replace_launchers(&staging, profile, &std::env::current_exe()?, 3)?;
         std::fs::create_dir_all(profile.join("build").join(package))?;
         std::fs::rename(&staging, &final_path)
     });
@@ -720,33 +717,41 @@ fn launchers(build: &Path) -> (Vec<(PathBuf, usize)>, Option<std::io::Error>) {
 
 /// Whether a file in a unit directory has the name of a build script Cargo
 /// runs, rather than of the compiled script mbx kept beside it.
-#[cfg(unix)]
 fn is_launcher_name(name: &str) -> bool {
     (name.starts_with("build-script-") || name.starts_with("build_script_"))
         && !name.ends_with(crate::session::BUILD_SCRIPT_REAL_SUFFIX)
 }
 
-/// Point the build-script launchers below `directory` at the mbx pinned in
-/// `profile`, since a launcher names it by absolute path, once the running mbx
-/// is pinned there under the name each one uses.
-#[cfg(unix)]
-fn retarget_launchers(directory: &Path, profile: &Path, depth: usize) -> std::io::Result<()> {
+/// Make each copied build script below `directory` start `mbx`, the running
+/// one, whether the donor left a launcher there or a complete mbx.
+///
+/// The launcher is written anew rather than left with the donor's name for its
+/// mbx: `profile` may already pin an older binary under that name.
+fn replace_launchers(
+    directory: &Path,
+    profile: &Path,
+    mbx: &Path,
+    depth: usize,
+) -> std::io::Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            retarget_launchers(&path, profile, depth + 1)?;
-        } else if kind.is_file() && entry.file_name().to_str().is_some_and(is_launcher_name) {
-            pin_launcher_binary(&path, profile)?;
-            crate::build_script::retarget_launcher(&path, profile, depth + 1)?;
+            replace_launchers(&path, profile, mbx, depth + 1)?;
+        } else if kind.is_file()
+            && entry.file_name().to_str().is_some_and(is_launcher_name)
+            // A script mbx never replaced has no preserved original.
+            && crate::session::find_build_script_real_path(&path).is_some()
+        {
+            crate::build_script::replace_launcher(mbx, &path, profile, depth + 1)?;
         }
     }
     Ok(())
 }
 
 /// Pin the running mbx in `profile` under the name `launcher` execs, for a
-/// launcher copied from another profile or a profile that lost its binaries.
+/// profile that lost its binaries.
 /// One binary serves every launcher that names it, so only the first of them
 /// copies anything, and a binary this profile already pins is left as it is.
 #[cfg(unix)]
@@ -1233,64 +1238,4 @@ fn cargo_home() -> Option<PathBuf> {
             let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
             Some(Path::new(&home).join(".cargo"))
         })
-}
-
-/// Pin `mbx`, the running one, in `profile` under the name that each launcher
-/// below `directory` carries in its trailer, so a copied launcher starts it
-/// rather than running its build script directly or starting the donor's mbx,
-/// which may be older.
-#[cfg(any(all(test, unix), mbx_build_script_launcher))]
-fn pin_trailer_launchers(
-    directory: &Path,
-    profile: &Path,
-    mbx: &Path,
-    binary: &str,
-) -> std::io::Result<()> {
-    use crate::build_script_launcher as launcher;
-    use std::io::{Read, Seek, SeekFrom};
-
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        let path = entry.path();
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            pin_trailer_launchers(&path, profile, mbx, binary)?;
-            continue;
-        }
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !kind.is_file()
-            || !(name.starts_with("build-script-") || name.starts_with("build_script_"))
-            || name.ends_with(launcher::REAL_SUFFIX)
-        {
-            continue;
-        }
-        let mut file = std::fs::File::open(&path)?;
-        let length = file.metadata()?.len();
-        let Some(start) = length.checked_sub(launcher::TRAILER_LENGTH as u64) else {
-            continue;
-        };
-        file.seek(SeekFrom::Start(start))?;
-        let mut trailer = [0; launcher::TRAILER_LENGTH];
-        file.read_exact(&mut trailer)?;
-        let Some(identity) = launcher::trailer_identity(&trailer) else {
-            // A complete mbx at the script's path needs no pinned binary.
-            continue;
-        };
-        let pinned = Path::new(launcher::SHIMS_DIRECTORY)
-            .join(identity)
-            .join(binary);
-        let destination = profile.join(&pinned);
-        if destination.is_file() {
-            continue;
-        }
-        let installed = crate::build_script::install_pinned_binary(mbx, &destination);
-        if installed.is_err() {
-            for directory in destination.ancestors().skip(1).take(2) {
-                let _ = std::fs::remove_dir(directory);
-            }
-            return installed;
-        }
-    }
-    Ok(())
 }
