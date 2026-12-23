@@ -391,6 +391,14 @@ State compiled that way fits any path, so the first edit in a new clone starts
 from the state its previous result carried. The new clone needs the same
 store or [remote cache](/remote-cache) as the build that stored it.
 
+rustc also discards state when its output directory changes, so these compiles
+are given `--out-dir` relative to the directory rustc runs in, which for
+workspace members is normally the workspace root.
+
+- **The target directory should be inside the workspace.** One outside it keeps
+  an absolute path, so state fits only a checkout that uses the same one. So
+  does `split-debuginfo=unpacked` away from Apple platforms, where the debug
+  info finds its files by that path.
 - **It needs rustc 1.100 or newer.** With an older compiler the setting does
   nothing.
 - **It uses `RUSTC_BOOTSTRAP` on stable and beta.** The flag is unstable, so

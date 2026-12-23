@@ -3196,6 +3196,82 @@ fn a_cwd_remap_keeps_a_root_flag_spelled_another_way() {
 }
 
 #[test]
+fn a_cwd_remapped_compile_names_its_output_directory_relative_to_the_checkout() {
+    let compile = |root: &str| {
+        let root = std::env::temp_dir().join(root);
+        let deps = root.join("target").join("deps");
+        let joined = format!("--out-dir={}", deps.display());
+        let split = [OsString::from("--out-dir"), deps.into_os_string()];
+        let mut arguments = vec![OsString::from(joined)];
+        arguments.extend(split);
+        RelativeOutDir::new(arguments, &root, None)
+            .arguments
+            .clone()
+    };
+    let relative = Path::new("target").join("deps");
+    assert_eq!(
+        compile("first"),
+        [
+            OsString::from(format!("--out-dir={}", relative.display())),
+            OsString::from("--out-dir"),
+            relative.into_os_string(),
+        ]
+    );
+    assert_eq!(compile("first"), compile("second"));
+}
+
+#[test]
+fn an_output_directory_outside_the_working_directory_stays_absolute() {
+    let root = std::env::temp_dir().join("checkout");
+    let outside = std::env::temp_dir().join("shared-target");
+    let arguments = vec![OsString::from("--out-dir"), outside.into_os_string()];
+    let given = RelativeOutDir::new(arguments.clone(), &root, None);
+    assert_eq!(given.arguments, arguments);
+}
+
+/// Cargo moves a long command line into an `@argfile`.
+#[test]
+fn a_cwd_remapped_compile_rewrites_its_output_directory_in_a_response_file() {
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let deps = root.join("target").join("deps");
+    let original = root.join("arguments");
+    let contents = format!("--crate-name\nfixture\n--out-dir\n{}\n", deps.display());
+    std::fs::write(&original, &contents).unwrap();
+    let mut flag = OsString::from("@");
+    flag.push(&original);
+
+    let given = RelativeOutDir::new(vec![flag], root, None);
+    let rewritten = profile_arguments(&given.arguments);
+    assert_eq!(
+        rewritten,
+        [
+            OsString::from("--crate-name"),
+            OsString::from("fixture"),
+            OsString::from("--out-dir"),
+            Path::new("target").join("deps").into_os_string(),
+        ]
+    );
+    // Cargo's own file is left as it wrote it.
+    assert_eq!(std::fs::read_to_string(&original).unwrap(), contents);
+}
+
+#[test]
+fn unpacked_debug_info_keeps_an_absolute_output_directory_outside_apple() {
+    let root = std::env::temp_dir().join("checkout");
+    let arguments = vec![
+        OsString::from("--out-dir"),
+        root.join("target").into_os_string(),
+        OsString::from("-C"),
+        OsString::from("split-debuginfo=unpacked"),
+    ];
+    let linux = RelativeOutDir::new(arguments.clone(), &root, Some("x86_64-unknown-linux-gnu"));
+    assert_eq!(linux.arguments, arguments);
+    let apple = RelativeOutDir::new(arguments, &root, Some("aarch64-apple-darwin"));
+    assert_eq!(apple.arguments[1], "target");
+}
+
+#[test]
 fn the_working_directory_is_remapped_only_where_state_survives_it() {
     let arguments = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
     let stable = "rustc 1.100.0 (abc 2026-11-12)";

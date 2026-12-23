@@ -890,6 +890,25 @@ fn shared_incremental_any_path_carries_state_to_another_checkout() {
         );
     }
     assert_eq!(run_above(second.path()), "42");
+    // rustc names its outputs as it was given `--out-dir`, which has to be the
+    // same in both checkouts for it to reuse codegen units.
+    let mut directories = vec![second.path().join("target")];
+    let mut targets = Vec::new();
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                directories.push(path);
+            } else if name.starts_with("base-") && name.ends_with(".d") {
+                targets.push(std::fs::read_to_string(path).unwrap());
+            }
+        }
+    }
+    assert!(
+        !targets.is_empty() && targets.iter().all(|text| text.starts_with("target")),
+        "{targets:#?}"
+    );
 
     // Without the setting the same store's results have other keys, and its
     // state is not this build's to use.
