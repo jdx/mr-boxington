@@ -758,6 +758,8 @@ struct AdmissionState {
     kept_free: bool,
     /// See [`Demand::unmeasured_program`].
     unmeasured_program: Option<String>,
+    /// The history as of an attempt to admit that program.
+    current_history: Option<LedgerCache>,
 }
 
 impl AdmissionState {
@@ -773,6 +775,7 @@ impl AdmissionState {
             keep_room: false,
             kept_free: false,
             unmeasured_program: None,
+            current_history: None,
         }
     }
 }
@@ -3992,10 +3995,12 @@ impl Pool {
                 self.gated(state, FIRST_LINK_GATE, events, || request.clone());
                 return Ok(None);
             }
-            // The copy waited for records its peak before it releases its
-            // lease, which can be after this attempt's charge was planned.
-            if state.last_gate == Some(FIRST_LINK_GATE) {
-                state.last_gate = None;
+            // A copy records its peak before it releases its lease, so one
+            // that ended since this attempt was planned is in the history now.
+            if demand.is_some_and(|demand| {
+                let plan = self.admission_plan(demand, &mut state.current_history);
+                demand.unmeasured_program(plan.source).is_none()
+            }) {
                 return Ok(None);
             }
         }

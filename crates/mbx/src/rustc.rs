@@ -1149,15 +1149,16 @@ fn compile_cached(
             run_compiler(&mut retry, false, eligible, &[])
         });
         let retry_run = retry_run.finish();
-        let own_permit = permit.is_some();
-        drop(permit);
         let final_output = match &retried {
             Ok(result) if result.status.success() || result.status.code().is_none() => result,
             // Preserve the primary diagnostic if writable OUT_DIR did not
             // help. Do not expose speculative artifacts from either attempt.
             _ => &output,
         };
+        // Before the release, as below.
         crate::scheduler::record_compiler_memory(&demand, &final_output.status);
+        let own_permit = permit.is_some();
+        drop(permit);
         // Only the retry's own run is timed; the attempt it replaced failed.
         // It ran Cargo's arguments without mbx's incremental flag, so its
         // cores belong to that compile mode, not the one admitted.

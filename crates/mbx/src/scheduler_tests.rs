@@ -4016,6 +4016,28 @@ fn a_second_copy_starts_when_the_first_ends_unmeasured() {
 }
 
 #[test]
+fn a_copy_planned_before_the_first_was_measured_is_planned_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let demand = executable_link("app");
+    let plan = pool.demand_vector(&demand);
+    let mut state = AdmissionState::new(0);
+    state.unmeasured_program = demand.unmeasured_program(plan.source);
+    // The first copy ends between this plan and the attempt to admit it.
+    pool.record_link_peak(
+        &ledger_key(&demand.name, true),
+        900,
+        true,
+        demand.profile.as_deref(),
+    )
+    .unwrap();
+    let attempt = pool
+        .try_admit_state(plan.resources, plan.weight, None, &mut state, Some(&demand))
+        .unwrap();
+    assert!(attempt.is_none());
+}
+
+#[test]
 fn an_unmeasured_executable_is_not_charged_less_than_the_floor_by_other_links() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool_at(dir.path(), 32, 100);
