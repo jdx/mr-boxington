@@ -330,6 +330,9 @@ pub(crate) struct Demand {
     name: String,
     /// Whether the invocation links a native program.
     links: bool,
+    /// Whether that link is an executable other than a libtest harness, which
+    /// is not charged below the link floor on the strength of other links.
+    executable: bool,
     /// Permits the process's threads need whatever its memory, or `None` for
     /// half the pool: a test harness sized to the machine that has not said
     /// how many threads it will really use.
@@ -370,6 +373,7 @@ impl Demand {
         Self {
             name: name.to_string(),
             links,
+            executable: false,
             threads: Some(1),
             learns_cpu: false,
             profile: None,
@@ -391,6 +395,7 @@ impl Demand {
     /// profile name, since a custom profile inherits from `release`.
     pub(crate) fn with_link_profile(mut self, arguments: &[std::ffi::OsString]) -> Self {
         if self.links {
+            self.executable = builds_executable(arguments);
             let profile = link_profile(arguments);
             self.name = format!("{} [{profile}]", self.name);
             self.profile = Some(profile);
@@ -478,6 +483,7 @@ impl Demand {
                 None => format!("{name} [test]"),
             },
             links: false,
+            executable: false,
             threads,
             learns_cpu: true,
             profile: None,
@@ -495,6 +501,7 @@ impl Demand {
         Self {
             name: format!("{binary} {test} [nextest]"),
             links: false,
+            executable: false,
             threads: Some(1),
             learns_cpu: true,
             profile: None,
@@ -3768,12 +3775,17 @@ impl Pool {
             demand.memory_features.set(Some(
                 estimate.map_or(memory::Features::COLD, |e| e.features),
             ));
-            memory::link_prediction(
-                ledger,
-                &key,
-                demand.profile.as_deref(),
-                LINK_WEIGHT.saturating_mul(self.bytes_per_permit),
-            )
+            let floor = LINK_WEIGHT.saturating_mul(self.bytes_per_permit);
+            match memory::link_prediction(ledger, &key, demand.profile.as_deref(), floor) {
+                // Other links say little about how small a new program's will
+                // be, and concurrent builds can each be admitted on that
+                // guess. Test harnesses still borrow: a cold `cargo test`
+                // has many, none measured, and most are alike.
+                (Some(peak), "link-window") if demand.executable && peak < floor => {
+                    (Some(floor), "link-floor")
+                }
+                prediction => prediction,
+            }
         } else {
             // cc:<filename> aliases different libraries' same-named sources.
             // All non-mode/non-link keys retain the never-lowered legacy rule.
@@ -4730,6 +4742,24 @@ fn ledger_key(name: &str, links: bool) -> String {
     } else {
         name.to_string()
     }
+}
+
+/// Whether Cargo asked for a `bin`: a binary, an example, a build script, or a
+/// test or benchmark that brings its own harness. libtest harnesses are built
+/// with `--test` and name no crate type.
+fn builds_executable(arguments: &[std::ffi::OsString]) -> bool {
+    let mut arguments = arguments.iter().filter_map(|argument| argument.to_str());
+    while let Some(argument) = arguments.next() {
+        let kinds = if argument == "--crate-type" {
+            arguments.next()
+        } else {
+            argument.strip_prefix("--crate-type=")
+        };
+        if kinds.is_some_and(|kinds| kinds.split(',').any(|kind| kind == "bin")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The rustc flags that decide how much memory a link takes: optimization,

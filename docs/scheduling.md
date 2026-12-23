@@ -148,8 +148,10 @@ guess when the crate has none). The cap takes precedence over the floor. With
 no sampled siblings it uses the legacy crate-wide maximum, then the default
 one-share memory guess. A link without window samples first uses
 its legacy per-key maximum, then its profile's recent link maximum if available (the global link window for links
-without a profile), then the two-share link floor. Test-binary and nextest
-histories keep their existing behavior.
+without a profile), then the two-share link floor. An executable never measured
+(a `bin` crate type, which libtest harnesses are not) is not charged below that
+floor on the strength of other links, though they can raise its charge above it.
+Test-binary and nextest histories keep their existing behavior.
 
 Estimates can fall as old peaks roll out of the window. An OOM kill appends
 its doubled measured peak, even for wrapped work, so the charge rises to at

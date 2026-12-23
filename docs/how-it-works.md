@@ -312,6 +312,8 @@ and native links start with two. The share is the memory budget divided by the
 CPU budget. Link history replaces that guess; a new link uses the heaviest of
 this machine's recent links. Each test binary has its own crate name, so this
 window helps a cold `cargo test --no-run` whose links have no per-crate history.
+A program that has never been linked is not charged less than the two-share
+guess on the strength of other links.
 A compilation the Linux OOM killer stops is recorded heavier than it measured,
 so its retry runs with more room. These are scheduling estimates, not operating
 system memory limits.

@@ -3960,6 +3960,57 @@ fn quantized_memory_slack_never_exceeds_exact_byte_slack() {
 }
 
 #[test]
+fn an_unmeasured_executable_is_not_charged_less_than_the_floor_by_other_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let link = |name: &str, arguments: &[&str]| {
+        let arguments: Vec<_> = arguments.iter().map(std::ffi::OsString::from).collect();
+        Demand::new(name, true).with_link_profile(&arguments)
+    };
+    let program = ["--crate-type", "bin"];
+    let small = link(
+        "small",
+        &["--crate-type", "staticlib", "--crate-type", "rlib"],
+    );
+    let profile = small.profile.clone();
+    pool.record_link_peak(&ledger_key(&small.name, true), 3, true, profile.as_deref())
+        .unwrap();
+
+    let plan = pool.demand_vector(&link("app", &program));
+    assert_eq!(plan.source, "link-floor");
+    assert_eq!(plan.resources.memory_bytes, LINK_WEIGHT * 100);
+    // A test harness, one of many in a cold build, still borrows.
+    let plan = pool.demand_vector(&link("suite", &["--test"]));
+    assert_eq!(
+        (plan.source, plan.resources.memory_bytes),
+        ("link-window", 3)
+    );
+    // Its own measurement takes a program below the floor.
+    let measured = link("app", &program);
+    pool.record_link_peak(
+        &ledger_key(&measured.name, true),
+        5,
+        true,
+        profile.as_deref(),
+    )
+    .unwrap();
+    assert_eq!(pool.demand_vector(&measured).resources.memory_bytes, 5);
+    // A heavier neighbor still raises a program's guess above the floor.
+    pool.record_link_peak(
+        &ledger_key(&small.name, true),
+        301,
+        true,
+        profile.as_deref(),
+    )
+    .unwrap();
+    let plan = pool.demand_vector(&link("other", &program));
+    assert_eq!(
+        (plan.source, plan.resources.memory_bytes),
+        ("link-window", 301)
+    );
+}
+
+#[test]
 fn demand_vectors_keep_mode_link_window_and_nextest_predictions_in_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool_at(dir.path(), 32, 100);
