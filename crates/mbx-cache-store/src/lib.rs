@@ -15,6 +15,7 @@ mod events;
 #[cfg(test)]
 mod filetime_compat;
 mod locked;
+mod volume;
 
 use eyre::{Context, Result};
 use locked::LockedPackages;
@@ -29,6 +30,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+pub use volume::{checkout_volume, recorded_checkout_is_live};
 
 const CAS_DIR: &str = "cas/v1";
 const ACTION_RESULTS_DIR: &str = "action-results/v1";
@@ -209,6 +211,9 @@ struct BuildReceipt {
     /// The restored record whose predictions this receipt carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restored: Option<String>,
+    /// The checkout's volume, when it is not the one this record is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume: Option<String>,
     predictions: Vec<ActionPrediction>,
 }
 
@@ -236,6 +241,7 @@ pub fn record_build_receipt(
     if let Some(group) = group {
         validate_export_group(group)?;
     }
+    let volume = checkout_volume(store, workspace_root);
     // A build that used exactly what the last one did leaves that receipt
     // standing. Only its timestamp would change, and the export it feeds
     // wants the prediction set, not the hour. A group receipt is per run and
@@ -245,6 +251,7 @@ pub fn record_build_receipt(
             latest.identity == identity
                 && latest.workspace_root == workspace_root
                 && latest.group.is_none()
+                && latest.volume == volume
                 && latest.predictions == predictions
         })
     {
@@ -271,18 +278,23 @@ pub fn record_build_receipt(
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos().try_into().unwrap_or(u64::MAX))
         .unwrap_or_default();
-    let receipt = BuildReceipt {
+    let mut receipt = BuildReceipt {
         version: BUILD_RECEIPT_VERSION,
         workspace_root: workspace_root.to_path_buf(),
         identity: identity.to_owned(),
         completed_nanos,
         group: group.map(str::to_owned),
         restored,
+        volume,
         predictions,
     };
     let bytes = serde_json::to_vec(&receipt)?;
     write_atomic(&latest_receipt_path(store, workspace_root), &bytes)?;
     if let Some(group) = group {
+        // Nothing asks whether a group receipt's checkout is live, and an older
+        // mbx, which refuses the field, may be the one to export or protect it.
+        receipt.volume = None;
+        let bytes = serde_json::to_vec(&receipt)?;
         write_atomic(&group_receipt_path(store, group, run), &bytes)?;
     }
     Ok(())
@@ -1645,6 +1657,9 @@ struct CheckoutRecord {
     workspace_root: PathBuf,
     target_dir: PathBuf,
     updated_secs: u64,
+    /// The checkout's volume, when it is not the one this record is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume: Option<String>,
 }
 
 /// Summarize what the store currently holds.
@@ -2085,6 +2100,7 @@ pub fn record_checkout(
             .duration_since(UNIX_EPOCH)
             .map(|since| since.as_secs())
             .unwrap_or_default(),
+        volume: checkout_volume(store, workspace_root),
     };
     let mut contents = serde_json::to_vec(&record)?;
     contents.push(b'\n');
@@ -2446,6 +2462,9 @@ fn prune_workspace_receipts(store: &Path) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
+    let is_live = |receipt: &BuildReceipt| {
+        recorded_checkout_is_live(store, &receipt.workspace_root, receipt.volume.as_deref())
+    };
     for entry in listing.flatten() {
         let path = entry.path();
         let named_for_a_workspace = path.extension().is_some_and(|kind| kind == "json")
@@ -2476,14 +2495,10 @@ fn prune_workspace_receipts(store: &Path) {
         else {
             continue;
         };
-        if receipt_age.min(file_age) <= PENDING_EXPORT_GRACE
-            || checkout_is_live_on(store, &receipt.workspace_root)
-        {
+        if receipt_age.min(file_age) <= PENDING_EXPORT_GRACE || is_live(&receipt) {
             continue;
         }
-        if std::fs::read(&path).is_ok_and(|again| again == bytes)
-            && !checkout_is_live_on(store, &receipt.workspace_root)
-        {
+        if std::fs::read(&path).is_ok_and(|again| again == bytes) && !is_live(&receipt) {
             let _ = remove(&path);
         }
     }
@@ -3545,7 +3560,8 @@ fn grouped_receipt_actions_by_age(
 /// Whether a recorded claim still speaks for a checkout that is using this
 /// store.
 fn claim_is_live(store: &Path, record: &CheckoutRecord) -> bool {
-    checkout_is_live_on(store, &record.workspace_root) && !claim_has_expired(record)
+    recorded_checkout_is_live(store, &record.workspace_root, record.volume.as_deref())
+        && !claim_has_expired(record)
 }
 
 fn claim_has_expired(record: &CheckoutRecord) -> bool {
@@ -3557,36 +3573,33 @@ fn claim_has_expired(record: &CheckoutRecord) -> bool {
         .gt(&CHECKOUT_RETENTION.as_secs())
 }
 
-/// Whether the checkout a record names is still on disk.
+/// Whether the checkout a record names is still on disk, for a record that
+/// does not say which volume the checkout was on.
 ///
-/// Absence is believed only when the checkout is definitely absent and its
-/// nearest existing ancestor is on the same filesystem as the store. Walking
-/// all the way to that ancestor matters for worktree managers and temporary
-/// directories, which commonly remove a checkout together with one or more of
-/// its otherwise-empty parents.
-///
-/// A different filesystem can be a mount whose contents are temporarily
-/// unavailable, so uncertainty there remains live. Errors are treated the same
-/// way: being wrong in that direction only delays collection; the other way
-/// round throws away a warm cache someone is still using.
+/// Prefer [`recorded_checkout_is_live`] when the record may name one. This
+/// takes the checkout to have been on the volume of `store`.
 pub fn checkout_is_live_on(store: &Path, workspace_root: &Path) -> bool {
-    if !matches!(workspace_root.try_exists(), Ok(false)) {
-        return true;
-    }
+    recorded_checkout_is_live(store, workspace_root, None)
+}
 
-    let Ok(store_metadata) = std::fs::metadata(store) else {
-        return true;
+/// The volume each recorded checkout was on, or nothing for one on the volume
+/// of `store`.
+///
+/// Different commands leave a checkout several records. The newest one says
+/// where it was last.
+pub fn checkout_volumes(store: &Path) -> BTreeMap<PathBuf, Option<String>> {
+    let Ok(entries) = walk_files(&store.join(CHECKOUTS_DIR)) else {
+        return BTreeMap::new();
     };
-    for ancestor in workspace_root.ancestors().skip(1) {
-        match std::fs::metadata(ancestor) {
-            Ok(ancestor_metadata) => {
-                return !same_filesystem(store, &store_metadata, ancestor, &ancestor_metadata);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return true,
-        }
-    }
-    true
+    let mut records = entries
+        .into_iter()
+        .filter_map(|entry| read_checkout_record(&entry.path))
+        .collect::<Vec<_>>();
+    records.sort_by(|a, b| (a.updated_secs, &a.volume).cmp(&(b.updated_secs, &b.volume)));
+    records
+        .into_iter()
+        .map(|record| (record.workspace_root, record.volume))
+        .collect()
 }
 
 /// Whether a checkout is still on disk, corroborating absence through its

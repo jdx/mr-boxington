@@ -169,6 +169,17 @@ struct CheckoutRecord {
     version: u8,
     workspace_root: PathBuf,
     updated_secs: u64,
+    /// The checkout's volume, when it is not the one this record is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume: Option<String>,
+}
+
+impl CheckoutRecord {
+    /// Whether the checkout is still on disk, or may be on a volume that is
+    /// not mounted now.
+    fn checkout_is_live(&self, root: &Path) -> bool {
+        crate::store::recorded_checkout_is_live(root, &self.workspace_root, self.volume.as_deref())
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -243,6 +254,7 @@ pub(crate) fn touch(root: &Path, workspace_root: &Path) -> Result<Checkout> {
         version: RECORD_VERSION,
         workspace_root: workspace_root.to_path_buf(),
         updated_secs: now_secs(),
+        volume: crate::store::checkout_volume(root, workspace_root),
     };
     crate::util::write_advisory(&directory.join(RECORD_FILE), &serde_json::to_vec(&record)?)?;
     Ok(Checkout { directory, lease })
@@ -257,9 +269,9 @@ pub(crate) fn stats(root: &Path) -> Result<Stats> {
         stats.directories += 1;
         stats.units += entry.units.len() as u64;
         match entry
-            .workspace_root
+            .record
             .as_ref()
-            .map(|workspace| crate::store::checkout_is_live_on(root, workspace))
+            .map(|record| record.checkout_is_live(root))
         {
             Some(true) => stats.live_checkouts += 1,
             Some(false) => stats.stale_checkouts += 1,
@@ -379,7 +391,7 @@ fn collect_with_retire_and_unlink(
         remaining_bytes: inodes.bytes,
         untracked_directories: entries
             .iter()
-            .filter(|entry| entry.workspace_root.is_none())
+            .filter(|entry| entry.record.is_none())
             .count() as u64,
         ..PruneOutcome::default()
     };
@@ -392,7 +404,7 @@ fn collect_with_retire_and_unlink(
     let mut units = entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| entry.workspace_root.is_some())
+        .filter(|(_, entry)| entry.record.is_some())
         .flat_map(|(index, entry)| entry.units.iter().map(move |unit| (index, unit)))
         .collect::<Vec<_>>();
     units.sort_by_key(|(_, unit)| (!expired(unit), unit.last_used, &unit.directory));
@@ -550,10 +562,7 @@ fn collect_with_retire_and_unlink(
     }
     // A stamp whose unit is gone is left over from an interrupted removal, or
     // a hit that raced one. A lease means a build may be recreating its unit.
-    for entry in entries
-        .iter()
-        .filter(|entry| entry.workspace_root.is_some())
-    {
+    for entry in entries.iter().filter(|entry| entry.record.is_some()) {
         if entry.orphan_stamps.is_empty() {
             continue;
         }
@@ -574,13 +583,10 @@ fn collect_with_retire_and_unlink(
     // Only empty, deleted checkouts lose their bookkeeping. An abandoned
     // checkout with usable units is still counted, regardless of its path.
     for (index, entry) in entries.iter().enumerate() {
-        let Some(workspace) = &entry.workspace_root else {
+        let Some(record) = &entry.record else {
             continue;
         };
-        if remaining[index] != 0
-            || kept_records.contains(&index)
-            || crate::store::checkout_is_live_on(root, workspace)
-        {
+        if remaining[index] != 0 || kept_records.contains(&index) || record.checkout_is_live(root) {
             continue;
         }
         let guard = match deletion_guard(root, &entry.key, !dry_run) {
@@ -1362,7 +1368,7 @@ struct Entry {
     units: Vec<Unit>,
     orphan_stamps: Vec<(PathBuf, Vec<FileKey>)>,
     files: Vec<FileKey>,
-    workspace_root: Option<PathBuf>,
+    record: Option<CheckoutRecord>,
 }
 
 struct Snapshot {
@@ -1412,7 +1418,7 @@ fn entries(root: &Path, include_retired: bool) -> Result<Snapshot> {
         let files = snapshot.inodes.measure(&directory, &excluded);
         snapshot.entries.push(Entry {
             key: entry.file_name().to_string_lossy().into_owned(),
-            workspace_root: record.map(|record| record.workspace_root),
+            record,
             files,
             units,
             orphan_stamps,
@@ -3360,6 +3366,7 @@ mod tests {
             version: RECORD_VERSION,
             workspace_root: PathBuf::from(format!("/work/{key}")),
             updated_secs,
+            volume: None,
         };
         std::fs::write(
             directory.join(RECORD_FILE),

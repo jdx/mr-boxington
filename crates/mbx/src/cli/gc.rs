@@ -992,9 +992,15 @@ pub(super) fn sweep_store(config: &Config, retention: &RetentionSettings) -> Swe
 /// Forget remembered Cargo lookups for checkouts that no longer exist.
 fn prune_probe_records(config: &Config) {
     let store = config.store_dir();
+    // A lookup does not say which volume its checkout was on, so the checkout's
+    // own record does. This runs before the store sweep removes that record.
+    let volumes = store::checkout_volumes(&store);
     mbx_cache_cargo::prune_probe_records(
         &config.cache_dir,
-        |path| store::checkout_is_live_on(&store, path),
+        |path| {
+            let volume = path.ancestors().find_map(|root| volumes.get(root));
+            store::recorded_checkout_is_live(&store, path, volume.and_then(Option::as_deref))
+        },
         false,
     );
 }

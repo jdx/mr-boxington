@@ -1639,6 +1639,47 @@ fn a_view_claimed_since_the_selection_is_kept() {
 }
 
 #[test]
+fn a_view_whose_checkout_came_back_since_the_selection_is_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "project");
+    let view = place(&config, &workspace, &workspace.join("target"), false).unwrap();
+    std::fs::write(view.join("artifact"), b"x").unwrap();
+    // Last built long ago, so no recent claim keeps it.
+    let path = view_record_path(&config.target.root, &workspace);
+    let mut record: ViewRecord = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record.updated_secs = 1;
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let elsewhere = directory.path().join("elsewhere");
+    std::fs::rename(&workspace, &elsewhere).unwrap();
+
+    let outcome = collect_with(
+        &config.target.root,
+        None,
+        None,
+        None,
+        &Precedence::default(),
+        RunningPrograms::Spare,
+        false,
+        now_secs(),
+        |_| {},
+        |_| {},
+        || std::fs::rename(&elsewhere, &workspace).unwrap(),
+        |_| {},
+        || {},
+    )
+    .unwrap();
+    assert_eq!(outcome.kept_active_views, 1);
+    assert_eq!(outcome.removed_views, 0);
+    assert!(view.join("artifact").exists());
+
+    // Gone for good, it is collected.
+    std::fs::remove_dir_all(&workspace).unwrap();
+    let outcome = collect(&config.target.root, None, None, false).unwrap();
+    assert_eq!(outcome.removed_views, 1);
+}
+
+#[test]
 fn a_view_a_dead_collector_moved_aside_is_finished_off() {
     let directory = tempfile::tempdir().unwrap();
     let config = test_config(directory.path(), true);
