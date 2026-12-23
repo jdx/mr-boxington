@@ -270,7 +270,8 @@ pub(crate) struct RawConfig {
     /// On stable and beta, mbx sets `RUSTC_BOOTSTRAP=1` for those rustc
     /// processes only, with language features still refused. Debug info
     /// records `.` as the working directory, so a debugger started outside the
-    /// checkout needs a source path mapping. Needs rustc 1.100 or newer and
+    /// checkout needs a source path mapping. With `share_workspace_root` it
+    /// records `${workspace}` instead. Needs rustc 1.100 or newer and
     /// `shared_incremental`; it does nothing for Clippy, for a build that sets
     /// `RUSTC_BOOTSTRAP` itself, or, on stable and beta, for one that passes a
     /// `-Z` flag. Results compiled this way have keys of their own. This may
