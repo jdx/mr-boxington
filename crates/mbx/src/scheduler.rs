@@ -54,7 +54,7 @@ use crate::config::{Config, SchedulerPriority};
 use eyre::{Context, Result};
 use log::debug;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
@@ -405,7 +405,11 @@ impl Demand {
             self.build_script = crate::rustc::compiler_unit_kind(arguments, &self.name).as_deref()
                 == Some("build-script");
             let profile = link_profile(arguments);
-            self.name = format!("{} [{profile}]", self.name);
+            // A library can share its program's crate name, and its peak says
+            // nothing about the program's. A harness stays with its crate.
+            let library = !self.executable && !arguments.iter().any(|arg| arg == "--test");
+            let kind = if library { " (library)" } else { "" };
+            self.name = format!("{}{kind} [{profile}]", self.name);
             self.profile = Some(profile);
         } else {
             self.compile_mode = Some(format!(
@@ -447,6 +451,17 @@ impl Demand {
     /// still a guess: only one copy of it runs until one has been measured.
     /// Concurrent builds of one program would otherwise all be admitted on
     /// the same low guess. `None` for a build script.
+    /// What a link's outcome says about its program: `Some(false)` when the
+    /// compile failed, perhaps before reaching the linker. A harness shares
+    /// its program's history, so its failure counts too.
+    fn link_outcome(&self, linked: bool) -> Option<bool> {
+        if linked {
+            Some(true)
+        } else {
+            (!self.build_script && !self.name.contains(" (library) [")).then_some(false)
+        }
+    }
+
     fn unmeasured_program(&self, source: &str) -> Option<String> {
         (self.executable && matches!(source, "link-window" | "link-floor") && !self.build_script)
             .then(|| ledger_key(&self.name, true))
@@ -2506,6 +2521,11 @@ struct MemoryLedger {
     /// Recent link measurements by code-generation profile, newest last.
     #[serde(default)]
     profile_link_peaks: BTreeMap<String, Vec<u64>>,
+    /// Program link keys that a failed compile, which may never have reached
+    /// the linker, has recorded since a link last succeeded. A harness shares
+    /// the key, but is charged as though it were not here.
+    #[serde(default)]
+    unlinked: BTreeSet<String>,
     /// Successful non-link samples, capped at the trust threshold. Peaks stay
     /// in `crates` so old shims preserve them, but dropping counts is safe.
     #[serde(default)]
@@ -2536,6 +2556,7 @@ impl Default for MemoryLedger {
             cpus: BTreeMap::new(),
             compiler_cpus: BTreeMap::new(),
             profile_link_peaks: BTreeMap::new(),
+            unlinked: BTreeSet::new(),
             compile_samples: BTreeMap::new(),
             memory_windows: BTreeMap::new(),
             memory_residuals: BTreeMap::new(),
@@ -3805,12 +3826,14 @@ impl Pool {
                 estimate.map_or(memory::Features::COLD, |e| e.features),
             ));
             let floor = LINK_WEIGHT.saturating_mul(self.bytes_per_permit);
-            match memory::link_prediction(ledger, &key, demand.profile.as_deref(), floor) {
+            let program = demand.executable && !demand.build_script;
+            let profile = demand.profile.as_deref();
+            match memory::link_prediction(ledger, &key, profile, floor, program) {
                 // Other links say little about how small a new program's will
                 // be, and concurrent builds can each be admitted on that
                 // guess. Test harnesses still borrow: a cold `cargo test`
                 // has many, none measured, and most are alike.
-                (Some(peak), "link-window") if demand.executable && peak < floor => {
+                (Some(peak), "link-window") if program && peak < floor => {
                     (Some(floor), "link-floor")
                 }
                 prediction => prediction,
@@ -4003,10 +4026,12 @@ impl Pool {
                 return Ok(None);
             }
             // A copy records its peak before it releases its lease, so one
-            // that ended since this attempt was planned is in the history now.
+            // that ended since this attempt was planned is in the history now:
+            // as a measurement, or as a failure that reached further.
             if demand.is_some_and(|demand| {
                 let plan = self.admission_plan(demand, &mut state.current_history);
                 demand.unmeasured_program(plan.source).is_none()
+                    || plan.resources.memory_bytes > resources.memory_bytes
             }) {
                 return Ok(None);
             }
@@ -4466,6 +4491,7 @@ impl Pool {
             demand.links,
             demand.profile.as_deref(),
             sample,
+            demand.link_outcome(status.success() || oom),
         ) {
             debug!("compiler memory was not recorded: {error:#}");
         }
@@ -4641,6 +4667,7 @@ impl Pool {
                 features: None,
                 calibrate: true,
             }),
+            Some(true),
         )
     }
 
@@ -4651,6 +4678,7 @@ impl Pool {
         links: bool,
         profile: Option<&str>,
         sample: Option<memory::Sample>,
+        linked: Option<bool>,
     ) -> Result<()> {
         // Plain native keys collide across libraries and never teach windows.
         let sample = sample.filter(|_| links);
@@ -4675,11 +4703,27 @@ impl Pool {
         }
         let legacy_changed =
             peak.is_some_and(|peak| update_legacy_link(&mut ledger, name, peak, links, profile));
+        if links && peak.is_some() {
+            match linked {
+                Some(true) => {
+                    ledger.unlinked.remove(name);
+                }
+                // A peak already here may be from a failure too, recorded by
+                // an mbx that did not say so. A sampled link outranks this.
+                Some(false) => {
+                    ledger.unlinked.insert(name.to_string());
+                }
+                None => {}
+            }
+        }
         if sample.is_none() && !legacy_changed {
             return Ok(());
         }
         ledger.version = LEDGER_VERSION;
         trim_compile_ledger(&mut ledger);
+        ledger
+            .unlinked
+            .retain(|key| ledger.crates.contains_key(key));
         let mut contents = serde_json::to_vec(&ledger)?;
         contents.push(b'\n');
         crate::util::write_advisory(&path, &contents)
@@ -5272,6 +5316,8 @@ fn scheduler_snapshot(
                     key,
                     profile,
                     LINK_WEIGHT.saturating_mul(bytes_per_permit),
+                    // What a program by this name would be charged.
+                    true,
                 )
             } else if let Some((name, _)) = mode {
                 memory::compile_prediction(&ledger, name, key, bytes_per_permit)
