@@ -291,6 +291,9 @@ const PRIORITY_STAMP_INTERVAL: Duration = Duration::from_millis(500);
 const SLOW_WAIT_NOTICE: Duration = Duration::from_secs(60);
 /// How long a reservation holds a compilation back before it says so.
 const RESERVATION_NOTICE: Duration = Duration::from_secs(10);
+/// Why a second copy of an unmeasured program waits, as reported.
+const FIRST_LINK_GATE: &str = "first-link-measurement";
+
 /// How long the available-memory gate may defer one compilation.
 ///
 /// The gate exists to avoid piling predicted-heavy work onto a machine that is
@@ -433,6 +436,18 @@ impl Demand {
             ));
         }
         demand
+    }
+
+    /// The history key of an executable whose link charge, from `source`, is
+    /// still a guess: only one copy of it runs until one has been measured.
+    /// Concurrent builds of one program would otherwise all be admitted on
+    /// the same low guess. `None` for a build script, whose crate name every
+    /// package's shares.
+    fn unmeasured_program(&self, source: &str) -> Option<String> {
+        (self.executable
+            && matches!(source, "link-window" | "link-floor")
+            && !self.name.starts_with("build_script_build "))
+        .then(|| ledger_key(&self.name, true))
     }
 
     /// What a compiler's measured cores are remembered under: its compile
@@ -741,6 +756,8 @@ struct AdmissionState {
     /// refused with `kept_free` set so that it can be offered elsewhere first.
     keep_room: bool,
     kept_free: bool,
+    /// See [`Demand::unmeasured_program`].
+    unmeasured_program: Option<String>,
 }
 
 impl AdmissionState {
@@ -755,6 +772,7 @@ impl AdmissionState {
             outlook: None,
             keep_room: false,
             kept_free: false,
+            unmeasured_program: None,
         }
     }
 }
@@ -3325,6 +3343,7 @@ impl Pool {
                 predicted,
                 source,
             } = self.admission_plan(demand, &mut ledger_cache);
+            state.unmeasured_program = demand.unmeasured_program(source);
             // Features are refreshed with the plan and retained on admission.
             // The gate stops applying at its deadline so a machine that stays
             // short of memory delays this compilation rather than starving it.
@@ -3963,6 +3982,23 @@ impl Pool {
         let mut pressure = pressure_state
             .as_ref()
             .and_then(|path| crate::pressure::sample(path, now, self.pressure_probe).ok());
+        // Not limited by the gate deadline: a first link can run for many
+        // minutes, and the guess is no better after two of them.
+        if let Some(program) = &state.unmeasured_program {
+            if live
+                .iter()
+                .any(|lease| lease.mode_key.as_ref() == Some(program))
+            {
+                self.gated(state, FIRST_LINK_GATE, events, || request.clone());
+                return Ok(None);
+            }
+            // The copy waited for records its peak before it releases its
+            // lease, which can be after this attempt's charge was planned.
+            if state.last_gate == Some(FIRST_LINK_GATE) {
+                state.last_gate = None;
+                return Ok(None);
+            }
+        }
         if self.pressure
             && self.bytes_per_permit > 0
             && !live.is_empty()

@@ -2643,9 +2643,12 @@ fn run_transparent_rustc(
         match waited {
             Ok(status) => {
                 let own_permit = permit.is_some();
-                drop(permit);
+                // Recorded first, for another copy of this program waiting on it.
                 if let Some(demand) = &demand {
                     crate::scheduler::record_compiler_memory(demand, &status);
+                }
+                drop(permit);
+                if let Some(demand) = &demand {
                     crate::scheduler::record_compiler_cpu(demand, &status, run, own_permit);
                 }
                 if let Some(objects) = objects {
@@ -2692,9 +2695,12 @@ fn run_transparent_rustc(
         match waited {
             Ok((exit_code, status)) => {
                 let own_permit = permit.is_some();
-                drop(permit);
+                // Recorded first, for another copy of this program waiting on it.
                 if let Some(demand) = &demand {
                     crate::scheduler::record_compiler_memory(demand, &status);
+                }
+                drop(permit);
+                if let Some(demand) = &demand {
                     crate::scheduler::record_compiler_cpu(demand, &status, run, own_permit);
                 }
                 if let Some(objects) = objects {

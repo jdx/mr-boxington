@@ -3959,6 +3959,62 @@ fn quantized_memory_slack_never_exceeds_exact_byte_slack() {
     assert!(accepted > 0);
 }
 
+fn executable_link(name: &str) -> Demand {
+    Demand::new(name, true).with_link_profile(&["--crate-type".into(), "bin".into()])
+}
+
+#[test]
+fn a_second_copy_of_an_unmeasured_executable_waits_for_the_first_to_be_measured() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let admit = |demand: &Demand| pool.admit_unless_held(demand, None).unwrap();
+    let first = executable_link("app");
+    let held = admit(&first);
+    // Another program is not held back by it, and neither is a build script:
+    // every package's has the same name.
+    drop(admit(&executable_link("other")));
+    let script = admit(&executable_link("build_script_build"));
+    drop(admit(&executable_link("build_script_build")));
+    drop(script);
+
+    let waiting_dir = dir.path().to_path_buf();
+    let second = std::thread::spawn(move || {
+        let pool = pool_at(&waiting_dir, 32, 100);
+        let demand = executable_link("app");
+        let permit = pool.admit_unless_held(&demand, None).unwrap();
+        drop(permit);
+        demand.observation.get().unwrap().resources.memory_bytes
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    pool.record_link_peak(
+        &ledger_key(&first.name, true),
+        900,
+        true,
+        first.profile.as_deref(),
+    )
+    .unwrap();
+    drop(held);
+    assert_eq!(second.join().unwrap(), 900);
+}
+
+#[test]
+fn a_second_copy_starts_when_the_first_ends_unmeasured() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 32, 100);
+    let held = pool
+        .admit_unless_held(&executable_link("app"), None)
+        .unwrap();
+    let waiting_dir = dir.path().to_path_buf();
+    let second = std::thread::spawn(move || {
+        let pool = pool_at(&waiting_dir, 32, 100);
+        drop(pool.admit_unless_held(&executable_link("app"), None));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!second.is_finished());
+    drop(held);
+    second.join().unwrap();
+}
+
 #[test]
 fn an_unmeasured_executable_is_not_charged_less_than_the_floor_by_other_links() {
     let dir = tempfile::tempdir().unwrap();

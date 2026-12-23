@@ -151,6 +151,10 @@ its legacy per-key maximum, then its profile's recent link maximum if available 
 without a profile), then the two-share link floor. An executable never measured
 (a `bin` crate type, which libtest harnesses are not) is not charged below that
 floor on the strength of other links, though they can raise its charge above it.
+Until such a program has been measured, only one copy of it links at a time for
+each link profile: other builds wait for that one, however long it runs, and are
+then charged what it used. Build scripts, which all share one crate name, do not
+wait for each other.
 Test-binary and nextest histories keep their existing behavior.
 
 Estimates can fall as old peaks roll out of the window. An OOM kill appends
