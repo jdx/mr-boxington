@@ -338,7 +338,30 @@ fn compile_cached(
     };
     // Before the key, remapping, or compiler reads OUT_DIR, decide which
     // generated tree this compilation will use.
-    let retry_out_dir = crate::out_dir::stabilize_for(initial_invocation.source())
+    let stable_out_dir = crate::out_dir::stabilize_for(initial_invocation.source());
+    let initial_outputs = initial_invocation.outputs(&working_dir)?;
+    // Whether incremental state should survive the build script writing
+    // something else, and if so what would make that wrong. It decides what the
+    // artifact records and so what the key holds, and does not depend on
+    // whether this build keeps state: one that does not has to agree with one
+    // that does.
+    let state_outlives_out_dir = stable_out_dir
+        .as_deref()
+        .filter(|_| {
+            compiles_a_program(scanned)
+                && mbx_incremental_is_safe(arguments, compiler_builds_sessions_from_scratch(rustc))
+        })
+        .and_then(|stable| {
+            let assembly = crate::out_dir::UntrackedAssembly::new(stable)?;
+            let listed = compiled_files(&initial_outputs.dep_info, &working_dir);
+            (!assembly.possible(
+                initial_invocation.source(),
+                stable,
+                &listed.unwrap_or_default(),
+            ))
+            .then_some(assembly)
+        });
+    let retry_out_dir = stable_out_dir
         .filter(|_| {
             // Proc macros can be re-exported by an ordinary rlib, as in
             // Tauri. Requiring a direct dynamic-library extern misses them.
@@ -348,12 +371,14 @@ fn compile_cached(
             })
         })
         .and(cargo_out_dir);
-    let initial_outputs = initial_invocation.outputs(&working_dir)?;
     let mut portable = Portable::detect(
         &working_dir,
         Some(&initial_outputs.directory),
         initial_invocation.target(),
     );
+    if state_outlives_out_dir.is_some() {
+        portable.remap_every_out_dir();
+    }
     portable.build_script_inputs = build_script_inputs;
     if instruments_coverage(arguments) {
         portable.key_workspace_to_checkout(session::share_workspace_root_requested());
@@ -1145,6 +1170,23 @@ fn compile_cached(
         session::report_shim_debug(&format!(
             "dep-info still names its outputs relatively: {error}"
         ));
+    }
+    // Only now is it known which files the crate is compiled from. State that
+    // could hide a change to an assembled file goes before anything uses it or
+    // stores it for another runner; the next compilation finds the same files
+    // listed and keeps its state only for this tree. A failed compilation is
+    // looked at too, since rustc finishes its state before it links.
+    if let Some(assembly) = &state_outlives_out_dir
+        && let Some(directory) = &learned.directory
+        && compiled_from_any(
+            &working_dir.join(&outputs.dep_info),
+            &working_dir,
+            output.status.success(),
+            |files| assembly.in_files(files),
+        )
+    {
+        incremental::remove_finished_sessions(directory)
+            .wrap_err("incremental state that may hide a changed file was kept")?;
     }
     // This process reaped rustc, and rustc reaped its linker, so the growth of
     // the children's total is the compiler process tree's. A build server
@@ -2663,6 +2705,58 @@ fn private_incremental_flag(directory: &Path) -> OsString {
 /// linker to optimize, a mode never tested with private state.
 fn mbx_incremental_is_safe(arguments: &[OsString], fresh_sessions: bool) -> bool {
     mbx_incremental_unsafe_reason(arguments, fresh_sessions).is_none()
+}
+
+/// Whether rustc builds a program or test, which nothing compiles against. A
+/// library's metadata names its generated sources, and with a tree's digest in
+/// those names its dependents would miss whenever any generated file changed.
+///
+/// For a test or benchmark with `harness = false` Cargo passes `--cfg test` and
+/// no crate type, which rustc takes to mean a program.
+fn compiles_a_program(arguments: &[OsString]) -> bool {
+    let names_crate_type = arguments.iter().any(|argument| {
+        argument
+            .to_str()
+            .is_some_and(|argument| argument.starts_with("--crate-type"))
+    });
+    session::compiles_only_a_binary(arguments)
+        || arguments.iter().any(|argument| argument == "--test")
+        || (!names_crate_type
+            && arguments
+                .windows(2)
+                .any(|pair| pair[0] == "--cfg" && pair[1] == "test"))
+}
+
+/// The files a compilation read, by its dep-info, or `None` without a readable
+/// one.
+fn compiled_files(dep_info: &Path, working_dir: &Path) -> Option<Vec<PathBuf>> {
+    let dep_info = RustcDepInfo::read(&working_dir.join(dep_info)).ok()?;
+    Some(
+        dep_info
+            .files
+            .iter()
+            .map(|file| working_dir.join(file))
+            .collect(),
+    )
+}
+
+/// Whether `matches` holds for the files a finished compilation read, or may:
+/// a list that cannot be read counts. Without one, a compilation that failed
+/// stopped before it generated any code, since rustc writes the list first.
+fn compiled_from_any(
+    dep_info: &Path,
+    working_dir: &Path,
+    succeeded: bool,
+    matches: impl FnOnce(&[PathBuf]) -> bool,
+) -> bool {
+    match compiled_files(dep_info, working_dir) {
+        Some(files) => matches(&files),
+        None => {
+            succeeded
+                || !std::fs::symlink_metadata(dep_info)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        }
+    }
 }
 
 /// Whether this compiler builds every incremental session directory from
@@ -5962,6 +6056,32 @@ impl Portable {
             portable.remaps.push((value.into(), placeholder));
         }
         portable
+    }
+
+    /// Remap the directory above every stable `OUT_DIR` instead of this
+    /// compilation's own, so the flag stays the same when the build script
+    /// writes something else. rustc discards its incremental state when it
+    /// changes. Generated sources are then recorded as
+    /// `${out_dirs}/<digest>/generated.rs`.
+    fn remap_every_out_dir(&mut self) {
+        let Some(out_dir) = self
+            .mappings
+            .iter()
+            .find(|mapping| mapping.placeholder == crate::out_dir::PLACEHOLDER)
+            .map(|mapping| mapping.root.clone())
+        else {
+            return;
+        };
+        let Some(root) = out_dir.parent() else {
+            return;
+        };
+        let Some(remap) = self.remaps.iter_mut().find(|(from, _)| *from == out_dir) else {
+            return;
+        };
+        let placeholder = crate::out_dir::ROOT_PLACEHOLDER;
+        *remap = (root.to_path_buf(), format!("${{{placeholder}}}"));
+        self.mappings.push(PathMapping::new(root, placeholder));
+        self.mappings = PathMapping::ordered(&self.mappings);
     }
 
     /// The compiler arguments, with the remapping flags appended.

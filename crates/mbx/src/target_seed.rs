@@ -896,6 +896,62 @@ fn donor_path_in_files(directory: &Path, spellings: &[Spelling]) -> Option<Strin
     scan_directory(directory, &needles, &mut budget)
 }
 
+/// Whether a file below `directory` that could be source code holds one of
+/// `texts`, or might: what cannot be read counts as holding it.
+pub(crate) fn sources_may_hold(directory: &Path, texts: &[String]) -> bool {
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { return true };
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(path),
+                Ok(_) if !source_may_hold(&path, texts) => {}
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
+/// [`sources_may_hold`] for one file. Every byte is read, without the budget
+/// seeding has.
+pub(crate) fn source_may_hold(path: &Path, texts: &[String]) -> bool {
+    let needles: Vec<Spelling> = texts
+        .iter()
+        .map(|text| Spelling {
+            text: text.clone(),
+            numbered: false,
+        })
+        .collect();
+    let mut budget = u64::MAX;
+    match cannot_be_source(path) {
+        Ok(true) => false,
+        Ok(false) => scan_file(path, &needles, &mut budget).is_some(),
+        Err(_) => true,
+    }
+}
+
+/// How much of a file is looked at to tell whether it could be source code.
+const SOURCE_PROBE: u64 = 1024 * 1024;
+
+/// Whether a file cannot be source code, as an object file, archive or
+/// resource cannot. A zero byte alone does not say so, since rustc accepts one
+/// inside a literal, but it accepts no file that is not UTF-8.
+fn cannot_be_source(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut start = Vec::new();
+    std::fs::File::open(path)?
+        .take(SOURCE_PROBE)
+        .read_to_end(&mut start)?;
+    // An error without a length is a character the probe cut short.
+    let not_utf8 = std::str::from_utf8(&start).is_err_and(|error| error.error_len().is_some());
+    Ok(not_utf8 && start.contains(&0))
+}
+
 fn scan_directory(directory: &Path, needles: &[Spelling], budget: &mut u64) -> Option<String> {
     let unreadable = || Some(format!("{} (unreadable)", directory.display()));
     let entries = match std::fs::read_dir(directory) {

@@ -1233,3 +1233,86 @@ fn an_orphan_skipped_while_leased_waits_for_the_next_accounted_sweep() {
     assert_eq!(next.remaining_bytes, 0);
     assert!(!record.exists());
 }
+
+#[test]
+fn a_crate_that_may_assemble_an_untracked_file_is_found() {
+    let directory = tempfile::tempdir().unwrap();
+    let (tree, sources) = (
+        directory.path().join("tree"),
+        directory.path().join("sources"),
+    );
+    let old = "/work/target/debug/build/app-0123456789abcdef/out";
+    let new = "/work/target/debug/build/app/0123456789abcdef/out";
+    let clean = b"pub const A: u8 = 1; // built for wasm\n";
+    let reset = || {
+        write_tree(
+            &tree,
+            &[
+                ("nested/generated.rs", clean),
+                // An object file whose debug info names where it was compiled.
+                (
+                    "native.o",
+                    format!("\x7fELF\0{old}\0{new}\0")
+                        .bytes()
+                        .chain([0xe8, 0xff])
+                        .collect::<Vec<_>>()
+                        .as_slice(),
+                ),
+            ],
+        );
+        write_tree(&sources, &[("main.rs", clean), ("nested/module.rs", clean)]);
+    };
+    let found = |out_dir: &str, value: &str| {
+        UntrackedAssembly::from_out_dir(Path::new(out_dir), &tree).is_none_or(|assembly| {
+            assembly.possible_with(
+                &sources.join("main.rs"),
+                &tree,
+                &[],
+                [("BLOB".into(), value.into())].into_iter(),
+            )
+        })
+    };
+    reset();
+    for out_dir in [old, new] {
+        assert!(!found(out_dir, "/work/target/debug/build/other/out"));
+        assert!(found(out_dir, &format!("{out_dir}/blob")));
+        assert!(found(out_dir, &format!("/private{out_dir}/blob")));
+    }
+    assert!(found("/", ""), "a unit without a name cannot be ruled out");
+
+    for text in [
+        r#"const BLOB: &str = "C:\\t\\build\\app\\0123456789abcdef\\out\\blob";"#,
+        // rustc accepts a zero byte in a source file.
+        "const ZERO: &[u8] = b\"\0\"; // /t/build/app/0123456789abcdef/out",
+        "core::arch::global_asm!(blob!());",
+        "use core::arch::{global_asm as assemble};",
+        "asm!(\"nop\")",
+    ] {
+        for file in [
+            tree.join("nested/generated.rs"),
+            sources.join("nested/module.rs"),
+        ] {
+            reset();
+            assert!(!found(new, ""));
+            std::fs::write(&file, text).unwrap();
+            assert!(found(new, ""), "{text} in {}", file.display());
+        }
+    }
+
+    // A file compiled from somewhere else, as dep-info lists it.
+    let elsewhere = directory.path().join("shared.inc");
+    let assembly = UntrackedAssembly::from_out_dir(Path::new(new), &tree.join("digest")).unwrap();
+    std::fs::write(&elsewhere, clean).unwrap();
+    let listed = [
+        elsewhere.clone(),
+        directory.path().join("deleted.rs"),
+        tree.join("digest/of/an/earlier/build.rs"),
+    ];
+    assert!(!assembly.in_files(&listed));
+    std::fs::write(&elsewhere, "core::arch::global_asm!(blob!());").unwrap();
+    assert!(assembly.in_files(&listed));
+
+    reset();
+    std::fs::remove_dir_all(&sources).unwrap();
+    assert!(found(new, ""), "sources that cannot be read are not clean");
+}

@@ -710,6 +710,30 @@ their contents or paths, preserving sharing after an upgrade.
 The literal `OUT_DIR` value remains part of the key. Code that stores the path
 or derives a value from it sees the same value in both checkouts.
 
+### Incremental state and generated files {#out-dir-incremental}
+
+A program or test that reads `OUT_DIR` keeps its [incremental
+state](/incremental) when its build script writes something else, such as a
+version file that changes with every commit. Only code that depends on what
+changed is compiled again. Its panic messages and debug information name
+generated files as `${out_dirs}/<digest>/generated.rs`.
+
+These start from scratch whenever any file in `OUT_DIR` changes, and name
+generated files as `${out_dir}/generated.rs`:
+
+- **Libraries.** Their metadata names the generated files, so with the digest in
+  those names every dependent would miss as well.
+- **Programs that may include a file in assembly.** rustc does not track a file
+  that assembly reads with `.incbin`, and could reuse an object made from the
+  old one. mbx therefore looks for inline assembly (`asm!`, `global_asm!`,
+  `naked_asm!`) in the files the program is compiled from.
+  Assembly can also come from a dependency's macro, so mbx looks there, and in
+  the environment, for the name of the build script's directory under `target`,
+  as in `cargo:rustc-env=BLOB=<OUT_DIR>/blob`. Finding either is enough, even
+  where no file is included.
+- **Optimized and LTO builds** for which mbx [adds no incremental
+  state](/incremental#learned-incremental-reuse).
+
 ### When sharing is unavailable
 
 - **Generated output differs.** A build script that embeds a checkout path in

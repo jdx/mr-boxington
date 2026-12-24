@@ -3177,6 +3177,53 @@ fn a_cwd_remapped_compile_is_given_no_argument_naming_its_checkout() {
     }
 }
 
+#[test]
+fn a_program_is_told_from_a_library() {
+    let program = |values: &[&str]| {
+        compiles_a_program(&values.iter().map(OsString::from).collect::<Vec<_>>())
+    };
+    assert!(program(&["--crate-type", "bin"]));
+    assert!(program(&["--test", "src/lib.rs"]));
+    assert!(program(&["--cfg", "test", "tests/plain.rs"]));
+    assert!(!program(&["--crate-type", "lib"]));
+    assert!(!program(&["--crate-type=lib", "--cfg", "test"]));
+    assert!(!program(&["src/lib.rs"]));
+}
+
+/// The flag is the same for every generated tree, and what rustc records
+/// under it translates back to the tree.
+#[test]
+fn remapping_every_out_dir_does_not_name_the_tree() {
+    let root = Path::new("/cache/out-dirs/v1");
+    let compile = |digest: &str| {
+        let out_dir = root.join(digest);
+        let mut portable = Portable {
+            mappings: vec![PathMapping::new(&out_dir, "out_dir")],
+            remaps: vec![(out_dir, "${out_dir}".to_string())],
+            build_script_inputs: None,
+        };
+        portable.remap_every_out_dir();
+        portable
+    };
+    let (first, second) = (compile("aaaa"), compile("bbbb"));
+    assert_eq!(first.remaps, second.remaps);
+    assert_eq!(
+        first.applied_to(&[]),
+        ["--remap-path-prefix=/cache/out-dirs/v1=${out_dirs}"]
+    );
+    let restored =
+        OutputPaths::new(&first.mappings).denormalize(b" --> ${out_dirs}/aaaa/gen.rs:1:1\n");
+    assert_eq!(
+        String::from_utf8(restored).unwrap(),
+        format!(" --> {}/aaaa/gen.rs:1:1\n", root.display())
+    );
+    // The key still names the tree for the variable.
+    assert_eq!(
+        normalize_mapped_path(&root.join("aaaa/gen.rs"), root, &first.mappings).unwrap(),
+        "${out_dir}/gen.rs"
+    );
+}
+
 /// A shared root above the working directory is not what the working
 /// directory's remap stands for, so its flag stays.
 #[test]
@@ -3506,4 +3553,28 @@ fn a_bypass_reads_output_paths_in_every_spelling() {
             PathBuf::from("out").join("name-abc.d"),
         ]
     );
+}
+
+#[test]
+fn a_source_list_that_cannot_be_read_is_not_taken_for_clean() {
+    let directory = tempfile::tempdir().unwrap();
+    let dep_info = directory.path().join("widget.d");
+    let any = |succeeded, answer| {
+        compiled_from_any(&dep_info, directory.path(), succeeded, |files| {
+            assert_eq!(files, [directory.path().join("src/main.rs")]);
+            answer
+        })
+    };
+    // rustc failed before it could write any, or should have written one.
+    assert!(!any(false, true));
+    assert!(any(true, false));
+    // Not UTF-8, as a path in it need not be.
+    std::fs::write(&dep_info, b"widget: src/\xff.rs\n").unwrap();
+    assert!(any(false, false));
+    assert!(any(true, false));
+    std::fs::write(&dep_info, "widget: src/main.rs\n").unwrap();
+    for succeeded in [false, true] {
+        assert!(any(succeeded, true));
+        assert!(!any(succeeded, false));
+    }
 }
