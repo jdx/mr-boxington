@@ -109,7 +109,7 @@ pub(crate) fn reads_no_file(source: &[u8]) -> bool {
                 }
                 "use" => {
                     if let Some(import) = import(&tokens[at..]) {
-                        if !import.plain || (in_macro && import.asm) {
+                        if !import.plain || (in_macro && import.mentions) {
                             return false;
                         }
                         imported |= import.asm;
@@ -153,8 +153,10 @@ struct Import {
     /// from nowhere else than `core::arch` or `std::arch`, and brings in
     /// nothing under the name of either crate.
     plain: bool,
-    /// Whether it names `asm`.
+    /// Whether it brings in something named `asm`.
     asm: bool,
+    /// Whether `asm` appears in it at all, even as a module on the way.
+    mentions: bool,
 }
 
 /// Whether a group that follows `tokens` is what a macro is called or defined
@@ -187,6 +189,7 @@ fn import(tokens: &[TokenTree]) -> Option<Import> {
     let mut pending = vec![(Vec::new(), tokens[..length].to_vec())];
     let mut plain = true;
     let mut asm = false;
+    let mut mentions = false;
     while let Some((prefix, tree)) = pending.pop() {
         let mut path: Vec<String> = prefix.clone();
         let mut previous = String::new();
@@ -213,6 +216,7 @@ fn import(tokens: &[TokenTree]) -> Option<Import> {
                                 })));
                     plain &= !(assembles || renames || foreign || shadows);
                     asm |= ident == "asm" && !module;
+                    mentions |= ident == "asm";
                     path.push(ident.clone());
                     previous = ident;
                 }
@@ -240,6 +244,7 @@ fn import(tokens: &[TokenTree]) -> Option<Import> {
         length: length + 1,
         plain,
         asm,
+        mentions,
     })
 }
 
@@ -484,6 +489,7 @@ mod tests {
             r#"dep::invoke!(mod asm;);"#,
             r#"dep::invoke!(asm::x);"#,
             r#"dep::invoke! { use core::{arch::asm}; }"#,
+            r#"dep::invoke! { use crate::asm::Thing; }"#,
             r#"dep::invoke!((use core::arch::asm;));"#,
             r#"macro_rules! m { () => { mod asm; } }"#,
             r#"mod core { pub use dep::arch; } core::arch::asm!("nop");"#,
