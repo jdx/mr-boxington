@@ -2078,7 +2078,7 @@ async fn an_unpublished_locally_inherited_fallback_is_withheld_from_its_new_iden
     let missing = server
         .mock("GET", action_manifest_path(&selector).as_str())
         .with_status(404)
-        .expect(1)
+        .expect(2)
         .create_async()
         .await;
     let (_, fallback_selector) = CacheAgent::task_manifest_selector(&previous).unwrap();
@@ -2156,7 +2156,7 @@ async fn a_proven_locally_inherited_fallback_is_published_under_its_new_identity
     let missing = server
         .mock("GET", action_manifest_path(&selector).as_str())
         .with_status(404)
-        .expect(1)
+        .expect(2)
         .create_async()
         .await;
     let (_, fallback_selector) = CacheAgent::task_manifest_selector(&previous).unwrap();
@@ -2289,7 +2289,7 @@ async fn a_rewritten_prediction_goes_to_its_generation_and_not_to_an_older_clien
     let missing = server
         .mock("GET", action_manifest_path(&selector).as_str())
         .with_status(404)
-        .expect(1)
+        .expect(2)
         .create_async()
         .await;
     // A hit re-records its prediction in the current payload format, which
@@ -2456,7 +2456,7 @@ async fn a_concurrent_current_identity_write_keeps_its_known_empty_provenance() 
     let missing = server
         .mock("GET", action_manifest_path(&selector).as_str())
         .with_status(404)
-        .expect(1)
+        .expect(2)
         .create_async()
         .await;
     let (_, fallback_selector) = CacheAgent::task_manifest_selector(&previous).unwrap();
@@ -2611,7 +2611,7 @@ async fn a_missing_read_write_manifest_withholds_an_unproven_local_baseline() {
     let missing = server
         .mock("GET", action_manifest_path(&selector).as_str())
         .with_status(404)
-        .expect(1)
+        .expect(2)
         .create_async()
         .await;
     let published = server
@@ -2677,7 +2677,7 @@ async fn a_write_only_hit_seeds_a_missing_remote_manifest() {
     let missing = server
         .mock("GET", action_manifest_path(&selector).as_str())
         .with_status(404)
-        .expect(1)
+        .expect(2)
         .create_async()
         .await;
     let published = server
@@ -2792,7 +2792,7 @@ async fn a_write_only_hit_adds_a_fallback_missing_from_the_remote_manifest() {
         .with_status(200)
         .with_header("etag", &quoted_etag)
         .with_body(remote_bytes)
-        .expect(1)
+        .expect(2)
         .create_async()
         .await;
     let published = server
@@ -2952,7 +2952,7 @@ async fn a_write_only_fallback_leaves_out_what_only_an_older_generation_knows() 
     let missing = server
         .mock("GET", action_manifest_path(&selector).as_str())
         .with_status(404)
-        .expect(1)
+        .expect(2)
         .create_async()
         .await;
     // Only the invocation no generation knows; the stale value stays local.
@@ -3023,7 +3023,7 @@ async fn a_write_only_hit_publishes_a_fallback_no_generation_knows() {
     let missing = server
         .mock("GET", action_manifest_path(&selector).as_str())
         .with_status(404)
-        .expect(1)
+        .expect(2)
         .create_async()
         .await;
     let published = server
@@ -3129,13 +3129,13 @@ async fn a_store_without_conditional_writes_keeps_a_concurrent_writers_predictio
         })
         .unwrap()
     };
-    // What this job reads before it writes.
+    // What this job reads as it starts, and again before it writes.
     let first_read = server
         .mock("GET", path.as_str())
         .with_status(200)
         .with_header("etag", "\"first\"")
         .with_body(manifest_with(vec![predictions[0].clone()]))
-        .expect(1)
+        .expect(2)
         .create_async()
         .await;
     // Another job publishes before this one's write lands.
@@ -3865,7 +3865,7 @@ async fn round_trips_task_actions_between_fresh_local_caches() {
     let missing_manifest = server
         .mock("GET", action_manifest_path(&selector).as_str())
         .with_status(404)
-        .expect(1)
+        .expect(2)
         .create_async()
         .await;
     mocks.push(
@@ -9826,4 +9826,134 @@ async fn an_expired_blob_is_accounted_for_and_its_local_record_overwritten() {
     agent.wait_for_uploads().await;
 
     overwrite.assert_async().await;
+}
+
+/// Publish one build of `task` whose manifest another build writes while it
+/// runs, after a lookup at its start found none. `theirs` is what that other
+/// build published, and the returned mock is this build's write over it.
+async fn publish_after_another_build(
+    theirs: impl FnOnce(&ActionPrediction) -> ActionPrediction,
+    writes: usize,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let task = "6".repeat(64);
+    let bytes = b"the compiled crate".to_vec();
+    let action = CacheDigest::blake3(&bytes);
+    let ours = ActionPrediction {
+        invocation: CacheDigest::blake3(b"the crate"),
+        action: action.clone(),
+        adapter: "rustc".into(),
+        payload: r#"{"compiler_duration_ns":20,"inputs":["main.rs"]}"#.into(),
+    };
+    for path in [blob_path(&action), action_path(&action)] {
+        server
+            .mock("PUT", path.as_str())
+            .with_status(200)
+            .create_async()
+            .await;
+    }
+    let published = canonical_json(&TaskActionManifest {
+        version: TASK_ACTION_MANIFEST_VERSION,
+        task: task.clone(),
+        predictions: vec![theirs(&ours)],
+    })
+    .unwrap();
+    // What readers get: this build's prediction, over whatever was there.
+    let expected = canonical_json(&TaskActionManifest {
+        version: TASK_ACTION_MANIFEST_VERSION,
+        task: task.clone(),
+        predictions: vec![ours.clone()],
+    })
+    .unwrap();
+    let (_, selector) = CacheAgent::task_manifest_selector(&task).unwrap();
+    let missing = server
+        .mock("GET", action_manifest_path(&selector).as_str())
+        .with_status(404)
+        .expect(1)
+        .create_async()
+        .await;
+    let found = server
+        .mock("GET", action_manifest_path(&selector).as_str())
+        .with_status(200)
+        .with_header("etag", "\"theirs\"")
+        .with_body(published)
+        .expect(1)
+        .create_async()
+        .await;
+    let written = server
+        .mock("PUT", action_manifest_path(&selector).as_str())
+        .match_header("if-match", "\"theirs\"")
+        .match_body(expected)
+        .with_status(201)
+        .expect(writes)
+        .create_async()
+        .await;
+    let refused = server
+        .mock("PUT", action_manifest_path(&selector).as_str())
+        .match_header("if-none-match", "*")
+        .with_status(412)
+        .expect(0)
+        .create_async()
+        .await;
+    let agent = remote_agent(
+        &server,
+        directory.path().join("cache"),
+        RemoteCacheMode::ReadWrite,
+    );
+    let run = agent.begin_task(&task).await.unwrap();
+    let source = directory.path().join("source");
+    fs::write(&source, &bytes).unwrap();
+    agent
+        .handle_requests([
+            AgentRequest::StoreBlob {
+                digest: action.clone(),
+                source,
+                link: false,
+            },
+            AgentRequest::StoreActionResult {
+                result: RemoteActionResult {
+                    action,
+                    metadata: None,
+                    output_root: None,
+                    version: 1,
+                },
+            },
+            AgentRequest::RecordActionPrediction {
+                task: run.clone(),
+                prediction: ours,
+            },
+        ])
+        .await;
+    agent.commit_task(&run).await.unwrap();
+    agent.wait_for_uploads().await;
+
+    missing.assert_async().await;
+    found.assert_async().await;
+    written.assert_async().await;
+    refused.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_build_with_nothing_to_add_leaves_another_builds_manifest_alone() {
+    publish_after_another_build(
+        |ours| ActionPrediction {
+            payload: r#"{"compiler_duration_ns":10,"inputs":["main.rs"]}"#.into(),
+            ..ours.clone()
+        },
+        0,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_build_with_something_to_add_writes_over_the_newest_manifest() {
+    publish_after_another_build(
+        |ours| ActionPrediction {
+            action: CacheDigest::blake3(b"another source"),
+            ..ours.clone()
+        },
+        1,
+    )
+    .await;
 }

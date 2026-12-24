@@ -51,9 +51,9 @@ pub use manifest::{
     write_task_manifest,
 };
 use manifest::{
-    merge_task_manifests, near_task_manifest_byte_budget, read_task_manifest_in_dir,
-    task_manifest_dir, update_task_predictions, validate_task_identity, validate_task_manifest,
-    write_task_manifest_in_dir,
+    adds_task_predictions, merge_task_manifests, near_task_manifest_byte_budget,
+    read_task_manifest_in_dir, task_manifest_dir, update_task_predictions, validate_task_identity,
+    validate_task_manifest, write_task_manifest_in_dir,
 };
 use stats::FirstUses;
 pub use stats::{AgentStats, CompilerStats, HitSourceStats};
@@ -649,9 +649,9 @@ struct TaskActionState {
     /// was inherited locally; it must not make every inherited value look
     /// unpublished.
     remote_predictions: Option<BTreeMap<CacheDigest, ActionPrediction>>,
-    /// The ordered remote snapshot associated with `remote_etag`. A
-    /// read-write publisher merges this back immediately before its PUT so a
-    /// bounded begin-time view cannot retract remote-only history.
+    /// This generation's remote manifest as ordered when this run read it. A
+    /// publisher merges it back so a bounded begin-time view cannot retract
+    /// remote-only history.
     remote_manifest: Option<TaskActionManifest>,
     /// The task identity has a useful local baseline but no known remote copy.
     /// Even an otherwise hit-only run must publish an inherited or missing
@@ -660,7 +660,6 @@ struct TaskActionState {
     /// Each adapter and prefetch group whose wave has started. `None` is the
     /// predictions an adapter recorded without a group.
     prefetched_groups: BTreeSet<(String, Option<String>)>,
-    remote_etag: Option<String>,
 }
 
 /// Match an invocation and, on the first match in its prefetch group, select
@@ -778,9 +777,16 @@ fn should_refresh_task_prediction_order(
     predictions: &BTreeMap<CacheDigest, ActionPrediction>,
     has_recorded: bool,
 ) -> bool {
-    has_recorded
-        && (predictions.len() >= MAX_TASK_ACTION_PREDICTIONS - TASK_ACTION_LRU_REFRESH_MARGIN
-            || near_task_manifest_byte_budget(predictions.values()))
+    has_recorded && near_task_prediction_bounds(predictions.values())
+}
+
+/// Whether a manifest holding `predictions` is close enough to either bound
+/// that the next run to record something will retire part of it.
+fn near_task_prediction_bounds<'a>(
+    predictions: impl ExactSizeIterator<Item = &'a ActionPrediction> + Clone,
+) -> bool {
+    predictions.len() >= MAX_TASK_ACTION_PREDICTIONS - TASK_ACTION_LRU_REFRESH_MARGIN
+        || near_task_manifest_byte_budget(predictions)
 }
 
 /// Choose the last remotely observed value for every prediction this run
@@ -1462,23 +1468,22 @@ impl CacheAgent {
                     .unwrap_or_default(),
             );
         }
-        let (remote_manifest, mut remote_etag, mut remote_predictions, remote_missing) =
+        let (remote_manifest, mut remote_predictions, remote_missing) =
             if self.remote.is_some() && self.remote_mode.reads() {
                 match self.get_remote_task_manifests(task).await {
                     // Predictions read from an older generation are as
                     // published as this generation's: they were recorded in
                     // the same namespace after their results were uploaded.
-                    // Only this generation's tag conditions the publication,
-                    // and without one this generation is still to be written.
+                    // Without a manifest of its own, this generation is still
+                    // to be written.
                     Ok((current, combined)) => {
-                        let etag = current.map(|(_, etag)| etag);
-                        let missing = etag.is_none();
+                        let missing = current.is_none();
                         let predictions = combined
                             .iter()
                             .flat_map(|manifest| manifest.predictions.iter())
                             .map(|prediction| (prediction.invocation.clone(), prediction.clone()))
                             .collect();
-                        (combined, etag, Some(predictions), missing)
+                        (combined, Some(predictions), missing)
                     }
                     Err(error) => {
                         if strict {
@@ -1489,11 +1494,11 @@ impl CacheAgent {
                         if self.note_remote_failure(&error) {
                             warn!("remote task action manifest lookup failed for {task}: {error}");
                         }
-                        (None, None, None, false)
+                        (None, None, false)
                     }
                 }
             } else {
-                (None, None, None, false)
+                (None, None, false)
             };
         let remote_publication_base = remote_manifest.clone();
         // Without a remote there is nothing to reconcile: the manifest just
@@ -1521,7 +1526,6 @@ impl CacheAgent {
                         Ok(manifest) => Some(manifest),
                         Err(error) => {
                             warn!("remote task action manifest merge failed for {task}: {error}");
-                            remote_etag = None;
                             Some(local)
                         }
                     }
@@ -1538,17 +1542,15 @@ impl CacheAgent {
         } else {
             early_manifest
         };
-        let (manifest, remote_etag, inherited) = match manifest {
-            Some(manifest) => (Some(manifest), remote_etag, false),
-            // Inherited from another identity, so the remote's copy of that
-            // one is no precondition for publishing under this one.
+        let (manifest, inherited) = match manifest {
+            Some(manifest) => (Some(manifest), false),
             None => {
                 let (manifest, inherited_provenance, inherited) =
                     self.inherit_task_manifest(task, strict).await?;
                 if inherited {
                     remote_predictions = inherited_provenance;
                 }
-                (manifest, None, inherited)
+                (manifest, inherited)
             }
         };
         let mut state = if let Some(manifest) = manifest {
@@ -1571,7 +1573,6 @@ impl CacheAgent {
                     && self.remote_mode.writes()
                     && (remote_missing || inherited || write_only_baseline),
                 prefetched_groups: BTreeSet::new(),
-                remote_etag,
             }
         } else {
             TaskActionState {
@@ -1579,7 +1580,6 @@ impl CacheAgent {
                 baseline_loaded: true,
                 remote_predictions,
                 remote_manifest: remote_publication_base,
-                remote_etag,
                 ..TaskActionState::default()
             }
         };
@@ -1872,9 +1872,8 @@ impl CacheAgent {
         validate_task_identity(&task)?;
         let write_only = self.remote_mode.writes() && !self.remote_mode.reads();
         // Write-only mode does not use remote predictions for cache hits, but
-        // it still needs the current manifest as a publication precondition
-        // and provenance baseline. The conditional update path may read the
-        // same metadata after a conflict, so doing it up front does not weaken
+        // it still needs the current manifest as a publication base and
+        // provenance baseline. Publication reads the same metadata again, so doing it up front does not weaken
         // the mode's promise not to satisfy build lookups from the remote.
         //
         // Older generations count as remote knowledge too. A value a released
@@ -1914,12 +1913,10 @@ impl CacheAgent {
                     // not: publish those as fallbacks without letting a stale
                     // local value overwrite a value the remote already knows.
                     state.remote_publication_needed = has_missing_fallback;
-                    // The publication base and its precondition are this
-                    // generation's alone: merging into the combined view would
+                    // The publication base is this generation's alone: merging into the combined view would
                     // copy older generations' entries into this one.
                     match current {
-                        Some((manifest, etag)) => {
-                            state.remote_etag = Some(etag);
+                        Some((manifest, _)) => {
                             state.remote_manifest = Some(manifest.clone());
                             Some(manifest)
                         }
@@ -2087,7 +2084,7 @@ impl CacheAgent {
                 manifest = merge_task_manifests(&task, remote, manifest, &required, &fallbacks)?;
             }
             match self
-                .put_remote_task_manifest(&task, manifest, state.remote_etag, &required, &fallbacks)
+                .put_remote_task_manifest(&task, manifest, &required, &fallbacks)
                 .await
             {
                 Ok(remote_manifest) => {
@@ -2327,7 +2324,6 @@ impl CacheAgent {
         &self,
         task: &str,
         mut manifest: TaskActionManifest,
-        mut expected_etag: Option<String>,
         required: &BTreeSet<CacheDigest>,
         fallbacks: &BTreeSet<CacheDigest>,
     ) -> Result<TaskActionManifest> {
@@ -2336,12 +2332,13 @@ impl CacheAgent {
         };
         let addressed = generation_task_identity(task, self.remote_manifest_generation)?;
         let (_, selector) = Self::task_manifest_selector(&addressed)?;
-        // Without a condition a write replaces whatever is there, so the merge
-        // has to happen against the newest manifest, read immediately before
-        // the write, not the one this build started from. That leaves a race
-        // of one round trip instead of a whole build.
+        // The merge has to happen against the newest manifest, read immediately
+        // before the write, not the one this build started from: concurrent
+        // builds of one task would otherwise refuse each other's writes, or
+        // without a condition replace them. That leaves a race of one round
+        // trip instead of a whole build.
         let mut conditional = remote.manifest_writes_are_conditional();
-        for _ in 0..4 {
+        for attempt in 0..4 {
             if !conditional {
                 // Each attempt, retries included, merges into the manifest as
                 // it is at that moment.
@@ -2371,6 +2368,37 @@ impl CacheAgent {
                     .await?;
                 return Ok(current.into_inner().unwrap());
             }
+            let newest = match self.get_remote_task_manifest(task).await {
+                Ok(newest) => newest,
+                // A write that may only create the manifest can replace
+                // nothing unseen; a refusal reads it again.
+                Err(error) if attempt == 0 => {
+                    debug!("remote task action manifest for {task} was not read: {error}");
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            let expected_etag = match newest {
+                Some((remote_manifest, etag)) => {
+                    manifest = merge_task_manifests(
+                        task,
+                        remote_manifest.clone(),
+                        manifest,
+                        required,
+                        fallbacks,
+                    )?;
+                    // Another build of this task may have published everything
+                    // this one has. Order only matters near the bounds, where
+                    // the next write retires the oldest entries.
+                    if !adds_task_predictions(&remote_manifest, &manifest)
+                        && !near_task_prediction_bounds(manifest.predictions.iter())
+                    {
+                        return Ok(manifest);
+                    }
+                    Some(etag)
+                }
+                None => None,
+            };
             let bytes = Self::remote_task_manifest_bytes(&manifest, &addressed)?;
             let outcome = {
                 let _permit = self.remote_transfers.acquire().await?;
@@ -2380,16 +2408,7 @@ impl CacheAgent {
             };
             match outcome {
                 ManifestPutOutcome::Stored => return Ok(manifest),
-                ManifestPutOutcome::PreconditionFailed => {
-                    let Some((remote_manifest, etag)) = self.get_remote_task_manifest(task).await?
-                    else {
-                        expected_etag = None;
-                        continue;
-                    };
-                    manifest =
-                        merge_task_manifests(task, remote_manifest, manifest, required, fallbacks)?;
-                    expected_etag = Some(etag);
-                }
+                ManifestPutOutcome::PreconditionFailed => {}
                 ManifestPutOutcome::ConditionsUnsupported => conditional = false,
             }
         }
