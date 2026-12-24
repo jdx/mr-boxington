@@ -41,6 +41,8 @@ pub(crate) fn spawn(command: &mut Command, stderr: Option<File>) -> std::io::Res
 /// environment and directory are read back from `command`.
 #[cfg(windows)]
 pub(crate) fn spawn(command: &mut Command, stderr: Option<File>) -> std::io::Result<()> {
+    use crate::build_script::without_verbatim_prefix;
+    use std::ffi::OsStr;
     use std::io::Error;
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
     use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
@@ -53,17 +55,23 @@ pub(crate) fn spawn(command: &mut Command, stderr: Option<File>) -> std::io::Res
     let program = windows::wide(command.get_program())?;
     let mut command_line = windows::command_line(command)?;
     let environment = windows::environment(command)?;
+    // As `Command` does: a current directory does not support verbatim paths.
     let directory = command
         .get_current_dir()
-        .map(|directory| windows::wide(directory.as_os_str()))
+        .map(|directory| {
+            let plain = directory.to_str().and_then(without_verbatim_prefix);
+            windows::wide(plain.as_deref().map_or(directory.as_os_str(), OsStr::new))
+        })
         .transpose()?;
 
+    // A bare `NUL` may name a file on the share this process works in.
+    const NULL_DEVICE: &str = r"\\.\NUL";
     // Three files, because a handle may be listed only once.
-    let stdin = File::open("NUL")?;
-    let stdout = File::options().write(true).open("NUL")?;
+    let stdin = File::open(NULL_DEVICE)?;
+    let stdout = File::options().write(true).open(NULL_DEVICE)?;
     let stderr = match stderr {
         Some(stderr) => stderr,
-        None => File::options().write(true).open("NUL")?,
+        None => File::options().write(true).open(NULL_DEVICE)?,
     };
     let handles: [HANDLE; 3] = [
         stdin.as_raw_handle(),

@@ -41,7 +41,8 @@ fn starting_subprocess() {
     let log = std::fs::File::create(directory.join("log")).unwrap();
     let mut command = test_process("detached_subprocess");
     command
-        .current_dir(&directory)
+        // A verbatim path on Windows.
+        .current_dir(directory.canonicalize().unwrap())
         .env(ADDED, "a value")
         // Windows names are the same in any case.
         .env_remove(if cfg!(windows) {
@@ -60,8 +61,13 @@ fn detached_subprocess() {
     };
     assert_eq!(added, "a value");
     assert_eq!(std::env::var_os(REMOVED), None);
+    let current = std::env::current_dir().unwrap();
+    assert!(
+        !current.to_string_lossy().starts_with(r"\\?\"),
+        "{current:?}"
+    );
     assert_eq!(
-        std::env::current_dir().unwrap().canonicalize().unwrap(),
+        current.canonicalize().unwrap(),
         directory.canonicalize().unwrap()
     );
     eprintln!("detached process started");
