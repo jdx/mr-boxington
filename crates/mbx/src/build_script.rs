@@ -2302,7 +2302,7 @@ const EMBEDDABLE_ROOTS: [&str; 5] = [
 /// A Windows verbatim path as most programs write it: `\\?\C:\work` as
 /// `C:\work`, and `\\?\UNC\server\share` as `\\server\share`. `canonicalize`
 /// returns the verbatim form there, which a script may well strip.
-fn without_verbatim_prefix(path: &str) -> Option<String> {
+pub(crate) fn without_verbatim_prefix(path: &str) -> Option<String> {
     let rest = path.strip_prefix(r"\\?\")?;
     if let Some(share) = rest.strip_prefix(r"UNC\") {
         return Some(format!(r"\\{share}"));
