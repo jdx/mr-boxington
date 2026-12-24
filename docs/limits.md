@@ -729,7 +729,8 @@ generated files as `${out_dir}/generated.rs`:
   `naked_asm!`) in the files the program is compiled from. An `asm!` does not
   count when its templates are plain string literals that hold no `.`, so no
   directive, with no escapes other than `\n`, `\t`, `\"` and `\\`, and it has no
-  `sym` operand, in a file of 1 MiB or less:
+  `sym` operand, in a file of 1 MiB or less. A path to it, in the call or in
+  its `use`, has to start with `core::arch` or `std::arch`:
 
   ```rust
   std::arch::asm!("call {0}", in(reg) address, options(noreturn));
@@ -738,6 +739,8 @@ generated files as `${out_dir}/generated.rs`:
   the environment, for the name of the build script's directory under `target`,
   as in `cargo:rustc-env=BLOB=<OUT_DIR>/blob`. Finding either is enough, even
   where no file is included.
+  An assembler macro that a dependency defines with `global_asm!`, and that the
+  program then calls by name in its own `asm!`, is not seen.
 - **Optimized and LTO builds** for which mbx [adds no incremental
   state](/incremental#learned-incremental-reuse).
 

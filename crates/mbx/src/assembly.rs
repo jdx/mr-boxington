@@ -12,8 +12,30 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 /// size in memory.
 pub(crate) const SOURCE_LIMIT: u64 = 1024 * 1024;
 
+/// How source code usually asks for inline assembly. The macros can be renamed,
+/// but only by a `use` that names them.
+pub(crate) const SPELLINGS: [&str; 5] = ["global_asm", "naked_asm", "asm!", "arch::asm", "asm as"];
+
+/// Whether `source` may ask for inline assembly: by one of [`SPELLINGS`], or by
+/// an `asm` with space or a comment after it, as a rename split over lines has.
+pub(crate) fn may_assemble(source: &[u8]) -> bool {
+    SPELLINGS
+        .iter()
+        .any(|text| memchr::memmem::find(source, text.as_bytes()).is_some())
+        || memchr::memmem::find_iter(source, b"asm").any(|at| {
+            let starts_a_name = at == 0 || {
+                let before = source[at - 1];
+                !(before.is_ascii_alphanumeric() || before == b'_')
+            };
+            let after = source.get(at + 3);
+            starts_a_name && after.is_some_and(|next| next.is_ascii_whitespace() || *next == b'/')
+        })
+}
+
 /// Whether every use of inline assembly in `source` is an `asm!` whose
 /// templates are string literals that hold no directive, or an import of it.
+/// Either has to name `core::arch` or `std::arch` if it names a path, since
+/// another crate's `asm!` can expand to anything.
 ///
 /// An `asm` in any other place counts, since a `macro_rules!` can be handed the
 /// name and call it. So does a source that cannot be split into tokens, or is
@@ -51,6 +73,10 @@ pub(crate) fn reads_no_file(source: &[u8]) -> bool {
                     }
                 }
                 "asm" => {
+                    let before = &tokens[..at - 1];
+                    if is_path_end(before) && !is_builtin_path(before) {
+                        return false;
+                    }
                     let (Some(bang), Some(TokenTree::Group(arguments))) =
                         (tokens.get(at), tokens.get(at + 1))
                     else {
@@ -77,6 +103,7 @@ fn import(tokens: &[TokenTree]) -> Option<(usize, bool)> {
     let length = tokens.iter().position(|token| is_punct(token, ';'))?;
     let mut pending = vec![tokens[..length].to_vec()];
     let mut plain = true;
+    let builtin = is_builtin_import(&tokens[..length]);
     while let Some(tree) = pending.pop() {
         let mut previous = String::new();
         for token in tree {
@@ -85,7 +112,8 @@ fn import(tokens: &[TokenTree]) -> Option<(usize, bool)> {
                     let ident = name(&ident);
                     let assembles = matches!(ident.as_str(), "global_asm" | "naked_asm");
                     let renames = previous == "asm" && ident == "as";
-                    plain &= !(assembles || renames);
+                    let foreign = ident == "asm" && !builtin;
+                    plain &= !(assembles || renames || foreign);
                     previous = ident;
                 }
                 TokenTree::Punct(punct) if matches!(punct.as_char(), ':' | '*' | ',') => {
@@ -100,6 +128,36 @@ fn import(tokens: &[TokenTree]) -> Option<(usize, bool)> {
         }
     }
     Some((length + 1, plain))
+}
+
+/// Whether `tokens` end with the `::` of a path.
+fn is_path_end(tokens: &[TokenTree]) -> bool {
+    matches!(tokens, [.., first, second] if is_punct(first, ':') && is_punct(second, ':'))
+}
+
+/// Whether `tokens` end with `core::arch::` or `std::arch::`.
+fn is_builtin_path(tokens: &[TokenTree]) -> bool {
+    let Some(start) = tokens.len().checked_sub(6) else {
+        return false;
+    };
+    is_builtin_import(&tokens[start..])
+}
+
+/// Whether `tokens` begin with `core::arch::` or `std::arch::`, after an
+/// optional `::`.
+fn is_builtin_import(tokens: &[TokenTree]) -> bool {
+    let tokens = match tokens {
+        [first, second, rest @ ..] if is_punct(first, ':') && is_punct(second, ':') => rest,
+        _ => tokens,
+    };
+    let [TokenTree::Ident(root), _, _, TokenTree::Ident(module), ..] = tokens else {
+        return false;
+    };
+    matches!(name(root).as_str(), "core" | "std")
+        && name(module) == "arch"
+        && is_path_end(&tokens[..3])
+        && tokens.len() >= 6
+        && is_path_end(&tokens[..6])
 }
 
 /// Whether an `asm!` with `arguments` assembles only text that is written in
@@ -183,12 +241,26 @@ fn is_punct(token: &TokenTree, character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::reads_no_file;
+    use super::{may_assemble, reads_no_file};
+
+    #[test]
+    fn a_rename_split_over_lines_may_assemble() {
+        for source in [
+            "use core::arch::{asm\nas assemble};",
+            "use core::arch::asm /* */ as assemble;",
+            "asm !(\"nop\");",
+        ] {
+            assert!(may_assemble(source.as_bytes()), "{source}");
+        }
+        assert!(!may_assemble(b"// built for wasm\nfn wasm () {}"));
+    }
 
     #[test]
     fn assembly_written_out_without_a_directive_reads_no_file() {
         for source in [
             r#"fn f() { unsafe { std::arch::asm!("call {0}", in(reg) address, options(noreturn)); } }"#,
+            r#"::core::arch::asm!("nop");"#,
+            r#"use ::std::arch::asm; fn f() { unsafe { asm!("nop") } }"#,
             r#"use std::arch::asm; fn f() { unsafe { asm!("nop") } }"#,
             r#"use core::arch::{self, asm}; fn f() { unsafe { asm!("nop", "nop",) } }"#,
             r#"asm!("mov {x}, 1\n\tnop", x = out(reg) value.field);"#,
@@ -213,6 +285,11 @@ mod tests {
             r##"asm!(r".incbin");"##,
             r##"asm!(r"nop");"##,
             r#"asm!("nop", concat!(".inc", "bin"));"#,
+            r#"dep::asm!("nop");"#,
+            r#"::dep::arch::asm!("nop");"#,
+            r#"arch::asm!("nop");"#,
+            r#"use dep::asm; asm!("nop");"#,
+            r#"use dep::{asm}; asm!("nop");"#,
             r#"asm!(blob!());"#,
             r#"asm!("nop", blob!());"#,
             r#"asm!(options!());"#,

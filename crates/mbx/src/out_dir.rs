@@ -127,10 +127,6 @@ pub(crate) fn stabilize_for(source: &Path) -> Option<PathBuf> {
     }
 }
 
-/// How source code asks for inline assembly. The macros can be renamed, but
-/// only by a `use` that names them.
-const ASSEMBLY: [&str; 5] = ["global_asm", "naked_asm", "asm!", "arch::asm", "asm as"];
-
 /// What a source file holds when the crate might assemble a file by a path that
 /// stays the same when the file changes.
 ///
@@ -212,7 +208,7 @@ impl UntrackedAssembly {
                 // What the scan cannot read, or gives up on, is not clean.
                 any_rust_source(sources, true, |contents| {
                     holds_any(contents, self.unit.iter())
-                        || (holds_any(contents, ASSEMBLY.iter())
+                        || (crate::assembly::may_assemble(contents)
                             && !crate::assembly::reads_no_file(contents))
                 })
             })
@@ -232,14 +228,23 @@ impl UntrackedAssembly {
     /// Whether `file` names the build-script unit, or holds assembly that may
     /// read a file.
     fn file_counts(&self, file: &Path) -> bool {
-        let assembly = ASSEMBLY.map(str::to_owned);
-        crate::target_seed::source_may_hold(file, &self.unit)
-            || (crate::target_seed::source_may_hold(file, &assembly)
-                // One too large to look through is not read at all.
-                && (std::fs::metadata(file)
-                    .map_or(true, |metadata| metadata.len() > crate::assembly::SOURCE_LIMIT)
-                    || std::fs::read(file)
-                        .map_or(true, |contents| !crate::assembly::reads_no_file(&contents))))
+        use crate::target_seed::source_may_hold;
+        if source_may_hold(file, &self.unit) {
+            return true;
+        }
+        if !source_may_hold(file, &["asm".to_owned()]) {
+            return false;
+        }
+        // One too large to look through is not read at all.
+        if std::fs::metadata(file).map_or(true, |metadata| {
+            metadata.len() > crate::assembly::SOURCE_LIMIT
+        }) {
+            let spellings = crate::assembly::SPELLINGS.map(str::to_owned);
+            return source_may_hold(file, &spellings);
+        }
+        std::fs::read(file).map_or(true, |contents| {
+            crate::assembly::may_assemble(&contents) && !crate::assembly::reads_no_file(&contents)
+        })
     }
 }
 
