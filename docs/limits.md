@@ -718,11 +718,15 @@ generated files as `${out_dir}/generated.rs`:
 
 - **Libraries.** Their metadata names the generated files, so with the digest in
   those names every dependent would miss as well.
-- **Programs that reach Cargo's own `OUT_DIR` another way**, through a variable
-  such as `cargo:rustc-env=BLOB=<OUT_DIR>/blob` or a path written into a
-  generated text file. rustc does not track a file that assembly includes with
-  `.incbin`, and could reuse an object made from the old one.
-- **Optimized builds** for which mbx [adds no incremental
+- **Programs that may include a file in assembly.** rustc does not track a file
+  that assembly reads with `.incbin`, and could reuse an object made from the
+  old one. mbx therefore looks for inline assembly (`asm!`, `global_asm!`,
+  `naked_asm!`) in the program's own Rust files and in the generated files.
+  Assembly can also come from a dependency's macro, so mbx looks there, and in
+  the environment, for the name of the build script's directory under `target`,
+  as in `cargo:rustc-env=BLOB=<OUT_DIR>/blob`. Finding either is enough, even
+  where no file is included.
+- **Optimized and LTO builds** for which mbx [adds no incremental
   state](/incremental#learned-incremental-reuse).
 
 ### When sharing is unavailable

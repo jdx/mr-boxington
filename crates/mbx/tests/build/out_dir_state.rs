@@ -109,6 +109,57 @@ fn a_program_reading_out_dir_still_hits_in_another_checkout() {
     }
 }
 
+/// A `harness = false` test is a program too, though Cargo names no crate type
+/// for it.
+#[test]
+fn a_test_without_a_harness_keeps_its_state_too() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let project = project.path();
+    write_versioned_program(project);
+    std::fs::create_dir_all(project.join("tests")).unwrap();
+    std::fs::rename(project.join("src"), project.join("tests/plain")).unwrap();
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/lib.rs"), "").unwrap();
+    let mut manifest = std::fs::read_to_string(project.join("Cargo.toml")).unwrap();
+    manifest.push_str("\n[[test]]\nname = \"plain\"\nharness = false\n");
+    std::fs::write(project.join("Cargo.toml"), manifest).unwrap();
+    for version in ["1", "2"] {
+        std::fs::write(project.join("version.txt"), version).unwrap();
+        let main = project.join("tests/plain/main.rs");
+        let mut text = std::fs::read_to_string(&main).unwrap();
+        text.push_str(&format!("#[used] static EDIT{version}: u32 = {version};\n"));
+        std::fs::write(&main, text).unwrap();
+        cargo_with(
+            project,
+            store.path(),
+            &reports.path().join(format!("{version}.json")),
+            &["test", "--offline", "--test", "plain"],
+            &[],
+        );
+    }
+    assert!(reused_objects(store.path(), "plain") > 0);
+}
+
+/// Where a program finds the file its assembly includes, and who writes the
+/// assembly.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct Embedded {
+    case: &'static str,
+    /// What the build script does with `blob`, the path of the file, and
+    /// `generated`, the source it writes to `OUT_DIR`.
+    script: &'static str,
+    /// The path, as the program spells it.
+    path: &'static str,
+    /// Whether the program calls a dependency's macro instead of holding the
+    /// assembly itself.
+    from_dependency: bool,
+}
+
 /// rustc does not track what `.incbin` reads. However the program names the
 /// file, a new one must reach the binary.
 #[cfg(all(
@@ -117,82 +168,125 @@ fn a_program_reading_out_dir_still_hits_in_another_checkout() {
 ))]
 #[test]
 fn a_file_only_the_assembler_reads_is_never_stale() {
-    for (case, path, directive, generated) in [
-        ("out_dir", r#"concat!(env!("OUT_DIR"), "/blob")"#, "", ""),
-        (
-            "variable",
-            r#"env!("BLOB")"#,
-            r#"println!("cargo:rustc-env=BLOB={}", out.join("blob").display());"#,
-            "",
-        ),
-        (
-            "generated",
-            "blob_path!()",
-            "",
-            r#"format!("macro_rules! blob_path {{ () => {{ {:?} }} }}\n", out.join("blob"))"#,
-        ),
-        // A zero byte does not make a file anything but source to rustc.
-        (
-            "generated beside a zero byte",
-            "blob_path!()",
-            "",
-            r#"format!("pub const ZERO: &[u8] = b\"\0\";\nmacro_rules! blob_path {{ () => {{ {:?} }} }}\n", out.join("blob"))"#,
-        ),
+    let mut stale = Vec::new();
+    for Embedded {
+        case,
+        script,
+        path,
+        from_dependency,
+    } in [
+        Embedded {
+            case: "OUT_DIR",
+            script: "",
+            path: r#"concat!(env!("OUT_DIR"), "/blob")"#,
+            from_dependency: true,
+        },
+        Embedded {
+            case: "a variable",
+            script: r#"println!("cargo:rustc-env=BLOB={blob}");"#,
+            path: r#"env!("BLOB")"#,
+            from_dependency: true,
+        },
+        Embedded {
+            case: "a generated file",
+            script: r#"generated = format!("macro_rules! blob_path {{ () => {{ {blob:?} }} }}\n");"#,
+            path: "blob_path!()",
+            from_dependency: true,
+        },
+        Embedded {
+            // A zero byte does not make a file anything but source to rustc.
+            case: "a generated file with a zero byte",
+            script: r#"generated = format!("pub const ZERO: &[u8] = b\"\0\";\nmacro_rules! blob_path {{ () => {{ {blob:?} }} }}\n");"#,
+            path: "blob_path!()",
+            from_dependency: true,
+        },
+        Embedded {
+            case: "a source file",
+            script: r#"std::fs::write("src/blob_path.rs", format!("macro_rules! blob_path {{ () => {{ {blob:?} }} }}\n")).unwrap();"#,
+            path: "blob_path!()",
+            from_dependency: true,
+        },
+        Embedded {
+            case: "pieces",
+            script: r#"let (start, end) = blob.split_at(blob.len() - "/out/blob".len() - 8);
+                generated = format!("macro_rules! blob_path {{ () => {{ concat!({start:?}, {end:?}) }} }}\n");"#,
+            path: "blob_path!()",
+            from_dependency: false,
+        },
     ] {
         let store = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let reports = tempfile::tempdir().unwrap();
         let project = project.path();
-        std::fs::create_dir_all(project.join("src")).unwrap();
-        std::fs::write(
-            project.join("Cargo.toml"),
-            "[package]\nname = \"embeds\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        )
-        .unwrap();
-        let generated = if generated.is_empty() {
-            "String::new()"
-        } else {
-            generated
+        let write = |name: &str, text: &str| {
+            let path = project.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
         };
-        std::fs::write(
-            project.join("build.rs"),
-            format!(
-                "fn main() {{\n\
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"embeds\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nembed = { path = \"embed\" }\n",
+        );
+        write(
+            "embed/Cargo.toml",
+            "[package]\nname = \"embed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        let embed = r#"macro_rules! embed { ($path:expr) => {
+    core::arch::global_asm!(
+        ".pushsection .rodata", ".globl embedded_blob", "embedded_blob:",
+        concat!(".incbin \"", $path, "\""), ".popsection"
+    );
+} }
+"#;
+        write("embed/src/lib.rs", &format!("#[macro_export]\n{embed}"));
+        write(
+            "build.rs",
+            &format!(
+                "#![allow(unused)]\nfn main() {{\n\
                  println!(\"cargo:rerun-if-changed=blob.txt\");\n\
                  let out = std::path::PathBuf::from(std::env::var(\"OUT_DIR\").unwrap());\n\
                  std::fs::copy(\"blob.txt\", out.join(\"blob\")).unwrap();\n\
-                 std::fs::write(out.join(\"generated.rs\"), {generated}).unwrap();\n\
-                 {directive}\n}}\n"
+                 let blob = out.join(\"blob\").display().to_string();\n\
+                 let mut generated = String::new();\n{script}\n\
+                 std::fs::write(out.join(\"generated.rs\"), generated).unwrap();\n}}\n"
             ),
-        )
-        .unwrap();
-        let edit = |edit: u32, blob: &str| {
-            std::fs::write(project.join("blob.txt"), blob).unwrap();
-            std::fs::write(
-                project.join("src/main.rs"),
-                format!(
+        );
+        write("src/blob_path.rs", "");
+        let (own, call) = if from_dependency {
+            ("", "embed::embed!")
+        } else {
+            (embed, "embed!")
+        };
+        let edit = |edit: usize, blob: &str| {
+            write("blob.txt", blob);
+            write(
+                "src/main.rs",
+                &format!(
                     "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n\
-                     mod embedded {{\n\
-                     core::arch::global_asm!(\".pushsection .rodata\", \".globl embedded_blob\", \
-                     \"embedded_blob:\", concat!(\".incbin \\\"\", {path}, \"\\\"\"), \".popsection\");\n\
+                     #[macro_use] mod blob_path;\n{own}\
+                     mod embedded {{\n{call}({path});\n\
                      extern \"C\" {{ static embedded_blob: u8; }}\n\
                      pub fn value() -> char {{ unsafe {{ embedded_blob as char }} }}\n}}\n\
                      fn main() {{ println!(\"{{}}{edit}\", embedded::value()); }}\n"
                 ),
-            )
-            .unwrap();
+            );
         };
         edit(0, "a");
         generate_lockfile(project);
         for (index, blob) in ["a", "a", "b"].into_iter().enumerate() {
-            edit(index as u32, blob);
+            edit(index, blob);
             build_with(
                 project,
                 store.path(),
                 &reports.path().join(format!("{index}.json")),
                 &[],
             );
-            assert_eq!(run(project, "embeds"), format!("{blob}{index}"), "{case}");
+            let printed = run(project, "embeds");
+            if printed != format!("{blob}{index}") {
+                stale.push((case, printed));
+            }
         }
     }
+    assert!(stale.is_empty(), "the old file was embedded: {stale:?}");
 }

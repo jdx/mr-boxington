@@ -3161,6 +3161,19 @@ fn a_cwd_remapped_compile_is_given_no_argument_naming_its_checkout() {
     }
 }
 
+#[test]
+fn a_program_is_told_from_a_library() {
+    let program = |values: &[&str]| {
+        compiles_a_program(&values.iter().map(OsString::from).collect::<Vec<_>>())
+    };
+    assert!(program(&["--crate-type", "bin"]));
+    assert!(program(&["--test", "src/lib.rs"]));
+    assert!(program(&["--cfg", "test", "tests/plain.rs"]));
+    assert!(!program(&["--crate-type", "lib"]));
+    assert!(!program(&["--crate-type=lib", "--cfg", "test"]));
+    assert!(!program(&["src/lib.rs"]));
+}
+
 /// The flag is the same for every generated tree, and what rustc records
 /// under it translates back to the tree.
 #[test]

@@ -334,9 +334,15 @@ fn compile_cached(
     // Before the key, remapping, or compiler reads OUT_DIR, decide which
     // generated tree this compilation will use.
     let stable_out_dir = crate::out_dir::stabilize_for(initial_invocation.source());
-    let keep_state_across_out_dirs = stable_out_dir
-        .as_deref()
-        .is_some_and(|stable| state_may_outlive_out_dir(rustc, arguments, scanned, stable));
+    // Whether incremental state should survive the build script writing
+    // something else. It decides what the artifact records and so what the key
+    // holds, and depends on nothing but the compilation: a build that keeps no
+    // state has to agree with one that does.
+    let keep_state_across_out_dirs = stable_out_dir.as_deref().is_some_and(|stable| {
+        compiles_a_program(scanned)
+            && mbx_incremental_is_safe(arguments, compiler_builds_sessions_from_scratch(rustc))
+            && !crate::out_dir::may_assemble_untracked_file(initial_invocation.source(), stable)
+    });
     let retry_out_dir = stable_out_dir
         .filter(|_| {
             // Proc macros can be re-exported by an ordinary rlib, as in
@@ -2644,25 +2650,24 @@ fn mbx_incremental_is_safe(arguments: &[OsString], fresh_sessions: bool) -> bool
     mbx_incremental_unsafe_reason(arguments, fresh_sessions).is_none()
 }
 
-/// Whether incremental state of this compilation, which reads the generated
-/// tree `stable`, should survive the build script writing something else.
+/// Whether rustc builds a program or test, which nothing compiles against. A
+/// library's metadata names its generated sources, and with a tree's digest in
+/// those names its dependents would miss whenever any generated file changed.
 ///
-/// This decides what the artifact records and so what the key holds, and
-/// depends on nothing but the compilation: a build that keeps no state has to
-/// agree with one that does.
-///
-/// Only for a program or test, which nothing compiles against. A library's
-/// metadata names its generated sources, and with the tree's digest in those
-/// names its dependents would miss whenever any generated file changed.
-fn state_may_outlive_out_dir(
-    rustc: &OsStr,
-    arguments: &[OsString],
-    expanded: &[OsString],
-    stable: &Path,
-) -> bool {
-    (session::compiles_only_a_binary(expanded) || expanded.iter().any(|arg| arg == "--test"))
-        && mbx_incremental_is_safe(arguments, compiler_builds_sessions_from_scratch(rustc))
-        && !crate::out_dir::original_may_be_named(stable)
+/// For a test or benchmark with `harness = false` Cargo passes `--cfg test` and
+/// no crate type, which rustc takes to mean a program.
+fn compiles_a_program(arguments: &[OsString]) -> bool {
+    let names_crate_type = arguments.iter().any(|argument| {
+        argument
+            .to_str()
+            .is_some_and(|argument| argument.starts_with("--crate-type"))
+    });
+    session::compiles_only_a_binary(arguments)
+        || arguments.iter().any(|argument| argument == "--test")
+        || (!names_crate_type
+            && arguments
+                .windows(2)
+                .any(|pair| pair[0] == "--cfg" && pair[1] == "test"))
 }
 
 /// Whether this compiler builds every incremental session directory from

@@ -1235,52 +1235,69 @@ fn an_orphan_skipped_while_leased_waits_for_the_next_accounted_sweep() {
 }
 
 #[test]
-fn a_unit_named_in_a_variable_or_a_generated_file_is_found() {
+fn a_crate_that_may_assemble_an_untracked_file_is_found() {
     let directory = tempfile::tempdir().unwrap();
-    let tree = directory.path().join("tree");
-    write_tree(
-        &tree,
-        &[
-            ("nested/generated.rs", b"pub const A: u8 = 1;\n"),
-            // An object file whose debug info names where it was compiled.
-            (
-                "native.o",
-                b"\x7fELF\0\xe8\xff/t/build/app-0123456789abcdef/out\0/t/build/app/0123456789abcdef/out\0",
-            ),
-        ],
+    let (tree, sources) = (
+        directory.path().join("tree"),
+        directory.path().join("sources"),
     );
-    let named = |out_dir: &str, value: &str| {
-        names_unit_of(
+    let old = "/work/target/debug/build/app-0123456789abcdef/out";
+    let new = "/work/target/debug/build/app/0123456789abcdef/out";
+    let clean = b"pub const A: u8 = 1; // built for wasm\n";
+    let reset = || {
+        write_tree(
+            &tree,
+            &[
+                ("nested/generated.rs", clean),
+                // An object file whose debug info names where it was compiled.
+                (
+                    "native.o",
+                    format!("\x7fELF\0{old}\0{new}\0")
+                        .bytes()
+                        .chain([0xe8, 0xff])
+                        .collect::<Vec<_>>()
+                        .as_slice(),
+                ),
+            ],
+        );
+        write_tree(&sources, &[("main.rs", clean), ("nested/module.rs", clean)]);
+    };
+    let found = |out_dir: &str, value: &str| {
+        may_assemble(
             Path::new(out_dir),
+            &sources,
             &tree,
             [("BLOB".into(), value.into())].into_iter(),
         )
     };
-    let old = "/work/target/debug/build/app-0123456789abcdef/out";
-    let new = "/work/target/debug/build/app/0123456789abcdef/out";
+    reset();
     for out_dir in [old, new] {
-        assert!(!named(out_dir, "/work/target/debug/build/other/out"));
-        assert!(named(out_dir, &format!("{out_dir}/blob")));
-        assert!(named(out_dir, &format!("/private{out_dir}/blob")));
+        assert!(!found(out_dir, "/work/target/debug/build/other/out"));
+        assert!(found(out_dir, &format!("{out_dir}/blob")));
+        assert!(found(out_dir, &format!("/private{out_dir}/blob")));
     }
-    assert!(named("/", ""), "a unit without a name cannot be ruled out");
+    assert!(found("/", ""), "a unit without a name cannot be ruled out");
 
-    write_tree(
-        &tree,
-        &[(
-            "nested/generated.rs",
-            br#"const BLOB: &str = "C:\\t\\build\\app\\0123456789abcdef\\out\\blob";"#,
-        )],
-    );
-    assert!(named(new, ""));
+    for text in [
+        r#"const BLOB: &str = "C:\\t\\build\\app\\0123456789abcdef\\out\\blob";"#,
+        // rustc accepts a zero byte in a source file.
+        "const ZERO: &[u8] = b\"\0\"; // /t/build/app/0123456789abcdef/out",
+        "core::arch::global_asm!(blob!());",
+        "use core::arch::{global_asm as assemble};",
+        "asm!(\"nop\")",
+    ] {
+        for file in [
+            tree.join("nested/generated.rs"),
+            sources.join("nested/module.rs"),
+        ] {
+            reset();
+            assert!(!found(new, ""));
+            std::fs::write(&file, text).unwrap();
+            assert!(found(new, ""), "{text} in {}", file.display());
+        }
+    }
 
-    // rustc accepts a zero byte in a source file.
-    write_tree(
-        &tree,
-        &[(
-            "nested/generated.rs",
-            b"const ZERO: &[u8] = b\"\0\";\nconst BLOB: &str = \"/t/build/app/0123456789abcdef/out\";",
-        )],
-    );
-    assert!(named(new, ""));
+    reset();
+    std::fs::remove_dir_all(&sources).unwrap();
+    assert!(found(new, ""), "sources that cannot be read are not clean");
 }
