@@ -9859,6 +9859,13 @@ async fn publish_after_another_build(
         predictions: vec![theirs(&ours)],
     })
     .unwrap();
+    // What readers get: this build's prediction, over whatever was there.
+    let expected = canonical_json(&TaskActionManifest {
+        version: TASK_ACTION_MANIFEST_VERSION,
+        task: task.clone(),
+        predictions: vec![ours.clone()],
+    })
+    .unwrap();
     let (_, selector) = CacheAgent::task_manifest_selector(&task).unwrap();
     let missing = server
         .mock("GET", action_manifest_path(&selector).as_str())
@@ -9877,6 +9884,7 @@ async fn publish_after_another_build(
     let written = server
         .mock("PUT", action_manifest_path(&selector).as_str())
         .match_header("if-match", "\"theirs\"")
+        .match_body(expected)
         .with_status(201)
         .expect(writes)
         .create_async()
