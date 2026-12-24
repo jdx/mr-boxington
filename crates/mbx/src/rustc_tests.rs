@@ -398,6 +398,7 @@ fn churn(sources: &str, streak: u32) -> ChurnState {
         sources: CacheDigest::blake3(sources.as_bytes()).key(),
         streak,
         dep_info: None,
+        restored: None,
     }
 }
 
@@ -412,7 +413,7 @@ fn rewriting_a_churn_record_keeps_the_dep_info_it_carries() {
     state.dep_info = Some("out/p: src/main.rs\n".to_owned());
     std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
 
-    write_churn_state(&path, &CacheDigest::blake3(b"after"), 1, None).unwrap();
+    write_churn_state(&path, &CacheDigest::blake3(b"after"), 1, None, None).unwrap();
 
     let rewritten = read_churn_state(&path).unwrap();
     assert_eq!(rewritten.dep_info.as_deref(), Some("out/p: src/main.rs\n"));
@@ -555,7 +556,7 @@ fn an_unreadable_record_is_no_record() {
     let path = directory.path().join("state.json");
     let sources = CacheDigest::blake3(b"sources");
 
-    write_churn_state(&path, &sources, 2, None).unwrap();
+    write_churn_state(&path, &sources, 2, None, None).unwrap();
     assert_eq!(read_churn_state(&path).unwrap().streak, 2);
 
     std::fs::write(&path, br#"{"version":99,"sources":"x","streak":3}"#).unwrap();

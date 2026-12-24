@@ -719,6 +719,28 @@ fn unpack_within(fixture: &Fixture, limits: Limits) -> Result<Unpacked> {
     )
 }
 
+/// State a build would refuse to unpack is not packed, so nothing pays to
+/// store or fetch it.
+#[test]
+fn packing_leaves_out_state_past_the_unpacking_limits() {
+    let fixture = fixture();
+    // 5 bytes of graph and 6 of object, in two files beside the lock.
+    finished_unit(&fixture.units, UNIT_A, SESSION, b"graph");
+    let pack = |bytes, entries| {
+        let limits = Limits {
+            bytes,
+            entries,
+            ..UNPACK_LIMITS
+        };
+        let mut file = tempfile::tempfile().unwrap();
+        let unit = fixture.unit(UNIT_A);
+        pack_unit_within(&unit, &fixture.workspace, false, &mut file, limits).unwrap()
+    };
+    assert_eq!(pack(11, 3), Some(11));
+    assert_eq!(pack(10, 3), None);
+    assert_eq!(pack(11, 2), None);
+}
+
 #[test]
 fn unpacking_stops_at_its_byte_and_entry_limits() {
     // The good entries are a lock, a directory and 5 bytes of graph.

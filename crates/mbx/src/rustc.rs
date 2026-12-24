@@ -118,7 +118,7 @@ impl LearnedPlan {
             return false;
         };
         let included = dep_info.is_some();
-        if let Err(error) = write_churn_state(path, sources, self.streak, dep_info) {
+        if let Err(error) = write_churn_state(path, sources, self.streak, dep_info, None) {
             session::report_shim_warning(&format!(
                 "churn was not recorded for this crate: {error:#}"
             ));
@@ -154,6 +154,11 @@ struct ChurnState {
     /// unit's output directory before recompiling it; see [`save_dep_info`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dep_info: Option<String>,
+    /// The result this checkout last restored for the unit, when its state may
+    /// be fetched for the unit's next edit; see [`restored_action`]. A unit
+    /// that has compiled here since has state of its own and needs none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restored: Option<CacheDigest>,
 }
 
 /// An output this checkout last compiled with private incremental state.
@@ -486,11 +491,15 @@ fn compile_cached(
     // any miss, under a key of its own and with its state attached, so its
     // outputs are not private and its dependents may hit too.
     let carry_state = lookup_first == LookupFirst::EagerPublish;
-    // A baseline is stored the same way, without its state.
+    // A baseline is stored the same way, without its state unless
+    // `carry_baseline` below.
     let publish_eager = carry_state || lookup_first == LookupFirst::Baseline;
     // With `shared_incremental_any_path`, a unit that carries state compiles
-    // with its working directory remapped, so the state fits any checkout.
-    let cwd_remap = (carry_state
+    // with its working directory remapped, so the state fits any checkout. In
+    // a learned build that is every workspace unit, edited or not and private
+    // or not: rustc uses state only under the flags it was compiled with, and
+    // an edit starts from the state its unedited result carried.
+    let cwd_remap = ((carry_state || (baseline_enabled && source_is_in_workspace(&compilation)))
         && wrapper_argument.is_none()
         && session::shared_incremental_any_path_requested())
     .then(|| cwd_remap_for(rustc, &arguments, invocation.crate_name()))
@@ -510,6 +519,11 @@ fn compile_cached(
             incremental::STATE_GENERATION.into()
         });
     }
+    // Such a learned build attaches a baseline's state to its result, and
+    // starts an edit from the state of the result this checkout restored.
+    // State that fits only this checkout is no use to another, so without the
+    // remap a baseline is stored without it.
+    let carry_baseline = cwd_remap.is_some() && !carry_state;
     // Whether the state this compilation leaves was compiled remapped. Unlike
     // the key, it follows what the compiler was actually given.
     let mut cwd_remapped = cwd_remap.is_some();
@@ -556,6 +570,7 @@ fn compile_cached(
                         &compilation,
                         &discovered,
                         Some(&outputs.dep_info),
+                        Some(&action),
                     );
                 }
                 if verify {
@@ -823,15 +838,26 @@ fn compile_cached(
         let _ = session::request_agent(&requests);
     }
     // Shared incremental state: a unit with no state of its own starts from
-    // the state its previous result carried, when that fits this checkout.
+    // the state its previous result carried, when that fits this checkout. A
+    // learned build takes it from the result this checkout restored and from
+    // no other: the store's previous result may be another checkout's edit,
+    // which carries none, or a commit too far away for its state to help.
     let mut fetched_state = None;
     let mut state_record_only = false;
-    if carry_state
+    if (carry_state || carry_baseline)
         && learned.engaged()
         && let Some(unit) = learned.directory.clone()
         && !incremental::holds_finished_session(&unit)
     {
-        match fetch_shared_state(&compilation, &unit, cwd_remapped) {
+        let source = if carry_state {
+            previous_action(&compilation)
+        } else {
+            Ok(restored_action(&compilation))
+        };
+        match source.and_then(|action| match action {
+            Some(action) => fetch_shared_state(&compilation, action, &unit, cwd_remapped),
+            None => Ok(PreviousState::Absent),
+        }) {
             Ok(PreviousState::Absent) => {}
             Ok(PreviousState::Restored(metrics)) => {
                 // The event row says where this compilation's state came
@@ -1519,7 +1545,8 @@ fn compile_cached(
                                 .directory
                                 .as_deref()
                                 .filter(|_| {
-                                    carry_state && session::incremental_state_packing_requested()
+                                    (carry_state || (carry_baseline && cwd_remapped))
+                                        && session::incremental_state_packing_requested()
                                 })
                                 .map(|directory| StateToAttach::Unit {
                                     directory,
@@ -2491,7 +2518,8 @@ enum LookupFirst {
     EagerPublish,
     /// A workspace unit's baseline in a learned build: looked up under the
     /// same key, compiled with private state on a miss and stored under that
-    /// key. Its state stays in this checkout; none is fetched or attached.
+    /// key. Its state stays in this checkout, and none is fetched or attached,
+    /// unless `shared_incremental_any_path` makes it fit every checkout.
     Baseline,
 }
 
@@ -3609,14 +3637,16 @@ fn source_is_in_workspace(compilation: &Compilation<'_>) -> bool {
 /// Also a use of the unit's state, if this checkout has any: a hit restores
 /// it from the cache without running rustc, so no new session shows it.
 fn record_learned_baseline(compilation: &Compilation<'_>, discovered: &DiscoveredInputs) {
-    record_learned_baseline_with_dep_info(compilation, discovered, None);
+    record_learned_baseline_with_dep_info(compilation, discovered, None, None);
 }
 
 fn record_learned_baseline_with_dep_info(
     compilation: &Compilation<'_>,
     discovered: &DiscoveredInputs,
     dep_info_path: Option<&Path>,
+    restored: Option<&CacheDigest>,
 ) {
+    let restored = restored.filter(|_| session::shared_incremental_any_path_requested());
     let recorded = (|| {
         let unit = incremental_unit_identity(compilation)?;
         if let Some(directory) = incremental_unit_path(&unit) {
@@ -3631,10 +3661,11 @@ fn record_learned_baseline_with_dep_info(
             && existing.sources == sources.key()
             && existing.streak == 0
             && (dep_info.is_none() || existing.dep_info == dep_info)
+            && (restored.is_none() || existing.restored.as_ref() == restored)
         {
             return Ok(());
         }
-        write_churn_state(&path, &sources, 0, dep_info)
+        write_churn_state(&path, &sources, 0, dep_info, restored.cloned())
     })();
     if let Err(error) = recorded {
         session::report_shim_warning(&format!("initial churn state was not recorded: {error:#}"));
@@ -3836,6 +3867,7 @@ fn write_churn_state(
     sources: &CacheDigest,
     streak: u32,
     dep_info: Option<String>,
+    restored: Option<CacheDigest>,
 ) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -3847,6 +3879,7 @@ fn write_churn_state(
         streak,
         dep_info: dep_info
             .or_else(|| read_churn_state(path).and_then(|previous| previous.dep_info)),
+        restored,
     };
     crate::util::write_advisory(path, &serde_json::to_vec(&state)?)
         .wrap_err("failed to record what this crate last compiled")
@@ -4048,6 +4081,7 @@ fn restore_prediction_payload(
                     compilation,
                     &discovered,
                     restore_outputs.then_some(outputs.dep_info.as_path()),
+                    Some(&action),
                 );
             }
             if restore_outputs {
@@ -7078,36 +7112,47 @@ enum PreviousState {
     OtherRoot,
 }
 
-/// Bring the state the unit's previous result carried into `unit`, which
-/// holds no finished session.
+/// The result the store last recorded for this unit, from any checkout.
+fn previous_action(compilation: &Compilation<'_>) -> Result<Option<CacheDigest>> {
+    let invocation = compilation.invocation_digest()?;
+    let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
+        task: prediction_task(&invocation),
+        invocation: invocation.clone(),
+    }])?;
+    match responses.into_iter().next() {
+        Some(AgentResponse::ActionPrediction {
+            prediction: Some(prediction),
+        }) if prediction.adapter == "rustc" && prediction.invocation == invocation => {
+            Ok(Some(prediction.action))
+        }
+        Some(AgentResponse::ActionPrediction { .. }) => Ok(None),
+        Some(AgentResponse::Error { message }) => bail!(message),
+        _ => bail!("cache agent returned an unexpected action prediction response"),
+    }
+}
+
+/// The result this checkout last restored for this unit, if any.
+fn restored_action(compilation: &Compilation<'_>) -> Option<CacheDigest> {
+    let unit = incremental_unit_identity(compilation).ok()?;
+    read_churn_state(&churn_state_path(&unit)?)?.restored
+}
+
+/// Bring the state the result of `action` carried into `unit`, which holds no
+/// finished session.
 ///
-/// The previous result is the one the invocation's prediction names. It, its
-/// output tree, its state directory and record, and the packed state the
+/// The action is [`previous_action`] or [`restored_action`]. Its result, the
+/// output tree, the state directory and record, and the packed state the
 /// record names are each looked up in the local store and then the remote.
 /// Anything simply not there, evicted or expired included, is
 /// [`PreviousState::Absent`]; an error means something was there and could
 /// not be read or unpacked, or the agent could not be asked.
 fn fetch_shared_state(
     compilation: &Compilation<'_>,
+    action: CacheDigest,
     unit: &Path,
     cwd_remapped: bool,
 ) -> Result<PreviousState> {
-    let invocation = compilation.invocation_digest()?;
-    let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
-        task: prediction_task(&invocation),
-        invocation: invocation.clone(),
-    }])?;
-    let prediction = match responses.into_iter().next() {
-        Some(AgentResponse::ActionPrediction {
-            prediction: Some(prediction),
-        }) if prediction.adapter == "rustc" && prediction.invocation == invocation => prediction,
-        Some(AgentResponse::ActionPrediction { .. }) => return Ok(PreviousState::Absent),
-        Some(AgentResponse::Error { message }) => bail!(message),
-        _ => bail!("cache agent returned an unexpected action prediction response"),
-    };
-    let responses = session::request_agent(&[AgentRequest::FindActionResult {
-        action: prediction.action.clone(),
-    }])?;
+    let responses = session::request_agent(&[AgentRequest::FindActionResult { action }])?;
     let result = match responses.into_iter().next() {
         Some(AgentResponse::ActionResult {
             result: Some(result),

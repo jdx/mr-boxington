@@ -265,8 +265,17 @@ pub(crate) struct RawConfig {
     /// Let a checkout at another path start from carried incremental state.
     ///
     /// rustc normally discards state compiled in another directory. With this
-    /// on, a workspace crate that carries state under `shared_incremental`
-    /// compiles with `-Zremap-cwd-prefix=.`, so its state fits any checkout.
+    /// on, a workspace crate that carries state compiles with
+    /// `-Zremap-cwd-prefix=.`, so its state fits any checkout.
+    ///
+    /// Under `shared_incremental`, which CI turns on, every compile carries
+    /// its state. A local build that leaves `shared_incremental` unset carries
+    /// only the state of crates it compiles unedited: the first edit in another
+    /// checkout starts from the state of the result that checkout restored,
+    /// and edits stay private and store nothing. That needs
+    /// `learned_incremental`, and `eager_incremental` and
+    /// `shared_incremental = false` turn it off.
+    ///
     /// On stable and beta, mbx sets `RUSTC_BOOTSTRAP=1` for those rustc
     /// processes only, with language features still refused. Debug info
     /// records `.` as the working directory, so a debugger started outside the
@@ -276,8 +285,8 @@ pub(crate) struct RawConfig {
     /// relative to the directory rustc runs in. State does not move between
     /// checkouts when the target directory is outside that directory, or, away
     /// from Apple platforms, with `split-debuginfo=unpacked`, unless the output
-    /// path is the same. Needs rustc 1.100 or newer and
-    /// `shared_incremental`; it does nothing for Clippy, for a build that sets
+    /// path is the same. Needs rustc 1.100 or newer; it does nothing for
+    /// Clippy, for a build that sets
     /// `RUSTC_BOOTSTRAP` itself, or, on stable and beta, for one that passes a
     /// `-Z` flag. Results compiled this way have keys of their own. This may
     /// also be set in workspace `.mbx.toml`; the environment variable wins.
