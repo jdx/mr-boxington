@@ -3538,3 +3538,27 @@ fn a_bypass_reads_output_paths_in_every_spelling() {
         ]
     );
 }
+
+#[test]
+fn a_source_list_that_cannot_be_read_is_not_taken_for_clean() {
+    let directory = tempfile::tempdir().unwrap();
+    let dep_info = directory.path().join("widget.d");
+    let any = |succeeded, answer| {
+        compiled_from_any(&dep_info, directory.path(), succeeded, |files| {
+            assert_eq!(files, [directory.path().join("src/main.rs")]);
+            answer
+        })
+    };
+    // rustc failed before it could write any, or should have written one.
+    assert!(!any(false, true));
+    assert!(any(true, false));
+    // Not UTF-8, as a path in it need not be.
+    std::fs::write(&dep_info, b"widget: src/\xff.rs\n").unwrap();
+    assert!(any(false, false));
+    assert!(any(true, false));
+    std::fs::write(&dep_info, "widget: src/main.rs\n").unwrap();
+    for succeeded in [false, true] {
+        assert!(any(succeeded, true));
+        assert!(!any(succeeded, false));
+    }
+}

@@ -1266,20 +1266,46 @@ fn evict_session(
 }
 
 /// Remove every session of `unit` that rustc has finished, waiting for whoever
-/// is using one. Sessions compilers are still writing are left to them.
+/// is using one. A session a compiler is still writing is left to the build
+/// that runs it, which checks what it was made from in turn.
 ///
-/// Fails when one is still there afterwards for a compiler to start from.
+/// Fails when one may still be there for a compiler to start from, which a
+/// directory that cannot be listed counts as.
 pub(crate) fn remove_finished_sessions(unit: &Path) -> Result<()> {
+    let list = |directory: &Path| -> Result<Vec<std::fs::DirEntry>> {
+        match std::fs::read_dir(directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            listing => listing
+                .and_then(Iterator::collect)
+                .wrap_err_with(|| format!("could not list {}", directory.display())),
+        }
+    };
     let mut inodes = Inodes::default();
-    for (directory, lock) in finished_sessions(unit) {
-        let session = Session {
-            directory,
-            lock,
-            files: Vec::new(),
-        };
-        evict_session(&session, &mut inodes, |lock| lock.lock().map(|()| true));
-        if session.directory.exists() {
-            eyre::bail!("{} could not be removed", session.directory.display());
+    for krate in list(unit)? {
+        // The directories of crates are the only ones here.
+        if krate.file_type().is_ok_and(|kind| !kind.is_dir()) {
+            continue;
+        }
+        for entry in list(&krate.path())? {
+            let name = entry.file_name();
+            // A lock file is not named as a session is.
+            let Some(lock) = session_lock_name(&name) else {
+                continue;
+            };
+            if is_unfinished_session(&name) {
+                continue;
+            }
+            let session = Session {
+                directory: entry.path(),
+                lock: krate.path().join(lock),
+                files: Vec::new(),
+            };
+            evict_session(&session, &mut inodes, |lock| lock.lock().map(|()| true));
+            if !std::fs::symlink_metadata(&session.directory)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                eyre::bail!("{} could not be removed", session.directory.display());
+            }
         }
     }
     Ok(())
@@ -2591,6 +2617,27 @@ mod tests {
         // Nothing left, and a unit that never was, are both fine.
         remove_finished_sessions(&unit).unwrap();
         remove_finished_sessions(&checkout.path().join("absent")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_sessions_that_cannot_be_listed_are_not_taken_for_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let checkout = tempfile::tempdir().unwrap();
+        let unit = unit_with_sessions(checkout.path(), "unit", &[("s-1-a-old", 1)]);
+        let krate = unit.join("widget-0abc");
+        let allow = |mode| {
+            std::fs::set_permissions(&krate, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o000);
+        // Root reads it all the same.
+        let hidden = std::fs::read_dir(&krate).is_err();
+        let removed = remove_finished_sessions(&unit);
+        allow(0o755);
+        assert_eq!(removed.is_err(), hidden);
+        assert_eq!(krate.join("s-1-a-old").exists(), hidden);
+        remove_finished_sessions(&unit).unwrap();
+        assert!(!krate.join("s-1-a-old").exists());
     }
 
     fn lock_shared(lock: &Path) -> std::fs::File {

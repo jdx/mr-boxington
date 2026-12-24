@@ -1149,12 +1149,15 @@ fn compile_cached(
     // could hide a change to an assembled file goes before anything uses it or
     // stores it for another runner; the next compilation finds the same files
     // listed and keeps its state only for this tree. A failed compilation is
-    // looked at too, since rustc finishes its state before it links. One that
-    // failed without dep-info did not get that far.
+    // looked at too, since rustc finishes its state before it links.
     if let Some(assembly) = &state_outlives_out_dir
         && let Some(directory) = &learned.directory
-        && compiled_files(&outputs.dep_info, &working_dir)
-            .map_or(output.status.success(), |files| assembly.in_files(&files))
+        && compiled_from_any(
+            &working_dir.join(&outputs.dep_info),
+            &working_dir,
+            output.status.success(),
+            |files| assembly.in_files(files),
+        )
     {
         incremental::remove_finished_sessions(directory)
             .wrap_err("incremental state that may hide a changed file was kept")?;
@@ -2707,6 +2710,25 @@ fn compiled_files(dep_info: &Path, working_dir: &Path) -> Option<Vec<PathBuf>> {
             .map(|file| working_dir.join(file))
             .collect(),
     )
+}
+
+/// Whether `matches` holds for the files a finished compilation read, or may:
+/// a list that cannot be read counts. Without one, a compilation that failed
+/// stopped before it generated any code, since rustc writes the list first.
+fn compiled_from_any(
+    dep_info: &Path,
+    working_dir: &Path,
+    succeeded: bool,
+    matches: impl FnOnce(&[PathBuf]) -> bool,
+) -> bool {
+    match compiled_files(dep_info, working_dir) {
+        Some(files) => matches(&files),
+        None => {
+            succeeded
+                || !std::fs::symlink_metadata(dep_info)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        }
+    }
 }
 
 /// Whether this compiler builds every incremental session directory from
