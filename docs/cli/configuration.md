@@ -473,6 +473,16 @@ GitHub Actions OIDC token audience for authenticating to a cache server.
 
 GitHub Actions only; the job needs `id-token: write`. An `s3://` or `oci://` remote refuses it.
 
+### `remote.s3_anonymous`
+
+- **Type:** `bool`
+- **Default:** `false`
+- **Set with:** `MBX_REMOTE_S3_ANONYMOUS`
+
+Read a public S3 bucket without AWS credentials.
+
+Requests are sent unsigned, and mbx ignores any AWS credentials it could have found. The remote is read-only whatever `remote.mode` and `remote.trust_writes` say; `write-only` disables it.
+
 ### `remote.s3_compression`
 
 - **Type:** `string`

@@ -348,6 +348,7 @@ namespace = "acme/backend"
 mode = "read-write"
 # s3_endpoint = "https://<account>.r2.cloudflarestorage.com"
 # s3_region = "auto"
+# s3_anonymous = true   # read a public bucket without AWS credentials
 
 [http]
 timeout = "30s"

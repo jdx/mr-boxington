@@ -25,7 +25,7 @@ fn config(server: &mockito::ServerGuard) -> S3RemoteCacheConfig {
         conditional_writes: S3ConditionalWrites::Auto,
         compression: S3Compression::None,
         compression_level: DEFAULT_S3_COMPRESSION_LEVEL,
-        credentials: credentials(),
+        credentials: Some(credentials()),
         connect_timeout: Duration::from_secs(1),
         read_timeout: Duration::from_secs(1),
         download_timeout: Duration::from_secs(1),
@@ -841,7 +841,7 @@ async fn temporary_credentials_send_their_session_token() {
         .create_async()
         .await;
     let mut settings = config(&server);
-    settings.credentials.session_token = Some("session-token".into());
+    settings.credentials.as_mut().unwrap().session_token = Some("session-token".into());
 
     S3RemoteCache::new(settings)
         .unwrap()
@@ -914,7 +914,7 @@ fn buckets_are_addressed_by_host_on_aws_and_by_path_elsewhere() {
                 conditional_writes: S3ConditionalWrites::Auto,
                 compression: S3Compression::None,
                 compression_level: DEFAULT_S3_COMPRESSION_LEVEL,
-                credentials: credentials(),
+                credentials: Some(credentials()),
                 connect_timeout: Duration::from_secs(1),
                 read_timeout: Duration::from_secs(1),
                 download_timeout: Duration::from_secs(1),
@@ -1128,7 +1128,7 @@ fn signed_with(access_key_id: &str) -> mockito::Matcher {
 
 /// The instance role credentials the store currently signs with.
 async fn signing_key(store: &S3RemoteCache) -> String {
-    store.credentials.current().await.access_key_id
+    store.credentials.current().await.unwrap().access_key_id
 }
 
 /// Wait for something a background renewal does, which no request waits for.
@@ -1499,7 +1499,7 @@ fn refusing_store(retries: i64) -> S3RemoteCache {
         conditional_writes: S3ConditionalWrites::Auto,
         compression: S3Compression::None,
         compression_level: DEFAULT_S3_COMPRESSION_LEVEL,
-        credentials: credentials(),
+        credentials: Some(credentials()),
         connect_timeout: Duration::from_secs(1),
         read_timeout: Duration::from_secs(1),
         download_timeout: Duration::from_secs(1),
@@ -1523,7 +1523,7 @@ async fn an_endpoint_whose_connections_hang_stops_being_asked() {
         conditional_writes: S3ConditionalWrites::Auto,
         compression: S3Compression::None,
         compression_level: DEFAULT_S3_COMPRESSION_LEVEL,
-        credentials: credentials(),
+        credentials: Some(credentials()),
         connect_timeout: timeout,
         read_timeout: timeout,
         download_timeout: Duration::from_secs(1),
@@ -2733,4 +2733,142 @@ async fn zstd_stream_padded_with_excessive_skippable_frames_is_rejected() {
         "{file_err:#}"
     );
     mock.assert_async().await;
+}
+
+fn anonymous_store(server: &mockito::ServerGuard) -> S3RemoteCache {
+    S3RemoteCache::new(S3RemoteCacheConfig {
+        credentials: None,
+        ..config(server)
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_anonymous_store_reads_with_unsigned_requests() {
+    let mut server = mockito::Server::new_async().await;
+    let contents = b"a cached object file";
+    let digest = CacheDigest::blake3(contents);
+    let request = server
+        .mock("GET", blob_path(&digest).as_str())
+        .match_header("authorization", mockito::Matcher::Missing)
+        .match_header("x-amz-content-sha256", mockito::Matcher::Missing)
+        .match_header("x-amz-date", mockito::Matcher::Missing)
+        .match_header("x-amz-security-token", mockito::Matcher::Missing)
+        .with_body(contents)
+        .expect(1)
+        .create_async()
+        .await;
+    let staging = tempfile::tempdir().unwrap();
+
+    let file = anonymous_store(&server)
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap();
+
+    assert_eq!(fs::read(file.path()).unwrap(), contents);
+    request.assert_async().await;
+}
+
+/// What a public bucket holds is not trusted more for being public.
+#[tokio::test]
+async fn an_anonymous_store_verifies_what_it_reads() {
+    let mut server = mockito::Server::new_async().await;
+    let digest = CacheDigest::blake3(b"what was asked for");
+    server
+        .mock("GET", blob_path(&digest).as_str())
+        .with_body(b"something else!!!!")
+        .create_async()
+        .await;
+    let staging = tempfile::tempdir().unwrap();
+
+    let error = anonymous_store(&server)
+        .get_blob_file(&digest, staging.path())
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("failed digest verification"));
+}
+
+#[tokio::test]
+async fn an_anonymous_store_never_sends_a_write() {
+    let mut server = mockito::Server::new_async().await;
+    // A bucket that would take the write, which is why the client refuses it.
+    let accepted = server
+        .mock("PUT", mockito::Matcher::Any)
+        .with_status(200)
+        .expect(0)
+        .create_async()
+        .await;
+    let store = anonymous_store(&server);
+    let contents = b"a compiled object";
+    let digest = CacheDigest::blake3(contents);
+    let action = CacheDigest::blake3(b"an action");
+
+    let refusals = [
+        store
+            .put_blob(&BlobUpload {
+                digest: digest.clone(),
+                source: BlobSource::Bytes(contents.to_vec()),
+            })
+            .await
+            .unwrap_err(),
+        store
+            .put_action_manifest(&action, b"{}", None)
+            .await
+            .map(drop)
+            .unwrap_err(),
+        store
+            .put_action_manifest_unconditionally(&action, || async { Ok(b"{}".to_vec()) })
+            .await
+            .unwrap_err(),
+    ];
+
+    for refusal in refusals {
+        assert!(format!("{refusal:#}").contains("read-only"), "{refusal:#}");
+    }
+    accepted.assert_async().await;
+}
+
+#[tokio::test]
+async fn an_object_missing_from_a_public_bucket_is_a_miss() {
+    // 404 where everyone may list the bucket, 403 where they may not.
+    for (status, code) in [(404, "NoSuchKey"), (403, "AccessDenied")] {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(status)
+            .with_body(s3_error_body(code))
+            .create_async()
+            .await;
+        let store = anonymous_store(&server);
+        let action = CacheDigest::blake3(b"an action nobody has built");
+
+        assert!(store.get_action_result(&action).await.unwrap().is_none());
+        assert!(store.get_action_manifest(&action).await.unwrap().is_none());
+        store.check_connection().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_store_that_takes_no_unsigned_requests_says_so() {
+    for (status, code) in [(400, "InvalidArgument"), (401, "Unauthorized")] {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(status)
+            .with_body(s3_error_body(code))
+            .create_async()
+            .await;
+        let store = anonymous_store(&server);
+        let action = CacheDigest::blake3(b"an action");
+
+        for error in [
+            store.check_connection().await.unwrap_err(),
+            store.get_action_result(&action).await.unwrap_err(),
+        ] {
+            let error = format!("{error:#}");
+            assert!(error.contains("without credentials"), "{error}");
+            assert!(error.contains(code), "{error}");
+        }
+    }
 }
