@@ -157,6 +157,12 @@ fn is_path_end(tokens: &[TokenTree]) -> bool {
     matches!(tokens, [.., first, second] if is_punct(first, ':') && is_punct(second, ':'))
 }
 
+/// Keywords an expression can follow, so that a `::` after one begins a path
+/// rather than going on with it.
+const BEFORE_EXPRESSION: [&str; 8] = [
+    "break", "else", "if", "in", "match", "return", "while", "yield",
+];
+
 /// Whether the path `tokens` end with is `core::arch::` or `std::arch::` and no
 /// more, after an optional `::`. Those names further along a path, as in
 /// `dep::core::arch::`, are someone else's.
@@ -167,7 +173,11 @@ fn is_builtin_path(tokens: &[TokenTree]) -> bool {
     let (before, path) = tokens.split_at(start);
     let goes_on = match before {
         [.., segment, first, second] if is_punct(first, ':') && is_punct(second, ':') => {
-            matches!(segment, TokenTree::Ident(_)) || is_punct(segment, '>')
+            match segment {
+                // As written, `r#return` is a name; `return` is not.
+                TokenTree::Ident(ident) => !BEFORE_EXPRESSION.contains(&ident.to_string().as_str()),
+                _ => is_punct(segment, '>'),
+            }
         }
         _ => false,
     };
@@ -291,6 +301,7 @@ mod tests {
         for source in [
             r#"fn f() { unsafe { std::arch::asm!("call {0}", in(reg) address, options(noreturn)); } }"#,
             r#"::core::arch::asm!("nop");"#,
+            r#"fn f() { unsafe { return ::core::arch::asm!("nop"); } }"#,
             r#"use ::std::arch::asm; fn f() { unsafe { asm!("nop") } }"#,
             r#"use std::arch::asm; fn f() { unsafe { asm!("nop") } }"#,
             r#"use core::arch::{self, asm}; fn f() { unsafe { asm!("nop", "nop",) } }"#,
@@ -329,6 +340,7 @@ mod tests {
             r#"dep::core::arch::asm!("nop");"#,
             r#"::dep::std::arch::asm!("nop");"#,
             r#"<T>::core::arch::asm!("nop");"#,
+            r#"r#return::core::arch::asm!("nop");"#,
             r#"use dep::core::arch::asm; asm!("nop");"#,
             r#"::dep::arch::asm!("nop");"#,
             r#"arch::asm!("nop");"#,
