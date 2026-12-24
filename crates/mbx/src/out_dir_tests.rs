@@ -1312,7 +1312,7 @@ fn a_crate_that_may_assemble_an_untracked_file_is_found() {
 
     // Assembly that cannot read a file.
     for text in [
-        "asm!(\"nop\")",
+        "use core::arch::asm; fn f() { unsafe { asm!(\"nop\") } }",
         "fn f() { unsafe { std::arch::asm!(\"call {0}\", in(reg) address, options(noreturn)) } }",
     ] {
         for file in [

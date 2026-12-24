@@ -35,7 +35,9 @@ pub(crate) fn may_assemble(source: &[u8]) -> bool {
 /// Whether every use of inline assembly in `source` is an `asm!` whose
 /// templates are string literals that hold no directive, or an import of it.
 /// Either has to name `core::arch` or `std::arch` if it names a path, since
-/// another crate's `asm!` can expand to anything.
+/// another crate's `asm!` can expand to anything. For the same reason a bare
+/// `asm!` counts unless the source imports it by name from there: otherwise a
+/// glob could be what brought it.
 ///
 /// An `asm` in any other place counts, since a `macro_rules!` can be handed the
 /// name and call it. So does a source that cannot be split into tokens, or is
@@ -49,6 +51,7 @@ pub(crate) fn reads_no_file(source: &[u8]) -> bool {
         return false;
     };
     let mut pending = vec![tokens];
+    let (mut bare, mut imported) = (false, false);
     while let Some(tokens) = pending.pop() {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
         let mut at = 0;
@@ -65,16 +68,19 @@ pub(crate) fn reads_no_file(source: &[u8]) -> bool {
             match ident.as_str() {
                 "global_asm" | "naked_asm" => return false,
                 "use" => {
-                    if let Some((length, plain)) = import(&tokens[at..]) {
-                        if !plain {
+                    if let Some(import) = import(&tokens[at..]) {
+                        if !import.plain {
                             return false;
                         }
-                        at += length;
+                        imported |= import.asm;
+                        at += import.length;
                     }
                 }
                 "asm" => {
                     let before = &tokens[..at - 1];
-                    if is_path_end(before) && !is_builtin_path(before) {
+                    if !is_path_end(before) {
+                        bare = true;
+                    } else if !is_builtin_path(before) {
                         return false;
                     }
                     let (Some(bang), Some(TokenTree::Group(arguments))) =
@@ -93,16 +99,27 @@ pub(crate) fn reads_no_file(source: &[u8]) -> bool {
             }
         }
     }
-    true
+    imported || !bare
 }
 
-/// The `use` declaration `tokens` go on with, as how many of them it takes and
-/// whether it leaves every assembly macro under its own name. `None` when they
-/// are not a use tree, as after the `use` of a precise capture.
-fn import(tokens: &[TokenTree]) -> Option<(usize, bool)> {
+/// A `use` declaration.
+struct Import {
+    /// How many tokens it takes after the `use`.
+    length: usize,
+    /// Whether it leaves every assembly macro under its own name, and takes
+    /// `asm` from nowhere else than `core::arch` or `std::arch`.
+    plain: bool,
+    /// Whether it names `asm`.
+    asm: bool,
+}
+
+/// The `use` declaration `tokens` go on with. `None` when they are not a use
+/// tree, as after the `use` of a precise capture.
+fn import(tokens: &[TokenTree]) -> Option<Import> {
     let length = tokens.iter().position(|token| is_punct(token, ';'))?;
     let mut pending = vec![tokens[..length].to_vec()];
     let mut plain = true;
+    let mut asm = false;
     let builtin = is_builtin_import(&tokens[..length]);
     while let Some(tree) = pending.pop() {
         let mut previous = String::new();
@@ -114,6 +131,7 @@ fn import(tokens: &[TokenTree]) -> Option<(usize, bool)> {
                     let renames = previous == "asm" && ident == "as";
                     let foreign = ident == "asm" && !builtin;
                     plain &= !(assembles || renames || foreign);
+                    asm |= ident == "asm";
                     previous = ident;
                 }
                 TokenTree::Punct(punct) if matches!(punct.as_char(), ':' | '*' | ',') => {
@@ -127,7 +145,11 @@ fn import(tokens: &[TokenTree]) -> Option<(usize, bool)> {
             }
         }
     }
-    Some((length + 1, plain))
+    Some(Import {
+        length: length + 1,
+        plain,
+        asm,
+    })
 }
 
 /// Whether `tokens` end with the `::` of a path.
@@ -278,8 +300,17 @@ mod tests {
             r#"fn f() -> impl Sized + use<> { asm!("nop") }"#,
             "// global_asm! and .incbin, in a comment\nasm!(\"nop\");",
         ] {
+            let source = format!("use core::arch::asm; {source}");
             assert!(reads_no_file(source.as_bytes()), "{source}");
         }
+    }
+
+    #[test]
+    fn a_bare_asm_has_to_be_imported_by_name() {
+        assert!(!reads_no_file(br#"asm!("nop");"#));
+        assert!(!reads_no_file(br#"use dep::*; asm!("nop");"#));
+        assert!(reads_no_file(br#"core::arch::asm!("nop");"#));
+        assert!(reads_no_file(br#"asm!("nop"); use std::arch::{asm};"#));
     }
 
     #[test]
@@ -328,6 +359,8 @@ mod tests {
             r#"asm!("jmp {}", label { asm!(blob!()) });"#,
             "asm!(\"nop\"); \"unterminated",
         ] {
+            // Imported, so each is refused for what it holds itself.
+            let source = format!("use core::arch::asm; {source}");
             assert!(!reads_no_file(source.as_bytes()), "{source}");
         }
         assert!(!reads_no_file(b"asm!(\"nop\"); // \xff"));

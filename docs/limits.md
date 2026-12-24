@@ -730,7 +730,8 @@ generated files as `${out_dir}/generated.rs`:
   count when its templates are plain string literals that hold no `.`, so no
   directive, with no escapes other than `\n`, `\t`, `\"` and `\\`, and it has no
   `sym` operand, in a file of 1 MiB or less. A path to it, in the call or in
-  its `use`, has to start with `core::arch` or `std::arch`:
+  its `use`, has to start with `core::arch` or `std::arch`, and a bare `asm!`
+  needs such a `use` naming it in the same file:
 
   ```rust
   std::arch::asm!("call {0}", in(reg) address, options(noreturn));
