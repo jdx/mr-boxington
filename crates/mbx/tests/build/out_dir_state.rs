@@ -131,6 +131,13 @@ fn a_file_only_the_assembler_reads_is_never_stale() {
             "",
             r#"format!("macro_rules! blob_path {{ () => {{ {:?} }} }}\n", out.join("blob"))"#,
         ),
+        // A zero byte does not make a file anything but source to rustc.
+        (
+            "generated beside a zero byte",
+            "blob_path!()",
+            "",
+            r#"format!("pub const ZERO: &[u8] = b\"\0\";\nmacro_rules! blob_path {{ () => {{ {:?} }} }}\n", out.join("blob"))"#,
+        ),
     ] {
         let store = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();

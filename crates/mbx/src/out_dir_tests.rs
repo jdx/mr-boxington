@@ -1245,7 +1245,7 @@ fn a_unit_named_in_a_variable_or_a_generated_file_is_found() {
             // An object file whose debug info names where it was compiled.
             (
                 "native.o",
-                b"\x7fELF\0/t/build/app-0123456789abcdef/out\0/t/build/app/0123456789abcdef/out\0",
+                b"\x7fELF\0\xe8\xff/t/build/app-0123456789abcdef/out\0/t/build/app/0123456789abcdef/out\0",
             ),
         ],
     );
@@ -1270,6 +1270,16 @@ fn a_unit_named_in_a_variable_or_a_generated_file_is_found() {
         &[(
             "nested/generated.rs",
             br#"const BLOB: &str = "C:\\t\\build\\app\\0123456789abcdef\\out\\blob";"#,
+        )],
+    );
+    assert!(named(new, ""));
+
+    // rustc accepts a zero byte in a source file.
+    write_tree(
+        &tree,
+        &[(
+            "nested/generated.rs",
+            b"const ZERO: &[u8] = b\"\0\";\nconst BLOB: &str = \"/t/build/app/0123456789abcdef/out\";",
         )],
     );
     assert!(named(new, ""));

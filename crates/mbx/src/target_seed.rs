@@ -896,10 +896,10 @@ fn donor_path_in_files(directory: &Path, spellings: &[Spelling]) -> Option<Strin
     scan_directory(directory, &needles, &mut budget)
 }
 
-/// Whether a text file below `directory` holds one of `texts`, or might: what
-/// cannot be read counts as holding it. Every byte is read, without the budget
-/// seeding has.
-pub(crate) fn text_files_may_hold(directory: &Path, texts: &[String]) -> bool {
+/// Whether a file below `directory` that could be source code holds one of
+/// `texts`, or might: what cannot be read counts as holding it. Every byte is
+/// read, without the budget seeding has.
+pub(crate) fn sources_may_hold(directory: &Path, texts: &[String]) -> bool {
     let needles: Vec<Spelling> = texts
         .iter()
         .map(|text| Spelling {
@@ -918,7 +918,7 @@ pub(crate) fn text_files_may_hold(directory: &Path, texts: &[String]) -> bool {
             let path = entry.path();
             match entry.file_type() {
                 Ok(kind) if kind.is_dir() => pending.push(path),
-                Ok(_) => match starts_as_binary(&path) {
+                Ok(_) => match cannot_be_source(&path) {
                     Ok(true) => {}
                     Ok(false) if scan_file(&path, &needles, &mut budget).is_none() => {}
                     _ => return true,
@@ -930,15 +930,21 @@ pub(crate) fn text_files_may_hold(directory: &Path, texts: &[String]) -> bool {
     false
 }
 
-/// Whether a file has a zero byte near its start, as object files, archives
-/// and resources do and source code does not.
-fn starts_as_binary(path: &Path) -> std::io::Result<bool> {
+/// How much of a file is looked at to tell whether it could be source code.
+const SOURCE_PROBE: u64 = 1024 * 1024;
+
+/// Whether a file cannot be source code, as an object file, archive or
+/// resource cannot. A zero byte alone does not say so, since rustc accepts one
+/// inside a literal, but it accepts no file that is not UTF-8.
+fn cannot_be_source(path: &Path) -> std::io::Result<bool> {
     use std::io::Read;
     let mut start = Vec::new();
     std::fs::File::open(path)?
-        .take(8 * 1024)
+        .take(SOURCE_PROBE)
         .read_to_end(&mut start)?;
-    Ok(start.contains(&0))
+    // An error without a length is a character the probe cut short.
+    let not_utf8 = std::str::from_utf8(&start).is_err_and(|error| error.error_len().is_some());
+    Ok(not_utf8 && start.contains(&0))
 }
 
 fn scan_directory(directory: &Path, needles: &[Spelling], budget: &mut u64) -> Option<String> {
