@@ -41,8 +41,6 @@ pub(crate) fn spawn(command: &mut Command, stderr: Option<File>) -> std::io::Res
 /// environment and directory are read back from `command`.
 #[cfg(windows)]
 pub(crate) fn spawn(command: &mut Command, stderr: Option<File>) -> std::io::Result<()> {
-    use crate::build_script::without_verbatim_prefix;
-    use std::ffi::OsStr;
     use std::io::Error;
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
     use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
@@ -55,13 +53,9 @@ pub(crate) fn spawn(command: &mut Command, stderr: Option<File>) -> std::io::Res
     let program = windows::wide(command.get_program())?;
     let mut command_line = windows::command_line(command)?;
     let environment = windows::environment(command)?;
-    // As `Command` does: a current directory does not support verbatim paths.
     let directory = command
         .get_current_dir()
-        .map(|directory| {
-            let plain = directory.to_str().and_then(without_verbatim_prefix);
-            windows::wide(plain.as_deref().map_or(directory.as_os_str(), OsStr::new))
-        })
+        .map(|directory| windows::wide(windows::working_directory(directory).as_os_str()))
         .transpose()?;
 
     // A bare `NUL` may name a file on the share this process works in.
@@ -135,10 +129,12 @@ pub(crate) fn spawn(command: &mut Command, stderr: Option<File>) -> std::io::Res
 
 #[cfg(windows)]
 mod windows {
+    use crate::build_script::without_verbatim_prefix;
     use std::ffi::{OsStr, OsString};
     use std::io::{Error, ErrorKind, Result};
     use std::marker::PhantomData;
     use std::os::windows::ffi::OsStrExt as _;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Threading::{
@@ -154,6 +150,20 @@ mod windows {
         }
         wide.push(0);
         Ok(wide)
+    }
+
+    /// `directory` as a process can best work in it. As `Command` does, this
+    /// drops a verbatim prefix, which a current directory does not support,
+    /// unless Windows would read the plain path as another one: only a verbatim
+    /// path can name a directory that ends in a dot, for example.
+    pub(super) fn working_directory(directory: &Path) -> PathBuf {
+        directory
+            .to_str()
+            .and_then(without_verbatim_prefix)
+            .filter(|plain| {
+                std::path::absolute(plain).is_ok_and(|path| path.as_os_str() == OsStr::new(plain))
+            })
+            .map_or_else(|| directory.to_path_buf(), PathBuf::from)
     }
 
     /// The command line of `command`, whose arguments must need no quoting.

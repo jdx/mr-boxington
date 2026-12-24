@@ -101,3 +101,26 @@ fn a_detached_process_does_not_hold_the_output_of_the_one_that_started_it() {
     // It works in the directory about to be removed.
     assert!(appears(&finished, Duration::from_secs(30)));
 }
+
+#[cfg(windows)]
+#[test]
+fn a_working_directory_loses_its_verbatim_prefix_only_when_it_names_the_same_place() {
+    let plain = |path: &str| {
+        super::windows::working_directory(Path::new(path))
+            .into_os_string()
+            .into_string()
+            .unwrap()
+    };
+    assert_eq!(plain(r"\\?\C:\cache\mbx"), r"C:\cache\mbx");
+    assert_eq!(plain(r"\\?\UNC\server\share\mbx"), r"\\server\share\mbx");
+    for kept in [
+        r"C:\cache\mbx",
+        r"\\?\C:\cache\mbx.",
+        r"\\?\C:\cache\mbx ",
+        r"\\?\C:\cache\..\mbx",
+        r"\\?\C:\cache/mbx",
+        r"\\?\Volume{0}\mbx",
+    ] {
+        assert_eq!(plain(kept), kept);
+    }
+}
