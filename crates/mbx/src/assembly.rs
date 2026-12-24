@@ -29,7 +29,10 @@ pub(crate) fn may_assemble(source: &[u8]) -> bool {
                 !(before.is_ascii_alphanumeric() || before == b'_')
             };
             let after = source.get(at + 3);
+            // `mod asm;` declares a module, which hands the name to nothing.
+            let declared = after == Some(&b';') && source[..at].ends_with(b"mod ");
             starts_a_name
+                && !declared
                 && after.is_some_and(|next| next.is_ascii_whitespace() || b"/),;}]".contains(next))
         })
 }
@@ -106,8 +109,6 @@ pub(crate) fn reads_no_file(source: &[u8]) -> bool {
                         at += import.length;
                     }
                 }
-                // A module by this name is not the macro.
-                "asm" if is_path_start(&tokens[at..]) || is_module(&tokens, at - 1) => {}
                 "asm" => {
                     let before = &tokens[..at - 1];
                     if !is_path_end(before) {
@@ -208,18 +209,6 @@ fn is_path_end(tokens: &[TokenTree]) -> bool {
 /// Whether `tokens` begin with the `::` of a path.
 fn is_path_start(tokens: &[TokenTree]) -> bool {
     matches!(tokens, [first, second, ..] if is_punct(first, ':') && is_punct(second, ':'))
-}
-
-/// Whether the name at `at` is that of the module a `mod` declares.
-fn is_module(tokens: &[TokenTree], at: usize) -> bool {
-    let declared = matches!(at.checked_sub(1).map(|at| &tokens[at]),
-        Some(TokenTree::Ident(keyword)) if keyword == "mod");
-    declared
-        && match tokens.get(at + 1) {
-            Some(TokenTree::Group(body)) => body.delimiter() == Delimiter::Brace,
-            Some(next) => is_punct(next, ';'),
-            None => false,
-        }
 }
 
 fn is_builtin_root(name: &str) -> bool {
@@ -368,6 +357,7 @@ mod tests {
             assert!(may_assemble(source.as_bytes()), "{source}");
         }
         assert!(!may_assemble(b"// built for wasm\nfn wasm () {}"));
+        assert!(!may_assemble(b"mod asm;\nfn f() { asm::init() }"));
     }
 
     #[test]
@@ -391,7 +381,6 @@ mod tests {
             r#"use core::arch::{self, asm}; fn f() { unsafe { asm!("nop", "nop",) } }"#,
             r#"use core::{arch::asm}; asm!("nop");"#,
             r#"use ::std::{fmt, arch::{self, asm}}; asm!("nop");"#,
-            r#"mod asm; fn f() { asm::init(); unsafe { asm!("nop") } }"#,
             r#"use crate::core::Thing; asm!("nop");"#,
             r#"use std::{self, fmt}; asm!("nop");"#,
             r#"asm!("mov {x}, 1\n\tnop", x = out(reg) value.field);"#,
@@ -444,6 +433,8 @@ mod tests {
             r#"use dep::{std::{self, fmt}}; std::arch::asm!("nop");"#,
             r#"use dep::{other as std}; std::arch::asm!("nop");"#,
             r#"dep::invoke!(mod asm);"#,
+            r#"dep::invoke!(mod asm;);"#,
+            r#"dep::invoke!(asm::x);"#,
             r#"asm!(blob!());"#,
             r#"asm!("nop", blob!());"#,
             r#"asm!(options!());"#,
