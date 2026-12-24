@@ -235,6 +235,15 @@ impl UntrackedAssembly {
         if !source_may_hold(file, &["asm".to_owned()]) {
             return false;
         }
+        // One too large to split into tokens is only searched, a piece at a time.
+        let large = std::fs::metadata(file).map_or(true, |metadata| {
+            metadata.len() > crate::assembly::SOURCE_LIMIT
+        });
+        if large {
+            return std::fs::File::open(file)
+                .and_then(crate::assembly::may_assemble_in)
+                .unwrap_or(true);
+        }
         std::fs::read(file).map_or(true, |contents| {
             crate::assembly::may_assemble(&contents) && !crate::assembly::reads_no_file(&contents)
         })

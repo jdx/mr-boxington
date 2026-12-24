@@ -17,7 +17,8 @@ pub(crate) const SOURCE_LIMIT: u64 = 1024 * 1024;
 const SPELLINGS: [&str; 5] = ["global_asm", "naked_asm", "asm!", "arch::asm", "asm as"];
 
 /// Whether `source` may ask for inline assembly: by one of [`SPELLINGS`], or by
-/// an `asm` with space or a comment after it, as a rename split over lines has.
+/// an `asm` with what follows a name that is renamed over lines, listed in a
+/// `use`, or handed to a macro.
 pub(crate) fn may_assemble(source: &[u8]) -> bool {
     SPELLINGS
         .iter()
@@ -28,8 +29,31 @@ pub(crate) fn may_assemble(source: &[u8]) -> bool {
                 !(before.is_ascii_alphanumeric() || before == b'_')
             };
             let after = source.get(at + 3);
-            starts_a_name && after.is_some_and(|next| next.is_ascii_whitespace() || *next == b'/')
+            starts_a_name
+                && after.is_some_and(|next| next.is_ascii_whitespace() || b"/),;}]".contains(next))
         })
+}
+
+/// [`may_assemble`] of a source too large to hold, a piece at a time.
+pub(crate) fn may_assemble_in(mut source: impl std::io::Read) -> std::io::Result<bool> {
+    // Longer than any spelling and what follows it, so none is cut in two.
+    const OVERLAP: usize = 16;
+    let mut buffer = vec![0; 64 * 1024];
+    let mut kept = 0;
+    loop {
+        let read = match source.read(&mut buffer[kept..]) {
+            Ok(0) => return Ok(false),
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let filled = kept + read;
+        if may_assemble(&buffer[..filled]) {
+            return Ok(true);
+        }
+        kept = filled.min(OVERLAP);
+        buffer.copy_within(filled - kept..filled, 0);
+    }
 }
 
 /// Whether every use of inline assembly in `source` is an `asm!` whose
@@ -67,6 +91,12 @@ pub(crate) fn reads_no_file(source: &[u8]) -> bool {
             };
             match ident.as_str() {
                 "global_asm" | "naked_asm" => return false,
+                // Another crate under this name would pass for the builtin one.
+                "as" if matches!(tokens.get(at), Some(TokenTree::Ident(next))
+                    if is_builtin_root(&name(next))) =>
+                {
+                    return false;
+                }
                 "use" => {
                     if let Some(import) = import(&tokens[at..]) {
                         if !import.plain {
@@ -76,6 +106,8 @@ pub(crate) fn reads_no_file(source: &[u8]) -> bool {
                         at += import.length;
                     }
                 }
+                // A module by this name is not the macro.
+                "asm" if is_path_start(&tokens[at..]) || is_module(&tokens, at - 1) => {}
                 "asm" => {
                     let before = &tokens[..at - 1];
                     if !is_path_end(before) {
@@ -106,8 +138,9 @@ pub(crate) fn reads_no_file(source: &[u8]) -> bool {
 struct Import {
     /// How many tokens it takes after the `use`.
     length: usize,
-    /// Whether it leaves every assembly macro under its own name, and takes
-    /// `asm` from nowhere else than `core::arch` or `std::arch`.
+    /// Whether it leaves every assembly macro under its own name, takes `asm`
+    /// from nowhere else than `core::arch` or `std::arch`, and brings in
+    /// nothing under the name of either crate.
     plain: bool,
     /// Whether it names `asm`.
     asm: bool,
@@ -117,28 +150,39 @@ struct Import {
 /// tree, as after the `use` of a precise capture.
 fn import(tokens: &[TokenTree]) -> Option<Import> {
     let length = tokens.iter().position(|token| is_punct(token, ';'))?;
-    let mut pending = vec![tokens[..length].to_vec()];
+    // Each tree goes with the path that leads to it.
+    let mut pending = vec![(Vec::new(), tokens[..length].to_vec())];
     let mut plain = true;
     let mut asm = false;
-    let builtin = is_builtin_import(&tokens[..length]);
-    while let Some(tree) = pending.pop() {
+    while let Some((prefix, tree)) = pending.pop() {
+        let mut path: Vec<String> = prefix.clone();
         let mut previous = String::new();
-        for token in tree {
+        for (at, token) in tree.iter().enumerate() {
             match token {
                 TokenTree::Ident(ident) => {
-                    let ident = name(&ident);
+                    let ident = name(ident);
                     let assembles = matches!(ident.as_str(), "global_asm" | "naked_asm");
                     let renames = previous == "asm" && ident == "as";
+                    let builtin = matches!(&path[..], [root, module]
+                        if is_builtin_root(root) && module == "arch");
                     let foreign = ident == "asm" && !builtin;
-                    plain &= !(assembles || renames || foreign);
+                    let shadows = is_builtin_root(&ident)
+                        && !path.is_empty()
+                        && !is_path_start(&tree[at + 1..]);
+                    plain &= !(assembles || renames || foreign || shadows);
                     asm |= ident == "asm";
+                    path.push(ident.clone());
                     previous = ident;
                 }
-                TokenTree::Punct(punct) if matches!(punct.as_char(), ':' | '*' | ',') => {
+                TokenTree::Punct(punct) if matches!(punct.as_char(), ':' | '*') => {
+                    previous.clear();
+                }
+                TokenTree::Punct(punct) if punct.as_char() == ',' => {
+                    path.clone_from(&prefix);
                     previous.clear();
                 }
                 TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => {
-                    pending.push(group.stream().into_iter().collect());
+                    pending.push((path.clone(), group.stream().into_iter().collect()));
                     previous.clear();
                 }
                 _ => return None,
@@ -155,6 +199,27 @@ fn import(tokens: &[TokenTree]) -> Option<Import> {
 /// Whether `tokens` end with the `::` of a path.
 fn is_path_end(tokens: &[TokenTree]) -> bool {
     matches!(tokens, [.., first, second] if is_punct(first, ':') && is_punct(second, ':'))
+}
+
+/// Whether `tokens` begin with the `::` of a path.
+fn is_path_start(tokens: &[TokenTree]) -> bool {
+    matches!(tokens, [first, second, ..] if is_punct(first, ':') && is_punct(second, ':'))
+}
+
+/// Whether the name at `at` is that of the module a `mod` declares.
+fn is_module(tokens: &[TokenTree], at: usize) -> bool {
+    let declared = matches!(at.checked_sub(1).map(|at| &tokens[at]),
+        Some(TokenTree::Ident(keyword)) if keyword == "mod");
+    declared
+        && match tokens.get(at + 1) {
+            Some(TokenTree::Group(body)) => body.delimiter() == Delimiter::Brace,
+            Some(next) => is_punct(next, ';'),
+            None => false,
+        }
+}
+
+fn is_builtin_root(name: &str) -> bool {
+    matches!(name, "core" | "std")
 }
 
 /// Keywords an expression can follow, so that a `::` after one begins a path
@@ -194,7 +259,7 @@ fn is_builtin_import(tokens: &[TokenTree]) -> bool {
     let [TokenTree::Ident(root), _, _, TokenTree::Ident(module), ..] = tokens else {
         return false;
     };
-    matches!(name(root).as_str(), "core" | "std")
+    is_builtin_root(&name(root))
         && name(module) == "arch"
         && is_path_end(&tokens[..3])
         && tokens.len() >= 6
@@ -290,10 +355,25 @@ mod tests {
             "use core::arch::{asm\nas assemble};",
             "use core::arch::asm /* */ as assemble;",
             "asm !(\"nop\");",
+            "dep::invoke!(asm)",
+            "dep::invoke!(asm, 1)",
+            "dep::invoke!(asm; 1)",
+            "dep::invoke! { asm }",
+            "dep::invoke![asm]",
         ] {
             assert!(may_assemble(source.as_bytes()), "{source}");
         }
         assert!(!may_assemble(b"// built for wasm\nfn wasm () {}"));
+    }
+
+    #[test]
+    fn a_source_read_in_pieces_is_searched_across_them() {
+        for at in [65535 - 2, 65536 - 2, 65536 + 5] {
+            let source = format!("{}use core::arch::asm\nas other;", " ".repeat(at));
+            assert!(super::may_assemble_in(source.as_bytes()).unwrap(), "{at}");
+        }
+        let source = " ".repeat(200_000);
+        assert!(!super::may_assemble_in(source.as_bytes()).unwrap());
     }
 
     #[test]
@@ -305,6 +385,10 @@ mod tests {
             r#"use ::std::arch::asm; fn f() { unsafe { asm!("nop") } }"#,
             r#"use std::arch::asm; fn f() { unsafe { asm!("nop") } }"#,
             r#"use core::arch::{self, asm}; fn f() { unsafe { asm!("nop", "nop",) } }"#,
+            r#"use core::{arch::asm}; asm!("nop");"#,
+            r#"use ::std::{fmt, arch::{self, asm}}; asm!("nop");"#,
+            r#"mod asm; fn f() { asm::init(); unsafe { asm!("nop") } }"#,
+            r#"use crate::core::Thing; asm!("nop");"#,
             r#"asm!("mov {x}, 1\n\tnop", x = out(reg) value.field);"#,
             r#"asm!("push {}", const 1 + 2, clobber_abi("C"));"#,
             r#"asm!("jmp {}", label { asm!("nop") });"#,
@@ -346,6 +430,13 @@ mod tests {
             r#"arch::asm!("nop");"#,
             r#"use dep::asm; asm!("nop");"#,
             r#"use dep::{asm}; asm!("nop");"#,
+            r#"use dep::{arch::asm}; asm!("nop");"#,
+            r#"use core::{arch::x, asm}; asm!("nop");"#,
+            r#"use dep as core; core::arch::asm!("nop");"#,
+            r#"extern crate dep as std; std::arch::asm!("nop");"#,
+            r#"use dep::core; core::arch::asm!("nop");"#,
+            r#"use dep::{other as std}; std::arch::asm!("nop");"#,
+            r#"dep::invoke!(mod asm);"#,
             r#"asm!(blob!());"#,
             r#"asm!("nop", blob!());"#,
             r#"asm!(options!());"#,
