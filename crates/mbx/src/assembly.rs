@@ -110,11 +110,15 @@ pub(crate) fn reads_no_file(source: &[u8]) -> bool {
                 }
                 "use" => {
                     if let Some(import) = import(&tokens[at..]) {
-                        if !import.plain || (in_macro && import.mentions) {
+                        if !import.plain {
                             return false;
                         }
                         imported |= import.asm;
-                        at += import.length;
+                        // A macro may match any of these tokens, so what it
+                        // is handed gets every other check as well.
+                        if !in_macro {
+                            at += import.length;
+                        }
                     }
                 }
                 "asm"
@@ -156,8 +160,6 @@ struct Import {
     plain: bool,
     /// Whether it brings in something named `asm`.
     asm: bool,
-    /// Whether `asm` appears in it at all, even as a module on the way.
-    mentions: bool,
 }
 
 /// Whether a group that follows `tokens` is what a macro is called or defined
@@ -190,7 +192,6 @@ fn import(tokens: &[TokenTree]) -> Option<Import> {
     let mut pending = vec![(Vec::new(), tokens[..length].to_vec())];
     let mut plain = true;
     let mut asm = false;
-    let mut mentions = false;
     while let Some((prefix, tree)) = pending.pop() {
         let mut path: Vec<String> = prefix.clone();
         let mut previous = String::new();
@@ -217,7 +218,6 @@ fn import(tokens: &[TokenTree]) -> Option<Import> {
                                 })));
                     plain &= !(assembles || renames || foreign || shadows);
                     asm |= ident == "asm" && !module;
-                    mentions |= ident == "asm";
                     path.push(ident.clone());
                     previous = ident;
                 }
@@ -245,7 +245,6 @@ fn import(tokens: &[TokenTree]) -> Option<Import> {
         length: length + 1,
         plain,
         asm,
-        mentions,
     })
 }
 
@@ -491,6 +490,7 @@ mod tests {
             r#"dep::invoke!(asm::x);"#,
             r#"dep::invoke! { use core::{arch::asm}; }"#,
             r#"dep::invoke! { use crate::asm::Thing; }"#,
+            r#"dep::invoke! { use dep as core::x; } core::arch::asm!("nop");"#,
             r#"dep::invoke!(extern crate dep as core::x); core::arch::asm!("nop");"#,
             r#"dep::invoke!((use core::arch::asm;));"#,
             r#"macro_rules! m { () => { mod asm; } }"#,
