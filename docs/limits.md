@@ -729,7 +729,7 @@ generated files as `${out_dir}/generated.rs`:
   `naked_asm!`) in the files the program is compiled from. An `asm!` does not
   count when its templates are plain string literals that hold no `.`, so no
   directive, with no escapes other than `\n`, `\t`, `\"` and `\\`, and it has no
-  `sym` operand:
+  `sym` operand, in a file of 1 MiB or less:
 
   ```rust
   std::arch::asm!("call {0}", in(reg) address, options(noreturn));

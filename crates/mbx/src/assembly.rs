@@ -8,14 +8,20 @@
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
+/// The largest source that is split into tokens, which takes many times its
+/// size in memory.
+pub(crate) const SOURCE_LIMIT: u64 = 1024 * 1024;
+
 /// Whether every use of inline assembly in `source` is an `asm!` whose
 /// templates are string literals that hold no directive, or an import of it.
 ///
 /// An `asm` in any other place counts, since a `macro_rules!` can be handed the
-/// name and call it. So does a source that cannot be split into tokens.
+/// name and call it. So does a source that cannot be split into tokens, or is
+/// larger than [`SOURCE_LIMIT`].
 pub(crate) fn reads_no_file(source: &[u8]) -> bool {
     let Some(tokens) = std::str::from_utf8(source)
         .ok()
+        .filter(|source| source.len() as u64 <= SOURCE_LIMIT)
         .and_then(|source| source.parse::<TokenStream>().ok())
     else {
         return false;
@@ -128,11 +134,16 @@ fn invocation_reads_no_file(arguments: TokenStream) -> bool {
                 }
             }
             Some(TokenTree::Ident(first)) => {
-                return match name(&first).as_str() {
-                    "in" | "out" | "inout" | "lateout" | "inlateout" | "const" | "label"
-                    | "clobber_abi" | "options" => true,
-                    // `name = in(reg) value`. A macro that builds a template
-                    // has a `!` here instead.
+                // Only a keyword as written begins an operand: `r#options` is
+                // an ordinary name, and rustc takes `options!()` for a
+                // template that a macro builds.
+                return match first.to_string().as_str() {
+                    "const" => true,
+                    "in" | "out" | "inout" | "lateout" | "inlateout" | "label" | "clobber_abi"
+                    | "options" => {
+                        matches!(tokens.next(), Some(TokenTree::Group(_)))
+                    }
+                    // `name = in(reg) value`.
                     _ => tokens.next().is_some_and(|next| is_punct(&next, '=')),
                 };
             }
@@ -204,6 +215,12 @@ mod tests {
             r#"asm!("nop", concat!(".inc", "bin"));"#,
             r#"asm!(blob!());"#,
             r#"asm!("nop", blob!());"#,
+            r#"asm!(options!());"#,
+            r#"asm!(out!());"#,
+            r#"asm!("nop", label![]);"#,
+            r#"asm!(r#options!());"#,
+            r#"asm!(r#const!());"#,
+            r#"asm!(options::blob!());"#,
             r#"asm!("nop", #[cfg(unix)] blob!());"#,
             r#"asm!("{} \"blob\"", sym directive);"#,
             r#"asm!("nop", name = sym directive);"#,
@@ -224,5 +241,7 @@ mod tests {
             assert!(!reads_no_file(source.as_bytes()), "{source}");
         }
         assert!(!reads_no_file(b"asm!(\"nop\"); // \xff"));
+        let large = format!("asm!(\"nop\");{}", " ".repeat(super::SOURCE_LIMIT as usize));
+        assert!(!reads_no_file(large.as_bytes()));
     }
 }

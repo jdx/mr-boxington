@@ -235,8 +235,11 @@ impl UntrackedAssembly {
         let assembly = ASSEMBLY.map(str::to_owned);
         crate::target_seed::source_may_hold(file, &self.unit)
             || (crate::target_seed::source_may_hold(file, &assembly)
-                && std::fs::read(file)
-                    .map_or(true, |contents| !crate::assembly::reads_no_file(&contents)))
+                // One too large to look through is not read at all.
+                && (std::fs::metadata(file)
+                    .map_or(true, |metadata| metadata.len() > crate::assembly::SOURCE_LIMIT)
+                    || std::fs::read(file)
+                        .map_or(true, |contents| !crate::assembly::reads_no_file(&contents))))
     }
 }
 
