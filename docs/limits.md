@@ -726,11 +726,24 @@ generated files as `${out_dir}/generated.rs`:
 - **Programs that may include a file in assembly.** rustc does not track a file
   that assembly reads with `.incbin`, and could reuse an object made from the
   old one. mbx therefore looks for inline assembly (`asm!`, `global_asm!`,
-  `naked_asm!`) in the files the program is compiled from.
+  `naked_asm!`) in the files the program is compiled from. An `asm!` does not
+  count when its templates are plain string literals that hold no `.`, so no
+  directive, with no escapes other than `\n`, `\t`, `\"` and `\\`, and it has no
+  `sym` operand, in a file of 1 MiB or less. A path to it, in the call or in
+  its `use`, has to start with `core::arch` or `std::arch`, and a bare `asm!`
+  needs such a `use` naming it in the same file:
+
+  ```rust
+  std::arch::asm!("call {0}", in(reg) address, options(noreturn));
+  ```
   Assembly can also come from a dependency's macro, so mbx looks there, and in
   the environment, for the name of the build script's directory under `target`,
   as in `cargo:rustc-env=BLOB=<OUT_DIR>/blob`. Finding either is enough, even
   where no file is included.
+  An assembler macro that a dependency defines with `global_asm!`, and that the
+  program then calls by name in its own `asm!`, is not seen. Neither is a
+  dependency's own macro named `asm` that a bare `asm!` resolves to in a file
+  that also imports the real one somewhere else, such as in another module.
 - **Optimized and LTO builds** for which mbx [adds no incremental
   state](/incremental#learned-incremental-reuse).
 

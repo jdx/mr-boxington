@@ -1286,7 +1286,7 @@ fn a_crate_that_may_assemble_an_untracked_file_is_found() {
         "const ZERO: &[u8] = b\"\0\"; // /t/build/app/0123456789abcdef/out",
         "core::arch::global_asm!(blob!());",
         "use core::arch::{global_asm as assemble};",
-        "asm!(\"nop\")",
+        "asm!(\".incbin \\\"blob\\\"\")",
     ] {
         for file in [
             tree.join("nested/generated.rs"),
@@ -1296,6 +1296,34 @@ fn a_crate_that_may_assemble_an_untracked_file_is_found() {
             assert!(!found(new, ""));
             std::fs::write(&file, text).unwrap();
             assert!(found(new, ""), "{text} in {}", file.display());
+        }
+    }
+
+    // Too large to be split into tokens, whatever its assembly is.
+    reset();
+    let split = format!(
+        "use core::arch::{{asm\nas assemble}};{}",
+        " ".repeat(crate::assembly::SOURCE_LIMIT as usize)
+    );
+    let file = sources.join("nested/module.rs");
+    std::fs::write(&file, split).unwrap();
+    let assembly = UntrackedAssembly::from_out_dir(Path::new(new), &tree.join("digest")).unwrap();
+    assert!(assembly.in_files(&[file]));
+
+    // Assembly that cannot read a file.
+    for text in [
+        "use core::arch::asm; fn f() { unsafe { asm!(\"nop\") } }",
+        "fn f() { unsafe { std::arch::asm!(\"call {0}\", in(reg) address, options(noreturn)) } }",
+    ] {
+        for file in [
+            tree.join("nested/generated.rs"),
+            sources.join("nested/module.rs"),
+        ] {
+            reset();
+            std::fs::write(&file, text).unwrap();
+            assert!(!found(new, ""), "{text} in {}", file.display());
+            std::fs::write(&file, format!("{text}; // {new}")).unwrap();
+            assert!(found(new, ""), "the unit is still looked for");
         }
     }
 

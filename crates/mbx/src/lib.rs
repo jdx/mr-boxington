@@ -59,6 +59,7 @@ pub mod util;
 
 mod analyze;
 mod ar;
+mod assembly;
 mod build_script;
 mod build_server;
 // A program of its own, which the build script compiles for Windows. This

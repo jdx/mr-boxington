@@ -896,9 +896,9 @@ fn donor_path_in_files(directory: &Path, spellings: &[Spelling]) -> Option<Strin
     scan_directory(directory, &needles, &mut budget)
 }
 
-/// Whether a file below `directory` that could be source code holds one of
-/// `texts`, or might: what cannot be read counts as holding it.
-pub(crate) fn sources_may_hold(directory: &Path, texts: &[String]) -> bool {
+/// Whether `matches` holds for any file below `directory`, or might: what
+/// cannot be listed counts as matching.
+pub(crate) fn any_source(directory: &Path, matches: impl Fn(&Path) -> bool) -> bool {
     let mut pending = vec![directory.to_path_buf()];
     while let Some(directory) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&directory) else {
@@ -909,7 +909,7 @@ pub(crate) fn sources_may_hold(directory: &Path, texts: &[String]) -> bool {
             let path = entry.path();
             match entry.file_type() {
                 Ok(kind) if kind.is_dir() => pending.push(path),
-                Ok(_) if !source_may_hold(&path, texts) => {}
+                Ok(_) if !matches(&path) => {}
                 _ => return true,
             }
         }
@@ -917,7 +917,7 @@ pub(crate) fn sources_may_hold(directory: &Path, texts: &[String]) -> bool {
     false
 }
 
-/// [`sources_may_hold`] for one file. Every byte is read, without the budget
+/// Whether the file at `path` may be source code that holds one of `texts`. Every byte is read, without the budget
 /// seeding has.
 pub(crate) fn source_may_hold(path: &Path, texts: &[String]) -> bool {
     let needles: Vec<Spelling> = texts
