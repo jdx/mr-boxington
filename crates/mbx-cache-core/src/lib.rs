@@ -434,7 +434,8 @@ impl RemoteCacheClient {
     /// Construct a client backed directly by an S3-compatible object store.
     ///
     /// The store answers the same lookups a cache server does, without the
-    /// extensions built on top of the protocol. See [`S3RemoteCacheConfig`].
+    /// extensions built on top of the protocol. Without credentials in `config`
+    /// the client only reads. See [`S3RemoteCacheConfig`].
     pub fn new_s3(config: S3RemoteCacheConfig) -> Result<Self> {
         Ok(Self {
             backend: Backend::S3(S3RemoteCache::new(config)?),

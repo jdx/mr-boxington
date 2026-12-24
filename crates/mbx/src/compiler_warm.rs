@@ -799,10 +799,7 @@ fn remote_access(url: Option<&str>, mode: Option<RemoteCacheMode>) -> (bool, boo
 }
 
 fn config_remote_access(config: &crate::config::Config) -> (bool, bool) {
-    remote_access(
-        config.remote.url.as_deref(),
-        crate::policy::effective_remote_cache_mode(config.remote.mode, config.remote.trust_writes),
-    )
+    remote_access(config.remote.url.as_deref(), config.remote.effective_mode())
 }
 
 /// `future`'s output, or `None` once [`REMOTE_TIMEOUT`] has passed.

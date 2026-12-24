@@ -17,7 +17,7 @@ The URL scheme selects the backend.
 | Backend | Use it when | Credentials |
 | --- | --- | --- |
 | [Cache server](#configure-a-server) | You want server-side grants and negotiated transfer extensions | Bearer token or GitHub OIDC |
-| [S3-compatible bucket](#configure-an-s3-compatible-bucket) | You already operate object storage | AWS credential variables or an EC2 instance role |
+| [S3-compatible bucket](#configure-an-s3-compatible-bucket) | You already operate object storage | AWS credential variables, an EC2 instance role, or [anonymous reads](#public-buckets) of a public bucket |
 | [OCI registry](#configure-an-oci-registry) | You want the cache in a registry, including a public `ghcr.io` package | Registry token, `GITHUB_TOKEN`, or anonymous reads of a public repository |
 | [GitHub Actions cache](/github-action#github-actions-cache) | You want managed archive storage for GitHub jobs | Handled by the action |
 
@@ -50,7 +50,8 @@ Avoid long-lived secrets in pull request workflows. On GitHub Actions, OIDC
 requires `id-token: write` permission.
 
 These settings are specific to cache servers. For an `s3://` URL, use the
-[AWS credential variables](#configure-an-s3-compatible-bucket) instead. For an
+[AWS credential variables](#configure-an-s3-compatible-bucket) instead, or none
+for a [public bucket](#public-buckets). For an
 `oci://` URL, use a [registry token](#configure-an-oci-registry).
 
 ## Configure an S3-compatible bucket
@@ -96,6 +97,75 @@ warns once. A credential that cannot read the cache then looks the same as a
 cold one, and only the warning distinguishes them. mbx reports credentials that
 S3 itself rejects, such as a wrong secret or an expired token, as errors either
 way.
+
+### Public buckets
+
+Fork pull requests get no secrets and cannot assume an OIDC role, and an open
+source contributor has no credentials for your bucket. If the bucket is public,
+both can still restore from the cache that trusted CI fills. Set `s3_anonymous`
+(`MBX_REMOTE_S3_ANONYMOUS`) for them:
+
+```toml
+[remote]
+url = "s3://acme-build-cache"
+namespace = "acme/backend"
+s3_region = "us-west-2"
+s3_anonymous = true
+```
+
+mbx then sends unsigned requests. It looks for no credentials and ignores any in
+the environment, so an AWS key for something else never reaches the bucket. An
+anonymous remote is always read-only, even on a protected branch or with
+`remote.trust_writes`; `write-only` disables it.
+
+In a workflow that also publishes, turn it on only for pull requests from forks,
+and skip the step that assumes a role for them:
+
+```yaml
+env:
+  MBX_REMOTE_URL: s3://acme-build-cache
+  MBX_REMOTE_NAMESPACE: acme/backend
+  MBX_REMOTE_S3_REGION: us-west-2
+  MBX_REMOTE_S3_ANONYMOUS: ${{ github.event.pull_request.head.repo.fork == true }}
+```
+
+mbx does not fall back to anonymous reads by itself. A trusted job whose
+credentials are missing would then stop publishing without failing, so it still
+gets the missing-credentials error.
+
+The bucket policy must grant everyone `s3:GetObject` on the cache prefix, and
+must not grant everyone `s3:PutObject`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::acme-build-cache/acme/backend/v1/*"
+    }
+  ]
+}
+```
+
+AWS answers `403` for an absent object unless everyone may also list the bucket.
+mbx treats that as a miss and warns once, as it does [without
+`s3:ListBucket`](#configure-an-s3-compatible-bucket). If the cache never hits,
+check that the policy covers the prefix. A store that takes no unsigned requests
+at all is reported as an error. Cloudflare R2 serves public buckets from a
+separate domain and not from its S3 endpoint, so this setting cannot read one.
+
+::: warning Everything in the cache becomes public
+Cached results include compiled objects, compiler output, and file paths. Do not
+make a cache for private source public.
+:::
+
+Reading is checked as it is for every remote: mbx verifies each blob against the
+digest in its action result. That catches a damaged object, not a malicious
+result, so what protects readers is that only
+[trusted builds](#read-and-write-policy) can write to the bucket.
 
 ### EC2 instance roles
 
@@ -169,7 +239,7 @@ addressing. Set it to `false` for a provider that requires the bucket in the
 host name, or to `true` to use path addressing on AWS. Without an endpoint, mbx
 already uses path addressing for a bucket whose name contains a dot. The `s3_*`
 settings apply only to an `s3://` URL: with any other scheme, mbx refuses
-`s3_endpoint`, `s3_region`, `s3_force_path_style`, and an
+`s3_endpoint`, `s3_region`, `s3_anonymous`, `s3_force_path_style`, and an
 `s3_conditional_writes` other than `auto`.
 
 ### What a bucket does not do

@@ -3078,11 +3078,11 @@ fn s3_remote_agent(
         conditional_writes: crate::S3ConditionalWrites::Auto,
         compression: crate::S3Compression::None,
         compression_level: crate::DEFAULT_S3_COMPRESSION_LEVEL,
-        credentials: crate::S3Credentials {
+        credentials: Some(crate::S3Credentials {
             access_key_id: "AKIDEXAMPLE".into(),
             secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into(),
             session_token: None,
-        },
+        }),
         connect_timeout: Duration::from_secs(1),
         read_timeout: Duration::from_secs(1),
         download_timeout: Duration::from_secs(1),
@@ -9131,11 +9131,11 @@ fn refusing_s3_remote_agent(cache_dir: PathBuf, mode: RemoteCacheMode) -> CacheA
         conditional_writes: crate::S3ConditionalWrites::Auto,
         compression: crate::S3Compression::None,
         compression_level: crate::DEFAULT_S3_COMPRESSION_LEVEL,
-        credentials: crate::S3Credentials {
+        credentials: Some(crate::S3Credentials {
             access_key_id: "AKIDEXAMPLE".into(),
             secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into(),
             session_token: None,
-        },
+        }),
         connect_timeout: Duration::from_secs(1),
         read_timeout: Duration::from_secs(1),
         download_timeout: Duration::from_secs(1),

@@ -47,6 +47,8 @@ pub enum CredentialOrigin {
     RegistryToken { source: &'static str },
     /// No registry token. A public repository can still be read.
     AnonymousRegistry,
+    /// `remote.s3_anonymous` is set, so none were looked up.
+    AnonymousBucket,
 }
 
 impl CredentialOrigin {
@@ -66,6 +68,9 @@ impl CredentialOrigin {
             Self::RegistryToken { source } => format!("registry token from {source}"),
             Self::AnonymousRegistry => {
                 "no registry token; a public repository can be read".to_string()
+            }
+            Self::AnonymousBucket => {
+                "none sent, as remote.s3_anonymous asks; a public bucket can be read".to_string()
             }
         }
     }
@@ -89,16 +94,28 @@ impl AwsEnvironment {
                 |name| read_shared_file(name, |name| std::env::var(name).ok()),
             ),
             region_failure: None,
-            region: ["AWS_REGION", "AWS_DEFAULT_REGION"]
-                .into_iter()
-                .find_map(|name| {
-                    std::env::var(name)
-                        .ok()
-                        .map(|region| region.trim().to_string())
-                        .filter(|region| !region.is_empty())
-                }),
+            region: region_from_env(),
         }
     }
+
+    /// What an anonymous remote needs: the region, and none of the credentials.
+    fn anonymous() -> Self {
+        Self {
+            region: region_from_env(),
+            ..Self::default()
+        }
+    }
+}
+
+fn region_from_env() -> Option<String> {
+    ["AWS_REGION", "AWS_DEFAULT_REGION"]
+        .into_iter()
+        .find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .map(|region| region.trim().to_string())
+                .filter(|region| !region.is_empty())
+        })
 }
 
 /// Why the instance role must not supply credentials, when the environment
@@ -251,11 +268,16 @@ pub async fn remote_client(config: &Config) -> Result<Option<RemoteCacheClient>>
 ///
 /// An `s3://` remote with no `AWS_ACCESS_KEY_ID` asks the EC2 metadata service
 /// for an instance role before giving up, which is the only reason this is
-/// async.
+/// async. With `remote.s3_anonymous` no credentials are looked up at all.
 pub async fn connect(config: &Config) -> Result<Option<ConnectedRemote>> {
     let is_s3 = is_s3_remote(config);
-    let mut aws = is_s3.then(AwsEnvironment::from_env).unwrap_or_default();
-    if is_s3 && aws.wants_instance_role() {
+    let anonymous = config.remote.s3_anonymous;
+    let mut aws = match (is_s3, anonymous) {
+        (false, _) => AwsEnvironment::default(),
+        (true, true) => AwsEnvironment::anonymous(),
+        (true, false) => AwsEnvironment::from_env(),
+    };
+    if is_s3 && !anonymous && aws.wants_instance_role() {
         aws.use_instance_role(config.remote.s3_region.is_none())
             .await;
     }
@@ -264,6 +286,7 @@ pub async fn connect(config: &Config) -> Result<Option<ConnectedRemote>> {
     } else {
         match (&aws.credentials, &aws.instance_role) {
             _ if !is_s3 => None,
+            _ if anonymous => Some(CredentialOrigin::AnonymousBucket),
             (_, Some((_, expires_at))) => Some(CredentialOrigin::InstanceRole {
                 expires_at: *expires_at,
             }),
@@ -279,23 +302,13 @@ pub async fn connect(config: &Config) -> Result<Option<ConnectedRemote>> {
     )
 }
 
-/// Whether the URL names an object store. Read from the parsed URL, which
-/// lowercases the scheme, so this agrees with how the client is built.
+/// Whether the URL names an object store.
 fn is_s3_remote(config: &Config) -> bool {
-    remote_scheme(config).is_some_and(|scheme| scheme == "s3")
+    config.remote.scheme().as_deref() == Some("s3")
 }
 
 fn is_oci_remote(config: &Config) -> bool {
-    remote_scheme(config).is_some_and(|scheme| scheme == "oci")
-}
-
-fn remote_scheme(config: &Config) -> Option<String> {
-    config
-        .remote
-        .url
-        .as_deref()
-        .and_then(|url| url.trim().parse::<Url>().ok())
-        .map(|url| url.scheme().to_string())
+    config.remote.scheme().as_deref() == Some("oci")
 }
 
 impl AwsEnvironment {
@@ -392,6 +405,7 @@ pub(crate) fn remote_client_with(
 fn has_s3_settings(remote: &crate::config::RemoteSettings) -> bool {
     remote.s3_endpoint.is_some()
         || remote.s3_region.is_some()
+        || remote.s3_anonymous
         || remote.s3_force_path_style.is_some()
         || remote.s3_conditional_writes != S3ConditionalWrites::default()
         || remote.s3_compression != S3Compression::default()
@@ -540,7 +554,11 @@ fn s3_client(
     if let Some(endpoint) = &endpoint {
         validate_endpoint(endpoint)?;
     }
-    let Some(credentials) = aws.credentials else {
+    let credentials = if config.remote.s3_anonymous {
+        None
+    } else if let Some(credentials) = aws.credentials {
+        Some(credentials)
+    } else {
         let instance_role = aws
             .instance_role_failure
             .map(|reason| format!(" No EC2 instance role was used: {reason}."))
@@ -549,7 +567,8 @@ fn s3_client(
             "an s3:// remote cache needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or an EC2 \
              instance role.{instance_role} On GitHub Actions, \
              aws-actions/configure-aws-credentials exports credentials from an OIDC role \
-             assumption"
+             assumption. To read a public bucket without credentials, set \
+             MBX_REMOTE_S3_ANONYMOUS=true"
         );
     };
     let read_stall_budget = config.http.read_stall_budget;
@@ -721,6 +740,26 @@ mod tests {
         );
 
         assert!(refusal.contains("AWS_ACCESS_KEY_ID"));
+    }
+
+    #[test]
+    fn an_anonymous_s3_remote_needs_no_credentials() {
+        let anonymous = || RemoteSettings {
+            s3_anonymous: true,
+            ..s3_remote()
+        };
+        let nothing = AwsEnvironment {
+            region: Some("us-west-2".into()),
+            ..AwsEnvironment::default()
+        };
+
+        assert!(client(anonymous(), nothing).unwrap().is_some());
+        // AWS host names carry the region, so it is still asked for.
+        assert!(refusal(anonymous(), AwsEnvironment::default()).contains("needs a region"));
+        // Without the setting, the refusal points at it.
+        assert!(
+            refusal(s3_remote(), AwsEnvironment::default()).contains("MBX_REMOTE_S3_ANONYMOUS")
+        );
     }
 
     #[test]
@@ -1117,6 +1156,10 @@ mod tests {
             },
             RemoteSettings {
                 s3_endpoint: Some("https://store.example.com".into()),
+                ..RemoteSettings::default()
+            },
+            RemoteSettings {
+                s3_anonymous: true,
                 ..RemoteSettings::default()
             },
             RemoteSettings {

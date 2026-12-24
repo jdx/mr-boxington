@@ -1,7 +1,6 @@
 //! Installation and connectivity diagnostics.
 
 use crate::config::Config;
-use crate::policy;
 use eyre::{Context, Result};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -883,9 +882,7 @@ fn setup_path() -> Option<PathBuf> {
 }
 
 async fn remote_checks(config: &Config) -> Vec<Check> {
-    let effective_mode =
-        policy::effective_remote_cache_mode(config.remote.mode, config.remote.trust_writes);
-    remote_checks_with_policy(config, effective_mode).await
+    remote_checks_with_policy(config, config.remote.effective_mode()).await
 }
 
 async fn remote_checks_with_policy(

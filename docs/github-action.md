@@ -311,6 +311,10 @@ authorize anything, so make IAM agree: scope the role's trust policy to the
 branches allowed to assume it, and give pull request jobs a role that can only
 read. See [Who may publish](/remote-cache#who-may-publish).
 
+A fork pull request cannot assume the role. If the bucket is public, skip the
+credentials step for forks and set `MBX_REMOTE_S3_ANONYMOUS` so that they read it
+without credentials. See [Public buckets](/remote-cache#public-buckets).
+
 ## OCI registry
 
 A registry needs nothing running. On GitHub Actions, export `GITHUB_TOKEN`

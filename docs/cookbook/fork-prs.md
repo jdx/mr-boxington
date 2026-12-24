@@ -15,6 +15,11 @@ the GitHub Action's default setup already supports fork pull requests. Use this
 recipe when trusted runs need a private cache server: it sends trusted runs to
 the server and fork pull requests to the `github` backend.
 
+If the remote is a public S3 bucket or a public OCI repository, fork pull
+requests can read it directly instead. See
+[Public buckets](/remote-cache#public-buckets) and
+[OCI registry](/github-action#oci-registry).
+
 mbx writes to the remote only from pushes to a protected branch, so protect
 `main` before expecting remote writes. Configure read and write grants on the
 server as well; client-side policy does not authorize access. See

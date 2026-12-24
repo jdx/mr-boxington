@@ -124,7 +124,7 @@ pub struct S3RemoteCacheConfig {
     pub prefix: String,
     /// Namespace isolating one project's cache, used as a key prefix.
     pub namespace: String,
-    /// Region used to sign requests.
+    /// Region the bucket is in, which signatures and AWS's own host names use.
     pub region: String,
     /// Endpoint override for a non-AWS store such as MinIO or R2.
     pub endpoint: Option<Url>,
@@ -137,7 +137,10 @@ pub struct S3RemoteCacheConfig {
     /// Zstd compression level (`1..=22`) used when `compression` is `S3Compression::Zstd`.
     pub compression_level: i32,
     /// Credentials used to sign requests.
-    pub credentials: S3Credentials,
+    ///
+    /// `None` reads a public bucket with unsigned requests. Such a client never
+    /// sends a write.
+    pub credentials: Option<S3Credentials>,
     /// Maximum time allowed to establish a connection.
     pub connect_timeout: Duration,
     /// Maximum time without response progress for ordinary requests.
@@ -185,6 +188,8 @@ impl ObjectKind {
 
 /// Where the credentials that sign requests come from.
 enum CredentialSource {
+    /// None. Requests are sent unsigned, and only reads are sent at all.
+    Anonymous,
     /// The same credentials for the whole session.
     Fixed(S3Credentials),
     /// Credentials that expire and are fetched again from the instance role.
@@ -271,16 +276,18 @@ impl InstanceRole {
 }
 
 impl CredentialSource {
-    /// The credentials to sign the next request with.
+    /// The credentials to sign the next request with, or `None` to send it
+    /// unsigned.
     ///
     /// Instance role credentials are renewed in the background once they are
     /// inside the renewal margin, and requests keep signing with the ones held
     /// until the new set arrives. A metadata service that hangs therefore
     /// costs nothing while the held set is valid. Only a set that has already
     /// lapsed makes a request wait, since nothing valid is left to sign with.
-    async fn current(&self) -> S3Credentials {
+    async fn current(&self) -> Option<S3Credentials> {
         let role = match self {
-            Self::Fixed(credentials) => return credentials.clone(),
+            Self::Anonymous => return None,
+            Self::Fixed(credentials) => return Some(credentials.clone()),
             Self::InstanceRole(role) => role,
         };
         let (due, expired) = {
@@ -296,12 +303,17 @@ impl CredentialSource {
                 role.renewing.store(false, Ordering::Release);
             });
         }
-        role.state.lock().unwrap().credentials.clone()
+        Some(role.state.lock().unwrap().credentials.clone())
+    }
+
+    fn is_anonymous(&self) -> bool {
+        matches!(self, Self::Anonymous)
     }
 
     /// What to check when the store rejects these credentials with `code`.
     fn rejection_hint(&self, code: Option<&str>) -> &'static str {
         match self {
+            Self::Anonymous => "No credentials were sent",
             Self::Fixed(_) => "Check AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY",
             // Which set S3 saw is not knowable here: a renewal may have
             // replaced it since the request was signed. So this names both
@@ -393,7 +405,9 @@ impl S3RemoteCache {
             base_url,
             root: format!("{prefix}{}/v{LAYOUT_VERSION}/", config.namespace.trim()),
             region: config.region.trim().to_string(),
-            credentials: CredentialSource::Fixed(config.credentials),
+            credentials: config
+                .credentials
+                .map_or(CredentialSource::Anonymous, CredentialSource::Fixed),
             conditional_writes: config.conditional_writes,
             compression: config.compression,
             compression_level: config.compression_level,
@@ -483,7 +497,8 @@ impl S3RemoteCache {
         Ok(self.base_url.join(&format!("{}{key}", self.root))?)
     }
 
-    /// Build a request carrying a valid signature for this instant.
+    /// Build a request carrying a valid signature for this instant, or an
+    /// unsigned one when the store is read anonymously.
     ///
     /// Signing happens per attempt rather than once per operation: a retry
     /// after a long backoff would otherwise present a stale `x-amz-date` and be
@@ -507,7 +522,14 @@ impl S3RemoteCache {
         // Before the credentials: a request that will not be sent has no use
         // for a signature, and must not wait for a renewal.
         self.reachability.check()?;
-        let credentials = self.credentials.current().await;
+        let Some(credentials) = self.credentials.current().await else {
+            // A bucket that let everyone write would accept this, so the refusal
+            // is made here rather than left to the store.
+            if method != reqwest::Method::GET && method != reqwest::Method::HEAD {
+                bail!("a remote object store read without credentials is read-only");
+            }
+            return Ok(client.request(method, url.clone()));
+        };
         let context = SigningContext {
             credentials: &credentials,
             region: &self.region,
@@ -578,7 +600,17 @@ impl S3RemoteCache {
                         );
                     }
                     if failure.status != StatusCode::FORBIDDEN {
-                        return Err(failure.report("connect to", &url));
+                        return Err(self.refusal(&failure, "connect to", &url));
+                    }
+                    if self.credentials.is_anonymous() {
+                        warn!(
+                            "the remote object store did not confirm that {url} can be read \
+                             without credentials. That is expected of a public bucket that not \
+                             everyone may list, where S3 refuses a read rather than reporting \
+                             the object absent. If the cache never hits, the bucket policy may \
+                             not grant everyone s3:GetObject on the prefix"
+                        );
+                        return Ok(());
                     }
                     // The signature was accepted; something declined this one
                     // object. The probe key is never written, so without
@@ -605,9 +637,10 @@ impl S3RemoteCache {
                         self.region
                     )
                 }
-                _ => Err(FailedRequest::read(response, self.upload_idle_timeout)
-                    .await
-                    .report("connect to", &url)),
+                _ => {
+                    let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
+                    Err(self.refusal(&failure, "connect to", &url))
+                }
             }
         })
         .await
@@ -684,7 +717,7 @@ impl S3RemoteCache {
             let mut response = self.send(request).await?;
             if !response.status().is_success() {
                 let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
-                let report = failure.report("read", &url);
+                let report = self.refusal(&failure, "read", &url);
                 return Err(if self.reads_as_absent(&failure) {
                     report.wrap_err(RemoteBlobAbsent)
                 } else {
@@ -758,10 +791,30 @@ impl S3RemoteCache {
         if response.status().is_success() {
             Ok(response)
         } else {
-            Err(FailedRequest::read(response, self.upload_idle_timeout)
-                .await
-                .report("read", url))
+            let failure = FailedRequest::read(response, self.upload_idle_timeout).await;
+            Err(self.refusal(&failure, "read", url))
         }
+    }
+
+    /// Report a read the store did not serve, saying so when the likely reason
+    /// is that it was sent without credentials.
+    ///
+    /// AWS answers an unsigned request it will not serve with a `403`, but some
+    /// other stores do not take unsigned requests at all and say `400` or `401`.
+    fn refusal(&self, failure: &FailedRequest, verb: &str, url: &Url) -> eyre::Report {
+        let report = failure.report(verb, url);
+        if self.credentials.is_anonymous()
+            && matches!(
+                failure.status,
+                StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED
+            )
+        {
+            return report.wrap_err(
+                "the remote object store does not accept reads without credentials at this \
+                 endpoint",
+            );
+        }
+        report
     }
 
     /// Whether a failed read should be treated as the object not being there.
@@ -780,7 +833,17 @@ impl S3RemoteCache {
         if failure.status != StatusCode::FORBIDDEN || failure.is_credentials_rejected() {
             return false;
         }
-        if !self.absence_is_ambiguous.swap(true, Ordering::Relaxed) {
+        if self.absence_is_ambiguous.swap(true, Ordering::Relaxed) {
+            return true;
+        }
+        if self.credentials.is_anonymous() {
+            warn!(
+                "the remote object store refused a read without credentials instead of \
+                 reporting the object absent, which is what S3 does for a public bucket that \
+                 not everyone may list. Treating it as a cache miss. If the cache never hits, \
+                 the bucket policy may not grant everyone s3:GetObject on the prefix"
+            );
+        } else {
             warn!(
                 "the remote object store refused a read instead of reporting the object \
                  absent, which is what S3 does without s3:ListBucket on the bucket. \
@@ -807,7 +870,7 @@ impl S3RemoteCache {
                 return if self.reads_as_absent(&failure) {
                     Ok(None)
                 } else {
-                    Err(failure.report("read", &url))
+                    Err(self.refusal(&failure, "read", &url))
                 };
             }
             let bytes = read_bounded_json(response, "action result").await?;
@@ -919,7 +982,7 @@ impl S3RemoteCache {
                 return if self.reads_as_absent(&failure) {
                     Ok(None)
                 } else {
-                    Err(failure.report("read", &url))
+                    Err(self.refusal(&failure, "read", &url))
                 };
             }
             let etag = parse_strong_etag(response.headers().get(ETAG))?;

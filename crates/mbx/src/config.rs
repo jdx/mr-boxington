@@ -759,6 +759,13 @@ struct RawRemote {
     /// S3 region; Cloudflare R2 uses `auto`.
     #[usage(env = "MBX_REMOTE_S3_REGION")]
     s3_region: Option<String>,
+    /// Read a public S3 bucket without AWS credentials.
+    ///
+    /// Requests are sent unsigned, and mbx ignores any AWS credentials it could
+    /// have found. The remote is read-only whatever `remote.mode` and
+    /// `remote.trust_writes` say; `write-only` disables it.
+    #[usage(env = "MBX_REMOTE_S3_ANONYMOUS", default = false)]
+    s3_anonymous: bool,
     /// Address S3 buckets in the path rather than the host.
     #[usage(env = "MBX_REMOTE_S3_FORCE_PATH_STYLE")]
     s3_force_path_style: Option<bool>,
@@ -1355,6 +1362,7 @@ pub struct RemoteSettings {
     pub trust_writes: bool,
     pub s3_endpoint: Option<String>,
     pub s3_region: Option<String>,
+    pub s3_anonymous: bool,
     pub s3_force_path_style: Option<bool>,
     pub s3_conditional_writes: S3ConditionalWrites,
     pub s3_compression: S3Compression,
@@ -1373,11 +1381,34 @@ impl Default for RemoteSettings {
             trust_writes: false,
             s3_endpoint: None,
             s3_region: None,
+            s3_anonymous: false,
             s3_force_path_style: None,
             s3_conditional_writes: S3ConditionalWrites::default(),
             s3_compression: S3Compression::default(),
             s3_compression_level: DEFAULT_S3_COMPRESSION_LEVEL,
         }
+    }
+}
+
+impl RemoteSettings {
+    /// The URL's scheme, which picks the backend. Read from the parsed URL,
+    /// which lowercases it, so every reader agrees with how the client is built.
+    pub(crate) fn scheme(&self) -> Option<String> {
+        let url: url::Url = self.url.as_deref()?.trim().parse().ok()?;
+        Some(url.scheme().to_string())
+    }
+
+    /// The mode this build may use, after the write policy and what the remote
+    /// itself allows. `None` when that leaves nothing to do.
+    pub fn effective_mode(&self) -> Option<RemoteCacheMode> {
+        let mode = crate::policy::effective_remote_cache_mode(self.mode, self.trust_writes)?;
+        // With any other scheme the setting is a mistake, which building the
+        // client reports.
+        if !self.s3_anonymous || self.scheme().as_deref() != Some("s3") {
+            return Some(mode);
+        }
+        // Nothing can be published without credentials.
+        mode.reads().then_some(RemoteCacheMode::ReadOnly)
     }
 }
 
@@ -2080,6 +2111,7 @@ impl Config {
                 trust_writes: raw.remote.trust_writes,
                 s3_endpoint: raw.remote.s3_endpoint,
                 s3_region: raw.remote.s3_region,
+                s3_anonymous: raw.remote.s3_anonymous,
                 s3_force_path_style: raw.remote.s3_force_path_style,
                 s3_conditional_writes,
                 s3_compression,
@@ -4348,6 +4380,34 @@ default = "rust-lld"
             format!("{:#}", with_repair_hints(error, &env, None)),
             "invalid scheduler.cpus: must be a positive count\n\
              MBX_SCHEDULER_CPUS sets it; change or unset that variable"
+        );
+    }
+
+    #[test]
+    fn an_anonymous_s3_remote_is_read_only_even_where_writes_are_trusted() {
+        for (mode, effective) in [
+            ("read-write", Some(RemoteCacheMode::ReadOnly)),
+            ("read-only", Some(RemoteCacheMode::ReadOnly)),
+            ("write-only", None),
+        ] {
+            let config = configured(
+                None,
+                &[
+                    ("MBX_REMOTE_URL", "s3://cache-bucket"),
+                    ("MBX_REMOTE_MODE", mode),
+                    ("MBX_REMOTE_TRUST_WRITES", "true"),
+                    ("MBX_REMOTE_S3_ANONYMOUS", "true"),
+                ],
+            )
+            .unwrap();
+            assert_eq!(config.remote.effective_mode(), effective, "{mode}");
+        }
+
+        let trusted = configured(None, &[("MBX_REMOTE_TRUST_WRITES", "true")]).unwrap();
+        assert!(!trusted.remote.s3_anonymous);
+        assert_eq!(
+            trusted.remote.effective_mode(),
+            Some(RemoteCacheMode::ReadWrite)
         );
     }
 

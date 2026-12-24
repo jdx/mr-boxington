@@ -238,7 +238,7 @@ fn cargo_with_settings_bypass_log_and_roots(
     let incremental = policy::incremental_allowed(config.incremental) && !eager_incremental;
     let pack_incremental = policy::packs_incremental_state(
         config.remote.url.as_deref(),
-        policy::effective_remote_cache_mode(config.remote.mode, config.remote.trust_writes),
+        config.remote.effective_mode(),
     );
     if config.incremental && !incremental && !eager_incremental {
         log::warn!(
