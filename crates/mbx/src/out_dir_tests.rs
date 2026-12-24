@@ -1286,7 +1286,7 @@ fn a_crate_that_may_assemble_an_untracked_file_is_found() {
         "const ZERO: &[u8] = b\"\0\"; // /t/build/app/0123456789abcdef/out",
         "core::arch::global_asm!(blob!());",
         "use core::arch::{global_asm as assemble};",
-        "asm!(\"nop\")",
+        "asm!(\".incbin \\\"blob\\\"\")",
     ] {
         for file in [
             tree.join("nested/generated.rs"),
@@ -1296,6 +1296,23 @@ fn a_crate_that_may_assemble_an_untracked_file_is_found() {
             assert!(!found(new, ""));
             std::fs::write(&file, text).unwrap();
             assert!(found(new, ""), "{text} in {}", file.display());
+        }
+    }
+
+    // Assembly that cannot read a file.
+    for text in [
+        "asm!(\"nop\")",
+        "fn f() { unsafe { std::arch::asm!(\"call {0}\", in(reg) address, options(noreturn)) } }",
+    ] {
+        for file in [
+            tree.join("nested/generated.rs"),
+            sources.join("nested/module.rs"),
+        ] {
+            reset();
+            std::fs::write(&file, text).unwrap();
+            assert!(!found(new, ""), "{text} in {}", file.display());
+            std::fs::write(&file, format!("{text}; // {new}")).unwrap();
+            assert!(found(new, ""), "the unit is still looked for");
         }
     }
 

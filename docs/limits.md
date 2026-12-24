@@ -726,7 +726,14 @@ generated files as `${out_dir}/generated.rs`:
 - **Programs that may include a file in assembly.** rustc does not track a file
   that assembly reads with `.incbin`, and could reuse an object made from the
   old one. mbx therefore looks for inline assembly (`asm!`, `global_asm!`,
-  `naked_asm!`) in the files the program is compiled from.
+  `naked_asm!`) in the files the program is compiled from. An `asm!` does not
+  count when its templates are plain string literals that hold no `.`, so no
+  directive, with no escapes other than `\n`, `\t`, `\"` and `\\`, and it has no
+  `sym` operand:
+
+  ```rust
+  std::arch::asm!("call {0}", in(reg) address, options(noreturn));
+  ```
   Assembly can also come from a dependency's macro, so mbx looks there, and in
   the environment, for the name of the build script's directory under `target`,
   as in `cargo:rustc-env=BLOB=<OUT_DIR>/blob`. Finding either is enough, even

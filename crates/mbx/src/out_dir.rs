@@ -140,15 +140,19 @@ const ASSEMBLY: [&str; 5] = ["global_asm", "naked_asm", "asm!", "arch::asm", "as
 /// outlives the change would reuse the object made from the old file.
 ///
 /// Code can put such a path together from pieces, so a crate that holds
-/// assembly counts whatever paths it names. Assembly a dependency's macro
-/// brings in is not seen here; the path given to it is looked for instead.
+/// assembly counts whatever paths it names, unless
+/// [`crate::assembly::reads_no_file`] can tell that none of it reads a file.
+/// Assembly a dependency's macro brings in is not seen here; the path given to
+/// it is looked for instead.
 pub(crate) struct UntrackedAssembly {
     /// How the build-script unit `OUT_DIR` belongs to is named.
     unit: Vec<String>,
-    /// The same, and every way of [`ASSEMBLY`].
-    texts: Vec<String>,
     /// Where the stable trees are, which [`Self::possible`] looks at itself.
     trees: PathBuf,
+}
+
+fn holds_any<'a>(bytes: &[u8], mut texts: impl Iterator<Item = impl AsRef<[u8]> + 'a>) -> bool {
+    texts.any(|text| memchr::memmem::find(bytes, text.as_ref()).is_some())
 }
 
 impl UntrackedAssembly {
@@ -170,11 +174,8 @@ impl UntrackedAssembly {
                 .as_deref()
                 .and_then(name),
         );
-        let mut texts = unit.clone();
-        texts.extend(ASSEMBLY.map(str::to_owned));
         Some(Self {
             unit,
-            texts,
             trees: stable.parent()?.to_path_buf(),
         })
     }
@@ -202,19 +203,18 @@ impl UntrackedAssembly {
         listed: &[PathBuf],
         mut environment: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     ) -> bool {
-        let holds_any = |bytes: &[u8], texts: &[String]| {
-            texts
-                .iter()
-                .any(|text| memchr::memmem::find(bytes, text.as_bytes()).is_some())
-        };
-        environment.any(|(_, value)| holds_any(value.as_encoded_bytes(), &self.unit))
+        environment.any(|(_, value)| holds_any(value.as_encoded_bytes(), self.unit.iter()))
             // Compiled files are passed over: their debug info often names the
             // directory they were built in, and neither rustc nor the
             // assembler reads a path out of one.
-            || crate::target_seed::sources_may_hold(stable, &self.texts)
+            || crate::target_seed::any_source(stable, |file| self.file_counts(file))
             || source.parent().is_none_or(|sources| {
                 // What the scan cannot read, or gives up on, is not clean.
-                any_rust_source(sources, true, |contents| holds_any(contents, &self.texts))
+                any_rust_source(sources, true, |contents| {
+                    holds_any(contents, self.unit.iter())
+                        || (holds_any(contents, ASSEMBLY.iter())
+                            && !crate::assembly::reads_no_file(contents))
+                })
             })
             || self.in_files(listed)
     }
@@ -226,7 +226,17 @@ impl UntrackedAssembly {
         files
             .iter()
             .filter(|file| !file.starts_with(&self.trees) && file.exists())
-            .any(|file| crate::target_seed::source_may_hold(file, &self.texts))
+            .any(|file| self.file_counts(file))
+    }
+
+    /// Whether `file` names the build-script unit, or holds assembly that may
+    /// read a file.
+    fn file_counts(&self, file: &Path) -> bool {
+        let assembly = ASSEMBLY.map(str::to_owned);
+        crate::target_seed::source_may_hold(file, &self.unit)
+            || (crate::target_seed::source_may_hold(file, &assembly)
+                && std::fs::read(file)
+                    .map_or(true, |contents| !crate::assembly::reads_no_file(&contents)))
     }
 }
 

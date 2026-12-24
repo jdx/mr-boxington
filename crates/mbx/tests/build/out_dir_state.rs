@@ -66,6 +66,13 @@ fn a_program_keeps_its_state_when_its_build_script_writes_something_else() {
         build_with(project, store.path(), &report, &[])
     };
     write_versioned_program(project);
+    // Assembly that reads no file does not cost the program its state.
+    std::fs::write(
+        project.join("src/unedited.rs"),
+        "#[inline(never)]\npub fn value() -> u32 {\n    \
+         unsafe { std::arch::asm!(\"nop\") };\n    7\n}\n",
+    )
+    .unwrap();
     let (_, stderr) = build("first");
     // The generated file is shown where Cargo put it, not in the shared copy.
     assert!(stderr.contains("unused_generated"), "{stderr}");

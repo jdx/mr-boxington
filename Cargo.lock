@@ -1439,6 +1439,7 @@ dependencies = [
  "mockito",
  "object",
  "portable-pty",
+ "proc-macro2",
  "rand 0.10.5",
  "ratatui",
  "reflink-copy",

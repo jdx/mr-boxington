@@ -1,0 +1,227 @@
+//! Whether the inline assembly in a Rust source file could read a file.
+//!
+//! An assembler reads another file only through a directive, such as `.incbin`
+//! or `.include`, or through a macro it was given by one. Every directive is
+//! spelled with a `.`, so assembly whose whole text is written out, without
+//! one, reads nothing. The rule is deliberately narrow: anything that could
+//! put other text into the assembly is refused rather than followed.
+
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+
+/// Whether every use of inline assembly in `source` is an `asm!` whose
+/// templates are string literals that hold no directive, or an import of it.
+///
+/// An `asm` in any other place counts, since a `macro_rules!` can be handed the
+/// name and call it. So does a source that cannot be split into tokens.
+pub(crate) fn reads_no_file(source: &[u8]) -> bool {
+    let Some(tokens) = std::str::from_utf8(source)
+        .ok()
+        .and_then(|source| source.parse::<TokenStream>().ok())
+    else {
+        return false;
+    };
+    let mut pending = vec![tokens];
+    while let Some(tokens) = pending.pop() {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut at = 0;
+        while let Some(token) = tokens.get(at) {
+            at += 1;
+            let ident = match token {
+                TokenTree::Group(group) => {
+                    pending.push(group.stream());
+                    continue;
+                }
+                TokenTree::Ident(ident) => name(ident),
+                _ => continue,
+            };
+            match ident.as_str() {
+                "global_asm" | "naked_asm" => return false,
+                "use" => {
+                    if let Some((length, plain)) = import(&tokens[at..]) {
+                        if !plain {
+                            return false;
+                        }
+                        at += length;
+                    }
+                }
+                "asm" => {
+                    let (Some(bang), Some(TokenTree::Group(arguments))) =
+                        (tokens.get(at), tokens.get(at + 1))
+                    else {
+                        return false;
+                    };
+                    if !is_punct(bang, '!') || !invocation_reads_no_file(arguments.stream()) {
+                        return false;
+                    }
+                    // The operands may hold assembly of their own.
+                    pending.push(arguments.stream());
+                    at += 2;
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// The `use` declaration `tokens` go on with, as how many of them it takes and
+/// whether it leaves every assembly macro under its own name. `None` when they
+/// are not a use tree, as after the `use` of a precise capture.
+fn import(tokens: &[TokenTree]) -> Option<(usize, bool)> {
+    let length = tokens.iter().position(|token| is_punct(token, ';'))?;
+    let mut pending = vec![tokens[..length].to_vec()];
+    let mut plain = true;
+    while let Some(tree) = pending.pop() {
+        let mut previous = String::new();
+        for token in tree {
+            match token {
+                TokenTree::Ident(ident) => {
+                    let ident = name(&ident);
+                    plain &= !matches!(ident.as_str(), "global_asm" | "naked_asm")
+                        && !(previous == "asm" && ident == "as");
+                    previous = ident;
+                }
+                TokenTree::Punct(punct) if matches!(punct.as_char(), ':' | '*' | ',') => {
+                    previous.clear();
+                }
+                TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => {
+                    pending.push(group.stream().into_iter().collect());
+                    previous.clear();
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some((length + 1, plain))
+}
+
+/// Whether an `asm!` with `arguments` assembles only text that is written in
+/// them, none of it a directive.
+fn invocation_reads_no_file(arguments: TokenStream) -> bool {
+    // A `sym` operand puts a name chosen elsewhere into the text, and a `$` is
+    // a macro's own argument, which can be anything.
+    let mut pending = vec![arguments.clone()];
+    while let Some(tokens) = pending.pop() {
+        for token in tokens {
+            match token {
+                TokenTree::Group(group) => pending.push(group.stream()),
+                TokenTree::Ident(ident) if name(&ident) == "sym" => return false,
+                TokenTree::Punct(punct) if punct.as_char() == '$' => return false,
+                _ => {}
+            }
+        }
+    }
+    // The templates come first, and rustc accepts none after an operand.
+    let mut tokens = arguments.into_iter();
+    loop {
+        match tokens.next() {
+            None => return true,
+            Some(TokenTree::Literal(template)) => {
+                if !is_plain_template(&template.to_string()) {
+                    return false;
+                }
+                match tokens.next() {
+                    None => return true,
+                    Some(comma) if is_punct(&comma, ',') => {}
+                    Some(_) => return false,
+                }
+            }
+            Some(TokenTree::Ident(first)) => {
+                return match name(&first).as_str() {
+                    "in" | "out" | "inout" | "lateout" | "inlateout" | "const" | "label"
+                    | "clobber_abi" | "options" => true,
+                    // `name = in(reg) value`. A macro that builds a template
+                    // has a `!` here instead.
+                    _ => tokens.next().is_some_and(|next| is_punct(&next, '=')),
+                };
+            }
+            Some(_) => return false,
+        }
+    }
+}
+
+/// Whether `literal`, as written, is a string with no `.` in it and no escape
+/// that could stand for one.
+fn is_plain_template(literal: &str) -> bool {
+    let Some(text) = literal
+        .strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+    else {
+        return false;
+    };
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '.' => return false,
+            '\\' if !matches!(characters.next(), Some('n' | 't' | '"' | '\\')) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn name(ident: &proc_macro2::Ident) -> String {
+    let ident = ident.to_string();
+    ident.strip_prefix("r#").map(str::to_owned).unwrap_or(ident)
+}
+
+fn is_punct(token: &TokenTree, character: char) -> bool {
+    matches!(token, TokenTree::Punct(punct) if punct.as_char() == character)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reads_no_file;
+
+    #[test]
+    fn assembly_written_out_without_a_directive_reads_no_file() {
+        for source in [
+            r#"fn f() { unsafe { std::arch::asm!("call {0}", in(reg) address, options(noreturn)); } }"#,
+            r#"use std::arch::asm; fn f() { unsafe { asm!("nop") } }"#,
+            r#"use core::arch::{self, asm}; fn f() { unsafe { asm!("nop", "nop",) } }"#,
+            r#"asm!("mov {x}, 1\n\tnop", x = out(reg) value.field);"#,
+            r#"asm!("push {}", const 1 + 2, clobber_abi("C"));"#,
+            r#"asm!("jmp {}", label { asm!("nop") });"#,
+            r#"fn f() -> impl Sized + use<> { asm!("nop") }"#,
+            "// global_asm! and .incbin, in a comment\nasm!(\"nop\");",
+        ] {
+            assert!(reads_no_file(source.as_bytes()), "{source}");
+        }
+    }
+
+    #[test]
+    fn assembly_that_could_read_a_file_is_refused() {
+        for source in [
+            r#"asm!(".incbin \"blob\"");"#,
+            r#"asm!(".INCBIN \"blob\"");"#,
+            r#"asm!(".inc\x62in \"blob\"");"#,
+            r#"asm!("\x2eincbin \"blob\"");"#,
+            r#"asm!("\u{2e}incbin \"blob\"");"#,
+            "asm!(\"nop \\\n nop\");",
+            r##"asm!(r".incbin");"##,
+            r##"asm!(r"nop");"##,
+            r#"asm!("nop", concat!(".inc", "bin"));"#,
+            r#"asm!(blob!());"#,
+            r#"asm!("nop", blob!());"#,
+            r#"asm!("nop", #[cfg(unix)] blob!());"#,
+            r#"asm!("{} \"blob\"", sym directive);"#,
+            r#"asm!("nop", name = sym directive);"#,
+            r#"macro_rules! m { ($t:literal) => { asm!($t) } }"#,
+            r#"macro_rules! m { ($($t:tt)*) => { asm!("nop", $($t)*) } }"#,
+            r#"core::arch::global_asm!("nop");"#,
+            r#"#[unsafe(naked)] extern "C" fn f() { core::arch::naked_asm!("ret") }"#,
+            r#"use core::arch::{global_asm as assemble};"#,
+            r#"use core::arch::asm as assemble;"#,
+            r#"use core::arch::{asm as assemble};"#,
+            r#"use core::arch::asm; run!(asm);"#,
+            r#"run!(core::arch::asm);"#,
+            r#"r#asm!(".incbin \"blob\"");"#,
+            r#"fn f() -> impl Sized + use<> { asm!(blob!()); }"#,
+            r#"asm!("jmp {}", label { asm!(blob!()) });"#,
+            "asm!(\"nop\"); \"unterminated",
+        ] {
+            assert!(!reads_no_file(source.as_bytes()), "{source}");
+        }
+        assert!(!reads_no_file(b"asm!(\"nop\"); // \xff"));
+    }
+}

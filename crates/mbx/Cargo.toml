@@ -32,6 +32,7 @@ memchr = "2"
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.2"
 portable-pty = "0.9"
+proc-macro2 = { version = "1", default-features = false }
 mbx-cache-core = { path = "../mbx-cache-core", version = "0.26.0", default-features = false }
 mbx-cache-cargo = { path = "../mbx-cache-cargo", version = "0.3.31", default-features = false }
 mbx-cache-cc = { path = "../mbx-cache-cc", version = "0.26.0", default-features = false }
