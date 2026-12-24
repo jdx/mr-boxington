@@ -167,13 +167,17 @@ fn import(tokens: &[TokenTree]) -> Option<Import> {
                     let builtin = matches!(&path[..], [root, module]
                         if is_builtin_root(root) && module == "arch");
                     let foreign = ident == "asm" && !builtin;
-                    // A `self` brings in the last name of its path.
-                    let shadows = (is_builtin_root(&ident)
-                        && !path.is_empty()
-                        && !is_path_start(&tree[at + 1..]))
-                        || (ident == "self"
-                            && path.len() > 1
-                            && path.last().is_some_and(|last| is_builtin_root(last)));
+                    // A `self` brings in the last name of its path. One renamed
+                    // binds the new name instead, which the `as` is checked for.
+                    let renamed = matches!(tree.get(at + 1),
+                        Some(TokenTree::Ident(next)) if next == "as");
+                    let shadows = !renamed
+                        && ((is_builtin_root(&ident)
+                            && !path.is_empty()
+                            && !is_path_start(&tree[at + 1..]))
+                            || (ident == "self"
+                                && path.len() > 1
+                                && path.last().is_some_and(|last| is_builtin_root(last))));
                     plain &= !(assembles || renames || foreign || shadows);
                     asm |= ident == "asm";
                     path.push(ident.clone());
@@ -383,6 +387,7 @@ mod tests {
             r#"use ::std::{fmt, arch::{self, asm}}; asm!("nop");"#,
             r#"use crate::core::Thing; asm!("nop");"#,
             r#"use std::{self, fmt}; asm!("nop");"#,
+            r#"use dep::core::{self as other}; use dep::std as another; asm!("nop");"#,
             r#"asm!("mov {x}, 1\n\tnop", x = out(reg) value.field);"#,
             r#"asm!("push {}", const 1 + 2, clobber_abi("C"));"#,
             r#"asm!("jmp {}", label { asm!("nop") });"#,
