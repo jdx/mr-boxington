@@ -17,8 +17,8 @@ pub(crate) const SOURCE_LIMIT: u64 = 1024 * 1024;
 const SPELLINGS: [&str; 5] = ["global_asm", "naked_asm", "asm!", "arch::asm", "asm as"];
 
 /// Whether `source` may ask for inline assembly: by one of [`SPELLINGS`], or by
-/// an `asm` with what follows a name that is renamed over lines, listed in a
-/// `use`, or handed to a macro.
+/// `asm` as a whole name, which may be renamed over lines, listed in a `use`,
+/// or handed to a macro.
 pub(crate) fn may_assemble(source: &[u8]) -> bool {
     SPELLINGS
         .iter()
@@ -28,12 +28,11 @@ pub(crate) fn may_assemble(source: &[u8]) -> bool {
                 let before = source[at - 1];
                 !(before.is_ascii_alphanumeric() || before == b'_')
             };
-            let after = source.get(at + 3);
-            starts_a_name
-                && (after
-                    .is_some_and(|next| next.is_ascii_whitespace() || b"/),;}]".contains(next))
-                    // A macro can be handed the start of a path too.
-                    || source[at + 3..].starts_with(b"::"))
+            // Anything may follow a name handed to a macro, as in `asm="nop"`.
+            let ends_a_name = source
+                .get(at + 3)
+                .is_none_or(|next| !(next.is_ascii_alphanumeric() || *next == b'_'));
+            starts_a_name && ends_a_name
         })
 }
 
@@ -421,6 +420,8 @@ mod tests {
         assert!(!may_assemble(b"// built for wasm\nfn wasm () {}"));
         assert!(may_assemble(b"dep::invoke!(mod asm;)"));
         assert!(may_assemble(b"dep::invoke!(asm::x)"));
+        assert!(may_assemble(b"dep::invoke!(asm=\"nop\")"));
+        assert!(!may_assemble(b"let asm_text = asmx;"));
     }
 
     #[test]
