@@ -12,8 +12,9 @@
 //! gave it.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -41,16 +42,20 @@ impl MsvcEnvironment {
         &self,
         inherited: impl Fn(&str) -> Option<OsString>,
     ) -> Vec<(String, OsString)> {
+        self.variables_with(inherited, &mut Directories::new(canonicalize))
+    }
+
+    fn variables_with<R: Fn(&Path) -> io::Result<PathBuf>>(
+        &self,
+        inherited: impl Fn(&str) -> Option<OsString>,
+        known: &mut Directories<R>,
+    ) -> Vec<(String, OsString)> {
         let mut variables = Vec::new();
         for (name, directories) in &self.lists {
             let current = inherited(name).unwrap_or_default();
             let mut joined: Vec<PathBuf> = directories.clone();
             for existing in std::env::split_paths(&current) {
-                if !existing.as_os_str().is_empty()
-                    && !joined
-                        .iter()
-                        .any(|directory| same_path(directory, &existing))
-                {
+                if !existing.as_os_str().is_empty() && !known.contains(&joined, &existing) {
                     joined.push(existing);
                 }
             }
@@ -145,22 +150,55 @@ impl MsvcEnvironment {
 
 /// Compare two paths the way Windows does where that matters.
 fn same_path(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
+    Directories::new(canonicalize).contains(std::slice::from_ref(&left), right)
+}
+
+fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
+/// Looks directories up in lists, resolving each spelling on the filesystem at
+/// most once: every shimmed compile merges lists as long as `PATH`, and a
+/// resolution per comparison grows with the square of that.
+struct Directories<R> {
+    resolve: R,
+    /// What each spelling compares as, keyed by its exact text: paths that are
+    /// equal as `Path`s can still resolve differently (`file` and `file/`).
+    keys: HashMap<OsString, String>,
+}
+
+impl<R: Fn(&Path) -> io::Result<PathBuf>> Directories<R> {
+    fn new(resolve: R) -> Self {
+        Self {
+            resolve,
+            keys: HashMap::new(),
+        }
     }
-    let normalize = |path: &Path| {
-        std::fs::canonicalize(path)
-            .unwrap_or_else(|_| path.to_path_buf())
-            .to_string_lossy()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_string()
-    };
-    let (left, right) = (normalize(left), normalize(right));
-    if cfg!(windows) {
-        left.eq_ignore_ascii_case(&right)
-    } else {
-        left == right
+
+    /// Whether `list` names `path`, in this spelling or another.
+    fn contains(&mut self, list: &[impl AsRef<Path>], path: &Path) -> bool {
+        // Equal paths need no resolving.
+        if list.iter().any(|entry| entry.as_ref() == path) {
+            return true;
+        }
+        let key = self.key(path).to_owned();
+        list.iter().any(|entry| self.key(entry.as_ref()) == key)
+    }
+
+    fn key(&mut self, path: &Path) -> &str {
+        if !self.keys.contains_key(path.as_os_str()) {
+            let resolved = (self.resolve)(path).unwrap_or_else(|_| path.to_path_buf());
+            let mut key = resolved
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_string();
+            if cfg!(windows) {
+                key.make_ascii_lowercase();
+            }
+            self.keys.insert(path.as_os_str().to_owned(), key);
+        }
+        &self.keys[path.as_os_str()]
     }
 }
 
@@ -206,6 +244,20 @@ fn from_tool(
     env: &[(OsString, OsString)],
     inherited: impl Fn(&str) -> Option<OsString>,
 ) -> Option<MsvcEnvironment> {
+    from_tool_with(
+        compiler,
+        env,
+        inherited,
+        &mut Directories::new(canonicalize),
+    )
+}
+
+fn from_tool_with<R: Fn(&Path) -> io::Result<PathBuf>>(
+    compiler: &Path,
+    env: &[(OsString, OsString)],
+    inherited: impl Fn(&str) -> Option<OsString>,
+    known: &mut Directories<R>,
+) -> Option<MsvcEnvironment> {
     let mut found = MsvcEnvironment {
         compiler: compiler.to_path_buf(),
         ..MsvcEnvironment::default()
@@ -216,9 +268,7 @@ fn from_tool(
             let before = inherited(&name).unwrap_or_default();
             let before = std::env::split_paths(&before).collect::<Vec<_>>();
             let added = std::env::split_paths(value)
-                .filter(|entry| {
-                    !entry.as_os_str().is_empty() && !before.iter().any(|b| same_path(b, entry))
-                })
+                .filter(|entry| !entry.as_os_str().is_empty() && !known.contains(&before, entry))
                 .collect::<Vec<_>>();
             if !added.is_empty() {
                 found.lists.insert(name, added);
@@ -408,6 +458,117 @@ mod tests {
         );
         assert_eq!(get("VCINSTALLDIR").unwrap().1, os("/vs/VC/"));
         assert!(get("WindowsSdkDir").is_none());
+    }
+
+    /// The list `variables` builds from a toolset's `PATH` and an inherited one.
+    fn merged(toolset: &[PathBuf], inherited: &[PathBuf]) -> Vec<PathBuf> {
+        let environment = MsvcEnvironment {
+            lists: BTreeMap::from([("PATH".into(), toolset.to_vec())]),
+            ..MsvcEnvironment::default()
+        };
+        let inherited = std::env::join_paths(inherited).unwrap();
+        let variables = environment.variables(|_| Some(inherited.clone()));
+        std::env::split_paths(&variables[0].1).collect()
+    }
+
+    #[test]
+    fn drops_other_spellings_of_a_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        // Not canonicalized: Windows' verbatim form would not resolve `..`.
+        let root = temp.path().to_path_buf();
+        let tool = root.join("tool");
+        let other = root.join("Other");
+        std::fs::create_dir_all(&tool).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let spelled = |text: &str| PathBuf::from(text);
+
+        let toolset = [tool.clone(), spelled("/no/such/bin")];
+        let inherited = [
+            // Spellings of the toolset's directories.
+            tool.join(""),
+            tool.join("..").join("tool"),
+            spelled("/no/such/bin/"),
+            spelled("/no//such/./bin"),
+            spelled("\\no\\such\\bin"),
+            spelled(""),
+            // New directories, each followed by another spelling of it.
+            other.clone(),
+            other.join(""),
+            spelled("/missing/dir"),
+            spelled("/missing/dir"),
+            spelled("/missing/dir\\"),
+        ];
+        assert_eq!(
+            merged(&toolset, &inherited),
+            [
+                tool.clone(),
+                spelled("/no/such/bin"),
+                other.clone(),
+                spelled("/missing/dir"),
+            ]
+        );
+
+        // Case is ignored only on Windows, whether or not the path exists.
+        // macOS has its own say about the case of one that does.
+        let mut shouted = vec![spelled("/NO/SUCH/BIN")];
+        if !cfg!(target_os = "macos") {
+            shouted.push(root.join("TOOL"));
+        }
+        let mut expected = toolset.to_vec();
+        if !cfg!(windows) {
+            expected.extend(shouted.clone());
+        }
+        assert_eq!(merged(&toolset, &shouted), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drops_a_link_to_a_directory_already_listed() {
+        let temp = tempfile::tempdir().unwrap();
+        let tool = temp.path().join("tool");
+        let link = temp.path().join("link");
+        std::fs::create_dir(&tool).unwrap();
+        std::os::unix::fs::symlink(&tool, &link).unwrap();
+        let toolset = std::slice::from_ref(&tool);
+        assert_eq!(merged(toolset, std::slice::from_ref(&link)), toolset);
+        assert!(same_path(&link, &tool));
+    }
+
+    #[test]
+    fn resolves_each_directory_once() {
+        let resolved = std::cell::RefCell::new(Vec::new());
+        let resolve = |path: &Path| {
+            resolved.borrow_mut().push(path.as_os_str().to_owned());
+            Err(io::ErrorKind::NotFound.into())
+        };
+        let paths = ["/vs/bin", "/a", "/b", "/a/", "/c", "/a/", "/b", "/vs/bin/"];
+        let joined = std::env::join_paths(paths).unwrap();
+        let assert_once = || {
+            let mut seen = resolved.take();
+            let total = seen.len();
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), total, "{seen:?}");
+            assert!(total > 0);
+        };
+
+        let environment = MsvcEnvironment {
+            lists: BTreeMap::from([
+                ("LIB".into(), vec![PathBuf::from("/vs/bin")]),
+                ("PATH".into(), vec![PathBuf::from("/vs/bin")]),
+            ]),
+            ..MsvcEnvironment::default()
+        };
+        environment.variables_with(|_| Some(joined.clone()), &mut Directories::new(resolve));
+        assert_once();
+
+        from_tool_with(
+            Path::new("/vs/cl.exe"),
+            &[(os("PATH"), joined.clone())],
+            |_| Some(std::env::join_paths(["/x", "/y", "/z"]).unwrap()),
+            &mut Directories::new(resolve),
+        );
+        assert_once();
     }
 
     #[test]
