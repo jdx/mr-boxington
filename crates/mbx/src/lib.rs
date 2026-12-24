@@ -73,6 +73,7 @@ mod cc;
 mod compiler_warm;
 mod compilers;
 mod debug_map;
+mod detached;
 mod digest_ledger;
 mod disk_usage;
 mod elastic;
