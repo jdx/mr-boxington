@@ -139,7 +139,7 @@ pub struct S3RemoteCacheConfig {
     /// Credentials used to sign requests.
     ///
     /// `None` reads a public bucket with unsigned requests. Such a client never
-    /// sends a write; every attempt at one is an error.
+    /// sends a write.
     pub credentials: Option<S3Credentials>,
     /// Maximum time allowed to establish a connection.
     pub connect_timeout: Duration,

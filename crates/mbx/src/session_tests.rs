@@ -3385,3 +3385,30 @@ fn only_an_informational_print_leaves_nothing_to_compile() {
     assert!(!only(&["src/lib.rs", "--print", "native-static-libs"]));
     assert!(!only(&["src/lib.rs", "--print=link-args=out.txt"]));
 }
+
+#[tokio::test]
+async fn a_remote_this_build_may_not_use_is_not_checked_for_its_client_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    // No namespace, which building the client would refuse.
+    let remote = crate::config::RemoteSettings {
+        url: Some("s3://cache-bucket".into()),
+        s3_anonymous: true,
+        trust_writes: true,
+        ..Default::default()
+    };
+    let config = |mode| Config {
+        remote: crate::config::RemoteSettings {
+            mode,
+            ..remote.clone()
+        },
+        ..Config::for_test(directory.path())
+    };
+
+    let write_only = config(mbx_cache_core::RemoteCacheMode::WriteOnly);
+    let disabled = action_remote_cache(&write_only, directory.path()).await;
+    assert!(disabled.unwrap().is_none());
+
+    let read_write = config(mbx_cache_core::RemoteCacheMode::ReadWrite);
+    let refused = action_remote_cache(&read_write, directory.path()).await;
+    assert!(refused.is_err());
+}

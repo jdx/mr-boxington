@@ -1520,10 +1520,12 @@ fn origin_marker_from_output(output: &[u8]) -> Option<String> {
 }
 
 async fn action_remote_cache(config: &Config, store: &Path) -> Result<Option<AgentRemoteCache>> {
-    let Some(client) = crate::remote::remote_client(config).await? else {
+    // Before the client, so a remote this build may not use is not held to
+    // settings only its client needs.
+    let Some(mode) = config.remote.effective_mode() else {
         return Ok(None);
     };
-    let Some(mode) = config.remote.effective_mode() else {
+    let Some(client) = crate::remote::remote_client(config).await? else {
         return Ok(None);
     };
     Ok(Some(AgentRemoteCache {
