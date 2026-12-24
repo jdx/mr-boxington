@@ -3411,4 +3411,13 @@ async fn a_remote_this_build_may_not_use_is_not_checked_for_its_client_settings(
     let read_write = config(mbx_cache_core::RemoteCacheMode::ReadWrite);
     let refused = action_remote_cache(&read_write, directory.path()).await;
     assert!(refused.is_err());
+
+    // The setting disables nothing on another kind of remote. It is refused
+    // there, so a trusted job that inherits it does not quietly stop publishing.
+    let mut elsewhere = write_only;
+    elsewhere.remote.url = Some("https://cache.example.com".into());
+    elsewhere.remote.namespace = Some("acme".into());
+    let refused = action_remote_cache(&elsewhere, directory.path()).await;
+    let refusal = refused.err().unwrap().to_string();
+    assert!(refusal.contains("apply to an s3:// remote"), "{refusal}");
 }

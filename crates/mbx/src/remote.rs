@@ -302,23 +302,13 @@ pub async fn connect(config: &Config) -> Result<Option<ConnectedRemote>> {
     )
 }
 
-/// Whether the URL names an object store. Read from the parsed URL, which
-/// lowercases the scheme, so this agrees with how the client is built.
+/// Whether the URL names an object store.
 fn is_s3_remote(config: &Config) -> bool {
-    remote_scheme(config).is_some_and(|scheme| scheme == "s3")
+    config.remote.scheme().as_deref() == Some("s3")
 }
 
 fn is_oci_remote(config: &Config) -> bool {
-    remote_scheme(config).is_some_and(|scheme| scheme == "oci")
-}
-
-fn remote_scheme(config: &Config) -> Option<String> {
-    config
-        .remote
-        .url
-        .as_deref()
-        .and_then(|url| url.trim().parse::<Url>().ok())
-        .map(|url| url.scheme().to_string())
+    config.remote.scheme().as_deref() == Some("oci")
 }
 
 impl AwsEnvironment {

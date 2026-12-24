@@ -1391,11 +1391,20 @@ impl Default for RemoteSettings {
 }
 
 impl RemoteSettings {
+    /// The URL's scheme, which picks the backend. Read from the parsed URL,
+    /// which lowercases it, so every reader agrees with how the client is built.
+    pub(crate) fn scheme(&self) -> Option<String> {
+        let url: url::Url = self.url.as_deref()?.trim().parse().ok()?;
+        Some(url.scheme().to_string())
+    }
+
     /// The mode this build may use, after the write policy and what the remote
     /// itself allows. `None` when that leaves nothing to do.
     pub fn effective_mode(&self) -> Option<RemoteCacheMode> {
         let mode = crate::policy::effective_remote_cache_mode(self.mode, self.trust_writes)?;
-        if !self.s3_anonymous {
+        // With any other scheme the setting is a mistake, which building the
+        // client reports.
+        if !self.s3_anonymous || self.scheme().as_deref() != Some("s3") {
             return Some(mode);
         }
         // Nothing can be published without credentials.
@@ -4384,6 +4393,7 @@ default = "rust-lld"
             let config = configured(
                 None,
                 &[
+                    ("MBX_REMOTE_URL", "s3://cache-bucket"),
                     ("MBX_REMOTE_MODE", mode),
                     ("MBX_REMOTE_TRUST_WRITES", "true"),
                     ("MBX_REMOTE_S3_ANONYMOUS", "true"),
