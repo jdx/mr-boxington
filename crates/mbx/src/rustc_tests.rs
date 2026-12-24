@@ -2425,6 +2425,21 @@ fn bypassed_library_incremental_gate_keeps_safe_and_rejects_optimized_invocation
 }
 
 #[test]
+fn eager_reuse_keeps_bypassed_state_unless_ci_is_sharing_it() {
+    // Learned reuse alone, as a local build has by default.
+    assert!(bypassed_library_reuse_requested(true, false, false, false));
+    // `eager_incremental` and `shared_incremental` turn learned reuse off.
+    assert!(bypassed_library_reuse_requested(false, true, false, false));
+    assert!(bypassed_library_reuse_requested(false, true, true, false));
+    assert!(bypassed_library_reuse_requested(false, true, false, true));
+    // A CI runner starts without the state, and nothing carries it there.
+    assert!(!bypassed_library_reuse_requested(false, true, true, true));
+    assert!(!bypassed_library_reuse_requested(
+        false, false, false, false
+    ));
+}
+
+#[test]
 fn a_link_bypass_keeps_state_for_any_unit_but_a_build_script() {
     let arguments = |crate_type: &str, name: &str| {
         [

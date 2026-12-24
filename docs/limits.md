@@ -245,7 +245,11 @@ including `staticlib`, `cdylib`, or `dylib` (such as Tauri's
 compiles it with its own incremental state, as it does a workspace crate that
 keeps changing, so an edit recompiles only what changed. Setting
 [`learned_incremental`](/incremental) (`MBX_LEARNED_INCREMENTAL=0`)
-to `false` turns that off.
+to `false` turns that off, unless
+[`eager_incremental`](/incremental#eager-incremental-reuse) or
+[`shared_incremental`](/configuration#shared-incremental) is on: either one
+keeps this state by itself. The exception is CI with `shared_incremental` on,
+where nothing would carry it to the next runner.
 
 Some hosts cannot be described. They get no linker identity, so none of their
 native links are cached:
@@ -271,8 +275,9 @@ A workspace test, binary, example, or proc macro whose link bypasses for one
 of these reasons, or for any reason in the next section, still compiles with
 its own incremental state, as an uncached library does. Only the link stays
 out of the cache; an edit recompiles only what changed. Build scripts are
-left out, and [`learned_incremental`](/incremental) (`MBX_LEARNED_INCREMENTAL=0`)
-turns it off.
+left out. The same settings control this as for an uncached library:
+[`learned_incremental`](/incremental) (`MBX_LEARNED_INCREMENTAL=0`) turns it
+off only when `eager_incremental` and `shared_incremental` are off.
 
 ### Linker overrides and link arguments
 

@@ -3050,16 +3050,25 @@ pub(crate) enum Bypass {
 /// keeping state, and the churn streak that gates cacheable crates has
 /// nothing to decide here.
 ///
+/// Eager reuse replaces learned reuse for the session, so it asks for this
+/// state too. The exception is CI sharing incremental state, which is on by
+/// default there: nothing carries a bypassed unit's state to the next runner.
+///
 /// Keyed on the whole argument list, which names the unit's output directory
 /// and metadata, so another profile, target, or feature set gets its own
 /// directory.
 fn bypassed_library_incremental_is_enabled(
     fresh_sessions: bool,
     arguments: &[OsString],
-    learned_requested: bool,
+    reuse_requested: bool,
     verify: bool,
 ) -> bool {
-    learned_requested && !verify && mbx_incremental_is_safe(arguments, fresh_sessions)
+    reuse_requested && !verify && mbx_incremental_is_safe(arguments, fresh_sessions)
+}
+
+/// Whether this session's settings keep private state for a bypassed unit.
+fn bypassed_library_reuse_requested(learned: bool, eager: bool, shared: bool, ci: bool) -> bool {
+    learned || (eager && !(shared && ci))
 }
 
 #[cfg(test)]
@@ -3094,7 +3103,12 @@ pub(crate) fn bypassed_library_incremental(
     if !bypassed_library_incremental_is_enabled(
         compiler_builds_sessions_from_scratch(rustc),
         arguments,
-        session::learned_incremental_requested(),
+        bypassed_library_reuse_requested(
+            session::learned_incremental_requested(),
+            session::eager_incremental_requested(),
+            session::shared_incremental_requested(),
+            crate::policy::is_ci(),
+        ),
         session::verify_requested(),
     ) || !bypassed_unit_keeps_incremental_state(arguments, bypass)
         || arguments.iter().any(|argument| {
