@@ -3,8 +3,8 @@
 //! so the unit's first edit starts from state instead of creating it. The
 //! state stays in the checkout; an edited unit stays private.
 use super::shared_state::{
-    convlib_outputs, forget_predictions_of, fresh_runner, latest_session_actions,
-    write_converging_project,
+    add_unedited_module, convlib_outputs, forget_predictions_of, fresh_runner,
+    latest_session_actions, reused_objects, rustc_remaps_carried_state, write_converging_project,
 };
 use super::*;
 
@@ -753,4 +753,45 @@ fn a_path_dependency_outside_the_workspace_gets_no_baseline_state() {
         "{cold}"
     );
     assert_eq!(units_with_state(store.path(), &project), 1, "{cold}");
+}
+
+/// With `shared_incremental_any_path` alone, a checkout with no state for an
+/// edited unit starts from the state another checkout holds.
+#[test]
+fn any_path_starts_an_edit_from_another_checkouts_state() {
+    if !rustc_remaps_carried_state() {
+        return;
+    }
+    let anywhere = [("MBX_SHARED_INCREMENTAL_ANY_PATH", "1")];
+    let store = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    for project in [&first, &second] {
+        write_baseline_project(project.path());
+        add_unedited_module(project.path());
+    }
+    let build = |project: &Path, name: &str| {
+        build_with(project, store.path(), &reports.path().join(name), &anywhere)
+    };
+    build(first.path(), "first.json");
+    let (clone, _) = build(second.path(), "clone.json");
+    assert_eq!(clone["misses"].as_u64(), Some(0), "{clone}");
+
+    edit_base(second.path(), 21);
+    add_unedited_module(second.path());
+    let (_, stderr) = build(second.path(), "edit.json");
+    let compiled = latest_compilations(store.path());
+    assert!(
+        compiled
+            .iter()
+            .any(|unit| unit.krate == "base" && unit.state.as_deref() == Some("seeded")),
+        "{compiled:#?}\n{stderr}"
+    );
+    assert!(
+        reused_objects(store.path(), "base") > 0,
+        "rustc should reuse the unedited module's object"
+    );
+    assert_eq!(run_above(second.path()), "42");
+    eprintln!("{compiled:#?}");
 }

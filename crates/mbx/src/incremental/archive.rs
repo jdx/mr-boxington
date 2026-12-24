@@ -387,6 +387,110 @@ pub(crate) fn pack_unit(
     Ok(Some(raw_bytes))
 }
 
+/// Marks a unit whose newest session was compiled with its working directory
+/// remapped, so another checkout can start from it.
+const REMAPPED_MARKER: &str = "cwd-remapped";
+
+/// Record whether the session this compilation left in `unit_dir` fits any
+/// checkout.
+pub(crate) fn mark_remapped(unit_dir: &Path, remapped: bool) {
+    let marker = unit_dir.join(REMAPPED_MARKER);
+    if remapped {
+        let _ = std::fs::write(marker, b"");
+    } else {
+        let _ = std::fs::remove_file(marker);
+    }
+}
+
+/// Copy into `unit_dir` the newest remapped session that another checkout
+/// holds for the same unit, returning the copied bytes.
+///
+/// The checkouts are the siblings of this one under the incremental root. The
+/// donor's session lock is held while it is read, so a session rustc is using
+/// or removing is skipped. The build must hold its lease on this checkout, as
+/// for [`unpack_unit`].
+pub(crate) fn seed_unit(unit_dir: &Path) -> Result<Option<u64>> {
+    let not_a_unit = || eyre!("{} is not a unit directory", unit_dir.display());
+    let name = unit_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| valid_unit_name(name))
+        .ok_or_else(not_a_unit)?;
+    let units_dir = unit_dir.parent().ok_or_else(not_a_unit)?;
+    let checkout = units_dir.parent().ok_or_else(not_a_unit)?;
+    let root = checkout.parent().ok_or_else(not_a_unit)?;
+    let mut donors: Vec<_> = std::fs::read_dir(root)?
+        .flatten()
+        .filter(|entry| Some(entry.file_name().as_os_str()) != checkout.file_name())
+        .map(|entry| entry.path().join(UNITS_DIR).join(name))
+        .filter(|donor| donor.join(REMAPPED_MARKER).is_file())
+        .filter_map(|donor| {
+            let (session, lock) = finished_sessions(&donor).pop()?;
+            let modified = session.metadata().and_then(|data| data.modified()).ok()?;
+            Some((modified, session, lock))
+        })
+        .collect();
+    donors.sort();
+    while let Some((_, session, lock_path)) = donors.pop() {
+        match seed_from(units_dir, name, &session, &lock_path) {
+            Ok(Some(bytes)) => return Ok(Some(bytes)),
+            Ok(None) => {}
+            // Another donor may still do.
+            Err(error) => log::debug!(
+                "incremental state was not copied from {}: {error:#}",
+                session.display()
+            ),
+        }
+    }
+    Ok(None)
+}
+
+/// Copy one donor session into the unit `name` under `units_dir`.
+fn seed_from(
+    units_dir: &Path,
+    name: &str,
+    session: &Path,
+    lock_path: &Path,
+) -> Result<Option<u64>> {
+    // Opened, never created: see [`pack_unit`].
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    if lock.try_lock().is_err() || !is_real_directory(session) {
+        return Ok(None);
+    }
+    let unit = match export_unit(name.to_string(), session, lock_path) {
+        Ok(Some(unit)) => unit,
+        Ok(None) => return Ok(None),
+        Err(LeftOut::Name(reason) | LeftOut::Other(reason)) => bail!(reason),
+    };
+    let stem = session_stem(&unit.session).ok_or_else(|| eyre!("not a finished session"))?;
+    let staging = StagingDir::create(units_dir)?;
+    let staged = staging
+        .path
+        .join(name)
+        .join(&unit.krate)
+        .join(&unit.session);
+    std::fs::create_dir_all(&staged)?;
+    let mut bytes = 0u64;
+    for (relative, source) in &unit.files {
+        let destination = relative
+            .split('/')
+            .fold(staged.clone(), |path, part| path.join(part));
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // A clone or a copy, never a link: rustc may rewrite either side.
+        mbx_cache_core::clone_or_copy(source, &destination)
+            .wrap_err_with(|| format!("could not copy {}", source.display()))?;
+        bytes = bytes.saturating_add(std::fs::metadata(&destination)?.len());
+    }
+    drop(lock);
+    let published = publish_staged(units_dir, &staging, name, &unit.krate, &stem, &unit.session)?;
+    Ok(published.then_some(bytes))
+}
+
 /// Unpack `packed`, the state of the unit at `unit_dir` compiling the crate
 /// `crate_name`, into place.
 ///
@@ -1082,7 +1186,15 @@ impl Import {
             );
         }
         let published = unit.staged
-            && self.publish(name, unit).map_err(|error| {
+            && publish_staged(
+                &self.units_dir,
+                &self.staging,
+                name,
+                &unit.krate,
+                &unit.stem,
+                unit.session.as_deref().expect("checked above"),
+            )
+            .map_err(|error| {
                 eyre!(
                     "could not restore unit {name} from {}: {error:#}",
                     self.archive.display()
@@ -1094,94 +1206,94 @@ impl Import {
             Unpacked::Kept
         })
     }
+}
 
-    /// Move one staged unit's session into the checkout, as rustc leaves a
-    /// session it finished. Returns whether it was published; a unit that
-    /// another build gave state meanwhile, that a compiler is using, or whose
-    /// directories are not real directories is skipped.
-    fn publish(&self, name: &str, unit: &UnitImport) -> Result<bool> {
-        let unit_dir = self.units_dir.join(name);
-        if holds_finished_session(&unit_dir) {
-            return Ok(false);
-        }
-        let mut placement = Placement::default();
-        let crate_dir = unit_dir.join(&unit.krate);
-        for directory in [&unit_dir, &crate_dir] {
-            match ensure_directory(directory)? {
-                Directory::Created => placement.created.push(directory.clone()),
-                Directory::Existing => {}
-                Directory::NotReal => {
-                    log::warn!(
-                        "incremental state for unit {name} was not restored: {} is not a directory, and nothing is written through a link",
-                        directory.display()
-                    );
-                    return Ok(false);
-                }
-            }
-        }
-        let lock_path = crate_dir.join(format!("{}.lock", unit.stem));
-        match std::fs::symlink_metadata(&lock_path) {
-            Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => {
+/// Move one staged unit's session into the checkout, as rustc leaves a
+/// session it finished. Returns whether it was published; a unit that
+/// another build gave state meanwhile, that a compiler is using, or whose
+/// directories are not real directories is skipped.
+fn publish_staged(
+    units_dir: &Path,
+    staging: &StagingDir,
+    name: &str,
+    krate: &str,
+    stem: &str,
+    session_name: &str,
+) -> Result<bool> {
+    let unit_dir = units_dir.join(name);
+    if holds_finished_session(&unit_dir) {
+        return Ok(false);
+    }
+    let mut placement = Placement::default();
+    let crate_dir = unit_dir.join(krate);
+    for directory in [&unit_dir, &crate_dir] {
+        match ensure_directory(directory)? {
+            Directory::Created => placement.created.push(directory.clone()),
+            Directory::Existing => {}
+            Directory::NotReal => {
                 log::warn!(
-                    "incremental state for unit {name} was not restored: {} is not a file",
-                    lock_path.display()
+                    "incremental state for unit {name} was not restored: {} is not a directory, and nothing is written through a link",
+                    directory.display()
                 );
                 return Ok(false);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                placement.lock_path = Some(lock_path.clone());
-            }
-            Err(error) => {
-                return Err(error)
-                    .wrap_err_with(|| format!("could not read {}", lock_path.display()));
-            }
         }
-        // rustc creates a session's lock file and then locks it, as here. A
-        // lock held elsewhere means a compiler is using that session, and the
-        // lock file is then its own.
-        let mut lock = fslock::LockFile::open(&lock_path)
-            .wrap_err_with(|| format!("could not create {}", lock_path.display()))?;
-        if !lock
-            .try_lock()
-            .wrap_err_with(|| format!("could not lock {}", lock_path.display()))?
-        {
-            placement.lock_path = None;
-            return Ok(false);
-        }
-        placement.lock = Some(lock);
-        let session_name = unit.session.as_deref().expect("checked before publishing");
-        let session = crate_dir.join(session_name);
-        // A compiler that finished a session meanwhile wins.
-        //
-        // This check and the rename below are not atomic. A compiler that
-        // starts after the check and finishes before the rename gives the
-        // unit a second finished session under its own lock, beside this
-        // one. rustc then starts from whichever it finds newest and removes
-        // the other. The window is left open: rustc takes no lock that covers
-        // a whole crate directory, so there is nothing to hold across it.
-        if std::fs::symlink_metadata(&session).is_ok() || holds_finished_session(&unit_dir) {
-            return Ok(false);
-        }
-        let staged = self
-            .staging
-            .path
-            .join(name)
-            .join(&unit.krate)
-            .join(session_name);
-        std::fs::rename(&staged, &session).wrap_err_with(|| {
-            format!(
-                "could not rename {} to {}",
-                staged.display(),
-                session.display()
-            )
-        })?;
-        placement.published = true;
-        // Restored state is in use, not abandoned, as far as collection is
-        // concerned.
-        write_stamp(&use_stamp_path(&unit_dir), b"", SystemTime::now());
-        Ok(true)
     }
+    let lock_path = crate_dir.join(format!("{stem}.lock"));
+    match std::fs::symlink_metadata(&lock_path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            log::warn!(
+                "incremental state for unit {name} was not restored: {} is not a file",
+                lock_path.display()
+            );
+            return Ok(false);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            placement.lock_path = Some(lock_path.clone());
+        }
+        Err(error) => {
+            return Err(error).wrap_err_with(|| format!("could not read {}", lock_path.display()));
+        }
+    }
+    // rustc creates a session's lock file and then locks it, as here. A
+    // lock held elsewhere means a compiler is using that session, and the
+    // lock file is then its own.
+    let mut lock = fslock::LockFile::open(&lock_path)
+        .wrap_err_with(|| format!("could not create {}", lock_path.display()))?;
+    if !lock
+        .try_lock()
+        .wrap_err_with(|| format!("could not lock {}", lock_path.display()))?
+    {
+        placement.lock_path = None;
+        return Ok(false);
+    }
+    placement.lock = Some(lock);
+    let session = crate_dir.join(session_name);
+    // A compiler that finished a session meanwhile wins.
+    //
+    // This check and the rename below are not atomic. A compiler that
+    // starts after the check and finishes before the rename gives the
+    // unit a second finished session under its own lock, beside this
+    // one. rustc then starts from whichever it finds newest and removes
+    // the other. The window is left open: rustc takes no lock that covers
+    // a whole crate directory, so there is nothing to hold across it.
+    if std::fs::symlink_metadata(&session).is_ok() || holds_finished_session(&unit_dir) {
+        return Ok(false);
+    }
+    let staged = staging.path.join(name).join(krate).join(session_name);
+    std::fs::rename(&staged, &session).wrap_err_with(|| {
+        format!(
+            "could not rename {} to {}",
+            staged.display(),
+            session.display()
+        )
+    })?;
+    placement.published = true;
+    // Restored state is in use, not abandoned, as far as collection is
+    // concerned.
+    write_stamp(&use_stamp_path(&unit_dir), b"", SystemTime::now());
+    Ok(true)
 }
 
 /// What publishing one unit created, undone unless it was published.

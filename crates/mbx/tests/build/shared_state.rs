@@ -40,7 +40,7 @@ fn edit_base(project: &Path, value: u32) {
 
 /// A module [`edit_base`] does not change, so that there is an object for the
 /// next compilation to reuse.
-fn add_unedited_module(project: &Path) {
+pub(super) fn add_unedited_module(project: &Path) {
     let source = project.join("base/src/lib.rs");
     let mut text = std::fs::read_to_string(&source).unwrap();
     text.push_str("pub mod unedited { pub fn value() -> u32 { 7 } }\n");
@@ -51,7 +51,7 @@ fn add_unedited_module(project: &Path) {
 /// itself: rustc links a reused object from the imported state, and writes a
 /// rebuilt one after creating its session. Equal times could be either, so they
 /// do not count.
-fn reused_objects(store: &Path, krate: &str) -> usize {
+pub(super) fn reused_objects(store: &Path, krate: &str) -> usize {
     let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
     let prefix = format!("{krate}-");
     let locks = find_files(&store.join("incremental"), |path| {
@@ -873,7 +873,7 @@ fn state_from_another_checkout_path_warns_once_and_is_not_used() {
 /// CI turns the mode on unless the setting turns it off.
 /// Whether this rustc can be remapped: `-Zremap-cwd-prefix` carries state
 /// only where rustc leaves a finished session untouched.
-fn rustc_remaps_carried_state() -> bool {
+pub(super) fn rustc_remaps_carried_state() -> bool {
     let output = Command::new("rustc").arg("-vV").output().unwrap();
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     let release = text

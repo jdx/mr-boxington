@@ -847,3 +847,59 @@ fn a_crate_directory_is_the_crate_and_its_id_with_or_without_a_name_after_it() {
     assert!(!crate_directory_of("other-2bcu16303jk4e", "base"));
     assert!(!crate_directory_of("base", "base"));
 }
+
+/// Seed `UNIT_A` of the fixture's checkout from a sibling checkout.
+fn seed(fixture: &Fixture) -> Option<u64> {
+    seed_unit(&fixture.unit(UNIT_A)).unwrap()
+}
+
+fn sibling_units(fixture: &Fixture, checkout: &str) -> PathBuf {
+    fixture._temp.path().join(checkout).join(UNITS_DIR)
+}
+
+#[test]
+fn a_unit_is_seeded_from_another_checkouts_remapped_session() {
+    let target = fixture();
+    let donor = sibling_units(&target, "other");
+    finished_unit(&donor, UNIT_A, SESSION, b"graph");
+    mark_remapped(&donor.join(UNIT_A), true);
+
+    assert_eq!(seed(&target), Some(11));
+    assert_eq!(read_tree(&target.unit(UNIT_A)), expected_unit(b"graph"));
+    // A unit that holds state keeps it.
+    assert_eq!(seed(&target), None);
+}
+
+#[test]
+fn a_session_that_was_not_remapped_is_not_copied() {
+    let target = fixture();
+    let donor = sibling_units(&target, "other");
+    finished_unit(&donor, UNIT_A, SESSION, b"graph");
+    assert_eq!(seed(&target), None);
+    mark_remapped(&donor.join(UNIT_A), true);
+    mark_remapped(&donor.join(UNIT_A), false);
+    assert_eq!(seed(&target), None);
+    assert!(!target.unit(UNIT_A).exists());
+}
+
+#[test]
+fn a_locked_or_unfinished_donor_session_is_not_copied() {
+    let target = fixture();
+    let donor = sibling_units(&target, "other");
+    finished_unit(&donor, UNIT_A, SESSION, b"graph");
+    mark_remapped(&donor.join(UNIT_A), true);
+    let lock =
+        std::fs::File::open(donor.join(UNIT_A).join(CRATE).join(format!("{STEM}.lock"))).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(seed(&target), None);
+    drop(lock);
+
+    let crate_dir = donor.join(UNIT_A).join(CRATE);
+    std::fs::rename(
+        crate_dir.join(SESSION),
+        crate_dir.join(format!("{STEM}-working")),
+    )
+    .unwrap();
+    assert_eq!(seed(&target), None);
+    assert!(!target.unit(UNIT_A).exists());
+}

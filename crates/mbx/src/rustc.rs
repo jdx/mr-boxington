@@ -488,9 +488,16 @@ fn compile_cached(
     let carry_state = lookup_first == LookupFirst::EagerPublish;
     // A baseline is stored the same way, without its state.
     let publish_eager = carry_state || lookup_first == LookupFirst::Baseline;
-    // With `shared_incremental_any_path`, a unit that carries state compiles
-    // with its working directory remapped, so the state fits any checkout.
-    let cwd_remap = (carry_state
+    // With `shared_incremental_any_path` and without shared state, a learned
+    // build's workspace units, private ones included, keep state that another
+    // checkout on this machine can copy.
+    let seeding = baseline_enabled
+        && !session::shared_incremental_requested()
+        && session::shared_incremental_any_path_requested()
+        && source_is_in_workspace(&compilation);
+    // With `shared_incremental_any_path`, a unit whose state another checkout
+    // may use compiles with its working directory remapped.
+    let cwd_remap = ((carry_state || seeding)
         && wrapper_argument.is_none()
         && session::shared_incremental_any_path_requested())
     .then(|| cwd_remap_for(rustc, &arguments, invocation.crate_name()))
@@ -856,6 +863,30 @@ fn compile_cached(
                 session::report_shim_debug(&format!(
                     "incremental state was not fetched: {error:#}"
                 ));
+            }
+        }
+    }
+    // A unit with no state in this checkout starts from another checkout's.
+    if seeding
+        && cwd_remapped
+        && learned.engaged()
+        && let Some(unit) = learned.directory.as_deref()
+        && !incremental::holds_finished_session(unit)
+    {
+        match incremental::archive::seed_unit(unit) {
+            Ok(None) => {}
+            Ok(Some(bytes)) => {
+                session::report_shim_debug(&format!(
+                    "copied {bytes} bytes of incremental state from another checkout for {}",
+                    invocation.crate_name()
+                ));
+                learned.incremental_state = Some(IncrementalState {
+                    source: "seeded".into(),
+                    reason: None,
+                });
+            }
+            Err(error) => {
+                session::report_shim_debug(&format!("incremental state was not copied: {error:#}"))
             }
         }
     }
@@ -1423,6 +1454,10 @@ fn compile_cached(
     let mut compiler_input_invalid = false;
     let mut dep_info_saved = false;
     if output.status.success() {
+        // What another checkout may copy.
+        if let Some(unit) = learned.directory.as_deref() {
+            incremental::archive::mark_remapped(unit, cwd_remapped);
+        }
         // A successful edit can replace the unit's churn and dep-info together.
         // Never attach dep-info to a different unit or a non-workspace record.
         let mut record_compiled = || {

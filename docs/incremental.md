@@ -80,7 +80,8 @@ projects measured, and the first edit then costs what later edits do.
   [Storage and collection](#storage-and-collection). A checkout that restores
   a crate from the cache compiles nothing and keeps no state for it, so its
   first edit to that crate compiles from scratch once, as rustc cannot use
-  state written at another path. A workspace crate that misses in such a
+  state written at another path, unless it can
+  [copy state from another checkout](#copy-state-between-local-checkouts). A workspace crate that misses in such a
   checkout compiles with state, which takes a little longer than without.
 - The stored result has the key of a result compiled with state, the one CI
   uses under `shared_incremental`. A local build restores what CI stored for a
@@ -420,6 +421,26 @@ workspace members is normally the workspace root.
 - **Give jobs that share a cache the same setting.** mbx remembers one previous
   result for each crate, so a build of the other kind can replace it, and the
   next edit then compiles that crate without carried state.
+
+##### Copy state between local checkouts
+
+Outside CI, the setting also works on its own, without `shared_incremental`:
+
+```toml
+# .mbx.toml
+shared_incremental_any_path = true
+```
+
+A new clone restores its workspace crates from the cache and has no state for
+them. When you then edit one, mbx copies the newest state another checkout on
+the same machine holds for that crate, and rustc compiles the edit from it.
+Nothing extra is stored or uploaded: the state is copied between directories on
+disk, by a file system clone where one is available.
+
+The source checkout must have compiled the crate with the setting on, with the
+same compiler, flags and dependencies, under the same store. The further its
+source is from yours, the less rustc reuses. State a compiler is using is not
+copied. `shared_incremental = false` turns copying off.
 
 State restored at another path is still subject to the other limits above: it
 helps as far as rustc would have reused it in the directory it came from.
