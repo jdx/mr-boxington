@@ -236,7 +236,10 @@ including `staticlib`, `cdylib`, or `dylib` (such as Tauri's
 compiles it with its own incremental state, as it does a workspace crate that
 keeps changing, so an edit recompiles only what changed. Setting
 [`learned_incremental`](/incremental) (`MBX_LEARNED_INCREMENTAL=0`)
-to `false` turns that off.
+to `false` turns that off. [`eager_incremental`](/incremental#eager-incremental-reuse)
+and [`shared_incremental`](/configuration#shared-incremental) keep this state
+as well, except in CI with `shared_incremental` on, where nothing would carry
+it to the next runner.
 
 Some hosts cannot be described. They get no linker identity, so none of their
 native links are cached:

@@ -3876,6 +3876,55 @@ fn a_staticlib_the_cache_bypasses_still_compiles_incrementally() {
 }
 
 #[test]
+fn a_bypassed_staticlib_keeps_its_state_under_eager_and_shared_reuse() {
+    let reports = tempfile::tempdir().unwrap();
+    // A project for each store: `target` points into the store that built it.
+    let project = || {
+        let project = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        let manifest = project.path().join("Cargo.toml");
+        let mut text = std::fs::read_to_string(&manifest).unwrap();
+        text.push_str("\n[lib]\ncrate-type = [\"staticlib\", \"rlib\"]\n");
+        std::fs::write(&manifest, text).unwrap();
+        generate_lockfile(project.path());
+        project
+    };
+
+    for setting in ["MBX_EAGER_INCREMENTAL", "MBX_SHARED_INCREMENTAL"] {
+        let project = project();
+        let store = tempfile::tempdir().unwrap();
+        for revision in 1..=2 {
+            edit_project(project.path(), revision);
+            build_with(
+                project.path(),
+                store.path(),
+                &reports.path().join(format!("{setting}-{revision}.json")),
+                &[(setting, "1")],
+            );
+        }
+        assert_eq!(
+            bypassed_incremental_states(store.path()),
+            [
+                ("cold".to_string(), Some("empty-directory".to_string())),
+                ("existing".to_string(), None),
+            ],
+            "{setting}"
+        );
+    }
+
+    // A CI runner sharing state starts without it, so keeping it buys nothing.
+    let project = project();
+    let ci = tempfile::tempdir().unwrap();
+    build_with(
+        project.path(),
+        ci.path(),
+        &reports.path().join("ci.json"),
+        &[("CI", "true")],
+    );
+    assert_eq!(learned_sessions(ci.path()), 0);
+}
+
+#[test]
 fn a_binary_whose_link_bypasses_still_compiles_incrementally() {
     let store = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
