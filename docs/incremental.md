@@ -14,6 +14,7 @@ defaults in place for a normal edit/build loop.
 | Learned incremental reuse | Intermediate work from a crate's first compile and from earlier source edits | Private to one checkout |
 | Eager incremental reuse | Private intermediate work saved on the first compilation | One checkout, locally or in CI |
 | Shared incremental state | Eager reuse whose state cached results carry to the next build; on by default in CI | One checkout path, across runners |
+| State from unedited compiles | Learned reuse whose first edit in a new checkout starts from the state of the result it restored; [opt-in](#first-edits-in-a-new-checkout) | Any checkout path |
 | Cargo incremental mode | Cargo-managed incremental state | Private to Cargo's target directory |
 
 ## Learned incremental reuse
@@ -80,7 +81,9 @@ projects measured, and the first edit then costs what later edits do.
   [Storage and collection](#storage-and-collection). A checkout that restores
   a crate from the cache compiles nothing and keeps no state for it, so its
   first edit to that crate compiles from scratch once, as rustc cannot use
-  state written at another path. A workspace crate that misses in such a
+  state written at another path.
+  [`shared_incremental_any_path`](#first-edits-in-a-new-checkout)
+  changes that. A workspace crate that misses in such a
   checkout compiles with state, which takes a little longer than without.
 - The stored result has the key of a result compiled with state, the one CI
   uses under `shared_incremental`. A local build restores what CI stored for a
@@ -100,6 +103,42 @@ projects measured, and the first edit then costs what later edits do.
 Set `shared_incremental = false`, or `MBX_SHARED_INCREMENTAL=0`, to store
 nothing that was compiled with state. A workspace crate then compiles without
 state until its first edit, as before.
+
+### First edits in a new checkout
+
+If you often work in new clones or worktrees, the first edit in each compiles
+the edited crate, and every workspace crate above it, from scratch. For a large
+crate, turn on:
+
+```sh
+mbx settings set shared_incremental_any_path true
+```
+
+or set `shared_incremental_any_path = true` in `.mbx.toml`, or
+`MBX_SHARED_INCREMENTAL_ANY_PATH=1`. Leave `shared_incremental` unset. Then:
+
+- a workspace crate compiled unedited is stored with its incremental state.
+- a checkout that restores the crate does not download that state. Its first
+  edit to the crate, or to one below it, fetches the state of the result it
+  restored and compiles from it.
+- edits stay private, as they do without the setting. They pack and store
+  nothing.
+
+It costs more on the builds that are not a first edit:
+
+- An unedited compile also packs and stores its state, about 1 GB for one
+  crate of 1.35 million lines, again for each commit that recompiles
+  it. Cached results and their state are collected together. With a writable
+  remote cache, the state is uploaded too.
+- On stable and beta, crates above a workspace crate start later, on edits too;
+  see the limits [below](#state-that-fits-any-checkout-path).
+
+A small crate can take longer to fetch and unpack its state than to compile, so
+measure a first edit before you keep the setting. If the restored result has no
+state, for example because it was collected, the edit compiles from scratch as
+before. The setting does nothing here with `shared_incremental = false`,
+`eager_incremental = true`, or `learned_incremental = false`, and the
+[limits on carried state](#carry-state-in-the-cache) apply.
 
 ### Where state lives
 
@@ -384,6 +423,10 @@ shared_incremental_any_path = true
 
 or set `MBX_SHARED_INCREMENTAL_ANY_PATH=1`. It is off by default. CI already
 turns `shared_incremental` on.
+
+On a developer machine you can leave out `shared_incremental`, so that only
+unedited compiles carry their state; see
+[First edits in a new checkout](#first-edits-in-a-new-checkout).
 
 A crate that carries state then compiles with rustc's
 `-Zremap-cwd-prefix=.`, which records `.` in place of the working directory.

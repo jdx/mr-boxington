@@ -3086,17 +3086,19 @@ pub(crate) fn shared_incremental_requested() -> bool {
 }
 
 /// Whether carried state is compiled with its working directory remapped, so a
-/// checkout at another path can use it. Only meaningful with
-/// [`shared_incremental_requested`].
+/// checkout at another path can use it. With [`shared_incremental_requested`]
+/// every compile of a workspace unit carries state; with
+/// [`baseline_incremental_requested`] only an unedited one does.
 pub(crate) fn shared_incremental_any_path_requested() -> bool {
     std::env::var_os(SHARED_INCREMENTAL_ANY_PATH_ENV).is_some_and(|value| value == "1")
 }
 
 /// Whether a learned build compiles a workspace unit with private state from
 /// its first compilation and stores that result, so the unit's first edit
-/// finds state to start from. Nothing is packed or fetched: the stored result
-/// is the outputs alone, under the key a result compiled with state has. An
-/// edited unit stays private, as learned reuse keeps it.
+/// finds state to start from. Nothing is packed or fetched, unless
+/// [`shared_incremental_any_path_requested`]: the stored result is the outputs
+/// alone, under the key a result compiled with state has. An edited unit stays
+/// private, as learned reuse keeps it.
 pub(crate) fn baseline_incremental_requested() -> bool {
     std::env::var_os(BASELINE_INCREMENTAL_ENV).is_some_and(|value| {
         value == "1" || (value == "primary" && std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some())

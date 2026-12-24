@@ -980,6 +980,155 @@ fn shared_incremental_any_path_carries_state_to_another_checkout() {
     assert!(warnings(&stderr).is_empty(), "{stderr}");
 }
 
+/// The setting alone, in a local build: only an unedited compile carries its
+/// state. Edits stay private, start in another checkout from the state of the
+/// result that checkout restored, and pack nothing.
+#[test]
+fn any_path_alone_carries_only_the_state_of_unedited_compiles() {
+    if !rustc_remaps_carried_state() {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let build = |project: &Path, name: &str| {
+        let (stats, stderr) = build_with(
+            project,
+            store.path(),
+            &reports.path().join(name),
+            &[("MBX_SHARED_INCREMENTAL_ANY_PATH", "1")],
+        );
+        assert!(warnings(&stderr).is_empty(), "{stderr}");
+        stats
+    };
+    let assert_private = |stats: &serde_json::Value| {
+        assert_eq!(compiled_incrementally(stats), 3, "{stats}");
+        assert_eq!(count(stats, "shared_state_packed_units"), 0, "{stats}");
+        assert_eq!(count(stats, "stored_bytes"), 0, "{stats}");
+    };
+    for checkout in [&first, &second] {
+        write_shared_project(checkout.path());
+        add_unedited_module(checkout.path());
+    }
+
+    let seed = build(first.path(), "seed.json");
+    assert_eq!(count(&seed, "shared_state_packed_units"), 3, "{seed}");
+    let packed = named_packed_state(store.path());
+
+    let warm = build(second.path(), "warm.json");
+    assert_eq!(count(&warm, "hits"), 3, "{warm}");
+    assert_restored(&warm, 0);
+
+    // A new file changes the inputs recorded for the crate, so the store's
+    // previous result for it is now this private edit.
+    std::fs::write(
+        first.path().join("base/src/added.rs"),
+        "pub fn added() {}\n",
+    )
+    .unwrap();
+    edit_base(first.path(), 5);
+    let source = first.path().join("base/src/lib.rs");
+    let text = std::fs::read_to_string(&source).unwrap();
+    std::fs::write(&source, format!("{text}pub mod added;\n")).unwrap();
+    let beside = build(first.path(), "beside.json");
+    assert_private(&beside);
+    assert_restored(&beside, 0);
+    assert_eq!(run_above(first.path()), "10");
+
+    edit_base(second.path(), 21);
+    add_unedited_module(second.path());
+    let edited = build(second.path(), "edited.json");
+    assert_private(&edited);
+    assert_restored(&edited, 3);
+    for krate in ["base", "above"] {
+        let states = incremental_states_of(store.path(), krate);
+        assert_eq!(states.last().unwrap()["source"], "fetched", "{states:?}");
+    }
+    assert_eq!(run_above(second.path()), "42");
+    assert!(
+        reused_objects(store.path(), "base") > 0,
+        "rustc should reuse the unedited module's object"
+    );
+
+    edit_base(second.path(), 22);
+    add_unedited_module(second.path());
+    let again = build(second.path(), "again.json");
+    assert_private(&again);
+    assert_restored(&again, 0);
+    assert_eq!(run_above(second.path()), "44");
+    assert_eq!(named_packed_state(store.path()), packed);
+}
+
+/// A build with the setting off restores another result, so the one remembered
+/// for the next edit no longer holds.
+#[test]
+fn a_restore_without_any_path_forgets_the_result_remembered_with_it() {
+    if !rustc_remaps_carried_state() {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_shared_project(first.path());
+    write_shared_project(second.path());
+    let build = |project: &Path, any_path: &str| {
+        if project.join("target").exists() {
+            wipe_target(project);
+        }
+        let (stats, _) = build_with(
+            project,
+            store.path(),
+            &reports.path().join("stats.json"),
+            &[("MBX_SHARED_INCREMENTAL_ANY_PATH", any_path)],
+        );
+        stats
+    };
+    // Units whose churn record remembers a restored result.
+    let remembered = || {
+        find_files(&store.path().join("incremental"), |path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .into_iter()
+        .filter_map(|path| {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).ok()?).ok()
+        })
+        .filter(|record| !record["restored"].is_null())
+        .count()
+    };
+    build(first.path(), "1");
+    build(first.path(), "0");
+    assert_eq!(remembered(), 0);
+
+    let on = build(second.path(), "1");
+    assert_eq!(count(&on, "hits"), 3, "{on}");
+    assert_eq!(remembered(), 3);
+    let off = build(second.path(), "0");
+    assert_eq!(count(&off, "hits"), 3, "{off}");
+    assert_eq!(remembered(), 0);
+}
+
+/// `shared_incremental = false` stores nothing compiled with state, whatever
+/// the other setting says.
+#[test]
+fn any_path_carries_nothing_with_shared_incremental_off() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_shared_project(project.path());
+    let (stats, _) = build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("off.json"),
+        &[PLAIN[0], ("MBX_SHARED_INCREMENTAL_ANY_PATH", "1")],
+    );
+    assert_eq!(count(&stats, "shared_state_packed_units"), 0, "{stats}");
+    assert_eq!(private_state_files(store.path()), 0);
+    assert!(state_records(store.path()).is_empty());
+}
+
 /// A crate that reads the variable mbx sets for the flag must see the build's
 /// environment, so it compiles again without the remap.
 #[test]

@@ -322,12 +322,23 @@ pub(crate) fn check_description(
 /// Pack the newest finished session of the unit at `unit_dir` into `file`,
 /// returning the packed files' combined size before compression.
 ///
-/// `None` when the unit holds no finished session, or a compiler is using it.
+/// `None` when the unit holds no finished session, a compiler is using it, or
+/// it is more than [`unpack_unit`] would read back.
 pub(crate) fn pack_unit(
     unit_dir: &Path,
     workspace_root: &Path,
     cwd_remapped: bool,
     file: &mut std::fs::File,
+) -> Result<Option<u64>> {
+    pack_unit_within(unit_dir, workspace_root, cwd_remapped, file, UNPACK_LIMITS)
+}
+
+fn pack_unit_within(
+    unit_dir: &Path,
+    workspace_root: &Path,
+    cwd_remapped: bool,
+    file: &mut std::fs::File,
+    limits: Limits,
 ) -> Result<Option<u64>> {
     let name = unit_dir
         .file_name()
@@ -378,6 +389,21 @@ pub(crate) fn pack_unit(
         Ok(None) => return Ok(None),
         Err(LeftOut::Name(reason) | LeftOut::Other(reason)) => bail!(reason),
     };
+    let mut bytes = 0u64;
+    for (_, path) in &unit.files {
+        let metadata = std::fs::metadata(path)
+            .wrap_err_with(|| format!("could not read {}", path.display()))?;
+        bytes = bytes.saturating_add(metadata.len());
+    }
+    // The lock file is an entry of its own.
+    let entries = unit.files.len() as u64 + 1;
+    if bytes > limits.bytes || entries > limits.entries {
+        crate::session::report_shim_debug(&format!(
+            "incremental state was not packed: {bytes} bytes in {entries} entries is more than \
+             a build would unpack"
+        ));
+        return Ok(None);
+    }
     let raw_bytes = write_archive(
         file,
         &Manifest::current(workspace_root, cwd_remapped),
