@@ -1060,6 +1060,56 @@ fn any_path_alone_carries_only_the_state_of_unedited_compiles() {
     assert_eq!(named_packed_state(store.path()), packed);
 }
 
+/// A build with the setting off restores another result, so the one remembered
+/// for the next edit no longer holds.
+#[test]
+fn a_restore_without_any_path_forgets_the_result_remembered_with_it() {
+    if !rustc_remaps_carried_state() {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_shared_project(first.path());
+    write_shared_project(second.path());
+    let build = |project: &Path, any_path: &str| {
+        if project.join("target").exists() {
+            wipe_target(project);
+        }
+        let (stats, _) = build_with(
+            project,
+            store.path(),
+            &reports.path().join("stats.json"),
+            &[("MBX_SHARED_INCREMENTAL_ANY_PATH", any_path)],
+        );
+        stats
+    };
+    // Units whose churn record remembers a restored result.
+    let remembered = || {
+        find_files(&store.path().join("incremental"), |path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .into_iter()
+        .filter_map(|path| {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).ok()?).ok()
+        })
+        .filter(|record| !record["restored"].is_null())
+        .count()
+    };
+    build(first.path(), "1");
+    build(first.path(), "0");
+    assert_eq!(remembered(), 0);
+
+    let on = build(second.path(), "1");
+    assert_eq!(count(&on, "hits"), 3, "{on}");
+    assert_eq!(remembered(), 3);
+    let off = build(second.path(), "0");
+    assert_eq!(count(&off, "hits"), 3, "{off}");
+    assert_eq!(remembered(), 0);
+}
+
 /// `shared_incremental = false` stores nothing compiled with state, whatever
 /// the other setting says.
 #[test]

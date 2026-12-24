@@ -3661,7 +3661,7 @@ fn record_learned_baseline_with_dep_info(
             && existing.sources == sources.key()
             && existing.streak == 0
             && (dep_info.is_none() || existing.dep_info == dep_info)
-            && (restored.is_none() || existing.restored.as_ref() == restored)
+            && existing.restored.as_ref() == restored
         {
             return Ok(());
         }
