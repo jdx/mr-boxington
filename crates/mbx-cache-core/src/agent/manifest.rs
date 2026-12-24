@@ -572,6 +572,46 @@ pub fn update_task_predictions_in_order(
     Ok(kept)
 }
 
+/// Whether writing `merged` over `published` would tell a reader anything new.
+///
+/// Order does not count, and neither does a different measurement of compile
+/// time: every build of the same source measures its own.
+pub(super) fn adds_task_predictions(
+    published: &TaskActionManifest,
+    merged: &TaskActionManifest,
+) -> bool {
+    let published: BTreeMap<_, _> = published
+        .predictions
+        .iter()
+        .map(|prediction| (&prediction.invocation, prediction))
+        .collect();
+    merged.predictions.iter().any(|prediction| {
+        published.get(&prediction.invocation).is_none_or(|known| {
+            known.action != prediction.action
+                || known.adapter != prediction.adapter
+                || (known.payload != prediction.payload
+                    && !same_apart_from_measurements(&known.payload, &prediction.payload))
+        })
+    })
+}
+
+/// Compare two JSON object payloads with each measured compile time reduced to
+/// whether there is one, so that gaining a first measurement still counts as
+/// news. Anything that is not a JSON object only matches byte for byte.
+fn same_apart_from_measurements(known: &str, new: &str) -> bool {
+    let fields = |payload: &str| {
+        let mut fields: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(payload).ok()?;
+        for key in ["compiler_duration_ns", "compiler_cpu_ns"] {
+            if let Some(value) = fields.get_mut(key) {
+                *value = serde_json::Value::Bool(value.as_u64() != Some(0));
+            }
+        }
+        Some(fields)
+    };
+    matches!((fields(known), fields(new)), (Some(known), Some(new)) if known == new)
+}
+
 /// Merge two manifest snapshots through the same bounded durable-LRU rule.
 ///
 /// `required` values from the update side win over the base. `fallbacks` win
@@ -657,6 +697,56 @@ mod tests {
                 sample_prediction("3", "build-script", r#"{"out_dir":"target/build"}"#),
             ],
         }
+    }
+
+    #[test]
+    fn only_new_information_is_worth_a_manifest_write() {
+        let task = "e".repeat(64);
+        let published = TaskActionManifest {
+            version: TASK_ACTION_MANIFEST_VERSION,
+            task: task.clone(),
+            predictions: vec![
+                sample_prediction(
+                    "1",
+                    "rustc",
+                    r#"{"compiler_cpu_ns":0,"compiler_duration_ns":5}"#,
+                ),
+                sample_prediction("2", "other", "not JSON"),
+            ],
+        };
+        let adds = |edit: &dyn Fn(&mut Vec<ActionPrediction>)| {
+            let mut merged = published.clone();
+            edit(&mut merged.predictions);
+            adds_task_predictions(&published, &merged)
+        };
+        let payload = |index: usize, payload: &'static str| {
+            move |predictions: &mut Vec<ActionPrediction>| {
+                predictions[index].payload = payload.into();
+            }
+        };
+
+        assert!(!adds(&|predictions| predictions.reverse()));
+        assert!(!adds(&|predictions| predictions.truncate(1)));
+        assert!(!adds(&payload(
+            0,
+            r#"{"compiler_cpu_ns":0,"compiler_duration_ns":9}"#
+        )));
+        // A first measurement and a new field are both news.
+        assert!(adds(&payload(
+            0,
+            r#"{"compiler_cpu_ns":3,"compiler_duration_ns":5}"#
+        )));
+        assert!(adds(&payload(
+            0,
+            r#"{"compiler_cpu_ns":0,"compiler_duration_ns":5,"prefetch_group":"a"}"#
+        )));
+        assert!(adds(&payload(1, "still not JSON")));
+        assert!(adds(&|predictions| {
+            predictions[0].action = CacheDigest::blake3(b"another action");
+        }));
+        assert!(adds(&|predictions| {
+            predictions.push(sample_prediction("3", "rustc", "{}"));
+        }));
     }
 
     #[test]
