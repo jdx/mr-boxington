@@ -3161,6 +3161,40 @@ fn a_cwd_remapped_compile_is_given_no_argument_naming_its_checkout() {
     }
 }
 
+/// The flag is the same for every generated tree, and what rustc records
+/// under it translates back to the tree.
+#[test]
+fn remapping_every_out_dir_does_not_name_the_tree() {
+    let root = Path::new("/cache/out-dirs/v1");
+    let compile = |digest: &str| {
+        let out_dir = root.join(digest);
+        let mut portable = Portable {
+            mappings: vec![PathMapping::new(&out_dir, "out_dir")],
+            remaps: vec![(out_dir, "${out_dir}".to_string())],
+            build_script_inputs: None,
+        };
+        portable.remap_every_out_dir();
+        portable
+    };
+    let (first, second) = (compile("aaaa"), compile("bbbb"));
+    assert_eq!(first.remaps, second.remaps);
+    assert_eq!(
+        first.applied_to(&[]),
+        ["--remap-path-prefix=/cache/out-dirs/v1=${out_dirs}"]
+    );
+    let restored =
+        OutputPaths::new(&first.mappings).denormalize(b" --> ${out_dirs}/aaaa/gen.rs:1:1\n");
+    assert_eq!(
+        String::from_utf8(restored).unwrap(),
+        format!(" --> {}/aaaa/gen.rs:1:1\n", root.display())
+    );
+    // The key still names the tree for the variable.
+    assert_eq!(
+        normalize_mapped_path(&root.join("aaaa/gen.rs"), root, &first.mappings).unwrap(),
+        "${out_dir}/gen.rs"
+    );
+}
+
 /// A shared root above the working directory is not what the working
 /// directory's remap stands for, so its flag stays.
 #[test]

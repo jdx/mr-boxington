@@ -1233,3 +1233,34 @@ fn an_orphan_skipped_while_leased_waits_for_the_next_accounted_sweep() {
     assert_eq!(next.remaining_bytes, 0);
     assert!(!record.exists());
 }
+
+#[test]
+fn a_unit_named_in_a_variable_or_a_generated_file_is_found() {
+    let directory = tempfile::tempdir().unwrap();
+    let tree = directory.path().join("tree");
+    write_tree(&tree, &[("nested/generated.rs", b"pub const A: u8 = 1;\n")]);
+    let named = |out_dir: &str, value: &str| {
+        names_unit_of(
+            Path::new(out_dir),
+            &tree,
+            [("BLOB".into(), value.into())].into_iter(),
+        )
+    };
+    let old = "/work/target/debug/build/app-0123456789abcdef/out";
+    let new = "/work/target/debug/build/app/0123456789abcdef/out";
+    for out_dir in [old, new] {
+        assert!(!named(out_dir, "/work/target/debug/build/other/out"));
+        assert!(named(out_dir, &format!("{out_dir}/blob")));
+        assert!(named(out_dir, &format!("/private{out_dir}/blob")));
+    }
+    assert!(named("/", ""), "a unit without a name cannot be ruled out");
+
+    write_tree(
+        &tree,
+        &[(
+            "nested/generated.rs",
+            br#"const BLOB: &str = "C:\\t\\build\\app\\0123456789abcdef\\out\\blob";"#,
+        )],
+    );
+    assert!(named(new, ""));
+}

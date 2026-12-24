@@ -896,6 +896,21 @@ fn donor_path_in_files(directory: &Path, spellings: &[Spelling]) -> Option<Strin
     scan_directory(directory, &needles, &mut budget)
 }
 
+/// Whether a file below `directory` holds one of `texts`, or might: one that
+/// cannot be read counts as holding it. Every byte is read, without the budget
+/// seeding has.
+pub(crate) fn files_may_hold(directory: &Path, texts: &[String]) -> bool {
+    let needles: Vec<Spelling> = texts
+        .iter()
+        .map(|text| Spelling {
+            text: text.clone(),
+            numbered: false,
+        })
+        .collect();
+    let mut budget = u64::MAX;
+    scan_directory(directory, &needles, &mut budget).is_some()
+}
+
 fn scan_directory(directory: &Path, needles: &[Spelling], budget: &mut u64) -> Option<String> {
     let unreadable = || Some(format!("{} (unreadable)", directory.display()));
     let entries = match std::fs::read_dir(directory) {

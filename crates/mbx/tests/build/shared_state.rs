@@ -51,7 +51,7 @@ fn add_unedited_module(project: &Path) {
 /// itself: rustc links a reused object from the imported state, and writes a
 /// rebuilt one after creating its session. Equal times could be either, so they
 /// do not count.
-fn reused_objects(store: &Path, krate: &str) -> usize {
+pub(super) fn reused_objects(store: &Path, krate: &str) -> usize {
     let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
     let prefix = format!("{krate}-");
     let locks = find_files(&store.join("incremental"), |path| {

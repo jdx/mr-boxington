@@ -705,6 +705,26 @@ their contents or paths, preserving sharing after an upgrade.
 The literal `OUT_DIR` value remains part of the key. Code that stores the path
 or derives a value from it sees the same value in both checkouts.
 
+### Incremental state and generated files {#out-dir-incremental}
+
+A program or test that reads `OUT_DIR` keeps its [incremental
+state](/incremental) when its build script writes something else, such as a
+version file that changes with every commit. Only code that depends on what
+changed is compiled again. Its panic messages and debug information name
+generated files as `${out_dirs}/<digest>/generated.rs`.
+
+These start from scratch whenever any file in `OUT_DIR` changes, and name
+generated files as `${out_dir}/generated.rs`:
+
+- **Libraries.** Their metadata names the generated files, so with the digest in
+  those names every dependent would miss as well.
+- **Programs that reach Cargo's own `OUT_DIR` another way**, through a variable
+  such as `cargo:rustc-env=BLOB=<OUT_DIR>/blob` or a path written into a
+  generated file. rustc does not track a file that assembly includes with
+  `.incbin`, and could reuse an object made from the old one.
+- **Optimized builds** for which mbx [adds no incremental
+  state](/incremental#learned-incremental-reuse).
+
 ### When sharing is unavailable
 
 - **Generated output differs.** A build script that embeds a checkout path in

@@ -43,6 +43,12 @@ pub(crate) const ROOT: &str = "out-dirs/v1";
 /// key then compares.
 pub(crate) const PLACEHOLDER: &str = "out_dir";
 
+/// The placeholder for the directory holding every stable tree, which a
+/// compilation keeping incremental state is remapped by. rustc discards its
+/// state when a `--remap-path-prefix` changes, and a tree's own path changes
+/// with every byte the build script writes.
+pub(crate) const ROOT_PLACEHOLDER: &str = "out_dirs";
+
 /// How often a use is stamped. The marker is what collection ages, and a
 /// crate compiled in an edit loop would otherwise rewrite it every build.
 const USE_STAMP_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -119,6 +125,53 @@ pub(crate) fn stabilize_for(source: &Path) -> Option<PathBuf> {
             None
         }
     }
+}
+
+/// Whether this compilation, given the tree `stable`, might also reach Cargo's
+/// own `OUT_DIR`, through another variable or a generated file.
+///
+/// rustc does not track a file an assembler `.incbin` reads. Reached through
+/// `OUT_DIR`, its path holds the tree's digest, so a new file is a new path.
+/// Cargo's path stays the same when the file changes, and incremental state
+/// that outlives the change would reuse the object made from the old one.
+pub(crate) fn original_may_be_named(stable: &Path) -> bool {
+    let original = ORIGINAL.lock().unwrap().clone();
+    original.is_none_or(|original| {
+        names_unit_of(
+            Path::new(&original),
+            stable,
+            std::env::vars_os().filter(|(name, _)| name != "OUT_DIR"),
+        )
+    })
+}
+
+/// Whether `environment` or a file in `tree` names the build-script unit that
+/// `out_dir` belongs to.
+///
+/// Only the unit's own directory is looked for (`<package>-<hash>`, or
+/// `<hash>` from Cargo 1.100), so a path that was canonicalized, escaped, or
+/// written with other separators is found too.
+fn names_unit_of(
+    out_dir: &Path,
+    tree: &Path,
+    environment: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> bool {
+    let unit = |path: &Path| Some(path.parent()?.file_name()?.to_str()?.to_owned());
+    let Some(name) = unit(out_dir) else {
+        return true;
+    };
+    let mut names = vec![name];
+    names.extend(
+        crate::util::short_spelling(out_dir)
+            .as_deref()
+            .and_then(unit),
+    );
+    let in_environment = environment.into_iter().any(|(_, value)| {
+        names
+            .iter()
+            .any(|name| memchr::memmem::find(value.as_encoded_bytes(), name.as_bytes()).is_some())
+    });
+    in_environment || crate::target_seed::files_may_hold(tree, &names)
 }
 
 /// Hand a compilation that bypasses the cache the `OUT_DIR` Cargo gave it.

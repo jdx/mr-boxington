@@ -333,7 +333,11 @@ fn compile_cached(
     };
     // Before the key, remapping, or compiler reads OUT_DIR, decide which
     // generated tree this compilation will use.
-    let retry_out_dir = crate::out_dir::stabilize_for(initial_invocation.source())
+    let stable_out_dir = crate::out_dir::stabilize_for(initial_invocation.source());
+    let keep_state_across_out_dirs = stable_out_dir
+        .as_deref()
+        .is_some_and(|stable| state_may_outlive_out_dir(rustc, arguments, scanned, stable));
+    let retry_out_dir = stable_out_dir
         .filter(|_| {
             // Proc macros can be re-exported by an ordinary rlib, as in
             // Tauri. Requiring a direct dynamic-library extern misses them.
@@ -349,6 +353,9 @@ fn compile_cached(
         Some(&initial_outputs.directory),
         initial_invocation.target(),
     );
+    if keep_state_across_out_dirs {
+        portable.remap_every_out_dir();
+    }
     portable.build_script_inputs = build_script_inputs;
     if instruments_coverage(arguments) {
         portable.key_workspace_to_checkout(session::share_workspace_root_requested());
@@ -2635,6 +2642,27 @@ fn private_incremental_flag(directory: &Path) -> OsString {
 /// linker to optimize, a mode never tested with private state.
 fn mbx_incremental_is_safe(arguments: &[OsString], fresh_sessions: bool) -> bool {
     mbx_incremental_unsafe_reason(arguments, fresh_sessions).is_none()
+}
+
+/// Whether incremental state of this compilation, which reads the generated
+/// tree `stable`, should survive the build script writing something else.
+///
+/// This decides what the artifact records and so what the key holds, and
+/// depends on nothing but the compilation: a build that keeps no state has to
+/// agree with one that does.
+///
+/// Only for a program or test, which nothing compiles against. A library's
+/// metadata names its generated sources, and with the tree's digest in those
+/// names its dependents would miss whenever any generated file changed.
+fn state_may_outlive_out_dir(
+    rustc: &OsStr,
+    arguments: &[OsString],
+    expanded: &[OsString],
+    stable: &Path,
+) -> bool {
+    (session::compiles_only_a_binary(expanded) || expanded.iter().any(|arg| arg == "--test"))
+        && mbx_incremental_is_safe(arguments, compiler_builds_sessions_from_scratch(rustc))
+        && !crate::out_dir::original_may_be_named(stable)
 }
 
 /// Whether this compiler builds every incremental session directory from
@@ -5914,6 +5942,32 @@ impl Portable {
             portable.remaps.push((value.into(), placeholder));
         }
         portable
+    }
+
+    /// Remap the directory above every stable `OUT_DIR` instead of this
+    /// compilation's own, so the flag stays the same when the build script
+    /// writes something else. rustc discards its incremental state when it
+    /// changes. Generated sources are then recorded as
+    /// `${out_dirs}/<digest>/generated.rs`.
+    fn remap_every_out_dir(&mut self) {
+        let Some(out_dir) = self
+            .mappings
+            .iter()
+            .find(|mapping| mapping.placeholder == crate::out_dir::PLACEHOLDER)
+            .map(|mapping| mapping.root.clone())
+        else {
+            return;
+        };
+        let Some(root) = out_dir.parent() else {
+            return;
+        };
+        let Some(remap) = self.remaps.iter_mut().find(|(from, _)| *from == out_dir) else {
+            return;
+        };
+        let placeholder = crate::out_dir::ROOT_PLACEHOLDER;
+        *remap = (root.to_path_buf(), format!("${{{placeholder}}}"));
+        self.mappings.push(PathMapping::new(root, placeholder));
+        self.mappings = PathMapping::ordered(&self.mappings);
     }
 
     /// The compiler arguments, with the remapping flags appended.
