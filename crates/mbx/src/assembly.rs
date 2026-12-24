@@ -20,18 +20,24 @@ const SPELLINGS: [&str; 5] = ["global_asm", "naked_asm", "asm!", "arch::asm", "a
 /// `asm` as a whole name, which may be renamed over lines, listed in a `use`,
 /// or handed to a macro.
 pub(crate) fn may_assemble(source: &[u8]) -> bool {
+    may_assemble_piece(source, true, true)
+}
+
+/// [`may_assemble`] of part of a source. A name at an edge that is not the
+/// source's own may be part of a longer one, so it is left to the piece that
+/// shows what is next to it.
+fn may_assemble_piece(source: &[u8], at_start: bool, at_end: bool) -> bool {
     SPELLINGS
         .iter()
         .any(|text| memchr::memmem::find(source, text.as_bytes()).is_some())
         || memchr::memmem::find_iter(source, b"asm").any(|at| {
-            let starts_a_name = at == 0 || {
-                let before = source[at - 1];
-                !(before.is_ascii_alphanumeric() || before == b'_')
+            let goes_on = |next: &u8| next.is_ascii_alphanumeric() || *next == b'_';
+            let starts_a_name = match at.checked_sub(1) {
+                Some(before) => !goes_on(&source[before]),
+                None => at_start,
             };
             // Anything may follow a name handed to a macro, as in `asm="nop"`.
-            let ends_a_name = source
-                .get(at + 3)
-                .is_none_or(|next| !(next.is_ascii_alphanumeric() || *next == b'_'));
+            let ends_a_name = source.get(at + 3).map_or(at_end, |next| !goes_on(next));
             starts_a_name && ends_a_name
         })
 }
@@ -42,18 +48,20 @@ pub(crate) fn may_assemble_in(mut source: impl std::io::Read) -> std::io::Result
     const OVERLAP: usize = 16;
     let mut buffer = vec![0; 64 * 1024];
     let mut kept = 0;
+    let mut at_start = true;
     loop {
         let read = match source.read(&mut buffer[kept..]) {
-            Ok(0) => return Ok(false),
+            Ok(0) => return Ok(may_assemble_piece(&buffer[..kept], at_start, true)),
             Ok(read) => read,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
         let filled = kept + read;
-        if may_assemble(&buffer[..filled]) {
+        if may_assemble_piece(&buffer[..filled], at_start, false) {
             return Ok(true);
         }
         kept = filled.min(OVERLAP);
+        at_start &= kept == filled;
         buffer.copy_within(filled - kept..filled, 0);
     }
 }
@@ -432,6 +440,17 @@ mod tests {
         }
         let source = " ".repeat(200_000);
         assert!(!super::may_assemble_in(source.as_bytes()).unwrap());
+        // A longer name cut by the edge of a piece, on either side.
+        for name in ["asmx", "xasm"] {
+            for at in 64 * 1024 - 20..64 * 1024 + 4 {
+                let source = format!("{}{name};{}", " ".repeat(at), " ".repeat(64 * 1024));
+                assert!(
+                    !super::may_assemble_in(source.as_bytes()).unwrap(),
+                    "{name} {at}"
+                );
+            }
+        }
+        assert!(super::may_assemble_in(&b"use a::{asm"[..]).unwrap());
     }
 
     #[test]
