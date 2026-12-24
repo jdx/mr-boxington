@@ -366,3 +366,107 @@ fn stale_builds(embedded: &Embedded) -> Vec<(&'static str, String)> {
     }
     stale
 }
+
+/// A program can start assembling the file in a build that has state from
+/// before and no dep-info to say what the program is compiled from. Neither
+/// that build nor the next may embed an old file, also when linking failed in
+/// between, which rustc does after it has finished the state.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_file_the_assembler_starts_to_read_is_never_stale() {
+    let shared = [("MBX_SHARED_INCREMENTAL", "1"), ("CARGO_INCREMENTAL", "0")];
+    let clean = ("clean", "a", "-");
+    let links = [clean, ("asm", "b", "b"), ("asm", "c", "c")];
+    let fails = [clean, ("asm", "b", ""), ("asm", "c", "c")];
+    let mut stale = Vec::new();
+    for (case, steps, settings, only_cache) in [
+        ("local state", links, &[][..], false),
+        ("carried state", links, &shared, true),
+        ("a failed link", fails, &[], false),
+    ] {
+        let store = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let project = project.path();
+        let write = |name: &str, text: &str| std::fs::write(project.join(name), text).unwrap();
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"starts\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(
+            "build.rs",
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=blob.txt");
+    println!("cargo:rerun-if-changed=mode.txt");
+    let blob = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("blob");
+    std::fs::copy("blob.txt", &blob).unwrap();
+    std::fs::write(blob.with_file_name("generated.rs"), "").unwrap();
+    let part = if std::fs::read_to_string("mode.txt").unwrap() == "clean" {
+        "pub fn value() -> char { '-' }".to_string()
+    } else {
+        format!(
+            "core::arch::global_asm!(\".pushsection .rodata\", \".globl embedded_blob\", \
+             \"embedded_blob:\", \".incbin \\\"{}\\\"\", \".popsection\");
+             extern \"C\" {{ static embedded_blob: u8; }}
+             pub fn value() -> char {{ unsafe {{ embedded_blob as char }} }}",
+            blob.display()
+        )
+    };
+    std::fs::write("src/part.inc", part).unwrap();
+}
+"#,
+        );
+        for (index, (mode, blob, expected)) in steps.into_iter().enumerate() {
+            write("mode.txt", mode);
+            write("blob.txt", blob);
+            let missing = if expected.is_empty() {
+                "extern \"C\" { fn nowhere_to_be_found(); }\n\
+                 #[used] static MISSING: unsafe extern \"C\" fn() = nowhere_to_be_found;\n"
+            } else {
+                ""
+            };
+            write(
+                "src/main.rs",
+                &format!(
+                    "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n\
+                     mod part {{ include!(\"part.inc\"); }}\n{missing}\
+                     fn main() {{ println!(\"{{}}{index}\", part::value()); }}\n"
+                ),
+            );
+            if index == 0 {
+                generate_lockfile(project);
+            } else if only_cache {
+                fresh_runner(project, store.path());
+            } else {
+                wipe_target(project);
+            }
+            let report = reports.path().join(format!("{index}.json"));
+            if expected.is_empty() {
+                let output = isolated_cargo_command(
+                    mbx_command(),
+                    project,
+                    store.path(),
+                    &report,
+                    &["build", "--offline"],
+                    settings,
+                )
+                .output()
+                .unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(!output.status.success());
+                assert!(stderr.contains("nowhere_to_be_found"), "{stderr}");
+                continue;
+            }
+            build_with(project, store.path(), &report, settings);
+            let printed = run(project, "starts");
+            if printed != format!("{expected}{index}") {
+                stale.push((case, printed));
+            }
+        }
+    }
+    assert!(stale.is_empty(), "the old file was embedded: {stale:?}");
+}

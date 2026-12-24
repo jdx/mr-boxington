@@ -1148,21 +1148,16 @@ fn compile_cached(
     // Only now is it known which files the crate is compiled from. State that
     // could hide a change to an assembled file goes before anything uses it or
     // stores it for another runner; the next compilation finds the same files
-    // listed and keeps its state only for this tree.
-    if output.status.success()
-        && let Some(assembly) = &state_outlives_out_dir
+    // listed and keeps its state only for this tree. A failed compilation is
+    // looked at too, since rustc finishes its state before it links. One that
+    // failed without dep-info did not get that far.
+    if let Some(assembly) = &state_outlives_out_dir
         && let Some(directory) = &learned.directory
         && compiled_files(&outputs.dep_info, &working_dir)
-            .is_none_or(|files| assembly.in_files(&files))
-        && let Err(error) = std::fs::remove_dir_all(directory)
-        && error.kind() != std::io::ErrorKind::NotFound
+            .map_or(output.status.success(), |files| assembly.in_files(&files))
     {
-        return Err(error).wrap_err_with(|| {
-            format!(
-                "incremental state that may hide a changed file was not removed from {}",
-                directory.display()
-            )
-        });
+        incremental::remove_finished_sessions(directory)
+            .wrap_err("incremental state that may hide a changed file was kept")?;
     }
     // This process reaped rustc, and rustc reaped its linker, so the growth of
     // the children's total is the compiler process tree's. A build server
