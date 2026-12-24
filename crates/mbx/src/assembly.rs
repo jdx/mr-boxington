@@ -110,8 +110,11 @@ pub(crate) fn reads_no_file(source: &[u8]) -> bool {
                 {
                     return false;
                 }
-                // `use<...>` is a precise capture, not a declaration.
-                "use" if !tokens.get(at).is_some_and(|next| is_punct(next, '<')) => {
+                // `r#use` is a name, and `use<...>` is a precise capture.
+                "use"
+                    if matches!(token, TokenTree::Ident(keyword) if keyword == "use")
+                        && !tokens.get(at).is_some_and(|next| is_punct(next, '<')) =>
+                {
                     // One declaration ends before the next begins, and going
                     // over many to the same `;` would take quadratic time.
                     if at <= declared {
@@ -448,6 +451,7 @@ mod tests {
             r#"asm!("push {}", const 1 + 2, clobber_abi("C"));"#,
             r#"asm!("jmp {}", label { asm!("nop") });"#,
             r#"fn f() -> impl Sized + use<> { asm!("nop") }"#,
+            r#"fn f(_: r#use::A, _: r#use::B) {} asm!("nop");"#,
             r#"fn f(a: impl use<>, b: impl use<>) {} dep::m!(use a; use b;); asm!("nop");"#,
             r#"mod asm; pub mod other { mod asm {} } fn f() { asm::init(); asm!("nop") }"#,
             r#"use crate::asm::Thing; asm!("nop");"#,
