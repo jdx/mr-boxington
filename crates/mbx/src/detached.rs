@@ -38,7 +38,9 @@ pub(crate) fn spawn(command: &mut Command, stderr: Option<File>) -> std::io::Res
 /// pipes Cargo reads the compiler's output from, and any that Cargo inherited
 /// itself. Only `CreateProcessW` can name the handles to pass on until the
 /// standard library's equivalent is stable, so the program, arguments,
-/// environment and directory are read back from `command`.
+/// environment and directory are read back from `command`. It does not say
+/// whether `env_clear` was called, so that has no effect here: remove each
+/// variable by name instead.
 #[cfg(windows)]
 pub(crate) fn spawn(command: &mut Command, stderr: Option<File>) -> std::io::Result<()> {
     use std::io::Error;
