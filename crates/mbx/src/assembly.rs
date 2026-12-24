@@ -99,11 +99,12 @@ pub(crate) fn reads_no_file(source: &[u8]) -> bool {
             match ident.as_str() {
                 "global_asm" | "naked_asm" => return false,
                 // Another crate under this name would pass for the builtin one.
-                // A cast to a type of theirs goes on with `::`.
+                // A cast to a type of theirs goes on with `::`, though to a macro
+                // that is one more token to match.
                 "as" | "mod"
                     if matches!(tokens.get(at), Some(TokenTree::Ident(next))
                         if is_builtin_root(&name(next)))
-                        && (ident == "mod" || !is_path_start(&tokens[at + 1..])) =>
+                        && (ident == "mod" || in_macro || !is_path_start(&tokens[at + 1..])) =>
                 {
                     return false;
                 }
@@ -490,6 +491,7 @@ mod tests {
             r#"dep::invoke!(asm::x);"#,
             r#"dep::invoke! { use core::{arch::asm}; }"#,
             r#"dep::invoke! { use crate::asm::Thing; }"#,
+            r#"dep::invoke!(extern crate dep as core::x); core::arch::asm!("nop");"#,
             r#"dep::invoke!((use core::arch::asm;));"#,
             r#"macro_rules! m { () => { mod asm; } }"#,
             r#"mod core { pub use dep::arch; } core::arch::asm!("nop");"#,
