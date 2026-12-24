@@ -334,15 +334,28 @@ fn compile_cached(
     // Before the key, remapping, or compiler reads OUT_DIR, decide which
     // generated tree this compilation will use.
     let stable_out_dir = crate::out_dir::stabilize_for(initial_invocation.source());
+    let initial_outputs = initial_invocation.outputs(&working_dir)?;
     // Whether incremental state should survive the build script writing
-    // something else. It decides what the artifact records and so what the key
-    // holds, and depends on nothing but the compilation: a build that keeps no
-    // state has to agree with one that does.
-    let keep_state_across_out_dirs = stable_out_dir.as_deref().is_some_and(|stable| {
-        compiles_a_program(scanned)
-            && mbx_incremental_is_safe(arguments, compiler_builds_sessions_from_scratch(rustc))
-            && !crate::out_dir::may_assemble_untracked_file(initial_invocation.source(), stable)
-    });
+    // something else, and if so what would make that wrong. It decides what the
+    // artifact records and so what the key holds, and does not depend on
+    // whether this build keeps state: one that does not has to agree with one
+    // that does.
+    let state_outlives_out_dir = stable_out_dir
+        .as_deref()
+        .filter(|_| {
+            compiles_a_program(scanned)
+                && mbx_incremental_is_safe(arguments, compiler_builds_sessions_from_scratch(rustc))
+        })
+        .and_then(|stable| {
+            let assembly = crate::out_dir::UntrackedAssembly::new(stable)?;
+            let listed = compiled_files(&initial_outputs.dep_info, &working_dir);
+            (!assembly.possible(
+                initial_invocation.source(),
+                stable,
+                &listed.unwrap_or_default(),
+            ))
+            .then_some(assembly)
+        });
     let retry_out_dir = stable_out_dir
         .filter(|_| {
             // Proc macros can be re-exported by an ordinary rlib, as in
@@ -353,13 +366,12 @@ fn compile_cached(
             })
         })
         .and(cargo_out_dir);
-    let initial_outputs = initial_invocation.outputs(&working_dir)?;
     let mut portable = Portable::detect(
         &working_dir,
         Some(&initial_outputs.directory),
         initial_invocation.target(),
     );
-    if keep_state_across_out_dirs {
+    if state_outlives_out_dir.is_some() {
         portable.remap_every_out_dir();
     }
     portable.build_script_inputs = build_script_inputs;
@@ -1132,6 +1144,25 @@ fn compile_cached(
         session::report_shim_debug(&format!(
             "dep-info still names its outputs relatively: {error}"
         ));
+    }
+    // Only now is it known which files the crate is compiled from. State that
+    // could hide a change to an assembled file goes before anything uses it or
+    // stores it for another runner; the next compilation finds the same files
+    // listed and keeps its state only for this tree.
+    if output.status.success()
+        && let Some(assembly) = &state_outlives_out_dir
+        && let Some(directory) = &learned.directory
+        && compiled_files(&outputs.dep_info, &working_dir)
+            .is_none_or(|files| assembly.in_files(&files))
+        && let Err(error) = std::fs::remove_dir_all(directory)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error).wrap_err_with(|| {
+            format!(
+                "incremental state that may hide a changed file was not removed from {}",
+                directory.display()
+            )
+        });
     }
     // This process reaped rustc, and rustc reaped its linker, so the growth of
     // the children's total is the compiler process tree's. A build server
@@ -2668,6 +2699,19 @@ fn compiles_a_program(arguments: &[OsString]) -> bool {
             && arguments
                 .windows(2)
                 .any(|pair| pair[0] == "--cfg" && pair[1] == "test"))
+}
+
+/// The files a compilation read, by its dep-info, or `None` without a readable
+/// one.
+fn compiled_files(dep_info: &Path, working_dir: &Path) -> Option<Vec<PathBuf>> {
+    let dep_info = RustcDepInfo::read(&working_dir.join(dep_info)).ok()?;
+    Some(
+        dep_info
+            .files
+            .iter()
+            .map(|file| working_dir.join(file))
+            .collect(),
+    )
 }
 
 /// Whether this compiler builds every incremental session directory from

@@ -1263,12 +1263,14 @@ fn a_crate_that_may_assemble_an_untracked_file_is_found() {
         write_tree(&sources, &[("main.rs", clean), ("nested/module.rs", clean)]);
     };
     let found = |out_dir: &str, value: &str| {
-        may_assemble(
-            Path::new(out_dir),
-            &sources,
-            &tree,
-            [("BLOB".into(), value.into())].into_iter(),
-        )
+        UntrackedAssembly::from_out_dir(Path::new(out_dir), &tree).is_none_or(|assembly| {
+            assembly.possible_with(
+                &sources.join("main.rs"),
+                &tree,
+                &[],
+                [("BLOB".into(), value.into())].into_iter(),
+            )
+        })
     };
     reset();
     for out_dir in [old, new] {
@@ -1296,6 +1298,19 @@ fn a_crate_that_may_assemble_an_untracked_file_is_found() {
             assert!(found(new, ""), "{text} in {}", file.display());
         }
     }
+
+    // A file compiled from somewhere else, as dep-info lists it.
+    let elsewhere = directory.path().join("shared.inc");
+    let assembly = UntrackedAssembly::from_out_dir(Path::new(new), &tree.join("digest")).unwrap();
+    std::fs::write(&elsewhere, clean).unwrap();
+    let listed = [
+        elsewhere.clone(),
+        directory.path().join("deleted.rs"),
+        tree.join("digest/of/an/earlier/build.rs"),
+    ];
+    assert!(!assembly.in_files(&listed));
+    std::fs::write(&elsewhere, "core::arch::global_asm!(blob!());").unwrap();
+    assert!(assembly.in_files(&listed));
 
     reset();
     std::fs::remove_dir_all(&sources).unwrap();

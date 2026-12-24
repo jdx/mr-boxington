@@ -897,17 +897,8 @@ fn donor_path_in_files(directory: &Path, spellings: &[Spelling]) -> Option<Strin
 }
 
 /// Whether a file below `directory` that could be source code holds one of
-/// `texts`, or might: what cannot be read counts as holding it. Every byte is
-/// read, without the budget seeding has.
+/// `texts`, or might: what cannot be read counts as holding it.
 pub(crate) fn sources_may_hold(directory: &Path, texts: &[String]) -> bool {
-    let needles: Vec<Spelling> = texts
-        .iter()
-        .map(|text| Spelling {
-            text: text.clone(),
-            numbered: false,
-        })
-        .collect();
-    let mut budget = u64::MAX;
     let mut pending = vec![directory.to_path_buf()];
     while let Some(directory) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&directory) else {
@@ -918,16 +909,30 @@ pub(crate) fn sources_may_hold(directory: &Path, texts: &[String]) -> bool {
             let path = entry.path();
             match entry.file_type() {
                 Ok(kind) if kind.is_dir() => pending.push(path),
-                Ok(_) => match cannot_be_source(&path) {
-                    Ok(true) => {}
-                    Ok(false) if scan_file(&path, &needles, &mut budget).is_none() => {}
-                    _ => return true,
-                },
-                Err(_) => return true,
+                Ok(_) if !source_may_hold(&path, texts) => {}
+                _ => return true,
             }
         }
     }
     false
+}
+
+/// [`sources_may_hold`] for one file. Every byte is read, without the budget
+/// seeding has.
+pub(crate) fn source_may_hold(path: &Path, texts: &[String]) -> bool {
+    let needles: Vec<Spelling> = texts
+        .iter()
+        .map(|text| Spelling {
+            text: text.clone(),
+            numbered: false,
+        })
+        .collect();
+    let mut budget = u64::MAX;
+    match cannot_be_source(path) {
+        Ok(true) => false,
+        Ok(false) => scan_file(path, &needles, &mut budget).is_some(),
+        Err(_) => true,
+    }
 }
 
 /// How much of a file is looked at to tell whether it could be source code.

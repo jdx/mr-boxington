@@ -131,8 +131,8 @@ pub(crate) fn stabilize_for(source: &Path) -> Option<PathBuf> {
 /// only by a `use` that names them.
 const ASSEMBLY: [&str; 5] = ["global_asm", "naked_asm", "asm!", "arch::asm", "asm as"];
 
-/// Whether the crate whose root is `source`, given the tree `stable`, might
-/// assemble a file by a path that stays the same when the file changes.
+/// What a source file holds when the crate might assemble a file by a path that
+/// stays the same when the file changes.
 ///
 /// rustc does not track a file an assembler `.incbin` reads. Reached through
 /// `OUT_DIR`, its path holds the tree's digest, so a new file is a new path.
@@ -141,57 +141,93 @@ const ASSEMBLY: [&str; 5] = ["global_asm", "naked_asm", "asm!", "arch::asm", "as
 ///
 /// Code can put such a path together from pieces, so a crate that holds
 /// assembly counts whatever paths it names. Assembly a dependency's macro
-/// brings in is not seen here; the path given to it is looked for instead, in
-/// the environment, the generated files, and the crate's sources.
-pub(crate) fn may_assemble_untracked_file(source: &Path, stable: &Path) -> bool {
-    let original = ORIGINAL.lock().unwrap().clone();
-    let (Some(original), Some(sources)) = (original, source.parent()) else {
-        return true;
-    };
-    may_assemble(
-        Path::new(&original),
-        sources,
-        stable,
-        std::env::vars_os().filter(|(name, _)| name != "OUT_DIR"),
-    )
+/// brings in is not seen here; the path given to it is looked for instead.
+pub(crate) struct UntrackedAssembly {
+    /// How the build-script unit `OUT_DIR` belongs to is named.
+    unit: Vec<String>,
+    /// The same, and every way of [`ASSEMBLY`].
+    texts: Vec<String>,
+    /// Where the stable trees are, which [`Self::possible`] looks at itself.
+    trees: PathBuf,
 }
 
-/// [`may_assemble_untracked_file`] with everything it reads spelled out.
-///
-/// Of `out_dir` only the build-script unit's own directory is looked for
-/// (`<package>-<hash>`, or `<hash>` from Cargo 1.100), so a path that was
-/// canonicalized, escaped, or written with other separators is found too.
-/// Compiled files in `tree` are passed over: their debug info often names the
-/// directory they were built in, and neither rustc nor the assembler reads a
-/// path out of one.
-fn may_assemble(
-    out_dir: &Path,
-    sources: &Path,
-    tree: &Path,
-    mut environment: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
-) -> bool {
-    let unit = |path: &Path| Some(path.parent()?.file_name()?.to_str()?.to_owned());
-    let Some(name) = unit(out_dir) else {
-        return true;
-    };
-    let mut texts = vec![name];
-    texts.extend(
-        crate::util::short_spelling(out_dir)
-            .as_deref()
-            .and_then(unit),
-    );
-    let holds_any = |bytes: &[u8], texts: &[String]| {
-        texts
-            .iter()
-            .any(|text| memchr::memmem::find(bytes, text.as_bytes()).is_some())
-    };
-    if environment.any(|(_, value)| holds_any(value.as_encoded_bytes(), &texts)) {
-        return true;
+impl UntrackedAssembly {
+    /// What to look for in the crate given the tree `stable`, or `None` when
+    /// there is no telling.
+    pub(crate) fn new(stable: &Path) -> Option<Self> {
+        let original = ORIGINAL.lock().unwrap().clone()?;
+        Self::from_out_dir(Path::new(&original), stable)
     }
-    texts.extend(ASSEMBLY.map(str::to_owned));
-    // Sources the scan cannot read, or gives up on, are not known to be clean.
-    any_rust_source(sources, true, |contents| holds_any(contents, &texts))
-        || crate::target_seed::sources_may_hold(tree, &texts)
+
+    /// Of `out_dir` only the build-script unit's own directory is looked for
+    /// (`<package>-<hash>`, or `<hash>` from Cargo 1.100), so a path that was
+    /// canonicalized, escaped, or written with other separators is found too.
+    fn from_out_dir(out_dir: &Path, stable: &Path) -> Option<Self> {
+        let name = |path: &Path| Some(path.parent()?.file_name()?.to_str()?.to_owned());
+        let mut unit = vec![name(out_dir)?];
+        unit.extend(
+            crate::util::short_spelling(out_dir)
+                .as_deref()
+                .and_then(name),
+        );
+        let mut texts = unit.clone();
+        texts.extend(ASSEMBLY.map(str::to_owned));
+        Some(Self {
+            unit,
+            texts,
+            trees: stable.parent()?.to_path_buf(),
+        })
+    }
+
+    /// Whether the crate whose root is `source` may assemble such a file, as
+    /// far as can be told before it compiles: by the environment, the generated
+    /// files in `stable`, the Rust files beside `source`, and the files `listed`
+    /// in the dep-info of its last compilation.
+    ///
+    /// The last covers what is compiled from anywhere else, and is not there
+    /// the first time, so [`Self::in_files`] has to be asked again afterwards.
+    pub(crate) fn possible(&self, source: &Path, stable: &Path, listed: &[PathBuf]) -> bool {
+        self.possible_with(
+            source,
+            stable,
+            listed,
+            std::env::vars_os().filter(|(name, _)| name != "OUT_DIR"),
+        )
+    }
+
+    fn possible_with(
+        &self,
+        source: &Path,
+        stable: &Path,
+        listed: &[PathBuf],
+        mut environment: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    ) -> bool {
+        let holds_any = |bytes: &[u8], texts: &[String]| {
+            texts
+                .iter()
+                .any(|text| memchr::memmem::find(bytes, text.as_bytes()).is_some())
+        };
+        environment.any(|(_, value)| holds_any(value.as_encoded_bytes(), &self.unit))
+            // Compiled files are passed over: their debug info often names the
+            // directory they were built in, and neither rustc nor the
+            // assembler reads a path out of one.
+            || crate::target_seed::sources_may_hold(stable, &self.texts)
+            || source.parent().is_none_or(|sources| {
+                // What the scan cannot read, or gives up on, is not clean.
+                any_rust_source(sources, true, |contents| holds_any(contents, &self.texts))
+            })
+            || self.in_files(listed)
+    }
+
+    /// Whether one of `files`, which rustc read, may be how the crate assembles
+    /// such a file. One that is gone is not part of the crate any more, and a
+    /// stable tree is not looked at again.
+    pub(crate) fn in_files(&self, files: &[PathBuf]) -> bool {
+        files
+            .iter()
+            .filter(|file| !file.starts_with(&self.trees) && file.exists())
+            .any(|file| crate::target_seed::source_may_hold(file, &self.texts))
+    }
 }
 
 /// Hand a compilation that bypasses the cache the `OUT_DIR` Cargo gave it.
