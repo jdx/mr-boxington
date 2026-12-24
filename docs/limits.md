@@ -741,7 +741,9 @@ generated files as `${out_dir}/generated.rs`:
   as in `cargo:rustc-env=BLOB=<OUT_DIR>/blob`. Finding either is enough, even
   where no file is included.
   An assembler macro that a dependency defines with `global_asm!`, and that the
-  program then calls by name in its own `asm!`, is not seen.
+  program then calls by name in its own `asm!`, is not seen. Neither is a
+  dependency's own macro named `asm` that a bare `asm!` resolves to in a file
+  that also imports the real one somewhere else, such as in another module.
 - **Optimized and LTO builds** for which mbx [adds no incremental
   state](/incremental#learned-incremental-reuse).
 
