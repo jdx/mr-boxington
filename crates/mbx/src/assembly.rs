@@ -77,8 +77,9 @@ fn import(tokens: &[TokenTree]) -> Option<(usize, bool)> {
             match token {
                 TokenTree::Ident(ident) => {
                     let ident = name(&ident);
-                    plain &= !matches!(ident.as_str(), "global_asm" | "naked_asm")
-                        && !(previous == "asm" && ident == "as");
+                    let assembles = matches!(ident.as_str(), "global_asm" | "naked_asm");
+                    let renames = previous == "asm" && ident == "as";
+                    plain &= !(assembles || renames);
                     previous = ident;
                 }
                 TokenTree::Punct(punct) if matches!(punct.as_char(), ':' | '*' | ',') => {
