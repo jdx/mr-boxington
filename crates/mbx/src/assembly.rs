@@ -14,7 +14,7 @@ pub(crate) const SOURCE_LIMIT: u64 = 1024 * 1024;
 
 /// How source code usually asks for inline assembly. The macros can be renamed,
 /// but only by a `use` that names them.
-pub(crate) const SPELLINGS: [&str; 5] = ["global_asm", "naked_asm", "asm!", "arch::asm", "asm as"];
+const SPELLINGS: [&str; 5] = ["global_asm", "naked_asm", "asm!", "arch::asm", "asm as"];
 
 /// Whether `source` may ask for inline assembly: by one of [`SPELLINGS`], or by
 /// an `asm` with space or a comment after it, as a rename split over lines has.
@@ -135,12 +135,21 @@ fn is_path_end(tokens: &[TokenTree]) -> bool {
     matches!(tokens, [.., first, second] if is_punct(first, ':') && is_punct(second, ':'))
 }
 
-/// Whether `tokens` end with `core::arch::` or `std::arch::`.
+/// Whether the path `tokens` end with is `core::arch::` or `std::arch::` and no
+/// more, after an optional `::`. Those names further along a path, as in
+/// `dep::core::arch::`, are someone else's.
 fn is_builtin_path(tokens: &[TokenTree]) -> bool {
     let Some(start) = tokens.len().checked_sub(6) else {
         return false;
     };
-    is_builtin_import(&tokens[start..])
+    let (before, path) = tokens.split_at(start);
+    let goes_on = match before {
+        [.., segment, first, second] if is_punct(first, ':') && is_punct(second, ':') => {
+            matches!(segment, TokenTree::Ident(_)) || is_punct(segment, '>')
+        }
+        _ => false,
+    };
+    !goes_on && is_builtin_import(path)
 }
 
 /// Whether `tokens` begin with `core::arch::` or `std::arch::`, after an
@@ -286,6 +295,10 @@ mod tests {
             r##"asm!(r"nop");"##,
             r#"asm!("nop", concat!(".inc", "bin"));"#,
             r#"dep::asm!("nop");"#,
+            r#"dep::core::arch::asm!("nop");"#,
+            r#"::dep::std::arch::asm!("nop");"#,
+            r#"<T>::core::arch::asm!("nop");"#,
+            r#"use dep::core::arch::asm; asm!("nop");"#,
             r#"::dep::arch::asm!("nop");"#,
             r#"arch::asm!("nop");"#,
             r#"use dep::asm; asm!("nop");"#,

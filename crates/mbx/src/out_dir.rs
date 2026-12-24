@@ -235,13 +235,6 @@ impl UntrackedAssembly {
         if !source_may_hold(file, &["asm".to_owned()]) {
             return false;
         }
-        // One too large to look through is not read at all.
-        if std::fs::metadata(file).map_or(true, |metadata| {
-            metadata.len() > crate::assembly::SOURCE_LIMIT
-        }) {
-            let spellings = crate::assembly::SPELLINGS.map(str::to_owned);
-            return source_may_hold(file, &spellings);
-        }
         std::fs::read(file).map_or(true, |contents| {
             crate::assembly::may_assemble(&contents) && !crate::assembly::reads_no_file(&contents)
         })

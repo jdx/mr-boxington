@@ -1299,6 +1299,17 @@ fn a_crate_that_may_assemble_an_untracked_file_is_found() {
         }
     }
 
+    // Too large to be split into tokens, whatever its assembly is.
+    reset();
+    let split = format!(
+        "use core::arch::{{asm\nas assemble}};{}",
+        " ".repeat(crate::assembly::SOURCE_LIMIT as usize)
+    );
+    let file = sources.join("nested/module.rs");
+    std::fs::write(&file, split).unwrap();
+    let assembly = UntrackedAssembly::from_out_dir(Path::new(new), &tree.join("digest")).unwrap();
+    assert!(assembly.in_files(&[file]));
+
     // Assembly that cannot read a file.
     for text in [
         "asm!(\"nop\")",
