@@ -85,6 +85,8 @@ pub(crate) fn reads_no_file(source: &[u8]) -> bool {
     while let Some((tokens, in_macro)) = pending.pop() {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
         let mut at = 0;
+        // Where the last `use` declaration ends.
+        let mut declared = 0;
         while let Some(token) = tokens.get(at) {
             at += 1;
             let ident = match token {
@@ -108,7 +110,17 @@ pub(crate) fn reads_no_file(source: &[u8]) -> bool {
                 {
                     return false;
                 }
-                "use" => {
+                // `use<...>` is a precise capture, not a declaration.
+                "use" if !tokens.get(at).is_some_and(|next| is_punct(next, '<')) => {
+                    // One declaration ends before the next begins, and going
+                    // over many to the same `;` would take quadratic time.
+                    if at <= declared {
+                        return false;
+                    }
+                    declared = tokens[at..]
+                        .iter()
+                        .position(|token| is_punct(token, ';'))
+                        .map_or(tokens.len(), |end| at + end);
                     if let Some(import) = import(&tokens[at..]) {
                         if !import.plain {
                             return false;
@@ -436,6 +448,7 @@ mod tests {
             r#"asm!("push {}", const 1 + 2, clobber_abi("C"));"#,
             r#"asm!("jmp {}", label { asm!("nop") });"#,
             r#"fn f() -> impl Sized + use<> { asm!("nop") }"#,
+            r#"fn f(a: impl use<>, b: impl use<>) {} dep::m!(use a; use b;); asm!("nop");"#,
             r#"mod asm; pub mod other { mod asm {} } fn f() { asm::init(); asm!("nop") }"#,
             r#"use crate::asm::Thing; asm!("nop");"#,
             r#"let n = 1 as core::ffi::c_int; asm!("nop");"#,
@@ -490,6 +503,7 @@ mod tests {
             r#"dep::invoke!(asm::x);"#,
             r#"dep::invoke! { use core::{arch::asm}; }"#,
             r#"dep::invoke! { use crate::asm::Thing; }"#,
+            r#"dep::invoke!(use use a;); core::arch::asm!("nop");"#,
             r#"dep::invoke! { use dep as core::x; } core::arch::asm!("nop");"#,
             r#"dep::invoke!(extern crate dep as core::x); core::arch::asm!("nop");"#,
             r#"dep::invoke!((use core::arch::asm;));"#,
