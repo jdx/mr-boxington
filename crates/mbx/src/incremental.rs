@@ -2602,15 +2602,15 @@ mod tests {
 
         std::thread::scope(|scope| {
             let removal = scope.spawn(|| remove_finished_sessions(&unit));
-            while krate.join("s-1-a-old").exists() {
-                std::thread::yield_now();
-            }
+            // Which session it comes to first is up to the file system, so
+            // nothing but the one being read is certain to be there or gone.
             std::thread::sleep(Duration::from_millis(100));
             assert!(krate.join("s-2-b-new/dep-graph.bin").exists());
             assert!(!removal.is_finished());
             drop(reader);
             removal.join().unwrap().unwrap();
         });
+        assert!(!krate.join("s-1-a-old").exists());
         assert!(!krate.join("s-2-b-new").exists());
         assert!(writing.join("part.bin").exists());
         assert!(krate.join("s-3-c.lock").exists());
