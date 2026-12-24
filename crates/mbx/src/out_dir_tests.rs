@@ -1238,7 +1238,17 @@ fn an_orphan_skipped_while_leased_waits_for_the_next_accounted_sweep() {
 fn a_unit_named_in_a_variable_or_a_generated_file_is_found() {
     let directory = tempfile::tempdir().unwrap();
     let tree = directory.path().join("tree");
-    write_tree(&tree, &[("nested/generated.rs", b"pub const A: u8 = 1;\n")]);
+    write_tree(
+        &tree,
+        &[
+            ("nested/generated.rs", b"pub const A: u8 = 1;\n"),
+            // An object file whose debug info names where it was compiled.
+            (
+                "native.o",
+                b"\x7fELF\0/t/build/app-0123456789abcdef/out\0/t/build/app/0123456789abcdef/out\0",
+            ),
+        ],
+    );
     let named = |out_dir: &str, value: &str| {
         names_unit_of(
             Path::new(out_dir),

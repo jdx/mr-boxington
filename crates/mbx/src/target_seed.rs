@@ -896,10 +896,10 @@ fn donor_path_in_files(directory: &Path, spellings: &[Spelling]) -> Option<Strin
     scan_directory(directory, &needles, &mut budget)
 }
 
-/// Whether a file below `directory` holds one of `texts`, or might: one that
+/// Whether a text file below `directory` holds one of `texts`, or might: what
 /// cannot be read counts as holding it. Every byte is read, without the budget
 /// seeding has.
-pub(crate) fn files_may_hold(directory: &Path, texts: &[String]) -> bool {
+pub(crate) fn text_files_may_hold(directory: &Path, texts: &[String]) -> bool {
     let needles: Vec<Spelling> = texts
         .iter()
         .map(|text| Spelling {
@@ -908,7 +908,37 @@ pub(crate) fn files_may_hold(directory: &Path, texts: &[String]) -> bool {
         })
         .collect();
     let mut budget = u64::MAX;
-    scan_directory(directory, &needles, &mut budget).is_some()
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { return true };
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(path),
+                Ok(_) => match starts_as_binary(&path) {
+                    Ok(true) => {}
+                    Ok(false) if scan_file(&path, &needles, &mut budget).is_none() => {}
+                    _ => return true,
+                },
+                Err(_) => return true,
+            }
+        }
+    }
+    false
+}
+
+/// Whether a file has a zero byte near its start, as object files, archives
+/// and resources do and source code does not.
+fn starts_as_binary(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut start = Vec::new();
+    std::fs::File::open(path)?
+        .take(8 * 1024)
+        .read_to_end(&mut start)?;
+    Ok(start.contains(&0))
 }
 
 fn scan_directory(directory: &Path, needles: &[Spelling], budget: &mut u64) -> Option<String> {

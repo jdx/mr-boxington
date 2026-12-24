@@ -145,8 +145,10 @@ pub(crate) fn original_may_be_named(stable: &Path) -> bool {
     })
 }
 
-/// Whether `environment` or a file in `tree` names the build-script unit that
-/// `out_dir` belongs to.
+/// Whether `environment` or a text file in `tree` names the build-script unit
+/// that `out_dir` belongs to. Compiled files are passed over: their debug info
+/// often names the directory they were built in, and neither rustc nor the
+/// assembler reads a path out of one.
 ///
 /// Only the unit's own directory is looked for (`<package>-<hash>`, or
 /// `<hash>` from Cargo 1.100), so a path that was canonicalized, escaped, or
@@ -171,7 +173,7 @@ fn names_unit_of(
             .iter()
             .any(|name| memchr::memmem::find(value.as_encoded_bytes(), name.as_bytes()).is_some())
     });
-    in_environment || crate::target_seed::files_may_hold(tree, &names)
+    in_environment || crate::target_seed::text_files_may_hold(tree, &names)
 }
 
 /// Hand a compilation that bypasses the cache the `OUT_DIR` Cargo gave it.

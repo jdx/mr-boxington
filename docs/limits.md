@@ -720,7 +720,7 @@ generated files as `${out_dir}/generated.rs`:
   those names every dependent would miss as well.
 - **Programs that reach Cargo's own `OUT_DIR` another way**, through a variable
   such as `cargo:rustc-env=BLOB=<OUT_DIR>/blob` or a path written into a
-  generated file. rustc does not track a file that assembly includes with
+  generated text file. rustc does not track a file that assembly includes with
   `.incbin`, and could reuse an object made from the old one.
 - **Optimized builds** for which mbx [adds no incremental
   state](/incremental#learned-incremental-reuse).
