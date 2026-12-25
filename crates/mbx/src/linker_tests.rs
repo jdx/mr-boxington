@@ -475,20 +475,23 @@ fn a_driver_prefix_is_described_by_all_its_linkers() {
         (read.listing(), contents, pins.into_vec())
     };
     let (listing, contents, pins) = describe();
-    assert_eq!(listing, format!("{}:ld,wild", prefix.display()));
     assert_eq!(
         pins.iter().map(|pin| pin.path.clone()).collect::<Vec<_>>(),
         [prefix.join("ld"), prefix.join("wild")]
     );
+    assert_eq!(describe().0, listing);
     assert_eq!(describe().1, contents);
 
-    write_program(&prefix.join("wild"), b"\x7fELF two");
-    let (same_listing, replaced, _) = describe();
-    assert_eq!(same_listing, listing);
+    // Same name and length. The lookup has to change along with the content,
+    // or the agent would answer with the identity it remembers.
+    write_program(&prefix.join("new"), b"\x7fELF two");
+    std::fs::rename(prefix.join("new"), prefix.join("wild")).unwrap();
+    let (replaced_listing, replaced, _) = describe();
+    assert_ne!(replaced_listing, listing);
     assert_ne!(replaced, contents);
 
     write_program(&prefix.join("ld.lld"), b"\x7fELF lld");
-    assert_ne!(describe().0, listing);
+    assert_ne!(describe().0, replaced_listing);
 }
 
 /// GCC and Clang take more than linkers from a `-B` directory, so anything

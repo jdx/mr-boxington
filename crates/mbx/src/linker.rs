@@ -251,11 +251,13 @@ const LINKER_NAMES: &[&str] = &[
 /// Every linker found is hashed, not only the one the driver would name.
 /// rustc can put its own `-B` and `-fuse-ld=lld` ahead of these, so which name
 /// the driver ends up looking for is not known here. Whichever it is, the
-/// linker is either one of these or one the rest of the key already covers.
+/// linker is either one of these, one the driver finds elsewhere, or the LLD
+/// that ships with rustc and is covered by the compiler's own identity.
 #[derive(Debug)]
 struct DriverPrefix {
     directory: PathBuf,
-    linkers: std::collections::BTreeSet<&'static str>,
+    /// Each linker by name, as it was when the directory was read.
+    linkers: BTreeMap<&'static str, PinnedFile>,
 }
 
 impl DriverPrefix {
@@ -268,7 +270,7 @@ impl DriverPrefix {
                 directory.display()
             )
         })?;
-        let mut linkers = std::collections::BTreeSet::new();
+        let mut linkers = BTreeMap::new();
         for entry in entries {
             let entry = entry.wrap_err_with(|| {
                 format!(
@@ -285,7 +287,10 @@ impl DriverPrefix {
                     name.to_string_lossy()
                 );
             };
-            linkers.insert(*known);
+            let path = directory.join(known);
+            let pin = PinnedFile::describe(path.clone())
+                .ok_or_else(|| eyre::eyre!("failed to describe the linker {}", path.display()))?;
+            linkers.insert(*known, pin);
         }
         Ok(Self {
             directory: directory.to_path_buf(),
@@ -293,21 +298,30 @@ impl DriverPrefix {
         })
     }
 
-    /// The directory and the names in it, which a recorded identity is looked
-    /// up by.
+    /// The directory and the state of each linker in it, which a recorded
+    /// identity is looked up by.
+    ///
+    /// The state is here and not only in the pins because the agent checks
+    /// pins once a session: a linker replaced during a build would otherwise
+    /// keep the identity of the one before it until the build ended.
     fn listing(&self) -> String {
-        let names = self.linkers.iter().copied().collect::<Vec<_>>().join(",");
-        format!("{}:{names}", self.directory.display())
+        let linkers = self
+            .linkers
+            .iter()
+            .map(|(name, pin)| format!("{name}={:?}", pin.state))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{}:{linkers}", self.directory.display())
     }
 
-    /// Content of each linker in the directory, pinning each as it is read.
+    /// Content of each linker in the directory, pinned to the state the
+    /// identity is looked up by.
     fn contents(&self, pins: &mut Pins) -> Result<String> {
         let mut contents = Vec::new();
-        for name in &self.linkers {
-            let path = self.directory.join(name);
-            pins.add(&path);
-            let digest = CacheDigest::blake3_file(&path)
-                .wrap_err_with(|| format!("failed to hash the linker {}", path.display()))?;
+        for (name, pin) in &self.linkers {
+            pins.extend(Pins(Some(vec![pin.clone()])));
+            let digest = CacheDigest::blake3_file(&pin.path)
+                .wrap_err_with(|| format!("failed to hash the linker {}", pin.path.display()))?;
             contents.push(format!("{name}={digest:?}"));
         }
         Ok(format!(
@@ -344,7 +358,7 @@ fn prefixed_linker(prefixes: &[DriverPrefix], fuse_ld: Option<&str>) -> Option<L
     };
     prefixes
         .iter()
-        .find(|prefix| prefix.linkers.contains(name.as_str()))
+        .find(|prefix| prefix.linkers.contains_key(name.as_str()))
         .map(|prefix| Located::named(prefix.directory.join(name)))
 }
 
