@@ -107,14 +107,25 @@ pub(crate) fn capture(store: &Path, targets: &[WorkspaceTarget]) -> Result<Expor
         } else {
             None
         };
-        workspaces.push(capture_workspace(
+        let mut captured = BTreeSet::new();
+        let workspace = capture_workspace(
             &cas,
             target,
             host_cpu,
             &recorded.left_out,
             &executable_digest,
-            &mut objects,
-        )?);
+            &mut captured,
+        )?;
+        // The first scan does not speak for what a build wrote after it.
+        if scan_fingerprints(&target.target_dir)? != recorded {
+            log::warn!(
+                "leaving {} out of the bundle: a build changed it during the export",
+                target.target_dir.display()
+            );
+            continue;
+        }
+        objects.append(&mut captured);
+        workspaces.push(workspace);
     }
     if workspaces.is_empty() {
         return Ok(ExportAdditions::default());
@@ -470,7 +481,7 @@ fn tree_entries(root: &Path) -> Result<Vec<PathBuf>> {
 
 /// What Cargo's fingerprints say about a target directory that Cargo itself
 /// does not check again once the directory is restored.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct Recorded {
     /// Flags that compile for the building machine's own processor are among
     /// its rustflags, or in a variable a build script reads.
@@ -488,13 +499,7 @@ fn scan_fingerprints(target_dir: &Path) -> Result<Recorded> {
         if path
             .extension()
             .is_some_and(|extension| extension == "json")
-            && path.components().any(|component| {
-                // The second spelling is Cargo's layout with a directory per unit.
-                matches!(
-                    component.as_os_str().to_str(),
-                    Some(".fingerprint" | "fingerprint")
-                )
-            })
+            && let Some(unit) = fingerprint_directory(&path)
             && path.is_file()
         {
             let text = std::fs::read_to_string(&path)
@@ -509,14 +514,22 @@ fn scan_fingerprints(target_dir: &Path) -> Result<Recorded> {
                     .iter()
                     .any(|value| crate::host_cpu::selects_native(value));
             // A dependency is recorded by the name the crate knows it under.
-            if (!readable || strings.iter().any(|name| name == "sqlx"))
-                && let Some(unit) = path.parent()
-            {
+            if !readable || strings.iter().any(|name| name == "sqlx") {
                 recorded.left_out.insert(unit.to_path_buf());
             }
         }
     }
     Ok(recorded)
+}
+
+/// The directory of the fingerprint `path` belongs to, unless a build script
+/// wrote the file.
+fn fingerprint_directory(path: &Path) -> Option<&Path> {
+    let unit = path.parent()?;
+    let above = unit.parent()?.file_name()?;
+    // The second is Cargo's layout with a directory per unit.
+    (above == ".fingerprint" || (unit.file_name()? == "fingerprint" && above != "out"))
+        .then_some(unit)
 }
 
 fn collect_strings(json: serde_json::Value, strings: &mut Vec<String>) {
@@ -688,10 +701,18 @@ mod tests {
         let recorded = scan_fingerprints(target.path()).unwrap();
         assert_eq!(recorded.left_out, BTreeSet::from([user, broken]));
 
+        // Cargo's other layout, beside a file a build script wrote.
         let target = tempfile::tempdir().unwrap();
-        let unit = target.path().join("debug/.fingerprint/broken");
-        std::fs::create_dir_all(&unit).unwrap();
+        let generated = target.path().join("debug/build/app-1/out/fingerprint");
+        let unit = target.path().join("debug/build/app/2/fingerprint");
+        for directory in [&generated, &unit] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(generated.join("table.json"), "{").unwrap();
+        assert!(scan_fingerprints(target.path()).unwrap() == Recorded::default());
         std::fs::write(unit.join("lib.json"), "{").unwrap();
-        assert!(scan_fingerprints(target.path()).unwrap().native);
+        let recorded = scan_fingerprints(target.path()).unwrap();
+        assert!(recorded.native);
+        assert_eq!(recorded.left_out, BTreeSet::from([unit]));
     }
 }

@@ -297,8 +297,13 @@ fn is_true(value: &str) -> bool {
 
 fn read_dotenv(directory: &Path) -> Result<Option<Variables>, BypassReason> {
     let path = directory.join(".env");
-    let Ok(text) = std::fs::read(&path) else {
-        return Ok(None);
+    let text = match std::fs::read(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            let message = error.to_string();
+            return Err(BypassReason::InputRead { path, message });
+        }
     };
     parse_dotenv(&text)
         .map(Some)
@@ -540,6 +545,11 @@ mod tests {
             assert!(matches!(reason, BypassReason::InputRead { .. }), "{text}");
             assert!(!reason.to_string().contains("unterminated"));
         }
+        std::fs::remove_file(root.join("app/.env")).unwrap();
+        std::fs::create_dir(root.join("app/.env")).unwrap();
+        assert!(resolve(root, &[]).is_err());
+        std::fs::remove_dir(root.join("app/.env")).unwrap();
+
         let once = "FLAG=true\nSQLX_OFFLINE=$FLAG\nDATABASE_URL=sqlite:app.db\n";
         std::fs::write(root.join("app/.env"), once).unwrap();
         assert_eq!(resolve(root, &[]), Ok(Vec::new()));
