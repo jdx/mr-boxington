@@ -1,24 +1,46 @@
 use super::*;
 
-/// Only a flavor with LLD means that rustc selects the linker itself.
+/// The specifications are cut down from what rustc prints for each host.
 #[test]
-fn the_linker_flavor_is_read_from_the_target_specification() {
-    let flavor = |specification: &str| parse_linker_flavor(specification.as_bytes()).ok();
-    assert_eq!(
-        flavor(r#"{"arch": "x86_64", "linker-flavor": "gnu-lld-cc"}"#).as_deref(),
-        Some("gnu-lld-cc")
-    );
-    assert_eq!(
-        flavor(r#"{"arch": "aarch64", "linker-flavor": "gnu-cc"}"#).as_deref(),
-        Some("gnu-cc")
-    );
+fn the_host_link_is_read_from_the_target_specification() {
+    let link = |specification: &str| parse_host_link(specification.as_bytes()).ok();
+    for (host, specification, bundled_lld, static_libc, static_pie) in [
+        (
+            "x86_64-unknown-linux-gnu",
+            r#"{"linker-flavor": "gnu-lld-cc", "static-position-independent-executables": true}"#,
+            true,
+            false,
+            true,
+        ),
+        (
+            "aarch64-unknown-linux-gnu",
+            r#"{"linker-flavor": "gnu-cc"}"#,
+            false,
+            false,
+            false,
+        ),
+        (
+            "aarch64-unknown-linux-musl",
+            r#"{"linker-flavor": "gnu-cc", "crt-static-default": true}"#,
+            false,
+            true,
+            false,
+        ),
+    ] {
+        let expected = HostLink {
+            bundled_lld,
+            static_libc,
+            static_pie,
+        };
+        assert_eq!(link(specification), Some(expected), "{host}");
+    }
     for silent in [
         "",
         "error: unknown print request",
         "{}",
         r#"{"linker-flavor": 1}"#,
     ] {
-        assert_eq!(flavor(silent), None, "{silent:?}");
+        assert_eq!(link(silent), None, "{silent:?}");
     }
 }
 

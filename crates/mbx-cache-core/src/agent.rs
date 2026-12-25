@@ -3991,7 +3991,7 @@ impl CacheAgent {
         // driver builds against, a `-fuse-ld` linker selection, the search
         // path a driver finds its linker on, the working directory when
         // that search path reaches into it, and the mark of a question about
-        // rustc's linker rather than its version. Anything else would let one
+        // how rustc links rather than its version. Anything else would let one
         // key stand for two different compilers.
         if !environment.keys().all(|name| {
             matches!(
@@ -4000,7 +4000,7 @@ impl CacheAgent {
                     | "GCC_EXEC_PREFIX"
                     | "LIBRARY_PATH"
                     | "MBX_FUSE_LD"
-                    | "MBX_RUSTC_LINKER_FLAVOR"
+                    | "MBX_RUSTC_HOST_LINK"
                     | "MBX_WORKING_DIRECTORY"
                     | "PATH"
                     | "RUSTUP_HOME"

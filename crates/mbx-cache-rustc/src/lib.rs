@@ -656,15 +656,54 @@ impl RustcInvocation {
         })
     }
 
-    /// Whether `-C linker-features=-lld` leaves this link to the linker the
-    /// driver runs by itself, with rustc selecting none. A caller must then
-    /// name that linker in the [`LinkerIdentity`].
-    pub fn uses_driver_linker(&self) -> bool {
-        self.links_natively()
-            && self.fuse_ld().is_none()
-            && self.arguments.iter().any(
-                |argument| matches!(argument, Argument::Plain(value) if value == "--codegen=linker-features=-lld"),
-            )
+    /// The options with which rustc asks the driver for this kind of link,
+    /// where `-C linker-features=-lld` leaves it to the linker the driver runs
+    /// by itself. A caller must then describe that link in the
+    /// [`LinkerIdentity`]. A driver can be configured differently for a shared
+    /// library and a program, so it has to be asked about the same one.
+    pub fn driver_link_mode(&self) -> Option<Vec<&'static str>> {
+        let without_lld = self.arguments.iter().any(|argument| {
+            matches!(argument, Argument::Plain(value) if value.starts_with("--codegen=linker-features="))
+        });
+        // The one target that accepts the option links libc dynamically and
+        // supports static position-independent executables.
+        (self.links_natively() && self.fuse_ld().is_none() && without_lld)
+            .then(|| self.native_link_mode(false, true))
+    }
+
+    /// The options with which rustc asks the driver for this kind of native
+    /// link, on a host that links libc statically by default if `static_libc`
+    /// and can make a static program position-independent if `static_pie`.
+    pub fn native_link_mode(&self, static_libc: bool, static_pie: bool) -> Vec<&'static str> {
+        let codegen = |name: &'static str| {
+            self.arguments.iter().filter_map(move |argument| {
+                let Argument::Plain(value) = argument else {
+                    return None;
+                };
+                let (option, value) = value.strip_prefix("--codegen=")?.split_once('=')?;
+                (option == name).then_some(value)
+            })
+        };
+        let shared = matches!(
+            self.link_output,
+            LinkOutput::NativeProcMacro | LinkOutput::NativeSharedLibrary
+        );
+        let position_independent = codegen("relocation-model")
+            .next_back()
+            .is_none_or(|model| matches!(model, "pic" | "pie"));
+        let static_libc = codegen("target-feature")
+            .flat_map(|features| features.split(','))
+            .rfind(|feature| feature.ends_with("crt-static"))
+            .map_or(static_libc, |feature| feature == "+crt-static");
+        let mut mode = match (shared, static_libc, position_independent) {
+            (true, _, _) => vec!["-shared"],
+            (false, true, true) if static_pie => vec!["-static-pie"],
+            (false, true, _) => vec!["-static", "-no-pie"],
+            (false, false, true) => vec!["-pie"],
+            (false, false, false) => vec!["-no-pie"],
+        };
+        mode.push("-nodefaultlibs");
+        mode
     }
 
     /// Whether this invocation links an executable with `link.exe` and an

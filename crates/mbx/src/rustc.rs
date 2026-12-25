@@ -4715,7 +4715,7 @@ fn linker_for(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<Link
     match crate::linker::identity_for(
         invocation.linker_override(),
         invocation.fuse_ld(),
-        runs_driver_linker(invocation, rustc),
+        driver_link_mode(invocation, rustc).as_deref(),
         rustc,
         invocation.sysroot(),
     ) {
@@ -4727,36 +4727,46 @@ fn linker_for(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<Link
     }
 }
 
-/// Whether the linker for this link is the one the driver runs by itself.
-fn runs_driver_linker(invocation: &RustcInvocation, rustc: &OsStr) -> bool {
+/// The options that say which kind of link this is, where the linker for it is
+/// the one the driver runs by itself.
+fn driver_link_mode(invocation: &RustcInvocation, rustc: &OsStr) -> Option<Vec<&'static str>> {
     if !cfg!(target_os = "linux") || !invocation.links_natively() || invocation.fuse_ld().is_some()
     {
-        return false;
+        return None;
     }
+    if let Some(mode) = invocation.driver_link_mode() {
+        return Some(mode);
+    }
+    // A rustc that does not answer is taken to select nothing. That describes
+    // the driver's link in a key that may not need it, which only costs a miss.
+    let host = host_link(rustc).unwrap_or_default();
     // rustc reads a flavor without LLD from the name of the only overrides
     // that get an identity, `clang` and `clang++`.
-    invocation.uses_driver_linker()
-        || invocation.linker_override().is_some()
-        || !selects_bundled_lld(rustc)
+    if host.bundled_lld && invocation.linker_override().is_none() {
+        return None;
+    }
+    Some(invocation.native_link_mode(host.static_libc, host.static_pie))
 }
 
-/// Whether this rustc tells `cc` to link with the LLD it bundles, which its
-/// own identity then covers.
-///
-/// Neither the host nor the files in the sysroot say so: the default changed
-/// in 1.90 on `x86_64-unknown-linux-gnu` alone, a distribution can build rustc
-/// without it, and other toolchains ship an LLD they do not select. The
-/// target specification does say, so rustc is asked once per toolchain.
-///
-/// A rustc that does not answer is taken to select nothing. That names the
-/// driver's linker in a key that may not need it, which can only cost a miss.
-fn selects_bundled_lld(rustc: &OsStr) -> bool {
-    linker_flavor(rustc).is_ok_and(|flavor| flavor.contains("lld"))
+/// How rustc links for its host unless told otherwise.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct HostLink {
+    /// It tells `cc` to run the LLD in the toolchain, which the compiler's own
+    /// identity then covers.
+    bundled_lld: bool,
+    /// Programs link libc statically, as on musl.
+    static_libc: bool,
+    /// A static program can be position-independent.
+    static_pie: bool,
 }
 
-/// The linker flavor in the specification of rustc's host target, such as
-/// `gnu-cc` or `gnu-lld-cc`.
-fn linker_flavor(rustc: &OsStr) -> Result<String> {
+/// Ask rustc how it links for its host, once per toolchain.
+///
+/// Neither the host nor the files in the sysroot say whether it selects LLD:
+/// the default changed in 1.90 on `x86_64-unknown-linux-gnu` alone, a
+/// distribution can build rustc without it, and other toolchains ship an LLD
+/// they do not select. The target specification does say.
+fn host_link(rustc: &OsStr) -> Result<HostLink> {
     let executable = resolve_executable(rustc)?;
     let toolchain = ["RUSTUP_HOME", "RUSTUP_TOOLCHAIN"]
         .into_iter()
@@ -4764,16 +4774,16 @@ fn linker_flavor(rustc: &OsStr) -> Result<String> {
         .collect::<BTreeMap<_, _>>();
     let mut environment = toolchain.clone();
     // Keeps the answer apart from the version recorded for the same binary.
-    environment.insert("MBX_RUSTC_LINKER_FLAVOR".into(), Some("1".into()));
+    environment.insert("MBX_RUSTC_HOST_LINK".into(), Some("1".into()));
     let responses = session::request_agent(&[AgentRequest::FindExecutableIdentity {
         executable: executable.clone(),
         environment: environment.clone(),
     }])?;
     if let Some(AgentResponse::ExecutableIdentity {
-        stdout: Some(flavor),
+        stdout: Some(recorded),
     }) = responses.into_iter().next()
     {
-        return String::from_utf8(flavor).wrap_err("the recorded linker flavor is not UTF-8");
+        return serde_json::from_slice(&recorded).wrap_err("invalid recorded host link");
     }
     // Described before rustc runs, as for its version.
     let pins = compiler_identity_pins(&executable);
@@ -4797,31 +4807,37 @@ fn linker_flavor(rustc: &OsStr) -> Result<String> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let flavor = parse_linker_flavor(&output.stdout)?;
+    let link = parse_host_link(&output.stdout)?;
     session::request_agent(&[AgentRequest::StoreExecutableIdentity {
         executable,
         environment,
-        stdout: flavor.clone().into_bytes(),
+        stdout: canonical_json(&link)?,
         pins,
     }])?;
-    Ok(flavor)
+    Ok(link)
 }
 
-fn parse_linker_flavor(specification: &[u8]) -> Result<String> {
+fn parse_host_link(specification: &[u8]) -> Result<HostLink> {
     let specification: serde_json::Value =
         serde_json::from_slice(specification).wrap_err("invalid target specification")?;
-    specification["linker-flavor"]
+    let flavor = specification["linker-flavor"]
         .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| eyre::eyre!("the target specification names no linker flavor"))
+        .ok_or_else(|| eyre::eyre!("the target specification names no linker flavor"))?;
+    // rustc leaves out an option that has its default, which is false here.
+    let enabled = |option: &str| specification[option].as_bool().unwrap_or(false);
+    Ok(HostLink {
+        bundled_lld: flavor.contains("lld"),
+        static_libc: enabled("crt-static-default"),
+        static_pie: enabled("static-position-independent-executables"),
+    })
 }
 
 /// Refuse to store a link whose driver would now run another one.
 ///
-/// The driver was asked before rustc ran it, and a configuration file edited
-/// in between leaves an output that the key does not describe.
+/// The driver was asked before rustc ran it. A configuration file edited or a
+/// linker replaced in between leaves an output that the key does not describe.
 fn verify_driver_link(compilation: &Compilation<'_>) -> Result<()> {
-    if runs_driver_linker(compilation.invocation, compilation.rustc)
+    if driver_link_mode(compilation.invocation, compilation.rustc).is_some()
         && linker_for(compilation.invocation, compilation.rustc)? != compilation.linker
     {
         bail!("the linker driver's default link changed while rustc ran");

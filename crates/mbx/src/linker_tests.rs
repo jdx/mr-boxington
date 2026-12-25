@@ -750,7 +750,9 @@ fn a_dry_run_shows_the_link_command() {
 #[test]
 fn a_link_command_is_described_whole_or_refused() {
     let directory = tempfile::tempdir().unwrap();
+    let linker = directory.path().join("ld");
     let object = directory.path().join("extra.o");
+    std::fs::write(&linker, "one").unwrap();
     let script = directory.path().join("link.ld");
     std::fs::write(&object, b"\x7fELF one").unwrap();
     std::fs::write(&script, "SECTIONS {}").unwrap();
@@ -766,7 +768,10 @@ fn a_link_command_is_described_whole_or_refused() {
             "-lc",
         ];
         command.extend_from_slice(added);
-        link_command_digest(&command.into_iter().map(str::to_owned).collect::<Vec<_>>())
+        link_content_digest(
+            &linker,
+            &command.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+        )
     };
 
     let plain = digest(&[]).unwrap();
@@ -776,6 +781,8 @@ fn a_link_command_is_described_whole_or_refused() {
     digest(&["-lgcc_s_asneeded", "-latomic_asneeded", "-lssp_nonshared"]).unwrap();
     // GCC's spelling on riscv64, where every default link carries it.
     digest(&["-hash-style=gnu"]).unwrap();
+    std::fs::write(&linker, "two").unwrap();
+    assert_ne!(digest(&[]).unwrap(), plain, "a linker replaced in place");
     let with_object = digest(&[object]).unwrap();
     std::fs::write(object, b"\x7fELF two").unwrap();
     assert_ne!(digest(&[object]).unwrap(), with_object);
@@ -798,21 +805,33 @@ fn a_link_command_is_described_whole_or_refused() {
     }
 }
 
+/// Write an executable script from a child process. A test that forks while
+/// this one holds the file open for writing would keep it open, and running
+/// the script would then fail with "Text file busy".
+#[cfg(target_os = "linux")]
+fn write_script(path: PathBuf, body: &str) -> PathBuf {
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"printf '#!/bin/sh\n%s\n' "$2" >"$1" && chmod 755 "$1""#,
+            "sh",
+        ])
+        .arg(&path)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    path
+}
+
 /// The identity follows the link the driver would run: its linker, by path
 /// and content, and its options, even where `-print-prog-name=ld` and the
 /// version line stay the same.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_drivers_own_link_is_resolved_from_a_dry_run() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let directory = tempfile::tempdir().unwrap();
-    let script = |name: &str, body: &str| {
-        let path = directory.path().join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    };
+    let script = |name: &str, body: &str| write_script(directory.path().join(name), body);
     let ld = script("ld", "echo 'GNU ld 2.45'");
     let selected = script("ld.bfd", "echo 'GNU ld 2.45'");
     // Answers a dry run with `command`, and names `ld.*` as asked or `ld`.
@@ -827,12 +846,12 @@ fn the_drivers_own_link_is_resolved_from_a_dry_run() {
             ),
         )
     };
-    let resolve = |command: &str| resolve_driver_link(&driver(command), None);
+    let resolve = |command: &str| resolve_driver_link(&driver(command), &[], None);
 
     let clang = resolve(&format!("\"{}\" \"-z\" \"relro\"", selected.display())).unwrap();
     assert_eq!(clang.linker.path, selected);
     let hardened = resolve(&format!("\"{}\" \"-z\" \"norelro\"", selected.display())).unwrap();
-    assert_ne!(clang.command, hardened.command, "options are part of it");
+    assert_ne!(clang.content, hardened.content, "options are part of it");
 
     assert_eq!(resolve("/x/collect2 -lc").unwrap().linker.path, ld);
     assert_eq!(
@@ -842,23 +861,18 @@ fn the_drivers_own_link_is_resolved_from_a_dry_run() {
     );
 
     assert!(resolve("tools/ld -lc").is_err(), "a relative linker");
-    assert!(resolve_driver_link(&script("silent", "exit 0"), None).is_err());
-
-    // Replaced under the same path and version, it is another linker.
-    let version = |located: &Located| linker_version(&ld, Some(located), None).unwrap().0;
-    let located = clang.linker.keyed_by_content();
-    let before = version(&located);
-    assert!(before.starts_with(&format!("{}: GNU ld 2.45; content ", selected.display())));
-    script("ld.bfd", "echo 'GNU ld 2.45' # rebuilt");
-    assert_ne!(version(&located), before);
+    assert!(resolve_driver_link(&script("silent", "exit 0"), &[], None).is_err());
 
     // The host's own driver, whichever it is, answers the same way twice.
     if let Ok(driver) = which::which("cc") {
         let search = search_dirs(&driver);
-        let first = resolve_driver_link(&driver, search.as_ref()).unwrap();
-        let second = resolve_driver_link(&driver, search.as_ref()).unwrap();
-        assert!(first.linker.path.is_absolute() && first.linker.path.exists());
-        assert_eq!(first.command, second.command);
+        let resolve = |mode: &str| {
+            resolve_driver_link(&driver, &[mode, "-nodefaultlibs"], search.as_ref()).unwrap()
+        };
+        let program = resolve("-pie");
+        assert!(program.linker.path.is_absolute() && program.linker.path.exists());
+        assert_eq!(program.content, resolve("-pie").content);
+        assert_ne!(program.content, resolve("-shared").content);
     }
 }
 
@@ -868,8 +882,6 @@ fn the_drivers_own_link_is_resolved_from_a_dry_run() {
 #[cfg(target_os = "linux")]
 #[test]
 fn switching_the_drivers_linker_changes_the_identity() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     // Places the startup objects and libc for the driver below.
     let Ok(cc) = which::which("cc") else {
         return;
@@ -878,9 +890,7 @@ fn switching_the_drivers_linker_changes_the_identity() {
     let script = |name: &str, body: &str| {
         let path = directory.path().join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        write_script(path, body)
     };
     let first = script("a/ld", "echo 'GNU ld 2.45'");
     let second = script("b/ld", "echo 'GNU ld 2.45'");
@@ -899,7 +909,7 @@ fn switching_the_drivers_linker_changes_the_identity() {
     );
     let identity = |linker: &Path| {
         std::fs::write(&configuration, linker.to_str().unwrap()).unwrap();
-        let located = resolve_driver_link(&driver, None).unwrap().linker;
+        let located = resolve_driver_link(&driver, &[], None).unwrap().linker;
         assert_eq!(located.path, linker);
         probe(&driver, Some(&located), None).unwrap().0
     };
@@ -945,7 +955,7 @@ fn relative_linker_searches_key_the_identity_by_working_directory() {
 
     const CHILD: &str = "MBX_TEST_LINKER_DIRECTORY_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        assert!(identity_for(None, None, false, OsStr::new("rustc"), None).is_err());
+        assert!(identity_for(None, None, None, OsStr::new("rustc"), None).is_err());
         return;
     }
     if which::which("cc").is_err() {
