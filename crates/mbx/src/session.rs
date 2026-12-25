@@ -207,8 +207,17 @@ fn session_gc_environment(config: &Config, triggers: SweepTriggers) -> Vec<(Stri
 ///
 /// Builds and `mbx doctor` both create their directory here, so the doctor's
 /// transport probe binds a socket path exactly as long as a build's would.
+///
+/// Compiler output passes through it and the test runner puts it on `PATH`, so
+/// only its owner may open it, even in a `/tmp` that other users share. The
+/// umask alone would usually leave it readable. Windows and macOS give each
+/// user a temporary directory of their own.
 pub(crate) fn create_session_dir() -> std::io::Result<tempfile::TempDir> {
-    tempfile::Builder::new().prefix("mbx-session-").tempdir()
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("mbx-session-");
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir()
 }
 
 /// Resolve the session-only sweep settings without consulting configuration.
