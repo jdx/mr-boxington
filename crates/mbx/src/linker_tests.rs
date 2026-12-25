@@ -986,6 +986,9 @@ fn a_link_command_is_described_whole_or_refused() {
         &[shared],
         &[&added_directory],
         &["-L"],
+        // This package's own manifest, found from the working directory.
+        &["-plugin", "Cargo.toml"],
+        &["-plugin"],
         &["-plugin-opt=dwo_dir=/opt/dwo"],
         &["-plugin-opt=-pass-through=-lextra"],
         &["--other=-fresolution=/tmp/a.res"],
