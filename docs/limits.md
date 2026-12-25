@@ -136,6 +136,58 @@ symlink that may escape `OUT_DIR` makes the execution uncacheable.
 The launcher mbx leaves in a target directory is transparent when the build
 later runs under plain Cargo, outside a build session.
 
+## Native code stays with its processor
+
+`-C target-cpu=native` in `RUSTFLAGS`, Cargo's `rustflags` settings, or a
+profile compiles for the machine that runs rustc. mbx asks that compiler which
+processor it found and keys the result on the processor and its features, so
+machines with the same processor share results and others compile their own. If
+the compiler does not say, the compilation is not cached (`host-cpu-unknown`).
+
+A build script's result is keyed the same way when those flags, or a variable
+the script declares with `cargo:rerun-if-env-changed`, select native code. This
+covers `CFLAGS="-march=native"` with the `cc` crate. Two cases are not detected:
+
+- A script that adds `-march=native` itself. Its result can be restored on
+  another processor. Move the flag to `CFLAGS`, or set
+  `build_script_execution = false`.
+- Flags that Cargo's fingerprints record only as a hash: a profile's
+  `rustflags`, and arguments to `cargo rustc`. An exported cache restores
+  Cargo's scheduler state for them on any processor. Set the flags in
+  `RUSTFLAGS` or a `rustflags` setting instead.
+
+## SQLx query macros
+
+SQLx's `query!` macros check a crate against a database, and rustc records
+neither the database nor its schema. mbx therefore does not cache a crate that
+depends on `sqlx` while `DATABASE_URL` is set (`live-database`), whether in the
+environment, in a `.env` file, or under the name `sqlx.toml` gives it. Other
+crates in the build are cached as usual.
+
+To cache these crates, save the query data and build offline:
+
+```sh
+cargo sqlx prepare --workspace
+SQLX_OFFLINE=true mbx build
+```
+
+The saved `.sqlx/query-*.json` files, which of them `SQLX_OFFLINE_DIR` selects,
+and `sqlx.toml` are then part of the key. SQLx releases differ in which `.env`
+file wins, so set `SQLX_OFFLINE` in the environment, as above. They also differ
+in how they read a quoted value that spans lines, so mbx does not cache these
+crates where a `.env` file has one. In double quotes, `\n` works instead. A crate that
+renames its `sqlx` dependency and names it back with `extern crate db as sqlx`
+is not recognized, and can restore a result for an older schema.
+
+A registry or git dependency that uses `sqlx` is cached either way unless its
+sources call a query macro by name or import one under another name. Adding a
+file for `sqlx::migrate!` does not change the key unless a build script declares
+`cargo:rerun-if-changed=migrations`, which SQLx recommends for plain Cargo too.
+
+An [exported cache](/github-action#closure-bundles-for-action-transports) leaves
+out Cargo's scheduler state for crates that depend on `sqlx`. The next build
+restores or compiles them under the rules above.
+
 ## Cached results can contain environment values
 
 A Rust compilation's key covers each variable it reads, through `env!` or

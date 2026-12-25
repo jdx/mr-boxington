@@ -413,6 +413,7 @@ fn compile_cached(
     if let Some(root) = incremental_root() {
         forget_private_artifacts(&root, &outputs);
     }
+    unrecorded_inputs(rustc, &working_dir, &invocation)?;
     let _verification = session::verification::select(|| {
         let context = base_action_context(rustc, &working_dir, &portable, &invocation)?;
         Ok(invocation.invocation_digest(&context)?)
@@ -4542,6 +4543,38 @@ fn compiled_action(
     Ok(candidates.literal.digest)
 }
 
+/// Key entries for what a compilation reads that neither its arguments nor
+/// rustc's dep-info names.
+#[derive(Default)]
+struct UnrecordedInputs {
+    environment: BTreeMap<String, Option<String>>,
+    inputs: Vec<ActionInput>,
+}
+
+/// Find the unrecorded inputs of a compilation, or the reason it cannot be
+/// cached. A compilation that has none keeps the key it always had.
+fn unrecorded_inputs(
+    rustc: &OsStr,
+    working_dir: &Path,
+    invocation: &RustcInvocation,
+) -> Result<UnrecordedInputs> {
+    let mut unrecorded = UnrecordedInputs::default();
+    if invocation.targets_host_cpu() {
+        let fingerprint = crate::host_cpu::fingerprint(rustc)
+            .map_err(|error| BypassReason::HostCpuUnknown(format!("{error:#}")))?;
+        unrecorded
+            .environment
+            .insert(crate::host_cpu::KEY.into(), Some(fingerprint));
+    }
+    if let Some(data) = crate::sqlx::query_inputs(invocation, working_dir)? {
+        unrecorded
+            .environment
+            .insert(crate::sqlx::KEY.into(), Some(data.selection));
+        unrecorded.inputs = data.inputs;
+    }
+    Ok(unrecorded)
+}
+
 /// Build the shared key context for dep-info and prediction lookups, including
 /// the build-script input signature captured before OUT_DIR stabilization.
 fn base_action_context(
@@ -4562,13 +4595,15 @@ fn base_action_context(
     if cfg!(target_os = "macos") && invocation.links_natively() {
         environment.insert("mbx=debug-map-objects".into(), Some("1".into()));
     }
+    let unrecorded = unrecorded_inputs(rustc, working_dir, invocation)?;
+    environment.extend(unrecorded.environment);
     let mut context = ActionContext {
         compiler,
         working_dir: working_dir.to_path_buf(),
         path_mappings: portable.mappings.clone(),
         environment,
         portable_environment: BTreeSet::new(),
-        inputs: Vec::new(),
+        inputs: unrecorded.inputs,
     };
     if let Some(inputs) = &portable.build_script_inputs {
         context.inputs.push(inputs.input.clone());

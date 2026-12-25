@@ -3991,9 +3991,9 @@ impl CacheAgent {
         // driver builds against, a `-fuse-ld` linker selection, the `-B`
         // directories it searches first, the search path it finds its linker
         // on, the working directory when that search path reaches into it, and
-        // the mark of a question about how rustc links rather than its
-        // version. Anything else would let one key stand for two different
-        // compilers.
+        // the marks of questions that one compiler answers beside its version:
+        // about the processor, and about how rustc links. Anything else would
+        // let one key stand for two different compilers.
         if !environment.keys().all(|name| {
             matches!(
                 name.as_str(),
@@ -4002,6 +4002,7 @@ impl CacheAgent {
                     | "LIBRARY_PATH"
                     | "MBX_DRIVER_PREFIXES"
                     | "MBX_FUSE_LD"
+                    | "MBX_HOST_CPU"
                     | "MBX_RUSTC_HOST_LINK"
                     | "MBX_WORKING_DIRECTORY"
                     | "PATH"

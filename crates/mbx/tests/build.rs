@@ -12415,3 +12415,289 @@ fn clones_with_different_reflogs_do_not_share_a_library_that_takes_an_extern() {
         "`ver` should be recompiled in the second clone: {stats}"
     );
 }
+
+/// Compilations that were keyed and then had to run, whether mbx looked the
+/// key up or already knew the store could not hold it.
+fn compiled(stats: &serde_json::Value) -> u64 {
+    count(stats, "misses") + count(stats, "unconsulted")
+}
+
+/// Write a compiler that answers for the processor `TEST_HOST_CPU` names, so
+/// one machine can stand in for two.
+#[cfg(unix)]
+fn write_rustc_for_host_cpu(directory: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let wrapper = directory.join("rustc-for-host-cpu");
+    std::fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" --crate-name=mbx_host_cpu "*)
+    [ -n "$TEST_HOST_CPU" ] || exit 1
+    printf 'attributes #0 = {{ "target-cpu"="%s" "target-features"="" }}\n' "$TEST_HOST_CPU"
+    ;;
+  *) exec {:?} "$@" ;;
+esac
+"#,
+            which::which("rustc").unwrap()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    wrapper
+}
+
+/// `target-cpu=native` reads the same on every machine and compiles for each
+/// one's own processor, so a store two machines share must tell them apart.
+#[cfg(unix)]
+#[test]
+fn native_code_is_restored_only_on_the_processor_it_was_built_for() {
+    let store = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let rustc = write_rustc_for_host_cpu(scratch.path());
+    let run = |cpu: &str, flags: &str| {
+        let project = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        let (stats, _) = build_with(
+            project.path(),
+            store.path(),
+            &scratch.path().join("report.json"),
+            &[
+                ("RUSTC", rustc.to_str().unwrap()),
+                ("RUSTFLAGS", flags),
+                ("TEST_HOST_CPU", cpu),
+            ],
+        );
+        (
+            count(&stats, "hits"),
+            compiled(&stats),
+            stats["bypasses"]["host-cpu-unknown"].as_u64().unwrap_or(0),
+        )
+    };
+
+    let native = "-Ctarget-cpu=native";
+    assert_eq!(run("znver4", native), (0, 1, 0));
+    assert_eq!(run("znver4", native), (1, 0, 0));
+    assert_eq!(run("nehalem", native), (0, 1, 0), "another processor");
+    assert_eq!(run("nehalem", native), (1, 0, 0));
+    assert_eq!(run("", native), (0, 0, 1), "an unknown processor");
+
+    // Every other build is shared between processors, as it always was.
+    assert_eq!(run("znver4", "-Copt-level=1"), (0, 1, 0));
+    assert_eq!(run("nehalem", "-Copt-level=1"), (1, 0, 0));
+}
+
+/// A build script passes `CFLAGS` to a C compiler mbx never sees, so the
+/// output it caches is bound to the processor as well.
+#[cfg(unix)]
+#[test]
+fn build_script_output_built_with_native_cflags_stays_with_its_processor() {
+    let store = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let rustc = write_rustc_for_host_cpu(scratch.path());
+    let executed = |cpu: &str, cflags: &str| {
+        let project = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        std::fs::write(
+            project.path().join("build.rs"),
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CFLAGS");
+    std::fs::write("ran", "").unwrap();
+}
+"#,
+        )
+        .unwrap();
+        build_with(
+            project.path(),
+            store.path(),
+            &scratch.path().join("report.json"),
+            &[
+                ("RUSTC", rustc.to_str().unwrap()),
+                ("MBX_CACHE_LINKS", "0"),
+                ("CFLAGS", cflags),
+                ("TEST_HOST_CPU", cpu),
+            ],
+        );
+        project.path().join("ran").exists()
+    };
+
+    let native = "-O2 -march=native";
+    assert!(executed("znver4", native));
+    assert!(!executed("znver4", native));
+    assert!(executed("nehalem", native), "another processor");
+    assert!(!executed("nehalem", native));
+
+    assert!(executed("znver4", "-O2"));
+    assert!(!executed("nehalem", "-O2"));
+}
+
+/// A crate `app` that depends on a stand-in for `sqlx`.
+fn write_sqlx_workspace(root: &Path) {
+    for (name, manifest, source) in [
+        ("sqlx", "", "pub fn connect() {}\n"),
+        (
+            "app",
+            "\n[dependencies]\nsqlx = { path = \"../sqlx\" }\n",
+            "pub fn run() { sqlx::connect() }\n",
+        ),
+    ] {
+        std::fs::create_dir_all(root.join(name).join("src")).unwrap();
+        std::fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{manifest}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join(name).join("src/lib.rs"), source).unwrap();
+    }
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\", \"sqlx\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+}
+
+/// SQLx's query macros compile a crate against a database's schema and leave
+/// no record of it, so only a crate checked against saved query data is cached.
+#[test]
+fn a_crate_checked_against_a_live_database_is_not_restored() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let run = |saved: Option<&str>, settings: &[(&str, &str)]| {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        write_sqlx_workspace(root);
+        if let Some(saved) = saved {
+            std::fs::create_dir(root.join(".sqlx")).unwrap();
+            std::fs::write(root.join(".sqlx/query-1.json"), saved).unwrap();
+        }
+        generate_lockfile(root);
+        let (stats, _) = build_with(
+            root,
+            store.path(),
+            &reports.path().join("report.json"),
+            settings,
+        );
+        (
+            count(&stats, "hits"),
+            compiled(&stats),
+            stats["bypasses"]["live-database"].as_u64().unwrap_or(0),
+        )
+    };
+
+    let live = [("DATABASE_URL", "sqlite:app.db"), ("SQLX_OFFLINE", "false")];
+    let offline = [("DATABASE_URL", "sqlite:app.db"), ("SQLX_OFFLINE", "true")];
+    // `sqlx` itself is cached either way; only the crate that uses it is not.
+    assert_eq!(run(None, &live), (0, 1, 1));
+    assert_eq!(run(None, &live), (1, 0, 1));
+    assert_eq!(run(Some("{}"), &offline), (1, 1, 0));
+    assert_eq!(run(Some("{}"), &offline), (2, 0, 0));
+    assert_eq!(run(Some("{\"changed\":true}"), &offline), (1, 1, 0));
+}
+
+/// Restored scheduler state must not vouch for a crate that was checked against
+/// a database, or against saved answers the restoring checkout may not have.
+#[test]
+fn exported_scheduler_state_leaves_out_crates_that_use_sqlx() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    write_sqlx_workspace(root);
+    generate_lockfile(root);
+    let store = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let bundle = scratch.path().join("bundle");
+    let settings = [
+        ("DATABASE_URL", "sqlite:app.db"),
+        ("SQLX_OFFLINE", "false"),
+        ("MBX_TARGET_VIEWS", "0"),
+    ];
+    let report = scratch.path().join("report.json");
+    build_with(root, store.path(), &report, &settings);
+    let imported = tempfile::tempdir().unwrap();
+    for (command, store) in [("export", store.path()), ("import", imported.path())] {
+        if command == "import" {
+            std::fs::remove_dir_all(root.join("target")).unwrap();
+            std::fs::create_dir(root.join("target")).unwrap();
+        }
+        let output = mbx_command()
+            .current_dir(root)
+            .args(["cache", command])
+            .arg(&bundle)
+            .envs(settings)
+            .env("MBX_CACHE_DIR", store)
+            .env_remove("CARGO_TARGET_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(root.join("target/debug").exists());
+    let (stats, _) = build_with(root, imported.path(), &report, &settings);
+    // `app` runs rustc again, and Cargo starts none for `sqlx` itself.
+    assert_eq!(stats["bypasses"]["live-database"], 1, "{stats}");
+    assert_eq!((count(&stats, "hits"), compiled(&stats)), (0, 0), "{stats}");
+}
+
+/// Cargo takes restored scheduler state for fresh and runs no compiler, so
+/// state built for one processor must not reach another.
+#[cfg(unix)]
+#[test]
+fn exported_scheduler_state_is_not_restored_on_another_processor() {
+    let scratch = tempfile::tempdir().unwrap();
+    let rustc = write_rustc_for_host_cpu(scratch.path());
+    // Whether an import restored the target directory on each processor.
+    let restored = |flags: &str| {
+        let store = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        let bundle = bundle.path().join("bundle");
+        let project = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        let settings = [
+            ("RUSTC", rustc.to_str().unwrap()),
+            ("RUSTFLAGS", flags),
+            ("TEST_HOST_CPU", "znver4"),
+            ("MBX_TARGET_VIEWS", "0"),
+        ];
+        build_with(
+            project.path(),
+            store.path(),
+            &scratch.path().join("report.json"),
+            &settings,
+        );
+        let cache = |store: &Path, cpu: &str, command: &str| {
+            let output = mbx_command()
+                .current_dir(project.path())
+                .args(["cache", command])
+                .arg(&bundle)
+                .envs(settings)
+                .env("TEST_HOST_CPU", cpu)
+                .env("MBX_CACHE_DIR", store)
+                .env_remove("CARGO_TARGET_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{command}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        cache(store.path(), "znver4", "export");
+        ["znver4", "nehalem"].map(|cpu| {
+            std::fs::remove_dir_all(project.path().join("target")).unwrap();
+            std::fs::create_dir(project.path().join("target")).unwrap();
+            let imported = tempfile::tempdir().unwrap();
+            cache(imported.path(), cpu, "import");
+            project.path().join("target/debug").exists()
+        })
+    };
+
+    assert_eq!(restored("-Ctarget-cpu=native"), [true, false]);
+    assert_eq!(restored("-Copt-level=1"), [true, true]);
+}

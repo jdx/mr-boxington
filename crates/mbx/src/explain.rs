@@ -1291,6 +1291,12 @@ pub(crate) fn guidance(kind: &str) -> &'static str {
         "unmapped-absolute-path" => {
             "The invocation references an absolute path outside the workspace, target, Cargo, toolchain, and home mappings. Move it under a mapped root or keep this action uncached."
         }
+        "host-cpu-unknown" => {
+            "`target-cpu=native` compiles for this machine's processor, which rustc did not name, so mbx cannot keep the result apart from another machine's. Naming the processor in `target-cpu` makes it cacheable."
+        }
+        "live-database" => {
+            "SQLx's query macros ask this database about each query while the crate compiles, and a schema change leaves no trace mbx could key. `cargo sqlx prepare` saves the answers, and building with `SQLX_OFFLINE=true` makes the crate cacheable against them."
+        }
         "no-dep-info" | "malformed-dep-info" => {
             "mbx needs valid rustc dep-info to discover every input. Inspect the detail below for the rejected output."
         }

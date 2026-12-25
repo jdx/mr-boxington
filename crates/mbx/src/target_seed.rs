@@ -1324,7 +1324,7 @@ fn config_mentions_zero_ar_date(text: &str, case_insensitive: bool) -> bool {
     }
 }
 
-fn cargo_home() -> Option<PathBuf> {
+pub(crate) fn cargo_home() -> Option<PathBuf> {
     std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .or_else(|| {

@@ -92,6 +92,11 @@ struct Action<'a> {
     /// commit could be read when it ran. Absent from every other key.
     #[serde(skip_serializing_if = "Option::is_none")]
     head: Option<Option<&'a str>>,
+    /// The processor this machine's compilers mean by `native`, when a
+    /// variable the script reads tells them to compile for it. Absent from
+    /// every other key, which stays as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_cpu: Option<&'a str>,
     inputs: &'a BTreeMap<String, InputState>,
     kind: &'static str,
     /// Whether each link search directory the output names exists. Absent
@@ -1442,6 +1447,23 @@ fn build_action(
         .map(|out_dir| execution_profile(Path::new(&out_dir), &mappings))
         .unwrap_or_default();
     let archive_timestamps = archive_timestamp_key();
+    let host_cpu = if prediction
+        .environment
+        .iter()
+        .map(String::as_str)
+        .chain(["CARGO_ENCODED_RUSTFLAGS"])
+        .filter_map(|name| std::env::var(name).ok())
+        .any(|value| crate::host_cpu::selects_native(&value))
+    {
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        match crate::host_cpu::fingerprint(&rustc) {
+            Ok(host_cpu) => Some(host_cpu),
+            // The key needs the processor and it cannot be named.
+            Err(_) => return Ok(None),
+        }
+    } else {
+        None
+    };
     let bytes = canonical_json(&Action {
         archive_dates: rewrites_archive_dates().then_some("brepro"),
         archive_timestamps: archive_timestamps.as_deref(),
@@ -1451,6 +1473,7 @@ fn build_action(
         embedded_roots: &embedded_roots,
         environment: &environment,
         head,
+        host_cpu: host_cpu.as_deref(),
         inputs: &inputs,
         kind: ADAPTER,
         link_dirs: &link_dirs,

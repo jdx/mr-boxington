@@ -80,6 +80,7 @@ mod disk_usage;
 mod elastic;
 #[cfg(test)]
 mod filetime_compat;
+mod host_cpu;
 mod incremental;
 #[cfg(windows)]
 mod job_usage;
@@ -96,6 +97,7 @@ mod rustc;
 mod rustdoc;
 mod scheduler;
 mod shared_disk;
+mod sqlx;
 mod storage;
 #[doc(hidden)]
 pub mod supervision;
