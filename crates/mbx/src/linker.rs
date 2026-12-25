@@ -1702,7 +1702,8 @@ fn collect2_overrides(search: Option<&SearchDirs>) -> impl Iterator<Item = PathB
 ///
 /// The default `cc` can be GCC too. Its `collect2` is described only where a
 /// dry run is: adding it here would change the key of every other Linux link.
-/// A `gcc` that is really Clang, as on macOS, has none.
+/// A `gcc` that is really Clang, as on macOS, has none, and repeats the name.
+/// A relative path is refused: it names another file in another directory.
 fn named_gcc_collect2(
     driver: &Path,
     search: Option<&SearchDirs>,
@@ -1711,10 +1712,10 @@ fn named_gcc_collect2(
         return Ok(None);
     }
     let collect2 = PathBuf::from(run(driver, &["-print-prog-name=collect2"])?);
-    if !collect2.is_absolute() {
+    if is_bare_name(&collect2) {
         return Ok(None);
     }
-    if !is_linker_program(&collect2) {
+    if !collect2.is_absolute() || !is_linker_program(&collect2) {
         bail!(
             "GCC links through `{}`, which is not a program mbx can describe",
             collect2.display()

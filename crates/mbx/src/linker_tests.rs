@@ -1261,6 +1261,33 @@ fn a_linker_only_collect2_knows_is_refused() {
     }
 }
 
+/// Only a name GCC did not find means that there is no `collect2`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_named_gcc_is_identified_with_its_collect2() {
+    let directory = tempfile::tempdir().unwrap();
+    let collect2 = directory.path().join("collect2");
+    write_program(&collect2, b"\x7fELF");
+    let describe = |printed: &str| {
+        let driver = write_script(directory.path().join("gcc"), &format!("echo '{printed}'"));
+        named_gcc_collect2(&driver, None).map(|found| found.is_some())
+    };
+    assert!(describe(collect2.to_str().unwrap()).unwrap());
+    assert!(!describe("collect2").unwrap(), "Clang repeats the name");
+    // Relative, but there: it must be refused for being relative.
+    let relative = Path::new("..").join(
+        std::env::current_dir()
+            .unwrap()
+            .components()
+            .skip(2)
+            .map(|_| "..")
+            .collect::<PathBuf>()
+            .join(collect2.strip_prefix("/").unwrap()),
+    );
+    assert!(relative.exists());
+    assert!(describe(relative.to_str().unwrap()).is_err());
+}
+
 /// Selecting another linker changes the identity where rustc leaves the choice
 /// to the driver, even when only a Clang configuration file changed and both
 /// linkers report the same version.
