@@ -15,7 +15,7 @@ use crate::session;
 use eyre::{Context, Result, bail};
 use mbx_cache_core::{AgentRequest, AgentResponse, CacheDigest, PinnedFile, canonical_json};
 use mbx_cache_rustc::LinkerIdentity;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1460,7 +1460,11 @@ fn resolve_driver_link(
     } else {
         locate_printed(program, search)?
     };
-    let content = link_content_digest(&linker.path, &command)?;
+    let content = link_content_digest(
+        &linker.path,
+        &command,
+        &known_library_directories(prefixes, search),
+    )?;
     Ok(DriverLink { linker, content })
 }
 
@@ -1498,7 +1502,7 @@ const PLAIN_LINK_OPTIONS: &[&str] = &[
 ];
 
 /// Linker options whose value is attached, and names nothing the linker reads
-/// as an input. A search directory is keyed by name, like the driver's own.
+/// as an input.
 const PLAIN_LINK_PREFIXES: &[&str] = &[
     "--build-id=",
     "--compress-debug-sections=",
@@ -1507,81 +1511,110 @@ const PLAIN_LINK_PREFIXES: &[&str] = &[
     "--icf=",
     "--sysroot=",
     "--threads=",
-    "-L",
     "-O",
     "-dynamic-linker=",
     "-fuse-ld=",
     "-hash-style=",
     "-maarch64",
     "-melf",
-    "-plugin-opt=",
 ];
 
 /// Linker options followed by a value that is not an input.
 const VALUED_LINK_OPTIONS: &[&str] = &["--dynamic-linker", "-dynamic-linker", "-m", "-o", "-z"];
 
-/// Runtime libraries that drivers link by default, which the driver identity
-/// and the libc and startup objects stand for. GCC 16 adds the `_asneeded`
-/// ones, scripts of its own that name the plain ones; musl's toolchains add
-/// `ssp_nonshared`.
-const DRIVER_LIBRARIES: &[&str] = &[
-    "-latomic",
-    "-latomic_asneeded",
-    "-lc",
-    "-lgcc",
-    "-lgcc_eh",
-    "-lgcc_s",
-    "-lgcc_s_asneeded",
-    "-lssp_nonshared",
-];
-
-/// Digest a link command with the content of the linker and of each object
-/// the command names.
+/// Digest a link command with the content of the linker and of each file the
+/// command names.
 ///
 /// A configuration file can also add a linker script, a response file, or a
 /// library, and each can lead to more files. Only what is known to read
 /// nothing else is described, and any other word refuses the link.
-fn link_content_digest(linker: &Path, command: &[String]) -> Result<CacheDigest> {
-    let mut inputs = vec![
-        CacheDigest::blake3_file(linker)
-            .wrap_err_with(|| format!("failed to hash the linker {}", linker.display()))?,
-    ];
+/// `library_directories` are the ones the driver searches by itself. Another
+/// one would decide which file a library rustc links by name comes from.
+fn link_content_digest(
+    linker: &Path,
+    command: &[String],
+    library_directories: &BTreeSet<PathBuf>,
+) -> Result<CacheDigest> {
+    let mut inputs = vec![hash_link_file(linker)?];
     let mut words = command.iter().skip(1);
     while let Some(word) = words.next() {
         let word = word.as_str();
-        if VALUED_LINK_OPTIONS.contains(&word) {
+        let described = if VALUED_LINK_OPTIONS.contains(&word) {
             words.next();
+            true
+        } else if word == "-plugin" {
+            let plugin = words.next().map(Path::new);
+            inputs.extend(plugin.map(hash_link_file).transpose()?);
+            true
+        } else if let Some(value) = word.strip_prefix("-plugin-opt=") {
+            // GCC names the `lto-wrapper` its plugin runs.
+            let program = Path::new(value).is_absolute();
+            if program {
+                inputs.push(hash_link_file(Path::new(value))?);
+            }
+            program || !value.contains('/')
+        } else if let Some(directory) = word.strip_prefix("-L") {
+            std::fs::canonicalize(directory)
+                .is_ok_and(|directory| library_directories.contains(&directory))
         } else if Path::new(word).is_absolute() {
             inputs.push(linked_object_digest(Path::new(word))?);
-        } else if word != "-plugin"
-            && !PLAIN_LINK_OPTIONS.contains(&word)
-            && !DRIVER_LIBRARIES.contains(&word)
-            && !PLAIN_LINK_PREFIXES
-                .iter()
-                .any(|prefix| word.starts_with(prefix))
-        {
+            true
+        } else {
+            // `-lc` is the input the dry run was given.
+            word == "-lc"
+                || PLAIN_LINK_OPTIONS.contains(&word)
+                || PLAIN_LINK_PREFIXES
+                    .iter()
+                    .any(|prefix| word.starts_with(prefix))
+        };
+        if !described {
             bail!("the linker driver adds `{word}` to every link, which mbx cannot describe");
         }
     }
     Ok(CacheDigest::blake3(&canonical_json(&(command, inputs))?))
 }
 
-/// Digest an object, archive, or shared library. The linker reads any other
-/// file as a script, which can name more files.
+fn hash_link_file(path: &Path) -> Result<CacheDigest> {
+    CacheDigest::blake3_file(path).wrap_err_with(|| format!("failed to hash {}", path.display()))
+}
+
+/// Digest an object or an archive. A shared library is refused because it can
+/// name others the linker goes on to read, and any other file is read as a
+/// script, which can do the same.
 fn linked_object_digest(path: &Path) -> Result<CacheDigest> {
     use std::io::Read as _;
 
-    let mut magic = Vec::new();
+    let mut header = Vec::new();
     std::fs::File::open(path)
-        .and_then(|file| file.take(8).read_to_end(&mut magic))
+        .and_then(|file| file.take(18).read_to_end(&mut header))
         .wrap_err_with(|| format!("failed to read {}", path.display()))?;
-    if !magic.starts_with(b"\x7fELF") && magic != b"!<arch>\n" {
+    // `e_type` is `ET_REL`, in either byte order.
+    let object =
+        header.starts_with(b"\x7fELF") && matches!(header.get(16..), Some([1, 0] | [0, 1]));
+    if !object && !header.starts_with(b"!<arch>\n") {
         bail!(
             "the linker driver adds `{}` to every link, which is not an object or archive",
             path.display()
         );
     }
-    CacheDigest::blake3_file(path).wrap_err_with(|| format!("failed to hash {}", path.display()))
+    hash_link_file(path)
+}
+
+/// Directories the driver searches for libraries without being configured to:
+/// its own, those in `LIBRARY_PATH`, which Clang does not report, and the
+/// `-B` directories, which are known to hold no library.
+fn known_library_directories(
+    prefixes: &[DriverPrefix],
+    search: Option<&SearchDirs>,
+) -> BTreeSet<PathBuf> {
+    let environment = std::env::var_os("LIBRARY_PATH").unwrap_or_default();
+    search
+        .into_iter()
+        .flat_map(|search| search.libraries.iter().cloned())
+        .chain(std::env::split_paths(&environment))
+        .chain(prefixes.iter().map(|prefix| prefix.directory.clone()))
+        .filter_map(|directory| std::fs::canonicalize(directory).ok())
+        .collect()
 }
 
 /// Locate a linker the driver printed: an absolute path, or a bare name that

@@ -311,7 +311,9 @@ selects no linker and the driver runs its own default. For those links mbx asks
 the driver for the link command it would run, and puts the linker's path,
 version, and content and the command's options into the key, so a change to a
 Clang configuration file misses. A configuration that adds a linker script, a
-library, or an option mbx does not know to every link bypasses.
+library, a library directory, or an option mbx does not know to every link
+bypasses. So does `-C default-linker-libraries=yes`, with which the driver adds
+libraries itself.
 
 On Linux, `-C linker-features=-lld` caches too. It turns off rustc's selection
 of its LLD, so mbx asks `cc` for the link command in the same way. Libraries

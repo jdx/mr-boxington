@@ -910,9 +910,23 @@ fn a_link_command_is_described_whole_or_refused() {
     let object = directory.path().join("extra.o");
     std::fs::write(&linker, "one").unwrap();
     let script = directory.path().join("link.ld");
-    std::fs::write(&object, b"\x7fELF one").unwrap();
+    let shared = directory.path().join("libextra.so");
+    let elf = |kind: u8, rest: &str| {
+        let mut content = b"\x7fELF\x02\x01\x01".to_vec();
+        content.resize(16, 0);
+        content.extend([kind, 0]);
+        content.extend(rest.as_bytes());
+        content
+    };
+    std::fs::write(&object, elf(1, "one")).unwrap();
+    std::fs::write(&shared, elf(3, "one")).unwrap();
     std::fs::write(&script, "SECTIONS {}").unwrap();
     let (object, script) = (object.to_str().unwrap(), script.to_str().unwrap());
+    let shared = shared.to_str().unwrap();
+    let (known, added) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let known_directory = format!("-L{}/.", known.path().display());
+    let added_directory = format!("-L{}", added.path().display());
+    let directories = BTreeSet::from([known.path().canonicalize().unwrap()]);
     let digest = |added: &[&str]| {
         let mut command = vec![
             "/bin/ld",
@@ -920,28 +934,35 @@ fn a_link_command_is_described_whole_or_refused() {
             "relro",
             "-m",
             "elf_x86_64",
-            "-L/lib",
+            &known_directory,
             "-lc",
         ];
         command.extend_from_slice(added);
         link_content_digest(
             &linker,
             &command.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+            &directories,
         )
     };
 
     let plain = digest(&[]).unwrap();
     assert_eq!(digest(&[]).unwrap(), plain);
     assert_ne!(digest(&["-z", "now"]).unwrap(), plain);
-    // What GCC 16 and Alpine's drivers add by themselves.
-    digest(&["-lgcc_s_asneeded", "-latomic_asneeded", "-lssp_nonshared"]).unwrap();
     // GCC's spelling on riscv64, where every default link carries it.
     digest(&["-hash-style=gnu"]).unwrap();
     std::fs::write(&linker, "two").unwrap();
     assert_ne!(digest(&[]).unwrap(), plain, "a linker replaced in place");
     let with_object = digest(&[object]).unwrap();
-    std::fs::write(object, b"\x7fELF two").unwrap();
+    std::fs::write(object, elf(1, "two")).unwrap();
     assert_ne!(digest(&[object]).unwrap(), with_object);
+
+    // GCC loads its plugin, and the plugin runs the wrapper it is told of.
+    let wrapper = format!("-plugin-opt={shared}");
+    for plugin in [&["-plugin", shared][..], &[&wrapper]] {
+        let before = digest(plugin).unwrap();
+        std::fs::write(shared, elf(3, &format!("{plugin:?}"))).unwrap();
+        assert_ne!(digest(plugin).unwrap(), before, "{plugin:?}");
+    }
 
     let version_script = format!("--version-script={script}");
     let response = format!("@{script}");
@@ -954,6 +975,12 @@ fn a_link_command_is_described_whole_or_refused() {
         &[&response],
         &["extra.o"],
         &["-lextra"],
+        &["-latomic"],
+        // It can name other libraries, which the linker reads as well.
+        &[shared],
+        &[&added_directory],
+        &["-L"],
+        &["-plugin-opt=dwo_dir=/opt/dwo"],
         &["-rpath", "/opt/lib"],
         &["/nonexistent/extra.o"],
     ] {
