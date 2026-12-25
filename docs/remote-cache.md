@@ -18,7 +18,7 @@ The URL scheme selects the backend.
 | --- | --- | --- |
 | [Cache server](#configure-a-server) | You want server-side grants and negotiated transfer extensions | Bearer token or GitHub OIDC |
 | [S3-compatible bucket](#configure-an-s3-compatible-bucket) | You already operate object storage | AWS credential variables, an EC2 instance role, or [anonymous reads](#public-buckets) of a public bucket |
-| [OCI registry](#configure-an-oci-registry) | You want the cache in a registry, including a public `ghcr.io` package | Registry token, `GITHUB_TOKEN`, or anonymous reads of a public repository |
+| [OCI registry](#configure-an-oci-registry) | You want the cache in a registry, including a public `ghcr.io` package | Registry token, `GITHUB_TOKEN` for `ghcr.io`, or anonymous reads of a public repository |
 | [GitHub Actions cache](/github-action#github-actions-cache) | You want managed archive storage for GitHub jobs | Handled by the action |
 
 Put `[remote]` settings in your [global configuration](/configuration), or use
@@ -334,11 +334,14 @@ mbx takes a registry token from the first of these that is set:
 
 1. `MBX_REMOTE_TOKEN`, or `remote.token`
 2. `MBX_REMOTE_TOKEN_FILE`, or `remote.token_file`
-3. `GITHUB_TOKEN`
+3. `GITHUB_TOKEN`, only when the registry is `ghcr.io`
+
+mbx does not send `GITHUB_TOKEN` to any other registry, including a GitHub
+Enterprise one. Set `MBX_REMOTE_TOKEN` or a token file there.
 
 With none of them, mbx reads anonymously. A public repository allows that.
-Publishing needs a token. On GitHub Actions, grant the job `packages: write`
-and export the workflow token into the build environment:
+Publishing needs a token. For `ghcr.io` on GitHub Actions, grant the job
+`packages: write` and export the workflow token into the build environment:
 
 ```yaml
 permissions:

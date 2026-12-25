@@ -433,19 +433,22 @@ fn namespace(config: &Config) -> Result<String> {
         .ok_or_else(|| eyre::eyre!("a remote cache namespace is required when a URL is set"))
 }
 
+/// The registry that takes a GitHub token.
+const GITHUB_REGISTRY: &str = "ghcr.io";
+
 /// Build a client for `oci://registry/repository`.
 fn oci_client(config: &Config, url: &Url, namespace: String) -> Result<RemoteCacheClient> {
     if config.remote.oidc_audience.is_some() {
         bail!(
             "an oci:// remote cache authenticates with a registry token; \
-             remove remote.oidc_audience and set MBX_REMOTE_TOKEN, or GITHUB_TOKEN on GitHub Actions"
+             remove remote.oidc_audience and set MBX_REMOTE_TOKEN, or GITHUB_TOKEN for ghcr.io"
         );
     }
     if has_s3_settings(&config.remote) {
         bail!("remote.s3_* settings apply to an s3:// remote cache URL, but remote.url is {url}");
     }
     let (registry, repository) = parse_oci_url(url)?;
-    let (token, _) = oci_token(config)?;
+    let (token, _) = oci_token(config, registry.host_str(), github_token())?;
     Ok(RemoteCacheClient::new_oci(OciRemoteCacheConfig {
         registry,
         repository,
@@ -460,15 +463,36 @@ fn oci_client(config: &Config, url: &Url, namespace: String) -> Result<RemoteCac
     .with_write_stall_budget(config.http.write_stall_budget))
 }
 
+/// Where [`oci_client`] takes the registry token from. A URL that does not
+/// parse is left for that function to explain.
 fn oci_credential_origin(config: &Config) -> Result<CredentialOrigin> {
-    Ok(oci_token(config)?.1)
+    let url = config
+        .remote
+        .url
+        .as_deref()
+        .and_then(|url| url.trim().parse::<Url>().ok());
+    let host = url.as_ref().and_then(Url::host_str);
+    Ok(oci_token(config, host, github_token())?.1)
+}
+
+fn github_token() -> Option<String> {
+    std::env::var("GITHUB_TOKEN").ok()
 }
 
 /// The registry token and where it came from.
 ///
-/// `remote.token` wins, then the token file, then `GITHUB_TOKEN`. With none of
-/// those, the client reads anonymously, which a public repository allows.
-fn oci_token(config: &Config) -> Result<(Option<String>, CredentialOrigin)> {
+/// `remote.token` wins, then the token file, then `GITHUB_TOKEN` for GitHub's
+/// own registry. With none of those, the client reads anonymously, which a
+/// public repository allows.
+///
+/// `GITHUB_TOKEN` is never offered to another registry. It is often in the
+/// environment for some other reason, and whoever runs that registry could use
+/// it on GitHub.
+fn oci_token(
+    config: &Config,
+    registry: Option<&str>,
+    github_token: Option<String>,
+) -> Result<(Option<String>, CredentialOrigin)> {
     if let Some(token) = config
         .remote
         .token
@@ -498,8 +522,8 @@ fn oci_token(config: &Config) -> Result<(Option<String>, CredentialOrigin)> {
             },
         ));
     }
-    if let Some(token) = std::env::var("GITHUB_TOKEN")
-        .ok()
+    if let Some(token) = github_token
+        .filter(|_| registry.is_some_and(|host| host.eq_ignore_ascii_case(GITHUB_REGISTRY)))
         .map(|token| token.trim().to_string())
         .filter(|token| !token.is_empty())
     {
@@ -1006,6 +1030,30 @@ mod tests {
             .unwrap()
             .is_some()
         );
+    }
+
+    #[test]
+    fn only_githubs_registry_is_offered_the_github_token() {
+        let token_for = |url: &str, token: Option<&str>| {
+            let mut config = Config::for_test(std::path::Path::new("."));
+            config.remote.token = token.map(str::to_string);
+            let (registry, _) = parse_oci_url(&url.parse().unwrap()).unwrap();
+            oci_token(&config, registry.host_str(), Some(" github-token\n".into()))
+                .unwrap()
+                .0
+        };
+        for url in ["oci://ghcr.io/acme/cache", "oci://GHCR.io/acme/cache"] {
+            assert_eq!(token_for(url, None).as_deref(), Some("github-token"));
+        }
+        for url in [
+            "oci://registry.example.com/acme/cache",
+            "oci://ghcr.io.example.com/acme/cache",
+            "oci://notghcr.io/acme/cache",
+            "oci://127.0.0.1:5000/ghcr.io/cache",
+        ] {
+            assert_eq!(token_for(url, None), None, "{url}");
+            assert_eq!(token_for(url, Some("own")).as_deref(), Some("own"), "{url}");
+        }
     }
 
     #[test]
