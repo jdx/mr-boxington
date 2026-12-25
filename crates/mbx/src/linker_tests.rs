@@ -547,18 +547,20 @@ fn a_watched_prefix_notices_a_linker_that_was_put_back() {
     };
     link("one");
     let current = path("current");
+    // With a trailing slash the filesystem follows the symlink by itself.
+    let slashed = path("current/");
     let start = || PrefixWatch::start(vec![&current]);
 
     assert!(start().require_unchanged().is_ok());
     assert!(PrefixWatch::start(Vec::new()).require_unchanged().is_ok());
 
-    let watch = start();
-    link("two");
-    link("one");
-    assert!(
-        watch.require_unchanged().is_err(),
-        "the directory's symlink"
-    );
+    for spelling in [&current, &slashed] {
+        let watch = PrefixWatch::start(vec![spelling]);
+        assert!(watch.require_unchanged().is_ok());
+        link("two");
+        link("one");
+        assert!(watch.require_unchanged().is_err(), "{spelling:?}");
+    }
 
     let watch = start();
     tick();

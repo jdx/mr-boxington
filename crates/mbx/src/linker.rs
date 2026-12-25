@@ -388,7 +388,10 @@ impl DriverPrefix {
 /// touched. Only Linux links have a `-B` directory to describe.
 fn directory_state(directory: &Path) -> Result<String> {
     let target = PinnedFile::describe(directory).and_then(|pin| pin.state);
-    let link = std::fs::symlink_metadata(directory).wrap_err_with(|| {
+    // Rebuilt from its components to drop a trailing slash, which would make
+    // the filesystem follow the symlink.
+    let link: PathBuf = directory.components().collect();
+    let link = std::fs::symlink_metadata(link).wrap_err_with(|| {
         format!(
             "failed to describe the `-B` directory `{}`",
             directory.display()
