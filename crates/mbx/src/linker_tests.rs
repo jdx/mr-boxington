@@ -713,6 +713,90 @@ fn a_plist_string_is_read_by_its_key() {
 /// to have applied the platform gate, so the shim applies it itself rather
 /// than trusting the variable it was handed.
 #[test]
+fn a_dry_run_names_the_linker_the_driver_runs() {
+    let clang = |program: &str| {
+        format!(
+            "clang version 21.1.8\nInstalledDir: /usr/lib/llvm-21/bin\n \
+             \"{program}\" \"-z\" \"relro\" \"-o\" \"a.out\" \"-lc\"\n"
+        )
+    };
+    let gcc = |options: &str| {
+        format!(
+            "Using built-in specs.\nCOLLECT_GCC=gcc\nCOLLECT_GCC_OPTIONS={options}\n \
+             /usr/libexec/gcc/15/collect2 -plugin \"-plugin-opt=-lgcc\" -lc\n\
+             COLLECT_GCC_OPTIONS={options}\n"
+        )
+    };
+    let program = |path: &str| Some(DriverLinker::Program(path.into()));
+
+    assert_eq!(
+        parse_driver_linker(&clang("/usr/bin/ld.bfd")),
+        program("/usr/bin/ld.bfd")
+    );
+    assert_eq!(
+        parse_driver_linker(&clang("/opt/my tools/ld")),
+        program("/opt/my tools/ld")
+    );
+    assert_eq!(parse_driver_linker(&clang("ld")), program("ld"));
+    assert_eq!(
+        parse_driver_linker(&gcc("'-mtune=generic' '-dumpdir' 'a.'")),
+        Some(DriverLinker::Collect2(None))
+    );
+    assert_eq!(
+        parse_driver_linker(&gcc("'-fuse-ld=bfd' '-mtune=generic'")),
+        Some(DriverLinker::Collect2(Some("bfd".into())))
+    );
+    for unreadable in [
+        "",
+        "clang version 21.1.8\n",
+        &clang(""),
+        &clang("/a\\\"b/ld"),
+    ] {
+        assert_eq!(parse_driver_linker(unreadable), None, "{unreadable:?}");
+    }
+}
+
+/// The linker in the identity is the one the driver would run, by path and
+/// version, even where `-print-prog-name=ld` names another.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_drivers_own_linker_is_resolved_from_a_dry_run() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let script = |name: &str, body: &str| {
+        let path = directory.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let ld = script("ld", "echo 'GNU ld 2.45'");
+    let selected = script("ld.bfd", "echo 'GNU ld 2.45'");
+    let driver = script(
+        "clang",
+        &format!(
+            "case $1 in -###) echo ' \"{}\" \"-lc\"' >&2;; *) echo '{}';; esac",
+            selected.display(),
+            ld.display()
+        ),
+    );
+    let located = resolve_driver_linker(&driver, None).unwrap();
+    assert_eq!(located.path, selected);
+    let (version, _) = linker_version(&driver, Some(&located), None).unwrap();
+    assert_eq!(version, format!("{}: GNU ld 2.45", selected.display()));
+
+    let silent = script("silent", "exit 0");
+    assert!(resolve_driver_linker(&silent, None).is_err());
+
+    // The host's own driver, whichever it is, has to answer too.
+    if let Ok(driver) = which::which("cc") {
+        let search = search_dirs(&driver);
+        let located = resolve_driver_linker(&driver, search.as_ref()).unwrap();
+        assert!(located.path.is_absolute() && located.path.exists());
+    }
+}
+
+#[test]
 fn the_platform_gate_does_not_depend_on_who_set_the_variable() {
     assert_eq!(
         crate::session::cache_links_supported(),
@@ -732,7 +816,7 @@ fn relative_linker_searches_key_the_identity_by_working_directory() {
 
     const CHILD: &str = "MBX_TEST_LINKER_DIRECTORY_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        assert!(identity_for(None, None, OsStr::new("rustc"), None).is_err());
+        assert!(identity_for(None, None, false, OsStr::new("rustc"), None).is_err());
         return;
     }
     if which::which("cc").is_err() {

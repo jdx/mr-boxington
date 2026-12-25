@@ -304,9 +304,10 @@ so those links stay cacheable.
 
 On Linux, `-C linker-features=-lld` caches too. By default, rustc on
 `x86_64-unknown-linux-gnu` tells `cc` to use the LLD it bundles; with this
-option, `cc` runs its own default linker, which is the one mbx puts into the
-key. Libraries built with the option are cached on every platform. Any other
-value bypasses: `-lld` is the only one stable rustc accepts.
+option, `cc` runs its own default linker. mbx asks `cc` which one that is, so a
+linker selected by a Clang configuration file is found too, and puts its path
+and version into the key. Libraries built with the option are cached on every
+platform. Any other value bypasses: `-lld` is the only one stable rustc accepts.
 
 Most other `-C link-arg` values bypass, because their text cannot say whether
 they name a file the key would need to hash. A few options read no file, so

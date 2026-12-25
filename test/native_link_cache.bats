@@ -327,6 +327,20 @@ RUST
   run target/debug/features-fixture
   assert_success
   assert_output 42
+
+  # Another ld that reports the same version is still another linker.
+  local linkers="$BATS_TEST_TMPDIR/features-linkers"
+  mkdir -p "$linkers"
+  cp -L "$(cc -print-prog-name=ld)" "$linkers/ld"
+  if [[ "$(COMPILER_PATH="$linkers" cc -print-prog-name=ld)" == "$linkers/ld" ]]; then
+    rm "$report"
+    run env COMPILER_PATH="$linkers" CARGO_TARGET_DIR="$BATS_TEST_TMPDIR/features-c" \
+      MBX_STATS_REPORT="$report" "$MBX_BIN" build --offline
+    assert_success
+    # Both links miss. The library may too, if the macro it uses changed.
+    run grep -E '"misses"[[:space:]]*:[[:space:]]*[23]' "$report"
+    assert_success
+  fi
 }
 
 @test "MBX_CACHE_LINKS=0 keeps native links outside the cache" {

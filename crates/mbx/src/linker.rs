@@ -117,9 +117,14 @@ fn file_probes() -> FileProbes {
 /// selector: which `ld.<name>` a driver invokes depends on its own search
 /// path, COMPILER_PATH, and PATH, so a key holding only `mold` could stand
 /// for two different linkers.
+///
+/// `driver_linker` says that rustc selects no linker of its own, so the one
+/// the driver runs by default does the link. It is resolved and pinned the
+/// same way, by asking the driver what it would run.
 pub(crate) fn identity_for(
     override_linker: Option<&Path>,
     fuse_ld: Option<&str>,
+    driver_linker: bool,
     rustc: &OsStr,
     sysroot: Option<&Path>,
 ) -> Result<LinkerIdentity> {
@@ -192,10 +197,15 @@ pub(crate) fn identity_for(
             })
             .as_ref()
     };
-    let fuse_ld = fuse_ld
-        .map(|selection| resolve_fuse_ld(&driver, selection, search()))
-        .transpose()?;
-    if let Some(located) = &fuse_ld {
+    // Resolved on every link rather than remembered with the identity: a
+    // Clang configuration file can select another linker without changing any
+    // file the identity was read from.
+    let selected = match fuse_ld {
+        Some(selection) => Some(resolve_fuse_ld(&driver, selection, search())?),
+        None if driver_linker => Some(resolve_driver_linker(&driver, search())?),
+        None => None,
+    };
+    if let Some(located) = &selected {
         environment.insert(
             "MBX_FUSE_LD".into(),
             Some(located.path.display().to_string()),
@@ -204,7 +214,7 @@ pub(crate) fn identity_for(
     if let Some(cached) = find_recorded(&driver, &environment)? {
         return Ok(cached);
     }
-    let (identity, pins) = probe(&driver, fuse_ld.as_ref(), search())?;
+    let (identity, pins) = probe(&driver, selected.as_ref(), search())?;
     record(&driver, &environment, &identity, pins)?;
     Ok(identity)
 }
@@ -1126,6 +1136,84 @@ fn resolve_fuse_ld(driver: &Path, selection: &str, search: Option<&SearchDirs>) 
             "`-fuse-ld={selection}` selects `{name}`, which neither the driver nor PATH provides"
         )
     })
+}
+
+/// The linker a driver runs when nothing on its command line selects one.
+#[derive(Debug, PartialEq, Eq)]
+enum DriverLinker {
+    /// The program in Clang's own link command.
+    Program(PathBuf),
+    /// GCC runs `collect2`, which looks for the linker itself. The name is a
+    /// `-fuse-ld` from a specs file, where there is one.
+    Collect2(Option<String>),
+}
+
+/// Resolve the linker the driver runs by default.
+///
+/// `-print-prog-name=ld` is not the answer for Clang: a configuration file or
+/// a build-time default can select another linker, and Clang still prints the
+/// `ld` it would have run without it. A dry run shows the command itself.
+fn resolve_driver_linker(driver: &Path, search: Option<&SearchDirs>) -> Result<Located> {
+    // `-lc` is an input that needs no file, which a dry run requires.
+    let output = Command::new(driver)
+        .args(["-###", "-lc"])
+        .env("LC_ALL", "C")
+        .output()
+        .wrap_err_with(|| format!("failed to run {}", driver.display()))?;
+    let report = String::from_utf8_lossy(&output.stderr);
+    let linker = output
+        .status
+        .success()
+        .then(|| parse_driver_linker(&report))
+        .flatten()
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "the linker driver {} did not say which linker it runs",
+                driver.display()
+            )
+        })?;
+    let printed = match linker {
+        DriverLinker::Collect2(Some(selection)) => {
+            return resolve_fuse_ld(driver, &selection, search);
+        }
+        DriverLinker::Collect2(None) => PathBuf::from(
+            run(driver, &["-print-prog-name=ld"]).wrap_err("the linker driver named no linker")?,
+        ),
+        DriverLinker::Program(program) => program,
+    };
+    let name = printed
+        .file_name()
+        .ok_or_else(|| eyre::eyre!("the linker driver named no linker"))?;
+    Located::program(name, &printed, search)
+        .wrap_err_with(|| format!("failed to find the linker `{}`", printed.display()))
+}
+
+/// Read the linker from what `-###` prints: each command on a line of its own
+/// after a space, the link last. Clang quotes every word; GCC quotes only the
+/// words that need it, and lists its own options in `COLLECT_GCC_OPTIONS`.
+fn parse_driver_linker(report: &str) -> Option<DriverLinker> {
+    let command = report
+        .lines()
+        .rfind(|line| line.starts_with(' '))?
+        .trim_start();
+    let program = match command.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"')?.0,
+        None => command.split(' ').next()?,
+    };
+    // A backslash escapes a character this does not decode.
+    if program.is_empty() || program.contains('\\') {
+        return None;
+    }
+    if Path::new(program).file_name() != Some(OsStr::new("collect2")) {
+        return Some(DriverLinker::Program(program.into()));
+    }
+    let selection = report
+        .lines()
+        .rfind(|line| line.starts_with("COLLECT_GCC_OPTIONS="))
+        .and_then(|options| options.rsplit_once("'-fuse-ld="))
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .map(|(selection, _)| selection.to_owned());
+    Some(DriverLinker::Collect2(selection))
 }
 
 /// Version of the linker the driver selects, as opposed to the driver itself,

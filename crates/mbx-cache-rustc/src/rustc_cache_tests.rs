@@ -4568,12 +4568,15 @@ fn linker_features_without_lld_is_keyed_for_libraries_and_native_linux_links() {
         )
         .expect("the option is inert where nothing links");
         assert!(library.arguments.contains(&keyed), "{emit}");
+        assert!(!library.uses_driver_linker(), "{emit}");
     }
 
     for kind in ["--test", "--crate-type=bin", "--crate-type=proc-macro"] {
         let native = parse(&[kind, "--emit=dep-info,link", without_lld], native_links());
         if cfg!(target_os = "linux") {
-            assert!(native.unwrap().arguments.contains(&keyed), "{kind}");
+            let native = native.unwrap();
+            assert!(native.arguments.contains(&keyed), "{kind}");
+            assert!(native.uses_driver_linker(), "{kind}");
         } else {
             assert_eq!(native, bypass("linker-features"), "{kind}");
         }
@@ -4585,6 +4588,17 @@ fn linker_features_without_lld_is_keyed_for_libraries_and_native_linux_links() {
             native_links(),
         );
         assert!(library.unwrap().arguments.contains(&keyed));
+
+        // rustc selects the linker without the option, and `-fuse-ld` with it.
+        for flags in [
+            &["--test"][..],
+            &["--test", without_lld, "-Clink-arg=-fuse-ld=mold"],
+        ] {
+            let mut arguments = vec!["--emit=dep-info,link"];
+            arguments.extend_from_slice(flags);
+            let selected = parse(&arguments, native_links()).unwrap();
+            assert!(!selected.uses_driver_linker(), "{flags:?}");
+        }
     }
 
     assert_eq!(

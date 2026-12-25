@@ -656,6 +656,17 @@ impl RustcInvocation {
         })
     }
 
+    /// Whether `-C linker-features=-lld` leaves this link to the linker the
+    /// driver runs by itself, with rustc selecting none. A caller must then
+    /// name that linker in the [`LinkerIdentity`].
+    pub fn uses_driver_linker(&self) -> bool {
+        self.links_natively()
+            && self.fuse_ld().is_none()
+            && self.arguments.iter().any(
+                |argument| matches!(argument, Argument::Plain(value) if value == "--codegen=linker-features=-lld"),
+            )
+    }
+
     /// Whether this invocation links an executable with `link.exe` and an
     /// `/EXPORT:` option, which leaves `NAME.lib` and `NAME.exp` next to the
     /// program.
