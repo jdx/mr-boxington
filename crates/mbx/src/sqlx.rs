@@ -232,7 +232,13 @@ fn offline_data(
     // package. The inputs name files by path and not by who asked for them, so
     // the selected answers go into the key by themselves too.
     let mut selection = String::from("1");
-    for directory in values(&dotenv, "SQLX_OFFLINE_DIR") {
+    let mut directories = values(&dotenv, "SQLX_OFFLINE_DIR");
+    for directory in values(nearest.as_slice(), "SQLX_OFFLINE_DIR") {
+        if !directories.contains(&directory) {
+            directories.push(directory);
+        }
+    }
+    for directory in directories {
         // An empty value selects the working directory.
         let saved = saved_queries(&working_dir.join(directory))?;
         for input in &saved {
@@ -489,6 +495,24 @@ mod tests {
         let empty = select("");
         std::fs::write(root.join("query-a.json"), "4").unwrap();
         assert_ne!(select(""), empty);
+    }
+
+    /// SQLx before 0.9 falls back on the `.env` file where rustc runs, which a
+    /// path dependency outside the workspace does not sit below.
+    #[test]
+    fn the_workspace_selects_the_directory_for_a_package_outside_it() {
+        let project = project();
+        let outside = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::create_dir(root.join("queries")).unwrap();
+        std::fs::write(root.join(".env"), "SQLX_OFFLINE_DIR=queries\n").unwrap();
+        let saved = root.join("queries/query-a.json");
+        let resolve = || offline_data(outside.path(), root, |_| None).unwrap();
+        std::fs::write(&saved, "1").unwrap();
+        let before = resolve();
+        assert_eq!(before.inputs.len(), 1);
+        std::fs::write(&saved, "2").unwrap();
+        assert_ne!(resolve(), before);
     }
 
     #[test]
