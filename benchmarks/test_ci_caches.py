@@ -3,6 +3,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import ci_caches
 import real_world
@@ -107,28 +108,49 @@ class WorkflowPinTest(unittest.TestCase):
     def test_reads_each_action_version_from_its_pin(self) -> None:
         self.assertEqual(
             ci_caches.action_versions(self.PINS),
-            {
-                "mr-boxington-action": "1.10.1",
-                "rust-cache": "2.9.3",
-                "kache-action": "v1",
-            },
+            (
+                {
+                    "mr-boxington-action": "1.10.1",
+                    "rust-cache": "2.9.3",
+                    "kache-action": "v1",
+                },
+                [],
+            ),
         )
 
-    def test_refuses_an_action_pinned_at_no_version_or_two(self) -> None:
-        unpinned = self.PINS.replace(" # v2.9.3", "")
-        with self.assertRaisesRegex(ValueError, "rust-cache, found none"):
-            ci_caches.action_versions(unpinned)
+    def test_fails_an_action_pinned_at_two_versions(self) -> None:
+        versions, failures = ci_caches.action_versions(
+            self.PINS + self.PINS.replace("v1.10.1", "v1.10.2")
+        )
 
-        twice = self.PINS + self.PINS.replace("v1.10.1", "v1.10.2")
-        with self.assertRaisesRegex(ValueError, "mr-boxington-action"):
-            ci_caches.action_versions(twice)
+        self.assertIsNone(versions["mr-boxington-action"])
+        self.assertEqual(
+            failures,
+            ["expected one pinned version of mr-boxington-action, found 1.10.1, 1.10.2"],
+        )
+
+    def test_still_reports_a_run_whose_pin_names_no_version(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workflow = Path(directory) / "job.yml"
+            workflow.write_text(self.PINS.replace(" # v2.9.3", ""))
+            with mock.patch.object(ci_caches, "JOB_WORKFLOW", workflow):
+                results = ci_caches.summarize("hk", run(), {}, trials=3)
+
+        self.assertFalse(results["passed"])
+        self.assertIsNone(results["versions"]["rust-cache"])
+        self.assertIn(
+            "expected one pinned version of rust-cache, found none",
+            ci_caches.markdown(results),
+        )
 
     def test_publishes_the_versions_the_workflow_pins(self) -> None:
         workflow = (WORKFLOWS / "bench-ci-caches-job.yml").read_text()
-        versions = ci_caches.summarize("hk", run(), {}, trials=3)["versions"]
+        pinned, failures = ci_caches.action_versions(workflow)
+        published = ci_caches.summarize("hk", run(), {}, trials=3)["versions"]
 
-        for action, version in ci_caches.action_versions(workflow).items():
-            self.assertEqual(versions[action], version)
+        self.assertEqual(failures, [])
+        for action, version in pinned.items():
+            self.assertEqual(published[action], version)
 
     def test_the_workflow_offers_every_subject(self) -> None:
         workflow = (WORKFLOWS / "bench-ci-caches.yml").read_text()
@@ -157,7 +179,6 @@ class SummarizeTest(unittest.TestCase):
         # Cargo downloads the sources in its fetch, and waits for it too.
         self.assertEqual(cargo["wall_duration_ns"], (2 + 82) * SECOND)
         self.assertEqual(results["versions"]["mbx"], "mbx 2.0.0")
-        self.assertEqual(results["versions"]["rust-cache"], "2.9.3")
         self.assertEqual(results["toolchain"], "1.100.1")
 
     def test_leaves_out_jobs_on_another_image_for_every_caching_row(self) -> None:

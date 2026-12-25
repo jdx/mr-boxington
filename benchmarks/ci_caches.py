@@ -133,11 +133,12 @@ def load(directory: Path) -> tuple[list[dict], dict[str, int]]:
     return records, caches
 
 
-def action_versions(workflow: str) -> dict[str, str]:
+def action_versions(workflow: str) -> tuple[dict[str, str | None], list[str]]:
     """The release of each cache action, from the comment beside its pin.
 
     Read from the workflow so that bumping a pin needs no edit here. A full
-    release loses its `v`; a moving tag such as `v1` is kept as written.
+    release loses its `v`; a moving tag such as `v1` is kept as written. An
+    action without exactly one version gets None, and a failure saying why.
     """
     found: dict[str, set[str]] = {action: set() for action in ACTIONS}
     for action, version in re.findall(
@@ -145,13 +146,16 @@ def action_versions(workflow: str) -> dict[str, str]:
     ):
         if action in found:
             found[action].add(re.sub(r"^v(?=\d+\.)", "", version))
-    for action, versions in found.items():
-        if len(versions) != 1:
-            raise ValueError(
-                f"expected one pinned version of {action}, "
-                f"found {sorted(versions) or 'none'}"
-            )
-    return {action: versions.pop() for action, versions in found.items()}
+    failures = [
+        f"expected one pinned version of {action}, "
+        f"found {', '.join(sorted(versions)) or 'none'}"
+        for action, versions in found.items()
+        if len(versions) != 1
+    ]
+    return {
+        action: versions.pop() if len(versions) == 1 else None
+        for action, versions in found.items()
+    }, failures
 
 
 def total_ns(record: dict) -> int:
@@ -405,7 +409,8 @@ def summarize(
             + f". They ran on {_plural(len(models), 'CPU model')}."
         )
 
-    actions = action_versions(JOB_WORKFLOW.read_text())
+    actions, unversioned = action_versions(JOB_WORKFLOW.read_text())
+    failures += unversioned
     return {
         "schema": 2,
         "subject": subject,
