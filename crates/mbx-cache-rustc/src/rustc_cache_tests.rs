@@ -4620,6 +4620,11 @@ fn linker_features_without_lld_is_keyed_for_libraries_and_native_linux_links() {
     let bypass = |option: &str| Err(BypassReason::UnknownCodegenOption(option.into()));
     let keyed = Argument::Plain("--codegen=linker-features=-lld".into());
     let without_lld = "-Clinker-features=-lld";
+    let target: &[&str] = if cfg!(target_arch = "x86_64") {
+        &["-m64"]
+    } else {
+        &[]
+    };
 
     for emit in ["--emit=dep-info,metadata,link", "--emit=dep-info,metadata"] {
         let library = parse(
@@ -4643,7 +4648,7 @@ fn linker_features_without_lld_is_keyed_for_libraries_and_native_linux_links() {
             };
             assert_eq!(
                 native.driver_link_mode(),
-                Some(vec![mode, "-nodefaultlibs"]),
+                Some([target, &[mode, "-nodefaultlibs"]].concat()),
                 "{kind}"
             );
         } else {
@@ -4685,7 +4690,7 @@ fn linker_features_without_lld_is_keyed_for_libraries_and_native_linux_links() {
             let mut arguments = vec!["--emit=dep-info,link", without_lld];
             arguments.extend_from_slice(flags);
             let parsed = parse(&arguments, native_links()).unwrap();
-            let expected = [mode, &["-nodefaultlibs"]].concat();
+            let expected = [target, mode, &["-nodefaultlibs"]].concat();
             assert_eq!(parsed.driver_link_mode(), Some(expected), "{flags:?}");
         }
         for (flag, default_libraries) in [

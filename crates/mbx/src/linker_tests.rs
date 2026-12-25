@@ -938,11 +938,8 @@ fn a_link_command_is_described_whole_or_refused() {
             "-lc",
         ];
         command.extend_from_slice(added);
-        link_content_digest(
-            &linker,
-            &command.into_iter().map(str::to_owned).collect::<Vec<_>>(),
-            &directories,
-        )
+        let command = command.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        link_digest(&command, &link_files(&linker, &command, &directories)?)
     };
 
     let plain = digest(&[]).unwrap();
@@ -953,6 +950,11 @@ fn a_link_command_is_described_whole_or_refused() {
     let with_object = digest(&[object]).unwrap();
     std::fs::write(object, elf(1, "two")).unwrap();
     assert_ne!(digest(&[object]).unwrap(), with_object);
+
+    // glibc's `libc.so` names it, so `-lc` reads it.
+    let before = digest(&[]).unwrap();
+    std::fs::write(known.path().join("libc_nonshared.a"), "one").unwrap();
+    assert_ne!(digest(&[]).unwrap(), before);
 
     // GCC loads its plugin, and the plugin runs the wrapper it is told of.
     let wrapper = directory.path().join("lto-wrapper");
@@ -1037,6 +1039,29 @@ fn the_drivers_own_link_is_resolved_from_a_dry_run() {
     assert_ne!(clang.content, hardened.content, "options are part of it");
 
     assert_eq!(resolve("/x/collect2 -lc").unwrap().linker.path, ld);
+
+    // A linker or a configuration that was replaced and put back reads the
+    // same, but does not look untouched.
+    let configuration = directory.path().join("cc.cfg");
+    std::fs::write(&configuration, "").unwrap();
+    let configured = format!(
+        "Configuration file: {}\n {} -lc",
+        configuration.display(),
+        ld.display()
+    );
+    let driver = script("configured", &format!("cat >&2 <<'END'\n{configured}\nEND"));
+    let describe = || resolve_driver_link(&driver, &[], &[], None).unwrap();
+    for file in [&ld, &configuration] {
+        let before = describe();
+        assert_eq!(describe().state, before.state);
+        let aside = file.with_extension("aside");
+        std::fs::rename(file, &aside).unwrap();
+        std::fs::copy(&aside, file).unwrap();
+        std::fs::rename(&aside, file).unwrap();
+        let after = describe();
+        assert_eq!(after.content, before.content);
+        assert_ne!(after.state, before.state, "{}", file.display());
+    }
     assert_eq!(
         resolve("/x/collect2 -fuse-ld=bfd -lc").unwrap().linker.path,
         selected,

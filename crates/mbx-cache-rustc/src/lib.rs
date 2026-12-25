@@ -693,13 +693,17 @@ impl RustcInvocation {
             .flat_map(|features| features.split(','))
             .rfind(|feature| feature.ends_with("crt-static"))
             == Some("+crt-static");
-        let mut mode = match (shared, static_libc, position_independent) {
-            (true, _, _) => vec!["-shared"],
-            (false, true, true) => vec!["-static-pie"],
-            (false, true, false) => vec!["-static", "-no-pie"],
-            (false, false, true) => vec!["-pie"],
-            (false, false, false) => vec!["-no-pie"],
-        };
+        let mut mode = Vec::new();
+        if cfg!(target_arch = "x86_64") {
+            mode.push("-m64");
+        }
+        mode.extend(match (shared, static_libc, position_independent) {
+            (true, _, _) => &["-shared"][..],
+            (false, true, true) => &["-static-pie"],
+            (false, true, false) => &["-static", "-no-pie"],
+            (false, false, true) => &["-pie"],
+            (false, false, false) => &["-no-pie"],
+        });
         let default_libraries = codegen("default-linker-libraries")
             .next_back()
             .is_some_and(|value| matches!(value, "y" | "yes" | "on" | "true"));
