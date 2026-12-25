@@ -421,11 +421,16 @@ struct SizeOnly {
 }
 
 impl SizeOnly {
+    /// Whether it would remove the next thing this collection does.
+    fn takes(&self, expired: bool) -> bool {
+        expired || self.inodes.bytes > self.limit
+    }
+
     /// Whether it too would remove each of `parts`, taken in this order. It
     /// stops at the first that fits its limit; expired state goes regardless.
     fn takes_all(&mut self, parts: &[&Vec<FileKey>], expired: bool) -> bool {
         parts.iter().all(|files| {
-            let takes = expired || self.inodes.bytes > self.limit;
+            let takes = self.takes(expired);
             if takes {
                 self.inodes.release(files);
             }
@@ -599,6 +604,9 @@ fn collect_with_retire_and_unlink(
         // inside it is open, and these lock files are inside. The registrar is
         // still held, so no mbx compile can start in the unit meanwhile.
         drop(locks);
+        let by_size = size_only
+            .as_ref()
+            .is_some_and(|sweep| sweep.takes(expired(unit)));
         // Detach the unit and its stamps before another lease can recreate
         // either name. The recursive walk runs without the registrar.
         let mut retired_records = Vec::new();
@@ -632,13 +640,6 @@ fn collect_with_retire_and_unlink(
             // sign of. A staging directory has no markers of its own.
             if !is_leftover_staging(&unit.directory) {
                 if !unit.sessions.is_empty() {
-                    let by_size = size_only.as_mut().is_some_and(|sweep| {
-                        let takes = sweep.takes_all(&[&unit.files], expired(unit));
-                        if takes {
-                            sweep.inodes.release(&unit.record_files);
-                        }
-                        takes
-                    });
                     mark_emptied(&unit.directory, emptied(unit, by_size));
                 } else if empty_reason(&unit.directory) == NO_SESSION {
                     mark_emptied(&unit.directory, Emptied::Unfinished);
@@ -666,6 +667,11 @@ fn collect_with_retire_and_unlink(
             if dry_run {
                 inodes.release(&unit.files);
             }
+            // Whatever the unit held: a failed compile's leftovers and a
+            // staging directory take room in the budget too.
+            if by_size && let Some(sweep) = &mut size_only {
+                sweep.inodes.release(&unit.files);
+            }
             let records_removed = if dry_run {
                 true
             } else {
@@ -679,6 +685,9 @@ fn collect_with_retire_and_unlink(
             if records_removed {
                 if dry_run {
                     inodes.release(&unit.record_files);
+                }
+                if by_size && let Some(sweep) = &mut size_only {
+                    sweep.inodes.release(&unit.record_files);
                 }
             } else {
                 kept_records.insert(index);
@@ -1252,8 +1261,26 @@ pub(crate) fn mark_started_empty(unit: &Path) {
 }
 
 /// Record why `unit` has no finished session left.
+///
+/// Its marker has to be the latest. Any other that is not older, because the
+/// file system's times are coarse or the clock went back, is removed.
 fn mark_emptied(unit: &Path, why: Emptied) {
-    write_stamp(&why.marker(unit), b"", SystemTime::now());
+    let modified = |marker: &Path| {
+        std::fs::metadata(marker)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+    };
+    let marker = why.marker(unit);
+    write_stamp(&marker, b"", SystemTime::now());
+    let Some(written) = modified(&marker) else {
+        return;
+    };
+    for other in Emptied::ALL.into_iter().filter(|other| *other != why) {
+        let other = other.marker(unit);
+        if modified(&other).is_some_and(|at| at >= written) {
+            let _ = std::fs::remove_file(other);
+        }
+    }
 }
 
 fn marker_is_stale(modified: SystemTime) -> bool {
@@ -4000,6 +4027,55 @@ mod tests {
             ),
             ["collected-disk", "collected-size"]
         );
+    }
+
+    #[test]
+    fn everything_the_size_settings_would_remove_makes_room_in_the_budget() {
+        // A failed compile's leftovers, and an abandoned staging directory.
+        for older in ["failed", "older.seeding-1"] {
+            let cache = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let state = touch(cache.path(), workspace.path()).unwrap();
+            let bookkeeping = stats(cache.path()).unwrap().bytes;
+            let older = state.directory.join("blake3").join(older);
+            std::fs::create_dir_all(&older).unwrap();
+            std::fs::write(older.join("leftover"), [0; 32]).unwrap();
+            set_mtime(&older, 1);
+            let unit = unit_with_sessions(&state.directory, "unit", &[("s-1-a-only", 2)]);
+            drop(state.lease);
+            // Without the older 32 bytes, the unit fits.
+            super::collect(
+                cache.path(),
+                Some(0),
+                None,
+                false,
+                Disk::Short {
+                    size_limit: Some(bookkeeping + 32),
+                },
+                Some(1000),
+            )
+            .unwrap();
+            assert!(!older.exists());
+            assert!(!unit.exists());
+            assert_eq!(empty_reason(&unit), "collected-disk");
+        }
+    }
+
+    #[test]
+    fn the_last_marker_written_wins_whatever_the_others_times_say() {
+        for (earlier, later) in [
+            (Emptied::Unfinished, Emptied::Discarded),
+            (Emptied::Discarded, Emptied::Unfinished),
+            (Emptied::Unfinished, Emptied::Size),
+            (Emptied::Size, Emptied::Unfinished),
+        ] {
+            let checkout = tempfile::tempdir().unwrap();
+            let unit = checkout.path().join("unit");
+            mark_emptied(&unit, earlier);
+            set_mtime(&earlier.marker(&unit), now_secs() + 60);
+            mark_emptied(&unit, later);
+            assert_eq!(empty_reason(&unit), later.reason());
+        }
     }
 
     #[test]
