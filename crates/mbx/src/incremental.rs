@@ -1285,7 +1285,8 @@ fn mark_emptied_since(unit: &Path, why: Emptied, before: &Markers) {
             .zip(before)
             .filter(|(other, _)| *other != why)
     };
-    if others().any(|(other, at)| marker_time(unit, other) != *at) {
+    // One that is gone was removed below, for an earlier session of this unit.
+    if others().any(|(other, at)| marker_time(unit, other).is_some_and(|now| Some(now) != *at)) {
         return;
     }
     write_stamp(&why.marker(unit), b"", SystemTime::now());
@@ -4103,6 +4104,24 @@ mod tests {
             assert!(!unit.exists());
             assert_eq!(empty_reason(&unit), "collected-disk");
         }
+    }
+
+    #[test]
+    fn every_discarded_session_refreshes_the_marker() {
+        let checkout = tempfile::tempdir().unwrap();
+        let unit = checkout.path().join("unit");
+        let krate = unit.join("widget-0abc");
+        std::fs::create_dir_all(&krate).unwrap();
+        // The first discard finds a marker that is not older, and removes it.
+        mark_started_empty(&unit);
+        set_mtime(&Emptied::Unfinished.marker(&unit), now_secs() + 60);
+        let before = markers(&unit);
+        mark_emptied_since(&unit, Emptied::Discarded, &before);
+        // The second session goes later, which the crate's directory shows.
+        set_mtime(&Emptied::Discarded.marker(&unit), now_secs() - 600);
+        set_mtime(&krate, now_secs() - 300);
+        mark_emptied_since(&unit, Emptied::Discarded, &before);
+        assert_eq!(empty_reason(&unit), "discarded");
     }
 
     #[test]
