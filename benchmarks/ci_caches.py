@@ -144,12 +144,13 @@ def action_versions(workflow: str) -> tuple[dict[str, str | None], list[str]]:
     # An empty string stands for a pin whose comment names no version.
     found: dict[str, set[str]] = {action: set() for action in ACTIONS}
     for action, version in re.findall(
-        r"^[ \t]*(?:-[ \t]+)?uses:[ \t]+\S+/([\w-]+)@\S+(?:[ \t]+#[ \t]*(\S+))?",
+        r"^[ \t]*(?:-[ \t]+)?uses:[ \t]+\S+/([\w-]+)@\S+(?:[ \t]+#[ \t]*(v?\d\S*))?",
         workflow,
         re.MULTILINE,
     ):
-        if action in found:
-            found[action].add(re.sub(r"^v(?=\d+\.)", "", version))
+        # GitHub ignores case in an action's name.
+        if action.lower() in found:
+            found[action.lower()].add(re.sub(r"^v(?=\d+\.)", "", version))
 
     actions: dict[str, str | None] = {}
     failures = []

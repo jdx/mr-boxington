@@ -159,6 +159,24 @@ class WorkflowPinTest(unittest.TestCase):
             ],
         )
 
+    def test_fails_an_action_whose_comment_is_not_a_version(self) -> None:
+        versions, failures = ci_caches.action_versions(
+            self.PINS.replace("# v2.9.3", "# pinned for now")
+        )
+
+        self.assertIsNone(versions["rust-cache"])
+        self.assertEqual(len(failures), 1)
+
+    def test_reads_a_pin_whatever_the_case_of_its_action(self) -> None:
+        versions, failures = ci_caches.action_versions(
+            self.PINS + f"        uses: Swatinem/Rust-Cache@{'b' * 40} # v2.9.4\n"
+        )
+
+        self.assertIsNone(versions["rust-cache"])
+        self.assertEqual(
+            failures, ["expected one pinned version of rust-cache, found 2.9.3, 2.9.4"]
+        )
+
     def test_still_writes_the_results_of_a_run_whose_pin_names_no_version(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
