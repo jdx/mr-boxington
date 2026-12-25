@@ -491,6 +491,8 @@ struct Recorded {
     /// left out: Cargo then compiles those crates again, through the cache.
     /// So are those whose fingerprint cannot be parsed.
     left_out: BTreeSet<PathBuf>,
+    /// Every fingerprint read, to tell whether a build has changed one since.
+    contents: BTreeMap<PathBuf, CacheDigest>,
 }
 
 fn scan_fingerprints(target_dir: &Path) -> Result<Recorded> {
@@ -504,6 +506,9 @@ fn scan_fingerprints(target_dir: &Path) -> Result<Recorded> {
         {
             let text = std::fs::read_to_string(&path)
                 .wrap_err_with(|| format!("could not read {}", path.display()))?;
+            recorded
+                .contents
+                .insert(path.clone(), CacheDigest::blake3(text.as_bytes()));
             // Escapes in a recorded value would hide where its words end.
             let mut strings = Vec::new();
             let readable = serde_json::from_str(&text)
@@ -526,10 +531,15 @@ fn scan_fingerprints(target_dir: &Path) -> Result<Recorded> {
 /// wrote the file.
 fn fingerprint_directory(path: &Path) -> Option<&Path> {
     let unit = path.parent()?;
-    let above = unit.parent()?.file_name()?;
-    // The second is Cargo's layout with a directory per unit.
-    (above == ".fingerprint" || (unit.file_name()? == "fingerprint" && above != "out"))
-        .then_some(unit)
+    let mut above = unit.ancestors().map(|directory| directory.file_name());
+    let mut next = || above.next().flatten()?.to_str();
+    let known = match (next(), next(), next(), next()) {
+        (_, Some(".fingerprint"), ..) => true,
+        // Cargo's layout with a directory per unit: `build/<package>/<hash>`.
+        (Some("fingerprint"), Some(hash), Some(_), Some("build")) => hash != "out",
+        _ => false,
+    };
+    known.then_some(unit)
 }
 
 fn collect_strings(json: serde_json::Value, strings: &mut Vec<String>) {
@@ -687,6 +697,11 @@ mod tests {
         let recorded = scan_fingerprints(target.path()).unwrap();
         assert!(!recorded.native);
         assert!(recorded.left_out.is_empty());
+        // Another build is told apart even where it is sorted the same.
+        unit("plain", r#"{"rustflags":["-O2"],"deps":[]}"#);
+        let rebuilt = scan_fingerprints(target.path()).unwrap();
+        assert!(!rebuilt.native && rebuilt.left_out.is_empty());
+        assert!(rebuilt != recorded);
 
         // The value ends in a line break, which JSON writes as an escape.
         let script =
@@ -703,12 +718,19 @@ mod tests {
 
         // Cargo's other layout, beside a file a build script wrote.
         let target = tempfile::tempdir().unwrap();
-        let generated = target.path().join("debug/build/app-1/out/fingerprint");
-        let unit = target.path().join("debug/build/app/2/fingerprint");
-        for directory in [&generated, &unit] {
-            std::fs::create_dir_all(directory).unwrap();
+        let build = target.path().join("debug/build");
+        for generated in [
+            "app-1/out/fingerprint",
+            "app-1/out/nested/fingerprint",
+            "app/2/out/fingerprint",
+            "app/2/out/nested/fingerprint",
+        ] {
+            let generated = build.join(generated);
+            std::fs::create_dir_all(&generated).unwrap();
+            std::fs::write(generated.join("table.json"), "{").unwrap();
         }
-        std::fs::write(generated.join("table.json"), "{").unwrap();
+        let unit = build.join("app/2/fingerprint");
+        std::fs::create_dir_all(&unit).unwrap();
         assert!(scan_fingerprints(target.path()).unwrap() == Recorded::default());
         std::fs::write(unit.join("lib.json"), "{").unwrap();
         let recorded = scan_fingerprints(target.path()).unwrap();
