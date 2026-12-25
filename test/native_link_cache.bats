@@ -338,8 +338,9 @@ RUST
     run env COMPILER_PATH="$linkers" CARGO_TARGET_DIR="$BATS_TEST_TMPDIR/features-c" \
       MBX_STATS_REPORT="$report" "$MBX_BIN" build --offline
     assert_success
-    # Both links miss. The library may too, if the macro it uses changed.
-    run grep -E '"misses"[[:space:]]*:[[:space:]]*[23]' "$report"
+    # Both links miss, and so does the library, which is keyed by the link
+    # that produced the macro it uses.
+    run grep -E '"misses"[[:space:]]*:[[:space:]]*3' "$report"
     assert_success
   fi
 }

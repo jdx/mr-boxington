@@ -4715,7 +4715,7 @@ fn linker_for(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<Link
     match crate::linker::identity_for(
         invocation.linker_override(),
         invocation.fuse_ld(),
-        invocation.uses_driver_linker(),
+        invocation.driver_link_mode().as_deref(),
         rustc,
         invocation.sysroot(),
     ) {
@@ -4729,10 +4729,10 @@ fn linker_for(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<Link
 
 /// Refuse to store a link whose driver would now run another one.
 ///
-/// The driver was asked before rustc ran it, and a configuration file edited
-/// in between leaves an output that the key does not describe.
+/// The driver was asked before rustc ran it. A configuration file edited or a
+/// linker replaced in between leaves an output that the key does not describe.
 fn verify_driver_link(compilation: &Compilation<'_>) -> Result<()> {
-    if compilation.invocation.uses_driver_linker()
+    if compilation.invocation.driver_link_mode().is_some()
         && linker_for(compilation.invocation, compilation.rustc)? != compilation.linker
     {
         bail!("the linker driver's default link changed while rustc ran");
