@@ -576,12 +576,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dotenvy"
-version = "0.15.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
-
-[[package]]
 name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1426,7 +1420,6 @@ dependencies = [
  "cargo-config2",
  "demand",
  "dirs",
- "dotenvy",
  "env_logger",
  "eyre",
  "filetime",
@@ -1443,6 +1436,7 @@ dependencies = [
  "mbx-cache-rustc",
  "mbx-cache-store",
  "memchr",
+ "mise-dotenv",
  "mockito",
  "object",
  "portable-pty",
@@ -1602,6 +1596,12 @@ dependencies = [
  "wasi",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "mise-dotenv"
+version = "2026.11.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bddfafb98be410219cd9baf5f0b8b55060cf3d27307d8006a0ef3af4963d34cc"
 
 [[package]]
 name = "mockito"

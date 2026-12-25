@@ -36,6 +36,9 @@ pub(crate) struct QueryData {
 /// The variable SQLx reads its database from, unless `sqlx.toml` renames it.
 const DATABASE_URL: &str = "DATABASE_URL";
 
+/// The variable that names another directory of saved queries.
+const OFFLINE_DIR: &str = "SQLX_OFFLINE_DIR";
+
 /// The files that stand in for the database, or `None` for a crate that
 /// expands no query macro.
 ///
@@ -232,8 +235,8 @@ fn offline_data(
     // package. The inputs name files by path and not by who asked for them, so
     // the selected answers go into the key by themselves too.
     let mut selection = String::from("1");
-    let mut directories = values(&dotenv, "SQLX_OFFLINE_DIR");
-    for directory in values(nearest.as_slice(), "SQLX_OFFLINE_DIR") {
+    let mut directories = values(&dotenv, OFFLINE_DIR);
+    for directory in values(nearest.as_slice(), OFFLINE_DIR) {
         if !directories.contains(&directory) {
             directories.push(directory);
         }
@@ -339,27 +342,117 @@ fn read_dotenv(directory: &Path) -> Result<Option<Variables>, BypassReason> {
         .map_err(|message| BypassReason::InputRead { path, message })
 }
 
-/// The variables a `.env` file sets, read by the crate SQLx reads it with, or
-/// why no single reading of it stands for every SQLx release.
+/// The variables a `.env` file sets, with references such as `${NAME}` left as
+/// they are written, or why mbx cannot say what SQLx reads there.
 fn parse_dotenv(text: &[u8]) -> Result<Variables, String> {
+    // Neither message quotes the file, which can hold a password.
+    let unclear = || "SQLx may read it differently than mbx does".to_owned();
+    let text = std::str::from_utf8(text).map_err(|_| "it is not UTF-8".to_owned())?;
+    if !text.split_inclusive('\n').all(reads_alike) {
+        return Err(unclear());
+    }
     let mut variables = Variables::new();
-    for line in dotenvy::from_read_iter(text) {
-        // SQLx 0.9 reports the line and earlier releases skip it. The error
-        // quotes the line, which can hold a password.
-        let (name, value) = line.map_err(|_| "it has a line that does not parse".to_owned())?;
+    for (name, value) in mise_dotenv::parse(text, false, []).map_err(|_| unclear())? {
+        // Any reference makes the crate look online, which is the safe answer
+        // for the other variables. A directory has to be the right one.
+        if name == OFFLINE_DIR && value.contains('$') {
+            return Err(format!("{OFFLINE_DIR} refers to another variable"));
+        }
         variables.entry(name).or_default().push(value);
     }
-    // A reference to a variable set twice expands to its first value in SQLx
-    // 0.6 and to its last in later releases.
-    let twice = variables
-        .iter()
-        .find(|(_, values)| values.iter().any(|value| *value != values[0]));
-    match twice {
-        Some((name, _)) if text.contains(&b'$') => Err(format!(
-            "{name} is set twice in a file that refers to variables"
-        )),
-        _ => Ok(variables),
+    Ok(variables)
+}
+
+/// What separates words for every parser. They disagree about other spaces.
+const BLANK: [char; 2] = [' ', '\t'];
+
+/// Whether `mise-dotenv` and `dotenvy`, which SQLx reads `.env` files with,
+/// agree on what a line of one means, apart from the values it refers to.
+///
+/// `mise-dotenv` accepts lines that make SQLx 0.9 fail and earlier releases
+/// skip the line, such as `A=b c`, and a few escapes and quotes differ. This
+/// accepts one assignment on one line, written plainly.
+fn reads_alike(line: &str) -> bool {
+    let ended = line.strip_suffix('\n');
+    let line = ended.map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
+    // `dotenvy` reports blanks at the end of a file with no final newline.
+    if line.chars().any(|c| c.is_control() && c != '\t')
+        || (ended.is_none() && line.ends_with(char::is_whitespace))
+    {
+        return false;
     }
+    let line = line.trim_start_matches(BLANK);
+    if line.is_empty() || line.starts_with('#') {
+        return true;
+    }
+    let assignment = line
+        .strip_prefix("export")
+        .filter(|rest| rest.starts_with(BLANK))
+        .map_or(line, |rest| rest.trim_start_matches(BLANK));
+    let rest = assignment
+        .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'));
+    if !assignment.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        return false;
+    }
+    let Some(value) = rest.trim_start_matches(BLANK).strip_prefix('=') else {
+        return false;
+    };
+    let word = value.trim_start_matches(BLANK);
+    // `dotenvy` only knows a comment by the one blank before it. A quote in any
+    // other one opens a value that goes on over the next lines.
+    let rest = if word.starts_with('#') {
+        Some(value)
+    } else {
+        after_word(word)
+    };
+    rest.is_some_and(|rest| {
+        let end = rest.trim_start_matches(BLANK);
+        let blanks = rest.len() - end.len();
+        end.is_empty()
+            || (end.starts_with('#')
+                && (blanks == 1 || (blanks > 1 && !end.contains(['"', '\'', '\\']))))
+    })
+}
+
+/// What follows the unquoted, `'single'` or `"double"` quoted word `value`
+/// starts with, if every parser reads that word alike.
+fn after_word(value: &str) -> Option<&str> {
+    if let Some(value) = value.strip_prefix('\'') {
+        let (word, rest) = value.split_once('\'')?;
+        return (!word.contains('\\')).then_some(rest);
+    }
+    let quoted = value.starts_with('"');
+    let mut rest = value.strip_prefix('"').unwrap_or(value);
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        rest = match c {
+            '"' if quoted => return Some(after),
+            '\\' if quoted => after.strip_prefix(['\\', '"', '\'', '$', 'n'])?,
+            '$' => after_reference(after, quoted)?,
+            _ if quoted => after,
+            ' ' | '\t' => return Some(rest),
+            '"' | '\'' | '\\' => return None,
+            _ if c.is_whitespace() => return None,
+            _ => after,
+        };
+    }
+    (!quoted).then_some(rest)
+}
+
+/// What follows a reference, given what comes after its `$`, if it ends where
+/// the word can go on. What it expands to is not looked at.
+fn after_reference(reference: &str, quoted: bool) -> Option<&str> {
+    if let Some(braced) = reference.strip_prefix('{') {
+        let (name, rest) = braced.split_once('}')?;
+        let ends_word = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\');
+        return (!name.contains(ends_word)).then_some(rest);
+    }
+    // `dotenvy` takes the first character after a name without braces for
+    // text, even one that would end the word.
+    let rest = reference.trim_start_matches(char::is_alphanumeric);
+    let swallowed =
+        rest.starts_with(['"', '\\']) || (!quoted && rest.starts_with(['\'', ' ', '\t']));
+    (!swallowed).then_some(rest)
 }
 
 #[cfg(test)]
@@ -538,21 +631,25 @@ mod tests {
         assert_ne!(resolve(), before);
     }
 
+    /// SQLx expands a reference from the environment first and the file next,
+    /// so mbx never takes one for a value.
     #[test]
-    fn a_dotenv_reference_selects_the_directory_it_expands_to() {
+    fn a_dotenv_reference_does_not_make_a_crate_offline() {
         let project = project();
         let root = project.path();
-        std::fs::create_dir(root.join("queries")).unwrap();
-        std::fs::write(root.join("queries/query-a.json"), "1").unwrap();
-        std::fs::write(
-            root.join(".env"),
-            "MBX_TEST_SAVED=queries\nSQLX_OFFLINE_DIR=${MBX_TEST_SAVED}\n",
-        )
-        .unwrap();
-        let before = data(root, &[]).unwrap();
-        assert_eq!(before.inputs.len(), 1);
-        std::fs::write(root.join("queries/query-a.json"), "2").unwrap();
-        assert_ne!(data(root, &[]).unwrap(), before);
+        let file = root.join(".env");
+        let url = "DATABASE_URL=\"postgres://${HOST}/app\"\n";
+        std::fs::write(&file, url).unwrap();
+        assert_eq!(resolve(root, &[]), live("DATABASE_URL"));
+        assert_eq!(resolve(root, &[("SQLX_OFFLINE", "true")]), Ok(Vec::new()));
+        std::fs::write(&file, format!("FLAG=true\nSQLX_OFFLINE=${{FLAG}}\n{url}")).unwrap();
+        assert_eq!(resolve(root, &[]), live("DATABASE_URL"));
+
+        std::fs::write(&file, "SAVED=queries\nSQLX_OFFLINE_DIR=${SAVED}\n").unwrap();
+        assert!(matches!(
+            resolve(root, &[]),
+            Err(BypassReason::InputRead { .. })
+        ));
     }
 
     #[test]
@@ -599,21 +696,65 @@ mod tests {
     }
 
     #[test]
-    fn a_dotenv_file_releases_read_differently_refuses_the_cache() {
+    fn a_dotenv_file_mbx_may_misread_refuses_the_cache() {
         let project = project();
         let root = project.path();
         for text in [
-            "DATABASE_URL=\"unterminated\n",
-            "FLAG=false\nFLAG=true\nSQLX_OFFLINE=$FLAG\nDATABASE_URL=sqlite:app.db\n",
+            "DATABASE_URL=\"secret\n",
+            "A=secret two\nSQLX_OFFLINE=true\n",
+            "A='secret'\\''two'\nSQLX_OFFLINE=true\n",
         ] {
             std::fs::write(root.join("app/.env"), text).unwrap();
             let reason = resolve(root, &[]).unwrap_err();
             assert!(matches!(reason, BypassReason::InputRead { .. }), "{text}");
-            assert!(!reason.to_string().contains("unterminated"));
+            assert!(!reason.to_string().contains("secret"));
         }
-        let once = "FLAG=true\nSQLX_OFFLINE=$FLAG\nDATABASE_URL=sqlite:app.db\n";
-        std::fs::write(root.join("app/.env"), once).unwrap();
-        assert_eq!(resolve(root, &[]), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn only_lines_every_parser_reads_alike_are_accepted() {
+        for line in [
+            "",
+            "  \r\n",
+            "# it's",
+            "A=",
+            "A= # it's",
+            "export A.b_2 =\tx#y #z",
+            "A='${x} \"$' # c",
+            "A=b  # c",
+            "A=\"it's ${B_1}\\n\\\"\"\n",
+            "A=${B:-c}/$D_e",
+            "A=\"$B 'c'\" # d",
+            "A=\u{e9}",
+        ] {
+            assert!(reads_alike(line), "{line:?}");
+        }
+        for line in [
+            // `dotenvy` rejects these and `mise-dotenv` does not.
+            "A=b c",
+            "A=C:\\dir",
+            "A=\"\\t\"",
+            "A=O'Brien",
+            "A-B=1",
+            "2=1",
+            "\u{feff}A=1",
+            "A=1 ",
+            "A=1  #\u{a0}",
+            // They read these to different values or different ends.
+            "A='b\\'",
+            "A=#it's",
+            "A=b  # it's",
+            "A=$B # c",
+            "A=\"$B\"",
+            "A=${B:-\"c\"}",
+            "A=1\rB=2\n",
+            "A=1\u{a0}",
+            "A=\"b",
+            "A='b'c",
+            "A",
+        ] {
+            assert!(!reads_alike(line), "{line:?}");
+        }
     }
 
     #[test]
