@@ -52,6 +52,7 @@ workflows:
         - 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/notify-docs-failure.yml': []
+    '.github/workflows/perf-pr-closed.yml': []
     '.github/workflows/perf-pr-preflight.yml': []
     '.github/workflows/perf-pr.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
