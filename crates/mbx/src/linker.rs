@@ -452,6 +452,18 @@ fn is_linker_program(path: &Path) -> bool {
         && &magic == b"\x7fELF"
 }
 
+/// Whether `path` is a script that Nix put in its `store`, as its `ld` is.
+///
+/// A script does not say which linker it runs, but a store entry never
+/// changes, and neither does anything it names, which is in the store too.
+fn is_store_script(path: &Path, store: &Path) -> bool {
+    crate::doctor::is_executable_file(path)
+        && matches!(
+            (path.canonicalize(), store.canonicalize()),
+            (Ok(path), Ok(store)) if path.starts_with(&store)
+        )
+}
+
 /// The linker the driver finds in a `-B` directory, where the first one that
 /// has the name wins. An absolute `-fuse-ld` is not searched for.
 fn prefixed_linker(prefixes: &[DriverPrefix], fuse_ld: Option<&str>) -> Option<Located> {
@@ -1460,6 +1472,12 @@ fn resolve_driver_link(
     } else {
         locate_printed(program, search)?
     };
+    if !is_linker_program(&linker.path) && !is_store_script(&linker.path, Path::new(NIX_STORE)) {
+        bail!(
+            "the linker driver runs `{}`, which is not a compiled program",
+            linker.path.display()
+        );
+    }
     let content = link_content_digest(
         &linker.path,
         &command,
@@ -1547,12 +1565,16 @@ fn link_content_digest(
             inputs.extend(plugin.map(hash_link_file).transpose()?);
             true
         } else if let Some(value) = word.strip_prefix("-plugin-opt=") {
-            // GCC names the `lto-wrapper` its plugin runs.
-            let program = Path::new(value).is_absolute();
-            if program {
-                inputs.push(hash_link_file(Path::new(value))?);
+            // GCC names the `lto-wrapper` its plugin runs. Any other option
+            // can name a file or a library.
+            let wrapper = Path::new(value);
+            let known = wrapper.is_absolute()
+                && wrapper.file_name() == Some(OsStr::new("lto-wrapper"))
+                && is_linker_program(wrapper);
+            if known {
+                inputs.push(hash_link_file(wrapper)?);
             }
-            program || !value.contains('/')
+            known
         } else if let Some(directory) = word.strip_prefix("-L") {
             std::fs::canonicalize(directory)
                 .is_ok_and(|directory| library_directories.contains(&directory))
@@ -1640,7 +1662,7 @@ fn parse_link_command(report: &str) -> Option<Vec<String>> {
     let line = report.lines().rfind(|line| line.starts_with(' '))?;
     let mut words = split_command(line)?;
     // GCC names a temporary file here, different on every run.
-    words.retain(|word| !word.contains("-fresolution="));
+    words.retain(|word| !word.starts_with("-plugin-opt=-fresolution="));
     words
         .first()
         .is_some_and(|program| !program.is_empty())

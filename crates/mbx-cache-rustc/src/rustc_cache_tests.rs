@@ -4724,6 +4724,38 @@ fn linker_features_without_lld_is_keyed_for_libraries_and_native_linux_links() {
             );
         }
 
+        // The driver's own linker looks for an LTO plugin by itself.
+        let plugin_lto = |flags: &[&str]| {
+            let mut arguments = vec!["--emit=dep-info,link", without_lld];
+            arguments.extend_from_slice(flags);
+            parse(&arguments, native_links())
+        };
+        for on in ["-Clinker-plugin-lto", "-Clinker-plugin-lto=yes"] {
+            assert_eq!(
+                plugin_lto(&["--test", on]),
+                bypass("linker-plugin-lto"),
+                "{on}"
+            );
+            plugin_lto(&["--test", on, "-Clink-arg=-fuse-ld=lld"]).unwrap();
+            plugin_lto(&["--test", on, "-Clinker-plugin-lto=no"]).unwrap();
+            plugin_lto(&["--crate-type=lib", on]).unwrap();
+        }
+
+        // Without the option, the caller refuses it where rustc selects no LLD.
+        for (flags, plugin) in [
+            (&["--test"][..], false),
+            (&["--test", "-Clinker-plugin-lto"], true),
+            (
+                &["--test", "-Clinker-plugin-lto", "-Clinker-plugin-lto=no"],
+                false,
+            ),
+        ] {
+            let mut arguments = vec!["--emit=dep-info,link"];
+            arguments.extend_from_slice(flags);
+            let parsed = parse(&arguments, native_links()).unwrap();
+            assert_eq!(parsed.uses_linker_plugin_lto(), plugin, "{flags:?}");
+        }
+
         // rustc selects the linker without the option, and `-fuse-ld` with it.
         for flags in [
             &["--test"][..],

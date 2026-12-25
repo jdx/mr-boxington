@@ -4764,6 +4764,9 @@ fn driver_link_mode(
     if host.bundled_lld && invocation.linker_override().is_none() {
         return Ok(None);
     }
+    if invocation.uses_linker_plugin_lto() {
+        bail!("the linker the driver runs looks for an LTO plugin by itself");
+    }
     Ok(Some(
         invocation.native_link_mode(host.static_libc, host.static_pie),
     ))

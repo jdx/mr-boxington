@@ -306,14 +306,19 @@ so those links stay cacheable.
 
 By default, rustc on `x86_64-unknown-linux-gnu` (1.90 and later) tells `cc` to
 use the LLD it bundles, which the compiler's identity covers. On other Linux
-hosts, such as `aarch64-unknown-linux-gnu`, and with `-C linker=clang`, rustc
-selects no linker and the driver runs its own default. For those links mbx asks
-the driver for the link command it would run, and puts the linker's path,
-version, and content and the command's options into the key, so a change to a
-Clang configuration file misses. A configuration that adds a linker script, a
-library, a library directory, or an option mbx does not know to every link
-bypasses. So does `-C default-linker-libraries=yes`, with which the driver adds
-libraries itself.
+hosts, such as `aarch64-unknown-linux-gnu`, with a rustc built without that
+default, as nixpkgs builds it, and with `-C linker=clang`, rustc selects no
+linker and the driver runs its own default. For those links mbx asks the driver
+for the link command it would run, and puts the linker's path, version, and
+content and the command's options into the key, so a change to a Clang
+configuration file misses. These links still bypass:
+
+- A configuration adds a linker script, a library, a library directory, or an
+  option mbx does not know to every link.
+- The driver runs a wrapper script as its linker, unless the script is in the
+  Nix store, where its path also identifies the linker it runs.
+- The build also passes `-C default-linker-libraries=yes`, or
+  `-C linker-plugin-lto` without `-fuse-ld`.
 
 On Linux, `-C linker-features=-lld` caches too. It turns off rustc's selection
 of its LLD, so mbx asks `cc` for the link command in the same way. Libraries

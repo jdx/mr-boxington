@@ -957,10 +957,16 @@ fn a_link_command_is_described_whole_or_refused() {
     assert_ne!(digest(&[object]).unwrap(), with_object);
 
     // GCC loads its plugin, and the plugin runs the wrapper it is told of.
-    let wrapper = format!("-plugin-opt={shared}");
-    for plugin in [&["-plugin", shared][..], &[&wrapper]] {
+    let wrapper = directory.path().join("lto-wrapper");
+    write_program(&wrapper, &elf(3, "one"));
+    let wrapper = wrapper.to_str().unwrap();
+    let wrapper_option = format!("-plugin-opt={wrapper}");
+    for (file, plugin) in [
+        (shared, &["-plugin", shared][..]),
+        (wrapper, &[&wrapper_option]),
+    ] {
         let before = digest(plugin).unwrap();
-        std::fs::write(shared, elf(3, &format!("{plugin:?}"))).unwrap();
+        std::fs::write(file, elf(3, "two")).unwrap();
         assert_ne!(digest(plugin).unwrap(), before, "{plugin:?}");
     }
 
@@ -981,6 +987,8 @@ fn a_link_command_is_described_whole_or_refused() {
         &[&added_directory],
         &["-L"],
         &["-plugin-opt=dwo_dir=/opt/dwo"],
+        &["-plugin-opt=-pass-through=-lextra"],
+        &["--other=-fresolution=/tmp/a.res"],
         &["-rpath", "/opt/lib"],
         &["/nonexistent/extra.o"],
     ] {
@@ -1007,6 +1015,29 @@ fn write_script(path: PathBuf, body: &str) -> PathBuf {
     path
 }
 
+/// Only the Nix store vouches for the linker a script runs, also when the
+/// script is reached through a profile's symlink.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_script_is_a_known_linker_only_in_the_nix_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    std::fs::create_dir(&store).unwrap();
+    let script = write_script(store.join("ld"), "exec ld.bfd");
+    let outside = write_script(directory.path().join("ld"), "exec ld.bfd");
+    let profile = directory.path().join("profile-ld");
+    std::os::unix::fs::symlink(&script, &profile).unwrap();
+
+    assert!(is_store_script(&script, &store));
+    assert!(is_store_script(&profile, &store));
+    assert!(!is_store_script(&outside, &store));
+    assert!(!is_store_script(&store.join("absent"), &store));
+    assert!(!is_store_script(
+        &script,
+        &directory.path().join("no-store")
+    ));
+}
+
 /// The identity follows the link the driver would run: its linker, by path
 /// and content, and its options, even where `-print-prog-name=ld` and the
 /// version line stay the same.
@@ -1015,8 +1046,11 @@ fn write_script(path: PathBuf, body: &str) -> PathBuf {
 fn the_drivers_own_link_is_resolved_from_a_dry_run() {
     let directory = tempfile::tempdir().unwrap();
     let script = |name: &str, body: &str| write_script(directory.path().join(name), body);
-    let ld = script("ld", "echo 'GNU ld 2.45'");
-    let selected = script("ld.bfd", "echo 'GNU ld 2.45'");
+    let ld = directory.path().join("ld");
+    let selected = directory.path().join("ld.bfd");
+    let wrapped = script("ld.wrapped", "exec ld.bfd \"$@\"");
+    write_program(&ld, b"\x7fELF");
+    write_program(&selected, b"\x7fELF");
     // Answers a dry run with `command`, and names `ld.*` as asked or `ld`.
     let driver = |command: &str| {
         script(
@@ -1044,6 +1078,8 @@ fn the_drivers_own_link_is_resolved_from_a_dry_run() {
     );
 
     assert!(resolve("tools/ld -lc").is_err(), "a relative linker");
+    let wrapped = resolve(&format!("{} -lc", wrapped.display()));
+    assert!(wrapped.is_err(), "a script runs a linker it does not name");
     assert!(resolve_driver_link(&script("silent", "exit 0"), &[], &[], None).is_err());
 
     // The host's own driver, whichever it is, answers the same way twice.
@@ -1093,8 +1129,20 @@ fn switching_the_drivers_linker_changes_the_identity() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         write_script(path, body)
     };
-    let first = script("a/ld", "echo 'GNU ld 2.45'");
-    let second = script("b/ld", "echo 'GNU ld 2.45'");
+    // Two copies of the host's linker. A child process makes them, for the
+    // reason `write_script` gives.
+    let Some(ld) = which::which("ld").ok().filter(|ld| is_linker_program(ld)) else {
+        return;
+    };
+    let copy = |name: &str| {
+        let path = directory.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let status = Command::new("cp").arg("-L").arg(&ld).arg(&path).status();
+        assert!(status.unwrap().success());
+        path
+    };
+    let first = copy("a/ld");
+    let second = copy("b/ld");
     let configuration = directory.path().join("clang.cfg");
     let driver = script(
         "clang",

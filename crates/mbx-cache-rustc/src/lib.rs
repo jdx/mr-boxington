@@ -674,6 +674,21 @@ impl RustcInvocation {
             .then(|| self.native_link_mode(false, true))
     }
 
+    /// Whether the linker is asked to do LTO, with a plugin that a driver's own
+    /// linker looks for by itself.
+    pub fn uses_linker_plugin_lto(&self) -> bool {
+        self.arguments
+            .iter()
+            .rev()
+            .find_map(|argument| match argument {
+                Argument::Plain(value) => value
+                    .strip_prefix("--codegen=linker-plugin-lto")
+                    .filter(|value| value.is_empty() || value.starts_with('=')),
+                _ => None,
+            })
+            .is_some_and(|value| !matches!(value, "=n" | "=no" | "=off" | "=false"))
+    }
+
     /// The options with which rustc asks the driver for this kind of native
     /// link, on a host that links libc statically by default if `static_libc`
     /// and can make a static program position-independent if `static_pie`.
@@ -2732,6 +2747,33 @@ impl<'a> Parser<'a> {
             })
         {
             return Err(BypassReason::UnknownCodegenOption("linker-features".into()));
+        }
+        // For linker-plugin LTO the driver's own linker loads whichever plugin
+        // it finds, which a dry run does not show.
+        let last = |option: &str| {
+            self.parsed
+                .iter()
+                .rev()
+                .find_map(|argument| match argument {
+                    Argument::Plain(value) => value
+                        .strip_prefix("--codegen=")?
+                        .strip_prefix(option)
+                        .filter(|value| value.is_empty() || value.starts_with('=')),
+                    _ => None,
+                })
+        };
+        if link_output != LinkOutput::Library
+            && last("linker-features").is_some()
+            && last("linker-plugin-lto")
+                .is_some_and(|value| !matches!(value, "=n" | "=no" | "=off" | "=false"))
+            && !self
+                .parsed
+                .iter()
+                .any(|argument| matches!(argument, Argument::FuseLd(_)))
+        {
+            return Err(BypassReason::UnknownCodegenOption(
+                "linker-plugin-lto".into(),
+            ));
         }
         // `-oso_prefix` is modeled, but only where ld64 is the linker reading
         // it: a native macOS link. Any other linker sees an option this
