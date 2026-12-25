@@ -4,6 +4,7 @@ use crate::retired::{self, RetiredTree};
 use eyre::{Context, Result};
 use mbx_cache_core::CacheDigest;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -428,7 +429,7 @@ impl SizeOnly {
 
     /// Whether it too would remove each of `parts`, taken in this order. It
     /// stops at the first that fits its limit; expired state goes regardless.
-    fn takes_all(&mut self, parts: &[&Vec<FileKey>], expired: bool) -> bool {
+    fn takes_all(&mut self, parts: &[Cow<'_, [FileKey]>], expired: bool) -> bool {
         parts.iter().all(|files| {
             let takes = self.takes(expired);
             if takes {
@@ -568,7 +569,7 @@ fn collect_with_retire_and_unlink(
                     Some(true) => {
                         outcome.removed_sessions += 1;
                         evicted = true;
-                        gone.push(&session.files);
+                        gone.push(Cow::from(&session.files));
                     }
                     // Renamed out of rustc's reach but only partly removed:
                     // the unit was still trimmed. rustc's own cleanup of
@@ -576,7 +577,7 @@ fn collect_with_retire_and_unlink(
                     // the rest.
                     Some(false) => {
                         evicted = true;
-                        gone.push(&session.files);
+                        gone.push(Cow::from(inodes.forgotten(&session.files)));
                     }
                     None => {}
                 }
@@ -696,6 +697,9 @@ fn collect_with_retire_and_unlink(
             remaining[index] -= 1;
             removed.insert(unit.directory.clone());
             outcome.removed_units += 1;
+        } else if by_size && let Some(sweep) = &mut size_only {
+            // Only partly removed: what is left still takes room.
+            sweep.inodes.release(&inodes.forgotten(&unit.files));
         }
     }
     // A stamp whose unit is gone is left over from an interrupted removal, or
@@ -2015,6 +2019,19 @@ impl Inodes {
             *references += 1;
         }
         files.into_iter().collect()
+    }
+
+    /// Those of `files` that are gone from the disk, every link of them.
+    fn forgotten(&self, files: &[FileKey]) -> Vec<FileKey> {
+        files
+            .iter()
+            .filter(|key| {
+                self.files
+                    .get(key)
+                    .is_some_and(|(_, references)| *references == 0)
+            })
+            .cloned()
+            .collect()
     }
 
     fn release(&mut self, files: &[FileKey]) {
@@ -4122,6 +4139,58 @@ mod tests {
             set_mtime(&earlier.marker(&unit), now_secs() + 60);
             mark_emptied(&unit, later);
             assert_eq!(empty_reason(&unit), later.reason());
+        }
+    }
+
+    /// What a removal could not delete still takes room in the budget.
+    #[cfg(unix)]
+    #[test]
+    fn a_partly_removed_unit_makes_room_only_for_what_went() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for live in [false, true] {
+            let cache = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let state = touch(cache.path(), workspace.path()).unwrap();
+            let bookkeeping = stats(cache.path()).unwrap().bytes;
+            let older = unit_with_sessions(&state.directory, "older", &[("s-1-a-only", 1)]);
+            let session = older.join("widget-0abc/s-1-a-only");
+            let kept = session.join("kept");
+            std::fs::create_dir(&kept).unwrap();
+            std::fs::write(kept.join("file"), [0; 4]).unwrap();
+            std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o555)).unwrap();
+            // Root deletes it all the same.
+            let undeletable = std::fs::write(kept.join("probe"), b"").is_err();
+            set_mtime(&session, 1);
+            let unit = unit_with_sessions(&state.directory, "unit", &[("s-1-a-only", 2)]);
+            let lease = live.then_some(state.lease);
+            super::collect(
+                cache.path(),
+                Some(0),
+                None,
+                false,
+                Disk::Short {
+                    size_limit: Some(bookkeeping + 32),
+                },
+                Some(1000),
+            )
+            .unwrap();
+            drop(lease);
+            let mut pending = vec![cache.path().to_path_buf()];
+            while let Some(directory) = pending.pop() {
+                if directory.ends_with("kept") {
+                    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+                pending.extend(
+                    nested_entries(&directory)
+                        .into_iter()
+                        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                        .map(|entry| entry.path()),
+                );
+            }
+            if undeletable {
+                assert_eq!(empty_reason(&unit), "collected-size", "live: {live}");
+            }
         }
     }
 

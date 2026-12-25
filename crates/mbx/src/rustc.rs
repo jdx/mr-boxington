@@ -1097,9 +1097,9 @@ fn compile_cached(
         }
     }
     let ran_remotely = remote.is_some();
-    note_empty_start(
+    learned.incremental_state = state_at_launch(
         learned.directory.as_deref(),
-        learned.incremental_state.as_ref(),
+        learned.incremental_state.take(),
     );
     let local_run = crate::scheduler::CompilerRun::start();
     let cpu_before = crate::scheduler::child_cpu_time();
@@ -2645,13 +2645,35 @@ fn cold_state(reason: &str) -> IncrementalState {
     }
 }
 
-/// Record that a compiler is starting in `directory` with no state, so that the
-/// next one to find it empty knows this one saved none.
-pub(crate) fn note_empty_start(directory: Option<&Path>, state: Option<&IncrementalState>) {
-    if let Some(directory) = directory
-        && state.is_some_and(|state| state.source == "cold")
-    {
-        incremental::mark_started_empty(directory);
+/// The state a compiler finds in `directory` as it starts, given what `planned`
+/// found before it waited for its turn: a collection may have emptied the unit
+/// since, or another build filled it.
+///
+/// An empty start is recorded, so that the next compiler to find the directory
+/// empty knows this one saved no state.
+pub(crate) fn state_at_launch(
+    directory: Option<&Path>,
+    planned: Option<IncrementalState>,
+) -> Option<IncrementalState> {
+    let Some(directory) = directory else {
+        return planned;
+    };
+    if incremental::holds_finished_session(directory) {
+        return Some(
+            planned
+                .filter(|state| state.source != "cold")
+                .unwrap_or_else(existing_state),
+        );
+    }
+    let state = cold_state(incremental::empty_reason(directory));
+    incremental::mark_started_empty(directory);
+    Some(state)
+}
+
+fn existing_state() -> IncrementalState {
+    IncrementalState {
+        source: "existing".into(),
+        reason: None,
     }
 }
 
@@ -2677,10 +2699,7 @@ fn incremental_directory_with_state(
     // A directory without a finished rustc session gives rustc nothing to
     // start from, so report an empty start, and why it is empty.
     let state = if incremental::holds_finished_session(&directory) {
-        IncrementalState {
-            source: "existing".into(),
-            reason: None,
-        }
+        existing_state()
     } else {
         cold_state(incremental::empty_reason(&directory))
     };

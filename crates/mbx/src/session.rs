@@ -2610,7 +2610,8 @@ fn run_transparent_rustc(
     if let Some(ref flag) = incremental_flag {
         command.arg(flag);
     }
-    crate::rustc::note_empty_start(incremental_directory.as_deref(), incremental_state.as_ref());
+    let incremental_state =
+        crate::rustc::state_at_launch(incremental_directory.as_deref(), incremental_state);
     command.env_remove(PREVIOUS_RUSTC_WRAPPER_ENV);
     command.env_remove(PREVIOUS_RUSTC_WORKSPACE_WRAPPER_ENV);
     if let Some(permit) = &permit {
