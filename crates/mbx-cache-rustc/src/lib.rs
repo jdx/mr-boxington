@@ -154,6 +154,7 @@ const SUPPORTED_CODEGEN_OPTIONS: &[&str] = &[
     "link-args",
     "link-dead-code",
     "link-self-contained",
+    "linker-features",
     "linker-plugin-lto",
     "lto",
     "metadata",
@@ -667,6 +668,85 @@ impl RustcInvocation {
             };
             Some(selection.as_str())
         })
+    }
+
+    /// The options with which rustc asks the driver for this kind of link,
+    /// where `-C linker-features=-lld` leaves it to the linker the driver runs
+    /// by itself. A caller must then describe that link in the
+    /// [`LinkerIdentity`]. A driver can be configured differently for a shared
+    /// library and a program, so it has to be asked about the same one.
+    pub fn driver_link_mode(&self) -> Option<Vec<&'static str>> {
+        let without_lld = self.arguments.iter().any(|argument| {
+            matches!(argument, Argument::Plain(value) if value.starts_with("--codegen=linker-features="))
+        });
+        // The one target that accepts the option links libc dynamically and
+        // supports static position-independent executables.
+        (self.links_natively() && self.fuse_ld().is_none() && without_lld).then(|| {
+            let mut mode = Vec::new();
+            if cfg!(target_arch = "x86_64") {
+                mode.push("-m64");
+            }
+            mode.extend(self.native_link_mode(false, true));
+            mode
+        })
+    }
+
+    /// Whether the linker is asked to do LTO, with a plugin that a driver's own
+    /// linker looks for by itself.
+    pub fn uses_linker_plugin_lto(&self) -> bool {
+        self.arguments
+            .iter()
+            .rev()
+            .find_map(|argument| match argument {
+                Argument::Plain(value) => value
+                    .strip_prefix("--codegen=linker-plugin-lto")
+                    .filter(|value| value.is_empty() || value.starts_with('=')),
+                _ => None,
+            })
+            .is_some_and(|value| !matches!(value, "=n" | "=no" | "=off" | "=false"))
+    }
+
+    /// The options with which rustc asks the driver for this kind of native
+    /// link, on a host that links libc statically by default if `static_libc`
+    /// and can make a static program position-independent if `static_pie`. The
+    /// options that select the machine depend on the host, and are not included.
+    pub fn native_link_mode(&self, static_libc: bool, static_pie: bool) -> Vec<&'static str> {
+        let codegen = |name: &'static str| {
+            self.arguments.iter().filter_map(move |argument| {
+                let Argument::Plain(value) = argument else {
+                    return None;
+                };
+                let value = value.strip_prefix("--codegen=")?;
+                // A switch given without a value is on.
+                let (option, value) = value.split_once('=').unwrap_or((value, "yes"));
+                (option == name).then_some(value)
+            })
+        };
+        let shared = matches!(
+            self.link_output,
+            LinkOutput::NativeProcMacro | LinkOutput::NativeSharedLibrary
+        );
+        let position_independent = codegen("relocation-model")
+            .next_back()
+            .is_none_or(|model| matches!(model, "default" | "pic" | "pie"));
+        let static_libc = codegen("target-feature")
+            .flat_map(|features| features.split(','))
+            .rfind(|feature| feature.ends_with("crt-static"))
+            .map_or(static_libc, |feature| feature == "+crt-static");
+        let mut mode = match (shared, static_libc, position_independent) {
+            (true, _, _) => vec!["-shared"],
+            (false, true, true) if static_pie => vec!["-static-pie"],
+            (false, true, _) => vec!["-static", "-no-pie"],
+            (false, false, true) => vec!["-pie"],
+            (false, false, false) => vec!["-no-pie"],
+        };
+        let default_libraries = codegen("default-linker-libraries")
+            .next_back()
+            .is_some_and(|value| matches!(value, "y" | "yes" | "on" | "true"));
+        if !default_libraries {
+            mode.push("-nodefaultlibs");
+        }
+        mode
     }
 
     /// Directories passed to a native link with `-C link-arg=-B<dir>`, in the
@@ -2305,6 +2385,12 @@ impl<'a> Parser<'a> {
                 "linker-plugin-lto={selection}"
             )));
         }
+        // `-lld` stops rustc from selecting the LLD it bundles, leaving the
+        // driver to run its own linker. It is the only value stable rustc
+        // accepts; `+lld` picks a linker by rules that are still unstable.
+        if name == "linker-features" && value != "linker-features=-lld" {
+            return Err(BypassReason::UnknownCodegenOption(value.into()));
+        }
         // `-fuse-ld=<name>` selects the linker the driver invokes. Parsed
         // rather than keyed as text so the linker identity probe can pin the
         // selected linker; a repeated selection dedups, and a conflicting
@@ -2684,6 +2770,52 @@ impl<'a> Parser<'a> {
             })
         {
             return Err(BypassReason::UnknownCodegenOption("linker-flavor".into()));
+        }
+        // With `-Clinker-features=-lld` the driver runs the linker it would
+        // run for C, which is the one the linker identity asks it for. Only
+        // Linux has a stable spelling of this and an identity probe known to
+        // name that linker, so a real link anywhere else declines it. Where
+        // nothing links, the value is inert and the key carries its text.
+        if !(link_output == LinkOutput::Library
+            || cfg!(target_os = "linux")
+                && matches!(
+                    link_output,
+                    LinkOutput::NativeExecutable
+                        | LinkOutput::NativeProcMacro
+                        | LinkOutput::NativeSharedLibrary
+                ))
+            && self.parsed.iter().any(|argument| {
+                matches!(argument, Argument::Plain(value) if value.starts_with("--codegen=linker-features="))
+            })
+        {
+            return Err(BypassReason::UnknownCodegenOption("linker-features".into()));
+        }
+        // For linker-plugin LTO the driver's own linker loads whichever plugin
+        // it finds, which a dry run does not show.
+        let last = |option: &str| {
+            self.parsed
+                .iter()
+                .rev()
+                .find_map(|argument| match argument {
+                    Argument::Plain(value) => value
+                        .strip_prefix("--codegen=")?
+                        .strip_prefix(option)
+                        .filter(|value| value.is_empty() || value.starts_with('=')),
+                    _ => None,
+                })
+        };
+        if link_output != LinkOutput::Library
+            && last("linker-features").is_some()
+            && last("linker-plugin-lto")
+                .is_some_and(|value| !matches!(value, "=n" | "=no" | "=off" | "=false"))
+            && !self
+                .parsed
+                .iter()
+                .any(|argument| matches!(argument, Argument::FuseLd(_)))
+        {
+            return Err(BypassReason::UnknownCodegenOption(
+                "linker-plugin-lto".into(),
+            ));
         }
         // `-oso_prefix` is modeled, but only where ld64 is the linker reading
         // it: a native macOS link. Any other linker sees an option this

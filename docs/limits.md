@@ -267,6 +267,7 @@ identity. A WebAssembly link still bypasses when it uses:
 - A native library
 - Any `-C linker` override
 - Any `-C link-arg` or `-C link-args`, including `-fuse-ld`
+- Any `-C linker-features`
 - Disabled WASI CRT bundling
 - A non-affirmative `link-self-contained` mode
 
@@ -306,6 +307,8 @@ native links are cached:
 
 - On Linux, mbx asks the driver to place a startup object and a libc. A host
   where either one does not resolve is refused.
+- On Linux, a host is also refused when rustc does not print its target
+  specification, which says whether it selects a linker.
 - On macOS, a host is refused when `xcrun` cannot report the SDK's version,
   its build version, or (when `SDKROOT` is unset) its path. An `SDKROOT` in
   the Nix store, such as nixpkgs' `apple-sdk` in a `mkShell`, is the one
@@ -350,6 +353,29 @@ A `-C linker` override is identified rather than refused when its file name is
 run, or takes an absolute path as given, and puts that linker's path and
 version into the key. [Managed linkers](/linkers) route native links this way,
 so those links stay cacheable.
+
+By default, rustc on `x86_64-unknown-linux-gnu` (1.90 and later) tells `cc` to
+use the LLD it bundles, which the compiler's identity covers. On other Linux
+hosts, such as `aarch64-unknown-linux-gnu`, with a rustc built without that
+default, as nixpkgs builds it, and with `-C linker=clang`, rustc selects no
+linker and the driver runs its own default. For those links mbx asks the driver
+for the link command it would run, and puts the linker's path, version, and
+content and the command's options into the key, so a change to a Clang
+configuration file misses. These links still bypass:
+
+- A configuration adds a linker script, a library, a library directory, or an
+  option mbx does not know to every link.
+- The driver runs a wrapper script as its linker. The exception is nixpkgs'
+  `ld`: the key then holds the linker it runs and the variables it takes options
+  from. `NIX_LDFLAGS` may hold only options that read no file, and library
+  directories in the Nix store, and `NIX_CFLAGS_LINK` has to be empty.
+- The build also passes `-C default-linker-libraries=yes`, or
+  `-C linker-plugin-lto` without `-fuse-ld`.
+
+On Linux, `-C linker-features=-lld` caches too. It turns off rustc's selection
+of its LLD, so mbx asks `cc` for the link command in the same way. Libraries
+built with the option are cached on every platform. Any other value bypasses:
+`-lld` is the only one stable rustc accepts.
 
 On Linux, mbx also models `-C link-arg=-B<absolute directory>`, which selects a
 linker GCC does not know by name: GCC 15 and earlier have no `-fuse-ld=wild`,

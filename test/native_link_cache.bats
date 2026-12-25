@@ -273,6 +273,192 @@ without_carried_state() {
   assert_success
 }
 
+@test "linker-features=-lld restores a library, a proc macro, and a binary" {
+  # The only target where stable rustc accepts the option.
+  [[ "$(rustc -vV | sed -n 's/^host: //p')" == x86_64-unknown-linux-gnu ]] ||
+    skip "-C linker-features=-lld is stable on x86_64-unknown-linux-gnu only"
+  export RUSTFLAGS="-C linker-features=-lld"
+  printf 'fn main() {}\n' >"$BATS_TEST_TMPDIR/main.rs"
+  rustc -C linker-features=-lld -o "$BATS_TEST_TMPDIR/main" "$BATS_TEST_TMPDIR/main.rs" ||
+    skip "this rustc or its default linker does not support the option"
+
+  local first="$BATS_TEST_TMPDIR/features-a" second="$BATS_TEST_TMPDIR/features-b"
+  mkdir -p "$first/macros/src" "$first/src"
+  cat >"$first/Cargo.toml" <<'TOML'
+[package]
+name = "features-fixture"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+features-macro = { path = "macros" }
+TOML
+  cat >"$first/macros/Cargo.toml" <<'TOML'
+[package]
+name = "features-macro"
+version = "0.1.0"
+edition = "2021"
+[lib]
+proc-macro = true
+TOML
+  cat >"$first/macros/src/lib.rs" <<'RUST'
+extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn identity(input: TokenStream) -> TokenStream { input }
+RUST
+  echo 'features_macro::identity! { pub fn answer() -> u32 { 42 } }' >"$first/src/lib.rs"
+  echo 'fn main() { println!("{}", features_fixture::answer()); }' >"$first/src/main.rs"
+  cargo generate-lockfile --offline --manifest-path "$first/Cargo.toml"
+  cp -R "$first" "$second"
+
+  cd "$first"
+  run "$MBX_BIN" build --offline
+  assert_success
+
+  cd "$second"
+  local report="$BATS_TEST_TMPDIR/features.json"
+  local bypasses="$BATS_TEST_TMPDIR/features-bypasses.tsv"
+  run env MBX_STATS_REPORT="$report" MBX_BYPASS_LOG="$bypasses" "$MBX_BIN" build --offline
+  assert_success
+  run grep -E '"hits"[[:space:]]*:[[:space:]]*3' "$report"
+  assert_success
+  run grep -E '^unknown-codegen-option' "$bypasses"
+  assert_failure
+  run target/debug/features-fixture
+  assert_success
+  assert_output 42
+
+  # Another ld that reports the same version is still another linker.
+  local linkers="$BATS_TEST_TMPDIR/features-linkers"
+  mkdir -p "$linkers"
+  # The driver prints a bare name for an ld it leaves to PATH.
+  cp -L "$(command -v "$(cc -print-prog-name=ld)")" "$linkers/ld"
+  if [[ "$(COMPILER_PATH="$linkers" cc -print-prog-name=ld)" == "$linkers/ld" ]]; then
+    rm "$report"
+    run env COMPILER_PATH="$linkers" CARGO_TARGET_DIR="$BATS_TEST_TMPDIR/features-c" \
+      MBX_STATS_REPORT="$report" "$MBX_BIN" build --offline
+    assert_success
+    # Both links miss, and so does the library, which is keyed by the link
+    # that produced the macro it uses.
+    run grep -E '"misses"[[:space:]]*:[[:space:]]*3' "$report"
+    assert_success
+  fi
+}
+
+# Build $PROJECT's test binary into a new target directory and count the hits.
+link_hits() {
+  local report="$BATS_TEST_TMPDIR/link-hits.json"
+  rm -f "$report"
+  CARGO_TARGET_DIR="$(mktemp -d "$BATS_TEST_TMPDIR/link-XXXXXX")" MBX_STATS_REPORT="$report" \
+    "$MBX_BIN" test --offline --lib --no-run >/dev/null 2>&1 || return 1
+  sed -n 's/.*"hits"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$report" | head -1
+}
+
+@test "a Linux link misses when the linker the driver runs changes" {
+  [[ "$(uname -s)" == Linux ]] || skip "macOS and Windows name their linker otherwise"
+  without_carried_state
+  cd "$PROJECT"
+  printf 'fn main() {}\n' >"$BATS_TEST_TMPDIR/main.rs"
+
+  # The same version of ld at another path.
+  local linkers="$BATS_TEST_TMPDIR/linkers"
+  mkdir -p "$linkers"
+  cp -L "$(command -v "$(cc -print-prog-name=ld)")" "$linkers/ld"
+  [[ "$(COMPILER_PATH="$linkers" cc -print-prog-name=ld)" == "$linkers/ld" ]] ||
+    skip "this driver does not search COMPILER_PATH"
+
+  run link_hits
+  assert_output 0
+  run link_hits
+  assert_output 1
+  export COMPILER_PATH="$linkers"
+  if rustc --print link-args -o "$BATS_TEST_TMPDIR/main" "$BATS_TEST_TMPDIR/main.rs" |
+    grep -q -- '-fuse-ld=lld'; then
+    # rustc runs the LLD it bundles, whatever ld the driver would find.
+    run link_hits
+    assert_output 1
+  else
+    run link_hits
+    assert_output 0
+    run link_hits
+    assert_output 1
+  fi
+}
+
+@test "a Linux link through Clang misses when its configuration selects another linker" {
+  [[ "$(uname -s)" == Linux ]] || skip "macOS and Windows name their linker otherwise"
+  command -v clang >/dev/null || skip "clang is not installed"
+  # Clang reads the configuration file beside its own executable.
+  local config="$BATS_TEST_TMPDIR/clang" linker="$BATS_TEST_TMPDIR/other-ld"
+  mkdir -p "$config"
+  cp -L "$(command -v clang)" "$config/clang"
+  cp -L "$(command -v "$(cc -print-prog-name=ld)")" "$linker"
+  echo "--ld-path=$linker" >"$config/clang.cfg"
+  [[ "$("$config/clang" -### -lc 2>&1)" == *"\"$linker\""* ]] ||
+    skip "this Clang does not run from a copy or read its configuration file"
+  rm "$config/clang.cfg"
+  without_carried_state
+  # rustc selects no linker for a Clang driver, on any host.
+  export RUSTFLAGS="-C linker=$config/clang"
+  cd "$PROJECT"
+
+  run link_hits
+  assert_output 0
+  run link_hits
+  assert_output 1
+  echo "--ld-path=$linker" >"$config/clang.cfg"
+  run link_hits
+  assert_output 0
+  run link_hits
+  assert_output 1
+}
+
+@test "a Linux link is not stored when its linker is replaced and put back meanwhile" {
+  [[ "$(uname -s)" == Linux ]] || skip "macOS and Windows name their linker otherwise"
+  command -v clang >/dev/null || skip "clang is not installed"
+  local config="$BATS_TEST_TMPDIR/clang" linker="$BATS_TEST_TMPDIR/other-ld"
+  mkdir -p "$config"
+  cp -L "$(command -v clang)" "$config/clang"
+  cp -L "$(command -v "$(cc -print-prog-name=ld)")" "$linker"
+  echo "--ld-path=$linker" >"$config/clang.cfg"
+  [[ "$("$config/clang" -### -lc 2>&1)" == *"\"$linker\""* ]] ||
+    skip "this Clang does not run from a copy or read its configuration file"
+  without_carried_state
+  export RUSTFLAGS="-C linker=$config/clang"
+  # Runs once mbx has described the linker, and leaves the same content.
+  export RUSTC="$BATS_TEST_TMPDIR/swapping-rustc" SWAP="$BATS_TEST_TMPDIR/swap"
+  printf '#!/bin/sh\ncase "$*" in *--test*) [ ! -e "$SWAP" ] || { cp -p "%s" "%s.new" && mv "%s.new" "%s"; } ;; esac\nexec "%s" "$@"\n' \
+    "$linker" "$linker" "$linker" "$linker" "$(rustc --print sysroot)/bin/rustc" >"$RUSTC"
+  chmod +x "$RUSTC"
+  cd "$PROJECT"
+
+  touch "$SWAP"
+  run link_hits
+  assert_output 0
+  rm "$SWAP"
+  run link_hits
+  assert_output 0
+  run link_hits
+  assert_output 1
+}
+
+@test "a Linux link bypasses when rustc does not say how it links" {
+  [[ "$(uname -s)" == Linux ]] || skip "only Linux links depend on the answer"
+  local bypasses="$BATS_TEST_TMPDIR/silent-bypasses.tsv"
+  export RUSTC="$BATS_TEST_TMPDIR/silent-rustc"
+  printf '#!/bin/sh\ncase "$*" in *target-spec-json*) exit 1 ;; esac\nexec "%s" "$@"\n' \
+    "$(rustc --print sysroot)/bin/rustc" >"$RUSTC"
+  chmod +x "$RUSTC"
+  cd "$PROJECT"
+
+  MBX_BYPASS_LOG="$bypasses" run link_hits
+  assert_output 0
+  run link_hits
+  assert_output 0
+  run grep "printed no target specification" "$bypasses"
+  assert_success
+}
+
 @test "a -B directory of linkers restores a linked test binary" {
   [[ "$(uname -s)" == Linux ]] || skip "-B directories are modeled on Linux"
   local system_ld
