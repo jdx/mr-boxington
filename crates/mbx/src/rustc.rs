@@ -2660,17 +2660,15 @@ fn incremental_directory_with_state(
         return (None, None);
     };
     let directory = root.join(shard);
-    // A directory that is there but holds no finished rustc session, as after
-    // a compilation that failed before rustc saved one, gives rustc nothing to
-    // start from. Report that as an empty
-    // start rather than as state this checkout already had.
-    let state = if directory.is_dir() && incremental::holds_finished_session(&directory) {
+    // A directory without a finished rustc session gives rustc nothing to
+    // start from, so report an empty start, and why it is empty.
+    let state = if incremental::holds_finished_session(&directory) {
         IncrementalState {
             source: "existing".into(),
             reason: None,
         }
     } else {
-        cold_state("empty-directory")
+        cold_state(incremental::empty_reason(&directory))
     };
     match std::fs::create_dir_all(&directory) {
         Ok(()) => (Some(directory), Some(state)),

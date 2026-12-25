@@ -69,7 +69,17 @@ pub struct SharedStateMetrics {
 pub struct IncrementalState {
     /// `existing` when a finished session is present, or `cold` when starting empty.
     pub source: String,
-    /// Why state started cold: `empty-directory` (no finished session).
+    /// Why state started cold:
+    ///
+    /// - `no-earlier-state`: nothing says this unit had state in this checkout.
+    /// - `no-finished-session`: rustc ran, but saved no session. The
+    ///   compilation failed, was interrupted, or is still running.
+    /// - `collected-size`, `collected-age`, `collected-disk`: garbage
+    ///   collection removed it for the size budget, its age, or free space.
+    /// - `discarded`: mbx removed it after a compilation, because it could
+    ///   have hidden a changed file.
+    /// - `empty-directory`: any of these, as versions before the reasons
+    ///   above recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

@@ -3856,7 +3856,7 @@ fn a_staticlib_the_cache_bypasses_still_compiles_incrementally() {
     assert_eq!(
         bypassed_incremental_states(store.path()),
         [
-            ("cold".to_string(), Some("empty-directory".to_string())),
+            ("cold".to_string(), Some("no-earlier-state".to_string())),
             ("existing".to_string(), None),
         ]
     );
@@ -3874,6 +3874,85 @@ fn a_staticlib_the_cache_bypasses_still_compiles_incrementally() {
         learned_sessions(off.path()),
         0,
         "learned_incremental = false should leave the bypassed library alone"
+    );
+}
+
+/// The session record tells state that was collected from state a failed
+/// compile never left.
+#[test]
+fn an_empty_start_records_whether_state_was_collected_or_the_compile_failed() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    // A bypassed library keeps private state from its first build.
+    let manifest = project.path().join("Cargo.toml");
+    let mut text = std::fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[lib]\ncrate-type = [\"staticlib\", \"rlib\"]\n");
+    std::fs::write(&manifest, text).unwrap();
+    generate_lockfile(project.path());
+    let report = reports.path().join("report.json");
+    build(project.path(), store.path(), &report);
+
+    // Past the collector's start grace but not expired, with no build using
+    // the checkout.
+    let aged = filetime::FileTime::from_system_time(
+        std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60),
+    );
+    let mut pending = vec![store.path().join("incremental")];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(entry.path());
+            }
+            filetime_compat::set_file_mtime(entry.path(), aged).unwrap();
+        }
+    }
+    let collected = mbx_command()
+        .args(["gc", "--max-size", "20GiB"])
+        .env("MBX_CACHE_DIR", store.path())
+        .env("MBX_GC_INCREMENTAL_MAX_SIZE", "0B")
+        .env("MBX_GC_MIN_FREE_SIZE", "0B")
+        .output()
+        .unwrap();
+    assert!(collected.status.success(), "{collected:?}");
+    let state = incremental_checkout(store.path(), project.path());
+    assert!(
+        finished_learned_sessions(&state).is_empty(),
+        "{collected:?}"
+    );
+
+    std::fs::write(
+        project.path().join("src/lib.rs"),
+        "pub fn broken() -> u32 { \"\" }\n",
+    )
+    .unwrap();
+    let failed = isolated_cargo_command(
+        mbx_command(),
+        project.path(),
+        store.path(),
+        &report,
+        &["build", "--offline"],
+        &[],
+    )
+    .output()
+    .unwrap();
+    assert!(!failed.status.success(), "{failed:?}");
+    for revision in 1..=2 {
+        edit_project(project.path(), revision);
+        build(project.path(), store.path(), &report);
+    }
+
+    let cold = |reason: &str| ("cold".to_string(), Some(reason.to_string()));
+    assert_eq!(
+        bypassed_incremental_states(store.path()),
+        [
+            cold("no-earlier-state"),
+            cold("collected-size"),
+            cold("no-finished-session"),
+            ("existing".to_string(), None),
+        ]
     );
 }
 
@@ -3907,7 +3986,7 @@ fn a_bypassed_staticlib_keeps_its_state_under_eager_and_shared_reuse() {
         assert_eq!(
             bypassed_incremental_states(store.path()),
             [
-                ("cold".to_string(), Some("empty-directory".to_string())),
+                ("cold".to_string(), Some("no-earlier-state".to_string())),
                 ("existing".to_string(), None),
             ],
             "{setting}"
@@ -3964,7 +4043,7 @@ fn a_binary_whose_link_bypasses_still_compiles_incrementally() {
     assert_eq!(
         bypassed_incremental_states(store.path()),
         [
-            ("cold".to_string(), Some("empty-directory".to_string())),
+            ("cold".to_string(), Some("no-earlier-state".to_string())),
             ("existing".to_string(), None),
         ]
     );
