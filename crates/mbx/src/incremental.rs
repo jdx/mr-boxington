@@ -546,6 +546,7 @@ fn collect_with_retire_and_unlink(
             }
             let mut evicted = false;
             let mut gone = Vec::new();
+            let before = markers(&unit.directory);
             for session in &unit.sessions {
                 if satisfied(unit, inodes.bytes) {
                     break;
@@ -586,7 +587,7 @@ fn collect_with_retire_and_unlink(
                         .as_mut()
                         .is_some_and(|sweep| sweep.takes_all(&gone, expired(unit)));
                 if !dry_run && !holds_finished_session(&unit.directory) {
-                    mark_emptied(&unit.directory, emptied(unit, by_size));
+                    mark_emptied_since(&unit.directory, emptied(unit, by_size), &before);
                 }
                 outcome.session_units.insert(unit.directory.clone());
             } else {
@@ -1261,26 +1262,50 @@ pub(crate) fn mark_started_empty(unit: &Path) {
 }
 
 /// Record why `unit` has no finished session left.
-///
-/// Its marker has to be the latest. Any other that is not older, because the
-/// file system's times are coarse or the clock went back, is removed.
 fn mark_emptied(unit: &Path, why: Emptied) {
-    let modified = |marker: &Path| {
-        std::fs::metadata(marker)
-            .and_then(|metadata| metadata.modified())
-            .ok()
+    mark_emptied_since(unit, why, &markers(unit));
+}
+
+/// Record why `unit` has no finished session left, where `before` are its
+/// markers from before the sessions were removed.
+///
+/// Compiles do not wait for a collection, so one may have started on the empty
+/// unit since. It wrote a marker then, which is the later news and stays.
+/// Otherwise this marker has to be the latest: an earlier one that is not
+/// older, because the file system's times are coarse or the clock went back,
+/// is removed.
+fn mark_emptied_since(unit: &Path, why: Emptied, before: &Markers) {
+    let others = || {
+        Emptied::ALL
+            .into_iter()
+            .zip(before)
+            .filter(|(other, _)| *other != why)
     };
-    let marker = why.marker(unit);
-    write_stamp(&marker, b"", SystemTime::now());
-    let Some(written) = modified(&marker) else {
+    if others().any(|(other, at)| marker_time(unit, other) != *at) {
+        return;
+    }
+    write_stamp(&why.marker(unit), b"", SystemTime::now());
+    let Some(written) = marker_time(unit, why) else {
         return;
     };
-    for other in Emptied::ALL.into_iter().filter(|other| *other != why) {
-        let other = other.marker(unit);
-        if modified(&other).is_some_and(|at| at >= written) {
-            let _ = std::fs::remove_file(other);
+    for (other, at) in others() {
+        if at.is_some_and(|at| at >= written) && marker_time(unit, other) == *at {
+            let _ = std::fs::remove_file(other.marker(unit));
         }
     }
+}
+
+/// When each of [`Emptied::ALL`] was last recorded for a unit.
+type Markers = [Option<SystemTime>; Emptied::ALL.len()];
+
+fn markers(unit: &Path) -> Markers {
+    Emptied::ALL.map(|why| marker_time(unit, why))
+}
+
+fn marker_time(unit: &Path, why: Emptied) -> Option<SystemTime> {
+    std::fs::metadata(why.marker(unit))
+        .and_then(|metadata| metadata.modified())
+        .ok()
 }
 
 fn marker_is_stale(modified: SystemTime) -> bool {
@@ -1299,7 +1324,8 @@ const NO_EARLIER_STATE: &str = "no-earlier-state";
 /// rustc ran there, for state from an mbx version that wrote no markers: its
 /// mtime moves whenever rustc starts or drops a session, so a marker holds only
 /// if that is not later. A marker too old to name its reason still means that
-/// no later run failed. The unit's own directory says nothing: mbx creates it before a lookup that can still hit.
+/// no later run failed. The unit's own directory says nothing: mbx creates it
+/// before a lookup that can still hit.
 pub(crate) fn empty_reason(unit: &Path) -> &'static str {
     let modified = |path: &Path| {
         std::fs::metadata(path)
@@ -1308,7 +1334,7 @@ pub(crate) fn empty_reason(unit: &Path) -> &'static str {
     };
     let emptied = Emptied::ALL
         .into_iter()
-        .filter_map(|why| Some((modified(&why.marker(unit))?, why)))
+        .filter_map(|why| Some((marker_time(unit, why)?, why)))
         .max_by_key(|(at, _)| *at);
     let last_run = std::fs::read_dir(unit)
         .into_iter()
@@ -1512,6 +1538,7 @@ pub(crate) fn remove_finished_sessions(unit: &Path) -> Result<()> {
         }
     };
     let mut inodes = Inodes::default();
+    let before = markers(unit);
     for krate in list(unit)? {
         // The directories of crates are the only ones here.
         if krate.file_type().is_ok_and(|kind| !kind.is_dir()) {
@@ -1538,7 +1565,7 @@ pub(crate) fn remove_finished_sessions(unit: &Path) -> Result<()> {
                 eyre::bail!("{} could not be removed", session.directory.display());
             }
             // Now, not after the loop: a later session may fail to go.
-            mark_emptied(unit, Emptied::Discarded);
+            mark_emptied_since(unit, Emptied::Discarded, &before);
         }
     }
     Ok(())
@@ -4058,6 +4085,26 @@ mod tests {
             assert!(!older.exists());
             assert!(!unit.exists());
             assert_eq!(empty_reason(&unit), "collected-disk");
+        }
+    }
+
+    #[test]
+    fn a_compile_that_started_during_a_removal_is_the_later_news() {
+        for removal in [Emptied::Size, Emptied::Disk, Emptied::Discarded] {
+            let checkout = tempfile::tempdir().unwrap();
+            let unit = checkout.path().join("unit");
+            // One from long ago is not mistaken for the new one.
+            mark_started_empty(&unit);
+            set_mtime(&Emptied::Unfinished.marker(&unit), now_secs() - 600);
+            let before = markers(&unit);
+            // The sessions go here. A compile finds none and starts before the
+            // removal is recorded.
+            mark_started_empty(&unit);
+            mark_emptied_since(&unit, removal, &before);
+            assert_eq!(empty_reason(&unit), "no-finished-session");
+            // With no compile in between, the removal is.
+            mark_emptied_since(&unit, removal, &markers(&unit));
+            assert_eq!(empty_reason(&unit), removal.reason());
         }
     }
 
