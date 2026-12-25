@@ -121,6 +121,9 @@ fn file_probes() -> FileProbes {
 /// `driver_link` holds the options rustc passes for a link it selects no
 /// linker for, so the one the driver runs by default does it. It is resolved
 /// and pinned the same way, by asking the driver what it would run.
+/// Without it or `fuse_ld`, a Linux link runs the LLD in the toolchain, which
+/// the compiler's identity covers; the `ld` named here is then only part of a
+/// key that predates that.
 ///
 /// `prefixes` are the `-B<dir>` directories the driver searches before its
 /// own. Everything they hold joins the identity; see [`DriverPrefix`].
@@ -446,6 +449,144 @@ fn is_linker_program(path: &Path) -> bool {
         .and_then(|mut file| file.read_exact(&mut magic))
         .is_ok()
         && &magic == b"\x7fELF"
+}
+
+/// Variables from which nixpkgs' `cc` and `ld` wrappers take linker options,
+/// or that decide which they take. Each also has forms with a suffix.
+const NIX_LINK_VARIABLES: &[&str] = &[
+    "NIX_BINTOOLS_WRAPPER_",
+    "NIX_BUILD_ID_STYLE",
+    "NIX_CC_WRAPPER_",
+    "NIX_CFLAGS_LINK",
+    "NIX_CXXSTDLIB_LINK",
+    "NIX_DONT_SET_RPATH",
+    "NIX_DYNAMIC_LINKER",
+    "NIX_HARDENING_ENABLE",
+    "NIX_IGNORE_LD_THROUGH_GCC",
+    "NIX_LDFLAGS",
+    "NIX_LINK_TYPE",
+    "NIX_SET_BUILD_ID",
+    "NIX_STORE",
+];
+
+/// What nixpkgs' `ld` wrapper adds to a link: the linker it runs, and the
+/// options it takes from the environment, which a dry run does not show.
+///
+/// The wrapper is a script, which in general says nothing about the linker it
+/// runs. This one runs the `ld` of the package its own names, by its path in
+/// the `store`, and store entries never change. Any other script is refused,
+/// and so is a wrapper with a hook, which can run anything.
+fn nix_wrapper_link(
+    script: &Path,
+    store: &Path,
+    environment: impl Iterator<Item = (OsString, OsString)>,
+) -> Result<(PathBuf, BTreeMap<String, String>)> {
+    let in_store = |path: &Path| {
+        path.canonicalize()
+            .ok()
+            .filter(|path| path.starts_with(store) && path != store)
+    };
+    let wrapped = || {
+        let script = in_store(script)?;
+        let support = script.parent()?.parent()?.join("nix-support");
+        let hooked = [
+            "add-local-ldflags-before.sh",
+            "ld-wrapper-hook",
+            "post-link-hook",
+        ]
+        .iter()
+        .any(|hook| support.join(hook).exists());
+        let package = std::fs::read_to_string(support.join("orig-bintools")).ok()?;
+        let program = Path::new(package.trim())
+            .join("bin")
+            .join(script.file_name()?);
+        let named = std::fs::read_to_string(&script)
+            .ok()?
+            .contains(program.to_str()?);
+        in_store(&program).filter(|program| named && !hooked && is_linker_program(program))
+    };
+    let Some(program) = wrapped() else {
+        bail!(
+            "the linker driver runs `{}`, which is not a compiled program",
+            script.display()
+        );
+    };
+    let mut options = BTreeMap::new();
+    for (name, value) in environment {
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        // It drops paths by where the build's temporary directories are.
+        if name == "NIX_ENFORCE_PURITY" && value == "1" {
+            bail!("`NIX_ENFORCE_PURITY` makes the linker depend on the build directory");
+        }
+        if !NIX_LINK_VARIABLES
+            .iter()
+            .any(|variable| name.starts_with(variable))
+        {
+            continue;
+        }
+        // The wrapper of `cc` adds these options once it has a file to link,
+        // which a dry run has not. They can select another linker.
+        let hidden = ["NIX_CFLAGS_LINK", "NIX_CXXSTDLIB_LINK"]
+            .iter()
+            .any(|variable| name.starts_with(variable));
+        let value = value.to_str().filter(|value| {
+            if hidden {
+                value.trim().is_empty()
+            } else {
+                !name.starts_with("NIX_LDFLAGS") || reads_only_the_store(value, store)
+            }
+        });
+        let Some(value) = value else {
+            bail!("`{name}` has an option that mbx cannot describe");
+        };
+        options.insert(name.to_owned(), value.to_owned());
+    }
+    Ok((program, options))
+}
+
+/// Whether the linker options in `value` read nothing outside the `store`.
+///
+/// Only options known to read nothing, and directories, are accepted. Any other
+/// word can name a file, or a library that is looked up elsewhere.
+fn reads_only_the_store(value: &str, store: &Path) -> bool {
+    // The wrapper leaves the value unquoted, so its shell expands patterns.
+    if value.contains(['*', '?', '[']) {
+        return false;
+    }
+    let in_store = |path: &Path| {
+        path.is_absolute()
+            && path
+                .canonicalize()
+                .is_ok_and(|path| path.starts_with(store))
+    };
+    let mut words = value.split_ascii_whitespace();
+    while let Some(word) = words.next() {
+        let described = if VALUED_LINK_OPTIONS.contains(&word) {
+            words.next().is_some()
+        } else if word == "-rpath" {
+            // The linker looks there for what a shared library needs. A shell
+            // names the directory it would install to, which need not exist.
+            words.next().is_some_and(|paths| {
+                paths.split(':').map(Path::new).all(|path| {
+                    in_store(path) || (path.is_absolute() && path.symlink_metadata().is_err())
+                })
+            })
+        } else if let Some(directory) = word.strip_prefix("-L") {
+            in_store(Path::new(directory))
+        } else {
+            PLAIN_LINK_OPTIONS.contains(&word)
+                || (!word.contains('/')
+                    && PLAIN_LINK_PREFIXES
+                        .iter()
+                        .any(|option| word.starts_with(option)))
+        };
+        if !described {
+            return false;
+        }
+    }
+    true
 }
 
 /// The linker the driver finds in a `-B` directory, where the first one that
@@ -1460,19 +1601,23 @@ fn resolve_driver_link(
     } else {
         locate_printed(program, search)?
     };
-    // A script does not say which linker it runs.
-    if !is_linker_program(&linker.path) {
-        bail!(
-            "the linker driver runs `{}`, which is not a compiled program",
-            linker.path.display()
-        );
-    }
-    let files = link_files(
+    let wrapper = (!is_linker_program(&linker.path))
+        .then(|| nix_wrapper_link(&linker.path, Path::new(NIX_STORE), std::env::vars_os()))
+        .transpose()?;
+    let mut files = link_files(
         &linker.path,
         &command,
         &known_library_directories(prefixes, search),
     )?;
-    let content = link_digest(&command, &files)?;
+    let mut content = link_digest(&command, &files)?;
+    if let Some((program, options)) = wrapper {
+        content = CacheDigest::blake3(&canonical_json(&(
+            content,
+            link_digest(&[], std::slice::from_ref(&program))?,
+            options,
+        ))?);
+        files.push(program);
+    }
     let configuration = report.lines().filter_map(|line| {
         line.strip_prefix("Configuration file: ")
             .or_else(|| line.strip_prefix("Reading specs from "))
@@ -1536,6 +1681,7 @@ const PLAIN_LINK_PREFIXES: &[&str] = &[
     "-O",
     "-dynamic-linker=",
     "-fuse-ld=",
+    "-hash-style=",
     "-maarch64",
     "-melf",
 ];

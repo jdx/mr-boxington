@@ -3990,8 +3990,10 @@ impl CacheAgent {
         // probe reports: the toolchain rustup resolves, the SDK a linker
         // driver builds against, a `-fuse-ld` linker selection, the `-B`
         // directories it searches first, the search path it finds its linker
-        // on, and the working directory when that search path reaches into it.
-        // Anything else would let one key stand for two different compilers.
+        // on, the working directory when that search path reaches into it, and
+        // the mark of a question about how rustc links rather than its
+        // version. Anything else would let one key stand for two different
+        // compilers.
         if !environment.keys().all(|name| {
             matches!(
                 name.as_str(),
@@ -4000,6 +4002,7 @@ impl CacheAgent {
                     | "LIBRARY_PATH"
                     | "MBX_DRIVER_PREFIXES"
                     | "MBX_FUSE_LD"
+                    | "MBX_RUSTC_HOST_LINK"
                     | "MBX_WORKING_DIRECTORY"
                     | "PATH"
                     | "RUSTUP_HOME"

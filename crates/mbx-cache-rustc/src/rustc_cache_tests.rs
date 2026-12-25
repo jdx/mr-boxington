@@ -4710,6 +4710,25 @@ fn linker_features_without_lld_is_keyed_for_libraries_and_native_linux_links() {
             );
         }
 
+        // Hosts that link libc statically by default, as musl ones do, and
+        // that may not support a static program that is position-independent.
+        for (flags, static_pie, mode) in [
+            (&["--test"][..], true, &["-static-pie"][..]),
+            (&["--test"], false, &["-static", "-no-pie"]),
+            (&["--test", "-Ctarget-feature=-crt-static"], true, &["-pie"]),
+            (&["--crate-type=proc-macro"], true, &["-shared"]),
+        ] {
+            let mut arguments = vec!["--emit=dep-info,link"];
+            arguments.extend_from_slice(flags);
+            let parsed = parse(&arguments, native_links()).unwrap();
+            let expected = [mode, &["-nodefaultlibs"]].concat();
+            assert_eq!(
+                parsed.native_link_mode(true, static_pie),
+                expected,
+                "{flags:?}"
+            );
+        }
+
         // The driver's own linker looks for an LTO plugin by itself.
         let plugin_lto = |flags: &[&str]| {
             let mut arguments = vec!["--emit=dep-info,link", without_lld];
@@ -4725,6 +4744,21 @@ fn linker_features_without_lld_is_keyed_for_libraries_and_native_linux_links() {
             plugin_lto(&["--test", on, "-Clink-arg=-fuse-ld=lld"]).unwrap();
             plugin_lto(&["--test", on, "-Clinker-plugin-lto=no"]).unwrap();
             plugin_lto(&["--crate-type=lib", on]).unwrap();
+        }
+
+        // Without the option, the caller refuses it where rustc selects no LLD.
+        for (flags, plugin) in [
+            (&["--test"][..], false),
+            (&["--test", "-Clinker-plugin-lto"], true),
+            (
+                &["--test", "-Clinker-plugin-lto", "-Clinker-plugin-lto=no"],
+                false,
+            ),
+        ] {
+            let mut arguments = vec!["--emit=dep-info,link"];
+            arguments.extend_from_slice(flags);
+            let parsed = parse(&arguments, native_links()).unwrap();
+            assert_eq!(parsed.uses_linker_plugin_lto(), plugin, "{flags:?}");
         }
 
         // rustc selects the linker without the option, and `-fuse-ld` with it.

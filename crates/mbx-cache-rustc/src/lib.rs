@@ -665,6 +665,41 @@ impl RustcInvocation {
     /// [`LinkerIdentity`]. A driver can be configured differently for a shared
     /// library and a program, so it has to be asked about the same one.
     pub fn driver_link_mode(&self) -> Option<Vec<&'static str>> {
+        let without_lld = self.arguments.iter().any(|argument| {
+            matches!(argument, Argument::Plain(value) if value.starts_with("--codegen=linker-features="))
+        });
+        // The one target that accepts the option links libc dynamically and
+        // supports static position-independent executables.
+        (self.links_natively() && self.fuse_ld().is_none() && without_lld).then(|| {
+            let mut mode = Vec::new();
+            if cfg!(target_arch = "x86_64") {
+                mode.push("-m64");
+            }
+            mode.extend(self.native_link_mode(false, true));
+            mode
+        })
+    }
+
+    /// Whether the linker is asked to do LTO, with a plugin that a driver's own
+    /// linker looks for by itself.
+    pub fn uses_linker_plugin_lto(&self) -> bool {
+        self.arguments
+            .iter()
+            .rev()
+            .find_map(|argument| match argument {
+                Argument::Plain(value) => value
+                    .strip_prefix("--codegen=linker-plugin-lto")
+                    .filter(|value| value.is_empty() || value.starts_with('=')),
+                _ => None,
+            })
+            .is_some_and(|value| !matches!(value, "=n" | "=no" | "=off" | "=false"))
+    }
+
+    /// The options with which rustc asks the driver for this kind of native
+    /// link, on a host that links libc statically by default if `static_libc`
+    /// and can make a static program position-independent if `static_pie`. The
+    /// options that select the machine depend on the host, and are not included.
+    pub fn native_link_mode(&self, static_libc: bool, static_pie: bool) -> Vec<&'static str> {
         let codegen = |name: &'static str| {
             self.arguments.iter().filter_map(move |argument| {
                 let Argument::Plain(value) = argument else {
@@ -676,12 +711,6 @@ impl RustcInvocation {
                 (option == name).then_some(value)
             })
         };
-        if !self.links_natively()
-            || self.fuse_ld().is_some()
-            || codegen("linker-features").next().is_none()
-        {
-            return None;
-        }
         let shared = matches!(
             self.link_output,
             LinkOutput::NativeProcMacro | LinkOutput::NativeSharedLibrary
@@ -692,25 +721,21 @@ impl RustcInvocation {
         let static_libc = codegen("target-feature")
             .flat_map(|features| features.split(','))
             .rfind(|feature| feature.ends_with("crt-static"))
-            == Some("+crt-static");
-        let mut mode = Vec::new();
-        if cfg!(target_arch = "x86_64") {
-            mode.push("-m64");
-        }
-        mode.extend(match (shared, static_libc, position_independent) {
-            (true, _, _) => &["-shared"][..],
-            (false, true, true) => &["-static-pie"],
-            (false, true, false) => &["-static", "-no-pie"],
-            (false, false, true) => &["-pie"],
-            (false, false, false) => &["-no-pie"],
-        });
+            .map_or(static_libc, |feature| feature == "+crt-static");
+        let mut mode = match (shared, static_libc, position_independent) {
+            (true, _, _) => vec!["-shared"],
+            (false, true, true) if static_pie => vec!["-static-pie"],
+            (false, true, _) => vec!["-static", "-no-pie"],
+            (false, false, true) => vec!["-pie"],
+            (false, false, false) => vec!["-no-pie"],
+        };
         let default_libraries = codegen("default-linker-libraries")
             .next_back()
             .is_some_and(|value| matches!(value, "y" | "yes" | "on" | "true"));
         if !default_libraries {
             mode.push("-nodefaultlibs");
         }
-        Some(mode)
+        mode
     }
 
     /// Directories passed to a native link with `-C link-arg=-B<dir>`, in the

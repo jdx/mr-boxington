@@ -945,6 +945,8 @@ fn a_link_command_is_described_whole_or_refused() {
     let plain = digest(&[]).unwrap();
     assert_eq!(digest(&[]).unwrap(), plain);
     assert_ne!(digest(&["-z", "now"]).unwrap(), plain);
+    // GCC's spelling on riscv64, where every default link carries it.
+    digest(&["-hash-style=gnu"]).unwrap();
     std::fs::write(&linker, "two").unwrap();
     assert_ne!(digest(&[]).unwrap(), plain, "a linker replaced in place");
     let with_object = digest(&[object]).unwrap();
@@ -999,21 +1001,138 @@ fn a_link_command_is_described_whole_or_refused() {
     }
 }
 
+/// Write an executable script from a child process. A test that forks while
+/// this one holds the file open for writing would keep it open, and running
+/// the script would then fail with "Text file busy".
+#[cfg(target_os = "linux")]
+fn write_script(path: PathBuf, body: &str) -> PathBuf {
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"printf '#!/bin/sh\n%s\n' "$2" >"$1" && chmod 755 "$1""#,
+            "sh",
+        ])
+        .arg(&path)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    path
+}
+
+/// The one script accepted as a linker is nixpkgs' wrapper, by the linker it
+/// runs and the options it takes from the environment.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_nix_linker_wrapper_is_described_by_what_it_runs() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().canonicalize().unwrap().join("store");
+    let program = store.join("binutils/bin/ld");
+    let support = store.join("wrapper/nix-support");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(store.join("wrapper/bin")).unwrap();
+    std::fs::create_dir_all(&support).unwrap();
+    write_program(&program, b"\x7fELF one");
+    let package = store.join("binutils");
+    std::fs::write(support.join("orig-bintools"), package.to_str().unwrap()).unwrap();
+    let run = format!("{} \"$@\"", program.display());
+    let wrapper = write_script(store.join("wrapper/bin/ld"), &run);
+    let link = |script: &Path, environment: &[(&str, &str)]| {
+        let environment = environment
+            .iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        nix_wrapper_link(script, &store, environment)
+    };
+
+    let plain = link(&wrapper, &[]).unwrap();
+    assert_eq!(plain, (program.clone(), BTreeMap::new()));
+    // A profile reaches the wrapper through a symlink.
+    let profile = directory.path().join("ld");
+    std::os::unix::fs::symlink(&wrapper, &profile).unwrap();
+    assert_eq!(link(&profile, &[]).unwrap(), plain);
+    assert_eq!(
+        link(&wrapper, &[("NIX_BUILD_TOP", "/tmp/a")]).unwrap(),
+        plain
+    );
+    let library = store.join("openssl/lib");
+    std::fs::create_dir_all(&library).unwrap();
+    let outside = directory.path().canonicalize().unwrap().join("lib");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, store.join("escape")).unwrap();
+    let (store_path, library) = (store.display(), library.display());
+    let outside = outside.display();
+    for option in [
+        (
+            "NIX_LDFLAGS",
+            format!("-rpath {outside}/absent  -L{library}"),
+        ),
+        ("NIX_LDFLAGS", format!("-rpath {library}:{outside}/absent")),
+        ("NIX_LDFLAGS_x86_64_unknown_linux_gnu", "-z now -O1".into()),
+        ("NIX_HARDENING_ENABLE", "relro bindnow".into()),
+        ("NIX_DYNAMIC_LINKER", "/lib/ld.so".into()),
+    ] {
+        let option = (option.0, option.1.as_str());
+        assert_ne!(link(&wrapper, &[option]).unwrap(), plain, "{option:?}");
+    }
+    for refused in [
+        format!("-L{outside}"),
+        format!("-L{store_path}/../lib"),
+        format!("-L{store_path}/escape"),
+        format!("-L{library},-L{outside}"),
+        format!("-Wl,-L{library},-L{outside}"),
+        format!("-L{store_path}/*/lib"),
+        format!("-L {library}"),
+        "-Llib".into(),
+        format!("-rpath {library}:{outside}"),
+        "-rpath lib".into(),
+        "-rpath".into(),
+        format!("-rpath-link={library}:{outside}"),
+        "-lextra".into(),
+        "@options".into(),
+        format!("@{library}/options"),
+        "--version-script=link.ld".into(),
+        "--version-script link.ld".into(),
+        "--script=link.ld".into(),
+        "-T link.ld".into(),
+        format!("--sysroot={outside}"),
+        "extra.o".into(),
+    ] {
+        for name in ["NIX_LDFLAGS", "NIX_LDFLAGS_BEFORE"] {
+            assert!(link(&wrapper, &[(name, &refused)]).is_err(), "{refused}");
+        }
+    }
+    link(&wrapper, &[("NIX_CFLAGS_LINK", " ")]).unwrap();
+    for refused in [
+        ("NIX_CFLAGS_LINK", "-fuse-ld=mold"),
+        ("NIX_CFLAGS_LINK_FOR_TARGET", "-Wl,-z,now"),
+        ("NIX_CXXSTDLIB_LINK", "-stdlib=libc++"),
+        ("NIX_ENFORCE_PURITY", "1"),
+    ] {
+        assert!(link(&wrapper, &[refused]).is_err(), "{refused:?}");
+    }
+
+    // Scripts that do not run the linker their package names, or that are not
+    // in the store, or that run a hook.
+    write_script(wrapper.clone(), "exec ld.bfd \"$@\"");
+    assert!(link(&wrapper, &[]).is_err(), "a linker found on PATH");
+    let loose = write_script(store.join("ld"), &run);
+    assert!(link(&loose, &[]).is_err(), "no wrapper package");
+    let copy = write_script(directory.path().join("copy"), &run);
+    assert!(link(&copy, &[]).is_err(), "outside the store");
+    write_script(wrapper.clone(), &run);
+    link(&wrapper, &[]).unwrap();
+    std::fs::write(support.join("post-link-hook"), "").unwrap();
+    assert!(link(&wrapper, &[]).is_err(), "a hook");
+}
+
 /// The identity follows the link the driver would run: its linker, by path
 /// and content, and its options, even where `-print-prog-name=ld` and the
 /// version line stay the same.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_drivers_own_link_is_resolved_from_a_dry_run() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let directory = tempfile::tempdir().unwrap();
-    let script = |name: &str, body: &str| {
-        let path = directory.path().join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    };
+    let script = |name: &str, body: &str| write_script(directory.path().join(name), body);
     let ld = directory.path().join("ld");
     let selected = directory.path().join("ld.bfd");
     let wrapped = script("ld.wrapped", "exec ld.bfd \"$@\"");
@@ -1102,6 +1221,77 @@ fn the_drivers_own_link_is_resolved_from_a_dry_run() {
             assert_ne!(prefixed.content, program.content);
         }
     }
+}
+
+/// Selecting another linker changes the identity where rustc leaves the choice
+/// to the driver, even when only a Clang configuration file changed and both
+/// linkers report the same version.
+#[cfg(target_os = "linux")]
+#[test]
+fn switching_the_drivers_linker_changes_the_identity() {
+    // Places the startup objects and libc for the driver below.
+    let Ok(cc) = which::which("cc") else {
+        return;
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let script = |name: &str, body: &str| {
+        let path = directory.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_script(path, body)
+    };
+    // Two copies of the host's linker. A child process makes them, for the
+    // reason `write_script` gives.
+    let Some(ld) = which::which("ld").ok().filter(|ld| is_linker_program(ld)) else {
+        return;
+    };
+    let copy = |name: &str| {
+        let path = directory.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let status = Command::new("cp").arg("-L").arg(&ld).arg(&path).status();
+        assert!(status.unwrap().success());
+        path
+    };
+    let first = copy("a/ld");
+    let second = copy("b/ld");
+    let configuration = directory.path().join("clang.cfg");
+    let driver = script(
+        "clang",
+        &format!(
+            "case $1 in\n\
+             -###) echo \" \\\"$(cat '{}')\\\" \\\"-lc\\\"\" >&2;;\n\
+             -print-prog-name=ld) echo '{}';;\n\
+             *) exec '{}' \"$@\";;\nesac",
+            configuration.display(),
+            first.display(),
+            cc.display()
+        ),
+    );
+    let identity = |linker: &Path| {
+        std::fs::write(&configuration, linker.to_str().unwrap()).unwrap();
+        let located = resolve_driver_link(&driver, &[], &[], None).unwrap().linker;
+        assert_eq!(located.path, linker);
+        probe(&driver, Some(&located), &[], None).unwrap().0
+    };
+
+    let before = identity(&first);
+    let after = identity(&second);
+    assert_ne!(before, after);
+    assert_eq!(before, identity(&first));
+
+    // Only the linker tells the two apart. Asking for `ld` by name, which is
+    // enough when rustc selects its own LLD, does not.
+    assert_eq!(
+        LinkerIdentity {
+            linker_version: before.linker_version.clone(),
+            ..after
+        },
+        before
+    );
+    let by_name = |linker: &Path| {
+        std::fs::write(&configuration, linker.to_str().unwrap()).unwrap();
+        probe(&driver, None, &[], None).unwrap().0
+    };
+    assert_eq!(by_name(&first), by_name(&second));
 }
 
 #[test]
