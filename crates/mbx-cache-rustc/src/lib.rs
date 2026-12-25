@@ -81,6 +81,9 @@ impl BypassReason {
             Self::Incremental => Some(
                 "Set `MBX_INCREMENTAL=0`; mbx will then disable Cargo incremental state and cache the compilation.",
             ),
+            Self::UnportableNativeLink(detail) if detail.contains("the `-B` directory") => Some(
+                "Point `-B` at a directory holding only linker executables, such as `ld` and the linker it links to.",
+            ),
             Self::UnportableNativeLink(detail) if detail.contains("linker") => Some(
                 "Make the native linker resolvable on `PATH`, or configure a linker mbx can identify for this target.",
             ),

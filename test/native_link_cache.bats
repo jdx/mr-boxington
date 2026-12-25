@@ -321,7 +321,7 @@ without_carried_state() {
   # not say so.
   : >"$linkers/libextra.a"
   build_with_linkers library
-  run grep "libextra.a" "$bypasses"
+  run grep "libextra.a.*holding only linker executables" "$bypasses"
   assert_success
 }
 
