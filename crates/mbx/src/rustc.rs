@@ -1600,6 +1600,7 @@ fn compile_cached(
                         if old_dwarf {
                             bail!("pre-existing split DWARF objects in unit output directory");
                         }
+                        verify_driver_link(&compilation)?;
                         let (action, packed) =
                             publish_result(&candidates, &outputs, &output, mappings, state, kind)?;
                         packed_state = packed;
@@ -4724,6 +4725,19 @@ fn linker_for(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<Link
         ))
         .into()),
     }
+}
+
+/// Refuse to store a link whose driver would now run another one.
+///
+/// The driver was asked before rustc ran it, and a configuration file edited
+/// in between leaves an output that the key does not describe.
+fn verify_driver_link(compilation: &Compilation<'_>) -> Result<()> {
+    if compilation.invocation.uses_driver_linker()
+        && linker_for(compilation.invocation, compilation.rustc)? != compilation.linker
+    {
+        bail!("the linker driver's default link changed while rustc ran");
+    }
+    Ok(())
 }
 
 fn record_prediction(
