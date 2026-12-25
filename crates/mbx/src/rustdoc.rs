@@ -1082,6 +1082,17 @@ fn collect_archive_files(
     Ok(())
 }
 
+fn validate_archive_path(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        bail!("cached rustdoc path is unsafe");
+    }
+    Ok(())
+}
+
 fn install_archive(archive: &Path, invocation: &Invocation) -> Result<InstalledDocs> {
     let mut input = File::open(archive)?;
     let mut magic = vec![0; ARCHIVE_MAGIC.len()];
@@ -1104,19 +1115,18 @@ fn install_archive(archive: &Path, invocation: &Invocation) -> Result<InstalledD
         input.read_exact(&mut name)?;
         let name = String::from_utf8(name)?;
         let relative = Path::new(&name);
-        if relative
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
-        {
-            bail!("cached rustdoc path is unsafe");
-        }
-        let destination = if let Ok(path) = relative.strip_prefix("doc") {
-            invocation.output.join(path)
+        validate_archive_path(relative)?;
+        let (root, path) = if let Ok(path) = relative.strip_prefix("doc") {
+            (&invocation.output, path)
         } else if let Ok(path) = relative.strip_prefix("parts") {
-            parts.join(path)
+            (&parts, path)
         } else {
             bail!("cached rustdoc path has an unknown root");
         };
+        // Check again what is about to be joined: on Windows, `C:` is an
+        // ordinary component inside `doc/C:/file` and a drive in `C:/file`.
+        validate_archive_path(path)?;
+        let destination = root.join(path);
         let size = read_u64(&mut input)?;
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;
@@ -1542,6 +1552,49 @@ mod tests {
             std::fs::read(invocation.parts_root().unwrap().join("widget/lib.json")).unwrap(),
             b"parts"
         );
+    }
+
+    #[test]
+    fn an_archive_cannot_name_a_file_outside_its_roots() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("target/doc");
+        let invocation = Invocation {
+            crate_name: "widget".into(),
+            output,
+            manifest: directory.path().into(),
+            arguments: Vec::new(),
+        };
+        let mut names = vec![
+            "/escaped".to_owned(),
+            "doc/../../escaped".to_owned(),
+            "parts/../../../../escaped".to_owned(),
+            "doc".to_owned(),
+            "other/file".to_owned(),
+        ];
+        if cfg!(windows) {
+            // `C:/...` once the root is removed.
+            let outside = directory.path().join("escaped");
+            names.push(format!("doc/{}", outside.display()));
+            names.push(format!("parts/{}", outside.display()));
+            names.push("doc/C:escaped".to_owned());
+        }
+        for name in names {
+            let mut bytes = ARCHIVE_MAGIC.to_vec();
+            bytes.extend(1_u64.to_le_bytes());
+            bytes.extend((name.len() as u32).to_le_bytes());
+            bytes.extend(name.as_bytes());
+            bytes.extend(1_u64.to_le_bytes());
+            bytes.push(b'x');
+            let archive = directory.path().join("archive");
+            std::fs::write(&archive, bytes).unwrap();
+
+            let error = install_archive(&archive, &invocation).err().unwrap();
+            assert!(
+                error.to_string().contains("cached rustdoc path"),
+                "{name}: {error}"
+            );
+            assert!(!directory.path().join("escaped").exists(), "{name}");
+        }
     }
 
     #[test]
