@@ -118,7 +118,8 @@ pub(super) fn run(
     let build_server = collect_build_server_first(config, retention, dry_run);
     let mut low_disk = None;
     let store_reserve = occupied_store_budget(config, retention, max_bytes);
-    let incremental_limit = incremental_limit(config, retention, store_reserve, &mut low_disk);
+    let (incremental_limit, incremental_budget) =
+        incremental_limit(config, retention, store_reserve, &mut low_disk);
     // The collector below remains the authority for store errors. Estimating
     // a combined budget must not prevent independent target collection when
     // the action store is damaged.
@@ -136,7 +137,7 @@ pub(super) fn run(
         retention.incremental_max_age,
         dry_run,
         // A short disk takes the last hour's units too.
-        low_disk.is_none(),
+        incremental_disk(low_disk.is_some(), incremental_budget, &generated),
         // The budget compilers check their state against.
         retention.incremental_max_bytes,
     ) {
@@ -1467,7 +1468,8 @@ pub(super) fn prune_targets(
     // slowest, so callers keep this inside the store sweep's throttle.
     let mut low_disk = None;
     let store_reserve = occupied_store_budget(config, retention, store_reserve);
-    let incremental_limit = incremental_limit(config, retention, store_reserve, &mut low_disk);
+    let (incremental_limit, incremental_budget) =
+        incremental_limit(config, retention, store_reserve, &mut low_disk);
     let mut accounting_complete = true;
     let generated = collect_generated_first(
         config,
@@ -1482,7 +1484,7 @@ pub(super) fn prune_targets(
         retention.incremental_max_age,
         false,
         // A short disk takes the last hour's units too.
-        low_disk.is_none(),
+        incremental_disk(low_disk.is_some(), incremental_budget, &generated),
         // The budget compilers check their state against.
         retention.incremental_max_bytes,
     );
@@ -1716,7 +1718,10 @@ fn collect_low_disk_incremental(
         Some(limit),
         retention.incremental_max_age,
         false,
-        false,
+        // The sweep before this one applied what other settings narrow it to.
+        crate::incremental::Disk::Short {
+            size_limit: retention.incremental_max_bytes,
+        },
         retention.incremental_max_bytes,
     ) {
         Ok(outcome) => outcome,
@@ -2302,15 +2307,17 @@ pub(super) fn build_server_limit(config: &Config, retention: &RetentionSettings)
 ///
 /// Per-checkout state goes first because it is private: a checkout that loses
 /// it recompiles its own crates, while every checkout reads the shared store.
+///
+/// Also returns the budget before that, for the reason a removal records.
 fn incremental_limit(
     config: &Config,
     retention: &RetentionSettings,
     store_reserve: u64,
     low: &mut Option<LowDisk>,
-) -> Option<u64> {
+) -> (Option<u64>, Option<u64>) {
     let budget = incremental_budget(retention, store_reserve);
     let Some(disk) = low_disk(retention, &config.cache_dir) else {
-        return budget;
+        return (budget, budget);
     };
     // Measured only on a short disk: a walk ordinary sweeps do not pay for.
     let usage = crate::incremental::stats(&config.cache_dir.join("incremental"))
@@ -2321,7 +2328,24 @@ fn incremental_limit(
         );
     let limit = relieve(budget, usage, disk.shortfall());
     low.get_or_insert(disk);
-    limit
+    (limit, budget)
+}
+
+/// What collection of learned incremental state is told about the disk:
+/// `budget` less the generated sources that share it is where the size
+/// settings alone would stop.
+fn incremental_disk(
+    short: bool,
+    budget: Option<u64>,
+    generated: &crate::out_dir::PruneOutcome,
+) -> crate::incremental::Disk {
+    if short {
+        crate::incremental::Disk::Short {
+            size_limit: budget.map(|budget| budget.saturating_sub(generated.remaining_bytes)),
+        }
+    } else {
+        crate::incremental::Disk::Ample
+    }
 }
 
 /// The managed-target budget, lowered while the target disk is short of
