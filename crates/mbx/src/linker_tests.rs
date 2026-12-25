@@ -744,6 +744,58 @@ fn a_dry_run_shows_the_link_command() {
     }
 }
 
+/// An object a configuration file adds is keyed by content. Anything that can
+/// lead the linker to files the key does not hold refuses the link.
+#[cfg(unix)]
+#[test]
+fn a_link_command_is_described_whole_or_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("extra.o");
+    let script = directory.path().join("link.ld");
+    std::fs::write(&object, b"\x7fELF one").unwrap();
+    std::fs::write(&script, "SECTIONS {}").unwrap();
+    let (object, script) = (object.to_str().unwrap(), script.to_str().unwrap());
+    let digest = |added: &[&str]| {
+        let mut command = vec![
+            "/bin/ld",
+            "-z",
+            "relro",
+            "-m",
+            "elf_x86_64",
+            "-L/lib",
+            "-lc",
+        ];
+        command.extend_from_slice(added);
+        link_command_digest(&command.into_iter().map(str::to_owned).collect::<Vec<_>>())
+    };
+
+    let plain = digest(&[]).unwrap();
+    assert_eq!(digest(&[]).unwrap(), plain);
+    assert_ne!(digest(&["-z", "now"]).unwrap(), plain);
+    // What GCC 16 and Alpine's drivers add by themselves.
+    digest(&["-lgcc_s_asneeded", "-latomic_asneeded", "-lssp_nonshared"]).unwrap();
+    let with_object = digest(&[object]).unwrap();
+    std::fs::write(object, b"\x7fELF two").unwrap();
+    assert_ne!(digest(&[object]).unwrap(), with_object);
+
+    let version_script = format!("--version-script={script}");
+    let response = format!("@{script}");
+    for refused in [
+        &["-T", script][..],
+        &["-Tlink.ld"],
+        &[script],
+        &[&version_script],
+        &["--dynamic-list", script],
+        &[&response],
+        &["extra.o"],
+        &["-lextra"],
+        &["-rpath", "/opt/lib"],
+        &["/nonexistent/extra.o"],
+    ] {
+        assert!(digest(refused).is_err(), "{refused:?}");
+    }
+}
+
 /// The identity follows the link the driver would run: its linker, by path
 /// and content, and its options, even where `-print-prog-name=ld` and the
 /// version line stay the same.
