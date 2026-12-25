@@ -1138,6 +1138,9 @@ fn the_drivers_own_link_is_resolved_from_a_dry_run() {
     let wrapped = script("ld.wrapped", "exec ld.bfd \"$@\"");
     write_program(&ld, b"\x7fELF");
     write_program(&selected, b"\x7fELF");
+    let collect2 = directory.path().join("collect2");
+    write_program(&collect2, b"\x7fELF one");
+    let through_collect2 = |options: &str| format!("{} {options}", collect2.display());
     // Answers a dry run with `command`, and names `ld.*` as asked or `ld`.
     let driver = |command: &str| {
         script(
@@ -1157,7 +1160,16 @@ fn the_drivers_own_link_is_resolved_from_a_dry_run() {
     let hardened = resolve(&format!("\"{}\" \"-z\" \"norelro\"", selected.display())).unwrap();
     assert_ne!(clang.content, hardened.content, "options are part of it");
 
-    assert_eq!(resolve("/x/collect2 -lc").unwrap().linker.path, ld);
+    let gcc = resolve(&through_collect2("-lc")).unwrap();
+    assert_eq!(gcc.linker.path, ld);
+    write_program(&collect2, b"\x7fELF two");
+    let replaced = resolve(&through_collect2("-lc")).unwrap();
+    assert_ne!(replaced.content, gcc.content, "collect2 runs the linker");
+    assert_ne!(replaced.state, gcc.state);
+    std::fs::create_dir(directory.path().join("scripted")).unwrap();
+    let script_collect2 = script("scripted/collect2", "exec ld \"$@\"");
+    assert!(resolve(&format!("{} -lc", script_collect2.display())).is_err());
+    assert!(resolve("collect2 -lc").is_err(), "left to PATH");
 
     // A linker or a configuration that was replaced and put back reads the
     // same, but does not look untouched.
@@ -1182,7 +1194,10 @@ fn the_drivers_own_link_is_resolved_from_a_dry_run() {
         assert_ne!(after.state, before.state, "{}", file.display());
     }
     assert_eq!(
-        resolve("/x/collect2 -fuse-ld=bfd -lc").unwrap().linker.path,
+        resolve(&through_collect2("-fuse-ld=bfd -lc"))
+            .unwrap()
+            .linker
+            .path,
         selected,
         "a specs file adds the option to the collect2 command alone"
     );
@@ -1220,6 +1235,29 @@ fn the_drivers_own_link_is_resolved_from_a_dry_run() {
             assert_eq!(prefixed.linker.path, linkers.path().join("ld"));
             assert_ne!(prefixed.content, program.content);
         }
+    }
+}
+
+/// GCC runs these instead of the `ld` it reports, so finding one means the
+/// linker in the key is not the one that runs.
+#[cfg(unix)]
+#[test]
+fn a_linker_only_collect2_knows_is_refused() {
+    let [empty, overriding] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let search = SearchDirs {
+        programs: vec![empty.path().into(), overriding.path().into()],
+        libraries: Vec::new(),
+    };
+    assert!(require_no_collect2_override(None).is_ok());
+    assert!(require_no_collect2_override(Some(&search)).is_ok());
+    for name in ["real-ld", "collect-ld"] {
+        let path = overriding.path().join(name);
+        write_program(&path, b"\x7fELF");
+        assert!(
+            require_no_collect2_override(Some(&search)).is_err(),
+            "{name}"
+        );
+        std::fs::remove_file(path).unwrap();
     }
 }
 

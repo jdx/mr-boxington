@@ -320,6 +320,8 @@ configuration file misses. These links still bypass:
   `ld`: the key then holds the linker it runs and the variables it takes options
   from. `NIX_LDFLAGS` may hold only options that read no file, and library
   directories in the Nix store, and `NIX_CFLAGS_LINK` has to be empty.
+- GCC finds a `real-ld` or `collect-ld`, for example through `COMPILER_PATH`. It
+  runs that instead of the `ld` it reports.
 - The build also passes `-C default-linker-libraries=yes`, or
   `-C linker-plugin-lto` without `-fuse-ld`.
 

@@ -1602,7 +1602,15 @@ fn resolve_driver_link(
     let program = Path::new(&command[0]);
     // GCC runs `collect2`, which reads `-fuse-ld` from its own command line
     // and then looks for the linker itself.
-    let linker = if program.file_name() == Some(OsStr::new("collect2")) {
+    let collect2 = program.file_name() == Some(OsStr::new("collect2"));
+    let linker = if collect2 {
+        if !program.is_absolute() || !is_linker_program(program) {
+            bail!(
+                "the linker driver runs `{}`, which is not a program mbx can describe",
+                program.display()
+            );
+        }
+        require_no_collect2_override(search)?;
         let selection = command
             .iter()
             .rev()
@@ -1629,6 +1637,9 @@ fn resolve_driver_link(
         &command,
         &known_library_directories(prefixes, search),
     )?;
+    if collect2 {
+        files.push(program.to_owned());
+    }
     let mut content = link_digest(&command, &files)?;
     if let Some((program, options)) = wrapper {
         content = CacheDigest::blake3(&canonical_json(&(
@@ -1653,6 +1664,26 @@ fn resolve_driver_link(
         content,
         state,
     })
+}
+
+/// Refuse a GCC whose `collect2` would run a linker that nothing reports.
+///
+/// `collect2` looks for these two names before `ld`, even when `-fuse-ld`
+/// selects another, in the directories GCC searches for programs. Those include
+/// the ones in `COMPILER_PATH`. GCC still prints the `ld` it would have run.
+fn require_no_collect2_override(search: Option<&SearchDirs>) -> Result<()> {
+    let found = search
+        .into_iter()
+        .flat_map(|search| &search.programs)
+        .flat_map(|directory| ["real-ld", "collect-ld"].map(|name| directory.join(name)))
+        .find(|path| path.exists());
+    if let Some(path) = found {
+        bail!(
+            "GCC runs `{}` in place of the linker it reports",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Linker options that read no file and take no separate value.

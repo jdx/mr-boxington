@@ -415,6 +415,14 @@ link_hits() {
     assert_output "$expected"
     run link_hits
     assert_output 1
+    # GCC would run this one, and still report the other.
+    if [[ "$expected" == 0 ]] && "$name" -print-prog-name=collect2 | grep -q /; then
+      mv "$linkers/ld" "$linkers/real-ld"
+      run link_hits
+      run link_hits
+      assert_output 0
+      mv "$linkers/real-ld" "$linkers/ld"
+    fi
     unset COMPILER_PATH
     # A path to the same driver is described too.
     export RUSTFLAGS="-C linker=$driver"
@@ -479,6 +487,49 @@ link_hits() {
   assert_output 0
   run link_hits
   assert_output 1
+}
+
+@test "a private build script whose linker was replaced meanwhile is run, not looked up" {
+  [[ "$(uname -s)" == Linux ]] || skip "macOS and Windows name their linker otherwise"
+  gcc -print-prog-name=collect2 2>/dev/null | grep -q / || skip "gcc is not installed"
+  without_carried_state
+  export COMPILER_PATH="$BATS_TEST_TMPDIR/linkers"
+  local linker="$COMPILER_PATH/ld" project="$BATS_TEST_TMPDIR/private-script"
+  mkdir -p "$COMPILER_PATH" "$project/src"
+  cp -L "$(command -v "$(cc -print-prog-name=ld)")" "$linker"
+  [[ "$(gcc -print-prog-name=ld)" == "$linker" ]] || skip "this gcc does not search COMPILER_PATH"
+  printf '[package]\nname = "private-script"\nversion = "0.1.0"\nedition = "2021"\n' >"$project/Cargo.toml"
+  touch "$project/src/lib.rs"
+  export RUNS="$BATS_TEST_TMPDIR/runs"
+  cat >"$project/build.rs" <<RUST
+use std::io::Write;
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let mut runs = std::fs::OpenOptions::new().create(true).append(true).open("$RUNS").unwrap();
+    writeln!(runs, "ran").unwrap();
+}
+RUST
+  # rustc leaves the linker to gcc on any host. Incremental state from the
+  # first build on keeps the script private to this checkout.
+  export RUSTFLAGS="-C linker=gcc" MBX_EAGER_INCREMENTAL=1
+  # Runs once mbx has described the linker, and leaves the same content.
+  export RUSTC="$BATS_TEST_TMPDIR/swapping-rustc" SWAP="$BATS_TEST_TMPDIR/swap"
+  printf '#!/bin/sh\ncase "$*" in *build_script_build*) [ ! -e "$SWAP" ] || { cp -p "%s" "%s.new" && mv "%s.new" "%s" && rm "$SWAP"; } ;; esac\nexec "%s" "$@"\n' \
+    "$linker" "$linker" "$linker" "$linker" "$(rustc --print sysroot)/bin/rustc" >"$RUSTC"
+  chmod +x "$RUSTC"
+  cd "$project"
+  build() { CARGO_TARGET_DIR="$(mktemp -d "$BATS_TEST_TMPDIR/private-XXXXXX")" run "$MBX_BIN" build --offline; }
+
+  build
+  assert_success
+  build
+  assert_success
+  assert_equal "$(wc -l <"$RUNS")" 1
+  touch "$SWAP"
+  build
+  assert_success
+  assert_file_not_exists "$SWAP"
+  assert_equal "$(wc -l <"$RUNS")" 2
 }
 
 @test "a Linux link bypasses when rustc does not say how it links" {

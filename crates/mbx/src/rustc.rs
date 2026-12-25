@@ -1580,6 +1580,15 @@ fn compile_cached(
                         record_learned_baseline(&compilation, &discovered);
                     }
                     prefix_linkers.require_unchanged()?;
+                    // The action names a published result, and also a build
+                    // script whose runs are cached under it. Nothing is looked
+                    // up under any other private one, so an edited binary does
+                    // not wait for the driver to be asked again.
+                    if !private_outputs
+                        || cargo_build_script_executable(&outputs, &invocation).is_some()
+                    {
+                        verify_driver_link(&compilation, driver_link_state.as_deref())?;
+                    }
                     // An incremental artifact carries state from this checkout's edit
                     // history, so it is recorded as what the unit currently contains --
                     // which is how the next build notices the churn ended -- but never
@@ -1608,7 +1617,6 @@ fn compile_cached(
                         if old_dwarf {
                             bail!("pre-existing split DWARF objects in unit output directory");
                         }
-                        verify_driver_link(&compilation, driver_link_state.as_deref())?;
                         let (action, packed) =
                             publish_result(&candidates, &outputs, &output, mappings, state, kind)?;
                         packed_state = packed;
