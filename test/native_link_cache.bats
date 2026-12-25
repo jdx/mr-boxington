@@ -432,6 +432,43 @@ link_hits() {
   done
 }
 
+@test "a Linux link through GCC with -fuse-ld follows collect2 and the linker it runs" {
+  [[ "$(uname -s)" == Linux ]] || skip "macOS and Windows name their linker otherwise"
+  local collect2 tools="$BATS_TEST_TMPDIR/gcc-tools"
+  collect2="$(gcc -print-prog-name=collect2 2>/dev/null)" || skip "gcc is not installed"
+  [[ "$collect2" == /* ]] || skip "gcc is not GCC"
+  mkdir -p "$tools"
+  cp -L "$collect2" "$tools/collect2"
+  export COMPILER_PATH="$tools" RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd"
+  [[ "$(gcc -print-prog-name=collect2)" == "$tools/collect2" ]] ||
+    skip "this gcc does not search COMPILER_PATH"
+  printf 'fn main() {}\n' >"$BATS_TEST_TMPDIR/main.rs"
+  # shellcheck disable=SC2086
+  rustc $RUSTFLAGS -o "$BATS_TEST_TMPDIR/main" "$BATS_TEST_TMPDIR/main.rs" ||
+    skip "ld.bfd does not work here"
+  without_carried_state
+  cd "$PROJECT"
+
+  run link_hits
+  assert_output 0
+  run link_hits
+  assert_output 1
+  # Another collect2 that reports nothing different.
+  printf '\0' >>"$tools/collect2"
+  run link_hits
+  assert_output 0
+  run link_hits
+  assert_output 1
+  # collect2 runs this one, whatever -fuse-ld says.
+  cp -L "$(command -v "$(gcc -print-prog-name=ld)")" "$tools/real-ld"
+  run link_hits
+  run link_hits
+  assert_output 0
+  rm "$tools/real-ld"
+  run link_hits
+  assert_output 1
+}
+
 @test "a Linux link through Clang misses when its configuration selects another linker" {
   [[ "$(uname -s)" == Linux ]] || skip "macOS and Windows name their linker otherwise"
   command -v clang >/dev/null || skip "clang is not installed"

@@ -924,8 +924,15 @@ fn probe(
     }
     let mut pins = Pins::default();
     pins.add(driver);
+    require_no_collect2_override(search)?;
+    for path in collect2_overrides(search) {
+        pins.add(&path);
+    }
     let (mut linker_version, linker) = linker_version(driver, selected, search)?;
     pins.extend(linker);
+    if let Some(content) = named_gcc_collect2(driver, &mut pins)? {
+        linker_version = format!("{linker_version}; collect2 {content}");
+    }
     for prefix in prefixes {
         linker_version = format!("{linker_version}; -B{}", prefix.contents(&mut pins)?);
     }
@@ -1672,18 +1679,47 @@ fn resolve_driver_link(
 /// selects another, in the directories GCC searches for programs. Those include
 /// the ones in `COMPILER_PATH`. GCC still prints the `ld` it would have run.
 fn require_no_collect2_override(search: Option<&SearchDirs>) -> Result<()> {
-    let found = search
-        .into_iter()
-        .flat_map(|search| &search.programs)
-        .flat_map(|directory| ["real-ld", "collect-ld"].map(|name| directory.join(name)))
-        .find(|path| path.exists());
-    if let Some(path) = found {
+    if let Some(path) = collect2_overrides(search).find(|path| path.exists()) {
         bail!(
             "GCC runs `{}` in place of the linker it reports",
             path.display()
         );
     }
     Ok(())
+}
+
+/// Where `collect2` would find those linkers.
+fn collect2_overrides(search: Option<&SearchDirs>) -> impl Iterator<Item = PathBuf> {
+    search
+        .into_iter()
+        .flat_map(|search| &search.programs)
+        .flat_map(|directory| ["real-ld", "collect-ld"].map(|name| directory.join(name)))
+}
+
+/// Digest the `collect2` that a driver named `gcc` links through, whichever
+/// linker is selected.
+///
+/// The default `cc` can be GCC too. Its `collect2` is described only where a
+/// dry run is: adding it here would change the key of every other Linux link.
+/// A `gcc` that is really Clang, as on macOS, has none.
+fn named_gcc_collect2(driver: &Path, pins: &mut Pins) -> Result<Option<String>> {
+    if driver.file_name() != Some(OsStr::new("gcc")) {
+        return Ok(None);
+    }
+    let collect2 = PathBuf::from(run(driver, &["-print-prog-name=collect2"])?);
+    if !collect2.is_absolute() {
+        return Ok(None);
+    }
+    if !is_linker_program(&collect2) {
+        bail!(
+            "GCC links through `{}`, which is not a program mbx can describe",
+            collect2.display()
+        );
+    }
+    pins.add(&collect2);
+    let digest = CacheDigest::blake3_file(&collect2)
+        .wrap_err_with(|| format!("failed to hash {}", collect2.display()))?;
+    Ok(Some(digest.hash))
 }
 
 /// Linker options that read no file and take no separate value.
