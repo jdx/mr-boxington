@@ -308,7 +308,8 @@ hosts, such as `aarch64-unknown-linux-gnu`, and with `-C linker=clang`, rustc
 selects no linker and the driver runs its own default. For those links mbx asks
 the driver for the link command it would run, and puts the linker's path,
 version, and content and the command's options into the key, so a change to a
-Clang configuration file misses.
+Clang configuration file misses. A configuration that adds a linker script, a
+library, or an option mbx does not know to every link bypasses.
 
 On Linux, `-C linker-features=-lld` caches too. It turns off rustc's selection
 of its LLD, so mbx asks `cc` for the link command in the same way. Libraries

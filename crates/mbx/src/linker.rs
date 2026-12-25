@@ -1186,9 +1186,9 @@ fn resolve_fuse_ld(driver: &Path, selection: &str, search: Option<&SearchDirs>) 
 #[derive(Debug)]
 struct DriverLink {
     linker: Located,
-    /// Digest of the link command. A Clang configuration file or a GCC specs
-    /// file can add options to every link, and nothing else in the key would
-    /// show them.
+    /// Digest of the link command and the objects it names. A Clang
+    /// configuration file or a GCC specs file can add either to every link,
+    /// and nothing else in the key would show them.
     command: CacheDigest,
 }
 
@@ -1240,8 +1240,123 @@ fn resolve_driver_link(driver: &Path, search: Option<&SearchDirs>) -> Result<Dri
     };
     Ok(DriverLink {
         linker,
-        command: CacheDigest::blake3(&canonical_json(&command)?),
+        command: link_command_digest(&command)?,
     })
+}
+
+/// Linker options that read no file and take no separate value.
+const PLAIN_LINK_OPTIONS: &[&str] = &[
+    "--as-needed",
+    "--build-id",
+    "--disable-new-dtags",
+    "--eh-frame-hdr",
+    "--enable-new-dtags",
+    "--end-group",
+    "--export-dynamic",
+    "--fix-cortex-a53-835769",
+    "--fix-cortex-a53-843419",
+    "--gc-sections",
+    "--no-add-needed",
+    "--no-as-needed",
+    "--no-copy-dt-needed-entries",
+    "--no-dynamic-linker",
+    "--no-undefined",
+    "--pop-state",
+    "--push-state",
+    "--start-group",
+    "-Bdynamic",
+    "-Bstatic",
+    "-EB",
+    "-EL",
+    "-X",
+    "-export-dynamic",
+    "-no-pie",
+    "-pie",
+    "-shared",
+    "-static",
+];
+
+/// Linker options whose value is attached, and names nothing the linker reads
+/// as an input. A search directory is keyed by name, like the driver's own.
+const PLAIN_LINK_PREFIXES: &[&str] = &[
+    "--build-id=",
+    "--compress-debug-sections=",
+    "--dynamic-linker=",
+    "--hash-style=",
+    "--icf=",
+    "--sysroot=",
+    "--threads=",
+    "-L",
+    "-O",
+    "-dynamic-linker=",
+    "-fuse-ld=",
+    "-hash-style=",
+    "-maarch64",
+    "-melf",
+    "-plugin-opt=",
+];
+
+/// Linker options followed by a value that is not an input.
+const VALUED_LINK_OPTIONS: &[&str] = &["--dynamic-linker", "-dynamic-linker", "-m", "-o", "-z"];
+
+/// Runtime libraries that drivers link by default, which the driver identity
+/// and the libc and startup objects stand for. GCC 16 adds the `_asneeded`
+/// ones, scripts of its own that name the plain ones; musl's toolchains add
+/// `ssp_nonshared`.
+const DRIVER_LIBRARIES: &[&str] = &[
+    "-latomic",
+    "-latomic_asneeded",
+    "-lc",
+    "-lgcc",
+    "-lgcc_eh",
+    "-lgcc_s",
+    "-lgcc_s_asneeded",
+    "-lssp_nonshared",
+];
+
+/// Digest a link command with the content of each object it names.
+///
+/// A configuration file can also add a linker script, a response file, or a
+/// library, and each can lead to more files. Only what is known to read
+/// nothing else is described, and any other word refuses the link.
+fn link_command_digest(command: &[String]) -> Result<CacheDigest> {
+    let mut inputs = Vec::new();
+    let mut words = command.iter().skip(1);
+    while let Some(word) = words.next() {
+        let word = word.as_str();
+        if VALUED_LINK_OPTIONS.contains(&word) {
+            words.next();
+        } else if Path::new(word).is_absolute() {
+            inputs.push(linked_object_digest(Path::new(word))?);
+        } else if word != "-plugin"
+            && !PLAIN_LINK_OPTIONS.contains(&word)
+            && !DRIVER_LIBRARIES.contains(&word)
+            && !PLAIN_LINK_PREFIXES
+                .iter()
+                .any(|prefix| word.starts_with(prefix))
+        {
+            bail!("the linker driver adds `{word}` to every link, which mbx cannot describe");
+        }
+    }
+    Ok(CacheDigest::blake3(&canonical_json(&(command, inputs))?))
+}
+
+/// Digest an object, archive, or shared library. The linker reads any other
+/// file as a script, which can name more files.
+fn linked_object_digest(path: &Path) -> Result<CacheDigest> {
+    use std::io::Read as _;
+
+    let mut magic = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(8).read_to_end(&mut magic))
+        .wrap_err_with(|| format!("failed to read {}", path.display()))?;
+    if !magic.starts_with(b"\x7fELF") && magic != b"!<arch>\n" {
+        bail!(
+            "the linker driver adds `{}` to every link, which is not an object or archive",
+            path.display()
+        );
+    }
+    CacheDigest::blake3_file(path).wrap_err_with(|| format!("failed to hash {}", path.display()))
 }
 
 /// Locate a linker the driver printed: an absolute path, or a bare name that
