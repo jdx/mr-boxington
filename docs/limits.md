@@ -173,7 +173,9 @@ SQLX_OFFLINE=true mbx build
 
 The saved `.sqlx/query-*.json` files, which of them `SQLX_OFFLINE_DIR` selects,
 and `sqlx.toml` are then part of the key. SQLx releases differ in which `.env`
-file wins, so set `SQLX_OFFLINE` in the environment, as above. A crate that
+file wins, so set `SQLX_OFFLINE` in the environment, as above. They also differ
+in how they read a quoted value that spans lines, so mbx does not cache these
+crates where a `.env` file has one. In double quotes, `\n` works instead. A crate that
 renames its `sqlx` dependency and names it back with `extern crate db as sqlx`
 is not recognized, and can restore a result for an older schema.
 

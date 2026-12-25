@@ -342,11 +342,20 @@ fn read_dotenv(directory: &Path) -> Result<Option<Variables>, BypassReason> {
 /// The variables a `.env` file sets, read by the crate SQLx reads it with, or
 /// why no single reading of it stands for every SQLx release.
 fn parse_dotenv(text: &[u8]) -> Result<Variables, String> {
+    // SQLx 0.9 reports a line that does not parse and earlier releases skip the
+    // rest of the file. SQLx 0.5 also does that at a quoted value that spans
+    // lines, which later releases accept, so each line has to parse alone. The
+    // error quotes the line, which can hold a password.
+    let unreadable = || "it has a line that does not parse by itself".to_owned();
+    if text
+        .split_inclusive(|byte| *byte == b'\n')
+        .any(|line| dotenvy::from_read_iter(line).any(|line| line.is_err()))
+    {
+        return Err(unreadable());
+    }
     let mut variables = Variables::new();
     for line in dotenvy::from_read_iter(text) {
-        // SQLx 0.9 reports the line and earlier releases skip it. The error
-        // quotes the line, which can hold a password.
-        let (name, value) = line.map_err(|_| "it has a line that does not parse".to_owned())?;
+        let (name, value) = line.map_err(|_| unreadable())?;
         variables.entry(name).or_default().push(value);
     }
     // A reference to a variable set twice expands to its first value in SQLx
@@ -588,7 +597,7 @@ mod tests {
     #[test]
     fn every_dotenv_assignment_is_kept() {
         let variables = parse_dotenv(
-            b"# comment\nexport A=1\nB = \"two # words\" # note\nC='x'\nD=y # note\nA=2\n",
+            b"# comment\nexport A=1\nB = \"two # words\" # note\nC='x'\nD=y # note\n \nE=\"a\\nb\" \r\nA=2\n",
         )
         .unwrap();
         let value = |name: &str| variables.get(name).map(|values| values.join(","));
@@ -596,6 +605,7 @@ mod tests {
         assert_eq!(value("B").as_deref(), Some("two # words"));
         assert_eq!(value("C").as_deref(), Some("x"));
         assert_eq!(value("D").as_deref(), Some("y"));
+        assert_eq!(value("E").as_deref(), Some("a\nb"));
     }
 
     #[test]
@@ -604,6 +614,8 @@ mod tests {
         let root = project.path();
         for text in [
             "DATABASE_URL=\"unterminated\n",
+            "KEY=\"a\nb\"\nSQLX_OFFLINE=true\n",
+            "KEY='a\\'\nDATABASE_URL=sqlite:app.db\nLAST=' '\n",
             "FLAG=false\nFLAG=true\nSQLX_OFFLINE=$FLAG\nDATABASE_URL=sqlite:app.db\n",
         ] {
             std::fs::write(root.join("app/.env"), text).unwrap();
