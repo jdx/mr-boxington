@@ -4714,6 +4714,7 @@ fn linker_for(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<Link
     match crate::linker::identity_for(
         invocation.linker_override(),
         invocation.fuse_ld(),
+        &invocation.driver_prefixes(),
         rustc,
         invocation.sysroot(),
     ) {

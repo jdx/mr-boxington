@@ -117,15 +117,26 @@ fn file_probes() -> FileProbes {
 /// selector: which `ld.<name>` a driver invokes depends on its own search
 /// path, COMPILER_PATH, and PATH, so a key holding only `mold` could stand
 /// for two different linkers.
+///
+/// `prefixes` are the `-B<dir>` directories the driver searches before its
+/// own. Everything they hold joins the identity; see [`DriverPrefix`].
 pub(crate) fn identity_for(
     override_linker: Option<&Path>,
     fuse_ld: Option<&str>,
+    prefixes: &[&Path],
     rustc: &OsStr,
     sysroot: Option<&Path>,
 ) -> Result<LinkerIdentity> {
     if fuse_ld.is_some() && cfg!(windows) {
         bail!("a `-fuse-ld` selection with a Windows linker is not one mbx can identify");
     }
+    // Read on every link rather than remembered with the identity: a file
+    // added to one of these directories changes what the driver finds without
+    // changing any file the identity was read from.
+    let prefixes = prefixes
+        .iter()
+        .map(|directory| DriverPrefix::read(directory))
+        .collect::<Result<Vec<_>>>()?;
     let driver = if let Some(linker) = override_linker {
         let name = linker
             .file_name()
@@ -192,10 +203,24 @@ pub(crate) fn identity_for(
             })
             .as_ref()
     };
-    let fuse_ld = fuse_ld
-        .map(|selection| resolve_fuse_ld(&driver, selection, search()))
-        .transpose()?;
-    if let Some(located) = &fuse_ld {
+    let selected = match (prefixed_linker(&prefixes, fuse_ld), fuse_ld) {
+        (Some(located), _) => Some(located),
+        (None, Some(selection)) => Some(resolve_fuse_ld(&driver, selection, search())?),
+        (None, None) => None,
+    };
+    if !prefixes.is_empty() {
+        environment.insert(
+            "MBX_DRIVER_PREFIXES".into(),
+            Some(
+                prefixes
+                    .iter()
+                    .map(DriverPrefix::listing)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        );
+    }
+    if let Some(located) = &selected {
         environment.insert(
             "MBX_FUSE_LD".into(),
             Some(located.path.display().to_string()),
@@ -204,9 +229,123 @@ pub(crate) fn identity_for(
     if let Some(cached) = find_recorded(&driver, &environment)? {
         return Ok(cached);
     }
-    let (identity, pins) = probe(&driver, fuse_ld.as_ref(), search())?;
+    let (identity, pins) = probe(&driver, selected.as_ref(), &prefixes, search())?;
     record(&driver, &environment, &identity, pins)?;
     Ok(identity)
+}
+
+/// Names a linker goes by in a directory made to hold one, as lld, mold, wild,
+/// and binutils install themselves.
+const LINKER_NAMES: &[&str] = &[
+    "ld", "ld.bfd", "ld.gold", "ld.lld", "ld.mold", "ld.wild", "ld64.lld", "lld", "lld-link",
+    "mold", "wasm-ld", "wild",
+];
+
+/// A `-B<dir>` directory, known to hold linkers and nothing else.
+///
+/// GCC and Clang look there first, and not only for `ld`: startup objects,
+/// libraries, GCC's specs and helper programs, and per-target subdirectories
+/// all come from it too. None of those would be in the key, so a directory
+/// holding anything but linkers is refused.
+///
+/// Every linker found is hashed, not only the one the driver would name.
+/// rustc can put its own `-B` and `-fuse-ld=lld` ahead of these, so which name
+/// the driver ends up looking for is not known here. Whichever it is, the
+/// linker is either one of these or one the rest of the key already covers.
+#[derive(Debug)]
+struct DriverPrefix {
+    directory: PathBuf,
+    linkers: std::collections::BTreeSet<&'static str>,
+}
+
+impl DriverPrefix {
+    fn read(directory: &Path) -> Result<Self> {
+        // A value that is not a directory is a text prefix to the driver:
+        // `-B/opt/x86-` finds `/opt/x86-ld`. Listing it fails, which refuses it.
+        let entries = std::fs::read_dir(directory).wrap_err_with(|| {
+            format!(
+                "failed to list the `-B` directory `{}`",
+                directory.display()
+            )
+        })?;
+        let mut linkers = std::collections::BTreeSet::new();
+        for entry in entries {
+            let entry = entry.wrap_err_with(|| {
+                format!(
+                    "failed to list the `-B` directory `{}`",
+                    directory.display()
+                )
+            })?;
+            let name = entry.file_name();
+            let known = LINKER_NAMES.iter().find(|known| name == **known);
+            let Some(known) = known.filter(|_| is_linker_program(&entry.path())) else {
+                bail!(
+                    "the `-B` directory `{}` holds `{}`, which is not a linker mbx can identify",
+                    directory.display(),
+                    name.to_string_lossy()
+                );
+            };
+            linkers.insert(*known);
+        }
+        Ok(Self {
+            directory: directory.to_path_buf(),
+            linkers,
+        })
+    }
+
+    /// The directory and the names in it, which a recorded identity is looked
+    /// up by.
+    fn listing(&self) -> String {
+        let names = self.linkers.iter().copied().collect::<Vec<_>>().join(",");
+        format!("{}:{names}", self.directory.display())
+    }
+
+    /// Content of each linker in the directory, pinning each as it is read.
+    fn contents(&self, pins: &mut Pins) -> Result<String> {
+        let mut contents = Vec::new();
+        for name in &self.linkers {
+            let path = self.directory.join(name);
+            pins.add(&path);
+            let digest = CacheDigest::blake3_file(&path)
+                .wrap_err_with(|| format!("failed to hash the linker {}", path.display()))?;
+            contents.push(format!("{name}={digest:?}"));
+        }
+        Ok(format!(
+            "{}: {}",
+            self.directory.display(),
+            contents.join(", ")
+        ))
+    }
+}
+
+/// Whether `path` is a compiled program the driver could run as a linker.
+///
+/// A script is refused because its content does not say which linker it runs,
+/// and a file without the executable bit because the driver passes over it.
+fn is_linker_program(path: &Path) -> bool {
+    use std::io::Read as _;
+
+    if !crate::doctor::is_executable_file(path) {
+        return false;
+    }
+    let mut magic = [0; 4];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .is_ok()
+        && &magic == b"\x7fELF"
+}
+
+/// The linker the driver finds in a `-B` directory, where the first one that
+/// has the name wins. An absolute `-fuse-ld` is not searched for.
+fn prefixed_linker(prefixes: &[DriverPrefix], fuse_ld: Option<&str>) -> Option<Located> {
+    let name = match fuse_ld {
+        Some(selection) => format!("ld.{selection}"),
+        None => "ld".to_owned(),
+    };
+    prefixes
+        .iter()
+        .find(|prefix| prefix.linkers.contains(name.as_str()))
+        .map(|prefix| Located::named(prefix.directory.join(name)))
 }
 
 /// Whether the driver's search for programs and objects reaches into the
@@ -502,7 +641,8 @@ fn record(
 /// toolset, a macOS SDK -- pins nothing and is probed every session.
 fn probe(
     driver: &Path,
-    fuse_ld: Option<&Located>,
+    selected: Option<&Located>,
+    prefixes: &[DriverPrefix],
     search: Option<&SearchDirs>,
 ) -> Result<(LinkerIdentity, Vec<PinnedFile>)> {
     if cfg!(windows) {
@@ -510,8 +650,11 @@ fn probe(
     }
     let mut pins = Pins::default();
     pins.add(driver);
-    let (linker_version, linker) = linker_version(driver, fuse_ld, search)?;
+    let (mut linker_version, linker) = linker_version(driver, selected, search)?;
     pins.extend(linker);
+    for prefix in prefixes {
+        linker_version = format!("{linker_version}; -B{}", prefix.contents(&mut pins)?);
+    }
     let (crt_objects, objects) = crt_objects(driver, search)?;
     pins.extend(objects);
     let sdk = sdk_identity()?;
@@ -1136,10 +1279,10 @@ fn resolve_fuse_ld(driver: &Path, selection: &str, search: Option<&SearchDirs>) 
 /// emulations that say nothing about the version.
 fn linker_version(
     driver: &Path,
-    fuse_ld: Option<&Located>,
+    selected: Option<&Located>,
     search: Option<&SearchDirs>,
 ) -> Result<(String, Pins)> {
-    if let Some(located) = fuse_ld {
+    if let Some(located) = selected {
         let program = located.path.as_path();
         // Already resolved to the binary the driver invokes; pin both its
         // path and its version line: on content-addressed toolchains the
