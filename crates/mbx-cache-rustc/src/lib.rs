@@ -2726,6 +2726,33 @@ impl<'a> Parser<'a> {
         {
             return Err(BypassReason::UnknownCodegenOption("linker-features".into()));
         }
+        // For linker-plugin LTO the driver's own linker loads whichever plugin
+        // it finds, which a dry run does not show.
+        let last = |option: &str| {
+            self.parsed
+                .iter()
+                .rev()
+                .find_map(|argument| match argument {
+                    Argument::Plain(value) => value
+                        .strip_prefix("--codegen=")?
+                        .strip_prefix(option)
+                        .filter(|value| value.is_empty() || value.starts_with('=')),
+                    _ => None,
+                })
+        };
+        if link_output != LinkOutput::Library
+            && last("linker-features").is_some()
+            && last("linker-plugin-lto")
+                .is_some_and(|value| !matches!(value, "=n" | "=no" | "=off" | "=false"))
+            && !self
+                .parsed
+                .iter()
+                .any(|argument| matches!(argument, Argument::FuseLd(_)))
+        {
+            return Err(BypassReason::UnknownCodegenOption(
+                "linker-plugin-lto".into(),
+            ));
+        }
         // `-oso_prefix` is modeled, but only where ld64 is the linker reading
         // it: a native macOS link. Any other linker sees an option this
         // adapter cannot vouch for, exactly like the arguments above.

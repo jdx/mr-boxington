@@ -955,10 +955,16 @@ fn a_link_command_is_described_whole_or_refused() {
     assert_ne!(digest(&[object]).unwrap(), with_object);
 
     // GCC loads its plugin, and the plugin runs the wrapper it is told of.
-    let wrapper = format!("-plugin-opt={shared}");
-    for plugin in [&["-plugin", shared][..], &[&wrapper]] {
+    let wrapper = directory.path().join("lto-wrapper");
+    write_program(&wrapper, &elf(3, "one"));
+    let wrapper = wrapper.to_str().unwrap();
+    let wrapper_option = format!("-plugin-opt={wrapper}");
+    for (file, plugin) in [
+        (shared, &["-plugin", shared][..]),
+        (wrapper, &[&wrapper_option]),
+    ] {
         let before = digest(plugin).unwrap();
-        std::fs::write(shared, elf(3, &format!("{plugin:?}"))).unwrap();
+        std::fs::write(file, elf(3, "two")).unwrap();
         assert_ne!(digest(plugin).unwrap(), before, "{plugin:?}");
     }
 
@@ -979,6 +985,8 @@ fn a_link_command_is_described_whole_or_refused() {
         &[&added_directory],
         &["-L"],
         &["-plugin-opt=dwo_dir=/opt/dwo"],
+        &["-plugin-opt=-pass-through=-lextra"],
+        &["--other=-fresolution=/tmp/a.res"],
         &["-rpath", "/opt/lib"],
         &["/nonexistent/extra.o"],
     ] {
@@ -1001,8 +1009,11 @@ fn the_drivers_own_link_is_resolved_from_a_dry_run() {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     };
-    let ld = script("ld", "echo 'GNU ld 2.45'");
-    let selected = script("ld.bfd", "echo 'GNU ld 2.45'");
+    let ld = directory.path().join("ld");
+    let selected = directory.path().join("ld.bfd");
+    let wrapped = script("ld.wrapped", "exec ld.bfd \"$@\"");
+    write_program(&ld, b"\x7fELF");
+    write_program(&selected, b"\x7fELF");
     // Answers a dry run with `command`, and names `ld.*` as asked or `ld`.
     let driver = |command: &str| {
         script(
@@ -1030,6 +1041,8 @@ fn the_drivers_own_link_is_resolved_from_a_dry_run() {
     );
 
     assert!(resolve("tools/ld -lc").is_err(), "a relative linker");
+    let wrapped = resolve(&format!("{} -lc", wrapped.display()));
+    assert!(wrapped.is_err(), "a script runs a linker it does not name");
     assert!(resolve_driver_link(&script("silent", "exit 0"), &[], &[], None).is_err());
 
     // The host's own driver, whichever it is, answers the same way twice.

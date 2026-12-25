@@ -1457,6 +1457,13 @@ fn resolve_driver_link(
     } else {
         locate_printed(program, search)?
     };
+    // A script does not say which linker it runs.
+    if !is_linker_program(&linker.path) {
+        bail!(
+            "the linker driver runs `{}`, which is not a compiled program",
+            linker.path.display()
+        );
+    }
     let content = link_content_digest(
         &linker.path,
         &command,
@@ -1543,12 +1550,16 @@ fn link_content_digest(
             inputs.extend(plugin.map(hash_link_file).transpose()?);
             true
         } else if let Some(value) = word.strip_prefix("-plugin-opt=") {
-            // GCC names the `lto-wrapper` its plugin runs.
-            let program = Path::new(value).is_absolute();
-            if program {
-                inputs.push(hash_link_file(Path::new(value))?);
+            // GCC names the `lto-wrapper` its plugin runs. Any other option
+            // can name a file or a library.
+            let wrapper = Path::new(value);
+            let known = wrapper.is_absolute()
+                && wrapper.file_name() == Some(OsStr::new("lto-wrapper"))
+                && is_linker_program(wrapper);
+            if known {
+                inputs.push(hash_link_file(wrapper)?);
             }
-            program || !value.contains('/')
+            known
         } else if let Some(directory) = word.strip_prefix("-L") {
             std::fs::canonicalize(directory)
                 .is_ok_and(|directory| library_directories.contains(&directory))
@@ -1636,7 +1647,7 @@ fn parse_link_command(report: &str) -> Option<Vec<String>> {
     let line = report.lines().rfind(|line| line.starts_with(' '))?;
     let mut words = split_command(line)?;
     // GCC names a temporary file here, different on every run.
-    words.retain(|word| !word.contains("-fresolution="));
+    words.retain(|word| !word.starts_with("-plugin-opt=-fresolution="));
     words
         .first()
         .is_some_and(|program| !program.is_empty())
