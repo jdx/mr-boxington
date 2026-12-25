@@ -430,6 +430,120 @@ link_hits() {
   assert_success
 }
 
+@test "a -B directory of linkers restores a linked test binary" {
+  [[ "$(uname -s)" == Linux ]] || skip "-B directories are modeled on Linux"
+  local system_ld
+  system_ld="$(readlink -f "$(command -v ld)")"
+  [[ "$(head -c 4 "$system_ld")" == $'\x7fELF' ]] || skip "ld is a wrapper script here"
+
+  # A copy, so that the test can change it without touching the host.
+  local linkers="$BATS_TEST_TMPDIR/linkers"
+  mkdir -p "$linkers"
+  cp "$system_ld" "$linkers/ld.bfd"
+  ln -s ld.bfd "$linkers/ld"
+
+  local bypasses="$BATS_TEST_TMPDIR/prefix-bypasses.tsv"
+  local report="$BATS_TEST_TMPDIR/prefix.json"
+  build_with_linkers() {
+    rm -f "$bypasses" "$report"
+    run env \
+      CARGO_TARGET_DIR="$BATS_TEST_TMPDIR/prefix-$1" \
+      RUSTFLAGS="-C link-arg=-B$linkers" \
+      MBX_STATS_REPORT="$report" \
+      MBX_BYPASS_LOG="$bypasses" \
+      "$MBX_BIN" test --offline --no-run --manifest-path "$PROJECT/Cargo.toml"
+    assert_success
+  }
+
+  build_with_linkers first
+  build_with_linkers second
+  # The library and the linked test binary.
+  run grep -E '"hits"[[:space:]]*:[[:space:]]*2' "$report"
+  assert_success
+  run grep -E '^(unmodeled-link-argument|unportable-native-link)' "$bypasses"
+  assert_failure
+  run "$(test_binary "$BATS_TEST_TMPDIR/prefix-second")"
+  assert_success
+
+  # A linker replaced under the same name and version is another linker. A
+  # byte after the end of an ELF file leaves it running as before.
+  printf 'x' >>"$linkers/ld.bfd"
+  build_with_linkers replaced
+  run grep -E '"hits"[[:space:]]*:[[:space:]]*1' "$report"
+  assert_success
+  run grep -E '^(unmodeled-link-argument|unportable-native-link)' "$bypasses"
+  assert_failure
+
+  # The driver would take a library from the directory too, and the key would
+  # not say so.
+  : >"$linkers/libextra.a"
+  build_with_linkers library
+  run grep "libextra.a.*holding only linker executables" "$bypasses"
+  assert_success
+}
+
+@test "a link is not stored when its -B linker is replaced while it compiles" {
+  [[ "$(uname -s)" == Linux ]] || skip "-B directories are modeled on Linux"
+  local system_ld
+  system_ld="$(readlink -f "$(command -v ld)")"
+  [[ "$(head -c 4 "$system_ld")" == $'\x7fELF' ]] || skip "ld is a wrapper script here"
+
+  local linkers="$BATS_TEST_TMPDIR/linkers" swap="$BATS_TEST_TMPDIR/swap"
+  mkdir -p "$linkers" "$PROJECT/swap/src"
+  cp "$system_ld" "$linkers/ld"
+  cp "$system_ld" "$swap"
+  printf 'x' >>"$swap"
+
+  # The macro runs after mbx has identified the linker and before rustc links.
+  # It moves the other linker into place, once.
+  cat >"$PROJECT/swap/Cargo.toml" <<'EOF'
+[package]
+name = "swap"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+proc-macro = true
+EOF
+  cat >"$PROJECT/swap/src/lib.rs" <<EOF
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn swap(_: TokenStream) -> TokenStream {
+    let _ = std::fs::rename("$swap", "$linkers/ld");
+    TokenStream::new()
+}
+EOF
+  printf '\n[dependencies]\nswap = { path = "swap" }\n' >>"$PROJECT/Cargo.toml"
+  printf 'swap::swap!();\nfn main() {}\n' >"$PROJECT/src/main.rs"
+
+  local report="$BATS_TEST_TMPDIR/swap.json"
+  build_with_linkers() {
+    run env \
+      CARGO_TARGET_DIR="$BATS_TEST_TMPDIR/swap-$1" \
+      RUSTFLAGS="-C link-arg=-B$linkers" \
+      MBX_STATS_REPORT="$report" \
+      "$MBX_BIN" build --offline --bins --manifest-path "$PROJECT/Cargo.toml"
+    assert_success
+  }
+
+  build_with_linkers first
+  assert_file_not_exists "$swap"
+  assert_output --partial "a linker in a \`-B\` directory changed"
+
+  # With the first linker back, the key is the one the first link had. The
+  # library and the macro were stored under it; the program must not have been.
+  # Whether that counts as a miss or as not looked up depends on the settings.
+  cp "$system_ld" "$linkers/ld"
+  build_with_linkers second
+  run grep -E '"hits"[[:space:]]*:[[:space:]]*2,' "$report"
+  assert_success
+
+  build_with_linkers third
+  run grep -E '"hits"[[:space:]]*:[[:space:]]*3' "$report"
+  assert_success
+}
+
 @test "MBX_CACHE_LINKS=0 keeps native links outside the cache" {
   local target="$BATS_TEST_TMPDIR/refused-target"
   local bypasses="$BATS_TEST_TMPDIR/bypasses.tsv"

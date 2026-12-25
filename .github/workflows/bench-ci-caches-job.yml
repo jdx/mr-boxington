@@ -91,13 +91,13 @@ jobs:
           shared-key: ${{ inputs.key }}
           save-if: ${{ inputs.save }}
       - if: inputs.row == 'kache'
-        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+        uses: kunobi-ninja/kache-action@66f8e9fa2c4dc1d4e3e1b2018a2cd8161ae41288 # v1
         with:
           cache-key-prefix: kache-${{ inputs.key }}
           save-cache: ${{ inputs.save }}
           pr-comment: "false"
       - if: inputs.row == 'mbx'
-        uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
+        uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
         with:
           cache-generation: ${{ inputs.key }}
           save-on-pull-request: ${{ inputs.save }}

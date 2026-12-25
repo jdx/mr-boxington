@@ -81,6 +81,9 @@ impl BypassReason {
             Self::Incremental => Some(
                 "Set `MBX_INCREMENTAL=0`; mbx will then disable Cargo incremental state and cache the compilation.",
             ),
+            Self::UnportableNativeLink(detail) if detail.contains("the `-B` directory") => Some(
+                "Point `-B` at a directory holding only linker executables, such as `ld` and the linker it links to.",
+            ),
             Self::UnportableNativeLink(detail) if detail.contains("linker") => Some(
                 "Make the native linker resolvable on `PATH`, or configure a linker mbx can identify for this target.",
             ),
@@ -704,6 +707,27 @@ impl RustcInvocation {
         };
         mode.push("-nodefaultlibs");
         mode
+    }
+
+    /// Directories passed to a native link with `-C link-arg=-B<dir>`, in the
+    /// order the driver searches them.
+    ///
+    /// The key carries only their text, so a caller must describe what they
+    /// hold in the [`LinkerIdentity`], and must refuse a directory holding
+    /// anything but linkers: a driver also takes startup objects, libraries,
+    /// and its own helper programs from there.
+    pub fn driver_prefixes(&self) -> Vec<&Path> {
+        self.arguments
+            .iter()
+            .filter_map(|argument| {
+                let Argument::Plain(value) = argument else {
+                    return None;
+                };
+                let value = value.strip_prefix("--codegen=link-arg=")?;
+                driver_prefix_is_modeled(self.link_output, value)
+                    .then(|| Path::new(&value[DRIVER_PREFIX_OPTION.len()..]))
+            })
+            .collect()
     }
 
     /// Whether this invocation links an executable with `link.exe` and an
@@ -2787,7 +2811,8 @@ impl Parser<'_> {
             (matches!(name, "link-arg" | "link-args")
                 && !(name == "link-arg"
                     && (elf_keyword_is_modeled(link_output, value)
-                        || linker_thread_count_is_modeled(link_output, value)))
+                        || linker_thread_count_is_modeled(link_output, value)
+                        || driver_prefix_is_modeled(link_output, value)))
                 && !msvc_options_are_modeled(
                     link_output,
                     name,
@@ -3082,6 +3107,30 @@ fn linker_thread_count_is_modeled(link_output: LinkOutput, value: &str) -> bool 
         && value
             .strip_prefix("-Wl,--threads=")
             .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The GCC and Clang option naming a directory to search before their own.
+const DRIVER_PREFIX_OPTION: &str = "-B";
+
+/// Whether this is `-B<absolute dir>` on a native Linux link.
+///
+/// GCC 15 and earlier have no `-fuse-ld=wild`, and GCC before 12.1 has no
+/// `-fuse-ld=mold`, so a directory whose `ld` is that linker is how a project
+/// selects one. The text stays in the key as written. What the directory holds
+/// is not in the text, so [`RustcInvocation::driver_prefixes`] hands it to the
+/// linker identity probe, which hashes the linkers there. A relative directory
+/// would name different files from one working directory to another.
+fn driver_prefix_is_modeled(link_output: LinkOutput, value: &str) -> bool {
+    cfg!(target_os = "linux")
+        && matches!(
+            link_output,
+            LinkOutput::NativeExecutable
+                | LinkOutput::NativeProcMacro
+                | LinkOutput::NativeSharedLibrary
+        )
+        && value
+            .strip_prefix(DRIVER_PREFIX_OPTION)
+            .is_some_and(|directory| directory.starts_with('/'))
 }
 
 /// `-C link-arg` / `-C link-args` values that `link.exe` and `lld-link` read

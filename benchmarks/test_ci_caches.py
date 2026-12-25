@@ -1,8 +1,11 @@
+import contextlib
+import io
 import json
 import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import ci_caches
 import real_world
@@ -94,14 +97,126 @@ class PlanTest(unittest.TestCase):
 
 
 class WorkflowPinTest(unittest.TestCase):
-    def test_published_action_versions_are_the_ones_the_workflow_pins(self) -> None:
-        workflow = (WORKFLOWS / "bench-ci-caches-job.yml").read_text()
-        pins = dict(
-            re.findall(r"uses: \S+/([\w-]+)@[0-9a-f]{40} # v?(\S+)", workflow)
+    PINS = "".join(
+        f"        uses: {action}@{'a' * 40} # {version}\n"
+        for action, version in (
+            ("actions/checkout", "v7.0.1"),
+            ("Swatinem/rust-cache", "v2.9.3"),
+            ("kunobi-ninja/kache-action", "v1"),
+            ("jdx/mr-boxington-action", "v1.10.1"),
+        )
+    )
+
+    def test_reads_each_action_version_from_its_pin(self) -> None:
+        self.assertEqual(
+            ci_caches.action_versions(self.PINS),
+            (
+                {
+                    "mr-boxington-action": "1.10.1",
+                    "rust-cache": "2.9.3",
+                    "kache-action": "v1",
+                },
+                [],
+            ),
         )
 
-        for action, version in ci_caches.ACTION_VERSIONS.items():
-            self.assertEqual(pins[action].removeprefix("v"), version.removeprefix("v"))
+    def test_fails_an_action_pinned_at_two_versions(self) -> None:
+        versions, failures = ci_caches.action_versions(
+            self.PINS + self.PINS.replace("v1.10.1", "v1.10.2")
+        )
+
+        self.assertIsNone(versions["mr-boxington-action"])
+        self.assertEqual(
+            failures,
+            ["expected one pinned version of mr-boxington-action, found 1.10.1, 1.10.2"],
+        )
+
+    def test_ignores_a_commented_out_pin(self) -> None:
+        old = f"        # uses: Swatinem/rust-cache@{'b' * 40} # v2.9.2\n"
+
+        self.assertEqual(
+            ci_caches.action_versions(old + self.PINS),
+            ci_caches.action_versions(self.PINS),
+        )
+        # Nor does it stand in for the version the active pin leaves out.
+        versions, failures = ci_caches.action_versions(
+            old + self.PINS.replace(" # v2.9.3", "")
+        )
+        self.assertIsNone(versions["rust-cache"])
+        self.assertEqual(len(failures), 1)
+
+    def test_fails_an_action_when_one_of_its_pins_names_no_version(self) -> None:
+        versions, failures = ci_caches.action_versions(
+            self.PINS + f"      - uses: Swatinem/rust-cache@{'b' * 40}\n"
+        )
+
+        self.assertIsNone(versions["rust-cache"])
+        self.assertEqual(
+            failures,
+            [
+                "expected one pinned version of rust-cache, "
+                "found a pin without a version, 2.9.3"
+            ],
+        )
+
+    def test_fails_an_action_whose_comment_is_not_a_version(self) -> None:
+        versions, failures = ci_caches.action_versions(
+            self.PINS.replace("# v2.9.3", "# pinned for now")
+        )
+
+        self.assertIsNone(versions["rust-cache"])
+        self.assertEqual(len(failures), 1)
+
+    def test_reads_a_pin_whatever_the_case_of_its_action(self) -> None:
+        versions, failures = ci_caches.action_versions(
+            self.PINS + f"        uses: Swatinem/Rust-Cache@{'b' * 40} # v2.9.4\n"
+        )
+
+        self.assertIsNone(versions["rust-cache"])
+        self.assertEqual(
+            failures, ["expected one pinned version of rust-cache, found 2.9.3, 2.9.4"]
+        )
+
+    def test_still_writes_the_results_of_a_run_whose_pin_names_no_version(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workflow = root / "job.yml"
+            workflow.write_text(self.PINS.replace(" # v2.9.3", ""), encoding="utf-8")
+            (root / "records").mkdir()
+            for number, document in enumerate(run()):
+                (root / "records" / f"{number}.json").write_text(
+                    json.dumps(document), encoding="utf-8"
+                )
+            command = ["ci_caches.py", "collect", "--subject", "hk", "--trials", "3"]
+            command += ["--records", str(root / "records")]
+            command += ["--output", str(root / "results.json")]
+            command += ["--summary", str(root / "summary.md")]
+            with (
+                mock.patch.object(ci_caches, "JOB_WORKFLOW", workflow),
+                mock.patch("sys.argv", command),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                status = ci_caches.main()
+            results = json.loads((root / "results.json").read_text(encoding="utf-8"))
+            summary = (root / "summary.md").read_text(encoding="utf-8")
+
+        failure = (
+            "expected one pinned version of rust-cache, found a pin without a version"
+        )
+        self.assertEqual(status, 1)
+        self.assertFalse(results["passed"])
+        self.assertEqual(results["failures"], [failure])
+        self.assertIsNone(results["versions"]["rust-cache"])
+        self.assertIn(failure, summary)
+
+    def test_publishes_the_versions_the_workflow_pins(self) -> None:
+        workflow = (WORKFLOWS / "bench-ci-caches-job.yml").read_text()
+        pinned, failures = ci_caches.action_versions(workflow)
+        published = ci_caches.summarize("hk", run(), {}, trials=3)["versions"]
+
+        self.assertEqual(failures, [])
+        for action, version in pinned.items():
+            self.assertEqual(published[action], version)
 
     def test_the_workflow_offers_every_subject(self) -> None:
         workflow = (WORKFLOWS / "bench-ci-caches.yml").read_text()
@@ -130,7 +245,6 @@ class SummarizeTest(unittest.TestCase):
         # Cargo downloads the sources in its fetch, and waits for it too.
         self.assertEqual(cargo["wall_duration_ns"], (2 + 82) * SECOND)
         self.assertEqual(results["versions"]["mbx"], "mbx 2.0.0")
-        self.assertEqual(results["versions"]["rust-cache"], "2.9.3")
         self.assertEqual(results["toolchain"], "1.100.1")
 
     def test_leaves_out_jobs_on_another_image_for_every_caching_row(self) -> None:
