@@ -2235,8 +2235,10 @@ fn a_readable_existing_export_lock_does_not_require_write_access() {
     let reopen =
         || reopen_export_runs_read_only(&path, || Err(Error::from(ErrorKind::PermissionDenied)));
 
-    let builder = reopen().unwrap();
-    builder.lock_shared().unwrap();
+    // Release the build's lock through its lease, which unlocks it. Closing the
+    // file alone leaves it held by a child another test is forking.
+    let builder = ExportRunLease::single(reopen().unwrap());
+    builder.file.lock_shared().unwrap();
     let collector = reopen().unwrap();
     assert!(matches!(
         collector.try_lock(),
