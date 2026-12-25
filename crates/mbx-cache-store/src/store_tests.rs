@@ -925,9 +925,15 @@ fn a_directory_export_replaces_only_an_empty_directory_or_a_bundle() {
 
     // An earlier bundle goes, with the objects only it held. So does one that
     // lost its manifest, or a job could never save over a broken restore.
-    let stale = bundle.join(CAS_DIR).join("stale");
-    for manifest in [true, false] {
+    let stale = LocalCas::new(&bundle)
+        .path_for(&CacheDigest::blake3(b"old run"))
+        .unwrap();
+    let add_stale = || {
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
         std::fs::write(&stale, b"old run").unwrap();
+    };
+    for manifest in [true, false] {
+        add_stale();
         if !manifest {
             std::fs::remove_file(bundle.join(EXPORT_MANIFEST)).unwrap();
         }
@@ -936,14 +942,49 @@ fn a_directory_export_replaces_only_an_empty_directory_or_a_bundle() {
         assert!(bundle.join(EXPORT_MANIFEST).is_file());
     }
 
-    // One unrelated file is enough to leave all of it alone.
-    std::fs::write(&stale, b"old run").unwrap();
-    let notes = bundle.join("notes.txt");
-    std::fs::write(&notes, b"not a bundle").unwrap();
-    let error = export().unwrap_err();
-    assert!(error.to_string().contains("holds notes.txt"), "{error:?}");
-    assert_eq!(std::fs::read(&notes).unwrap(), b"not a bundle");
-    assert!(stale.exists());
+    // One unrelated file is enough to leave all of it alone, wherever it is.
+    add_stale();
+    for name in [
+        "notes.txt",
+        "cas/notes.txt",
+        "cas/v1/notes.txt",
+        "cas/v1/blake3/notes.txt",
+        "cas/v1/blake3/00/notes.txt",
+        "cas/v2/notes",
+        "cas/v1/blake3/zz/notes",
+        "cas/v1/blake3/00/11/notes",
+        "action-results/notes.json",
+        "action-results/v1/blake3/00/notes.json",
+        "photos/2026/cat.jpg",
+    ] {
+        let unrelated = bundle.join(name);
+        std::fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        std::fs::write(&unrelated, b"not a bundle").unwrap();
+        let error = export().unwrap_err();
+        assert!(error.to_string().contains("not part of"), "{error:?}");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"not a bundle");
+        assert!(stale.exists());
+        // Take away whatever it added, which may be a directory.
+        std::fs::remove_file(&unrelated).unwrap();
+        for parent in unrelated.ancestors().skip(1) {
+            if std::fs::remove_dir(parent).is_err() {
+                break;
+            }
+        }
+    }
+    export().unwrap();
+
+    // The right name on the wrong kind of entry is no bundle either.
+    std::fs::remove_dir_all(&bundle).unwrap();
+    std::fs::create_dir(&bundle).unwrap();
+    for name in ["cas", "action-results"] {
+        std::fs::write(bundle.join(name), b"not a bundle").unwrap();
+        assert!(export().is_err());
+        assert_eq!(std::fs::read(bundle.join(name)).unwrap(), b"not a bundle");
+        std::fs::remove_file(bundle.join(name)).unwrap();
+    }
+    std::fs::create_dir(bundle.join(EXPORT_MANIFEST)).unwrap();
+    assert!(export().is_err());
 
     std::fs::remove_dir_all(&bundle).unwrap();
     std::fs::write(&bundle, b"a file").unwrap();

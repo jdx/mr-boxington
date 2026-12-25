@@ -828,9 +828,9 @@ fn write_tar_export(
 
 /// Refuse to replace a destination that holds anything but a bundle.
 ///
-/// Only the names at the top are read. A bundle whose manifest is missing, as
-/// an interrupted cache restore leaves it, still counts: refusing it would
-/// stop a CI job from ever saving a good one over it.
+/// Every name in it has to be one an export writes. Contents are not read, and
+/// a part of a bundle, as an interrupted cache restore leaves it, still counts:
+/// refusing it would stop a CI job from ever saving a good one over it.
 ///
 /// `found` is where the contents are now, and `destination` is what the caller
 /// asked to replace.
@@ -847,21 +847,53 @@ fn require_replaceable(found: &Path, destination: &Path) -> Result<()> {
             destination.display()
         );
     }
-    for entry in std::fs::read_dir(found).wrap_err_with(context)? {
-        let name = entry.wrap_err_with(context)?.file_name();
-        if ![EXPORT_MANIFEST, "cas", "action-results"]
-            .iter()
-            .any(|known| name == *known)
-        {
-            eyre::bail!(
-                "{} holds {}, which is not part of a cache bundle; \
-                 empty the directory or export somewhere else",
-                destination.display(),
-                name.to_string_lossy()
-            );
+    let mut pending = vec![found.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).wrap_err_with(context)? {
+            let entry = entry.wrap_err_with(context)?;
+            let kind = entry.file_type().wrap_err_with(context)?;
+            let path = entry.path();
+            if kind.is_dir() && is_bundle_directory(path.strip_prefix(found)?) {
+                pending.push(path);
+            } else if !(kind.is_file() && is_bundle_file(found, &path)) {
+                eyre::bail!(
+                    "{} holds {}, which is not part of a cache bundle; \
+                     empty the directory or export somewhere else",
+                    destination.display(),
+                    path.strip_prefix(found)?.display()
+                );
+            }
         }
     }
     Ok(())
+}
+
+fn is_bundle_file(bundle: &Path, path: &Path) -> bool {
+    path == bundle.join(EXPORT_MANIFEST)
+        || addressed_digest(bundle, path, false).is_some()
+        || addressed_digest(bundle, path, true).is_some()
+}
+
+/// Whether an export has a directory at `relative`: `cas` or `action-results`,
+/// then `v1`, the digest algorithm, and the first two digits of the hash.
+fn is_bundle_directory(relative: &Path) -> bool {
+    let known: [fn(&str) -> bool; 4] = [
+        |name| matches!(name, "cas" | "action-results"),
+        |name| name == "v1",
+        |name| matches!(name, "blake3" | "sha256"),
+        |name| {
+            name.len() == 2
+                && name
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        },
+    ];
+    let names = relative.components().collect::<Vec<_>>();
+    names.len() <= known.len()
+        && names
+            .iter()
+            .zip(known)
+            .all(|(name, known)| name.as_os_str().to_str().is_some_and(known))
 }
 
 /// Write the export as a directory, published atomically by rename.
