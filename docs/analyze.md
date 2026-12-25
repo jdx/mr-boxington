@@ -91,11 +91,30 @@ where that state came from, with compiler time and count for each source:
 ```text
 private incremental state for 34 compilations
  6m 12s  started from this checkout's earlier state (30)
-    52s  started empty: this checkout's state directory held no finished session (4)
+    52s  started empty: collected to meet the size budget (4)
 ```
 
-State starts empty when this checkout has no finished session. Existing state
-means the directory held a finished session; rustc decides how much to reuse.
+Existing state means the directory held a finished session; rustc decides how
+much to reuse. State starts empty when this checkout has no finished session.
+Each compilation in the [session history](/tui#recording) records why, as
+`incremental_state.reason`:
+
+| Reason | Why there was no state | What to change |
+| --- | --- | --- |
+| `no-earlier-state` | Nothing says this unit had state in this checkout. It is the first compilation to keep some, or `mbx clean` removed it. | |
+| `no-finished-session` | The last compilation with state failed, was interrupted, or is still running. | |
+| `collected-size` | Collection removed it to meet the size budget. | `gc.incremental_max_size`, or `gc.max_total_size` when set |
+| `collected-age` | Collection removed it because the unit had not been used for long enough. | `gc.incremental_max_age` |
+| `collected-disk` | Collection removed it because the disk was short of free space, and the size budget alone would have kept it. | `gc.min_free_size`, or free up the disk |
+| `discarded` | mbx removed it after a compilation because it could have hidden a changed file. | |
+
+The reason is what happened last. If a compilation fails after a collection,
+the next one reports `no-finished-session`. mbx names a removal for a week;
+after that the reason is `no-earlier-state`. A failed compilation can be
+reported for longer. It is a best-effort record: if mbx could not write it, the
+reason can be `no-earlier-state` or `no-finished-session` although the state was
+collected. Recordings from mbx versions that did not tell these apart say
+`empty-directory`.
 
 ## What it compares against
 

@@ -2576,9 +2576,12 @@ fn run_transparent_rustc(
         // compiler is about to write.
         crate::rustc::clear_linked_outputs_before_bypass(&rustc, described);
     }
-    let (incremental_flag, incremental_state) = bypassed
+    let (incremental_directory, incremental_state) = bypassed
         .and_then(|bypass| crate::rustc::bypassed_library_incremental(&rustc, described, bypass))
-        .map_or((None, None), |(flag, state)| (Some(flag), state));
+        .map_or((None, None), |(directory, state)| (Some(directory), state));
+    let incremental_flag = incremental_directory
+        .as_deref()
+        .map(crate::rustc::private_incremental_flag);
     let demand = crate_name.as_deref().filter(|_| !is_query).map(|name| {
         transparent_compiler_demand(
             name,
@@ -2607,6 +2610,8 @@ fn run_transparent_rustc(
     if let Some(ref flag) = incremental_flag {
         command.arg(flag);
     }
+    let incremental_state =
+        crate::rustc::state_at_launch(incremental_directory.as_deref(), incremental_state);
     command.env_remove(PREVIOUS_RUSTC_WRAPPER_ENV);
     command.env_remove(PREVIOUS_RUSTC_WORKSPACE_WRAPPER_ENV);
     if let Some(permit) = &permit {
