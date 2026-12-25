@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.0](https://github.com/jdx/mr-boxington/compare/v2.5.1...v2.6.0) - 2026-12-25
+
+### Added
+
+- *(rustc)* cache links that name GCC with `-C linker` ([#1375](https://github.com/jdx/mr-boxington/pull/1375))
+- *(incremental)* record why a compilation started without incremental state ([#1368](https://github.com/jdx/mr-boxington/pull/1368))
+- *(rustc)* cache builds that pass `-C linker-features=-lld` ([#1371](https://github.com/jdx/mr-boxington/pull/1371))
+- *(cache)* cache Linux links that select a linker with -B ([#1369](https://github.com/jdx/mr-boxington/pull/1369))
+- *(remote)* read a public S3 cache without AWS credentials ([#1359](https://github.com/jdx/mr-boxington/pull/1359))
+- *(incremental)* start a new checkout's first edit from carried state without storing edits ([#1353](https://github.com/jdx/mr-boxington/pull/1353))
+- *(incremental)* carry shared state to a checkout at another path ([#1319](https://github.com/jdx/mr-boxington/pull/1319))
+- *(scheduler)* measure compiler memory and CPU on Windows ([#1312](https://github.com/jdx/mr-boxington/pull/1312))
+- *(scheduler)* pause admissions on low memory on Windows ([#1314](https://github.com/jdx/mr-boxington/pull/1314))
+
+### Fixed
+
+- *(session)* keep other users out of temporary documentation directories ([#1384](https://github.com/jdx/mr-boxington/pull/1384))
+- *(cache)* keep restored files inside the output directory ([#1378](https://github.com/jdx/mr-boxington/pull/1378))
+- *(cache)* stop directory exports from deleting unrelated folders ([#1381](https://github.com/jdx/mr-boxington/pull/1381))
+- *(session)* keep other users out of the session directory ([#1380](https://github.com/jdx/mr-boxington/pull/1380))
+- *(remote)* send GITHUB_TOKEN only to ghcr.io ([#1379](https://github.com/jdx/mr-boxington/pull/1379))
+- *(cache)* stop restoring native-CPU and SQLx results where they are wrong ([#1370](https://github.com/jdx/mr-boxington/pull/1370))
+- *(rustc)* key Linux links by the linker the driver runs ([#1372](https://github.com/jdx/mr-boxington/pull/1372))
+- *(incremental)* keep a program's state when its asm! reads no file ([#1360](https://github.com/jdx/mr-boxington/pull/1360))
+- *(incremental)* keep a program's state when its build script output changes ([#1352](https://github.com/jdx/mr-boxington/pull/1352))
+- *(gc)* stop Windows builds from waiting for the automatic collector ([#1350](https://github.com/jdx/mr-boxington/pull/1350))
+- *(cc)* resolve each directory once when preparing the MSVC environment ([#1347](https://github.com/jdx/mr-boxington/pull/1347))
+- *(incremental)* keep private state for bypassed crates under eager and shared reuse ([#1346](https://github.com/jdx/mr-boxington/pull/1346))
+- *(cli)* say that cargo miri builds are not cached ([#1343](https://github.com/jdx/mr-boxington/pull/1343))
+- *(scheduler)* keep build scripts, libraries and failed compiles out of a program's first link ([#1341](https://github.com/jdx/mr-boxington/pull/1341))
+- *(scheduler)* stop concurrent first links of a program from exhausting memory ([#1340](https://github.com/jdx/mr-boxington/pull/1340))
+- *(incremental)* reuse carried codegen units in a checkout at another path ([#1337](https://github.com/jdx/mr-boxington/pull/1337))
+- *(cache)* restore aws-lc-sys paths as the receiving checkout's own on Windows ([#1333](https://github.com/jdx/mr-boxington/pull/1333))
+- *(incremental)* reuse carried state in another checkout despite remap flags ([#1331](https://github.com/jdx/mr-boxington/pull/1331))
+- *(gc)* recognize deleted checkouts when the cache is on another volume ([#1326](https://github.com/jdx/mr-boxington/pull/1326))
+- *(cache)* do not restore crates beside a proc macro they were not built against ([#1329](https://github.com/jdx/mr-boxington/pull/1329))
+- *(target)* seed --target build units when Cargo has tagged the triple directory ([#1325](https://github.com/jdx/mr-boxington/pull/1325))
+- *(cc)* keep the NDK compiler's own target in armv7 Android builds ([#1328](https://github.com/jdx/mr-boxington/pull/1328))
+- *(cli)* let cargo clippy --fix rewrite outputs restored from the cache ([#1315](https://github.com/jdx/mr-boxington/pull/1315))
+- *(cache)* rerun build scripts that embed an escaped checkout path in other checkouts ([#1320](https://github.com/jdx/mr-boxington/pull/1320))
+- *(rustc)* replace read-only restored outputs when a compilation bypasses the cache ([#1318](https://github.com/jdx/mr-boxington/pull/1318))
+- *(explain)* suggest share_workspace_root for C objects tied to the workspace ([#1316](https://github.com/jdx/mr-boxington/pull/1316))
+- *(cache)* reuse Windows links across console code pages ([#1313](https://github.com/jdx/mr-boxington/pull/1313))
+
+### Other
+
+- *(cache)* wait for identical workspace compiles in other checkouts ([#1321](https://github.com/jdx/mr-boxington/pull/1321))
+- *(rustc)* memoize invocation digests, path aliases, and empty private checks ([#1309](https://github.com/jdx/mr-boxington/pull/1309))
+- speed up ledger seeding, CAS verification, and cache restores ([#1308](https://github.com/jdx/mr-boxington/pull/1308))
+
 ## [2.5.1](https://github.com/jdx/mr-boxington/compare/v2.5.0...v2.5.1) - 2026-12-21
 
 ### Fixed

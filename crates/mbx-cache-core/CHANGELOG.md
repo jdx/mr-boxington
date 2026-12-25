@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.26.0...mbx-cache-core-v0.26.1) - 2026-12-25
+
+### Added
+
+- *(incremental)* record why a compilation started without incremental state ([#1368](https://github.com/jdx/mr-boxington/pull/1368))
+- *(cache)* cache Linux links that select a linker with -B ([#1369](https://github.com/jdx/mr-boxington/pull/1369))
+- *(remote)* read a public S3 cache without AWS credentials ([#1359](https://github.com/jdx/mr-boxington/pull/1359))
+
+### Fixed
+
+- *(remote)* send GITHUB_TOKEN only to ghcr.io ([#1379](https://github.com/jdx/mr-boxington/pull/1379))
+- *(cache)* stop restoring native-CPU and SQLx results where they are wrong ([#1370](https://github.com/jdx/mr-boxington/pull/1370))
+- *(rustc)* key Linux links by the linker the driver runs ([#1372](https://github.com/jdx/mr-boxington/pull/1372))
+- *(cache)* stop concurrent builds refusing each other's manifest uploads ([#1355](https://github.com/jdx/mr-boxington/pull/1355))
+
+### Other
+
+- *(remote)* stop the zstd upload tests failing at random ([#1311](https://github.com/jdx/mr-boxington/pull/1311))
+- *(rustc)* memoize invocation digests, path aliases, and empty private checks ([#1309](https://github.com/jdx/mr-boxington/pull/1309))
+- speed up ledger seeding, CAS verification, and cache restores ([#1308](https://github.com/jdx/mr-boxington/pull/1308))
+
 ## [0.26.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.25.3...mbx-cache-core-v0.26.0) - 2026-12-20
 
 ### Added
