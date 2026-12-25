@@ -466,10 +466,12 @@ fn restore_symlinks(root: &Path, links: &[Symlink]) -> Result<()> {
 }
 
 /// Whether following `link` stays below `root` at every step, whatever the
-/// parts that do not exist yet turn out to be.
+/// parts that do not exist yet turn out to be. A loop, or a chain too long for
+/// any system to follow, leads nowhere and so not outside either.
 fn resolves_inside(root: &Path, link: &Symlink) -> Result<bool> {
-    /// As many links as Linux follows in one path.
-    const MAX_LINKS: usize = 40;
+    /// The most links any supported system follows in one path, which is
+    /// Windows. Linux stops at 40 and macOS at 32.
+    const MAX_LINKS: usize = 63;
 
     let parts = |path: &Path| {
         path.components()
@@ -480,7 +482,8 @@ fn resolves_inside(root: &Path, link: &Symlink) -> Result<bool> {
     // `reached` never holds a link, so removing its last part is what `..` does.
     let mut reached = link.path.parent().unwrap_or(Path::new("")).to_path_buf();
     let mut pending = parts(&link.target);
-    let mut followed = 0;
+    // `link` itself is the first.
+    let mut followed = 1;
     while let Some(part) = pending.pop() {
         match Path::new(&part).components().next() {
             None | Some(Component::CurDir) => {}
@@ -496,7 +499,7 @@ fn resolves_inside(root: &Path, link: &Symlink) -> Result<bool> {
                     Ok(metadata) if metadata.is_symlink() => {
                         followed += 1;
                         if followed > MAX_LINKS {
-                            return Ok(false);
+                            return Ok(true);
                         }
                         pending.extend(parts(&std::fs::read_link(&path)?));
                     }
@@ -780,7 +783,6 @@ mod tests {
             &[("u", "."), ("p", "u/u/../.."), ("p/escaped", "anything")],
             &[("debug/up", ".."), ("p", "debug/up/../missing")],
             &[("here", "debug"), ("here/link", "deps")],
-            &[("loop", "loop")],
         ] {
             let (directory, restored) = restore_links(links);
             assert!(restored.is_err(), "{links:?}");
@@ -802,6 +804,9 @@ mod tests {
             ("debug/not-built-yet", "../release/app"),
             ("latest", "debug"),
             ("through", "latest/deps/lib.so"),
+            ("loop", "loop"),
+            ("debug/there", "back"),
+            ("debug/back", "there"),
         ]);
         restored.unwrap();
         let root = directory.path().join("staging/target");
