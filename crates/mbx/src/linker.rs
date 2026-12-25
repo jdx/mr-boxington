@@ -15,8 +15,8 @@ use crate::session;
 use eyre::{Context, Result, bail};
 use mbx_cache_core::{AgentRequest, AgentResponse, CacheDigest, PinnedFile, canonical_json};
 use mbx_cache_rustc::LinkerIdentity;
-use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -118,15 +118,23 @@ fn file_probes() -> FileProbes {
 /// path, COMPILER_PATH, and PATH, so a key holding only `mold` could stand
 /// for two different linkers.
 ///
+/// `driver_link` holds the options rustc passes for a link it selects no
+/// linker for, so the one the driver runs by default does it. It is resolved
+/// and pinned the same way, by asking the driver what it would run.
+///
 /// `prefixes` are the `-B<dir>` directories the driver searches before its
 /// own. Everything they hold joins the identity; see [`DriverPrefix`].
+///
+/// Returned with the state of the files a `driver_link` was described from,
+/// which a caller compares once the link has run; see [`DriverLink`].
 pub(crate) fn identity_for(
     override_linker: Option<&Path>,
     fuse_ld: Option<&str>,
+    driver_link: Option<&[&str]>,
     prefixes: &[&Path],
     rustc: &OsStr,
     sysroot: Option<&Path>,
-) -> Result<LinkerIdentity> {
+) -> Result<(LinkerIdentity, Option<String>)> {
     if fuse_ld.is_some() && cfg!(windows) {
         bail!("a `-fuse-ld` selection with a Windows linker is not one mbx can identify");
     }
@@ -200,10 +208,23 @@ pub(crate) fn identity_for(
             })
             .as_ref()
     };
-    let selected = match (prefixed_linker(&prefixes, fuse_ld), fuse_ld) {
-        (Some(located), _) => Some(located),
-        (None, Some(selection)) => Some(resolve_fuse_ld(&driver, selection, search())?),
-        (None, None) => None,
+    // Asked on every link rather than remembered with the identity: a Clang
+    // configuration file can change the link without changing any file the
+    // identity was read from, and a remembered one is not checked again
+    // before the result of the link is stored.
+    let driver_link = driver_link
+        .map(|mode| resolve_driver_link(&driver, mode, &prefixes, search()))
+        .transpose()?;
+    let (selected, content, state) = match driver_link {
+        Some(link) => (Some(link.linker), Some(link.content), Some(link.state)),
+        None => {
+            let selected = match (prefixed_linker(&prefixes, fuse_ld), fuse_ld) {
+                (Some(located), _) => Some(located),
+                (None, Some(selection)) => Some(resolve_fuse_ld(&driver, selection, search())?),
+                (None, None) => None,
+            };
+            (selected, None, None)
+        }
     };
     if !prefixes.is_empty() {
         environment.insert(
@@ -217,12 +238,18 @@ pub(crate) fn identity_for(
             Some(located.path.display().to_string()),
         );
     }
-    if let Some(cached) = find_recorded(&driver, &environment)? {
-        return Ok(cached);
+    let mut identity = match find_recorded(&driver, &environment)? {
+        Some(cached) => cached,
+        None => {
+            let (identity, pins) = probe(&driver, selected.as_ref(), &prefixes, search())?;
+            record(&driver, &environment, &identity, pins)?;
+            identity
+        }
+    };
+    if let Some(content) = content {
+        identity.linker_version = format!("{}; link {}", identity.linker_version, content.hash);
     }
-    let (identity, pins) = probe(&driver, selected.as_ref(), &prefixes, search())?;
-    record(&driver, &environment, &identity, pins)?;
-    Ok(identity)
+    Ok((identity, state))
 }
 
 /// The `-B` directories of one link, watched from before its linker is
@@ -306,7 +333,7 @@ impl DriverPrefix {
     fn read(directory: &Path) -> Result<Self> {
         // A value that is not a directory is a text prefix to the driver:
         // `-B/opt/x86-` finds `/opt/x86-ld`. Listing it fails, which refuses it.
-        let state = directory_state(directory)?;
+        let state = path_state(directory)?;
         let entries = std::fs::read_dir(directory).wrap_err_with(|| {
             format!(
                 "failed to list the `-B` directory `{}`",
@@ -384,19 +411,15 @@ impl DriverPrefix {
     }
 }
 
-/// What tells whether `directory`, or the symlink it is reached through, was
-/// touched. Only Linux links have a `-B` directory to describe.
-fn directory_state(directory: &Path) -> Result<String> {
-    let target = PinnedFile::describe(directory).and_then(|pin| pin.state);
+/// What tells whether the file or directory at `path`, or the symlink it is
+/// reached through, was touched, even if it was put back since.
+fn path_state(path: &Path) -> Result<String> {
+    let target = PinnedFile::describe(path).and_then(|pin| pin.state);
     // Rebuilt from its components to drop a trailing slash, which would make
     // the filesystem follow the symlink.
-    let link: PathBuf = directory.components().collect();
-    let link = std::fs::symlink_metadata(link).wrap_err_with(|| {
-        format!(
-            "failed to describe the `-B` directory `{}`",
-            directory.display()
-        )
-    })?;
+    let link: PathBuf = path.components().collect();
+    let link = std::fs::symlink_metadata(link)
+        .wrap_err_with(|| format!("failed to describe `{}`", path.display()))?;
     #[cfg(unix)]
     let link = {
         use std::os::unix::fs::MetadataExt as _;
@@ -1359,6 +1382,339 @@ fn resolve_fuse_ld(driver: &Path, selection: &str, search: Option<&SearchDirs>) 
             "`-fuse-ld={selection}` selects `{name}`, which neither the driver nor PATH provides"
         )
     })
+}
+
+/// The link a driver runs when nothing on its command line selects a linker.
+#[derive(Debug)]
+struct DriverLink {
+    linker: Located,
+    /// Digest of the linker, the link command, and the objects it names. One
+    /// path and version can stand for different linkers, and a Clang
+    /// configuration file or a GCC specs file can add options and objects to
+    /// every link. Nothing else in the key would show any of it.
+    content: CacheDigest,
+    /// State of the driver, of the configuration it read, and of every file
+    /// in `content`. One replaced for the link and put back after it leaves
+    /// the content as it was, but not this.
+    state: String,
+}
+
+/// Ask the driver which link it would run by default, given the options in
+/// `mode` that say what kind of link it is and the `-B` directories it searches
+/// first.
+///
+/// `-print-prog-name=ld` is not the answer: a configuration file, a specs
+/// file, or a build-time default can select another linker, and the driver
+/// still prints the `ld` it would have run without it. A dry run shows the
+/// command itself.
+fn resolve_driver_link(
+    driver: &Path,
+    mode: &[&str],
+    prefixes: &[DriverPrefix],
+    search: Option<&SearchDirs>,
+) -> Result<DriverLink> {
+    // `-lc` is an input that needs no file, which a dry run requires.
+    let output = Command::new(driver)
+        .arg("-###")
+        .args(mode)
+        .args(prefixes.iter().map(|prefix| {
+            let mut option = OsString::from("-B");
+            option.push(&prefix.directory);
+            option
+        }))
+        .arg("-lc")
+        .env("LC_ALL", "C")
+        .output()
+        .wrap_err_with(|| format!("failed to run {}", driver.display()))?;
+    let report = String::from_utf8_lossy(&output.stderr);
+    let command = output
+        .status
+        .success()
+        .then(|| parse_link_command(&report))
+        .flatten()
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "the linker driver {} did not say which linker it runs",
+                driver.display()
+            )
+        })?;
+    let program = Path::new(&command[0]);
+    // GCC runs `collect2`, which reads `-fuse-ld` from its own command line
+    // and then looks for the linker itself.
+    let linker = if program.file_name() == Some(OsStr::new("collect2")) {
+        let selection = command
+            .iter()
+            .rev()
+            .find_map(|word| word.strip_prefix("-fuse-ld="));
+        match (prefixed_linker(prefixes, selection), selection) {
+            (Some(located), _) => located,
+            (None, Some(selection)) => resolve_fuse_ld(driver, selection, search)?,
+            (None, None) => locate_printed(
+                Path::new(
+                    &run(driver, &["-print-prog-name=ld"])
+                        .wrap_err("the linker driver named no linker")?,
+                ),
+                search,
+            )?,
+        }
+    } else {
+        locate_printed(program, search)?
+    };
+    // A script does not say which linker it runs.
+    if !is_linker_program(&linker.path) {
+        bail!(
+            "the linker driver runs `{}`, which is not a compiled program",
+            linker.path.display()
+        );
+    }
+    let files = link_files(
+        &linker.path,
+        &command,
+        &known_library_directories(prefixes, search),
+    )?;
+    let content = link_digest(&command, &files)?;
+    let configuration = report.lines().filter_map(|line| {
+        line.strip_prefix("Configuration file: ")
+            .or_else(|| line.strip_prefix("Reading specs from "))
+    });
+    let state = std::iter::once(driver)
+        .chain(configuration.map(Path::new))
+        .chain(files.iter().map(PathBuf::as_path))
+        .map(|path| Ok(format!("{} {}", path.display(), path_state(path)?)))
+        .collect::<Result<Vec<_>>>()?
+        .join("\n");
+    Ok(DriverLink {
+        linker,
+        content,
+        state,
+    })
+}
+
+/// Linker options that read no file and take no separate value.
+const PLAIN_LINK_OPTIONS: &[&str] = &[
+    "--as-needed",
+    "--build-id",
+    "--disable-new-dtags",
+    "--eh-frame-hdr",
+    "--enable-new-dtags",
+    "--end-group",
+    "--export-dynamic",
+    "--fix-cortex-a53-835769",
+    "--fix-cortex-a53-843419",
+    "--gc-sections",
+    "--no-add-needed",
+    "--no-as-needed",
+    "--no-copy-dt-needed-entries",
+    "--no-dynamic-linker",
+    "--no-undefined",
+    "--pop-state",
+    "--push-state",
+    "--start-group",
+    "-Bdynamic",
+    "-Bstatic",
+    "-Bsymbolic",
+    "-EB",
+    "-EL",
+    "-X",
+    "-export-dynamic",
+    "-no-pie",
+    "-pie",
+    "-shared",
+    "-static",
+];
+
+/// Linker options whose value is attached, and names nothing the linker reads
+/// as an input.
+const PLAIN_LINK_PREFIXES: &[&str] = &[
+    "--build-id=",
+    "--compress-debug-sections=",
+    "--dynamic-linker=",
+    "--hash-style=",
+    "--icf=",
+    "--sysroot=",
+    "--threads=",
+    "-O",
+    "-dynamic-linker=",
+    "-fuse-ld=",
+    "-maarch64",
+    "-melf",
+];
+
+/// Linker options followed by a value that is not an input.
+const VALUED_LINK_OPTIONS: &[&str] = &["--dynamic-linker", "-dynamic-linker", "-m", "-o", "-z"];
+
+/// The files a link command reads: the linker, and each one the command names.
+///
+/// A configuration file can also add a linker script, a response file, or a
+/// library, and each can lead to more files. Only what is known to read
+/// nothing else is described, and any other word refuses the link.
+/// `library_directories` are the ones the driver searches by itself. Another
+/// one would decide which file a library rustc links by name comes from.
+fn link_files(
+    linker: &Path,
+    command: &[String],
+    library_directories: &BTreeSet<PathBuf>,
+) -> Result<Vec<PathBuf>> {
+    let mut files = vec![linker.to_owned()];
+    let mut words = command.iter().skip(1);
+    while let Some(word) = words.next() {
+        let word = word.as_str();
+        let described = if VALUED_LINK_OPTIONS.contains(&word) {
+            words.next();
+            true
+        } else if word == "-plugin" {
+            let plugin = words.next().map(PathBuf::from);
+            let plugin = plugin.filter(|plugin| plugin.is_absolute());
+            let known = plugin.is_some();
+            files.extend(plugin);
+            known
+        } else if let Some(value) = word.strip_prefix("-plugin-opt=") {
+            // GCC names the `lto-wrapper` its plugin runs. Any other option
+            // can name a file or a library.
+            let wrapper = Path::new(value);
+            let known = wrapper.is_absolute()
+                && wrapper.file_name() == Some(OsStr::new("lto-wrapper"))
+                && is_linker_program(wrapper);
+            if known {
+                files.push(wrapper.to_owned());
+            }
+            known
+        } else if let Some(directory) = word.strip_prefix("-L") {
+            std::fs::canonicalize(directory)
+                .is_ok_and(|directory| library_directories.contains(&directory))
+        } else if Path::new(word).is_absolute() {
+            require_plain_object(Path::new(word))?;
+            files.push(word.into());
+            true
+        } else {
+            // `-lc` is the input the dry run was given.
+            word == "-lc"
+                || PLAIN_LINK_OPTIONS.contains(&word)
+                || PLAIN_LINK_PREFIXES
+                    .iter()
+                    .any(|prefix| word.starts_with(prefix))
+        };
+        if !described {
+            bail!("the linker driver adds `{word}` to every link, which mbx cannot describe");
+        }
+    }
+    // glibc's `libc.so` is a script that names this archive next to it. The
+    // probes describe the rest of libc, but not this.
+    files.extend(
+        command
+            .iter()
+            .filter_map(|word| word.strip_prefix("-L"))
+            .map(|directory| Path::new(directory).join("libc_nonshared.a"))
+            .find(|archive| archive.exists()),
+    );
+    Ok(files)
+}
+
+/// Digest a link command with the content of the files it reads.
+fn link_digest(command: &[String], files: &[PathBuf]) -> Result<CacheDigest> {
+    let contents = files
+        .iter()
+        .map(|path| {
+            CacheDigest::blake3_file(path)
+                .wrap_err_with(|| format!("failed to hash {}", path.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(CacheDigest::blake3(&canonical_json(&(command, contents))?))
+}
+
+/// Require an object or an archive. A shared library is refused because it can
+/// name others the linker goes on to read, and any other file is read as a
+/// script, which can do the same.
+fn require_plain_object(path: &Path) -> Result<()> {
+    use std::io::Read as _;
+
+    let mut header = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(18).read_to_end(&mut header))
+        .wrap_err_with(|| format!("failed to read {}", path.display()))?;
+    // `e_type` is `ET_REL`, in either byte order.
+    let object =
+        header.starts_with(b"\x7fELF") && matches!(header.get(16..), Some([1, 0] | [0, 1]));
+    if !object && !header.starts_with(b"!<arch>\n") {
+        bail!(
+            "the linker driver adds `{}` to every link, which is not an object or archive",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Directories the driver searches for libraries without being configured to:
+/// its own, those in `LIBRARY_PATH`, which Clang does not report, and the
+/// `-B` directories, which are known to hold no library.
+fn known_library_directories(
+    prefixes: &[DriverPrefix],
+    search: Option<&SearchDirs>,
+) -> BTreeSet<PathBuf> {
+    let environment = std::env::var_os("LIBRARY_PATH").unwrap_or_default();
+    search
+        .into_iter()
+        .flat_map(|search| search.libraries.iter().cloned())
+        .chain(std::env::split_paths(&environment))
+        .chain(prefixes.iter().map(|prefix| prefix.directory.clone()))
+        .filter_map(|directory| std::fs::canonicalize(directory).ok())
+        .collect()
+}
+
+/// Locate a linker the driver printed: an absolute path, or a bare name that
+/// it leaves to PATH. A relative path names a different file from one working
+/// directory to another, so it identifies nothing.
+fn locate_printed(printed: &Path, search: Option<&SearchDirs>) -> Result<Located> {
+    if !printed.is_absolute() && !is_bare_name(printed) {
+        bail!(
+            "the linker driver runs `{}`, which depends on the working directory",
+            printed.display()
+        );
+    }
+    let name = printed
+        .file_name()
+        .ok_or_else(|| eyre::eyre!("the linker driver named no linker"))?;
+    Located::program(name, printed, search)
+        .wrap_err_with(|| format!("failed to find the linker `{}`", printed.display()))
+}
+
+/// Read the link command from what `-###` prints: each command on a line of
+/// its own after a space, the link last.
+fn parse_link_command(report: &str) -> Option<Vec<String>> {
+    let line = report.lines().rfind(|line| line.starts_with(' '))?;
+    let mut words = split_command(line)?;
+    // GCC names a temporary file here, different on every run.
+    words.retain(|word| !word.starts_with("-plugin-opt=-fresolution="));
+    words
+        .first()
+        .is_some_and(|program| !program.is_empty())
+        .then_some(words)
+}
+
+/// Split a printed command into words. Clang quotes every word and GCC only
+/// those that need it; both escape with a backslash inside the quotes.
+fn split_command(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut characters = line.chars().peekable();
+    loop {
+        while characters.next_if_eq(&' ').is_some() {}
+        if characters.peek().is_none() {
+            return Some(words);
+        }
+        let mut word = String::new();
+        let mut quoted = false;
+        loop {
+            match characters.next() {
+                Some('"') => quoted = !quoted,
+                Some('\\') => word.push(characters.next()?),
+                Some(' ') if !quoted => break,
+                Some(character) => word.push(character),
+                None if quoted => return None,
+                None => break,
+            }
+        }
+        words.push(word);
+    }
 }
 
 /// Version of the linker the driver selects, as opposed to the driver itself,

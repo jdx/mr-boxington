@@ -869,6 +869,242 @@ fn a_plist_string_is_read_by_its_key() {
 /// to have applied the platform gate, so the shim applies it itself rather
 /// than trusting the variable it was handed.
 #[test]
+fn a_dry_run_shows_the_link_command() {
+    let words = |words: &[&str]| Some(words.iter().map(|word| word.to_string()).collect());
+
+    // Clang quotes every word.
+    assert_eq!(
+        parse_link_command(
+            "clang version 21.1.8\nInstalledDir: /usr/lib/llvm-21/bin\n \
+             \"/opt/my tools/ld.bfd\" \"-z\" \"relro\" \"-L/a\\\"b\"\n"
+        ),
+        words(&["/opt/my tools/ld.bfd", "-z", "relro", "-L/a\"b"])
+    );
+    // GCC quotes some, prints more after the command, and names a temporary
+    // file that must not reach the key.
+    assert_eq!(
+        parse_link_command(
+            "Using built-in specs.\nCOLLECT_GCC=gcc\nCOLLECT_GCC_OPTIONS='-dumpdir' 'a.'\n \
+             /usr/libexec/gcc/15/collect2 \"-plugin-opt=-fresolution=/tmp/ccA.res\" \
+             -fuse-ld=gold -lc\nCOLLECT_GCC_OPTIONS='-dumpdir' 'a.'\n"
+        ),
+        words(&["/usr/libexec/gcc/15/collect2", "-fuse-ld=gold", "-lc"])
+    );
+    for unreadable in [
+        "",
+        "clang version 21.1.8\n",
+        " \"\" \"-lc\"\n",
+        " \"/bin/ld\n",
+    ] {
+        assert_eq!(parse_link_command(unreadable), None, "{unreadable:?}");
+    }
+}
+
+/// An object a configuration file adds is keyed by content. Anything that can
+/// lead the linker to files the key does not hold refuses the link.
+#[cfg(unix)]
+#[test]
+fn a_link_command_is_described_whole_or_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let linker = directory.path().join("ld");
+    let object = directory.path().join("extra.o");
+    std::fs::write(&linker, "one").unwrap();
+    let script = directory.path().join("link.ld");
+    let shared = directory.path().join("libextra.so");
+    let elf = |kind: u8, rest: &str| {
+        let mut content = b"\x7fELF\x02\x01\x01".to_vec();
+        content.resize(16, 0);
+        content.extend([kind, 0]);
+        content.extend(rest.as_bytes());
+        content
+    };
+    std::fs::write(&object, elf(1, "one")).unwrap();
+    std::fs::write(&shared, elf(3, "one")).unwrap();
+    std::fs::write(&script, "SECTIONS {}").unwrap();
+    let (object, script) = (object.to_str().unwrap(), script.to_str().unwrap());
+    let shared = shared.to_str().unwrap();
+    let (known, added) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let known_directory = format!("-L{}/.", known.path().display());
+    let added_directory = format!("-L{}", added.path().display());
+    let directories = BTreeSet::from([known.path().canonicalize().unwrap()]);
+    let digest = |added: &[&str]| {
+        let mut command = vec![
+            "/bin/ld",
+            "-z",
+            "relro",
+            "-m",
+            "elf_x86_64",
+            &known_directory,
+            "-lc",
+        ];
+        command.extend_from_slice(added);
+        let command = command.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        link_digest(&command, &link_files(&linker, &command, &directories)?)
+    };
+
+    let plain = digest(&[]).unwrap();
+    assert_eq!(digest(&[]).unwrap(), plain);
+    assert_ne!(digest(&["-z", "now"]).unwrap(), plain);
+    std::fs::write(&linker, "two").unwrap();
+    assert_ne!(digest(&[]).unwrap(), plain, "a linker replaced in place");
+    let with_object = digest(&[object]).unwrap();
+    std::fs::write(object, elf(1, "two")).unwrap();
+    assert_ne!(digest(&[object]).unwrap(), with_object);
+
+    // glibc's `libc.so` names it, so `-lc` reads it.
+    let before = digest(&[]).unwrap();
+    std::fs::write(known.path().join("libc_nonshared.a"), "one").unwrap();
+    assert_ne!(digest(&[]).unwrap(), before);
+
+    // GCC loads its plugin, and the plugin runs the wrapper it is told of.
+    let wrapper = directory.path().join("lto-wrapper");
+    write_program(&wrapper, &elf(3, "one"));
+    let wrapper = wrapper.to_str().unwrap();
+    let wrapper_option = format!("-plugin-opt={wrapper}");
+    for (file, plugin) in [
+        (shared, &["-plugin", shared][..]),
+        (wrapper, &[&wrapper_option]),
+    ] {
+        let before = digest(plugin).unwrap();
+        std::fs::write(file, elf(3, "two")).unwrap();
+        assert_ne!(digest(plugin).unwrap(), before, "{plugin:?}");
+    }
+
+    let version_script = format!("--version-script={script}");
+    let response = format!("@{script}");
+    for refused in [
+        &["-T", script][..],
+        &["-Tlink.ld"],
+        &[script],
+        &[&version_script],
+        &["--dynamic-list", script],
+        &[&response],
+        &["extra.o"],
+        &["-lextra"],
+        &["-latomic"],
+        // It can name other libraries, which the linker reads as well.
+        &[shared],
+        &[&added_directory],
+        &["-L"],
+        // This package's own manifest, found from the working directory.
+        &["-plugin", "Cargo.toml"],
+        &["-plugin"],
+        &["-plugin-opt=dwo_dir=/opt/dwo"],
+        &["-plugin-opt=-pass-through=-lextra"],
+        &["--other=-fresolution=/tmp/a.res"],
+        &["-rpath", "/opt/lib"],
+        &["/nonexistent/extra.o"],
+    ] {
+        assert!(digest(refused).is_err(), "{refused:?}");
+    }
+}
+
+/// The identity follows the link the driver would run: its linker, by path
+/// and content, and its options, even where `-print-prog-name=ld` and the
+/// version line stay the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_drivers_own_link_is_resolved_from_a_dry_run() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let script = |name: &str, body: &str| {
+        let path = directory.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let ld = directory.path().join("ld");
+    let selected = directory.path().join("ld.bfd");
+    let wrapped = script("ld.wrapped", "exec ld.bfd \"$@\"");
+    write_program(&ld, b"\x7fELF");
+    write_program(&selected, b"\x7fELF");
+    // Answers a dry run with `command`, and names `ld.*` as asked or `ld`.
+    let driver = |command: &str| {
+        script(
+            "driver",
+            &format!(
+                "case $1 in -###) echo ' {command}' >&2;; \
+                 -print-prog-name=ld.bfd) echo '{}';; *) echo '{}';; esac",
+                selected.display(),
+                ld.display()
+            ),
+        )
+    };
+    let resolve = |command: &str| resolve_driver_link(&driver(command), &[], &[], None);
+
+    let clang = resolve(&format!("\"{}\" \"-z\" \"relro\"", selected.display())).unwrap();
+    assert_eq!(clang.linker.path, selected);
+    let hardened = resolve(&format!("\"{}\" \"-z\" \"norelro\"", selected.display())).unwrap();
+    assert_ne!(clang.content, hardened.content, "options are part of it");
+
+    assert_eq!(resolve("/x/collect2 -lc").unwrap().linker.path, ld);
+
+    // A linker or a configuration that was replaced and put back reads the
+    // same, but does not look untouched.
+    let configuration = directory.path().join("cc.cfg");
+    std::fs::write(&configuration, "").unwrap();
+    let configured = format!(
+        "Configuration file: {}\n {} -lc",
+        configuration.display(),
+        ld.display()
+    );
+    let driver = script("configured", &format!("cat >&2 <<'END'\n{configured}\nEND"));
+    let describe = || resolve_driver_link(&driver, &[], &[], None).unwrap();
+    for file in [&ld, &configuration] {
+        let before = describe();
+        assert_eq!(describe().state, before.state);
+        let aside = file.with_extension("aside");
+        std::fs::rename(file, &aside).unwrap();
+        std::fs::copy(&aside, file).unwrap();
+        std::fs::rename(&aside, file).unwrap();
+        let after = describe();
+        assert_eq!(after.content, before.content);
+        assert_ne!(after.state, before.state, "{}", file.display());
+    }
+    assert_eq!(
+        resolve("/x/collect2 -fuse-ld=bfd -lc").unwrap().linker.path,
+        selected,
+        "a specs file adds the option to the collect2 command alone"
+    );
+
+    assert!(resolve("tools/ld -lc").is_err(), "a relative linker");
+    let wrapped = resolve(&format!("{} -lc", wrapped.display()));
+    assert!(wrapped.is_err(), "a script runs a linker it does not name");
+    assert!(resolve_driver_link(&script("silent", "exit 0"), &[], &[], None).is_err());
+
+    // The host's own driver, whichever it is, answers the same way twice.
+    if let Ok(driver) = which::which("cc") {
+        let search = search_dirs(&driver);
+        let resolve_in = |mode: &str, prefixes: &[DriverPrefix]| {
+            resolve_driver_link(
+                &driver,
+                &[mode, "-nodefaultlibs"],
+                prefixes,
+                search.as_ref(),
+            )
+            .unwrap()
+        };
+        let resolve = |mode: &str| resolve_in(mode, &[]);
+        let program = resolve("-pie");
+        assert!(program.linker.path.is_absolute() && program.linker.path.exists());
+        assert_eq!(program.content, resolve("-pie").content);
+        assert_ne!(program.content, resolve("-shared").content);
+
+        // A `-B` directory comes before the driver's own.
+        let linkers = tempfile::tempdir().unwrap();
+        std::fs::copy(&program.linker.path, linkers.path().join("ld")).unwrap();
+        if let Ok(prefix) = DriverPrefix::read(linkers.path())
+            && program.linker.path.file_name() == Some(OsStr::new("ld"))
+        {
+            let prefixed = resolve_in("-pie", &[prefix]);
+            assert_eq!(prefixed.linker.path, linkers.path().join("ld"));
+            assert_ne!(prefixed.content, program.content);
+        }
+    }
+}
+
+#[test]
 fn the_platform_gate_does_not_depend_on_who_set_the_variable() {
     assert_eq!(
         crate::session::cache_links_supported(),
@@ -888,7 +1124,7 @@ fn relative_linker_searches_key_the_identity_by_working_directory() {
 
     const CHILD: &str = "MBX_TEST_LINKER_DIRECTORY_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        assert!(identity_for(None, None, &[], OsStr::new("rustc"), None).is_err());
+        assert!(identity_for(None, None, None, &[], OsStr::new("rustc"), None).is_err());
         return;
     }
     if which::which("cc").is_err() {
