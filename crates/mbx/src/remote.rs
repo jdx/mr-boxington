@@ -463,16 +463,18 @@ fn oci_client(config: &Config, url: &Url, namespace: String) -> Result<RemoteCac
     .with_write_stall_budget(config.http.write_stall_budget))
 }
 
-/// Where [`oci_client`] takes the registry token from. A URL that does not
-/// parse is left for that function to explain.
+/// Where [`oci_client`] takes the registry token from.
 fn oci_credential_origin(config: &Config) -> Result<CredentialOrigin> {
-    let url = config
-        .remote
-        .url
-        .as_deref()
-        .and_then(|url| url.trim().parse::<Url>().ok());
-    let host = url.as_ref().and_then(Url::host_str);
+    let registry = oci_registry(config);
+    let host = registry.as_ref().and_then(Url::host_str);
     Ok(oci_token(config, host, github_token())?.1)
+}
+
+/// The registry [`oci_client`] talks to, spelled the way it spells it. A URL
+/// that does not parse is left for that function to explain.
+fn oci_registry(config: &Config) -> Option<Url> {
+    let url = config.remote.url.as_deref()?.trim().parse().ok()?;
+    Some(parse_oci_url(&url).ok()?.0)
 }
 
 fn github_token() -> Option<String> {
@@ -1053,6 +1055,20 @@ mod tests {
         ] {
             assert_eq!(token_for(url, None), None, "{url}");
             assert_eq!(token_for(url, Some("own")).as_deref(), Some("own"), "{url}");
+        }
+    }
+
+    #[test]
+    fn credentials_are_reported_for_the_registry_the_client_uses() {
+        for url in [
+            "oci://ghcr.io/acme/cache",
+            " oci://GHCR.io/acme/cache\n",
+            "oci://ghcr%2eio/acme/cache",
+        ] {
+            let mut config = Config::for_test(std::path::Path::new("."));
+            config.remote.url = Some(url.into());
+            let registry = oci_registry(&config).unwrap();
+            assert_eq!(registry.host_str(), Some(GITHUB_REGISTRY), "{url:?}");
         }
     }
 
