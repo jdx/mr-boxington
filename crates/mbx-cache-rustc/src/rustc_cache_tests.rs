@@ -4658,7 +4658,8 @@ fn linker_features_without_lld_is_keyed_for_libraries_and_native_linux_links() {
         );
         assert!(library.unwrap().arguments.contains(&keyed));
 
-        // What rustc passes for each, as `--print link-args` shows it.
+        // What rustc passes for each on x86_64-unknown-linux-gnu, the one
+        // target that accepts the option, as `--print link-args` shows it.
         for (flags, mode) in [
             (&["--crate-type=cdylib"][..], &["-shared"][..]),
             (&["--test", "-Crelocation-model=pic"], &["-pie"]),
@@ -4686,6 +4687,22 @@ fn linker_features_without_lld_is_keyed_for_libraries_and_native_linux_links() {
             let parsed = parse(&arguments, native_links()).unwrap();
             let expected = [mode, &["-nodefaultlibs"]].concat();
             assert_eq!(parsed.driver_link_mode(), Some(expected), "{flags:?}");
+        }
+        for (flag, default_libraries) in [
+            ("-Cdefault-linker-libraries", true),
+            ("-Cdefault-linker-libraries=yes", true),
+            ("-Cdefault-linker-libraries=no", false),
+        ] {
+            let arguments = ["--test", "--emit=dep-info,link", without_lld, flag];
+            let mode = parse(&arguments, native_links())
+                .unwrap()
+                .driver_link_mode()
+                .unwrap();
+            assert_eq!(
+                !mode.contains(&"-nodefaultlibs"),
+                default_libraries,
+                "{flag}"
+            );
         }
 
         // rustc selects the linker without the option, and `-fuse-ld` with it.

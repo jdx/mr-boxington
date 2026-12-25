@@ -307,8 +307,9 @@ On Linux, `-C linker-features=-lld` caches too. By default, rustc on
 option, `cc` runs its own default linker. mbx asks `cc` for the link command it
 would run, and puts the linker's path, version, and content and the command's
 options into the key, so a change to a Clang configuration file misses. A
-configuration that adds a linker script, a library, or an option mbx does not
-know to every link bypasses.
+configuration that adds a linker script, a library, a library directory, or an
+option mbx does not know to every link bypasses. So does
+`-C default-linker-libraries=yes`, with which `cc` adds libraries itself.
 Libraries built with the option are cached on every platform. Any other value
 bypasses: `-lld` is the only one stable rustc accepts.
 

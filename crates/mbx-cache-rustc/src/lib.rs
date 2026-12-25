@@ -670,7 +670,9 @@ impl RustcInvocation {
                 let Argument::Plain(value) = argument else {
                     return None;
                 };
-                let (option, value) = value.strip_prefix("--codegen=")?.split_once('=')?;
+                let value = value.strip_prefix("--codegen=")?;
+                // A switch given without a value is on.
+                let (option, value) = value.split_once('=').unwrap_or((value, "yes"));
                 (option == name).then_some(value)
             })
         };
@@ -698,7 +700,12 @@ impl RustcInvocation {
             (false, false, true) => vec!["-pie"],
             (false, false, false) => vec!["-no-pie"],
         };
-        mode.push("-nodefaultlibs");
+        let default_libraries = codegen("default-linker-libraries")
+            .next_back()
+            .is_some_and(|value| matches!(value, "y" | "yes" | "on" | "true"));
+        if !default_libraries {
+            mode.push("-nodefaultlibs");
+        }
         Some(mode)
     }
 
