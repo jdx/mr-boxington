@@ -1100,7 +1100,7 @@ fn validate_archive_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum ArchiveRoot {
     Doc,
     Parts,
@@ -1171,15 +1171,14 @@ fn check_archive(archive: &Path) -> Result<()> {
         input.seek(std::io::SeekFrom::Start(end))?;
         files.insert((entry.root, entry.path));
     }
-    // `w` and `w/index.html` cannot both be files.
-    for (root, path) in &files {
-        if path
-            .ancestors()
-            .skip(1)
-            .any(|parent| files.contains(&(*root, parent.to_path_buf())))
-        {
-            bail!("cached rustdoc path is below another file");
-        }
+    // `w` and `w/index.html` cannot both be files. Paths sort by component, so
+    // whatever is below a file comes right after it.
+    if files
+        .iter()
+        .zip(files.iter().skip(1))
+        .any(|((root, file), (next_root, next))| root == next_root && next.starts_with(file))
+    {
+        bail!("cached rustdoc path is below another file");
     }
     Ok(())
 }
@@ -1686,6 +1685,12 @@ mod tests {
         check_archive(archive(&[good, ("parts/lib.json", 1)]).path()).unwrap();
         // The roots are separate directories.
         check_archive(archive(&[good, ("parts/widget", 1)]).path()).unwrap();
+        // Neither is a name that only starts the same, and a deep one is no
+        // slower to check than its length.
+        let deep = format!("doc/{}x", "d/".repeat(500_000));
+        check_archive(archive(&[good, ("doc/widget-2", 1), (&deep, 1)]).path()).unwrap();
+        let conflict = [("doc/widget-2", 1), good, ("doc/widget", 1)];
+        assert!(check_archive(archive(&conflict).path()).is_err());
         for bad in [
             ("doc/../escaped", 1),
             ("doc/widget", 1),
