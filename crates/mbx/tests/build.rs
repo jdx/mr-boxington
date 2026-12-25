@@ -12408,6 +12408,33 @@ fn build_script_output_built_with_native_cflags_stays_with_its_processor() {
     assert!(!executed("nehalem", "-O2"));
 }
 
+/// A crate `app` that depends on a stand-in for `sqlx`.
+fn write_sqlx_workspace(root: &Path) {
+    for (name, manifest, source) in [
+        ("sqlx", "", "pub fn connect() {}\n"),
+        (
+            "app",
+            "\n[dependencies]\nsqlx = { path = \"../sqlx\" }\n",
+            "pub fn run() { sqlx::connect() }\n",
+        ),
+    ] {
+        std::fs::create_dir_all(root.join(name).join("src")).unwrap();
+        std::fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{manifest}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join(name).join("src/lib.rs"), source).unwrap();
+    }
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\", \"sqlx\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+}
+
 /// SQLx's query macros compile a crate against a database's schema and leave
 /// no record of it, so only a crate checked against saved query data is cached.
 #[test]
@@ -12417,29 +12444,7 @@ fn a_crate_checked_against_a_live_database_is_not_restored() {
     let run = |saved: Option<&str>, settings: &[(&str, &str)]| {
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
-        for (name, manifest, source) in [
-            ("sqlx", "", "pub fn connect() {}\n"),
-            (
-                "app",
-                "\n[dependencies]\nsqlx = { path = \"../sqlx\" }\n",
-                "pub fn run() { sqlx::connect() }\n",
-            ),
-        ] {
-            std::fs::create_dir_all(root.join(name).join("src")).unwrap();
-            std::fs::write(
-                root.join(name).join("Cargo.toml"),
-                format!(
-                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{manifest}"
-                ),
-            )
-            .unwrap();
-            std::fs::write(root.join(name).join("src/lib.rs"), source).unwrap();
-        }
-        std::fs::write(
-            root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"app\", \"sqlx\"]\nresolver = \"2\"\n",
-        )
-        .unwrap();
+        write_sqlx_workspace(root);
         if let Some(saved) = saved {
             std::fs::create_dir(root.join(".sqlx")).unwrap();
             std::fs::write(root.join(".sqlx/query-1.json"), saved).unwrap();
@@ -12458,7 +12463,7 @@ fn a_crate_checked_against_a_live_database_is_not_restored() {
         )
     };
 
-    let live = [("DATABASE_URL", "sqlite:app.db")];
+    let live = [("DATABASE_URL", "sqlite:app.db"), ("SQLX_OFFLINE", "false")];
     let offline = [("DATABASE_URL", "sqlite:app.db"), ("SQLX_OFFLINE", "true")];
     // `sqlx` itself is cached either way; only the crate that uses it is not.
     assert_eq!(run(None, &live), (0, 1, 1));
@@ -12466,6 +12471,52 @@ fn a_crate_checked_against_a_live_database_is_not_restored() {
     assert_eq!(run(Some("{}"), &offline), (1, 1, 0));
     assert_eq!(run(Some("{}"), &offline), (2, 0, 0));
     assert_eq!(run(Some("{\"changed\":true}"), &offline), (1, 1, 0));
+}
+
+/// Restored scheduler state must not vouch for a crate that was checked against
+/// a database, or against saved answers the restoring checkout may not have.
+#[test]
+fn exported_scheduler_state_leaves_out_crates_that_use_sqlx() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    write_sqlx_workspace(root);
+    generate_lockfile(root);
+    let store = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let bundle = scratch.path().join("bundle");
+    let settings = [
+        ("DATABASE_URL", "sqlite:app.db"),
+        ("SQLX_OFFLINE", "false"),
+        ("MBX_TARGET_VIEWS", "0"),
+    ];
+    let report = scratch.path().join("report.json");
+    build_with(root, store.path(), &report, &settings);
+    let imported = tempfile::tempdir().unwrap();
+    for (command, store) in [("export", store.path()), ("import", imported.path())] {
+        if command == "import" {
+            std::fs::remove_dir_all(root.join("target")).unwrap();
+            std::fs::create_dir(root.join("target")).unwrap();
+        }
+        let output = mbx_command()
+            .current_dir(root)
+            .args(["cache", command])
+            .arg(&bundle)
+            .envs(settings)
+            .env("MBX_CACHE_DIR", store)
+            .env_remove("CARGO_TARGET_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(root.join("target/debug").exists());
+    let (stats, _) = build_with(root, imported.path(), &report, &settings);
+    // `app` runs rustc again, and Cargo starts none for `sqlx` itself.
+    assert_eq!(stats["bypasses"]["live-database"], 1, "{stats}");
+    assert_eq!((count(&stats, "hits"), compiled(&stats)), (0, 0), "{stats}");
 }
 
 /// Cargo takes restored scheduler state for fresh and runs no compiler, so

@@ -23,6 +23,15 @@ use std::sync::OnceLock;
 /// must not answer for one stored since.
 pub(crate) const KEY: &str = "mbx=sqlx-offline";
 
+/// What a crate's query macros read in place of a database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueryData {
+    /// The value of [`KEY`]: which saved answers win where two directories
+    /// hold one for the same query.
+    pub(crate) selection: String,
+    pub(crate) inputs: Vec<ActionInput>,
+}
+
 /// The variable SQLx reads its database from, unless `sqlx.toml` renames it.
 const DATABASE_URL: &str = "DATABASE_URL";
 
@@ -34,7 +43,7 @@ const DATABASE_URL: &str = "DATABASE_URL";
 pub(crate) fn query_inputs(
     invocation: &RustcInvocation,
     working_dir: &Path,
-) -> Result<Option<Vec<ActionInput>>, BypassReason> {
+) -> Result<Option<QueryData>, BypassReason> {
     if !invocation.has_extern("sqlx") {
         return Ok(None);
     }
@@ -46,16 +55,16 @@ pub(crate) fn query_inputs(
     {
         return Ok(None);
     }
-    let inputs = offline_inputs(&manifest_dir, working_dir, |name| std::env::var_os(name))?;
+    let data = offline_data(&manifest_dir, working_dir, |name| std::env::var_os(name))?;
     // The last of those keys is built after rustc has run. A file rewritten in
     // between may or may not be the one the macros read, so the result cannot
     // be stored under either version.
-    static FIRST: OnceLock<Vec<ActionInput>> = OnceLock::new();
-    let first = FIRST.get_or_init(|| inputs.clone());
-    if *first != inputs {
+    static FIRST: OnceLock<QueryData> = OnceLock::new();
+    let first = FIRST.get_or_init(|| data.clone());
+    if *first != data {
         return Err(BypassReason::InputChanged(manifest_dir.join(".sqlx")));
     }
-    Ok(Some(inputs))
+    Ok(Some(data))
 }
 
 /// Whether Cargo unpacked this package from a registry or a Git repository.
@@ -100,14 +109,25 @@ fn uses_query_macros(directory: &Path) -> bool {
     })
 }
 
-/// `query!`, `query_as!`, `query_file_scalar_unchecked!`, and the rest.
+/// `query!`, `query_as!`, `query_file_scalar_unchecked!` and the rest, or an
+/// import that gives one of them another name.
 fn names_query_macro(source: &str) -> bool {
     source.match_indices("query").any(|(start, name)| {
-        source[start + name.len()..]
+        let rest = source[start + name.len()..]
             .trim_start_matches(|c: char| c == '_' || c.is_ascii_lowercase())
-            .trim_start()
-            .starts_with('!')
+            .trim_start();
+        rest.starts_with('!') || rest.strip_prefix("as").is_some_and(ends_a_renaming_import)
     })
+}
+
+/// Whether what follows `as` is a new name and the end of a `use` item,
+/// rather than prose or a cast.
+fn ends_a_renaming_import(after_as: &str) -> bool {
+    let name = after_as.trim_start();
+    let rest = name.trim_start_matches(|c: char| c == '_' || c.is_alphanumeric());
+    name.len() < after_as.len()
+        && rest.len() < name.len()
+        && rest.trim_start().starts_with([';', ',', '}'])
 }
 
 /// The offline query data and `sqlx.toml` a crate's macros read, or a bypass
@@ -115,23 +135,24 @@ fn names_query_macro(source: &str) -> bool {
 ///
 /// SQLx releases differ in which `.env` files they read and which of them
 /// wins, so any file one of them could read is enough to count as online.
-fn offline_inputs(
+fn offline_data(
     manifest_dir: &Path,
     working_dir: &Path,
     environment: impl Fn(&str) -> Option<OsString>,
-) -> Result<Vec<ActionInput>, BypassReason> {
+) -> Result<QueryData, BypassReason> {
     let dotenv = manifest_dir
         .ancestors()
-        .filter_map(|directory| std::fs::read(directory.join(".env")).ok())
-        .map(|text| parse_dotenv(&String::from_utf8_lossy(&text)))
+        .filter_map(read_dotenv)
         .collect::<Vec<_>>();
     // A variable that is set wins over every file, even when it is empty.
-    let values = |name: &str| -> Vec<String> {
+    let values = |files: &[Variables], name: &str| -> Vec<String> {
         environment(name).map_or_else(
             || {
-                dotenv
+                files
                     .iter()
-                    .filter_map(|file| file.get(name).cloned())
+                    .filter_map(|file| file.get(name))
+                    .flatten()
+                    .cloned()
                     .collect()
             },
             |value| vec![value.to_string_lossy().into_owned()],
@@ -146,15 +167,19 @@ fn offline_inputs(
             let name = table.get("common")?.get("database-url-var")?.as_str()?;
             Some(name.to_owned())
         });
-    let offline = values("SQLX_OFFLINE");
-    let offline = !offline.is_empty()
-        && offline
-            .iter()
-            .all(|value| value.eq_ignore_ascii_case("true") || value == "1");
-    if !offline {
+    // SQLx 0.9 merges the files; earlier releases read one, the package's own
+    // or else the nearest above the directory rustc runs in.
+    let nearest = std::iter::once(manifest_dir)
+        .chain(working_dir.ancestors())
+        .find_map(read_dotenv);
+    for files in [&dotenv[..], nearest.as_slice()] {
+        let offline = values(files, "SQLX_OFFLINE");
+        if !offline.is_empty() && offline.iter().all(|value| is_true(value)) {
+            continue;
+        }
         // SQLx only honors a renamed variable since 0.9.
         for name in [DATABASE_URL].into_iter().chain(url_variable.as_deref()) {
-            if values(name).iter().any(|value| !value.is_empty()) {
+            if values(files, name).iter().any(|value| !value.is_empty()) {
                 return Err(BypassReason::LiveDatabase(name.to_owned()));
             }
         }
@@ -166,42 +191,83 @@ fn offline_inputs(
             path: config,
         });
     }
-    let directories = values("SQLX_OFFLINE_DIR")
-        .into_iter()
-        .filter(|directory| !directory.is_empty())
-        .map(|directory| working_dir.join(directory))
-        .chain(
-            manifest_dir
-                .ancestors()
-                .map(|directory| directory.join(".sqlx")),
-        );
-    for directory in directories {
-        let Ok(entries) = std::fs::read_dir(&directory) else {
+    // SQLx asks the directory a variable selects before the ones above the
+    // package. The inputs name files by path and not by who asked for them, so
+    // the selected answers go into the key by themselves too.
+    let mut selection = String::from("1");
+    for directory in values(&dotenv, "SQLX_OFFLINE_DIR") {
+        if directory.is_empty() {
             continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !(name.starts_with("query-") && name.ends_with(".json")) {
-                continue;
-            }
-            let path = entry.path();
-            let digest =
-                CacheDigest::blake3_file(&path).map_err(|error| BypassReason::InputRead {
-                    path: path.clone(),
-                    message: error.to_string(),
-                })?;
-            inputs.push(ActionInput { path, digest });
+        }
+        let saved = saved_queries(&working_dir.join(directory))?;
+        for input in &saved {
+            let name = input.path.file_name().unwrap_or_default();
+            selection += &format!("\n{} {}", name.to_string_lossy(), input.digest.hash);
+        }
+        selection.push_str("\n;");
+        inputs.extend(saved);
+    }
+    for directory in manifest_dir.ancestors() {
+        inputs.extend(saved_queries(&directory.join(".sqlx"))?);
+        // Where SQLx kept every answer before 0.7.
+        let single = directory.join("sqlx-data.json");
+        if single.is_file() {
+            inputs.push(input(single)?);
         }
     }
     inputs.sort_by(|a, b| a.path.cmp(&b.path));
     inputs.dedup();
-    Ok(inputs)
+    if selection != "1" {
+        selection = CacheDigest::blake3(selection.as_bytes()).hash;
+    }
+    Ok(QueryData { selection, inputs })
+}
+
+/// The `query-*.json` files in `directory`, sorted by name.
+fn saved_queries(directory: &Path) -> Result<Vec<ActionInput>, BypassReason> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Ok(Vec::new());
+    };
+    let mut paths = entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("query-") && name.ends_with(".json"))
+        })
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths.into_iter().map(input).collect()
+}
+
+fn input(path: PathBuf) -> Result<ActionInput, BypassReason> {
+    match CacheDigest::blake3_file(&path) {
+        Ok(digest) => Ok(ActionInput { path, digest }),
+        Err(error) => Err(BypassReason::InputRead {
+            path,
+            message: error.to_string(),
+        }),
+    }
+}
+
+/// Every value a `.env` file gives each name, in order. SQLx takes the last of
+/// some variables and the first of others.
+type Variables = BTreeMap<String, Vec<String>>;
+
+fn is_true(value: &str) -> bool {
+    value.eq_ignore_ascii_case("true") || value == "1"
+}
+
+fn read_dotenv(directory: &Path) -> Option<Variables> {
+    let text = std::fs::read(directory.join(".env")).ok()?;
+    Some(parse_dotenv(&String::from_utf8_lossy(&text)))
 }
 
 /// The variables a `.env` file sets, read as `dotenvy` reads simple lines.
-fn parse_dotenv(text: &str) -> BTreeMap<String, String> {
-    let mut variables = BTreeMap::new();
+fn parse_dotenv(text: &str) -> Variables {
+    let mut variables = Variables::new();
     for line in text.lines() {
         let line = line.trim();
         let line = line.strip_prefix("export ").unwrap_or(line);
@@ -213,10 +279,10 @@ fn parse_dotenv(text: &str) -> BTreeMap<String, String> {
             Some(quote @ ('"' | '\'')) => value[1..].split(quote).next().unwrap_or_default(),
             _ => value.split(" #").next().unwrap_or_default().trim_end(),
         };
-        // The first line naming a variable wins.
         variables
             .entry(name.trim().to_owned())
-            .or_insert_with(|| value.to_owned());
+            .or_default()
+            .push(value.to_owned());
     }
     variables
 }
@@ -230,7 +296,11 @@ mod tests {
         root: &Path,
         environment: &[(&str, &str)],
     ) -> Result<Vec<ActionInput>, BypassReason> {
-        offline_inputs(&root.join("app"), root, |name| {
+        data(root, environment).map(|data| data.inputs)
+    }
+
+    fn data(root: &Path, environment: &[(&str, &str)]) -> Result<QueryData, BypassReason> {
+        offline_data(&root.join("app"), root, |name| {
             environment
                 .iter()
                 .find(|(known, _)| *known == name)
@@ -328,16 +398,68 @@ mod tests {
         assert_ne!(resolve(root, &[]).unwrap(), before);
     }
 
+    /// SQLx before 0.9 reads only the package's own `.env`, and later releases
+    /// read both files.
+    #[test]
+    fn a_flag_in_another_dotenv_file_does_not_make_a_crate_offline() {
+        let project = project();
+        let root = project.path();
+        std::fs::write(root.join(".env"), "SQLX_OFFLINE=true\n").unwrap();
+        std::fs::write(root.join("app/.env"), "DATABASE_URL=sqlite:app.db\n").unwrap();
+        assert!(matches!(
+            resolve(root, &[]),
+            Err(BypassReason::LiveDatabase(_))
+        ));
+        let both = "DATABASE_URL=sqlite:app.db\nSQLX_OFFLINE=true\nSQLX_OFFLINE=false\n";
+        std::fs::write(root.join("app/.env"), both).unwrap();
+        assert!(matches!(
+            resolve(root, &[]),
+            Err(BypassReason::LiveDatabase(_))
+        ));
+        std::fs::write(root.join("app/.env"), "OTHER=1\n").unwrap();
+        assert!(resolve(root, &[]).is_ok());
+        assert!(matches!(
+            resolve(root, &[("DATABASE_URL", "sqlite:app.db")]),
+            Err(BypassReason::LiveDatabase(_))
+        ));
+        std::fs::write(root.join("app/.env"), "SQLX_OFFLINE=true\n").unwrap();
+        assert!(resolve(root, &[("DATABASE_URL", "sqlite:app.db")]).is_ok());
+    }
+
+    #[test]
+    fn the_selected_directory_is_part_of_the_key() {
+        let project = project();
+        let root = project.path();
+        std::fs::write(root.join(".sqlx/query-a.json"), "1").unwrap();
+        std::fs::write(root.join("app/.sqlx/query-a.json"), "2").unwrap();
+        let select = |directory| data(root, &[("SQLX_OFFLINE_DIR", directory)]).unwrap();
+        // The same files either way, but another answer for query `a`.
+        assert_eq!(select(".sqlx").inputs, select("app/.sqlx").inputs);
+        assert_ne!(select(".sqlx"), select("app/.sqlx"));
+        assert_eq!(select(""), data(root, &[]).unwrap());
+    }
+
+    #[test]
+    fn the_single_data_file_of_older_releases_is_an_input() {
+        let project = project();
+        let root = project.path();
+        let file = root.join("sqlx-data.json");
+        std::fs::write(&file, "{}").unwrap();
+        let inputs = resolve(root, &[]).unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].path, file);
+    }
+
     #[test]
     fn reads_simple_dotenv_lines() {
         let variables = parse_dotenv(
             "# comment\nexport A=1\nB = \"two # words\" # note\nC='x'\nD=y # note\nA=2\nbroken\n",
         );
-        let value = |name: &str| variables.get(name).map(String::as_str);
-        assert_eq!(value("A"), Some("1"));
-        assert_eq!(value("B"), Some("two # words"));
-        assert_eq!(value("C"), Some("x"));
-        assert_eq!(value("D"), Some("y"));
+        let value = |name: &str| variables.get(name).map(|values| values.join(","));
+        assert_eq!(value("A").as_deref(), Some("1,2"));
+        assert_eq!(value("B").as_deref(), Some("two # words"));
+        assert_eq!(value("C").as_deref(), Some("x"));
+        assert_eq!(value("D").as_deref(), Some("y"));
         assert_eq!(value("broken"), None);
     }
 
@@ -347,10 +469,18 @@ mod tests {
             "sqlx::query!(\"SELECT 1\")",
             "query_as!(User, \"\")",
             "sqlx::query_file_scalar_unchecked ! (\"a.sql\")",
+            "use sqlx::query as checked;",
+            "use sqlx::{query_as as typed, Row};",
+            "use sqlx::{Row, query\n    as checked\n};",
         ] {
             assert!(names_query_macro(source), "{source}");
         }
-        for source in ["sqlx::query(\"SELECT 1\")", "query_as::<_, User>(sql)", ""] {
+        for source in [
+            "sqlx::query(\"SELECT 1\")",
+            "query_as::<_, User>(sql)",
+            "// Run the query as a transaction.",
+            "",
+        ] {
             assert!(!names_query_macro(source), "{source}");
         }
     }

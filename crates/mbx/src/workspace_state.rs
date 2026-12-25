@@ -12,7 +12,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
-pub(crate) const ATTACHMENT: &str = "cargo-workspace-state-v1";
+/// Bundles under the first version's name do not say whether they hold code for
+/// one processor or crates checked against a live database, so they restore no
+/// scheduler state.
+pub(crate) const ATTACHMENT: &str = "cargo-workspace-state-v2";
 const VERSION: u8 = 1;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -89,7 +92,8 @@ pub(crate) fn capture(store: &Path, targets: &[WorkspaceTarget]) -> Result<Expor
         if !target.target_dir.is_dir() || !target.workspace_root.is_dir() {
             continue;
         }
-        let host_cpu = if compiled_for_host(&target.target_dir)? {
+        let recorded = scan_fingerprints(&target.target_dir)?;
+        let host_cpu = if recorded.native {
             match crate::host_cpu::of_workspace(&target.workspace_root) {
                 Ok(host_cpu) => Some(host_cpu),
                 Err(error) => {
@@ -107,6 +111,7 @@ pub(crate) fn capture(store: &Path, targets: &[WorkspaceTarget]) -> Result<Expor
             &cas,
             target,
             host_cpu,
+            &recorded.sqlx_users,
             &executable_digest,
             &mut objects,
         )?);
@@ -131,6 +136,7 @@ fn capture_workspace(
     cas: &LocalCas,
     target: &WorkspaceTarget,
     host_cpu: Option<String>,
+    left_out: &BTreeSet<PathBuf>,
     executable_digest: &CacheDigest,
     objects: &mut BTreeSet<CacheDigest>,
 ) -> Result<WorkspaceState> {
@@ -140,6 +146,9 @@ fn capture_workspace(
     let mut inline_files = Vec::new();
     let mut symlinks = Vec::new();
     for path in tree_entries(&target.target_dir)? {
+        if path.ancestors().any(|parent| left_out.contains(parent)) {
+            continue;
+        }
         let relative = path.strip_prefix(&target.target_dir)?.to_path_buf();
         validate_relative_path(&relative)?;
         let metadata = std::fs::symlink_metadata(&path)?;
@@ -459,9 +468,21 @@ fn tree_entries(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// Whether Cargo's fingerprints record flags that compile for the building
-/// machine's own processor: its rustflags, or a variable a build script reads.
-fn compiled_for_host(target_dir: &Path) -> Result<bool> {
+/// What Cargo's fingerprints say about a target directory that Cargo itself
+/// does not check again once the directory is restored.
+#[derive(Default)]
+struct Recorded {
+    /// Flags that compile for the building machine's own processor are among
+    /// its rustflags, or in a variable a build script reads.
+    native: bool,
+    /// The fingerprint directories of crates that depend on `sqlx`. Their
+    /// macros may have asked a database that has changed since, so they are
+    /// left out: Cargo then compiles those crates again, through the cache.
+    sqlx_users: BTreeSet<PathBuf>,
+}
+
+fn scan_fingerprints(target_dir: &Path) -> Result<Recorded> {
+    let mut recorded = Recorded::default();
     for path in tree_entries(target_dir)? {
         if path
             .extension()
@@ -477,12 +498,41 @@ fn compiled_for_host(target_dir: &Path) -> Result<bool> {
         {
             let text = std::fs::read_to_string(&path)
                 .wrap_err_with(|| format!("could not read {}", path.display()))?;
-            if text.split('"').any(crate::host_cpu::selects_native) {
-                return Ok(true);
+            // Escapes in a recorded value would hide where its words end.
+            let mut strings = Vec::new();
+            match serde_json::from_str(&text) {
+                Ok(json) => collect_strings(json, &mut strings),
+                Err(_) => strings.extend(text.split('"').map(str::to_owned)),
+            }
+            recorded.native |= strings
+                .iter()
+                .any(|value| crate::host_cpu::selects_native(value));
+            // A dependency is recorded by the name the crate knows it under.
+            if strings.iter().any(|name| name == "sqlx")
+                && let Some(unit) = path.parent()
+            {
+                recorded.sqlx_users.insert(unit.to_path_buf());
             }
         }
     }
-    Ok(false)
+    Ok(recorded)
+}
+
+fn collect_strings(json: serde_json::Value, strings: &mut Vec<String>) {
+    match json {
+        serde_json::Value::String(value) => strings.push(value),
+        serde_json::Value::Array(values) => {
+            for value in values {
+                collect_strings(value, strings);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            for value in values.into_values() {
+                collect_strings(value, strings);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn workspace_signature(root: &Path) -> Result<CacheDigest> {
@@ -601,4 +651,36 @@ fn create_symlink(target: &Path, destination: &Path, directory: bool) -> Result<
         std::os::windows::fs::symlink_file(target, destination)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprints_say_what_cargo_would_not_check_again() {
+        let target = tempfile::tempdir().unwrap();
+        let unit = |name: &str, json: &str| {
+            let unit = target.path().join("debug/.fingerprint").join(name);
+            std::fs::create_dir_all(&unit).unwrap();
+            std::fs::write(unit.join("lib.json"), json).unwrap();
+            unit
+        };
+        unit(
+            "plain",
+            r#"{"rustflags":["-O"],"deps":[[1,"sqlx_core",false]]}"#,
+        );
+        let recorded = scan_fingerprints(target.path()).unwrap();
+        assert!(!recorded.native);
+        assert!(recorded.sqlx_users.is_empty());
+
+        // The value ends in a line break, which JSON writes as an escape.
+        let script =
+            r#"{"local":[{"RerunIfEnvChanged":{"var":"CFLAGS","val":"-march=native\n"}}]}"#;
+        unit("script", script);
+        let user = unit("user", r#"{"rustflags":[],"deps":[[1,"sqlx",false,2]]}"#);
+        let recorded = scan_fingerprints(target.path()).unwrap();
+        assert!(recorded.native);
+        assert_eq!(recorded.sqlx_users, BTreeSet::from([user]));
+    }
 }

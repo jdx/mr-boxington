@@ -4504,11 +4504,11 @@ fn unrecorded_inputs(
             .environment
             .insert(crate::host_cpu::KEY.into(), Some(fingerprint));
     }
-    if let Some(inputs) = crate::sqlx::query_inputs(invocation, working_dir)? {
+    if let Some(data) = crate::sqlx::query_inputs(invocation, working_dir)? {
         unrecorded
             .environment
-            .insert(crate::sqlx::KEY.into(), Some("1".into()));
-        unrecorded.inputs = inputs;
+            .insert(crate::sqlx::KEY.into(), Some(data.selection));
+        unrecorded.inputs = data.inputs;
     }
     Ok(unrecorded)
 }

@@ -171,11 +171,17 @@ cargo sqlx prepare --workspace
 SQLX_OFFLINE=true mbx build
 ```
 
-The saved `.sqlx/query-*.json` files and `sqlx.toml` are then part of the key.
+The saved `.sqlx/query-*.json` files, which of them `SQLX_OFFLINE_DIR` selects,
+and `sqlx.toml` are then part of the key. SQLx before 0.9 reads one `.env` file,
+so set `SQLX_OFFLINE` in the environment or in the same file as `DATABASE_URL`.
 A registry or git dependency that uses `sqlx` without its query macros is
 cached either way. Adding a file for `sqlx::migrate!` does not change the key
 unless a build script declares `cargo:rerun-if-changed=migrations`, which SQLx
 recommends for plain Cargo too.
+
+An [exported cache](/github-action#closure-bundles-for-action-transports) leaves
+out Cargo's scheduler state for crates that depend on `sqlx`. The next build
+restores or compiles them under the rules above.
 
 ## Cached results can contain environment values
 
