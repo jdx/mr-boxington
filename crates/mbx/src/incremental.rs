@@ -4,7 +4,6 @@ use crate::retired::{self, RetiredTree};
 use eyre::{Context, Result};
 use mbx_cache_core::CacheDigest;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -426,18 +425,6 @@ impl SizeOnly {
     fn takes(&self, expired: bool) -> bool {
         expired || self.inodes.bytes > self.limit
     }
-
-    /// Whether it too would remove each of `parts`, taken in this order. It
-    /// stops at the first that fits its limit; expired state goes regardless.
-    fn takes_all(&mut self, parts: &[Cow<'_, [FileKey]>], expired: bool) -> bool {
-        parts.iter().all(|files| {
-            let takes = self.takes(expired);
-            if takes {
-                self.inodes.release(files);
-            }
-            takes
-        })
-    }
 }
 
 struct CollectHooks<R, U> {
@@ -546,7 +533,9 @@ fn collect_with_retire_and_unlink(
                 continue;
             }
             let mut evicted = false;
-            let mut gone = Vec::new();
+            // Whether the size settings alone would have come this far: they
+            // stop at the first session that fits.
+            let mut by_size = !spared;
             let before = markers(&unit.directory);
             for session in &unit.sessions {
                 if satisfied(unit, inodes.bytes) {
@@ -565,31 +554,42 @@ fn collect_with_retire_and_unlink(
                 // inside `evict_session`. A file another owner holds, or that
                 // a compile linked after the snapshot, is still on
                 // disk however many measured owners it has left.
-                match evict_session(session, &mut inodes, fslock::LockFile::try_lock) {
-                    Some(true) => {
-                        outcome.removed_sessions += 1;
-                        evicted = true;
-                        gone.push(Cow::from(&session.files));
+                let takes = by_size
+                    && size_only
+                        .as_ref()
+                        .is_some_and(|sweep| sweep.takes(expired(unit)));
+                let why = emptied(unit, takes);
+                let mark = || {
+                    if !holds_finished_session(&unit.directory) {
+                        mark_emptied_since(&unit.directory, why, &before);
                     }
-                    // Renamed out of rustc's reach but only partly removed:
-                    // the unit was still trimmed. rustc's own cleanup of
-                    // unfinished sessions, or the unit's removal, takes
-                    // the rest.
-                    Some(false) => {
-                        evicted = true;
-                        gone.push(Cow::from(taken_from(&session.unfinished(), &session.files)));
+                };
+                let Some(whole) =
+                    evict_session(session, &mut inodes, fslock::LockFile::try_lock, mark)
+                else {
+                    continue;
+                };
+                // The removal touched the crate's directory after the marker.
+                mark();
+                evicted = true;
+                by_size = takes;
+                // Renamed out of rustc's reach but only partly removed, the
+                // unit was still trimmed. rustc's own cleanup of unfinished
+                // sessions, or the unit's removal, takes the rest.
+                if whole {
+                    outcome.removed_sessions += 1;
+                }
+                if takes && let Some(sweep) = &mut size_only {
+                    if whole {
+                        sweep.inodes.release(&session.files);
+                    } else {
+                        sweep
+                            .inodes
+                            .release(&taken_from(&session.unfinished(), &session.files));
                     }
-                    None => {}
                 }
             }
             if evicted {
-                let by_size = !spared
-                    && size_only
-                        .as_mut()
-                        .is_some_and(|sweep| sweep.takes_all(&gone, expired(unit)));
-                if !dry_run && !holds_finished_session(&unit.directory) {
-                    mark_emptied_since(&unit.directory, emptied(unit, by_size), &before);
-                }
                 outcome.session_units.insert(unit.directory.clone());
             } else {
                 outcome.skipped_active_units += 1;
@@ -1495,12 +1495,16 @@ fn session_is_settled(session: &Session, now: u64) -> bool {
 /// compiler ever starts from what is left; rustc collects such a directory once
 /// its lock is free. The lock file goes once the session has.
 ///
+/// `on_unavailable` runs once the session has that name and is still locked,
+/// before the removal, which can take a while.
+///
 /// Returns `None` when the session was kept, and otherwise whether it is
 /// gone entirely. Only files whose last link went are credited.
 fn evict_session(
     session: &Session,
     inodes: &mut Inodes,
     lock_session: impl FnOnce(&mut fslock::LockFile) -> Result<bool, fslock::Error>,
+    on_unavailable: impl FnOnce(),
 ) -> Option<bool> {
     // fslock creates a missing file. A missing lock file means rustc is
     // removing the session, or already has.
@@ -1528,6 +1532,7 @@ fn evict_session(
         warn_walk_error(&session.directory, &error);
         return None;
     }
+    on_unavailable();
     let removed = remove_tree(&unfinished, false, inodes);
     if removed {
         // Removed while still held, as rustc does; rustc also removes a
@@ -1574,14 +1579,20 @@ pub(crate) fn remove_finished_sessions(unit: &Path) -> Result<()> {
                 lock: krate.path().join(lock),
                 files: Vec::new(),
             };
-            evict_session(&session, &mut inodes, |lock| lock.lock().map(|()| true));
+            let mark = || mark_emptied_since(unit, Emptied::Discarded, &before);
+            evict_session(
+                &session,
+                &mut inodes,
+                |lock| lock.lock().map(|()| true),
+                mark,
+            );
             if !std::fs::symlink_metadata(&session.directory)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
             {
                 eyre::bail!("{} could not be removed", session.directory.display());
             }
             // Now, not after the loop: a later session may fail to go.
-            mark_emptied_since(unit, Emptied::Discarded, &before);
+            mark();
         }
     }
     Ok(())
@@ -4117,6 +4128,38 @@ mod tests {
             assert!(!unit.exists());
             assert_eq!(empty_reason(&unit), "collected-disk");
         }
+    }
+
+    /// Removing a large session takes a while, and a compile may look for the
+    /// reason meanwhile. The collection may also not get to finish.
+    #[test]
+    fn a_session_can_be_accounted_for_before_its_files_go() {
+        let checkout = tempfile::tempdir().unwrap();
+        let unit = unit_with_sessions(checkout.path(), "unit", &[("s-1-a-only", 1)]);
+        let (directory, lock) = finished_sessions(&unit).remove(0);
+        let session = Session {
+            directory,
+            lock,
+            files: Vec::new(),
+        };
+        let before = markers(&unit);
+        let mut called = false;
+        let removed = evict_session(
+            &session,
+            &mut Inodes::default(),
+            fslock::LockFile::try_lock,
+            || {
+                called = true;
+                assert!(!holds_finished_session(&unit));
+                assert!(session.unfinished().join("dep-graph.bin").exists());
+                let mut lock = fslock::LockFile::open(&session.lock).unwrap();
+                assert!(!lock.try_lock().unwrap(), "still locked");
+                mark_emptied_since(&unit, Emptied::Size, &before);
+                assert_eq!(empty_reason(&unit), "collected-size");
+            },
+        );
+        assert_eq!(removed, Some(true));
+        assert!(called);
     }
 
     #[test]

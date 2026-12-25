@@ -1716,16 +1716,17 @@ fn collect_low_disk_incremental(
         return false;
     };
     let limit = usage.saturating_sub(shortfall);
+    // State that was in use during the sweep before this one may be over the
+    // budget too.
+    let store_reserve = occupied_store_budget(config, retention, config.gc.max_bytes);
+    let budget = incremental_budget(retention, store_reserve);
     // The disk is short: the last hour's units go too.
     let outcome = match crate::incremental::collect(
         &root,
         Some(limit),
         retention.incremental_max_age,
         false,
-        // The sweep before this one applied what other settings narrow it to.
-        crate::incremental::Disk::Short {
-            size_limit: retention.incremental_max_bytes,
-        },
+        incremental_disk(config, retention, true, budget),
         retention.incremental_max_bytes,
     ) {
         Ok(outcome) => outcome,

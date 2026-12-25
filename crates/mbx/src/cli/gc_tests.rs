@@ -1487,6 +1487,39 @@ fn a_short_disk_is_not_blamed_for_state_the_size_budget_would_remove() {
     }
 }
 
+/// The rounds after the first sweep reach state that was in use during it,
+/// which the combined budget may not have room for either.
+#[test]
+fn later_low_disk_rounds_know_the_combined_budget() {
+    for (room, reason) in [(-1, "collected-size"), (100, "collected-disk")] {
+        let directory = tempfile::tempdir().unwrap();
+        let config = super::cargo_tests::managed_target_config(directory.path());
+        LocalCas::new(config.store_dir())
+            .store_bytes(&CacheDigest::blake3(b"shared"), b"shared")
+            .unwrap();
+        let shared = store::stats(&config.store_dir()).unwrap().total_bytes();
+        let incremental = config.cache_dir.join("incremental");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let checkout = crate::incremental::touch(&incremental, &workspace).unwrap();
+        let unit = checkout.directory.join("blake3/unit");
+        let session = unit.join("widget-0abc/s-1-a-finished");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(session.join("dep-graph.bin"), [0; 200]).unwrap();
+        crate::filetime_compat::set_file_mtime(&session, filetime::FileTime::from_unix_time(1, 0))
+            .unwrap();
+        drop(checkout);
+        let used = crate::incremental::stats(&incremental).unwrap().bytes;
+        let retention = RetentionSettings {
+            max_total_bytes: (shared + used).checked_add_signed(room),
+            ..always_short()
+        };
+        collect_low_disk(&config, &retention);
+        assert!(!unit.exists());
+        assert_eq!(crate::incremental::empty_reason(&unit), reason);
+    }
+}
+
 #[test]
 fn target_report_carries_what_eviction_released_on_disk() {
     let initial = crate::target::CollectionOutcome {
