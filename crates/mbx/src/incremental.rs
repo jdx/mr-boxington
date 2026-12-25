@@ -421,24 +421,14 @@ fn collect_with_unlink(
 /// the spared that it removed.
 struct SizeOnly {
     limit: u64,
-    spared: HashSet<FileKey>,
     done: bool,
 }
 
 impl SizeOnly {
-    fn spare(&mut self, files: &[FileKey]) {
-        if !self.done {
-            self.spared.extend(files.iter().cloned());
-        }
-    }
-
     /// Whether they would remove the next thing the collection does, which
     /// has left `inodes`. Once something fits, they are done.
     fn takes(&mut self, inodes: &Inodes) -> bool {
-        self.done = self.done || {
-            let spared: u64 = self.spared.iter().map(|key| inodes.freed(key)).sum();
-            inodes.bytes.saturating_add(spared) <= self.limit
-        };
+        self.done |= inodes.bytes.saturating_add(inodes.spared_bytes) <= self.limit;
         !self.done
     }
 }
@@ -498,11 +488,7 @@ fn collect_with_retire_and_unlink(
     let mut size_only = match disk {
         Disk::Short {
             size_limit: Some(limit),
-        } if !dry_run => Some(SizeOnly {
-            limit,
-            spared: HashSet::new(),
-            done: false,
-        }),
+        } if !dry_run => Some(SizeOnly { limit, done: false }),
         _ => None,
     };
     // What to record when a unit loses its state. A short disk is the reason
@@ -570,7 +556,7 @@ fn collect_with_retire_and_unlink(
                 // disk however many measured owners it has left.
                 let by_size = size_only.as_mut().is_some_and(|sweep| {
                     if spared {
-                        sweep.spare(&session.files);
+                        inodes.spare(&session.files);
                     }
                     !spared && sweep.takes(&inodes)
                 });
@@ -2002,6 +1988,10 @@ fn file_identity(path: &Path, _metadata: &std::fs::Metadata) -> (FileKey, Option
 struct Inodes {
     files: HashMap<FileKey, (u64, usize)>,
     bytes: u64,
+    /// Files the size settings alone would have kept, and the bytes of those
+    /// that are gone.
+    spared: HashSet<FileKey>,
+    spared_bytes: u64,
 }
 
 impl Inodes {
@@ -2049,12 +2039,10 @@ impl Inodes {
         }
     }
 
-    /// The bytes of a measured file that is gone from the disk, else none.
-    fn freed(&self, key: &FileKey) -> u64 {
-        match self.files.get(key) {
-            Some((bytes, 0)) => *bytes,
-            _ => 0,
-        }
+    /// Follow `files`, which are about to go, as ones the size settings alone
+    /// would have kept.
+    fn spare(&mut self, files: &[FileKey]) {
+        self.spared.extend(files.iter().cloned());
     }
 
     /// A file's last link was removed: whatever owners remain, the data is
@@ -2065,6 +2053,9 @@ impl Inodes {
         {
             *references = 0;
             self.bytes = self.bytes.saturating_sub(*bytes);
+            if self.spared.contains(key) {
+                self.spared_bytes = self.spared_bytes.saturating_add(*bytes);
+            }
         }
     }
 }
@@ -4147,6 +4138,45 @@ mod tests {
         )
         .unwrap();
         assert!(!unit.exists());
+        assert_eq!(empty_reason(&unit), "collected-size");
+    }
+
+    #[test]
+    fn a_file_a_spared_unit_links_makes_no_room_in_the_budget() {
+        let cache = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let state = touch(cache.path(), workspace.path()).unwrap();
+        let bookkeeping = stats(cache.path()).unwrap().bytes;
+        let recent = now_secs() - 40 * 60;
+        let spared = unit_with_sessions(&state.directory, "spared", &[("s-1-a-only", recent)]);
+        // Over the backstop, so not spared. It shares its older session's file.
+        let unit = unit_with_sessions(
+            &state.directory,
+            "unit",
+            &[("s-1-a-old", recent + 1), ("s-2-b-new", recent + 2)],
+        );
+        let old = unit.join("widget-0abc/s-1-a-old");
+        std::fs::remove_file(old.join("dep-graph.bin")).unwrap();
+        std::fs::hard_link(
+            spared.join("widget-0abc/s-1-a-only/dep-graph.bin"),
+            old.join("dep-graph.bin"),
+        )
+        .unwrap();
+        set_mtime(&old, recent + 1);
+        // The size settings would keep the shared file with the spared unit,
+        // so removing the older session leaves 64 bytes against 40.
+        super::collect(
+            cache.path(),
+            Some(0),
+            None,
+            false,
+            Disk::Short {
+                size_limit: Some(bookkeeping + 40),
+            },
+            Some(80),
+        )
+        .unwrap();
+        assert_eq!(empty_reason(&spared), "collected-disk");
         assert_eq!(empty_reason(&unit), "collected-size");
     }
 
