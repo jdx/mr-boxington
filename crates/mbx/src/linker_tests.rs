@@ -1018,27 +1018,73 @@ fn write_script(path: PathBuf, body: &str) -> PathBuf {
     path
 }
 
-/// Only the Nix store vouches for the linker a script runs, also when the
-/// script is reached through a profile's symlink.
+/// The one script accepted as a linker is nixpkgs' wrapper, by the linker it
+/// runs and the options it takes from the environment.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_script_is_a_known_linker_only_in_the_nix_store() {
+fn a_nix_linker_wrapper_is_described_by_what_it_runs() {
     let directory = tempfile::tempdir().unwrap();
-    let store = directory.path().join("store");
-    std::fs::create_dir(&store).unwrap();
-    let script = write_script(store.join("ld"), "exec ld.bfd");
-    let outside = write_script(directory.path().join("ld"), "exec ld.bfd");
-    let profile = directory.path().join("profile-ld");
-    std::os::unix::fs::symlink(&script, &profile).unwrap();
+    let store = directory.path().canonicalize().unwrap().join("store");
+    let program = store.join("binutils/bin/ld");
+    let support = store.join("wrapper/nix-support");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(store.join("wrapper/bin")).unwrap();
+    std::fs::create_dir_all(&support).unwrap();
+    write_program(&program, b"\x7fELF one");
+    let package = store.join("binutils");
+    std::fs::write(support.join("orig-bintools"), package.to_str().unwrap()).unwrap();
+    let run = format!("{} \"$@\"", program.display());
+    let wrapper = write_script(store.join("wrapper/bin/ld"), &run);
+    let digest = |script: &Path, environment: &[(&str, &str)]| {
+        let environment = environment
+            .iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        nix_wrapper_digest(script, &store, environment)
+    };
 
-    assert!(is_store_script(&script, &store));
-    assert!(is_store_script(&profile, &store));
-    assert!(!is_store_script(&outside, &store));
-    assert!(!is_store_script(&store.join("absent"), &store));
-    assert!(!is_store_script(
-        &script,
-        &directory.path().join("no-store")
-    ));
+    let plain = digest(&wrapper, &[]).unwrap();
+    // A profile reaches the wrapper through a symlink.
+    let profile = directory.path().join("ld");
+    std::os::unix::fs::symlink(&wrapper, &profile).unwrap();
+    assert_eq!(digest(&profile, &[]).unwrap(), plain);
+    assert_eq!(
+        digest(&wrapper, &[("NIX_BUILD_TOP", "/tmp/a")]).unwrap(),
+        plain
+    );
+    let library = format!("-rpath /src/outputs/lib  -L{}/openssl/lib", store.display());
+    for option in [
+        ("NIX_LDFLAGS", library.as_str()),
+        ("NIX_LDFLAGS_x86_64_unknown_linux_gnu", "-z now"),
+        ("NIX_HARDENING_ENABLE", "relro bindnow"),
+    ] {
+        assert_ne!(digest(&wrapper, &[option]).unwrap(), plain, "{option:?}");
+    }
+    let outside = format!("-L{}/../lib", store.display());
+    for refused in [
+        ("NIX_LDFLAGS", "-L/opt/lib"),
+        ("NIX_LDFLAGS", "-Llib"),
+        ("NIX_LDFLAGS", outside.as_str()),
+        ("NIX_LDFLAGS_BEFORE", "@options"),
+        ("NIX_CFLAGS_LINK", "-Wl,-T,/src/link.ld"),
+        ("NIX_ENFORCE_PURITY", "1"),
+    ] {
+        assert!(digest(&wrapper, &[refused]).is_err(), "{refused:?}");
+    }
+    write_program(&program, b"\x7fELF two");
+    assert_ne!(digest(&wrapper, &[]).unwrap(), plain);
+
+    // Scripts that do not run the linker their package names, or that are not
+    // in the store, or that run a hook.
+    write_script(wrapper.clone(), "exec ld.bfd \"$@\"");
+    assert!(digest(&wrapper, &[]).is_err(), "a linker found on PATH");
+    let loose = write_script(store.join("ld"), &run);
+    assert!(digest(&loose, &[]).is_err(), "no wrapper package");
+    let copy = write_script(directory.path().join("copy"), &run);
+    assert!(digest(&copy, &[]).is_err(), "outside the store");
+    write_script(wrapper.clone(), &run);
+    digest(&wrapper, &[]).unwrap();
+    std::fs::write(support.join("post-link-hook"), "").unwrap();
+    assert!(digest(&wrapper, &[]).is_err(), "a hook");
 }
 
 /// The identity follows the link the driver would run: its linker, by path
