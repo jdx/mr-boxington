@@ -458,6 +458,7 @@ const NIX_LINK_VARIABLES: &[&str] = &[
     "NIX_BUILD_ID_STYLE",
     "NIX_CC_WRAPPER_",
     "NIX_CFLAGS_LINK",
+    "NIX_CXXSTDLIB_LINK",
     "NIX_DONT_SET_RPATH",
     "NIX_DYNAMIC_LINKER",
     "NIX_HARDENING_ENABLE",
@@ -525,35 +526,61 @@ fn nix_wrapper_link(
         {
             continue;
         }
-        let Some(value) = value
-            .to_str()
-            .filter(|value| names_only_store_files(value, store))
-        else {
-            bail!("`{name}` names a file outside the Nix store, or is not UTF-8");
+        // The wrapper of `cc` adds these options once it has a file to link,
+        // which a dry run has not. They can select another linker.
+        let hidden = ["NIX_CFLAGS_LINK", "NIX_CXXSTDLIB_LINK"]
+            .iter()
+            .any(|variable| name.starts_with(variable));
+        let value = value.to_str().filter(|value| {
+            if hidden {
+                value.trim().is_empty()
+            } else {
+                !name.starts_with("NIX_LDFLAGS") || reads_only_the_store(value, store)
+            }
+        });
+        let Some(value) = value else {
+            bail!("`{name}` has an option that mbx cannot describe");
         };
         options.insert(name.to_owned(), value.to_owned());
     }
     Ok((program, options))
 }
 
-/// Whether the linker options in `value` read files from the `store` alone. A
-/// run path is only text to the linker, and may name any directory.
-fn names_only_store_files(value: &str, store: &Path) -> bool {
-    let mut words = value.split_whitespace();
+/// Whether the linker options in `value` read nothing outside the `store`.
+///
+/// Only options known to read nothing, and directories, are accepted. Any other
+/// word can name a file, or a library that is looked up elsewhere.
+fn reads_only_the_store(value: &str, store: &Path) -> bool {
+    // The wrapper leaves the value unquoted, so its shell expands patterns.
+    if value.contains(['*', '?', '[']) {
+        return false;
+    }
+    let in_store = |path: &Path| {
+        path.is_absolute()
+            && path
+                .canonicalize()
+                .is_ok_and(|path| path.starts_with(store))
+    };
+    let mut words = value.split_ascii_whitespace();
     while let Some(word) = words.next() {
-        let described = if word == "-rpath" {
-            words.next();
-            true
-        } else if let Some(start) = word.find('/') {
-            let path = Path::new(&word[start..]);
-            path.starts_with(store)
-                && !path
-                    .components()
-                    .any(|part| part == std::path::Component::ParentDir)
+        let described = if VALUED_LINK_OPTIONS.contains(&word) {
+            words.next().is_some()
+        } else if word == "-rpath" {
+            // The linker looks there for what a shared library needs. A shell
+            // names the directory it would install to, which need not exist.
+            words.next().is_some_and(|paths| {
+                paths.split(':').map(Path::new).all(|path| {
+                    in_store(path) || (path.is_absolute() && path.symlink_metadata().is_err())
+                })
+            })
+        } else if let Some(directory) = word.strip_prefix("-L") {
+            in_store(Path::new(directory))
         } else {
-            !["-L", "-T", "@"]
-                .iter()
-                .any(|option| word.starts_with(option))
+            PLAIN_LINK_OPTIONS.contains(&word)
+                || (!word.contains('/')
+                    && PLAIN_LINK_PREFIXES
+                        .iter()
+                        .any(|option| word.starts_with(option)))
         };
         if !described {
             return false;

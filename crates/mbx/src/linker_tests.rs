@@ -1054,25 +1054,63 @@ fn a_nix_linker_wrapper_is_described_by_what_it_runs() {
         link(&wrapper, &[("NIX_BUILD_TOP", "/tmp/a")]).unwrap(),
         plain
     );
-    let library = format!("-rpath /src/outputs/lib  -L{}/openssl/lib", store.display());
+    let library = store.join("openssl/lib");
+    std::fs::create_dir_all(&library).unwrap();
+    let outside = directory.path().canonicalize().unwrap().join("lib");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, store.join("escape")).unwrap();
+    let (store_path, library) = (store.display(), library.display());
+    let outside = outside.display();
     for option in [
-        ("NIX_LDFLAGS", library.as_str()),
-        ("NIX_LDFLAGS_x86_64_unknown_linux_gnu", "-z now"),
-        ("NIX_HARDENING_ENABLE", "relro bindnow"),
+        (
+            "NIX_LDFLAGS",
+            format!("-rpath {outside}/absent  -L{library}"),
+        ),
+        ("NIX_LDFLAGS", format!("-rpath {library}:{outside}/absent")),
+        ("NIX_LDFLAGS_x86_64_unknown_linux_gnu", "-z now -O1".into()),
+        ("NIX_HARDENING_ENABLE", "relro bindnow".into()),
+        ("NIX_DYNAMIC_LINKER", "/lib/ld.so".into()),
     ] {
+        let option = (option.0, option.1.as_str());
         assert_ne!(link(&wrapper, &[option]).unwrap(), plain, "{option:?}");
     }
-    let outside = format!("-L{}/../lib", store.display());
     for refused in [
-        ("NIX_LDFLAGS", "-L/opt/lib"),
-        ("NIX_LDFLAGS", "-Llib"),
-        ("NIX_LDFLAGS", outside.as_str()),
-        ("NIX_LDFLAGS_BEFORE", "@options"),
-        ("NIX_CFLAGS_LINK", "-Wl,-T,/src/link.ld"),
+        format!("-L{outside}"),
+        format!("-L{store_path}/../lib"),
+        format!("-L{store_path}/escape"),
+        format!("-L{library},-L{outside}"),
+        format!("-Wl,-L{library},-L{outside}"),
+        format!("-L{store_path}/*/lib"),
+        format!("-L {library}"),
+        "-Llib".into(),
+        format!("-rpath {library}:{outside}"),
+        "-rpath lib".into(),
+        "-rpath".into(),
+        format!("-rpath-link={library}:{outside}"),
+        "-lextra".into(),
+        "@options".into(),
+        format!("@{library}/options"),
+        "--version-script=link.ld".into(),
+        "--version-script link.ld".into(),
+        "--script=link.ld".into(),
+        "-T link.ld".into(),
+        format!("--sysroot={outside}"),
+        "extra.o".into(),
+    ] {
+        for name in ["NIX_LDFLAGS", "NIX_LDFLAGS_BEFORE"] {
+            assert!(link(&wrapper, &[(name, &refused)]).is_err(), "{refused}");
+        }
+    }
+    link(&wrapper, &[("NIX_CFLAGS_LINK", " ")]).unwrap();
+    for refused in [
+        ("NIX_CFLAGS_LINK", "-fuse-ld=mold"),
+        ("NIX_CFLAGS_LINK_FOR_TARGET", "-Wl,-z,now"),
+        ("NIX_CXXSTDLIB_LINK", "-stdlib=libc++"),
         ("NIX_ENFORCE_PURITY", "1"),
     ] {
         assert!(link(&wrapper, &[refused]).is_err(), "{refused:?}");
     }
+
     // Scripts that do not run the linker their package names, or that are not
     // in the store, or that run a hook.
     write_script(wrapper.clone(), "exec ld.bfd \"$@\"");

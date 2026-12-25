@@ -317,7 +317,8 @@ configuration file misses. These links still bypass:
   option mbx does not know to every link.
 - The driver runs a wrapper script as its linker. The exception is nixpkgs'
   `ld`: the key then holds the linker it runs and the variables it takes options
-  from, such as `NIX_LDFLAGS`, which may only name libraries in the Nix store.
+  from. `NIX_LDFLAGS` may hold only options that read no file, and library
+  directories in the Nix store, and `NIX_CFLAGS_LINK` has to be empty.
 - The build also passes `-C default-linker-libraries=yes`, or
   `-C linker-plugin-lto` without `-fuse-ld`.
 
