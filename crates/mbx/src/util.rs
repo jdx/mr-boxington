@@ -1042,6 +1042,20 @@ pub fn random_string(length: usize) -> String {
         .collect()
 }
 
+/// Create a directory under the system's temporary one that only its owner may
+/// open.
+///
+/// Linux users often share `/tmp`, and the umask alone would usually leave the
+/// directory readable. Use this for anything mbx puts there. Windows and macOS
+/// give each user a temporary directory of their own.
+pub(crate) fn private_temp_dir(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir()
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(windows)]

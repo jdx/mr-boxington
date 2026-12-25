@@ -1333,7 +1333,8 @@ fn probe_msvc(executable: &Path) -> Result<String> {
 /// Run the preprocessing probe itself, without consulting the agent's memo.
 fn run_msvc_probe(executable: &Path) -> Result<String> {
     let unavailable = |reason: String| CcBypassReason::CompilerIdentityUnavailable(reason);
-    let scratch = tempfile::tempdir().map_err(|error| unavailable(error.to_string()))?;
+    let scratch = crate::util::private_temp_dir("mbx-cc-probe-")
+        .map_err(|error| unavailable(error.to_string()))?;
     let source = scratch.path().join("identity.c");
     std::fs::write(&source, mbx_cache_cc::MSVC_IDENTITY_SOURCE)
         .map_err(|error| unavailable(error.to_string()))?;

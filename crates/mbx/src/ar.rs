@@ -509,7 +509,7 @@ fn run_archive_tool(
 }
 
 fn probe_inner() -> std::io::Result<bool> {
-    let directory = tempfile::Builder::new().prefix("mbx-ar-probe-").tempdir()?;
+    let directory = crate::util::private_temp_dir("mbx-ar-probe-")?;
     let member = directory.path().join("member");
     // Any file serves. `ranlib` warns that it is not an object and still
     // rewrites the header this probe is reading, so the archive stays valid
