@@ -1,0 +1,7 @@
+# Prefer dependency versions the installed Rust can build. `resolver = "3"`
+# already does this for the workspace, but cargo-semver-checks resolves its own
+# scratch package, which has no `rust-version` or lockfile. Without this, a
+# dependency release that needs a newer Rust than the runner has stops
+# release-plz from updating the release PR.
+[resolver]
+incompatible-rust-versions = "fallback"
