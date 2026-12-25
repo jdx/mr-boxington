@@ -930,7 +930,8 @@ fn probe(
     }
     let (mut linker_version, linker) = linker_version(driver, selected, search)?;
     pins.extend(linker);
-    if let Some(content) = named_gcc_collect2(driver, &mut pins)? {
+    if let Some((content, collect2)) = named_gcc_collect2(driver, search)? {
+        pins.extend(collect2);
         linker_version = format!("{linker_version}; collect2 {content}");
     }
     for prefix in prefixes {
@@ -1697,12 +1698,15 @@ fn collect2_overrides(search: Option<&SearchDirs>) -> impl Iterator<Item = PathB
 }
 
 /// Digest the `collect2` that a driver named `gcc` links through, whichever
-/// linker is selected.
+/// linker is selected, with the pins that say it is still the one found first.
 ///
 /// The default `cc` can be GCC too. Its `collect2` is described only where a
 /// dry run is: adding it here would change the key of every other Linux link.
 /// A `gcc` that is really Clang, as on macOS, has none.
-fn named_gcc_collect2(driver: &Path, pins: &mut Pins) -> Result<Option<String>> {
+fn named_gcc_collect2(
+    driver: &Path,
+    search: Option<&SearchDirs>,
+) -> Result<Option<(String, Pins)>> {
     if driver.file_name() != Some(OsStr::new("gcc")) {
         return Ok(None);
     }
@@ -1716,10 +1720,10 @@ fn named_gcc_collect2(driver: &Path, pins: &mut Pins) -> Result<Option<String>> 
             collect2.display()
         );
     }
-    pins.add(&collect2);
-    let digest = CacheDigest::blake3_file(&collect2)
-        .wrap_err_with(|| format!("failed to hash {}", collect2.display()))?;
-    Ok(Some(digest.hash))
+    let located = Located::program(OsStr::new("collect2"), &collect2, search)?;
+    let digest = CacheDigest::blake3_file(&located.path)
+        .wrap_err_with(|| format!("failed to hash {}", located.path.display()))?;
+    Ok(Some((digest.hash, located.pins)))
 }
 
 /// Linker options that read no file and take no separate value.

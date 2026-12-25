@@ -434,12 +434,12 @@ link_hits() {
 
 @test "a Linux link through GCC with -fuse-ld follows collect2 and the linker it runs" {
   [[ "$(uname -s)" == Linux ]] || skip "macOS and Windows name their linker otherwise"
-  local collect2 tools="$BATS_TEST_TMPDIR/gcc-tools"
+  local collect2 tools="$BATS_TEST_TMPDIR/gcc-tools" earlier="$BATS_TEST_TMPDIR/gcc-earlier"
   collect2="$(gcc -print-prog-name=collect2 2>/dev/null)" || skip "gcc is not installed"
   [[ "$collect2" == /* ]] || skip "gcc is not GCC"
-  mkdir -p "$tools"
+  mkdir -p "$tools" "$earlier"
   cp -L "$collect2" "$tools/collect2"
-  export COMPILER_PATH="$tools" RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd"
+  export COMPILER_PATH="$earlier:$tools" RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd"
   [[ "$(gcc -print-prog-name=collect2)" == "$tools/collect2" ]] ||
     skip "this gcc does not search COMPILER_PATH"
   printf 'fn main() {}\n' >"$BATS_TEST_TMPDIR/main.rs"
@@ -467,6 +467,11 @@ link_hits() {
   rm "$tools/real-ld"
   run link_hits
   assert_output 1
+  # One that GCC finds before the one it used, which stays as it was.
+  cp -L "$collect2" "$earlier/collect2"
+  printf '\0\0' >>"$earlier/collect2"
+  run link_hits
+  assert_output 0
 }
 
 @test "a Linux link through Clang misses when its configuration selects another linker" {
