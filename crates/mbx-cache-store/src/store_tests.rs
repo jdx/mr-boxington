@@ -892,7 +892,7 @@ fn exports_and_imports_a_directory_bundle() {
 }
 
 #[test]
-fn a_directory_export_replaces_whatever_the_destination_held() {
+fn a_directory_export_replaces_only_an_empty_directory_or_a_bundle() {
     let source = tempfile::tempdir().unwrap();
     let workspace = source.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -909,20 +909,129 @@ fn a_directory_export_replaces_whatever_the_destination_held() {
         std::slice::from_ref(&action),
     );
     let bundle = source.path().join("bundle");
-    std::fs::create_dir_all(bundle.join("stale")).unwrap();
-    std::fs::write(bundle.join("stale").join("leftover"), b"old run").unwrap();
+    let export = || {
+        export_checkout_as(
+            source.path(),
+            &workspace,
+            &bundle,
+            ExportAdditions::default(),
+            ExportForm::Directory,
+        )
+    };
 
-    export_checkout_as(
-        source.path(),
-        &workspace,
-        &bundle,
-        ExportAdditions::default(),
-        ExportForm::Directory,
-    )
-    .unwrap();
-
-    assert!(!bundle.join("stale").exists());
+    std::fs::create_dir(&bundle).unwrap();
+    export().unwrap();
     assert!(bundle.join(EXPORT_MANIFEST).is_file());
+
+    // An earlier bundle goes, with the objects only it held. So does one that
+    // lost its manifest, or a job could never save over a broken restore.
+    let stale = LocalCas::new(&bundle)
+        .path_for(&CacheDigest::blake3(b"old run"))
+        .unwrap();
+    let add_stale = || {
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        std::fs::write(&stale, b"old run").unwrap();
+    };
+    for manifest in [true, false] {
+        add_stale();
+        if !manifest {
+            std::fs::remove_file(bundle.join(EXPORT_MANIFEST)).unwrap();
+        }
+        export().unwrap();
+        assert!(!stale.exists());
+        assert!(bundle.join(EXPORT_MANIFEST).is_file());
+    }
+
+    // One unrelated file is enough to leave all of it alone, wherever it is.
+    add_stale();
+    for name in [
+        "notes.txt",
+        "cas/notes.txt",
+        "cas/v1/notes.txt",
+        "cas/v1/blake3/notes.txt",
+        "cas/v1/blake3/00/notes.txt",
+        "cas/v2/notes",
+        "cas/v1/blake3/zz/notes",
+        "cas/v1/blake3/00/11/notes",
+        "action-results/notes.json",
+        "action-results/v1/blake3/00/notes.json",
+        "photos/2026/cat.jpg",
+    ] {
+        let unrelated = bundle.join(name);
+        std::fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        std::fs::write(&unrelated, b"not a bundle").unwrap();
+        let error = export().unwrap_err();
+        assert!(error.to_string().contains("not part of"), "{error:?}");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"not a bundle");
+        assert!(stale.exists());
+        // Take away whatever it added, which may be a directory.
+        std::fs::remove_file(&unrelated).unwrap();
+        for parent in unrelated.ancestors().skip(1) {
+            if std::fs::remove_dir(parent).is_err() {
+                break;
+            }
+        }
+    }
+    export().unwrap();
+
+    // The right name on the wrong kind of entry is no bundle either.
+    std::fs::remove_dir_all(&bundle).unwrap();
+    std::fs::create_dir(&bundle).unwrap();
+    for name in ["cas", "action-results"] {
+        std::fs::write(bundle.join(name), b"not a bundle").unwrap();
+        assert!(export().is_err());
+        assert_eq!(std::fs::read(bundle.join(name)).unwrap(), b"not a bundle");
+        std::fs::remove_file(bundle.join(name)).unwrap();
+    }
+    std::fs::create_dir(bundle.join(EXPORT_MANIFEST)).unwrap();
+    assert!(export().is_err());
+
+    std::fs::remove_dir_all(&bundle).unwrap();
+    std::fs::write(&bundle, b"a file").unwrap();
+    let error = export().unwrap_err();
+    assert!(error.to_string().contains("not a directory"), "{error:?}");
+    assert_eq!(std::fs::read(&bundle).unwrap(), b"a file");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_export_refuses_a_link_even_with_a_trailing_slash() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("target");
+    let link = directory.path().join("link");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    for spelling in ["link", "link/", "link/."] {
+        let destination = directory.path().join(spelling);
+        let error =
+            write_directory_export(directory.path(), &destination, directory.path(), b"{}", &[])
+                .unwrap_err();
+        assert!(error.to_string().contains("not a directory"), "{error:?}");
+        assert!(link.is_symlink() && target.is_dir(), "{spelling}");
+    }
+}
+
+/// The destination is checked before the bundle is copied, which can take a
+/// while, so publishing has to notice what was written there since.
+#[test]
+fn publishing_an_export_keeps_what_arrived_while_it_was_copied() {
+    let directory = tempfile::tempdir().unwrap();
+    let staged = directory.path().join("staged");
+    let destination = directory.path().join("bundle");
+    for bundle in [&staged, &destination] {
+        std::fs::create_dir(bundle).unwrap();
+        std::fs::write(bundle.join(EXPORT_MANIFEST), b"{}").unwrap();
+    }
+    let notes = destination.join("notes.txt");
+    std::fs::write(&notes, b"not a bundle").unwrap();
+
+    let error = publish_directory(&staged, &destination, directory.path()).unwrap_err();
+
+    assert!(error.to_string().contains("holds notes.txt"), "{error:?}");
+    assert_eq!(std::fs::read(&notes).unwrap(), b"not a bundle");
+    // The folder it was moved to is not left behind.
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
 }
 
 #[cfg(unix)]

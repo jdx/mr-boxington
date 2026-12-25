@@ -10,6 +10,8 @@ The bundle also carries Cargo's scheduler state for each recorded workspace. Com
 ## Arguments
 - **`<ARCHIVE>`** — Tar archive or directory to write.
 
+  With `--format directory`, an existing directory is replaced only when it is empty or holds an earlier bundle. Anything else stops the export.
+
 ## Flags
 - **`--group <GROUP>`** — CI group to export instead of this checkout's last build.
 

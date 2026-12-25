@@ -826,6 +826,76 @@ fn write_tar_export(
     Ok(std::fs::metadata(archive)?.len())
 }
 
+/// Refuse to replace a destination that holds anything but a bundle.
+///
+/// Every name in it has to be one an export writes. Contents are not read, and
+/// a part of a bundle, as an interrupted cache restore leaves it, still counts:
+/// refusing it would stop a CI job from ever saving a good one over it.
+///
+/// `found` is where the contents are now, and `destination` is what the caller
+/// asked to replace.
+fn require_replaceable(found: &Path, destination: &Path) -> Result<()> {
+    let context = || format!("failed to replace {}", destination.display());
+    let metadata = match std::fs::symlink_metadata(found) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).wrap_err_with(context),
+    };
+    if !metadata.is_dir() {
+        eyre::bail!(
+            "{} exists and is not a directory; remove it or export somewhere else",
+            destination.display()
+        );
+    }
+    let mut pending = vec![found.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).wrap_err_with(context)? {
+            let entry = entry.wrap_err_with(context)?;
+            let kind = entry.file_type().wrap_err_with(context)?;
+            let path = entry.path();
+            if kind.is_dir() && is_bundle_directory(path.strip_prefix(found)?) {
+                pending.push(path);
+            } else if !(kind.is_file() && is_bundle_file(found, &path)) {
+                eyre::bail!(
+                    "{} holds {}, which is not part of a cache bundle; \
+                     empty the directory or export somewhere else",
+                    destination.display(),
+                    path.strip_prefix(found)?.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_bundle_file(bundle: &Path, path: &Path) -> bool {
+    path == bundle.join(EXPORT_MANIFEST)
+        || addressed_digest(bundle, path, false).is_some()
+        || addressed_digest(bundle, path, true).is_some()
+}
+
+/// Whether an export has a directory at `relative`: `cas` or `action-results`,
+/// then `v1`, the digest algorithm, and the first two digits of the hash.
+fn is_bundle_directory(relative: &Path) -> bool {
+    let known: [fn(&str) -> bool; 4] = [
+        |name| matches!(name, "cas" | "action-results"),
+        |name| name == "v1",
+        |name| matches!(name, "blake3" | "sha256"),
+        |name| {
+            name.len() == 2
+                && name
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        },
+    ];
+    let names = relative.components().collect::<Vec<_>>();
+    names.len() <= known.len()
+        && names
+            .iter()
+            .zip(known)
+            .all(|(name, known)| name.as_os_str().to_str().is_some_and(known))
+}
+
 /// Write the export as a directory, published atomically by rename.
 ///
 /// Built beside the destination and moved into place, so an interrupted export
@@ -838,6 +908,9 @@ fn write_directory_export(
     manifest: &[u8],
     members: &[&PathBuf],
 ) -> Result<u64> {
+    // Without a trailing slash, which would make a link stand for its target.
+    let destination = &destination.components().collect::<PathBuf>();
+    require_replaceable(destination, destination)?;
     let staging = tempfile::Builder::new()
         .prefix(".mbx-export-")
         .tempdir_in(parent)?;
@@ -849,7 +922,15 @@ fn write_directory_export(
         std::fs::create_dir_all(target.parent().expect("export member has a parent"))?;
         bytes += std::fs::copy(path, &target)?;
     }
-    let staged = staging.keep();
+    publish_directory(staging.path(), destination, parent)?;
+    // Published under another name, so there is nothing left to clean up.
+    let _ = staging.keep();
+    Ok(bytes)
+}
+
+/// Move a finished bundle into place, over an earlier one if there is one.
+/// On failure the destination is left as it was.
+fn publish_directory(staged: &Path, destination: &Path, parent: &Path) -> Result<()> {
     // `rename` will not replace a populated directory, so an existing bundle
     // has to move out of the way first. Move it aside rather than deleting it:
     // if publication then fails, deleting first would have left no bundle at
@@ -870,8 +951,18 @@ fn write_directory_export(
                 .wrap_err_with(|| format!("failed to replace {}", destination.display()));
         }
     };
-    if let Err(error) = std::fs::rename(&staged, destination) {
-        let _ = std::fs::remove_dir_all(&staged);
+    // Copying the bundle takes a while, and something may have been written to
+    // the destination since it was checked. Look again at what was moved aside,
+    // which is what gets deleted.
+    let published = match &retired {
+        Some((_, moved)) => require_replaceable(moved, destination),
+        None => Ok(()),
+    }
+    .and_then(|()| {
+        std::fs::rename(staged, destination)
+            .wrap_err_with(|| format!("failed to publish {}", destination.display()))
+    });
+    if let Err(error) = published {
         if let Some((holder, moved)) = retired
             && std::fs::rename(&moved, destination).is_err()
         {
@@ -886,11 +977,11 @@ fn write_directory_export(
                 kept.join("bundle").display()
             );
         }
-        return Err(error).wrap_err_with(|| format!("failed to publish {}", destination.display()));
+        return Err(error);
     }
     // The replaced bundle is only discarded once the new one is in place.
     drop(retired);
-    Ok(bytes)
+    Ok(())
 }
 
 /// Validate a cache export in isolation, then publish its objects and actions.

@@ -96,6 +96,9 @@ pub(super) struct ExportArgs {
     #[usage(long, value_name = "FORMAT", default = "tar")]
     format: String,
     /// Tar archive or directory to write.
+    ///
+    /// With `--format directory`, an existing directory is replaced only when it
+    /// is empty or holds an earlier bundle. Anything else stops the export.
     archive: PathBuf,
 }
 
