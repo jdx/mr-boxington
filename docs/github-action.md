@@ -317,8 +317,9 @@ without credentials. See [Public buckets](/remote-cache#public-buckets).
 
 ## OCI registry
 
-A registry needs nothing running. On GitHub Actions, export `GITHUB_TOKEN`
-into the job and grant `packages: write` so later `mbx` steps can publish.
+A registry needs nothing running. For `ghcr.io`, export `GITHUB_TOKEN`
+into the job and grant `packages: write` so later `mbx` steps can publish. For
+any other registry, set `MBX_REMOTE_TOKEN` instead.
 The action's `github-token` input installs mbx; it is not exported to those
 steps. A public package can be read without a token, so a fork pull request
 can restore it.

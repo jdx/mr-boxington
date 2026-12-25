@@ -289,7 +289,7 @@ impl OciRemoteCache {
             "Check the registry token and that it can read this repository"
         } else {
             "This client has no registry token, so only a public repository can be read. \
-             Set MBX_REMOTE_TOKEN, or GITHUB_TOKEN on GitHub Actions"
+             Set MBX_REMOTE_TOKEN, or GITHUB_TOKEN for ghcr.io"
         }
     }
 
@@ -1093,7 +1093,7 @@ impl OciRemoteCache {
         } else {
             bail!(
                 "an oci:// remote cache needs a registry token to publish; \
-                 set MBX_REMOTE_TOKEN, or GITHUB_TOKEN on GitHub Actions"
+                 set MBX_REMOTE_TOKEN, or GITHUB_TOKEN for ghcr.io"
             )
         }
     }
