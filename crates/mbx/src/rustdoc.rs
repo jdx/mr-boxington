@@ -168,7 +168,7 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
         return Ok(ExitCode::SUCCESS);
     }
 
-    let generated = tempfile::tempdir()?;
+    let generated = crate::util::private_temp_dir("mbx-rustdoc-")?;
     // Pages that will be stored are rendered apart, so only this crate's end up
     // in the archive. The rest go straight into the output, where rustdoc finds
     // its dependencies' pages and links to them.
@@ -965,7 +965,7 @@ fn publish(
     stdout: &[u8],
     stderr: &[u8],
 ) -> Result<()> {
-    let staging = tempfile::tempdir()?;
+    let staging = crate::util::private_temp_dir("mbx-rustdoc-")?;
     let stage = |name: &str, bytes: &[u8]| -> Result<(CacheDigest, PathBuf)> {
         let path = staging.path().join(name);
         std::fs::write(&path, bytes)?;
@@ -1245,7 +1245,7 @@ fn finalize(rustdoc: &OsStr, invocation: &Invocation) -> Result<()> {
         // and would be read as another from the command line, and one
         // directory per crate outgrows Windows' command line in a large
         // workspace.
-        let staging = tempfile::tempdir()?;
+        let staging = crate::util::private_temp_dir("mbx-rustdoc-")?;
         let mut command = Command::new(rustdoc);
         command.arg(write_response_file(staging.path(), &arguments)?);
         prepare_command(&mut command);
