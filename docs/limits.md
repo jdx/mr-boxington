@@ -297,8 +297,9 @@ Even on a host mbx can describe, a link bypasses when it:
   without one links for the host, and that is the only linker mbx identifies
 
 A `-C linker` override is identified rather than refused when its file name is
-`clang` or `clang++` (on Windows, `link.exe`, `lld-link`, or rustc's bundled `rust-lld`). Any other
-`-C linker` bypasses. On Linux and macOS, mbx also models
+`cc`, `gcc`, `clang`, or `clang++` (on Windows, `link.exe`, `lld-link`, or rustc's
+bundled `rust-lld`). Any other `-C linker` bypasses, including a versioned name
+such as `gcc-15`. On Linux and macOS, mbx also models
 `-C link-arg=-fuse-ld=<name>`: it resolves the `ld.<name>` the driver would
 run, or takes an absolute path as given, and puts that linker's path and
 version into the key. [Managed linkers](/linkers) route native links this way,
@@ -307,8 +308,8 @@ so those links stay cacheable.
 By default, rustc on `x86_64-unknown-linux-gnu` (1.90 and later) tells `cc` to
 use the LLD it bundles, which the compiler's identity covers. On other Linux
 hosts, such as `aarch64-unknown-linux-gnu`, with a rustc built without that
-default, as nixpkgs builds it, and with `-C linker=clang`, rustc selects no
-linker and the driver runs its own default. For those links mbx asks the driver
+default, as nixpkgs builds it, and with `-C linker=gcc` or `-C linker=clang`,
+rustc selects no linker and the driver runs its own default. For those links mbx asks the driver
 for the link command it would run, and puts the linker's path, version, and
 content and the command's options into the key, so a change to a Clang
 configuration file misses. These links still bypass:
@@ -319,6 +320,8 @@ configuration file misses. These links still bypass:
   `ld`: the key then holds the linker it runs and the variables it takes options
   from. `NIX_LDFLAGS` may hold only options that read no file, and library
   directories in the Nix store, and `NIX_CFLAGS_LINK` has to be empty.
+- GCC finds a `real-ld` or `collect-ld`, for example through `COMPILER_PATH`. It
+  runs that instead of the `ld` it reports.
 - The build also passes `-C default-linker-libraries=yes`, or
   `-C linker-plugin-lto` without `-fuse-ld`.
 

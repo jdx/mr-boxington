@@ -385,6 +385,95 @@ link_hits() {
   fi
 }
 
+@test "a Linux link through a driver named by -C linker follows the linker rustc has it run" {
+  [[ "$(uname -s)" == Linux ]] || skip "macOS and Windows name their linker otherwise"
+  local name driver expected linkers="$BATS_TEST_TMPDIR/named-linkers"
+  mkdir -p "$linkers"
+  cp -L "$(command -v "$(cc -print-prog-name=ld)")" "$linkers/ld"
+  [[ "$(COMPILER_PATH="$linkers" cc -print-prog-name=ld)" == "$linkers/ld" ]] ||
+    skip "this cc does not search COMPILER_PATH"
+  printf 'fn main() {}\n' >"$BATS_TEST_TMPDIR/main.rs"
+  without_carried_state
+  cd "$PROJECT"
+
+  for name in cc gcc; do
+    driver="$(command -v "$name")" || continue
+    export RUSTFLAGS="-C linker=$name"
+    run link_hits
+    assert_output 0
+    run link_hits
+    assert_output 1
+    # Another ld matters only where rustc does not select its own LLD, which
+    # for the same host depends on the driver's name.
+    expected=0
+    if rustc -C linker="$name" --print link-args -o "$BATS_TEST_TMPDIR/main" \
+      "$BATS_TEST_TMPDIR/main.rs" | grep -q -- -fuse-ld=lld; then
+      expected=1
+    fi
+    export COMPILER_PATH="$linkers"
+    run link_hits
+    assert_output "$expected"
+    run link_hits
+    assert_output 1
+    # GCC would run this one, and still report the other.
+    if [[ "$expected" == 0 ]] && "$name" -print-prog-name=collect2 | grep -q /; then
+      mv "$linkers/ld" "$linkers/real-ld"
+      run link_hits
+      run link_hits
+      assert_output 0
+      mv "$linkers/real-ld" "$linkers/ld"
+    fi
+    unset COMPILER_PATH
+    # A path to the same driver is described too.
+    export RUSTFLAGS="-C linker=$driver"
+    run link_hits
+    run link_hits
+    assert_output 1
+  done
+}
+
+@test "a Linux link through GCC with -fuse-ld follows collect2 and the linker it runs" {
+  [[ "$(uname -s)" == Linux ]] || skip "macOS and Windows name their linker otherwise"
+  local collect2 tools="$BATS_TEST_TMPDIR/gcc-tools" earlier="$BATS_TEST_TMPDIR/gcc-earlier"
+  collect2="$(gcc -print-prog-name=collect2 2>/dev/null)" || skip "gcc is not installed"
+  [[ "$collect2" == /* ]] || skip "gcc is not GCC"
+  mkdir -p "$tools" "$earlier"
+  cp -L "$collect2" "$tools/collect2"
+  export COMPILER_PATH="$earlier:$tools" RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd"
+  [[ "$(gcc -print-prog-name=collect2)" == "$tools/collect2" ]] ||
+    skip "this gcc does not search COMPILER_PATH"
+  printf 'fn main() {}\n' >"$BATS_TEST_TMPDIR/main.rs"
+  # shellcheck disable=SC2086
+  rustc $RUSTFLAGS -o "$BATS_TEST_TMPDIR/main" "$BATS_TEST_TMPDIR/main.rs" ||
+    skip "ld.bfd does not work here"
+  without_carried_state
+  cd "$PROJECT"
+
+  run link_hits
+  assert_output 0
+  run link_hits
+  assert_output 1
+  # Another collect2 that reports nothing different.
+  printf '\0' >>"$tools/collect2"
+  run link_hits
+  assert_output 0
+  run link_hits
+  assert_output 1
+  # collect2 runs this one, whatever -fuse-ld says.
+  cp -L "$(command -v "$(gcc -print-prog-name=ld)")" "$tools/real-ld"
+  run link_hits
+  run link_hits
+  assert_output 0
+  rm "$tools/real-ld"
+  run link_hits
+  assert_output 1
+  # One that GCC finds before the one it used, which stays as it was.
+  cp -L "$collect2" "$earlier/collect2"
+  printf '\0\0' >>"$earlier/collect2"
+  run link_hits
+  assert_output 0
+}
+
 @test "a Linux link through Clang misses when its configuration selects another linker" {
   [[ "$(uname -s)" == Linux ]] || skip "macOS and Windows name their linker otherwise"
   command -v clang >/dev/null || skip "clang is not installed"
@@ -440,6 +529,49 @@ link_hits() {
   assert_output 0
   run link_hits
   assert_output 1
+}
+
+@test "a private build script whose linker was replaced meanwhile is run, not looked up" {
+  [[ "$(uname -s)" == Linux ]] || skip "macOS and Windows name their linker otherwise"
+  gcc -print-prog-name=collect2 2>/dev/null | grep -q / || skip "gcc is not installed"
+  without_carried_state
+  export COMPILER_PATH="$BATS_TEST_TMPDIR/linkers"
+  local linker="$COMPILER_PATH/ld" project="$BATS_TEST_TMPDIR/private-script"
+  mkdir -p "$COMPILER_PATH" "$project/src"
+  cp -L "$(command -v "$(cc -print-prog-name=ld)")" "$linker"
+  [[ "$(gcc -print-prog-name=ld)" == "$linker" ]] || skip "this gcc does not search COMPILER_PATH"
+  printf '[package]\nname = "private-script"\nversion = "0.1.0"\nedition = "2021"\n' >"$project/Cargo.toml"
+  touch "$project/src/lib.rs"
+  export RUNS="$BATS_TEST_TMPDIR/runs"
+  cat >"$project/build.rs" <<RUST
+use std::io::Write;
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let mut runs = std::fs::OpenOptions::new().create(true).append(true).open("$RUNS").unwrap();
+    writeln!(runs, "ran").unwrap();
+}
+RUST
+  # rustc leaves the linker to gcc on any host. Incremental state from the
+  # first build on keeps the script private to this checkout.
+  export RUSTFLAGS="-C linker=gcc" MBX_EAGER_INCREMENTAL=1
+  # Runs once mbx has described the linker, and leaves the same content.
+  export RUSTC="$BATS_TEST_TMPDIR/swapping-rustc" SWAP="$BATS_TEST_TMPDIR/swap"
+  printf '#!/bin/sh\ncase "$*" in *build_script_build*) [ ! -e "$SWAP" ] || { cp -p "%s" "%s.new" && mv "%s.new" "%s" && rm "$SWAP"; } ;; esac\nexec "%s" "$@"\n' \
+    "$linker" "$linker" "$linker" "$linker" "$(rustc --print sysroot)/bin/rustc" >"$RUSTC"
+  chmod +x "$RUSTC"
+  cd "$project"
+  build() { CARGO_TARGET_DIR="$(mktemp -d "$BATS_TEST_TMPDIR/private-XXXXXX")" run "$MBX_BIN" build --offline; }
+
+  build
+  assert_success
+  build
+  assert_success
+  assert_equal "$(wc -l <"$RUNS")" 1
+  touch "$SWAP"
+  build
+  assert_success
+  assert_file_not_exists "$SWAP"
+  assert_equal "$(wc -l <"$RUNS")" 2
 }
 
 @test "a Linux link bypasses when rustc does not say how it links" {

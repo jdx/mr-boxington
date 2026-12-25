@@ -107,7 +107,7 @@ fn file_probes() -> FileProbes {
 ///
 /// Memoized through the agent for the life of the build, since the answer is
 /// the same for every link in it and the probes are several processes.
-/// Describe the default linker, a Clang driver selecting a named Unix linker,
+/// Describe the default linker, a GCC or Clang driver named by a Unix override,
 /// or a recognized Windows linker override.
 ///
 /// `fuse_ld` is a `-fuse-ld=<name>` selection the adapter modeled for a
@@ -157,7 +157,7 @@ pub(crate) fn identity_for(
                 "link" | "link.exe" | "lld-link" | "lld-link.exe" | "rust-lld" | "rust-lld.exe"
             )
         } else {
-            matches!(name.as_str(), "clang" | "clang++")
+            unix_driver(linker).is_some()
         };
         if !recognized {
             bail!("the selected linker is not one mbx can identify");
@@ -253,6 +253,26 @@ pub(crate) fn identity_for(
         identity.linker_version = format!("{}; link {}", identity.linker_version, content.hash);
     }
     Ok((identity, state))
+}
+
+/// A driver that a Unix `-C linker` override can name, and still be described.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnixDriver {
+    /// The name rustc uses by itself. Spelling it out changes nothing: where
+    /// rustc selects the LLD it bundles, it still does.
+    Default,
+    /// A compiler rustc knows by name, for which it leaves the linker to the
+    /// driver on every host.
+    Compiler,
+}
+
+/// The driver `linker` names, told from its file name as rustc tells it.
+pub(crate) fn unix_driver(linker: &Path) -> Option<UnixDriver> {
+    match linker.file_name()?.to_str()? {
+        "cc" => Some(UnixDriver::Default),
+        "gcc" | "clang" | "clang++" => Some(UnixDriver::Compiler),
+        _ => None,
+    }
 }
 
 /// The `-B` directories of one link, watched from before its linker is
@@ -904,8 +924,16 @@ fn probe(
     }
     let mut pins = Pins::default();
     pins.add(driver);
+    require_no_collect2_override(search)?;
+    for path in collect2_overrides(search) {
+        pins.add(&path);
+    }
     let (mut linker_version, linker) = linker_version(driver, selected, search)?;
     pins.extend(linker);
+    if let Some((content, collect2)) = named_gcc_collect2(driver, search)? {
+        pins.extend(collect2);
+        linker_version = format!("{linker_version}; collect2 {content}");
+    }
     for prefix in prefixes {
         linker_version = format!("{linker_version}; -B{}", prefix.contents(&mut pins)?);
     }
@@ -1582,7 +1610,15 @@ fn resolve_driver_link(
     let program = Path::new(&command[0]);
     // GCC runs `collect2`, which reads `-fuse-ld` from its own command line
     // and then looks for the linker itself.
-    let linker = if program.file_name() == Some(OsStr::new("collect2")) {
+    let collect2 = program.file_name() == Some(OsStr::new("collect2"));
+    let linker = if collect2 {
+        if !program.is_absolute() || !is_linker_program(program) {
+            bail!(
+                "the linker driver runs `{}`, which is not a program mbx can describe",
+                program.display()
+            );
+        }
+        require_no_collect2_override(search)?;
         let selection = command
             .iter()
             .rev()
@@ -1609,6 +1645,9 @@ fn resolve_driver_link(
         &command,
         &known_library_directories(prefixes, search),
     )?;
+    if collect2 {
+        files.push(program.to_owned());
+    }
     let mut content = link_digest(&command, &files)?;
     if let Some((program, options)) = wrapper {
         content = CacheDigest::blake3(&canonical_json(&(
@@ -1633,6 +1672,59 @@ fn resolve_driver_link(
         content,
         state,
     })
+}
+
+/// Refuse a GCC whose `collect2` would run a linker that nothing reports.
+///
+/// `collect2` looks for these two names before `ld`, even when `-fuse-ld`
+/// selects another, in the directories GCC searches for programs. Those include
+/// the ones in `COMPILER_PATH`. GCC still prints the `ld` it would have run.
+fn require_no_collect2_override(search: Option<&SearchDirs>) -> Result<()> {
+    if let Some(path) = collect2_overrides(search).find(|path| path.exists()) {
+        bail!(
+            "GCC runs `{}` in place of the linker it reports",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Where `collect2` would find those linkers.
+fn collect2_overrides(search: Option<&SearchDirs>) -> impl Iterator<Item = PathBuf> {
+    search
+        .into_iter()
+        .flat_map(|search| &search.programs)
+        .flat_map(|directory| ["real-ld", "collect-ld"].map(|name| directory.join(name)))
+}
+
+/// Digest the `collect2` that a driver named `gcc` links through, whichever
+/// linker is selected, with the pins that say it is still the one found first.
+///
+/// The default `cc` can be GCC too. Its `collect2` is described only where a
+/// dry run is: adding it here would change the key of every other Linux link.
+/// A `gcc` that is really Clang, as on macOS, has none, and repeats the name.
+/// A relative path is refused: it names another file in another directory.
+fn named_gcc_collect2(
+    driver: &Path,
+    search: Option<&SearchDirs>,
+) -> Result<Option<(String, Pins)>> {
+    if driver.file_name() != Some(OsStr::new("gcc")) {
+        return Ok(None);
+    }
+    let collect2 = PathBuf::from(run(driver, &["-print-prog-name=collect2"])?);
+    if is_bare_name(&collect2) {
+        return Ok(None);
+    }
+    if !collect2.is_absolute() || !is_linker_program(&collect2) {
+        bail!(
+            "GCC links through `{}`, which is not a program mbx can describe",
+            collect2.display()
+        );
+    }
+    let located = Located::program(OsStr::new("collect2"), &collect2, search)?;
+    let digest = CacheDigest::blake3_file(&located.path)
+        .wrap_err_with(|| format!("failed to hash {}", located.path.display()))?;
+    Ok(Some((digest.hash, located.pins)))
 }
 
 /// Linker options that read no file and take no separate value.
