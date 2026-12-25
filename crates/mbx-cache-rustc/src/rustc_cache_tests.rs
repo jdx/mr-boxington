@@ -4602,6 +4602,7 @@ fn linker_features_without_lld_is_keyed_for_libraries_and_native_linux_links() {
         for (flags, mode) in [
             (&["--crate-type=cdylib"][..], &["-shared"][..]),
             (&["--test", "-Crelocation-model=pic"], &["-pie"]),
+            (&["--test", "-Crelocation-model=default"], &["-pie"]),
             (&["--test", "-Crelocation-model=static"], &["-no-pie"]),
             (
                 &["--test", "-Ctarget-feature=+crt-static"],

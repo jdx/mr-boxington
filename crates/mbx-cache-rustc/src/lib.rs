@@ -683,7 +683,7 @@ impl RustcInvocation {
         );
         let position_independent = codegen("relocation-model")
             .next_back()
-            .is_none_or(|model| matches!(model, "pic" | "pie"));
+            .is_none_or(|model| matches!(model, "default" | "pic" | "pie"));
         let static_libc = codegen("target-feature")
             .flat_map(|features| features.split(','))
             .rfind(|feature| feature.ends_with("crt-static"))
