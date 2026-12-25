@@ -532,7 +532,9 @@ empty, mbx restores the fingerprints,
 [dep-info](/how-it-works#prediction-and-dep-info), build-script state, and
 target layout alongside the closure. Large compiler outputs stay in the store
 and are reflinked or copied into that layout rather than stored twice. Import
-leaves a non-empty target directory untouched.
+leaves a non-empty target directory untouched. State built with
+[flags for the native processor](/limits#native-code-stays-with-its-processor)
+is restored only on the same processor.
 
 A post phase exports the deduplicated closure of every receipt in this job:
 

@@ -96,6 +96,9 @@ impl BypassReason {
             Self::UnmappedAbsolutePath(_) => Some(
                 "Move the input under the workspace, target, Cargo, toolchain, or home roots so mbx can give it a portable cache name.",
             ),
+            Self::LiveDatabase(_) => Some(
+                "Run `cargo sqlx prepare` and build with `SQLX_OFFLINE=true`; mbx then caches against the saved query data.",
+            ),
             Self::BuildScriptInputOverlapsOutputs(_) => Some(
                 "Keep compiler output directories outside watched trees, or narrow `rerun-if-changed` to source and asset paths.",
             ),
@@ -381,6 +384,14 @@ pub enum BypassReason {
     /// that does not prove new contents, so the result is kept uncached.
     #[error("compiler input metadata changed during compilation: {0}")]
     InputMetadataChangedDuringCompilation(PathBuf),
+    /// `target-cpu=native` was used and the compiler did not say which
+    /// processor that is, so the key cannot tell this machine from another.
+    #[error("the processor `target-cpu=native` selects is unknown: {0}")]
+    HostCpuUnknown(String),
+    /// SQLx's macros check this crate against a live database, whose schema
+    /// no cache key can name. The field is the variable that selects it.
+    #[error("SQLx queries are checked against the live database in `{0}`")]
+    LiveDatabase(String),
     /// Discovered inputs and the action use different working directories.
     #[error("discovered inputs were collected from a different working directory")]
     DiscoveryWorkingDirectory,
@@ -733,6 +744,30 @@ impl RustcInvocation {
             .iter()
             .map(|path| absolute_path(path, working_dir))
             .collect()
+    }
+
+    /// Whether the compiler generates code for the machine it runs on.
+    ///
+    /// The argument is the same text on every machine, so a key has to name
+    /// the processor as well. The last `target-cpu` wins, as it does in rustc.
+    pub fn targets_host_cpu(&self) -> bool {
+        self.arguments
+            .iter()
+            .rev()
+            .find_map(|argument| match argument {
+                Argument::Plain(value) => value.strip_prefix("--codegen=target-cpu="),
+                _ => None,
+            })
+            == Some("native")
+    }
+
+    /// Whether the crate can name `name` as a dependency of its own.
+    pub fn has_extern(&self, name: &str) -> bool {
+        self.arguments.iter().any(|argument| {
+            matches!(argument, Argument::Extern { name: found, .. }
+                // Options such as `priv,noprelude` come before the name.
+                if found.rsplit(':').next() == Some(name))
+        })
     }
 
     /// Return the explicitly selected compilation target, if any.

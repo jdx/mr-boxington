@@ -3990,7 +3990,9 @@ impl CacheAgent {
         // probe reports: the toolchain rustup resolves, the SDK a linker
         // driver builds against, a `-fuse-ld` linker selection, the search
         // path a driver finds its linker on, and the working directory when
-        // that search path reaches into it. Anything else would let one key
+        // that search path reaches into it. `MBX_HOST_CPU` marks a question
+        // about the processor, which one compiler answers beside its version.
+        // Anything else would let one key
         // stand for two different compilers.
         if !environment.keys().all(|name| {
             matches!(
@@ -3999,6 +4001,7 @@ impl CacheAgent {
                     | "GCC_EXEC_PREFIX"
                     | "LIBRARY_PATH"
                     | "MBX_FUSE_LD"
+                    | "MBX_HOST_CPU"
                     | "MBX_WORKING_DIRECTORY"
                     | "PATH"
                     | "RUSTUP_HOME"

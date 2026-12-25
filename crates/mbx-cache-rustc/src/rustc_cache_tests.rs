@@ -28,6 +28,14 @@ fn bypass_kinds_are_stable_and_field_independent() {
         BypassReason::AmbiguousOutputName(PathBuf::from("a.rlib")).kind(),
         "ambiguous-output-name"
     );
+    assert_eq!(
+        BypassReason::HostCpuUnknown("no answer".into()).kind(),
+        "host-cpu-unknown"
+    );
+    assert_eq!(
+        BypassReason::LiveDatabase("DATABASE_URL".into()).kind(),
+        "live-database"
+    );
     // Two reasons of one kind group together despite differing fields.
     assert_eq!(
         BypassReason::UnmappedAbsolutePath(PathBuf::from("/a")).kind(),
@@ -49,6 +57,10 @@ fn actionable_bypasses_carry_remediation() {
             .unwrap();
     assert!(linker_remediation.contains("linker"));
     assert!(!linker_remediation.contains("RUSTFLAGS"));
+    let database_remediation = BypassReason::LiveDatabase("DATABASE_URL".into())
+        .remediation()
+        .unwrap();
+    assert!(database_remediation.contains("SQLX_OFFLINE"));
     assert!(BypassReason::CompilerQuery.remediation().is_none());
 }
 
@@ -5058,4 +5070,70 @@ fn deployment_target_variables_cover_targets_that_cannot_be_read() {
         5
     );
     assert_eq!(variables("phone", ParseOptions::default()), 0);
+}
+
+/// Parse a library compilation with `extra` arguments in front of its source.
+fn library_with(extra: &[&str]) -> Result<RustcInvocation, BypassReason> {
+    let mut arguments = args(&[
+        "--crate-name=demo",
+        "--crate-type=lib",
+        "--emit=dep-info,metadata",
+        "--out-dir=target",
+    ]);
+    arguments.extend(args(extra));
+    arguments.push("lib.rs".into());
+    RustcInvocation::parse(&arguments)
+}
+
+#[test]
+fn native_code_generation_is_recognized_in_every_spelling() {
+    for native in [
+        &["-Ctarget-cpu=native"][..],
+        &["-C", "target-cpu=native"],
+        &["--codegen=target-cpu=native"],
+        &["--codegen", "target-cpu=native"],
+        &["-Ctarget-cpu=x86-64-v3", "-Ctarget-cpu=native"],
+    ] {
+        assert!(
+            library_with(native).unwrap().targets_host_cpu(),
+            "{native:?}"
+        );
+    }
+    for portable in [
+        &[][..],
+        &["-Ctarget-cpu=x86-64-v3"],
+        // rustc uses the last one.
+        &["-Ctarget-cpu=native", "-Ctarget-cpu=x86-64-v3"],
+        &["-Lnative=lib"],
+    ] {
+        assert!(
+            !library_with(portable).unwrap().targets_host_cpu(),
+            "{portable:?}"
+        );
+    }
+    // Spellings the parser does not model must stay uncached rather than be
+    // keyed as text that hides the processor.
+    for unmodeled in ["-Ctarget_cpu=native", "-Ztune-cpu=native"] {
+        assert!(library_with(&[unmodeled]).is_err(), "{unmodeled}");
+    }
+}
+
+#[test]
+fn a_dependency_is_found_by_the_name_the_crate_uses() {
+    for present in [
+        &["--extern=sqlx=libsqlx.rmeta"][..],
+        &["--extern", "sqlx=libsqlx.rmeta"],
+        &["-Zunstable-options", "--extern=priv:sqlx=libsqlx.rmeta"],
+    ] {
+        assert!(
+            library_with(present).unwrap().has_extern("sqlx"),
+            "{present:?}"
+        );
+    }
+    for absent in [&[][..], &["--extern=sqlx_core=libsqlx_core.rmeta"]] {
+        assert!(
+            !library_with(absent).unwrap().has_extern("sqlx"),
+            "{absent:?}"
+        );
+    }
 }
