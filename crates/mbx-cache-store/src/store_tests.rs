@@ -954,6 +954,47 @@ fn a_directory_export_replaces_only_an_empty_directory_or_a_bundle() {
 
 #[cfg(unix)]
 #[test]
+fn a_directory_export_refuses_a_link_even_with_a_trailing_slash() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("target");
+    let link = directory.path().join("link");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    for spelling in ["link", "link/", "link/."] {
+        let destination = directory.path().join(spelling);
+        let error =
+            write_directory_export(directory.path(), &destination, directory.path(), b"{}", &[])
+                .unwrap_err();
+        assert!(error.to_string().contains("not a directory"), "{error:?}");
+        assert!(link.is_symlink() && target.is_dir(), "{spelling}");
+    }
+}
+
+/// The destination is checked before the bundle is copied, which can take a
+/// while, so publishing has to notice what was written there since.
+#[test]
+fn publishing_an_export_keeps_what_arrived_while_it_was_copied() {
+    let directory = tempfile::tempdir().unwrap();
+    let staged = directory.path().join("staged");
+    let destination = directory.path().join("bundle");
+    for bundle in [&staged, &destination] {
+        std::fs::create_dir(bundle).unwrap();
+        std::fs::write(bundle.join(EXPORT_MANIFEST), b"{}").unwrap();
+    }
+    let notes = destination.join("notes.txt");
+    std::fs::write(&notes, b"not a bundle").unwrap();
+
+    let error = publish_directory(&staged, &destination, directory.path()).unwrap_err();
+
+    assert!(error.to_string().contains("holds notes.txt"), "{error:?}");
+    assert_eq!(std::fs::read(&notes).unwrap(), b"not a bundle");
+    // The folder it was moved to is not left behind.
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
 fn import_refuses_a_directory_bundle_holding_a_symlink() {
     let source = tempfile::tempdir().unwrap();
     let destination = tempfile::tempdir().unwrap();
