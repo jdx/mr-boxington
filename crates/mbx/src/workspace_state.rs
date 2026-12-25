@@ -111,7 +111,7 @@ pub(crate) fn capture(store: &Path, targets: &[WorkspaceTarget]) -> Result<Expor
             &cas,
             target,
             host_cpu,
-            &recorded.sqlx_users,
+            &recorded.left_out,
             &executable_digest,
             &mut objects,
         )?);
@@ -478,7 +478,8 @@ struct Recorded {
     /// The fingerprint directories of crates that depend on `sqlx`. Their
     /// macros may have asked a database that has changed since, so they are
     /// left out: Cargo then compiles those crates again, through the cache.
-    sqlx_users: BTreeSet<PathBuf>,
+    /// So are those with a fingerprint that does not say what it depends on.
+    left_out: BTreeSet<PathBuf>,
 }
 
 fn scan_fingerprints(target_dir: &Path) -> Result<Recorded> {
@@ -500,18 +501,17 @@ fn scan_fingerprints(target_dir: &Path) -> Result<Recorded> {
                 .wrap_err_with(|| format!("could not read {}", path.display()))?;
             // Escapes in a recorded value would hide where its words end.
             let mut strings = Vec::new();
-            match serde_json::from_str(&text) {
-                Ok(json) => collect_strings(json, &mut strings),
-                Err(_) => strings.extend(text.split('"').map(str::to_owned)),
-            }
+            let readable = serde_json::from_str(&text)
+                .map(|json| collect_strings(json, &mut strings))
+                .is_ok();
             recorded.native |= strings
                 .iter()
                 .any(|value| crate::host_cpu::selects_native(value));
             // A dependency is recorded by the name the crate knows it under.
-            if strings.iter().any(|name| name == "sqlx")
+            if (!readable || strings.iter().any(|name| name == "sqlx"))
                 && let Some(unit) = path.parent()
             {
-                recorded.sqlx_users.insert(unit.to_path_buf());
+                recorded.left_out.insert(unit.to_path_buf());
             }
         }
     }
@@ -672,7 +672,7 @@ mod tests {
         );
         let recorded = scan_fingerprints(target.path()).unwrap();
         assert!(!recorded.native);
-        assert!(recorded.sqlx_users.is_empty());
+        assert!(recorded.left_out.is_empty());
 
         // The value ends in a line break, which JSON writes as an escape.
         let script =
@@ -681,6 +681,10 @@ mod tests {
         let user = unit("user", r#"{"rustflags":[],"deps":[[1,"sqlx",false,2]]}"#);
         let recorded = scan_fingerprints(target.path()).unwrap();
         assert!(recorded.native);
-        assert_eq!(recorded.sqlx_users, BTreeSet::from([user]));
+        assert_eq!(recorded.left_out, BTreeSet::from([user.clone()]));
+
+        let broken = unit("broken", r#"{"rustflags":["-Ctarget-cpu="#);
+        let recorded = scan_fingerprints(target.path()).unwrap();
+        assert_eq!(recorded.left_out, BTreeSet::from([user, broken]));
     }
 }
