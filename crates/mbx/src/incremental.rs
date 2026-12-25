@@ -577,7 +577,7 @@ fn collect_with_retire_and_unlink(
                     // the rest.
                     Some(false) => {
                         evicted = true;
-                        gone.push(Cow::from(inodes.forgotten(&session.files)));
+                        gone.push(Cow::from(taken_from(&session.unfinished(), &session.files)));
                     }
                     None => {}
                 }
@@ -697,9 +697,12 @@ fn collect_with_retire_and_unlink(
             remaining[index] -= 1;
             removed.insert(unit.directory.clone());
             outcome.removed_units += 1;
-        } else if by_size && let Some(sweep) = &mut size_only {
+        } else if by_size
+            && let Some(sweep) = &mut size_only
+            && let Some(tree) = &retired_unit
+        {
             // Only partly removed: what is left still takes room.
-            sweep.inodes.release(&inodes.forgotten(&unit.files));
+            sweep.inodes.release(&taken_from(tree.path(), &unit.files));
         }
     }
     // A stamp whose unit is gone is left over from an interrupted removal, or
@@ -1061,6 +1064,16 @@ struct Session {
     directory: PathBuf,
     lock: PathBuf,
     files: Vec<FileKey>,
+}
+
+impl Session {
+    /// The name rustc gives this session while writing it, and an eviction
+    /// while removing it.
+    fn unfinished(&self) -> PathBuf {
+        let mut unfinished = self.lock.with_extension("").into_os_string();
+        unfinished.push("-working");
+        PathBuf::from(unfinished)
+    }
 }
 
 /// A unit's finished sessions and their lock files, oldest first. Sessions
@@ -1501,9 +1514,7 @@ fn evict_session(
     if !std::fs::symlink_metadata(&session.directory).is_ok_and(|metadata| metadata.is_dir()) {
         return None;
     }
-    let mut unfinished = session.lock.with_extension("").into_os_string();
-    unfinished.push("-working");
-    let unfinished = PathBuf::from(unfinished);
+    let unfinished = session.unfinished();
     let mut renamed = std::fs::rename(&session.directory, &unfinished);
     // An earlier eviction that stopped halfway may have left the name taken.
     // The lock held here guards that directory too.
@@ -2022,19 +2033,6 @@ impl Inodes {
         files.into_iter().collect()
     }
 
-    /// Those of `files` that are gone from the disk, every link of them.
-    fn forgotten(&self, files: &[FileKey]) -> Vec<FileKey> {
-        files
-            .iter()
-            .filter(|key| {
-                self.files
-                    .get(key)
-                    .is_some_and(|(_, references)| *references == 0)
-            })
-            .cloned()
-            .collect()
-    }
-
     fn release(&mut self, files: &[FileKey]) {
         for key in files {
             let (bytes, references) = self.files.get_mut(key).expect("measured inode");
@@ -2059,6 +2057,21 @@ impl Inodes {
             self.bytes = self.bytes.saturating_sub(*bytes);
         }
     }
+}
+
+/// Those of an owner's `files` that a removal which stopped halfway took from
+/// it, where `left` is what remains of the owner. Another owner may still link
+/// them.
+fn taken_from(left: &Path, files: &[FileKey]) -> Vec<FileKey> {
+    let left: HashSet<_> = Inodes::default()
+        .measure(left, &HashSet::new())
+        .into_iter()
+        .collect();
+    files
+        .iter()
+        .filter(|key| !left.contains(key))
+        .cloned()
+        .collect()
 }
 
 /// The size of learned state, each distinct file once however many links it
@@ -4166,7 +4179,7 @@ mod tests {
     #[test]
     fn a_partly_removed_unit_makes_room_only_for_what_went() {
         use std::os::unix::fs::PermissionsExt as _;
-        for live in [false, true] {
+        for (live, shared) in [(false, false), (false, true), (true, false), (true, true)] {
             let cache = tempfile::tempdir().unwrap();
             let workspace = tempfile::tempdir().unwrap();
             let state = touch(cache.path(), workspace.path()).unwrap();
@@ -4175,12 +4188,26 @@ mod tests {
             let session = older.join("widget-0abc/s-1-a-only");
             let kept = session.join("kept");
             std::fs::create_dir(&kept).unwrap();
-            std::fs::write(kept.join("file"), [0; 4]).unwrap();
+            if shared {
+                // Its only file goes, and then the directory that held it
+                // cannot. The next unit to be removed still links the file.
+                let inner = kept.join("inner");
+                std::fs::create_dir(&inner).unwrap();
+                let file = inner.join("dep-graph.bin");
+                std::fs::rename(session.join("dep-graph.bin"), &file).unwrap();
+                let linked = unit_with_sessions(&state.directory, "linked", &[("s-1-a-only", 2)]);
+                let linked = linked.join("widget-0abc/s-1-a-only");
+                std::fs::remove_file(linked.join("dep-graph.bin")).unwrap();
+                std::fs::hard_link(file, linked.join("dep-graph.bin")).unwrap();
+                set_mtime(&linked, 2);
+            } else {
+                std::fs::write(kept.join("file"), [0; 4]).unwrap();
+            }
             std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o555)).unwrap();
             // Root deletes it all the same.
             let undeletable = std::fs::write(kept.join("probe"), b"").is_err();
             set_mtime(&session, 1);
-            let unit = unit_with_sessions(&state.directory, "unit", &[("s-1-a-only", 2)]);
+            let unit = unit_with_sessions(&state.directory, "unit", &[("s-1-a-only", 3)]);
             let lease = live.then_some(state.lease);
             super::collect(
                 cache.path(),
@@ -4188,6 +4215,7 @@ mod tests {
                 None,
                 false,
                 Disk::Short {
+                    // Room for the last unit alone.
                     size_limit: Some(bookkeeping + 32),
                 },
                 Some(1000),
@@ -4208,7 +4236,12 @@ mod tests {
                 );
             }
             if undeletable {
-                assert_eq!(empty_reason(&unit), "collected-size", "live: {live}");
+                let expected = if shared {
+                    "collected-disk"
+                } else {
+                    "collected-size"
+                };
+                assert_eq!(empty_reason(&unit), expected, "live: {live}");
             }
         }
     }
