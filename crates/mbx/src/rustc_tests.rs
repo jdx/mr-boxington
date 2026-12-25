@@ -3634,3 +3634,40 @@ fn a_source_list_that_cannot_be_read_is_not_taken_for_clean() {
         assert!(!any(succeeded, false));
     }
 }
+
+/// A compile can wait long for its turn, and collection does not wait for it.
+#[test]
+fn state_is_read_again_as_the_compiler_starts() {
+    let checkout = tempfile::tempdir().unwrap();
+    let unit = checkout.path().join("unit");
+    let session = unit.join("widget-0abc/s-1-a-finished");
+    std::fs::create_dir_all(&session).unwrap();
+    let state = |source: &str| {
+        Some(IncrementalState {
+            source: source.into(),
+            reason: None,
+        })
+    };
+    let launch = |planned| {
+        let state = state_at_launch(Some(&unit), planned).unwrap();
+        (state.source, state.reason)
+    };
+    assert_eq!(launch(state("existing")), ("existing".into(), None));
+    assert_eq!(launch(state("fetched")), ("fetched".into(), None));
+    // Another build filled it.
+    assert_eq!(
+        launch(Some(cold_state("no-earlier-state"))),
+        ("existing".into(), None)
+    );
+    // It was emptied meanwhile.
+    std::fs::remove_dir_all(unit.join("widget-0abc")).unwrap();
+    assert_eq!(
+        launch(state("existing")),
+        ("cold".into(), Some("no-earlier-state".into()))
+    );
+    assert_eq!(
+        launch(state("existing")),
+        ("cold".into(), Some("no-finished-session".into()))
+    );
+    assert_eq!(state_at_launch(None, None), None);
+}

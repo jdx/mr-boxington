@@ -41,6 +41,52 @@ const USE_STAMP_THROTTLE_SECS: u64 = 60;
 /// disk is short.
 const HOT_FLOOR_SECS: u64 = 60 * 60;
 
+/// What last left a unit without a finished session, kept as an empty file
+/// `<unit>.emptied-<reason>` beside the unit. Its mtime is when. The next
+/// compile that starts empty reports the latest (see [`empty_reason`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Emptied {
+    /// Collected to meet the size budget.
+    Size,
+    /// Collected because the unit was unused for `gc.incremental_max_age`.
+    Age,
+    /// Collected because the disk was short of `gc.min_free_size`.
+    Disk,
+    /// Discarded after a compile, because it could hide a changed file.
+    Discarded,
+    /// rustc was started without state. Once it saves a session, that session
+    /// says so instead; until then it failed, or is still running.
+    Unfinished,
+}
+
+impl Emptied {
+    const ALL: [Self; 5] = [
+        Self::Size,
+        Self::Age,
+        Self::Disk,
+        Self::Discarded,
+        Self::Unfinished,
+    ];
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Size => "collected-size",
+            Self::Age => "collected-age",
+            Self::Disk => "collected-disk",
+            Self::Discarded => "discarded",
+            Self::Unfinished => NO_SESSION,
+        }
+    }
+
+    fn marker(self, unit: &Path) -> PathBuf {
+        unit.with_extension(format!("{EMPTIED_EXTENSION_PREFIX}{}", self.reason()))
+    }
+}
+
+const EMPTIED_EXTENSION_PREFIX: &str = "emptied-";
+/// A removal explains an empty start for this long.
+const EMPTIED_MARKER_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+
 const RECORD_FILE: &str = "checkout.json";
 const RECORD_VERSION: u8 = 1;
 const LOCKS_DIR: &str = ".locks";
@@ -304,12 +350,23 @@ pub(crate) fn workspaces(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(workspaces)
 }
 
+/// Whether the cache disk has the free space mbx keeps, during a collection.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Disk {
+    Ample,
+    /// Short of `gc.min_free_size`, so `max_bytes` may be lower than the size
+    /// settings ask for: they alone would have stopped at `size_limit`.
+    Short {
+        size_limit: Option<u64>,
+    },
+}
+
 /// Collect expired units, then units in least-recently-used order.
 /// Deleted checkouts remain recorded until their last unit is collected.
 ///
 /// A unit of a live checkout keeps its directory: only its finished rustc
-/// sessions go, each under rustc's own lock (see [`evict_session`]). With
-/// `hot_floor`, such a unit used in the last hour is kept, unless it expired
+/// sessions go, each under rustc's own lock (see [`evict_session`]). Unless
+/// the disk is short, such a unit used in the last hour is kept, unless it expired
 /// or its state outgrew the backstop the compiler applies, half of
 /// `backstop_budget`. That is the incremental budget compilers are given,
 /// not `max_bytes`, which generated sources and a combined budget can
@@ -319,7 +376,7 @@ pub(crate) fn collect(
     max_bytes: Option<u64>,
     max_age: Option<Duration>,
     dry_run: bool,
-    hot_floor: bool,
+    disk: Disk,
     backstop_budget: Option<u64>,
 ) -> Result<PruneOutcome> {
     collect_with_unlink(
@@ -327,7 +384,7 @@ pub(crate) fn collect(
         max_bytes,
         max_age,
         dry_run,
-        hot_floor,
+        disk,
         backstop_budget,
         unlink_retired_checkout_record,
     )
@@ -338,7 +395,7 @@ fn collect_with_unlink(
     max_bytes: Option<u64>,
     max_age: Option<Duration>,
     dry_run: bool,
-    hot_floor: bool,
+    disk: Disk,
     backstop_budget: Option<u64>,
     unlink: impl FnMut(&RetiredTree, Option<&mut Inodes>) -> std::io::Result<u64>,
 ) -> Result<PruneOutcome> {
@@ -347,13 +404,33 @@ fn collect_with_unlink(
         max_bytes,
         max_age,
         dry_run,
-        hot_floor,
+        disk,
         backstop_budget,
         CollectHooks {
             retire: RetiredTree::retire,
             unlink,
         },
     )
+}
+
+/// Where the size settings alone would stop, followed beside a collection that
+/// a short disk makes go further.
+///
+/// Both remove the same things in the same order, except what the size settings
+/// spare. So what they would hold is what the collection does, and the files of
+/// the spared that it removed.
+struct SizeOnly {
+    limit: u64,
+    done: bool,
+}
+
+impl SizeOnly {
+    /// Whether they would remove the next thing the collection does, which
+    /// has left `inodes`. Once something fits, they are done.
+    fn takes(&mut self, inodes: &Inodes) -> bool {
+        self.done |= inodes.bytes.saturating_add(inodes.spared_bytes) <= self.limit;
+        !self.done
+    }
 }
 
 struct CollectHooks<R, U> {
@@ -366,7 +443,7 @@ fn collect_with_retire_and_unlink(
     max_bytes: Option<u64>,
     max_age: Option<Duration>,
     dry_run: bool,
-    hot_floor: bool,
+    disk: Disk,
     backstop_budget: Option<u64>,
     mut hooks: CollectHooks<
         impl FnMut(&Path) -> std::io::Result<Option<RetiredTree>>,
@@ -408,6 +485,23 @@ fn collect_with_retire_and_unlink(
         .flat_map(|(index, entry)| entry.units.iter().map(move |unit| (index, unit)))
         .collect::<Vec<_>>();
     units.sort_by_key(|(_, unit)| (!expired(unit), unit.last_used, &unit.directory));
+    let mut size_only = match disk {
+        Disk::Short {
+            size_limit: Some(limit),
+        } if !dry_run => Some(SizeOnly { limit, done: false }),
+        _ => None,
+    };
+    // What to record when a unit loses its state. A short disk is the reason
+    // only for what the size settings alone would have left.
+    let emptied = |unit: &Unit, by_size: bool| {
+        if expired(unit) {
+            Emptied::Age
+        } else if by_size || matches!(disk, Disk::Ample) {
+            Emptied::Size
+        } else {
+            Emptied::Disk
+        }
+    };
     let satisfied =
         |unit: &Unit, bytes: u64| !expired(unit) && max_bytes.is_none_or(|budget| bytes <= budget);
     for (index, unit) in units {
@@ -429,11 +523,10 @@ fn collect_with_retire_and_unlink(
             active.insert(index);
             // The compiler's backstop, by the same measure: state it would
             // reject is not kept however recently hits refreshed it.
-            if hot_floor
-                && !expired(unit)
+            let spared = !expired(unit)
                 && now.saturating_sub(unit.last_used) < HOT_FLOOR_SECS
-                && !exceeds_backstop(&unit.directory, backstop_budget)
-            {
+                && !exceeds_backstop(&unit.directory, backstop_budget);
+            if spared && matches!(disk, Disk::Ample) {
                 outcome.kept_hot_units += 1;
                 continue;
             }
@@ -443,6 +536,7 @@ fn collect_with_retire_and_unlink(
                 continue;
             }
             let mut evicted = false;
+            let before = markers(&unit.directory);
             for session in &unit.sessions {
                 if satisfied(unit, inodes.bytes) {
                     break;
@@ -460,17 +554,31 @@ fn collect_with_retire_and_unlink(
                 // inside `evict_session`. A file another owner holds, or that
                 // a compile linked after the snapshot, is still on
                 // disk however many measured owners it has left.
-                match evict_session(session, &mut inodes, fslock::LockFile::try_lock) {
-                    Some(true) => {
-                        outcome.removed_sessions += 1;
-                        evicted = true;
+                let by_size = size_only.as_mut().is_some_and(|sweep| {
+                    if spared {
+                        inodes.spare(&session.files);
                     }
-                    // Renamed out of rustc's reach but only partly removed:
-                    // the unit was still trimmed. rustc's own cleanup of
-                    // unfinished sessions, or the unit's removal, takes
-                    // the rest.
-                    Some(false) => evicted = true,
-                    None => {}
+                    !spared && sweep.takes(&inodes)
+                });
+                let why = emptied(unit, by_size);
+                let mark = || {
+                    if !holds_finished_session(&unit.directory) {
+                        mark_emptied_since(&unit.directory, why, &before);
+                    }
+                };
+                let Some(whole) =
+                    evict_session(session, &mut inodes, fslock::LockFile::try_lock, mark)
+                else {
+                    continue;
+                };
+                // The removal touched the crate's directory after the marker.
+                mark();
+                evicted = true;
+                // Renamed out of rustc's reach but only partly removed, the
+                // unit was still trimmed. rustc's own cleanup of unfinished
+                // sessions, or the unit's removal, takes the rest.
+                if whole {
+                    outcome.removed_sessions += 1;
                 }
             }
             if evicted {
@@ -490,6 +598,7 @@ fn collect_with_retire_and_unlink(
         // inside it is open, and these lock files are inside. The registrar is
         // still held, so no mbx compile can start in the unit meanwhile.
         drop(locks);
+        let by_size = size_only.as_mut().is_some_and(|sweep| sweep.takes(&inodes));
         // Detach the unit and its stamps before another lease can recreate
         // either name. The recursive walk runs without the registrar.
         let mut retired_records = Vec::new();
@@ -515,6 +624,19 @@ fn collect_with_retire_and_unlink(
                 restore_unit_records(&retired_records, &error);
                 kept_records.insert(index);
                 continue;
+            }
+            // Recorded before the directory goes, so that a collection stopped
+            // in between still leaves the reason: until then the finished
+            // session is there, and nothing reads it. A unit with no session
+            // to lose keeps its reason, which its directory may be the only
+            // sign of. A staging directory has no markers of its own.
+            if !is_leftover_staging(&unit.directory) {
+                // Not the scan's sessions: a build may have finished one since.
+                if holds_finished_session(&unit.directory) {
+                    mark_emptied(&unit.directory, emptied(unit, by_size));
+                } else if empty_reason(&unit.directory) == NO_SESSION {
+                    mark_emptied(&unit.directory, Emptied::Unfinished);
+                }
             }
             match (hooks.retire)(&unit.directory) {
                 Ok(tree) => tree,
@@ -571,6 +693,11 @@ fn collect_with_retire_and_unlink(
         match deletion_guard(root, &entry.key, !dry_run) {
             Ok(guard) if !guard.active => {
                 for (stamp, files) in &entry.orphan_stamps {
+                    // A build since the scan may have made the unit again, or
+                    // written this marker anew. None can start now.
+                    if !is_leftover_record(stamp) {
+                        continue;
+                    }
                     if remove_tree(stamp, dry_run, &mut inodes) && dry_run {
                         inodes.release(files);
                     }
@@ -832,7 +959,8 @@ fn warn_walk_error(path: &Path, error: &std::io::Error) {
     }
 }
 
-/// A checkout's units, and the last-use stamps whose unit is gone.
+/// A checkout's units, and what is left over beside them: last-use stamps
+/// whose unit is gone, and markers too old to explain anything.
 fn units(directory: &Path, inodes: &mut Inodes) -> (Vec<Unit>, Vec<(PathBuf, Vec<FileKey>)>) {
     let mut units = Vec::new();
     let mut orphans = Vec::new();
@@ -846,17 +974,29 @@ fn units(directory: &Path, inodes: &mut Inodes) -> (Vec<Unit>, Vec<(PathBuf, Vec
         let path = entry.path();
         if kind.is_dir() {
             units.extend(measure_unit(path, inodes));
-        } else if kind.is_file()
-            && path
-                .extension()
-                .is_some_and(|extension| extension == USE_STAMP_EXTENSION)
-            && !path.with_extension("").exists()
-        {
+        } else if kind.is_file() && is_leftover_record(&path) {
             let files = inodes.measure(&path, &HashSet::new());
             orphans.push((path, files));
         }
     }
     (units, orphans)
+}
+
+/// Whether a file beside the units is a last-use stamp whose unit is gone, or
+/// a removal marker whose unit is gone and that is too old to explain an empty
+/// start. While the unit is there, the marker says rustc did not empty it.
+fn is_leftover_record(path: &Path) -> bool {
+    let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+        return false;
+    };
+    if path.with_extension("").exists() {
+        return false;
+    }
+    extension == USE_STAMP_EXTENSION
+        || (extension.starts_with(EMPTIED_EXTENSION_PREFIX)
+            && std::fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(marker_is_stale))
 }
 
 /// When a unit was last used: the newest of its last-use stamp, which a cache
@@ -901,6 +1041,16 @@ struct Session {
     directory: PathBuf,
     lock: PathBuf,
     files: Vec<FileKey>,
+}
+
+impl Session {
+    /// The name rustc gives this session while writing it, and an eviction
+    /// while removing it.
+    fn unfinished(&self) -> PathBuf {
+        let mut unfinished = self.lock.with_extension("").into_os_string();
+        unfinished.push("-working");
+        PathBuf::from(unfinished)
+    }
 }
 
 /// A unit's finished sessions and their lock files, oldest first. Sessions
@@ -1099,6 +1249,108 @@ pub(crate) fn clear_rejection(unit: &Path) {
     }
 }
 
+/// Record that rustc is about to run in `unit`, which holds no finished
+/// session. One that stops at a syntax error leaves no other sign of it.
+pub(crate) fn mark_started_empty(unit: &Path) {
+    mark_emptied(unit, Emptied::Unfinished);
+}
+
+/// Record why `unit` has no finished session left.
+fn mark_emptied(unit: &Path, why: Emptied) {
+    mark_emptied_since(unit, why, &markers(unit));
+}
+
+/// Record why `unit` has no finished session left, where `before` are its
+/// markers from before the sessions were removed.
+///
+/// Compiles do not wait for a collection, so one may have started on the empty
+/// unit since. It wrote a marker then, which is the later news and stays.
+/// Otherwise this marker has to be the latest: an earlier one that is not
+/// older, because the file system's times are coarse or the clock went back,
+/// is removed.
+fn mark_emptied_since(unit: &Path, why: Emptied, before: &Markers) {
+    let others = || {
+        Emptied::ALL
+            .into_iter()
+            .zip(before)
+            .filter(|(other, _)| *other != why)
+    };
+    // One that is gone was removed below, for an earlier session of this unit.
+    if others().any(|(other, at)| marker_time(unit, other).is_some_and(|now| Some(now) != *at)) {
+        return;
+    }
+    write_stamp(&why.marker(unit), b"", SystemTime::now());
+    let Some(written) = marker_time(unit, why) else {
+        return;
+    };
+    for (other, at) in others() {
+        if at.is_some_and(|at| at >= written) && marker_time(unit, other) == *at {
+            let _ = std::fs::remove_file(other.marker(unit));
+        }
+    }
+}
+
+/// When each of [`Emptied::ALL`] was last recorded for a unit.
+type Markers = [Option<SystemTime>; Emptied::ALL.len()];
+
+fn markers(unit: &Path) -> Markers {
+    Emptied::ALL.map(|why| marker_time(unit, why))
+}
+
+fn marker_time(unit: &Path, why: Emptied) -> Option<SystemTime> {
+    std::fs::metadata(why.marker(unit))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+}
+
+fn marker_is_stale(modified: SystemTime) -> bool {
+    modified
+        .elapsed()
+        .is_ok_and(|age| age.as_secs() > EMPTIED_MARKER_MAX_AGE_SECS)
+}
+
+/// rustc ran in the unit and left no finished session.
+const NO_SESSION: &str = "no-finished-session";
+const NO_EARLIER_STATE: &str = "no-earlier-state";
+
+/// Why `unit`, which holds no finished session, has none.
+///
+/// The latest marker says. A crate's directory inside the unit also says that
+/// rustc ran there, for state from an mbx version that wrote no markers: its
+/// mtime moves whenever rustc starts or drops a session, so a marker holds only
+/// if that is not later. A marker too old to name its reason still means that
+/// no later run failed. The unit's own directory says nothing: mbx creates it
+/// before a lookup that can still hit.
+pub(crate) fn empty_reason(unit: &Path) -> &'static str {
+    let modified = |path: &Path| {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+    };
+    let emptied = Emptied::ALL
+        .into_iter()
+        .filter_map(|why| Some((marker_time(unit, why)?, why)))
+        .max_by_key(|(at, _)| *at);
+    let last_run = std::fs::read_dir(unit)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| modified(&entry.path()))
+        .max();
+    match (emptied, last_run) {
+        (Some((at, why)), last_run) if last_run.is_none_or(|run| run <= at) => {
+            if marker_is_stale(at) {
+                NO_EARLIER_STATE
+            } else {
+                why.reason()
+            }
+        }
+        (_, Some(_)) => NO_SESSION,
+        (_, None) => NO_EARLIER_STATE,
+    }
+}
+
 /// Hold all existing rustc session locks through deletion; a held lock means
 /// the unit is in use. Never wait for a compiler while collecting.
 fn unit_locks(directory: &Path, dry_run: bool) -> Result<Option<Vec<fslock::LockFile>>> {
@@ -1220,12 +1472,16 @@ fn session_is_settled(session: &Session, now: u64) -> bool {
 /// compiler ever starts from what is left; rustc collects such a directory once
 /// its lock is free. The lock file goes once the session has.
 ///
+/// `on_unavailable` runs once the session has that name and is still locked,
+/// before the removal, which can take a while.
+///
 /// Returns `None` when the session was kept, and otherwise whether it is
 /// gone entirely. Only files whose last link went are credited.
 fn evict_session(
     session: &Session,
     inodes: &mut Inodes,
     lock_session: impl FnOnce(&mut fslock::LockFile) -> Result<bool, fslock::Error>,
+    on_unavailable: impl FnOnce(),
 ) -> Option<bool> {
     // fslock creates a missing file. A missing lock file means rustc is
     // removing the session, or already has.
@@ -1239,9 +1495,7 @@ fn evict_session(
     if !std::fs::symlink_metadata(&session.directory).is_ok_and(|metadata| metadata.is_dir()) {
         return None;
     }
-    let mut unfinished = session.lock.with_extension("").into_os_string();
-    unfinished.push("-working");
-    let unfinished = PathBuf::from(unfinished);
+    let unfinished = session.unfinished();
     let mut renamed = std::fs::rename(&session.directory, &unfinished);
     // An earlier eviction that stopped halfway may have left the name taken.
     // The lock held here guards that directory too.
@@ -1255,6 +1509,7 @@ fn evict_session(
         warn_walk_error(&session.directory, &error);
         return None;
     }
+    on_unavailable();
     let removed = remove_tree(&unfinished, false, inodes);
     if removed {
         // Removed while still held, as rustc does; rustc also removes a
@@ -1281,6 +1536,7 @@ pub(crate) fn remove_finished_sessions(unit: &Path) -> Result<()> {
         }
     };
     let mut inodes = Inodes::default();
+    let before = markers(unit);
     for krate in list(unit)? {
         // The directories of crates are the only ones here.
         if krate.file_type().is_ok_and(|kind| !kind.is_dir()) {
@@ -1300,12 +1556,20 @@ pub(crate) fn remove_finished_sessions(unit: &Path) -> Result<()> {
                 lock: krate.path().join(lock),
                 files: Vec::new(),
             };
-            evict_session(&session, &mut inodes, |lock| lock.lock().map(|()| true));
+            let mark = || mark_emptied_since(unit, Emptied::Discarded, &before);
+            evict_session(
+                &session,
+                &mut inodes,
+                |lock| lock.lock().map(|()| true),
+                mark,
+            );
             if !std::fs::symlink_metadata(&session.directory)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
             {
                 eyre::bail!("{} could not be removed", session.directory.display());
             }
+            // Now, not after the loop: a later session may fail to go.
+            mark();
         }
     }
     Ok(())
@@ -1724,6 +1988,10 @@ fn file_identity(path: &Path, _metadata: &std::fs::Metadata) -> (FileKey, Option
 struct Inodes {
     files: HashMap<FileKey, (u64, usize)>,
     bytes: u64,
+    /// Files the size settings alone would have kept, and the bytes of those
+    /// that are gone.
+    spared: HashSet<FileKey>,
+    spared_bytes: u64,
 }
 
 impl Inodes {
@@ -1771,6 +2039,12 @@ impl Inodes {
         }
     }
 
+    /// Follow `files`, which are about to go, as ones the size settings alone
+    /// would have kept.
+    fn spare(&mut self, files: &[FileKey]) {
+        self.spared.extend(files.iter().cloned());
+    }
+
     /// A file's last link was removed: whatever owners remain, the data is
     /// gone. A file this sweep never measured frees nothing it counted.
     fn forget(&mut self, key: &FileKey) {
@@ -1779,6 +2053,9 @@ impl Inodes {
         {
             *references = 0;
             self.bytes = self.bytes.saturating_sub(*bytes);
+            if self.spared.contains(key) {
+                self.spared_bytes = self.spared_bytes.saturating_add(*bytes);
+            }
         }
     }
 }
@@ -1796,6 +2073,34 @@ pub(crate) fn tree_bytes(root: &Path) -> u64 {
 #[allow(deprecated)]
 mod tests {
     use super::*;
+
+    /// Collect with the last hour's units kept, or on a disk so short that they
+    /// are not, where `budget` is also all the size settings ask for.
+    fn collect(
+        root: &Path,
+        max_bytes: Option<u64>,
+        max_age: Option<Duration>,
+        dry_run: bool,
+        hot_floor: bool,
+        budget: Option<u64>,
+    ) -> Result<PruneOutcome> {
+        super::collect(
+            root,
+            max_bytes,
+            max_age,
+            dry_run,
+            disk(hot_floor, budget),
+            budget,
+        )
+    }
+
+    fn disk(hot_floor: bool, size_limit: Option<u64>) -> Disk {
+        if hot_floor {
+            Disk::Ample
+        } else {
+            Disk::Short { size_limit }
+        }
+    }
 
     #[test]
     fn retired_checkouts_and_units_are_hidden_and_swept() {
@@ -2140,7 +2445,7 @@ mod tests {
             Some(0),
             None,
             false,
-            false,
+            disk(false, None),
             None,
             CollectHooks {
                 retire: |path: &Path| {
@@ -3296,7 +3601,7 @@ mod tests {
             Some(0),
             None,
             false,
-            false,
+            disk(false, None),
             None,
             |tree, inodes| {
                 attempts += 1;
@@ -3571,5 +3876,631 @@ mod tests {
         let outcome = collect(&root, None, None, false, false, None).unwrap();
         assert_eq!(outcome.remaining_directories, 1);
         assert_eq!(outcome.removed_bytes, 0);
+    }
+
+    /// One finished session of a unit used at `used`, in a checkout of its own.
+    fn collected(
+        used: u64,
+        max_bytes: Option<u64>,
+        max_age: Option<Duration>,
+        hot_floor: bool,
+        budget: Option<u64>,
+        live: bool,
+    ) -> &'static str {
+        let cache = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let state = touch(cache.path(), workspace.path()).unwrap();
+        let unit = unit_with_sessions(&state.directory, "unit", &[("s-1-a-only", used)]);
+        let directory = state.directory.clone();
+        let lease = live.then_some(state.lease);
+        let preview = collect(cache.path(), max_bytes, max_age, true, hot_floor, budget).unwrap();
+        assert!(preview.removed_bytes > 0);
+        assert!(
+            Emptied::ALL.iter().all(|why| !why.marker(&unit).exists()),
+            "a preview records nothing"
+        );
+        collect(cache.path(), max_bytes, max_age, false, hot_floor, budget).unwrap();
+        assert!(!holds_finished_session(&unit));
+        assert_eq!(unit.is_dir(), live);
+        assert!(directory.join(RECORD_FILE).exists());
+        drop(lease);
+        empty_reason(&unit)
+    }
+
+    #[test]
+    fn a_collected_unit_says_why_it_is_empty() {
+        let day = Duration::from_secs(24 * 60 * 60);
+        let recent = now_secs() - 40 * 60;
+        for live in [false, true] {
+            assert_eq!(
+                collected(1, Some(0), None, true, Some(0), live),
+                "collected-size"
+            );
+            assert_eq!(
+                collected(1, Some(0), Some(day), true, Some(0), live),
+                "collected-age"
+            );
+            // The size budget had room for it; only the short disk did not.
+            assert_eq!(
+                collected(recent, Some(0), None, false, Some(1 << 20), live),
+                "collected-disk"
+            );
+            // The disk was short, but the size budget would have taken it too.
+            assert_eq!(
+                collected(1, Some(0), None, false, Some(0), live),
+                "collected-size"
+            );
+        }
+        // The budget takes last-hour state from an idle checkout, but only a
+        // short disk takes it from one a build is using, unless it outgrew
+        // the backstop.
+        assert_eq!(
+            collected(recent, Some(0), None, false, Some(0), true),
+            "collected-size"
+        );
+        assert_eq!(
+            collected(recent, Some(0), None, true, Some(80), false),
+            "collected-size"
+        );
+        // Its 32 bytes are within the backstop of 40, but with the checkout's
+        // record the total is over the budget of 80.
+        assert_eq!(
+            collected(recent, Some(0), None, false, Some(80), true),
+            "collected-disk"
+        );
+    }
+
+    #[test]
+    fn an_empty_unit_reports_what_happened_last() {
+        let checkout = tempfile::tempdir().unwrap();
+        let unit = checkout.path().join("blake3/unit");
+        assert_eq!(empty_reason(&unit), "no-earlier-state");
+        // mbx creates the directory before a lookup that can still hit.
+        std::fs::create_dir_all(&unit).unwrap();
+        assert_eq!(empty_reason(&unit), "no-earlier-state");
+
+        // rustc leaves the crate's directory behind when it fails.
+        let krate = unit.join("widget-0abc");
+        std::fs::create_dir(&krate).unwrap();
+        assert_eq!(empty_reason(&unit), "no-finished-session");
+
+        // A removal explains it until rustc runs again.
+        set_mtime(&krate, now_secs() - 60);
+        mark_emptied(&unit, Emptied::Size);
+        assert_eq!(empty_reason(&unit), "collected-size");
+        set_mtime(&krate, now_secs() + 60);
+        assert_eq!(empty_reason(&unit), "no-finished-session");
+
+        // The latest of several removals counts.
+        set_mtime(&krate, 1);
+        set_mtime(&Emptied::Size.marker(&unit), 2);
+        mark_emptied(&unit, Emptied::Disk);
+        assert_eq!(empty_reason(&unit), "collected-disk");
+    }
+
+    #[test]
+    fn discarded_sessions_are_told_apart_from_a_failed_compile() {
+        let checkout = tempfile::tempdir().unwrap();
+        let unit = unit_with_sessions(checkout.path(), "unit", &[("s-1-a-only", 1)]);
+        remove_finished_sessions(&unit).unwrap();
+        assert_eq!(empty_reason(&unit), "discarded");
+        // With nothing to remove, a failed compile stays the reason.
+        let failed = checkout.path().join("blake3/failed");
+        std::fs::create_dir_all(failed.join("widget-0abc")).unwrap();
+        remove_finished_sessions(&failed).unwrap();
+        assert_eq!(empty_reason(&failed), "no-finished-session");
+    }
+
+    #[test]
+    fn a_limit_narrowed_by_other_settings_still_counts_as_size() {
+        for (size_limit, reason) in [(0, "collected-size"), (1 << 20, "collected-disk")] {
+            let cache = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let state = touch(cache.path(), workspace.path()).unwrap();
+            let unit = unit_with_sessions(&state.directory, "unit", &[("s-1-a-only", 1)]);
+            drop(state.lease);
+            // The incremental budget has room; what is left of it, after
+            // generated sources or a combined budget, may not.
+            super::collect(
+                cache.path(),
+                Some(0),
+                None,
+                false,
+                Disk::Short {
+                    size_limit: Some(size_limit),
+                },
+                Some(1 << 20),
+            )
+            .unwrap();
+            assert_eq!(empty_reason(&unit), reason);
+        }
+    }
+
+    /// Run a sweep that a short disk drives to nothing, over units of a checkout
+    /// a build is using, where the size settings alone stop at `size_limit`
+    /// bytes above the checkout's bookkeeping.
+    fn drained(units: &[&[(&str, u64)]], size_limit: u64, budget: u64) -> Vec<&'static str> {
+        let cache = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let state = touch(cache.path(), workspace.path()).unwrap();
+        let bookkeeping = stats(cache.path()).unwrap().bytes;
+        let units: Vec<_> = units
+            .iter()
+            .enumerate()
+            .map(|(index, sessions)| {
+                unit_with_sessions(&state.directory, &format!("unit{index}"), sessions)
+            })
+            .collect();
+        super::collect(
+            cache.path(),
+            Some(0),
+            None,
+            false,
+            Disk::Short {
+                size_limit: Some(bookkeeping + size_limit),
+            },
+            Some(budget),
+        )
+        .unwrap();
+        units.iter().map(|unit| empty_reason(unit)).collect()
+    }
+
+    #[test]
+    fn the_reason_is_what_removed_the_last_session() {
+        let sessions: &[_] = &[("s-1-a-old", 1), ("s-2-b-new", 2)];
+        // The size settings take the older 32 bytes and stop; the disk takes
+        // the session that was left.
+        assert_eq!(drained(&[sessions], 32, 1000), ["collected-disk"]);
+        assert_eq!(drained(&[sessions], 31, 1000), ["collected-size"]);
+    }
+
+    #[test]
+    fn what_only_the_disk_removed_does_not_count_as_room_in_the_budget() {
+        let recent = now_secs() - 40 * 60;
+        // 96 bytes against a limit of 70. The size settings spare the first
+        // unit for its recent use, so they still take the second, which is
+        // over the backstop of 40, although by then the disk took the first.
+        assert_eq!(
+            drained(
+                &[
+                    &[("s-1-a-only", recent)],
+                    &[("s-1-a-old", recent + 1), ("s-2-b-new", recent + 2)],
+                ],
+                40,
+                80
+            ),
+            ["collected-disk", "collected-size"]
+        );
+    }
+
+    /// rustc hard-links its output into the session, so removing a session can
+    /// free less than it holds. The size settings then go on to the next unit.
+    #[test]
+    fn a_file_linked_outside_the_cache_makes_no_room_in_the_budget() {
+        for live in [false, true] {
+            let cache = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let state = touch(cache.path(), workspace.path()).unwrap();
+            let bookkeeping = stats(cache.path()).unwrap().bytes;
+            let older = unit_with_sessions(&state.directory, "older", &[("s-1-a-only", 1)]);
+            std::fs::hard_link(
+                older.join("widget-0abc/s-1-a-only/dep-graph.bin"),
+                workspace.path().join("libwidget.rmeta"),
+            )
+            .unwrap();
+            let unit = unit_with_sessions(&state.directory, "unit", &[("s-1-a-only", 2)]);
+            let lease = live.then_some(state.lease);
+            super::collect(
+                cache.path(),
+                Some(0),
+                None,
+                false,
+                Disk::Short {
+                    size_limit: Some(bookkeeping + 32),
+                },
+                Some(1000),
+            )
+            .unwrap();
+            drop(lease);
+            assert_eq!(empty_reason(&unit), "collected-size", "live: {live}");
+        }
+    }
+
+    /// A build can finish a unit's first session between the scan and the
+    /// removal.
+    #[test]
+    fn a_session_finished_after_the_scan_is_named_as_collected() {
+        let cache = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let state = touch(cache.path(), workspace.path()).unwrap();
+        let unit = state.directory.join("blake3/unit");
+        std::fs::create_dir_all(unit.join("widget-0abc")).unwrap();
+        std::fs::write(use_stamp_path(&unit), b"").unwrap();
+        assert_eq!(empty_reason(&unit), "no-finished-session");
+        drop(state.lease);
+        collect_with_retire_and_unlink(
+            cache.path(),
+            Some(0),
+            None,
+            false,
+            Disk::Ample,
+            None,
+            CollectHooks {
+                // The unit's stamp goes first, once the scan is over.
+                retire: |path: &Path| {
+                    if path == use_stamp_path(&unit) {
+                        std::fs::create_dir(unit.join("widget-0abc/s-1-a-only")).unwrap();
+                    }
+                    RetiredTree::retire(path)
+                },
+                unlink: unlink_retired_checkout_record,
+            },
+        )
+        .unwrap();
+        assert!(!unit.exists());
+        assert_eq!(empty_reason(&unit), "collected-size");
+    }
+
+    #[test]
+    fn a_file_a_spared_unit_links_makes_no_room_in_the_budget() {
+        let cache = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let state = touch(cache.path(), workspace.path()).unwrap();
+        let bookkeeping = stats(cache.path()).unwrap().bytes;
+        let recent = now_secs() - 40 * 60;
+        let spared = unit_with_sessions(&state.directory, "spared", &[("s-1-a-only", recent)]);
+        // Over the backstop, so not spared. It shares its older session's file.
+        let unit = unit_with_sessions(
+            &state.directory,
+            "unit",
+            &[("s-1-a-old", recent + 1), ("s-2-b-new", recent + 2)],
+        );
+        let old = unit.join("widget-0abc/s-1-a-old");
+        std::fs::remove_file(old.join("dep-graph.bin")).unwrap();
+        std::fs::hard_link(
+            spared.join("widget-0abc/s-1-a-only/dep-graph.bin"),
+            old.join("dep-graph.bin"),
+        )
+        .unwrap();
+        set_mtime(&old, recent + 1);
+        // The size settings would keep the shared file with the spared unit,
+        // so removing the older session leaves 64 bytes against 40.
+        super::collect(
+            cache.path(),
+            Some(0),
+            None,
+            false,
+            Disk::Short {
+                size_limit: Some(bookkeeping + 40),
+            },
+            Some(80),
+        )
+        .unwrap();
+        assert_eq!(empty_reason(&spared), "collected-disk");
+        assert_eq!(empty_reason(&unit), "collected-size");
+    }
+
+    #[test]
+    fn everything_the_size_settings_would_remove_makes_room_in_the_budget() {
+        // A failed compile's leftovers, and an abandoned staging directory.
+        for older in ["failed", "older.seeding-1"] {
+            let cache = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let state = touch(cache.path(), workspace.path()).unwrap();
+            let bookkeeping = stats(cache.path()).unwrap().bytes;
+            let older = state.directory.join("blake3").join(older);
+            std::fs::create_dir_all(&older).unwrap();
+            std::fs::write(older.join("leftover"), [0; 32]).unwrap();
+            set_mtime(&older, 1);
+            let unit = unit_with_sessions(&state.directory, "unit", &[("s-1-a-only", 2)]);
+            drop(state.lease);
+            // Without the older 32 bytes, the unit fits.
+            super::collect(
+                cache.path(),
+                Some(0),
+                None,
+                false,
+                Disk::Short {
+                    size_limit: Some(bookkeeping + 32),
+                },
+                Some(1000),
+            )
+            .unwrap();
+            assert!(!older.exists());
+            assert!(!unit.exists());
+            assert_eq!(empty_reason(&unit), "collected-disk");
+        }
+    }
+
+    /// Removing a large session takes a while, and a compile may look for the
+    /// reason meanwhile. The collection may also not get to finish.
+    #[test]
+    fn a_session_can_be_accounted_for_before_its_files_go() {
+        let checkout = tempfile::tempdir().unwrap();
+        let unit = unit_with_sessions(checkout.path(), "unit", &[("s-1-a-only", 1)]);
+        let (directory, lock) = finished_sessions(&unit).remove(0);
+        let session = Session {
+            directory,
+            lock,
+            files: Vec::new(),
+        };
+        let before = markers(&unit);
+        let mut called = false;
+        let removed = evict_session(
+            &session,
+            &mut Inodes::default(),
+            fslock::LockFile::try_lock,
+            || {
+                called = true;
+                assert!(!holds_finished_session(&unit));
+                assert!(session.unfinished().join("dep-graph.bin").exists());
+                let mut lock = fslock::LockFile::open(&session.lock).unwrap();
+                assert!(!lock.try_lock().unwrap(), "still locked");
+                mark_emptied_since(&unit, Emptied::Size, &before);
+                assert_eq!(empty_reason(&unit), "collected-size");
+            },
+        );
+        assert_eq!(removed, Some(true));
+        assert!(called);
+    }
+
+    #[test]
+    fn every_discarded_session_refreshes_the_marker() {
+        let checkout = tempfile::tempdir().unwrap();
+        let unit = checkout.path().join("unit");
+        let krate = unit.join("widget-0abc");
+        std::fs::create_dir_all(&krate).unwrap();
+        // The first discard finds a marker that is not older, and removes it.
+        mark_started_empty(&unit);
+        set_mtime(&Emptied::Unfinished.marker(&unit), now_secs() + 60);
+        let before = markers(&unit);
+        mark_emptied_since(&unit, Emptied::Discarded, &before);
+        // The second session goes later, which the crate's directory shows.
+        set_mtime(&Emptied::Discarded.marker(&unit), now_secs() - 600);
+        set_mtime(&krate, now_secs() - 300);
+        mark_emptied_since(&unit, Emptied::Discarded, &before);
+        assert_eq!(empty_reason(&unit), "discarded");
+    }
+
+    #[test]
+    fn a_compile_that_started_during_a_removal_is_the_later_news() {
+        for removal in [Emptied::Size, Emptied::Disk, Emptied::Discarded] {
+            let checkout = tempfile::tempdir().unwrap();
+            let unit = checkout.path().join("unit");
+            // One from long ago is not mistaken for the new one.
+            mark_started_empty(&unit);
+            set_mtime(&Emptied::Unfinished.marker(&unit), now_secs() - 600);
+            let before = markers(&unit);
+            // The sessions go here. A compile finds none and starts before the
+            // removal is recorded.
+            mark_started_empty(&unit);
+            mark_emptied_since(&unit, removal, &before);
+            assert_eq!(empty_reason(&unit), "no-finished-session");
+            // With no compile in between, the removal is.
+            mark_emptied_since(&unit, removal, &markers(&unit));
+            assert_eq!(empty_reason(&unit), removal.reason());
+        }
+    }
+
+    #[test]
+    fn the_last_marker_written_wins_whatever_the_others_times_say() {
+        for (earlier, later) in [
+            (Emptied::Unfinished, Emptied::Discarded),
+            (Emptied::Discarded, Emptied::Unfinished),
+            (Emptied::Unfinished, Emptied::Size),
+            (Emptied::Size, Emptied::Unfinished),
+        ] {
+            let checkout = tempfile::tempdir().unwrap();
+            let unit = checkout.path().join("unit");
+            mark_emptied(&unit, earlier);
+            set_mtime(&earlier.marker(&unit), now_secs() + 60);
+            mark_emptied(&unit, later);
+            assert_eq!(empty_reason(&unit), later.reason());
+        }
+    }
+
+    /// What a removal could not delete still takes room in the budget.
+    #[cfg(unix)]
+    #[test]
+    fn a_partly_removed_unit_makes_room_only_for_what_went() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (live, shared) in [(false, false), (false, true), (true, false), (true, true)] {
+            let cache = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let state = touch(cache.path(), workspace.path()).unwrap();
+            let bookkeeping = stats(cache.path()).unwrap().bytes;
+            let older = unit_with_sessions(&state.directory, "older", &[("s-1-a-only", 1)]);
+            let session = older.join("widget-0abc/s-1-a-only");
+            let kept = session.join("kept");
+            std::fs::create_dir(&kept).unwrap();
+            if shared {
+                // Its only file goes, and then the directory that held it
+                // cannot. The next unit to be removed still links the file.
+                let inner = kept.join("inner");
+                std::fs::create_dir(&inner).unwrap();
+                let file = inner.join("dep-graph.bin");
+                std::fs::rename(session.join("dep-graph.bin"), &file).unwrap();
+                let linked = unit_with_sessions(&state.directory, "linked", &[("s-1-a-only", 2)]);
+                let linked = linked.join("widget-0abc/s-1-a-only");
+                std::fs::remove_file(linked.join("dep-graph.bin")).unwrap();
+                std::fs::hard_link(file, linked.join("dep-graph.bin")).unwrap();
+                set_mtime(&linked, 2);
+            } else {
+                std::fs::write(kept.join("file"), [0; 4]).unwrap();
+            }
+            std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o555)).unwrap();
+            // Root deletes it all the same.
+            let undeletable = std::fs::write(kept.join("probe"), b"").is_err();
+            set_mtime(&session, 1);
+            let unit = unit_with_sessions(&state.directory, "unit", &[("s-1-a-only", 3)]);
+            let lease = live.then_some(state.lease);
+            super::collect(
+                cache.path(),
+                Some(0),
+                None,
+                false,
+                Disk::Short {
+                    // Room for the last unit alone.
+                    size_limit: Some(bookkeeping + 32),
+                },
+                Some(1000),
+            )
+            .unwrap();
+            drop(lease);
+            let mut pending = vec![cache.path().to_path_buf()];
+            while let Some(directory) = pending.pop() {
+                if directory.ends_with("kept") {
+                    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+                pending.extend(
+                    nested_entries(&directory)
+                        .into_iter()
+                        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                        .map(|entry| entry.path()),
+                );
+            }
+            if undeletable {
+                let expected = if shared {
+                    "collected-disk"
+                } else {
+                    "collected-size"
+                };
+                assert_eq!(empty_reason(&unit), expected, "live: {live}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_compile_that_leaves_nothing_behind_replaces_the_earlier_reason() {
+        let checkout = tempfile::tempdir().unwrap();
+        let unit = checkout.path().join("blake3/unit");
+        std::fs::create_dir_all(&unit).unwrap();
+        mark_emptied(&unit, Emptied::Size);
+        set_mtime(&Emptied::Size.marker(&unit), now_secs() - 60);
+        mark_started_empty(&unit);
+        assert_eq!(empty_reason(&unit), "no-finished-session");
+    }
+
+    #[test]
+    fn an_old_removal_is_not_mistaken_for_a_failed_compile() {
+        let cache = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let state = touch(cache.path(), workspace.path()).unwrap();
+        let unit = state.directory.join("blake3/unit");
+        let krate = unit.join("widget-0abc");
+        std::fs::create_dir_all(&krate).unwrap();
+        let removed = now_secs() - EMPTIED_MARKER_MAX_AGE_SECS - 60;
+        mark_emptied(&unit, Emptied::Size);
+        set_mtime(&Emptied::Size.marker(&unit), removed);
+        set_mtime(&krate, removed - 60);
+        drop(state.lease);
+        assert_eq!(empty_reason(&unit), "no-earlier-state");
+        // The unit's directory is still there, so the marker is too.
+        collect(cache.path(), None, None, false, true, None).unwrap();
+        assert_eq!(empty_reason(&unit), "no-earlier-state");
+        set_mtime(&krate, removed + 60);
+        assert_eq!(empty_reason(&unit), "no-finished-session");
+    }
+
+    #[test]
+    fn collecting_an_empty_unit_keeps_its_reason() {
+        for (failed_since, reason) in [(true, "no-finished-session"), (false, "collected-disk")] {
+            let cache = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let state = touch(cache.path(), workspace.path()).unwrap();
+            let unit = state.directory.join("blake3/unit");
+            let krate = unit.join("widget-0abc");
+            std::fs::create_dir_all(&krate).unwrap();
+            std::fs::write(unit.join("leftover"), b"bytes").unwrap();
+            mark_emptied(&unit, Emptied::Disk);
+            let removed = now_secs() - 600;
+            set_mtime(&Emptied::Disk.marker(&unit), removed);
+            set_mtime(
+                &krate,
+                if failed_since {
+                    removed + 60
+                } else {
+                    removed - 60
+                },
+            );
+            drop(state.lease);
+            collect(cache.path(), Some(0), None, false, true, Some(0)).unwrap();
+            assert!(!unit.exists());
+            assert_eq!(empty_reason(&unit), reason);
+        }
+    }
+
+    #[test]
+    fn collecting_a_staging_directory_says_nothing_about_its_destination() {
+        let cache = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let state = touch(cache.path(), workspace.path()).unwrap();
+        let staging = unit_with_sessions(&state.directory, "unit.seeding-1", &[("s-1-a-only", 1)]);
+        drop(state.lease);
+        collect(cache.path(), Some(0), None, false, true, Some(0)).unwrap();
+        assert!(!staging.exists());
+        assert_eq!(
+            empty_reason(&state.directory.join("blake3/unit")),
+            "no-earlier-state"
+        );
+    }
+
+    #[test]
+    fn a_marker_rewritten_during_the_sweep_is_kept() {
+        let cache = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let state = touch(cache.path(), workspace.path()).unwrap();
+        unit_with_sessions(&state.directory, "collected", &[("s-1-a-only", 1)]);
+        let units = state.directory.join("blake3");
+        let (rewritten, old) = (units.join("rewritten"), units.join("old"));
+        for unit in [&rewritten, &old] {
+            mark_emptied(unit, Emptied::Discarded);
+            set_mtime(
+                &Emptied::Discarded.marker(unit),
+                now_secs() - EMPTIED_MARKER_MAX_AGE_SECS - 60,
+            );
+        }
+        drop(state.lease);
+        collect_with_retire_and_unlink(
+            cache.path(),
+            Some(0),
+            None,
+            false,
+            Disk::Ample,
+            None,
+            CollectHooks {
+                // After the scan, before leftovers are removed.
+                retire: |path: &Path| {
+                    mark_emptied(&rewritten, Emptied::Discarded);
+                    RetiredTree::retire(path)
+                },
+                unlink: unlink_retired_checkout_record,
+            },
+        )
+        .unwrap();
+        assert_eq!(empty_reason(&rewritten), "discarded");
+        assert!(!Emptied::Discarded.marker(&old).exists());
+    }
+
+    #[test]
+    fn only_old_removal_markers_are_collected() {
+        let cache = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let state = touch(cache.path(), workspace.path()).unwrap();
+        let units = state.directory.join("blake3");
+        std::fs::create_dir(&units).unwrap();
+        let (old, recent) = (units.join("old"), units.join("recent"));
+        for unit in [&old, &recent] {
+            mark_emptied(unit, Emptied::Size);
+        }
+        set_mtime(
+            &Emptied::Size.marker(&old),
+            now_secs() - EMPTIED_MARKER_MAX_AGE_SECS - 60,
+        );
+        drop(state.lease);
+        collect(cache.path(), None, None, false, true, None).unwrap();
+        assert_eq!(empty_reason(&old), "no-earlier-state");
+        assert_eq!(empty_reason(&recent), "collected-size");
     }
 }

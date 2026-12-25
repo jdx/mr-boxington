@@ -633,7 +633,7 @@ fn private_compilations_are_charged_to_the_crate_whose_edit_made_them_private() 
                 3,
                 "private-dependency",
                 &["store"],
-                state("cold", Some("empty-directory")),
+                state("cold", Some("collected-size")),
             ),
         ],
     );
@@ -667,7 +667,7 @@ fn private_state_reports_existing_and_empty_starts() {
                 5,
                 "private-dependency",
                 &["core"],
-                state("cold", Some("empty-directory")),
+                state("cold", Some("collected-size")),
             ),
         ],
     )
@@ -676,6 +676,9 @@ fn private_state_reports_existing_and_empty_starts() {
         text.contains("started from this checkout's earlier state"),
         "{text}"
     );
-    assert!(text.contains("started empty:"), "{text}");
+    assert!(
+        text.contains("started empty: collected to meet the size budget (1)"),
+        "{text}"
+    );
     assert!(!text.contains("seeded"), "{text}");
 }

@@ -168,7 +168,10 @@ removed finds no session and compiles that unit from scratch once. Under the
 size budget, units of such a checkout used within the last hour are kept,
 unless they have expired, their state exceeds half the budget, or the disk is
 short of `gc.min_free_size`. In checkouts no build is using, held rustc
-session locks protect a whole unit.
+session locks protect a whole unit, and recent use does not: with many
+checkouts and a small budget, state from the last hour can be collected as
+soon as a checkout's build ends. `mbx analyze` and the session history say
+[why a unit started empty](/analyze#private-incremental-state).
 New sessions, lock files receive a 60-second
 grace period; stale staging directories can be collected like other units.
 A preview (`mbx gc --dry-run`) takes no rustc lock, so it can count a session a
