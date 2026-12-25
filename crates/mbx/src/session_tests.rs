@@ -3429,5 +3429,5 @@ fn only_the_owner_can_open_a_session_directory() {
 
     let directory = create_session_dir().unwrap();
     let mode = directory.path().metadata().unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o700);
+    assert_eq!(mode & 0o077, 0, "{mode:o}");
 }
