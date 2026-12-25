@@ -217,6 +217,7 @@ identity. A WebAssembly link still bypasses when it uses:
 - A native library
 - Any `-C linker` override
 - Any `-C link-arg` or `-C link-args`, including `-fuse-ld`
+- Any `-C linker-features`
 - Disabled WASI CRT bundling
 - A non-affirmative `link-self-contained` mode
 
@@ -300,6 +301,12 @@ A `-C linker` override is identified rather than refused when its file name is
 run, or takes an absolute path as given, and puts that linker's path and
 version into the key. [Managed linkers](/linkers) route native links this way,
 so those links stay cacheable.
+
+On Linux, `-C linker-features=-lld` caches too. By default, rustc on
+`x86_64-unknown-linux-gnu` tells `cc` to use the LLD it bundles; with this
+option, `cc` runs its own default linker, which is the one mbx puts into the
+key. Libraries built with the option are cached on every platform. Any other
+value bypasses: `-lld` is the only one stable rustc accepts.
 
 Most other `-C link-arg` values bypass, because their text cannot say whether
 they name a file the key would need to hash. A few options read no file, so

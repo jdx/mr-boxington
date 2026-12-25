@@ -148,6 +148,7 @@ const SUPPORTED_CODEGEN_OPTIONS: &[&str] = &[
     "link-args",
     "link-dead-code",
     "link-self-contained",
+    "linker-features",
     "linker-plugin-lto",
     "lto",
     "metadata",
@@ -2246,6 +2247,12 @@ impl<'a> Parser<'a> {
                 "linker-plugin-lto={selection}"
             )));
         }
+        // `-lld` stops rustc from selecting the LLD it bundles, leaving the
+        // driver to run its own linker. It is the only value stable rustc
+        // accepts; `+lld` picks a linker by rules that are still unstable.
+        if name == "linker-features" && value != "linker-features=-lld" {
+            return Err(BypassReason::UnknownCodegenOption(value.into()));
+        }
         // `-fuse-ld=<name>` selects the linker the driver invokes. Parsed
         // rather than keyed as text so the linker identity probe can pin the
         // selected linker; a repeated selection dedups, and a conflicting
@@ -2625,6 +2632,25 @@ impl<'a> Parser<'a> {
             })
         {
             return Err(BypassReason::UnknownCodegenOption("linker-flavor".into()));
+        }
+        // With `-Clinker-features=-lld` the driver runs the linker it would
+        // run for C, which is the one the linker identity asks it for. Only
+        // Linux has a stable spelling of this and an identity probe known to
+        // name that linker, so a real link anywhere else declines it. Where
+        // nothing links, the value is inert and the key carries its text.
+        if !(link_output == LinkOutput::Library
+            || cfg!(target_os = "linux")
+                && matches!(
+                    link_output,
+                    LinkOutput::NativeExecutable
+                        | LinkOutput::NativeProcMacro
+                        | LinkOutput::NativeSharedLibrary
+                ))
+            && self.parsed.iter().any(|argument| {
+                matches!(argument, Argument::Plain(value) if value.starts_with("--codegen=linker-features="))
+            })
+        {
+            return Err(BypassReason::UnknownCodegenOption("linker-features".into()));
         }
         // `-oso_prefix` is modeled, but only where ld64 is the linker reading
         // it: a native macOS link. Any other linker sees an option this

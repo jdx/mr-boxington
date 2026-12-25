@@ -273,6 +273,62 @@ without_carried_state() {
   assert_success
 }
 
+@test "linker-features=-lld restores a library, a proc macro, and a binary" {
+  # The only target where stable rustc accepts the option.
+  [[ "$(rustc -vV | sed -n 's/^host: //p')" == x86_64-unknown-linux-gnu ]] ||
+    skip "-C linker-features=-lld is stable on x86_64-unknown-linux-gnu only"
+  export RUSTFLAGS="-C linker-features=-lld"
+  printf 'fn main() {}\n' >"$BATS_TEST_TMPDIR/main.rs"
+  rustc -C linker-features=-lld -o "$BATS_TEST_TMPDIR/main" "$BATS_TEST_TMPDIR/main.rs" ||
+    skip "this rustc or its default linker does not support the option"
+
+  local first="$BATS_TEST_TMPDIR/features-a" second="$BATS_TEST_TMPDIR/features-b"
+  mkdir -p "$first/macros/src" "$first/src"
+  cat >"$first/Cargo.toml" <<'TOML'
+[package]
+name = "features-fixture"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+features-macro = { path = "macros" }
+TOML
+  cat >"$first/macros/Cargo.toml" <<'TOML'
+[package]
+name = "features-macro"
+version = "0.1.0"
+edition = "2021"
+[lib]
+proc-macro = true
+TOML
+  cat >"$first/macros/src/lib.rs" <<'RUST'
+extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn identity(input: TokenStream) -> TokenStream { input }
+RUST
+  echo 'features_macro::identity! { pub fn answer() -> u32 { 42 } }' >"$first/src/lib.rs"
+  echo 'fn main() { println!("{}", features_fixture::answer()); }' >"$first/src/main.rs"
+  cargo generate-lockfile --offline --manifest-path "$first/Cargo.toml"
+  cp -R "$first" "$second"
+
+  cd "$first"
+  run "$MBX_BIN" build --offline
+  assert_success
+
+  cd "$second"
+  local report="$BATS_TEST_TMPDIR/features.json"
+  local bypasses="$BATS_TEST_TMPDIR/features-bypasses.tsv"
+  run env MBX_STATS_REPORT="$report" MBX_BYPASS_LOG="$bypasses" "$MBX_BIN" build --offline
+  assert_success
+  run grep -E '"hits"[[:space:]]*:[[:space:]]*3' "$report"
+  assert_success
+  run grep -E '^unknown-codegen-option' "$bypasses"
+  assert_failure
+  run target/debug/features-fixture
+  assert_success
+  assert_output 42
+}
+
 @test "MBX_CACHE_LINKS=0 keeps native links outside the cache" {
   local target="$BATS_TEST_TMPDIR/refused-target"
   local bypasses="$BATS_TEST_TMPDIR/bypasses.tsv"

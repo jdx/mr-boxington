@@ -4547,6 +4547,93 @@ fn linker_flavor_is_inert_for_a_library_only() {
     );
 }
 
+/// `-Clinker-features=-lld` leaves the driver to run its own linker, which the
+/// linker identity describes on a native Linux link. It is keyed there and
+/// where nothing links; every other link and every other value bypasses.
+#[test]
+fn linker_features_without_lld_is_keyed_for_libraries_and_native_linux_links() {
+    let parse = |flags: &[&str], options: ParseOptions| {
+        let mut arguments = flags.to_vec();
+        arguments.push("src/lib.rs");
+        RustcInvocation::parse_with(&args(&arguments), options)
+    };
+    let bypass = |option: &str| Err(BypassReason::UnknownCodegenOption(option.into()));
+    let keyed = Argument::Plain("--codegen=linker-features=-lld".into());
+    let without_lld = "-Clinker-features=-lld";
+
+    for emit in ["--emit=dep-info,metadata,link", "--emit=dep-info,metadata"] {
+        let library = parse(
+            &["--crate-type=lib", emit, without_lld],
+            ParseOptions::default(),
+        )
+        .expect("the option is inert where nothing links");
+        assert!(library.arguments.contains(&keyed), "{emit}");
+    }
+
+    for kind in ["--test", "--crate-type=bin", "--crate-type=proc-macro"] {
+        let native = parse(&[kind, "--emit=dep-info,link", without_lld], native_links());
+        if cfg!(target_os = "linux") {
+            assert!(native.unwrap().arguments.contains(&keyed), "{kind}");
+        } else {
+            assert_eq!(native, bypass("linker-features"), "{kind}");
+        }
+    }
+    // Only a Linux host caches a `cdylib` link at all.
+    if cfg!(target_os = "linux") {
+        let library = parse(
+            &["--crate-type=cdylib", "--emit=dep-info,link", without_lld],
+            native_links(),
+        );
+        assert!(library.unwrap().arguments.contains(&keyed));
+    }
+
+    assert_eq!(
+        parse(
+            &[
+                "--crate-type=bin",
+                "--emit=dep-info,link",
+                "--target=wasm32-unknown-unknown",
+                without_lld,
+            ],
+            native_links(),
+        ),
+        bypass("linker-features")
+    );
+    // An explicit target is refused as a link before the option matters.
+    assert_eq!(
+        parse(
+            &[
+                "--crate-type=bin",
+                "--emit=dep-info,link",
+                "--target=x86_64-unknown-linux-gnu",
+                without_lld,
+            ],
+            native_links(),
+        ),
+        Err(BypassReason::UnsupportedCrateType("bin".into()))
+    );
+
+    for option in [
+        "linker-features",
+        "linker-features=",
+        "linker-features=+lld",
+        "linker-features=-lld,+lld",
+        "linker-features=-cc",
+    ] {
+        assert_eq!(
+            parse(
+                &[
+                    "--crate-type=lib",
+                    "--emit=dep-info,metadata",
+                    &format!("-C{option}"),
+                ],
+                ParseOptions::default(),
+            ),
+            bypass(option)
+        );
+    }
+}
+
 /// The first link argument the adapter modeled: ld64's `-oso_prefix` names a
 /// checkout-specific path, so its value normalizes like every other path in
 /// the key instead of pinning the key to one checkout's spelling.
