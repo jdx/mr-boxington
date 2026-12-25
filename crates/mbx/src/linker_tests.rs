@@ -796,6 +796,69 @@ fn the_drivers_own_linker_is_resolved_from_a_dry_run() {
     }
 }
 
+/// Selecting another linker changes the identity where rustc leaves the choice
+/// to the driver, even when only a Clang configuration file changed and both
+/// linkers report the same version.
+#[cfg(target_os = "linux")]
+#[test]
+fn switching_the_drivers_linker_changes_the_identity() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Places the startup objects and libc for the driver below.
+    let Ok(cc) = which::which("cc") else {
+        return;
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let script = |name: &str, body: &str| {
+        let path = directory.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let first = script("a/ld", "echo 'GNU ld 2.45'");
+    let second = script("b/ld", "echo 'GNU ld 2.45'");
+    let configuration = directory.path().join("clang.cfg");
+    let driver = script(
+        "clang",
+        &format!(
+            "case $1 in\n\
+             -###) echo \" \\\"$(cat '{}')\\\" \\\"-lc\\\"\" >&2;;\n\
+             -print-prog-name=ld) echo '{}';;\n\
+             *) exec '{}' \"$@\";;\nesac",
+            configuration.display(),
+            first.display(),
+            cc.display()
+        ),
+    );
+    let identity = |linker: &Path| {
+        std::fs::write(&configuration, linker.to_str().unwrap()).unwrap();
+        let located = resolve_driver_linker(&driver, None).unwrap();
+        assert_eq!(located.path, linker);
+        probe(&driver, Some(&located), None).unwrap().0
+    };
+
+    let before = identity(&first);
+    let after = identity(&second);
+    assert_ne!(before, after);
+    assert_eq!(before, identity(&first));
+
+    // Only the linker tells the two apart. Asking for `ld` by name, which is
+    // enough when rustc selects its own LLD, does not.
+    assert_eq!(
+        LinkerIdentity {
+            linker_version: before.linker_version.clone(),
+            ..after
+        },
+        before
+    );
+    let by_name = |linker: &Path| {
+        std::fs::write(&configuration, linker.to_str().unwrap()).unwrap();
+        probe(&driver, None, None).unwrap().0
+    };
+    assert_eq!(by_name(&first), by_name(&second));
+}
+
 #[test]
 fn the_platform_gate_does_not_depend_on_who_set_the_variable() {
     assert_eq!(

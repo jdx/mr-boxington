@@ -120,7 +120,9 @@ fn file_probes() -> FileProbes {
 ///
 /// `driver_linker` says that rustc selects no linker of its own, so the one
 /// the driver runs by default does the link. It is resolved and pinned the
-/// same way, by asking the driver what it would run.
+/// same way, by asking the driver what it would run. Without it or `fuse_ld`,
+/// a Linux link runs the LLD in the toolchain, which the compiler's identity
+/// covers; the `ld` named here is then only part of a key that predates that.
 pub(crate) fn identity_for(
     override_linker: Option<&Path>,
     fuse_ld: Option<&str>,

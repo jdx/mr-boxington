@@ -4711,10 +4711,16 @@ fn linker_for(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<Link
     if !invocation.links_natively() {
         return Ok(None);
     }
+    let driver_linker = invocation.uses_driver_linker()
+        || (cfg!(target_os = "linux")
+            && invocation.fuse_ld().is_none()
+            // rustc reads a flavor without LLD from the name of the only
+            // overrides that get an identity, `clang` and `clang++`.
+            && (invocation.linker_override().is_some() || !selects_bundled_lld(rustc)));
     match crate::linker::identity_for(
         invocation.linker_override(),
         invocation.fuse_ld(),
-        invocation.uses_driver_linker(),
+        driver_linker,
         rustc,
         invocation.sysroot(),
     ) {
@@ -4724,6 +4730,82 @@ fn linker_for(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<Link
         ))
         .into()),
     }
+}
+
+/// Whether this rustc tells `cc` to link with the LLD it bundles, which its
+/// own identity then covers.
+///
+/// Neither the host nor the files in the sysroot say so: the default changed
+/// in 1.90 on `x86_64-unknown-linux-gnu` alone, a distribution can build rustc
+/// without it, and other toolchains ship an LLD they do not select. The
+/// target specification does say, so rustc is asked once per toolchain.
+///
+/// A rustc that does not answer is taken to select nothing. That names the
+/// driver's linker in a key that may not need it, which can only cost a miss.
+fn selects_bundled_lld(rustc: &OsStr) -> bool {
+    linker_flavor(rustc).is_ok_and(|flavor| flavor.contains("lld"))
+}
+
+/// The linker flavor in the specification of rustc's host target, such as
+/// `gnu-cc` or `gnu-lld-cc`.
+fn linker_flavor(rustc: &OsStr) -> Result<String> {
+    let executable = resolve_executable(rustc)?;
+    let toolchain = ["RUSTUP_HOME", "RUSTUP_TOOLCHAIN"]
+        .into_iter()
+        .map(|name| (name.to_owned(), std::env::var(name).ok()))
+        .collect::<BTreeMap<_, _>>();
+    let mut environment = toolchain.clone();
+    // Keeps the answer apart from the version recorded for the same binary.
+    environment.insert("MBX_RUSTC_LINKER_FLAVOR".into(), Some("1".into()));
+    let responses = session::request_agent(&[AgentRequest::FindExecutableIdentity {
+        executable: executable.clone(),
+        environment: environment.clone(),
+    }])?;
+    if let Some(AgentResponse::ExecutableIdentity {
+        stdout: Some(flavor),
+    }) = responses.into_iter().next()
+    {
+        return String::from_utf8(flavor).wrap_err("the recorded linker flavor is not UTF-8");
+    }
+    // Described before rustc runs, as for its version.
+    let pins = compiler_identity_pins(&executable);
+    let mut command = Command::new(&executable);
+    // Printing the specification is unstable, and changes nothing a build of
+    // stable rustc produces.
+    command
+        .args(["-Zunstable-options", "--print=target-spec-json"])
+        .env("RUSTC_BOOTSTRAP", "1");
+    for (name, value) in &toolchain {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    let output = crate::phase_timing::measure("compiler", || command.output())
+        .wrap_err("failed to query rustc's target specification")?;
+    if !output.status.success() {
+        bail!(
+            "rustc printed no target specification: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let flavor = parse_linker_flavor(&output.stdout)?;
+    session::request_agent(&[AgentRequest::StoreExecutableIdentity {
+        executable,
+        environment,
+        stdout: flavor.clone().into_bytes(),
+        pins,
+    }])?;
+    Ok(flavor)
+}
+
+fn parse_linker_flavor(specification: &[u8]) -> Result<String> {
+    let specification: serde_json::Value =
+        serde_json::from_slice(specification).wrap_err("invalid target specification")?;
+    specification["linker-flavor"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| eyre::eyre!("the target specification names no linker flavor"))
 }
 
 fn record_prediction(

@@ -1,5 +1,27 @@
 use super::*;
 
+/// Only a flavor with LLD means that rustc selects the linker itself.
+#[test]
+fn the_linker_flavor_is_read_from_the_target_specification() {
+    let flavor = |specification: &str| parse_linker_flavor(specification.as_bytes()).ok();
+    assert_eq!(
+        flavor(r#"{"arch": "x86_64", "linker-flavor": "gnu-lld-cc"}"#).as_deref(),
+        Some("gnu-lld-cc")
+    );
+    assert_eq!(
+        flavor(r#"{"arch": "aarch64", "linker-flavor": "gnu-cc"}"#).as_deref(),
+        Some("gnu-cc")
+    );
+    for silent in [
+        "",
+        "error: unknown print request",
+        "{}",
+        r#"{"linker-flavor": 1}"#,
+    ] {
+        assert_eq!(flavor(silent), None, "{silent:?}");
+    }
+}
+
 /// Only a toolchain's own compiler is pinned: a proxy or shim has no
 /// `rustc_driver` beside it, and its bytes say nothing about the toolchain
 /// it will pick.

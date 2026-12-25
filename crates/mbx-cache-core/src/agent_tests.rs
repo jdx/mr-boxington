@@ -7947,6 +7947,7 @@ async fn identity_keys_admit_only_names_that_select_the_answer() {
         "GCC_EXEC_PREFIX",
         "LIBRARY_PATH",
         "MBX_FUSE_LD",
+        "MBX_RUSTC_LINKER_FLAVOR",
         "MBX_WORKING_DIRECTORY",
         "PATH",
         "SDKROOT",

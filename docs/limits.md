@@ -302,11 +302,15 @@ run, or takes an absolute path as given, and puts that linker's path and
 version into the key. [Managed linkers](/linkers) route native links this way,
 so those links stay cacheable.
 
-On Linux, `-C linker-features=-lld` caches too. By default, rustc on
-`x86_64-unknown-linux-gnu` tells `cc` to use the LLD it bundles; with this
-option, `cc` runs its own default linker. mbx asks `cc` which one that is, so a
-linker selected by a Clang configuration file is found too, and puts its path
-and version into the key. Libraries built with the option are cached on every
+By default, rustc on `x86_64-unknown-linux-gnu` (1.90 and later) tells `cc` to
+use the LLD it bundles, which the compiler's identity covers. On other Linux
+hosts, such as `aarch64-unknown-linux-gnu`, and with `-C linker=clang`, rustc
+selects no linker and the driver runs its own default. For those links mbx asks
+the driver which linker that is and puts its path and version into the key, so
+a linker selected by a Clang configuration file is found too.
+
+On Linux, `-C linker-features=-lld` caches too. It turns off rustc's selection
+of its LLD, so mbx asks `cc` for the linker in the same way. Libraries built with the option are cached on every
 platform. Any other value bypasses: `-lld` is the only one stable rustc accepts.
 
 Most other `-C link-arg` values bypass, because their text cannot say whether

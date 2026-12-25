@@ -343,6 +343,74 @@ RUST
   fi
 }
 
+# Build $PROJECT's test binary into a new target directory and count the hits.
+link_hits() {
+  local report="$BATS_TEST_TMPDIR/link-hits.json"
+  rm -f "$report"
+  CARGO_TARGET_DIR="$(mktemp -d "$BATS_TEST_TMPDIR/link-XXXXXX")" MBX_STATS_REPORT="$report" \
+    "$MBX_BIN" test --offline --lib --no-run >/dev/null 2>&1 || return 1
+  sed -n 's/.*"hits"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$report" | head -1
+}
+
+@test "a Linux link misses when the linker the driver runs changes" {
+  [[ "$(uname -s)" == Linux ]] || skip "macOS and Windows name their linker otherwise"
+  without_carried_state
+  cd "$PROJECT"
+  printf 'fn main() {}\n' >"$BATS_TEST_TMPDIR/main.rs"
+
+  # The same version of ld at another path.
+  local linkers="$BATS_TEST_TMPDIR/linkers"
+  mkdir -p "$linkers"
+  cp -L "$(command -v "$(cc -print-prog-name=ld)")" "$linkers/ld"
+  [[ "$(COMPILER_PATH="$linkers" cc -print-prog-name=ld)" == "$linkers/ld" ]] ||
+    skip "this driver does not search COMPILER_PATH"
+
+  run link_hits
+  assert_output 0
+  run link_hits
+  assert_output 1
+  export COMPILER_PATH="$linkers"
+  if rustc --print link-args -o "$BATS_TEST_TMPDIR/main" "$BATS_TEST_TMPDIR/main.rs" |
+    grep -q -- '-fuse-ld=lld'; then
+    # rustc runs the LLD it bundles, whatever ld the driver would find.
+    run link_hits
+    assert_output 1
+  else
+    run link_hits
+    assert_output 0
+    run link_hits
+    assert_output 1
+  fi
+}
+
+@test "a Linux link through Clang misses when its configuration selects another linker" {
+  [[ "$(uname -s)" == Linux ]] || skip "macOS and Windows name their linker otherwise"
+  command -v clang >/dev/null || skip "clang is not installed"
+  # Clang reads the configuration file beside its own executable.
+  local config="$BATS_TEST_TMPDIR/clang" linker="$BATS_TEST_TMPDIR/other-ld"
+  mkdir -p "$config"
+  cp -L "$(command -v clang)" "$config/clang"
+  cp -L "$(command -v "$(cc -print-prog-name=ld)")" "$linker"
+  echo "--ld-path=$linker" >"$config/clang.cfg"
+  [[ "$("$config/clang" -### -lc 2>&1)" == *"\"$linker\""* ]] ||
+    skip "this Clang does not run from a copy or read its configuration file"
+  rm "$config/clang.cfg"
+  without_carried_state
+  # rustc selects no linker for a Clang driver, on any host.
+  export RUSTFLAGS="-C linker=$config/clang"
+  cd "$PROJECT"
+
+  run link_hits
+  assert_output 0
+  run link_hits
+  assert_output 1
+  echo "--ld-path=$linker" >"$config/clang.cfg"
+  run link_hits
+  assert_output 0
+  run link_hits
+  assert_output 1
+}
+
 @test "MBX_CACHE_LINKS=0 keeps native links outside the cache" {
   local target="$BATS_TEST_TMPDIR/refused-target"
   local bypasses="$BATS_TEST_TMPDIR/bypasses.tsv"
