@@ -826,6 +826,41 @@ fn write_tar_export(
     Ok(std::fs::metadata(archive)?.len())
 }
 
+/// Refuse to replace a destination that holds anything but a bundle.
+///
+/// Only the names at the top are read. A bundle whose manifest is missing, as
+/// an interrupted cache restore leaves it, still counts: refusing it would
+/// stop a CI job from ever saving a good one over it.
+fn require_replaceable(destination: &Path) -> Result<()> {
+    let context = || format!("failed to replace {}", destination.display());
+    let metadata = match std::fs::symlink_metadata(destination) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).wrap_err_with(context),
+    };
+    if !metadata.is_dir() {
+        eyre::bail!(
+            "{} exists and is not a directory; remove it or export somewhere else",
+            destination.display()
+        );
+    }
+    for entry in std::fs::read_dir(destination).wrap_err_with(context)? {
+        let name = entry.wrap_err_with(context)?.file_name();
+        if ![EXPORT_MANIFEST, "cas", "action-results"]
+            .iter()
+            .any(|known| name == *known)
+        {
+            eyre::bail!(
+                "{} holds {}, which is not part of a cache bundle; \
+                 empty the directory or export somewhere else",
+                destination.display(),
+                name.to_string_lossy()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Write the export as a directory, published atomically by rename.
 ///
 /// Built beside the destination and moved into place, so an interrupted export
@@ -838,6 +873,7 @@ fn write_directory_export(
     manifest: &[u8],
     members: &[&PathBuf],
 ) -> Result<u64> {
+    require_replaceable(destination)?;
     let staging = tempfile::Builder::new()
         .prefix(".mbx-export-")
         .tempdir_in(parent)?;

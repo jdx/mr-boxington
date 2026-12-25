@@ -892,7 +892,7 @@ fn exports_and_imports_a_directory_bundle() {
 }
 
 #[test]
-fn a_directory_export_replaces_whatever_the_destination_held() {
+fn a_directory_export_replaces_only_an_empty_directory_or_a_bundle() {
     let source = tempfile::tempdir().unwrap();
     let workspace = source.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -909,20 +909,47 @@ fn a_directory_export_replaces_whatever_the_destination_held() {
         std::slice::from_ref(&action),
     );
     let bundle = source.path().join("bundle");
-    std::fs::create_dir_all(bundle.join("stale")).unwrap();
-    std::fs::write(bundle.join("stale").join("leftover"), b"old run").unwrap();
+    let export = || {
+        export_checkout_as(
+            source.path(),
+            &workspace,
+            &bundle,
+            ExportAdditions::default(),
+            ExportForm::Directory,
+        )
+    };
 
-    export_checkout_as(
-        source.path(),
-        &workspace,
-        &bundle,
-        ExportAdditions::default(),
-        ExportForm::Directory,
-    )
-    .unwrap();
-
-    assert!(!bundle.join("stale").exists());
+    std::fs::create_dir(&bundle).unwrap();
+    export().unwrap();
     assert!(bundle.join(EXPORT_MANIFEST).is_file());
+
+    // An earlier bundle goes, with the objects only it held. So does one that
+    // lost its manifest, or a job could never save over a broken restore.
+    let stale = bundle.join(CAS_DIR).join("stale");
+    for manifest in [true, false] {
+        std::fs::write(&stale, b"old run").unwrap();
+        if !manifest {
+            std::fs::remove_file(bundle.join(EXPORT_MANIFEST)).unwrap();
+        }
+        export().unwrap();
+        assert!(!stale.exists());
+        assert!(bundle.join(EXPORT_MANIFEST).is_file());
+    }
+
+    // One unrelated file is enough to leave all of it alone.
+    std::fs::write(&stale, b"old run").unwrap();
+    let notes = bundle.join("notes.txt");
+    std::fs::write(&notes, b"not a bundle").unwrap();
+    let error = export().unwrap_err();
+    assert!(error.to_string().contains("holds notes.txt"), "{error:?}");
+    assert_eq!(std::fs::read(&notes).unwrap(), b"not a bundle");
+    assert!(stale.exists());
+
+    std::fs::remove_dir_all(&bundle).unwrap();
+    std::fs::write(&bundle, b"a file").unwrap();
+    let error = export().unwrap_err();
+    assert!(error.to_string().contains("not a directory"), "{error:?}");
+    assert_eq!(std::fs::read(&bundle).unwrap(), b"a file");
 }
 
 #[cfg(unix)]
