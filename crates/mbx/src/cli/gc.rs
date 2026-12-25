@@ -120,6 +120,8 @@ pub(super) fn run(
     let store_reserve = occupied_store_budget(config, retention, max_bytes);
     let (incremental_limit, incremental_budget) =
         incremental_limit(config, retention, store_reserve, &mut low_disk);
+    let incremental_disk =
+        incremental_disk(config, retention, low_disk.is_some(), incremental_budget);
     // The collector below remains the authority for store errors. Estimating
     // a combined budget must not prevent independent target collection when
     // the action store is damaged.
@@ -137,7 +139,7 @@ pub(super) fn run(
         retention.incremental_max_age,
         dry_run,
         // A short disk takes the last hour's units too.
-        incremental_disk(low_disk.is_some(), incremental_budget, &generated),
+        incremental_disk,
         // The budget compilers check their state against.
         retention.incremental_max_bytes,
     ) {
@@ -1470,6 +1472,8 @@ pub(super) fn prune_targets(
     let store_reserve = occupied_store_budget(config, retention, store_reserve);
     let (incremental_limit, incremental_budget) =
         incremental_limit(config, retention, store_reserve, &mut low_disk);
+    let incremental_disk =
+        incremental_disk(config, retention, low_disk.is_some(), incremental_budget);
     let mut accounting_complete = true;
     let generated = collect_generated_first(
         config,
@@ -1484,7 +1488,7 @@ pub(super) fn prune_targets(
         retention.incremental_max_age,
         false,
         // A short disk takes the last hour's units too.
-        incremental_disk(low_disk.is_some(), incremental_budget, &generated),
+        incremental_disk,
         // The budget compilers check their state against.
         retention.incremental_max_bytes,
     );
@@ -2331,20 +2335,33 @@ fn incremental_limit(
     (limit, budget)
 }
 
-/// What collection of learned incremental state is told about the disk:
-/// `budget` less the generated sources that share it is where the size
-/// settings alone would stop.
+/// What collection of learned incremental state is told about the disk.
+///
+/// On a short one, that includes where the size settings alone would stop:
+/// `budget`, less the generated sources that share it. A short disk takes more
+/// of those than the budget would, so what the budget would leave is previewed
+/// before any are collected.
 fn incremental_disk(
+    config: &Config,
+    retention: &RetentionSettings,
     short: bool,
     budget: Option<u64>,
-    generated: &crate::out_dir::PruneOutcome,
 ) -> crate::incremental::Disk {
-    if short {
-        crate::incremental::Disk::Short {
-            size_limit: budget.map(|budget| budget.saturating_sub(generated.remaining_bytes)),
-        }
-    } else {
-        crate::incremental::Disk::Ample
+    if !short {
+        return crate::incremental::Disk::Ample;
+    }
+    crate::incremental::Disk::Short {
+        size_limit: budget.map(|budget| {
+            let generated = collect_generated_first(
+                config,
+                Some(budget),
+                retention.target_max_age,
+                true,
+                // The collection itself reports what it cannot measure.
+                &mut true,
+            );
+            budget.saturating_sub(generated.remaining_bytes)
+        }),
     }
 }
 
