@@ -1097,6 +1097,10 @@ fn compile_cached(
         }
     }
     let ran_remotely = remote.is_some();
+    note_empty_start(
+        learned.directory.as_deref(),
+        learned.incremental_state.as_ref(),
+    );
     let local_run = crate::scheduler::CompilerRun::start();
     let cpu_before = crate::scheduler::child_cpu_time();
     let (output, remote_cpu_ns) = match remote {
@@ -2641,6 +2645,16 @@ fn cold_state(reason: &str) -> IncrementalState {
     }
 }
 
+/// Record that a compiler is starting in `directory` with no state, so that the
+/// next one to find it empty knows this one saved none.
+pub(crate) fn note_empty_start(directory: Option<&Path>, state: Option<&IncrementalState>) {
+    if let Some(directory) = directory
+        && state.is_some_and(|state| state.source == "cold")
+    {
+        incremental::mark_started_empty(directory);
+    }
+}
+
 /// Where one unit keeps its incremental state, and where that state came from
 /// for the compilation's event row.
 ///
@@ -2681,7 +2695,7 @@ fn incremental_directory_with_state(
     }
 }
 
-fn private_incremental_flag(directory: &Path) -> OsString {
+pub(crate) fn private_incremental_flag(directory: &Path) -> OsString {
     let mut flag = OsString::from("-Cincremental=");
     flag.push(directory);
     flag
@@ -3197,7 +3211,8 @@ pub(crate) fn bypassed_library_incremental_flag(
     arguments: &[OsString],
     bypass: Bypass,
 ) -> Option<OsString> {
-    bypassed_library_incremental(rustc, arguments, bypass).map(|(flag, _)| flag)
+    bypassed_library_incremental(rustc, arguments, bypass)
+        .map(|(directory, _)| private_incremental_flag(&directory))
 }
 
 /// Whether a bypassed unit is one private incremental state is kept for:
@@ -3212,14 +3227,14 @@ fn bypassed_unit_keeps_incremental_state(arguments: &[OsString], bypass: Bypass)
             }))
 }
 
-/// The flag that gives an uncacheable workspace unit private incremental
+/// Where an uncacheable workspace unit keeps private incremental
 /// state, and where that state came from for the compilation's event row.
 /// The state either already existed in this checkout or starts empty.
 pub(crate) fn bypassed_library_incremental(
     rustc: &OsStr,
     arguments: &[OsString],
     bypass: Bypass,
-) -> Option<(OsString, Option<IncrementalState>)> {
+) -> Option<(PathBuf, Option<IncrementalState>)> {
     if !bypassed_library_incremental_is_enabled(
         compiler_builds_sessions_from_scratch(rustc),
         arguments,
@@ -3262,7 +3277,7 @@ pub(crate) fn bypassed_library_incremental(
     if incremental_state_exceeds_backstop(&directory, session::incremental_budget()) {
         return None;
     }
-    Some((private_incremental_flag(&directory), state))
+    Some((directory, state))
 }
 
 /// The arguments a bypassed library's private incremental directory is keyed

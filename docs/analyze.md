@@ -108,9 +108,12 @@ Each compilation in the [session history](/tui#recording) records why, as
 | `collected-disk` | Collection removed it because the disk was short of free space, and the size budget alone would have kept it. | `gc.min_free_size`, or free up the disk |
 | `discarded` | mbx removed it after a compilation because it could have hidden a changed file. | |
 
-mbx remembers a removal for a week; after that the reason is
-`no-earlier-state`. Recordings from mbx versions that did not tell these apart
-say `empty-directory`.
+The reason is what happened last. If a compilation fails after a collection,
+the next one reports `no-finished-session`. When nothing has happened for a
+week, the reason becomes `no-earlier-state`. It is a best-effort record: if
+mbx could not write it, the reason can be `no-earlier-state` or
+`no-finished-session` although the state was collected. Recordings from mbx
+versions that did not tell these apart say `empty-directory`.
 
 ## What it compares against
 
