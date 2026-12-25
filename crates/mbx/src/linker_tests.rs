@@ -74,7 +74,7 @@ fn the_identity_round_trips_through_its_recorded_form() {
 fn identity_without_agent() -> Result<LinkerIdentity> {
     let driver = which::which("cc")?;
     let search = search_dirs(&driver);
-    probe(&driver, None, search.as_ref()).map(|(identity, _)| identity)
+    probe(&driver, None, &[], search.as_ref()).map(|(identity, _)| identity)
 }
 
 #[test]
@@ -393,7 +393,7 @@ fn an_undescribable_file_unpins_without_failing() {
 fn a_probe_pins_the_files_it_read() {
     let driver = which::which("cc").unwrap();
     let search = search_dirs(&driver).expect("the driver reports its search directories");
-    let (identity, pins) = probe(&driver, None, Some(&search)).unwrap();
+    let (identity, pins) = probe(&driver, None, &[], Some(&search)).unwrap();
     assert!(pins.iter().all(|pin| pin.path.is_absolute()), "{pins:?}");
     assert!(pins.iter().all(PinnedFile::holds), "{pins:?}");
     let present = pins.iter().filter(|pin| pin.state.is_some()).count();
@@ -456,6 +456,162 @@ fn a_fuse_ld_selection_resolves_or_is_refused() {
             assert_eq!(pins.last().map(|pin| &pin.path), Some(program));
         }
     }
+}
+
+/// A `-B` directory is described by every linker in it, so replacing one or
+/// adding one changes the identity, and the identity pins each of them.
+#[cfg(unix)]
+#[test]
+fn a_driver_prefix_is_described_by_all_its_linkers() {
+    let directory = tempfile::tempdir().unwrap();
+    let prefix = directory.path();
+    write_program(&prefix.join("wild"), b"\x7fELF one");
+    std::os::unix::fs::symlink("wild", prefix.join("ld")).unwrap();
+
+    let describe = || {
+        let read = DriverPrefix::read(prefix).unwrap();
+        let mut pins = Pins::default();
+        let contents = read.contents(&mut pins).unwrap();
+        (read.listing(), contents, pins.into_vec())
+    };
+    let (listing, contents, pins) = describe();
+    assert_eq!(
+        pins.iter().map(|pin| pin.path.clone()).collect::<Vec<_>>(),
+        [prefix.join("ld"), prefix.join("wild")]
+    );
+    assert_eq!(describe().0, listing);
+    assert_eq!(describe().1, contents);
+
+    // Same name and length. The lookup has to change along with the content,
+    // or the agent would answer with the identity it remembers.
+    write_program(&prefix.join("new"), b"\x7fELF two");
+    std::fs::rename(prefix.join("new"), prefix.join("wild")).unwrap();
+    let (replaced_listing, replaced, _) = describe();
+    assert_ne!(replaced_listing, listing);
+    assert_ne!(replaced, contents);
+
+    write_program(&prefix.join("ld.lld"), b"\x7fELF lld");
+    assert_ne!(describe().0, replaced_listing);
+}
+
+/// GCC and Clang take more than linkers from a `-B` directory, so anything
+/// else in one is an input the key would miss.
+#[cfg(unix)]
+#[test]
+fn a_driver_prefix_holding_anything_else_is_refused() {
+    for name in ["crt1.o", "libc.so", "specs", "collect2", "real-ld", "as"] {
+        let directory = tempfile::tempdir().unwrap();
+        write_program(&directory.path().join("ld"), b"\x7fELF");
+        assert!(DriverPrefix::read(directory.path()).is_ok());
+        write_program(&directory.path().join(name), b"\x7fELF");
+        let error = DriverPrefix::read(directory.path()).unwrap_err();
+        assert!(error.to_string().contains(name), "{error}");
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let ld = directory.path().join("ld");
+    std::fs::create_dir(&ld).unwrap();
+    assert!(DriverPrefix::read(directory.path()).is_err(), "a directory");
+    std::fs::remove_dir(&ld).unwrap();
+    write_program(&ld, b"#!/bin/sh\nexec mold \"$@\"\n");
+    assert!(DriverPrefix::read(directory.path()).is_err(), "a script");
+    std::fs::write(&ld, b"\x7fELF").unwrap();
+    std::fs::set_permissions(&ld, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    assert!(
+        DriverPrefix::read(directory.path()).is_err(),
+        "a file the driver would pass over"
+    );
+    assert!(
+        DriverPrefix::read(&directory.path().join("x86-")).is_err(),
+        "a text prefix"
+    );
+}
+
+/// Swapping a linker out and back leaves the same files in place, and two
+/// unreadable directories look alike. Neither says which linker ran.
+#[cfg(unix)]
+#[test]
+fn a_watched_prefix_notices_a_linker_that_was_put_back() {
+    let root = tempfile::tempdir().unwrap();
+    let path = |name: &str| root.path().join(name);
+    // Coarse filesystem clocks would give two quick changes one timestamp.
+    let tick = || std::thread::sleep(std::time::Duration::from_millis(20));
+    for name in ["one", "two"] {
+        std::fs::create_dir(path(name)).unwrap();
+        write_program(&path(name).join("ld"), b"\x7fELF");
+    }
+    let link = |target: &str| {
+        tick();
+        std::os::unix::fs::symlink(path(target), path("new")).unwrap();
+        std::fs::rename(path("new"), path("current")).unwrap();
+    };
+    link("one");
+    let current = path("current");
+    // With a trailing slash the filesystem follows the symlink by itself.
+    let slashed = path("current/");
+    let start = || PrefixWatch::start(vec![&current]);
+
+    assert!(start().require_unchanged().is_ok());
+    assert!(PrefixWatch::start(Vec::new()).require_unchanged().is_ok());
+
+    for spelling in [&current, &slashed] {
+        let watch = PrefixWatch::start(vec![spelling]);
+        assert!(watch.require_unchanged().is_ok());
+        link("two");
+        link("one");
+        assert!(watch.require_unchanged().is_err(), "{spelling:?}");
+    }
+
+    let watch = start();
+    tick();
+    std::fs::rename(path("one/ld"), path("aside")).unwrap();
+    tick();
+    std::fs::rename(path("aside"), path("one/ld")).unwrap();
+    assert!(watch.require_unchanged().is_err(), "a linker in it");
+
+    std::fs::write(path("one/libextra.a"), b"").unwrap();
+    assert!(
+        start().require_unchanged().is_err(),
+        "unreadable throughout"
+    );
+}
+
+/// A linker replaced between being described and being hashed must not be
+/// remembered under the state of the one before it.
+#[cfg(unix)]
+#[test]
+fn a_linker_replaced_before_it_is_hashed_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    write_program(&directory.path().join("ld"), b"\x7fELF one");
+    let prefix = DriverPrefix::read(directory.path()).unwrap();
+    assert!(prefix.contents(&mut Pins::default()).is_ok());
+    write_program(&directory.path().join("ld"), b"\x7fELF other");
+    assert!(prefix.contents(&mut Pins::default()).is_err());
+}
+
+/// The driver takes the first `-B` directory that has the name it wants, and
+/// does not search for an absolute `-fuse-ld`.
+#[cfg(unix)]
+#[test]
+fn a_driver_prefix_supplies_the_linker_it_holds() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    write_program(&first.path().join("ld.mold"), b"\x7fELF");
+    write_program(&second.path().join("ld.mold"), b"\x7fELF");
+    write_program(&second.path().join("ld"), b"\x7fELF");
+    let prefixes = [first.path(), second.path()].map(|path| DriverPrefix::read(path).unwrap());
+    let found = |fuse_ld| prefixed_linker(&prefixes, fuse_ld).map(|located| located.path);
+
+    assert_eq!(found(Some("mold")), Some(first.path().join("ld.mold")));
+    assert_eq!(found(None), Some(second.path().join("ld")));
+    assert_eq!(found(Some("lld")), None);
+    assert_eq!(found(Some("/opt/mold")), None);
+}
+
+#[cfg(unix)]
+fn write_program(path: &Path, content: &[u8]) {
+    std::fs::write(path, content).unwrap();
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 }
 
 /// The probe names are platform knowledge, but the rule about them is not:
@@ -832,7 +988,7 @@ fn the_drivers_own_link_is_resolved_from_a_dry_run() {
             ),
         )
     };
-    let resolve = |command: &str| resolve_driver_link(&driver(command), &[], None);
+    let resolve = |command: &str| resolve_driver_link(&driver(command), &[], &[], None);
 
     let clang = resolve(&format!("\"{}\" \"-z\" \"relro\"", selected.display())).unwrap();
     assert_eq!(clang.linker.path, selected);
@@ -847,18 +1003,36 @@ fn the_drivers_own_link_is_resolved_from_a_dry_run() {
     );
 
     assert!(resolve("tools/ld -lc").is_err(), "a relative linker");
-    assert!(resolve_driver_link(&script("silent", "exit 0"), &[], None).is_err());
+    assert!(resolve_driver_link(&script("silent", "exit 0"), &[], &[], None).is_err());
 
     // The host's own driver, whichever it is, answers the same way twice.
     if let Ok(driver) = which::which("cc") {
         let search = search_dirs(&driver);
-        let resolve = |mode: &str| {
-            resolve_driver_link(&driver, &[mode, "-nodefaultlibs"], search.as_ref()).unwrap()
+        let resolve_in = |mode: &str, prefixes: &[DriverPrefix]| {
+            resolve_driver_link(
+                &driver,
+                &[mode, "-nodefaultlibs"],
+                prefixes,
+                search.as_ref(),
+            )
+            .unwrap()
         };
+        let resolve = |mode: &str| resolve_in(mode, &[]);
         let program = resolve("-pie");
         assert!(program.linker.path.is_absolute() && program.linker.path.exists());
         assert_eq!(program.content, resolve("-pie").content);
         assert_ne!(program.content, resolve("-shared").content);
+
+        // A `-B` directory comes before the driver's own.
+        let linkers = tempfile::tempdir().unwrap();
+        std::fs::copy(&program.linker.path, linkers.path().join("ld")).unwrap();
+        if let Ok(prefix) = DriverPrefix::read(linkers.path())
+            && program.linker.path.file_name() == Some(OsStr::new("ld"))
+        {
+            let prefixed = resolve_in("-pie", &[prefix]);
+            assert_eq!(prefixed.linker.path, linkers.path().join("ld"));
+            assert_ne!(prefixed.content, program.content);
+        }
     }
 }
 
@@ -882,7 +1056,7 @@ fn relative_linker_searches_key_the_identity_by_working_directory() {
 
     const CHILD: &str = "MBX_TEST_LINKER_DIRECTORY_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        assert!(identity_for(None, None, None, OsStr::new("rustc"), None).is_err());
+        assert!(identity_for(None, None, None, &[], OsStr::new("rustc"), None).is_err());
         return;
     }
     if which::which("cc").is_err() {

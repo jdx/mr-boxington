@@ -312,6 +312,15 @@ know to every link bypasses.
 Libraries built with the option are cached on every platform. Any other value
 bypasses: `-lld` is the only one stable rustc accepts.
 
+On Linux, mbx also models `-C link-arg=-B<absolute directory>`, which selects a
+linker GCC does not know by name: GCC 15 and earlier have no `-fuse-ld=wild`,
+but `-B/opt/tools/wild` makes them run `/opt/tools/wild/ld`. The directory goes into
+the key as written, with the content of every linker in it. GCC and Clang also
+take libraries, startup objects, and helper programs from a `-B` directory, so
+the link bypasses if it holds anything but linker executables under their usual
+names (`ld`, `ld.lld`, `lld`, `mold`, `wild`, and similar). A subdirectory or a
+wrapper script counts as something else. A relative `-B` still bypasses.
+
 Most other `-C link-arg` values bypass, because their text cannot say whether
 they name a file the key would need to hash. A few options read no file, so
 they enter the key as text:

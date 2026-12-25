@@ -4510,6 +4510,66 @@ fn fuse_ld_is_modeled_for_native_links_only() {
     assert_eq!(invocation.fuse_ld(), Some("mold"));
 }
 
+/// `-B<dir>` is keyed as written on a native Linux link and handed to the
+/// caller, which has to describe what the directory holds. Every other
+/// spelling and every other link still bypasses.
+#[test]
+fn an_absolute_driver_prefix_is_modeled_for_native_linux_links_only() {
+    let parse = |kind: &str, flags: &[&str], options: ParseOptions| {
+        let mut arguments = vec![kind, "--emit=dep-info,link"];
+        arguments.extend_from_slice(flags);
+        arguments.push("src/lib.rs");
+        RustcInvocation::parse_with(&args(&arguments), options)
+    };
+    let bypass = |argument: &str| Err(BypassReason::UnmodeledLinkArgument(argument.into()));
+
+    for kind in ["--test", "--crate-type=bin", "--crate-type=proc-macro"] {
+        let parsed = parse(
+            kind,
+            &["-Clink-arg=-B/opt/wild", "-Clink-arg=-B/opt/mold/"],
+            native_links(),
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                parsed.unwrap().driver_prefixes(),
+                [Path::new("/opt/wild"), Path::new("/opt/mold/")],
+                "{kind}"
+            );
+        } else {
+            assert_eq!(parsed, bypass("link-arg=-B/opt/wild"), "{kind}");
+        }
+    }
+
+    for flag in [
+        "link-arg=-Btools/wild",
+        "link-arg=-B",
+        "link-arg=-Wl,-B/opt/wild",
+        "link-args=-B/opt/wild -Tlink.x",
+    ] {
+        assert_eq!(
+            parse("--test", &[&format!("-C{flag}")], native_links()),
+            bypass(flag)
+        );
+    }
+    assert_eq!(
+        parse(
+            "--crate-type=bin",
+            &["--target=wasm32-unknown-unknown", "-Clink-arg=-B/opt/wild"],
+            ParseOptions::default(),
+        ),
+        bypass("link-arg=-B/opt/wild")
+    );
+
+    // Nothing links, so nothing in the directory is read.
+    let library = parse(
+        "--crate-type=rlib",
+        &["-Clink-arg=-B/opt/wild"],
+        native_links(),
+    )
+    .unwrap();
+    assert!(library.driver_prefixes().is_empty());
+}
+
 /// An explicit `-Clinker` is inert where nothing links, so an rlib or a
 /// metadata-only check stays cacheable instead of bypassing on the option.
 #[test]
