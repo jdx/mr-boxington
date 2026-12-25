@@ -1600,6 +1600,7 @@ fn compile_cached(
                         if old_dwarf {
                             bail!("pre-existing split DWARF objects in unit output directory");
                         }
+                        verify_driver_link(&compilation)?;
                         let (action, packed) =
                             publish_result(&candidates, &outputs, &output, mappings, state, kind)?;
                         packed_state = packed;
@@ -4711,16 +4712,10 @@ fn linker_for(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<Link
     if !invocation.links_natively() {
         return Ok(None);
     }
-    let driver_linker = invocation.uses_driver_linker()
-        || (cfg!(target_os = "linux")
-            && invocation.fuse_ld().is_none()
-            // rustc reads a flavor without LLD from the name of the only
-            // overrides that get an identity, `clang` and `clang++`.
-            && (invocation.linker_override().is_some() || !selects_bundled_lld(rustc)));
     match crate::linker::identity_for(
         invocation.linker_override(),
         invocation.fuse_ld(),
-        driver_linker,
+        runs_driver_linker(invocation, rustc),
         rustc,
         invocation.sysroot(),
     ) {
@@ -4730,6 +4725,19 @@ fn linker_for(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<Link
         ))
         .into()),
     }
+}
+
+/// Whether the linker for this link is the one the driver runs by itself.
+fn runs_driver_linker(invocation: &RustcInvocation, rustc: &OsStr) -> bool {
+    if !cfg!(target_os = "linux") || !invocation.links_natively() || invocation.fuse_ld().is_some()
+    {
+        return false;
+    }
+    // rustc reads a flavor without LLD from the name of the only overrides
+    // that get an identity, `clang` and `clang++`.
+    invocation.uses_driver_linker()
+        || invocation.linker_override().is_some()
+        || !selects_bundled_lld(rustc)
 }
 
 /// Whether this rustc tells `cc` to link with the LLD it bundles, which its
@@ -4806,6 +4814,19 @@ fn parse_linker_flavor(specification: &[u8]) -> Result<String> {
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| eyre::eyre!("the target specification names no linker flavor"))
+}
+
+/// Refuse to store a link whose driver would now run another one.
+///
+/// The driver was asked before rustc ran it, and a configuration file edited
+/// in between leaves an output that the key does not describe.
+fn verify_driver_link(compilation: &Compilation<'_>) -> Result<()> {
+    if runs_driver_linker(compilation.invocation, compilation.rustc)
+        && linker_for(compilation.invocation, compilation.rustc)? != compilation.linker
+    {
+        bail!("the linker driver's default link changed while rustc ran");
+    }
+    Ok(())
 }
 
 fn record_prediction(

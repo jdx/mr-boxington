@@ -331,7 +331,8 @@ RUST
   # Another ld that reports the same version is still another linker.
   local linkers="$BATS_TEST_TMPDIR/features-linkers"
   mkdir -p "$linkers"
-  cp -L "$(cc -print-prog-name=ld)" "$linkers/ld"
+  # The driver prints a bare name for an ld it leaves to PATH.
+  cp -L "$(command -v "$(cc -print-prog-name=ld)")" "$linkers/ld"
   if [[ "$(COMPILER_PATH="$linkers" cc -print-prog-name=ld)" == "$linkers/ld" ]]; then
     rm "$report"
     run env COMPILER_PATH="$linkers" CARGO_TARGET_DIR="$BATS_TEST_TMPDIR/features-c" \

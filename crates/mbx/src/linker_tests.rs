@@ -713,54 +713,43 @@ fn a_plist_string_is_read_by_its_key() {
 /// to have applied the platform gate, so the shim applies it itself rather
 /// than trusting the variable it was handed.
 #[test]
-fn a_dry_run_names_the_linker_the_driver_runs() {
-    let clang = |program: &str| {
-        format!(
-            "clang version 21.1.8\nInstalledDir: /usr/lib/llvm-21/bin\n \
-             \"{program}\" \"-z\" \"relro\" \"-o\" \"a.out\" \"-lc\"\n"
-        )
-    };
-    let gcc = |options: &str| {
-        format!(
-            "Using built-in specs.\nCOLLECT_GCC=gcc\nCOLLECT_GCC_OPTIONS={options}\n \
-             /usr/libexec/gcc/15/collect2 -plugin \"-plugin-opt=-lgcc\" -lc\n\
-             COLLECT_GCC_OPTIONS={options}\n"
-        )
-    };
-    let program = |path: &str| Some(DriverLinker::Program(path.into()));
+fn a_dry_run_shows_the_link_command() {
+    let words = |words: &[&str]| Some(words.iter().map(|word| word.to_string()).collect());
 
+    // Clang quotes every word.
     assert_eq!(
-        parse_driver_linker(&clang("/usr/bin/ld.bfd")),
-        program("/usr/bin/ld.bfd")
+        parse_link_command(
+            "clang version 21.1.8\nInstalledDir: /usr/lib/llvm-21/bin\n \
+             \"/opt/my tools/ld.bfd\" \"-z\" \"relro\" \"-L/a\\\"b\"\n"
+        ),
+        words(&["/opt/my tools/ld.bfd", "-z", "relro", "-L/a\"b"])
     );
+    // GCC quotes some, prints more after the command, and names a temporary
+    // file that must not reach the key.
     assert_eq!(
-        parse_driver_linker(&clang("/opt/my tools/ld")),
-        program("/opt/my tools/ld")
-    );
-    assert_eq!(parse_driver_linker(&clang("ld")), program("ld"));
-    assert_eq!(
-        parse_driver_linker(&gcc("'-mtune=generic' '-dumpdir' 'a.'")),
-        Some(DriverLinker::Collect2(None))
-    );
-    assert_eq!(
-        parse_driver_linker(&gcc("'-fuse-ld=bfd' '-mtune=generic'")),
-        Some(DriverLinker::Collect2(Some("bfd".into())))
+        parse_link_command(
+            "Using built-in specs.\nCOLLECT_GCC=gcc\nCOLLECT_GCC_OPTIONS='-dumpdir' 'a.'\n \
+             /usr/libexec/gcc/15/collect2 \"-plugin-opt=-fresolution=/tmp/ccA.res\" \
+             -fuse-ld=gold -lc\nCOLLECT_GCC_OPTIONS='-dumpdir' 'a.'\n"
+        ),
+        words(&["/usr/libexec/gcc/15/collect2", "-fuse-ld=gold", "-lc"])
     );
     for unreadable in [
         "",
         "clang version 21.1.8\n",
-        &clang(""),
-        &clang("/a\\\"b/ld"),
+        " \"\" \"-lc\"\n",
+        " \"/bin/ld\n",
     ] {
-        assert_eq!(parse_driver_linker(unreadable), None, "{unreadable:?}");
+        assert_eq!(parse_link_command(unreadable), None, "{unreadable:?}");
     }
 }
 
-/// The linker in the identity is the one the driver would run, by path and
-/// version, even where `-print-prog-name=ld` names another.
+/// The identity follows the link the driver would run: its linker, by path
+/// and content, and its options, even where `-print-prog-name=ld` and the
+/// version line stay the same.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_drivers_own_linker_is_resolved_from_a_dry_run() {
+fn the_drivers_own_link_is_resolved_from_a_dry_run() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let directory = tempfile::tempdir().unwrap();
@@ -772,27 +761,50 @@ fn the_drivers_own_linker_is_resolved_from_a_dry_run() {
     };
     let ld = script("ld", "echo 'GNU ld 2.45'");
     let selected = script("ld.bfd", "echo 'GNU ld 2.45'");
-    let driver = script(
-        "clang",
-        &format!(
-            "case $1 in -###) echo ' \"{}\" \"-lc\"' >&2;; *) echo '{}';; esac",
-            selected.display(),
-            ld.display()
-        ),
+    // Answers a dry run with `command`, and names `ld.*` as asked or `ld`.
+    let driver = |command: &str| {
+        script(
+            "driver",
+            &format!(
+                "case $1 in -###) echo ' {command}' >&2;; \
+                 -print-prog-name=ld.bfd) echo '{}';; *) echo '{}';; esac",
+                selected.display(),
+                ld.display()
+            ),
+        )
+    };
+    let resolve = |command: &str| resolve_driver_link(&driver(command), None);
+
+    let clang = resolve(&format!("\"{}\" \"-z\" \"relro\"", selected.display())).unwrap();
+    assert_eq!(clang.linker.path, selected);
+    let hardened = resolve(&format!("\"{}\" \"-z\" \"norelro\"", selected.display())).unwrap();
+    assert_ne!(clang.command, hardened.command, "options are part of it");
+
+    assert_eq!(resolve("/x/collect2 -lc").unwrap().linker.path, ld);
+    assert_eq!(
+        resolve("/x/collect2 -fuse-ld=bfd -lc").unwrap().linker.path,
+        selected,
+        "a specs file adds the option to the collect2 command alone"
     );
-    let located = resolve_driver_linker(&driver, None).unwrap();
-    assert_eq!(located.path, selected);
-    let (version, _) = linker_version(&driver, Some(&located), None).unwrap();
-    assert_eq!(version, format!("{}: GNU ld 2.45", selected.display()));
 
-    let silent = script("silent", "exit 0");
-    assert!(resolve_driver_linker(&silent, None).is_err());
+    assert!(resolve("tools/ld -lc").is_err(), "a relative linker");
+    assert!(resolve_driver_link(&script("silent", "exit 0"), None).is_err());
 
-    // The host's own driver, whichever it is, has to answer too.
+    // Replaced under the same path and version, it is another linker.
+    let version = |located: &Located| linker_version(&ld, Some(located), None).unwrap().0;
+    let located = clang.linker.keyed_by_content();
+    let before = version(&located);
+    assert!(before.starts_with(&format!("{}: GNU ld 2.45; content ", selected.display())));
+    script("ld.bfd", "echo 'GNU ld 2.45' # rebuilt");
+    assert_ne!(version(&located), before);
+
+    // The host's own driver, whichever it is, answers the same way twice.
     if let Ok(driver) = which::which("cc") {
         let search = search_dirs(&driver);
-        let located = resolve_driver_linker(&driver, search.as_ref()).unwrap();
-        assert!(located.path.is_absolute() && located.path.exists());
+        let first = resolve_driver_link(&driver, search.as_ref()).unwrap();
+        let second = resolve_driver_link(&driver, search.as_ref()).unwrap();
+        assert!(first.linker.path.is_absolute() && first.linker.path.exists());
+        assert_eq!(first.command, second.command);
     }
 }
 
@@ -833,7 +845,7 @@ fn switching_the_drivers_linker_changes_the_identity() {
     );
     let identity = |linker: &Path| {
         std::fs::write(&configuration, linker.to_str().unwrap()).unwrap();
-        let located = resolve_driver_linker(&driver, None).unwrap();
+        let located = resolve_driver_link(&driver, None).unwrap().linker;
         assert_eq!(located.path, linker);
         probe(&driver, Some(&located), None).unwrap().0
     };

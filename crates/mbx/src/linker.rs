@@ -199,25 +199,35 @@ pub(crate) fn identity_for(
             })
             .as_ref()
     };
-    // Resolved on every link rather than remembered with the identity: a
-    // Clang configuration file can select another linker without changing any
-    // file the identity was read from.
-    let selected = match fuse_ld {
-        Some(selection) => Some(resolve_fuse_ld(&driver, selection, search())?),
-        None if driver_linker => Some(resolve_driver_linker(&driver, search())?),
-        None => None,
+    // Asked on every link rather than remembered with the identity: a Clang
+    // configuration file can change the link without changing any file the
+    // identity was read from.
+    let driver_link = driver_linker
+        .then(|| resolve_driver_link(&driver, search()))
+        .transpose()?;
+    let (selected, command) = match driver_link {
+        Some(DriverLink { linker, command }) => (Some(linker.keyed_by_content()), Some(command)),
+        None => (
+            fuse_ld
+                .map(|selection| resolve_fuse_ld(&driver, selection, search()))
+                .transpose()?,
+            None,
+        ),
     };
     if let Some(located) = &selected {
-        environment.insert(
-            "MBX_FUSE_LD".into(),
-            Some(located.path.display().to_string()),
-        );
+        environment.insert("MBX_FUSE_LD".into(), Some(located.memo_key()));
     }
-    if let Some(cached) = find_recorded(&driver, &environment)? {
-        return Ok(cached);
+    let mut identity = match find_recorded(&driver, &environment)? {
+        Some(cached) => cached,
+        None => {
+            let (identity, pins) = probe(&driver, selected.as_ref(), search())?;
+            record(&driver, &environment, &identity, pins)?;
+            identity
+        }
+    };
+    if let Some(command) = command {
+        identity.linker_version = format!("{}; link {}", identity.linker_version, command.hash);
     }
-    let (identity, pins) = probe(&driver, selected.as_ref(), search())?;
-    record(&driver, &environment, &identity, pins)?;
     Ok(identity)
 }
 
@@ -363,6 +373,8 @@ fn pin_search(pins: &mut Pins, name: &OsStr, found: &Path, directories: &[PathBu
 struct Located {
     path: PathBuf,
     pins: Pins,
+    /// Whether the identity holds the program's content besides its version.
+    by_content: bool,
 }
 
 impl Located {
@@ -370,7 +382,31 @@ impl Located {
     fn named(path: PathBuf) -> Self {
         let mut pins = Pins::default();
         pins.add(&path);
-        Self { path, pins }
+        Self {
+            path,
+            pins,
+            by_content: false,
+        }
+    }
+
+    /// The same program, identified by its content too: one path can name
+    /// different linkers on two hosts, and both may report one version.
+    fn keyed_by_content(self) -> Self {
+        Self {
+            by_content: true,
+            ..self
+        }
+    }
+
+    /// What a recorded identity is looked up by. The two ways of identifying
+    /// one program are recorded apart.
+    fn memo_key(&self) -> String {
+        let path = self.path.display();
+        if self.by_content {
+            format!("content:{path}")
+        } else {
+            path.to_string()
+        }
     }
 
     /// A program the driver was asked for by `name`, given what it printed:
@@ -390,6 +426,7 @@ impl Located {
             return Ok(Self {
                 path: printed.to_path_buf(),
                 pins,
+                by_content: false,
             });
         }
         let mut pins = Pins::default();
@@ -406,6 +443,7 @@ impl Located {
         Ok(Self {
             path: searched.path,
             pins,
+            by_content: false,
         })
     }
 
@@ -424,7 +462,11 @@ impl Located {
             }
         }
         pins.add(&path);
-        Ok(Self { path, pins })
+        Ok(Self {
+            path,
+            pins,
+            by_content: false,
+        })
     }
 }
 
@@ -1140,22 +1182,23 @@ fn resolve_fuse_ld(driver: &Path, selection: &str, search: Option<&SearchDirs>) 
     })
 }
 
-/// The linker a driver runs when nothing on its command line selects one.
-#[derive(Debug, PartialEq, Eq)]
-enum DriverLinker {
-    /// The program in Clang's own link command.
-    Program(PathBuf),
-    /// GCC runs `collect2`, which looks for the linker itself. The name is a
-    /// `-fuse-ld` from a specs file, where there is one.
-    Collect2(Option<String>),
+/// The link a driver runs when nothing on its command line selects a linker.
+#[derive(Debug)]
+struct DriverLink {
+    linker: Located,
+    /// Digest of the link command. A Clang configuration file or a GCC specs
+    /// file can add options to every link, and nothing else in the key would
+    /// show them.
+    command: CacheDigest,
 }
 
-/// Resolve the linker the driver runs by default.
+/// Ask the driver which link it would run by default.
 ///
-/// `-print-prog-name=ld` is not the answer for Clang: a configuration file or
-/// a build-time default can select another linker, and Clang still prints the
-/// `ld` it would have run without it. A dry run shows the command itself.
-fn resolve_driver_linker(driver: &Path, search: Option<&SearchDirs>) -> Result<Located> {
+/// `-print-prog-name=ld` is not the answer: a configuration file, a specs
+/// file, or a build-time default can select another linker, and the driver
+/// still prints the `ld` it would have run without it. A dry run shows the
+/// command itself.
+fn resolve_driver_link(driver: &Path, search: Option<&SearchDirs>) -> Result<DriverLink> {
     // `-lc` is an input that needs no file, which a dry run requires.
     let output = Command::new(driver)
         .args(["-###", "-lc"])
@@ -1163,10 +1206,10 @@ fn resolve_driver_linker(driver: &Path, search: Option<&SearchDirs>) -> Result<L
         .output()
         .wrap_err_with(|| format!("failed to run {}", driver.display()))?;
     let report = String::from_utf8_lossy(&output.stderr);
-    let linker = output
+    let command = output
         .status
         .success()
-        .then(|| parse_driver_linker(&report))
+        .then(|| parse_link_command(&report))
         .flatten()
         .ok_or_else(|| {
             eyre::eyre!(
@@ -1174,48 +1217,87 @@ fn resolve_driver_linker(driver: &Path, search: Option<&SearchDirs>) -> Result<L
                 driver.display()
             )
         })?;
-    let printed = match linker {
-        DriverLinker::Collect2(Some(selection)) => {
-            return resolve_fuse_ld(driver, &selection, search);
+    let program = Path::new(&command[0]);
+    // GCC runs `collect2`, which reads `-fuse-ld` from its own command line
+    // and then looks for the linker itself.
+    let linker = if program.file_name() == Some(OsStr::new("collect2")) {
+        let selection = command
+            .iter()
+            .rev()
+            .find_map(|word| word.strip_prefix("-fuse-ld="));
+        match selection {
+            Some(selection) => resolve_fuse_ld(driver, selection, search)?,
+            None => locate_printed(
+                Path::new(
+                    &run(driver, &["-print-prog-name=ld"])
+                        .wrap_err("the linker driver named no linker")?,
+                ),
+                search,
+            )?,
         }
-        DriverLinker::Collect2(None) => PathBuf::from(
-            run(driver, &["-print-prog-name=ld"]).wrap_err("the linker driver named no linker")?,
-        ),
-        DriverLinker::Program(program) => program,
+    } else {
+        locate_printed(program, search)?
     };
+    Ok(DriverLink {
+        linker,
+        command: CacheDigest::blake3(&canonical_json(&command)?),
+    })
+}
+
+/// Locate a linker the driver printed: an absolute path, or a bare name that
+/// it leaves to PATH. A relative path names a different file from one working
+/// directory to another, so it identifies nothing.
+fn locate_printed(printed: &Path, search: Option<&SearchDirs>) -> Result<Located> {
+    if !printed.is_absolute() && !is_bare_name(printed) {
+        bail!(
+            "the linker driver runs `{}`, which depends on the working directory",
+            printed.display()
+        );
+    }
     let name = printed
         .file_name()
         .ok_or_else(|| eyre::eyre!("the linker driver named no linker"))?;
-    Located::program(name, &printed, search)
+    Located::program(name, printed, search)
         .wrap_err_with(|| format!("failed to find the linker `{}`", printed.display()))
 }
 
-/// Read the linker from what `-###` prints: each command on a line of its own
-/// after a space, the link last. Clang quotes every word; GCC quotes only the
-/// words that need it, and lists its own options in `COLLECT_GCC_OPTIONS`.
-fn parse_driver_linker(report: &str) -> Option<DriverLinker> {
-    let command = report
-        .lines()
-        .rfind(|line| line.starts_with(' '))?
-        .trim_start();
-    let program = match command.strip_prefix('"') {
-        Some(quoted) => quoted.split_once('"')?.0,
-        None => command.split(' ').next()?,
-    };
-    // A backslash escapes a character this does not decode.
-    if program.is_empty() || program.contains('\\') {
-        return None;
+/// Read the link command from what `-###` prints: each command on a line of
+/// its own after a space, the link last.
+fn parse_link_command(report: &str) -> Option<Vec<String>> {
+    let line = report.lines().rfind(|line| line.starts_with(' '))?;
+    let mut words = split_command(line)?;
+    // GCC names a temporary file here, different on every run.
+    words.retain(|word| !word.contains("-fresolution="));
+    words
+        .first()
+        .is_some_and(|program| !program.is_empty())
+        .then_some(words)
+}
+
+/// Split a printed command into words. Clang quotes every word and GCC only
+/// those that need it; both escape with a backslash inside the quotes.
+fn split_command(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut characters = line.chars().peekable();
+    loop {
+        while characters.next_if_eq(&' ').is_some() {}
+        if characters.peek().is_none() {
+            return Some(words);
+        }
+        let mut word = String::new();
+        let mut quoted = false;
+        loop {
+            match characters.next() {
+                Some('"') => quoted = !quoted,
+                Some('\\') => word.push(characters.next()?),
+                Some(' ') if !quoted => break,
+                Some(character) => word.push(character),
+                None if quoted => return None,
+                None => break,
+            }
+        }
+        words.push(word);
     }
-    if Path::new(program).file_name() != Some(OsStr::new("collect2")) {
-        return Some(DriverLinker::Program(program.into()));
-    }
-    let selection = report
-        .lines()
-        .rfind(|line| line.starts_with("COLLECT_GCC_OPTIONS="))
-        .and_then(|options| options.rsplit_once("'-fuse-ld="))
-        .and_then(|(_, rest)| rest.split_once('\''))
-        .map(|(selection, _)| selection.to_owned());
-    Some(DriverLinker::Collect2(selection))
 }
 
 /// Version of the linker the driver selects, as opposed to the driver itself,
@@ -1249,10 +1331,13 @@ fn linker_version(
         if version.is_empty() {
             bail!("{} reported no version", program.display());
         }
-        return Ok((
-            format!("{}: {version}", program.display()),
-            located.pins.clone(),
-        ));
+        let mut identity = format!("{}: {version}", program.display());
+        if located.by_content {
+            let content = CacheDigest::blake3_file(program)
+                .wrap_err_with(|| format!("failed to hash the linker {}", program.display()))?;
+            identity = format!("{identity}; content {}", content.hash);
+        }
+        return Ok((identity, located.pins.clone()));
     }
     // Asked of the driver rather than resolved from PATH: the `ld` a shell
     // would find is not necessarily the one this driver invokes, and a key

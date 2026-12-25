@@ -306,12 +306,14 @@ By default, rustc on `x86_64-unknown-linux-gnu` (1.90 and later) tells `cc` to
 use the LLD it bundles, which the compiler's identity covers. On other Linux
 hosts, such as `aarch64-unknown-linux-gnu`, and with `-C linker=clang`, rustc
 selects no linker and the driver runs its own default. For those links mbx asks
-the driver which linker that is and puts its path and version into the key, so
-a linker selected by a Clang configuration file is found too.
+the driver for the link command it would run, and puts the linker's path,
+version, and content and the command's options into the key, so a change to a
+Clang configuration file misses.
 
 On Linux, `-C linker-features=-lld` caches too. It turns off rustc's selection
-of its LLD, so mbx asks `cc` for the linker in the same way. Libraries built with the option are cached on every
-platform. Any other value bypasses: `-lld` is the only one stable rustc accepts.
+of its LLD, so mbx asks `cc` for the link command in the same way. Libraries
+built with the option are cached on every platform. Any other value bypasses:
+`-lld` is the only one stable rustc accepts.
 
 Most other `-C link-arg` values bypass, because their text cannot say whether
 they name a file the key would need to hash. A few options read no file, so
