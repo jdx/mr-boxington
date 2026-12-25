@@ -1547,8 +1547,9 @@ fn link_content_digest(
             true
         } else if word == "-plugin" {
             let plugin = words.next().map(Path::new);
+            let plugin = plugin.filter(|plugin| plugin.is_absolute());
             inputs.extend(plugin.map(hash_link_file).transpose()?);
-            true
+            plugin.is_some()
         } else if let Some(value) = word.strip_prefix("-plugin-opt=") {
             // GCC names the `lto-wrapper` its plugin runs. Any other option
             // can name a file or a library.
