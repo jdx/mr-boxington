@@ -8,8 +8,9 @@
 //! a key built from dep-info alone restores code for a schema that has since
 //! changed, where Cargo would have reported the error.
 //!
-//! The macros expand to paths under `::sqlx`, so only a crate that depends on
-//! `sqlx` by that name can use them.
+//! The macros expand to paths under `::sqlx`, so a crate depends on `sqlx` by
+//! that name to use them. One that renames the dependency and names it back
+//! with `extern crate db as sqlx` is not recognized.
 
 use mbx_cache_core::CacheDigest;
 use mbx_cache_rustc::{ActionInput, BypassReason, RustcInvocation};
@@ -114,8 +115,8 @@ fn uses_query_macros(directory: &Path) -> bool {
 fn names_query_macro(source: &str) -> bool {
     source.match_indices("query").any(|(start, name)| {
         let rest = source[start + name.len()..]
-            .trim_start_matches(|c: char| c == '_' || c.is_ascii_lowercase())
-            .trim_start();
+            .trim_start_matches(|c: char| c == '_' || c.is_ascii_lowercase());
+        let rest = skip_trivia(rest);
         rest.starts_with('!') || rest.strip_prefix("as").is_some_and(ends_a_renaming_import)
     })
 }
@@ -123,11 +124,45 @@ fn names_query_macro(source: &str) -> bool {
 /// Whether what follows `as` is a new name and the end of a `use` item,
 /// rather than prose or a cast.
 fn ends_a_renaming_import(after_as: &str) -> bool {
-    let name = after_as.trim_start();
-    let rest = name.trim_start_matches(|c: char| c == '_' || c.is_alphanumeric());
+    let name = skip_trivia(after_as);
+    let rest = name.trim_start_matches(|c: char| matches!(c, '_' | '#') || c.is_alphanumeric());
     name.len() < after_as.len()
         && rest.len() < name.len()
-        && rest.trim_start().starts_with([';', ',', '}'])
+        && skip_trivia(rest).starts_with([';', ',', '}'])
+}
+
+/// `source` from its first character that is neither whitespace nor part of a
+/// comment.
+fn skip_trivia(mut source: &str) -> &str {
+    loop {
+        source = source.trim_start();
+        if source.starts_with("//") {
+            source = source.split_once('\n').map_or("", |(_, rest)| rest);
+        } else if source.starts_with("/*") {
+            // Comments nest.
+            let mut depth = 0_usize;
+            loop {
+                if let Some(rest) = source.strip_prefix("/*") {
+                    depth += 1;
+                    source = rest;
+                } else if let Some(rest) = source.strip_prefix("*/") {
+                    depth -= 1;
+                    source = rest;
+                } else {
+                    let mut characters = source.chars();
+                    if characters.next().is_none() {
+                        return "";
+                    }
+                    source = characters.as_str();
+                }
+                if depth == 0 {
+                    break;
+                }
+            }
+        } else {
+            return source;
+        }
+    }
 }
 
 /// The offline query data and `sqlx.toml` a crate's macros read, or a bypass
@@ -196,9 +231,7 @@ fn offline_data(
     // the selected answers go into the key by themselves too.
     let mut selection = String::from("1");
     for directory in values(&dotenv, "SQLX_OFFLINE_DIR") {
-        if directory.is_empty() {
-            continue;
-        }
+        // An empty value selects the working directory.
         let saved = saved_queries(&working_dir.join(directory))?;
         for input in &saved {
             let name = input.path.file_name().unwrap_or_default();
@@ -262,27 +295,15 @@ fn is_true(value: &str) -> bool {
 
 fn read_dotenv(directory: &Path) -> Option<Variables> {
     let text = std::fs::read(directory.join(".env")).ok()?;
-    Some(parse_dotenv(&String::from_utf8_lossy(&text)))
+    Some(parse_dotenv(&text))
 }
 
-/// The variables a `.env` file sets, read as `dotenvy` reads simple lines.
-fn parse_dotenv(text: &str) -> Variables {
+/// The variables a `.env` file sets, read by the crate SQLx reads it with.
+/// Lines it rejects are errors in SQLx 0.9 and ignored by earlier releases.
+fn parse_dotenv(text: &[u8]) -> Variables {
     let mut variables = Variables::new();
-    for line in text.lines() {
-        let line = line.trim();
-        let line = line.strip_prefix("export ").unwrap_or(line);
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
-        };
-        let value = value.trim();
-        let value = match value.chars().next() {
-            Some(quote @ ('"' | '\'')) => value[1..].split(quote).next().unwrap_or_default(),
-            _ => value.split(" #").next().unwrap_or_default().trim_end(),
-        };
-        variables
-            .entry(name.trim().to_owned())
-            .or_default()
-            .push(value.to_owned());
+    for (name, value) in dotenvy::from_read_iter(text).flatten() {
+        variables.entry(name).or_default().push(value);
     }
     variables
 }
@@ -436,7 +457,30 @@ mod tests {
         // The same files either way, but another answer for query `a`.
         assert_eq!(select(".sqlx").inputs, select("app/.sqlx").inputs);
         assert_ne!(select(".sqlx"), select("app/.sqlx"));
-        assert_eq!(select(""), data(root, &[]).unwrap());
+
+        // An empty value is the directory rustc runs in, not an unset one.
+        std::fs::write(root.join("query-a.json"), "3").unwrap();
+        assert_ne!(select(""), data(root, &[]).unwrap());
+        let empty = select("");
+        std::fs::write(root.join("query-a.json"), "4").unwrap();
+        assert_ne!(select(""), empty);
+    }
+
+    #[test]
+    fn a_dotenv_reference_selects_the_directory_it_expands_to() {
+        let project = project();
+        let root = project.path();
+        std::fs::create_dir(root.join("queries")).unwrap();
+        std::fs::write(root.join("queries/query-a.json"), "1").unwrap();
+        std::fs::write(
+            root.join(".env"),
+            "MBX_TEST_SAVED=queries\nSQLX_OFFLINE_DIR=${MBX_TEST_SAVED}\n",
+        )
+        .unwrap();
+        let before = data(root, &[]).unwrap();
+        assert_eq!(before.inputs.len(), 1);
+        std::fs::write(root.join("queries/query-a.json"), "2").unwrap();
+        assert_ne!(data(root, &[]).unwrap(), before);
     }
 
     #[test]
@@ -451,9 +495,9 @@ mod tests {
     }
 
     #[test]
-    fn reads_simple_dotenv_lines() {
+    fn every_dotenv_assignment_is_kept() {
         let variables = parse_dotenv(
-            "# comment\nexport A=1\nB = \"two # words\" # note\nC='x'\nD=y # note\nA=2\nbroken\n",
+            b"# comment\nexport A=1\nB = \"two # words\" # note\nC='x'\nD=y # note\nA=2\nbroken\n",
         );
         let value = |name: &str| variables.get(name).map(|values| values.join(","));
         assert_eq!(value("A").as_deref(), Some("1,2"));
@@ -472,6 +516,9 @@ mod tests {
             "use sqlx::query as checked;",
             "use sqlx::{query_as as typed, Row};",
             "use sqlx::{Row, query\n    as checked\n};",
+            "use sqlx::query /* a /* b */ c */ as checked;",
+            "use sqlx::query as // why\n    checked /* d */;",
+            "use sqlx::query as r#try;",
         ] {
             assert!(names_query_macro(source), "{source}");
         }
@@ -479,6 +526,7 @@ mod tests {
             "sqlx::query(\"SELECT 1\")",
             "query_as::<_, User>(sql)",
             "// Run the query as a transaction.",
+            "query /* as x;",
             "",
         ] {
             assert!(!names_query_macro(source), "{source}");

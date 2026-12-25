@@ -172,8 +172,11 @@ SQLX_OFFLINE=true mbx build
 ```
 
 The saved `.sqlx/query-*.json` files, which of them `SQLX_OFFLINE_DIR` selects,
-and `sqlx.toml` are then part of the key. SQLx before 0.9 reads one `.env` file,
-so set `SQLX_OFFLINE` in the environment or in the same file as `DATABASE_URL`.
+and `sqlx.toml` are then part of the key. SQLx releases differ in which `.env`
+file wins, so set `SQLX_OFFLINE` in the environment, as above. A crate that
+renames its `sqlx` dependency and names it back with `extern crate db as sqlx`
+is not recognized, and can restore a result for an older schema.
+
 A registry or git dependency that uses `sqlx` without its query macros is
 cached either way. Adding a file for `sqlx::migrate!` does not change the key
 unless a build script declares `cargo:rerun-if-changed=migrations`, which SQLx
