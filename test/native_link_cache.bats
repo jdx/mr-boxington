@@ -413,6 +413,23 @@ link_hits() {
   assert_output 1
 }
 
+@test "a Linux link bypasses when rustc does not say how it links" {
+  [[ "$(uname -s)" == Linux ]] || skip "only Linux links depend on the answer"
+  local bypasses="$BATS_TEST_TMPDIR/silent-bypasses.tsv"
+  export RUSTC="$BATS_TEST_TMPDIR/silent-rustc"
+  printf '#!/bin/sh\ncase "$*" in *target-spec-json*) exit 1 ;; esac\nexec "%s" "$@"\n' \
+    "$(rustc --print sysroot)/bin/rustc" >"$RUSTC"
+  chmod +x "$RUSTC"
+  cd "$PROJECT"
+
+  MBX_BYPASS_LOG="$bypasses" run link_hits
+  assert_output 0
+  run link_hits
+  assert_output 0
+  run grep "printed no target specification" "$bypasses"
+  assert_success
+}
+
 @test "MBX_CACHE_LINKS=0 keeps native links outside the cache" {
   local target="$BATS_TEST_TMPDIR/refused-target"
   local bypasses="$BATS_TEST_TMPDIR/bypasses.tsv"

@@ -4712,13 +4712,16 @@ fn linker_for(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<Link
     if !invocation.links_natively() {
         return Ok(None);
     }
-    match crate::linker::identity_for(
-        invocation.linker_override(),
-        invocation.fuse_ld(),
-        driver_link_mode(invocation, rustc).as_deref(),
-        rustc,
-        invocation.sysroot(),
-    ) {
+    let identity = driver_link_mode(invocation, rustc).and_then(|mode| {
+        crate::linker::identity_for(
+            invocation.linker_override(),
+            invocation.fuse_ld(),
+            mode.as_deref(),
+            rustc,
+            invocation.sysroot(),
+        )
+    });
+    match identity {
         Ok(identity) => Ok(Some(identity)),
         Err(error) => Err(BypassReason::UnportableNativeLink(format!(
             "the linker could not be identified: {error:#}"
@@ -4729,27 +4732,33 @@ fn linker_for(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<Link
 
 /// The options that say which kind of link this is, where the linker for it is
 /// the one the driver runs by itself.
-fn driver_link_mode(invocation: &RustcInvocation, rustc: &OsStr) -> Option<Vec<&'static str>> {
+///
+/// A rustc that does not say how it links is an error, which refuses the link:
+/// a guess would describe the wrong one on some hosts.
+fn driver_link_mode(
+    invocation: &RustcInvocation,
+    rustc: &OsStr,
+) -> Result<Option<Vec<&'static str>>> {
     if !cfg!(target_os = "linux") || !invocation.links_natively() || invocation.fuse_ld().is_some()
     {
-        return None;
+        return Ok(None);
     }
     if let Some(mode) = invocation.driver_link_mode() {
-        return Some(mode);
+        return Ok(Some(mode));
     }
-    // A rustc that does not answer is taken to select nothing. That describes
-    // the driver's link in a key that may not need it, which only costs a miss.
-    let host = host_link(rustc).unwrap_or_default();
+    let host = host_link(rustc)?;
     // rustc reads a flavor without LLD from the name of the only overrides
     // that get an identity, `clang` and `clang++`.
     if host.bundled_lld && invocation.linker_override().is_none() {
-        return None;
+        return Ok(None);
     }
-    Some(invocation.native_link_mode(host.static_libc, host.static_pie))
+    Ok(Some(
+        invocation.native_link_mode(host.static_libc, host.static_pie),
+    ))
 }
 
 /// How rustc links for its host unless told otherwise.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct HostLink {
     /// It tells `cc` to run the LLD in the toolchain, which the compiler's own
     /// identity then covers.
@@ -4837,7 +4846,7 @@ fn parse_host_link(specification: &[u8]) -> Result<HostLink> {
 /// The driver was asked before rustc ran it. A configuration file edited or a
 /// linker replaced in between leaves an output that the key does not describe.
 fn verify_driver_link(compilation: &Compilation<'_>) -> Result<()> {
-    if driver_link_mode(compilation.invocation, compilation.rustc).is_some()
+    if driver_link_mode(compilation.invocation, compilation.rustc)?.is_some()
         && linker_for(compilation.invocation, compilation.rustc)? != compilation.linker
     {
         bail!("the linker driver's default link changed while rustc ran");
