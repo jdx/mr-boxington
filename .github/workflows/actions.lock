@@ -5,7 +5,7 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/advisories.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c'
+        - 'taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df'
     '.github/workflows/aube-lock.yml': []
     '.github/workflows/auto-merge-release.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -72,7 +72,7 @@ workflows:
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c'
         - 'jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041'
-        - 'taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c'
+        - 'taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df'
 dependencies:
     'actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8':
         ref: 'v4.2.2'
@@ -199,13 +199,13 @@ dependencies:
         commit: 'sha1-d1527c8f67ef9af357290475d4af4b0fab8f12e0'
         owner_id: 580492
         repo_id: 298565987
+    'taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df':
+        ref: 'v2.91.4'
+        commit: 'sha1-17db32337b3715288dea8304bf85edea507ed2df'
+        owner_id: 43724913
+        repo_id: 442947557
     'taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a':
         ref: 'v2.90.12'
         commit: 'sha1-43dc658ea8a4fa76c68a84c0acd17c34169b6e2a'
-        owner_id: 43724913
-        repo_id: 442947557
-    'taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c':
-        ref: 'v2.91.3'
-        commit: 'sha1-501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c'
         owner_id: 43724913
         repo_id: 442947557
