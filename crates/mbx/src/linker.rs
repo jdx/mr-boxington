@@ -133,10 +133,7 @@ pub(crate) fn identity_for(
     // Read on every link rather than remembered with the identity: a file
     // added to one of these directories changes what the driver finds without
     // changing any file the identity was read from.
-    let prefixes = prefixes
-        .iter()
-        .map(|directory| DriverPrefix::read(directory))
-        .collect::<Result<Vec<_>>>()?;
+    let prefixes = read_prefixes(prefixes)?;
     let driver = if let Some(linker) = override_linker {
         let name = linker
             .file_name()
@@ -211,13 +208,7 @@ pub(crate) fn identity_for(
     if !prefixes.is_empty() {
         environment.insert(
             "MBX_DRIVER_PREFIXES".into(),
-            Some(
-                prefixes
-                    .iter()
-                    .map(DriverPrefix::listing)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
+            Some(prefix_listing(&prefixes)),
         );
     }
     if let Some(located) = &selected {
@@ -232,6 +223,34 @@ pub(crate) fn identity_for(
     let (identity, pins) = probe(&driver, selected.as_ref(), &prefixes, search())?;
     record(&driver, &environment, &identity, pins)?;
     Ok(identity)
+}
+
+/// The state of every linker in the `-B` directories, or nothing when one of
+/// them could not be described.
+///
+/// A link can wait a long time between being identified and running. Taken
+/// before the identity and again after the link, two equal answers say that
+/// the linkers in the key are the ones the driver had to choose from. File
+/// state rather than content, so a linker replaced and put back is noticed.
+pub(crate) fn driver_prefix_state(prefixes: &[&Path]) -> Option<String> {
+    read_prefixes(prefixes)
+        .ok()
+        .map(|prefixes| prefix_listing(&prefixes))
+}
+
+fn read_prefixes(prefixes: &[&Path]) -> Result<Vec<DriverPrefix>> {
+    prefixes
+        .iter()
+        .map(|directory| DriverPrefix::read(directory))
+        .collect()
+}
+
+fn prefix_listing(prefixes: &[DriverPrefix]) -> String {
+    prefixes
+        .iter()
+        .map(DriverPrefix::listing)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Names a linker goes by in a directory made to hold one, as lld, mold, wild,

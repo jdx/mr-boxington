@@ -440,6 +440,15 @@ fn compile_cached(
     let mut verification = None;
     let mut action_lookup_attempted = false;
     let mut current_diagnostic = None;
+    // Taken before the linker is identified, so that a `-B` linker replaced at
+    // any point from there to the end of the link is noticed.
+    let prefix_state = crate::linker::driver_prefix_state(&invocation.driver_prefixes());
+    let require_same_prefix_linkers = || -> Result<()> {
+        if crate::linker::driver_prefix_state(&invocation.driver_prefixes()) != prefix_state {
+            bail!("a linker in a `-B` directory changed while this link was compiling");
+        }
+        Ok(())
+    };
     // Probed once, before anything that would swallow the answer: a host whose
     // linker cannot be described bypasses here, where the reason is recorded,
     // rather than deep inside key construction where it becomes a warning
@@ -1468,12 +1477,14 @@ fn compile_cached(
         // edited between the two would leave the new library under the old
         // action.
         if output.status.success() && compiles_a_proc_macro(&arguments, invocation.crate_name()) {
-            match compiled_action(
-                &compilation,
-                &outputs.dep_info,
-                compilation_started,
-                &input_snapshots,
-            ) {
+            match require_same_prefix_linkers().and_then(|()| {
+                compiled_action(
+                    &compilation,
+                    &outputs.dep_info,
+                    compilation_started,
+                    &input_snapshots,
+                )
+            }) {
                 Ok(action) => record_proc_macro(&invocation, &arguments, &outputs, &action),
                 Err(error) => {
                     session::report_shim_warning(&format!("proc macro was not recorded: {error:#}"))
@@ -1572,6 +1583,7 @@ fn compile_cached(
                     {
                         record_learned_baseline(&compilation, &discovered);
                     }
+                    require_same_prefix_linkers()?;
                     // An incremental artifact carries state from this checkout's edit
                     // history, so it is recorded as what the unit currently contains --
                     // which is how the next build notices the churn ended -- but never

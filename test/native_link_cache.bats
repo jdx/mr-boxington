@@ -325,6 +325,69 @@ without_carried_state() {
   assert_success
 }
 
+@test "a link is not stored when its -B linker is replaced while it compiles" {
+  [[ "$(uname -s)" == Linux ]] || skip "-B directories are modeled on Linux"
+  local system_ld
+  system_ld="$(readlink -f "$(command -v ld)")"
+  [[ "$(head -c 4 "$system_ld")" == $'\x7fELF' ]] || skip "ld is a wrapper script here"
+
+  local linkers="$BATS_TEST_TMPDIR/linkers" swap="$BATS_TEST_TMPDIR/swap"
+  mkdir -p "$linkers" "$PROJECT/swap/src"
+  cp "$system_ld" "$linkers/ld"
+  cp "$system_ld" "$swap"
+  printf 'x' >>"$swap"
+
+  # The macro runs after mbx has identified the linker and before rustc links.
+  # It moves the other linker into place, once.
+  cat >"$PROJECT/swap/Cargo.toml" <<'EOF'
+[package]
+name = "swap"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+proc-macro = true
+EOF
+  cat >"$PROJECT/swap/src/lib.rs" <<EOF
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn swap(_: TokenStream) -> TokenStream {
+    let _ = std::fs::rename("$swap", "$linkers/ld");
+    TokenStream::new()
+}
+EOF
+  printf '\n[dependencies]\nswap = { path = "swap" }\n' >>"$PROJECT/Cargo.toml"
+  printf 'swap::swap!();\nfn main() {}\n' >"$PROJECT/src/main.rs"
+
+  local report="$BATS_TEST_TMPDIR/swap.json"
+  build_with_linkers() {
+    run env \
+      CARGO_TARGET_DIR="$BATS_TEST_TMPDIR/swap-$1" \
+      RUSTFLAGS="-C link-arg=-B$linkers" \
+      MBX_STATS_REPORT="$report" \
+      "$MBX_BIN" build --offline --bins --manifest-path "$PROJECT/Cargo.toml"
+    assert_success
+  }
+
+  build_with_linkers first
+  assert_file_not_exists "$swap"
+  assert_output --partial "a linker in a \`-B\` directory changed"
+
+  # With the first linker back, the key is the one the first link had. The
+  # library and the macro were stored under it; the program must not have been.
+  cp "$system_ld" "$linkers/ld"
+  build_with_linkers second
+  run grep -E '"hits"[[:space:]]*:[[:space:]]*2' "$report"
+  assert_success
+  run grep -E '"misses"[[:space:]]*:[[:space:]]*1' "$report"
+  assert_success
+
+  build_with_linkers third
+  run grep -E '"hits"[[:space:]]*:[[:space:]]*3' "$report"
+  assert_success
+}
+
 @test "MBX_CACHE_LINKS=0 keeps native links outside the cache" {
   local target="$BATS_TEST_TMPDIR/refused-target"
   local bypasses="$BATS_TEST_TMPDIR/bypasses.tsv"
