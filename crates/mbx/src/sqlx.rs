@@ -195,7 +195,7 @@ fn offline_data(
         )
     };
     let config = manifest_dir.join("sqlx.toml");
-    let config_text = std::fs::read(&config).ok();
+    let config_text = read_if_present(&config)?;
     let url_variable = config_text
         .as_deref()
         .and_then(|text| toml::from_slice::<toml::Table>(text).ok())
@@ -252,8 +252,11 @@ fn offline_data(
         inputs.extend(saved_queries(&directory.join(".sqlx"))?);
         // Where SQLx kept every answer before 0.7.
         let single = directory.join("sqlx-data.json");
-        if single.is_file() {
-            inputs.push(input(single)?);
+        if let Some(text) = read_if_present(&single)? {
+            inputs.push(ActionInput {
+                digest: CacheDigest::blake3(&text),
+                path: single,
+            });
         }
     }
     inputs.sort_by(|a, b| a.path.cmp(&b.path));
@@ -265,22 +268,47 @@ fn offline_data(
 }
 
 /// The `query-*.json` files in `directory`, sorted by name.
+///
+/// SQLx opens them by name, which can work where listing them does not, so
+/// only a directory that is not there has none.
 fn saved_queries(directory: &Path) -> Result<Vec<ActionInput>, BypassReason> {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return Ok(Vec::new());
-    };
+    let entries = std::fs::read_dir(directory)
+        .and_then(Iterator::collect::<std::io::Result<Vec<_>>>)
+        .map(Some)
+        .or_else(|error| absent(directory, &error))?;
     let mut paths = entries
-        .flatten()
+        .unwrap_or_default()
+        .iter()
         .filter(|entry| {
             entry
                 .file_name()
                 .to_str()
                 .is_some_and(|name| name.starts_with("query-") && name.ends_with(".json"))
         })
-        .map(|entry| entry.path())
+        .map(std::fs::DirEntry::path)
         .collect::<Vec<_>>();
     paths.sort();
     paths.into_iter().map(input).collect()
+}
+
+/// What a file holds, or `None` where there is none.
+fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, BypassReason> {
+    std::fs::read(path)
+        .map(Some)
+        .or_else(|error| absent(path, &error))
+}
+
+/// `None` if `error` says that nothing is at `path`, and otherwise a bypass:
+/// SQLx may read, or report, what mbx could not.
+fn absent<T>(path: &Path, error: &std::io::Error) -> Result<Option<T>, BypassReason> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match error.kind() {
+        NotFound | NotADirectory => Ok(None),
+        _ => Err(BypassReason::InputRead {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        }),
+    }
 }
 
 fn input(path: PathBuf) -> Result<ActionInput, BypassReason> {
@@ -303,13 +331,8 @@ fn is_true(value: &str) -> bool {
 
 fn read_dotenv(directory: &Path) -> Result<Option<Variables>, BypassReason> {
     let path = directory.join(".env");
-    let text = match std::fs::read(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            let message = error.to_string();
-            return Err(BypassReason::InputRead { path, message });
-        }
+    let Some(text) = read_if_present(&path)? else {
+        return Ok(None);
     };
     parse_dotenv(&text)
         .map(Some)
@@ -544,6 +567,25 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_cannot_be_read_is_not_a_missing_one() {
+        let project = project();
+        let root = project.path();
+        // Reading a directory fails for every user, root included.
+        for name in ["app/.env", "app/sqlx.toml", "sqlx-data.json"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+            assert!(
+                matches!(resolve(root, &[]), Err(BypassReason::InputRead { .. })),
+                "{name}"
+            );
+            std::fs::remove_dir(root.join(name)).unwrap();
+        }
+        // A file where the directory of saved queries would be holds none.
+        std::fs::remove_dir(root.join(".sqlx")).unwrap();
+        std::fs::write(root.join(".sqlx"), "").unwrap();
+        assert_eq!(resolve(root, &[]), Ok(Vec::new()));
+    }
+
+    #[test]
     fn every_dotenv_assignment_is_kept() {
         let variables = parse_dotenv(
             b"# comment\nexport A=1\nB = \"two # words\" # note\nC='x'\nD=y # note\nA=2\n",
@@ -569,11 +611,6 @@ mod tests {
             assert!(matches!(reason, BypassReason::InputRead { .. }), "{text}");
             assert!(!reason.to_string().contains("unterminated"));
         }
-        std::fs::remove_file(root.join("app/.env")).unwrap();
-        std::fs::create_dir(root.join("app/.env")).unwrap();
-        assert!(resolve(root, &[]).is_err());
-        std::fs::remove_dir(root.join("app/.env")).unwrap();
-
         let once = "FLAG=true\nSQLX_OFFLINE=$FLAG\nDATABASE_URL=sqlite:app.db\n";
         std::fs::write(root.join("app/.env"), once).unwrap();
         assert_eq!(resolve(root, &[]), Ok(Vec::new()));
