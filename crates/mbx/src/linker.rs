@@ -225,17 +225,36 @@ pub(crate) fn identity_for(
     Ok(identity)
 }
 
-/// The state of every linker in the `-B` directories, or nothing when one of
-/// them could not be described.
+/// The `-B` directories of one link, watched from before its linker is
+/// identified until after it has run.
 ///
-/// A link can wait a long time between being identified and running. Taken
-/// before the identity and again after the link, two equal answers say that
-/// the linkers in the key are the ones the driver had to choose from. File
-/// state rather than content, so a linker replaced and put back is noticed.
-pub(crate) fn driver_prefix_state(prefixes: &[&Path]) -> Option<String> {
-    read_prefixes(prefixes)
-        .ok()
-        .map(|prefixes| prefix_listing(&prefixes))
+/// A link can wait a long time between the two. If nothing here changed, the
+/// linkers in the key are the ones the driver had to choose from.
+pub(crate) struct PrefixWatch<'a> {
+    prefixes: Vec<&'a Path>,
+    before: Option<String>,
+}
+
+impl<'a> PrefixWatch<'a> {
+    pub(crate) fn start(prefixes: Vec<&'a Path>) -> Self {
+        let before = Self::state(&prefixes);
+        Self { prefixes, before }
+    }
+
+    /// Refuse a link whose linkers changed, or could not be described at
+    /// either end: two failures say nothing about what ran between them.
+    pub(crate) fn require_unchanged(&self) -> Result<()> {
+        if self.before.is_none() || Self::state(&self.prefixes) != self.before {
+            bail!("a linker in a `-B` directory changed while this link was compiling");
+        }
+        Ok(())
+    }
+
+    fn state(prefixes: &[&Path]) -> Option<String> {
+        read_prefixes(prefixes)
+            .ok()
+            .map(|prefixes| prefix_listing(&prefixes))
+    }
 }
 
 fn read_prefixes(prefixes: &[&Path]) -> Result<Vec<DriverPrefix>> {
@@ -275,6 +294,10 @@ const LINKER_NAMES: &[&str] = &[
 #[derive(Debug)]
 struct DriverPrefix {
     directory: PathBuf,
+    /// The directory itself, and the link to it when it is one. A linker, or a
+    /// symlink to one, that is replaced and put back leaves its own state as
+    /// it was, but not the state of what holds it.
+    state: String,
     /// Each linker by name, as it was when the directory was read.
     linkers: BTreeMap<&'static str, PinnedFile>,
 }
@@ -283,6 +306,7 @@ impl DriverPrefix {
     fn read(directory: &Path) -> Result<Self> {
         // A value that is not a directory is a text prefix to the driver:
         // `-B/opt/x86-` finds `/opt/x86-ld`. Listing it fails, which refuses it.
+        let state = directory_state(directory)?;
         let entries = std::fs::read_dir(directory).wrap_err_with(|| {
             format!(
                 "failed to list the `-B` directory `{}`",
@@ -313,6 +337,7 @@ impl DriverPrefix {
         }
         Ok(Self {
             directory: directory.to_path_buf(),
+            state,
             linkers,
         })
     }
@@ -330,7 +355,7 @@ impl DriverPrefix {
             .map(|(name, pin)| format!("{name}={:?}", pin.state))
             .collect::<Vec<_>>()
             .join(",");
-        format!("{}:{linkers}", self.directory.display())
+        format!("{} {}:{linkers}", self.directory.display(), self.state)
     }
 
     /// Content of each linker in the directory, pinned to the state the
@@ -341,6 +366,14 @@ impl DriverPrefix {
             pins.extend(Pins(Some(vec![pin.clone()])));
             let digest = CacheDigest::blake3_file(&pin.path)
                 .wrap_err_with(|| format!("failed to hash the linker {}", pin.path.display()))?;
+            // The agent remembers this content under the state above, so the
+            // two have to describe the same file.
+            if !pin.holds() {
+                bail!(
+                    "the linker {} changed while it was read",
+                    pin.path.display()
+                );
+            }
             contents.push(format!("{name}={digest:?}"));
         }
         Ok(format!(
@@ -349,6 +382,27 @@ impl DriverPrefix {
             contents.join(", ")
         ))
     }
+}
+
+/// What tells whether `directory`, or the symlink it is reached through, was
+/// touched. Only Linux links have a `-B` directory to describe.
+fn directory_state(directory: &Path) -> Result<String> {
+    let target = PinnedFile::describe(directory).and_then(|pin| pin.state);
+    let link = std::fs::symlink_metadata(directory).wrap_err_with(|| {
+        format!(
+            "failed to describe the `-B` directory `{}`",
+            directory.display()
+        )
+    })?;
+    #[cfg(unix)]
+    let link = {
+        use std::os::unix::fs::MetadataExt as _;
+
+        (link.ino(), link.ctime(), link.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let link = link.modified().ok();
+    Ok(format!("{target:?} {link:?}"))
 }
 
 /// Whether `path` is a compiled program the driver could run as a linker.

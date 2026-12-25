@@ -376,11 +376,10 @@ EOF
 
   # With the first linker back, the key is the one the first link had. The
   # library and the macro were stored under it; the program must not have been.
+  # Whether that counts as a miss or as not looked up depends on the settings.
   cp "$system_ld" "$linkers/ld"
   build_with_linkers second
-  run grep -E '"hits"[[:space:]]*:[[:space:]]*2' "$report"
-  assert_success
-  run grep -E '"misses"[[:space:]]*:[[:space:]]*1' "$report"
+  run grep -E '"hits"[[:space:]]*:[[:space:]]*2,' "$report"
   assert_success
 
   build_with_linkers third

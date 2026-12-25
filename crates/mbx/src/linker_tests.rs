@@ -527,6 +527,66 @@ fn a_driver_prefix_holding_anything_else_is_refused() {
     );
 }
 
+/// Swapping a linker out and back leaves the same files in place, and two
+/// unreadable directories look alike. Neither says which linker ran.
+#[cfg(unix)]
+#[test]
+fn a_watched_prefix_notices_a_linker_that_was_put_back() {
+    let root = tempfile::tempdir().unwrap();
+    let path = |name: &str| root.path().join(name);
+    // Coarse filesystem clocks would give two quick changes one timestamp.
+    let tick = || std::thread::sleep(std::time::Duration::from_millis(20));
+    for name in ["one", "two"] {
+        std::fs::create_dir(path(name)).unwrap();
+        write_program(&path(name).join("ld"), b"\x7fELF");
+    }
+    let link = |target: &str| {
+        tick();
+        std::os::unix::fs::symlink(path(target), path("new")).unwrap();
+        std::fs::rename(path("new"), path("current")).unwrap();
+    };
+    link("one");
+    let current = path("current");
+    let start = || PrefixWatch::start(vec![&current]);
+
+    assert!(start().require_unchanged().is_ok());
+    assert!(PrefixWatch::start(Vec::new()).require_unchanged().is_ok());
+
+    let watch = start();
+    link("two");
+    link("one");
+    assert!(
+        watch.require_unchanged().is_err(),
+        "the directory's symlink"
+    );
+
+    let watch = start();
+    tick();
+    std::fs::rename(path("one/ld"), path("aside")).unwrap();
+    tick();
+    std::fs::rename(path("aside"), path("one/ld")).unwrap();
+    assert!(watch.require_unchanged().is_err(), "a linker in it");
+
+    std::fs::write(path("one/libextra.a"), b"").unwrap();
+    assert!(
+        start().require_unchanged().is_err(),
+        "unreadable throughout"
+    );
+}
+
+/// A linker replaced between being described and being hashed must not be
+/// remembered under the state of the one before it.
+#[cfg(unix)]
+#[test]
+fn a_linker_replaced_before_it_is_hashed_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    write_program(&directory.path().join("ld"), b"\x7fELF one");
+    let prefix = DriverPrefix::read(directory.path()).unwrap();
+    assert!(prefix.contents(&mut Pins::default()).is_ok());
+    write_program(&directory.path().join("ld"), b"\x7fELF other");
+    assert!(prefix.contents(&mut Pins::default()).is_err());
+}
+
 /// The driver takes the first `-B` directory that has the name it wants, and
 /// does not search for an absolute `-fuse-ld`.
 #[cfg(unix)]
