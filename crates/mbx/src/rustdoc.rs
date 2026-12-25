@@ -1100,6 +1100,7 @@ fn validate_archive_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ArchiveRoot {
     Doc,
     Parts,
@@ -1159,6 +1160,7 @@ fn read_archive_entry(input: &mut File) -> Result<ArchiveEntry> {
 fn check_archive(archive: &Path) -> Result<()> {
     let (mut input, count) = open_archive(archive)?;
     let length = input.metadata()?.len();
+    let mut files = BTreeSet::new();
     for _ in 0..count {
         let entry = read_archive_entry(&mut input)?;
         let end = input
@@ -1167,6 +1169,17 @@ fn check_archive(archive: &Path) -> Result<()> {
             .filter(|end| *end <= length)
             .ok_or_else(|| eyre::eyre!("cached rustdoc archive is truncated"))?;
         input.seek(std::io::SeekFrom::Start(end))?;
+        files.insert((entry.root, entry.path));
+    }
+    // `w` and `w/index.html` cannot both be files.
+    for (root, path) in &files {
+        if path
+            .ancestors()
+            .skip(1)
+            .any(|parent| files.contains(&(*root, parent.to_path_buf())))
+        {
+            bail!("cached rustdoc path is below another file");
+        }
     }
     Ok(())
 }
@@ -1671,8 +1684,12 @@ mod tests {
         };
         let good = ("doc/widget/index.html", 1);
         check_archive(archive(&[good, ("parts/lib.json", 1)]).path()).unwrap();
+        // The roots are separate directories.
+        check_archive(archive(&[good, ("parts/widget", 1)]).path()).unwrap();
         for bad in [
             ("doc/../escaped", 1),
+            ("doc/widget", 1),
+            ("doc/widget/index.html/below", 1),
             ("parts/lib.json", 2),
             ("parts/lib.json", u64::MAX),
         ] {
