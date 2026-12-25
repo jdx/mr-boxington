@@ -3421,3 +3421,13 @@ async fn a_remote_this_build_may_not_use_is_not_checked_for_its_client_settings(
     let refusal = refused.err().unwrap().to_string();
     assert!(refusal.contains("apply to an s3:// remote"), "{refusal}");
 }
+
+#[cfg(unix)]
+#[test]
+fn only_the_owner_can_open_a_session_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = create_session_dir().unwrap();
+    let mode = directory.path().metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
