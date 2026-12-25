@@ -89,7 +89,8 @@ fn is_published(manifest_dir: &Path) -> bool {
 /// Libraries built on SQLx mostly call its functions, and keep their cache
 /// hits this way. Only a published package is asked: its sources never change,
 /// while a workspace crate could reach the macros through one of its own.
-/// Anything that cannot be read counts as a use.
+/// Anything that cannot be read counts as a use. A macro reached some other
+/// way, such as by handing `query` to a macro of the package's own, is missed.
 fn uses_query_macros(directory: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return true;
@@ -177,8 +178,8 @@ fn offline_data(
 ) -> Result<QueryData, BypassReason> {
     let dotenv = manifest_dir
         .ancestors()
-        .filter_map(read_dotenv)
-        .collect::<Vec<_>>();
+        .filter_map(|directory| read_dotenv(directory).transpose())
+        .collect::<Result<Vec<_>, _>>()?;
     // A variable that is set wins over every file, even when it is empty.
     let values = |files: &[Variables], name: &str| -> Vec<String> {
         environment(name).map_or_else(
@@ -206,7 +207,8 @@ fn offline_data(
     // or else the nearest above the directory rustc runs in.
     let nearest = std::iter::once(manifest_dir)
         .chain(working_dir.ancestors())
-        .find_map(read_dotenv);
+        .find_map(|directory| read_dotenv(directory).transpose())
+        .transpose()?;
     for files in [&dotenv[..], nearest.as_slice()] {
         let offline = values(files, "SQLX_OFFLINE");
         if !offline.is_empty() && offline.iter().all(|value| is_true(value)) {
@@ -293,19 +295,37 @@ fn is_true(value: &str) -> bool {
     value.eq_ignore_ascii_case("true") || value == "1"
 }
 
-fn read_dotenv(directory: &Path) -> Option<Variables> {
-    let text = std::fs::read(directory.join(".env")).ok()?;
-    Some(parse_dotenv(&text))
+fn read_dotenv(directory: &Path) -> Result<Option<Variables>, BypassReason> {
+    let path = directory.join(".env");
+    let Ok(text) = std::fs::read(&path) else {
+        return Ok(None);
+    };
+    parse_dotenv(&text)
+        .map(Some)
+        .map_err(|message| BypassReason::InputRead { path, message })
 }
 
-/// The variables a `.env` file sets, read by the crate SQLx reads it with.
-/// Lines it rejects are errors in SQLx 0.9 and ignored by earlier releases.
-fn parse_dotenv(text: &[u8]) -> Variables {
+/// The variables a `.env` file sets, read by the crate SQLx reads it with, or
+/// why no single reading of it stands for every SQLx release.
+fn parse_dotenv(text: &[u8]) -> Result<Variables, String> {
     let mut variables = Variables::new();
-    for (name, value) in dotenvy::from_read_iter(text).flatten() {
+    for line in dotenvy::from_read_iter(text) {
+        // SQLx 0.9 reports the line and earlier releases skip it. The error
+        // quotes the line, which can hold a password.
+        let (name, value) = line.map_err(|_| "it has a line that does not parse".to_owned())?;
         variables.entry(name).or_default().push(value);
     }
-    variables
+    // A reference to a variable set twice expands to its first value in SQLx
+    // 0.6 and to its last in later releases.
+    let twice = variables
+        .iter()
+        .find(|(_, values)| values.iter().any(|value| *value != values[0]));
+    match twice {
+        Some((name, _)) if text.contains(&b'$') => Err(format!(
+            "{name} is set twice in a file that refers to variables"
+        )),
+        _ => Ok(variables),
+    }
 }
 
 #[cfg(test)]
@@ -497,14 +517,32 @@ mod tests {
     #[test]
     fn every_dotenv_assignment_is_kept() {
         let variables = parse_dotenv(
-            b"# comment\nexport A=1\nB = \"two # words\" # note\nC='x'\nD=y # note\nA=2\nbroken\n",
-        );
+            b"# comment\nexport A=1\nB = \"two # words\" # note\nC='x'\nD=y # note\nA=2\n",
+        )
+        .unwrap();
         let value = |name: &str| variables.get(name).map(|values| values.join(","));
         assert_eq!(value("A").as_deref(), Some("1,2"));
         assert_eq!(value("B").as_deref(), Some("two # words"));
         assert_eq!(value("C").as_deref(), Some("x"));
         assert_eq!(value("D").as_deref(), Some("y"));
-        assert_eq!(value("broken"), None);
+    }
+
+    #[test]
+    fn a_dotenv_file_releases_read_differently_refuses_the_cache() {
+        let project = project();
+        let root = project.path();
+        for text in [
+            "DATABASE_URL=\"unterminated\n",
+            "FLAG=false\nFLAG=true\nSQLX_OFFLINE=$FLAG\nDATABASE_URL=sqlite:app.db\n",
+        ] {
+            std::fs::write(root.join("app/.env"), text).unwrap();
+            let reason = resolve(root, &[]).unwrap_err();
+            assert!(matches!(reason, BypassReason::InputRead { .. }), "{text}");
+            assert!(!reason.to_string().contains("unterminated"));
+        }
+        let once = "FLAG=true\nSQLX_OFFLINE=$FLAG\nDATABASE_URL=sqlite:app.db\n";
+        std::fs::write(root.join("app/.env"), once).unwrap();
+        assert_eq!(resolve(root, &[]), Ok(Vec::new()));
     }
 
     #[test]

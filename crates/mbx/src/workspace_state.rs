@@ -478,7 +478,7 @@ struct Recorded {
     /// The fingerprint directories of crates that depend on `sqlx`. Their
     /// macros may have asked a database that has changed since, so they are
     /// left out: Cargo then compiles those crates again, through the cache.
-    /// So are those with a fingerprint that does not say what it depends on.
+    /// So are those whose fingerprint cannot be parsed.
     left_out: BTreeSet<PathBuf>,
 }
 
@@ -504,9 +504,10 @@ fn scan_fingerprints(target_dir: &Path) -> Result<Recorded> {
             let readable = serde_json::from_str(&text)
                 .map(|json| collect_strings(json, &mut strings))
                 .is_ok();
-            recorded.native |= strings
-                .iter()
-                .any(|value| crate::host_cpu::selects_native(value));
+            recorded.native |= !readable
+                || strings
+                    .iter()
+                    .any(|value| crate::host_cpu::selects_native(value));
             // A dependency is recorded by the name the crate knows it under.
             if (!readable || strings.iter().any(|name| name == "sqlx"))
                 && let Some(unit) = path.parent()
@@ -686,5 +687,11 @@ mod tests {
         let broken = unit("broken", r#"{"rustflags":["-Ctarget-cpu="#);
         let recorded = scan_fingerprints(target.path()).unwrap();
         assert_eq!(recorded.left_out, BTreeSet::from([user, broken]));
+
+        let target = tempfile::tempdir().unwrap();
+        let unit = target.path().join("debug/.fingerprint/broken");
+        std::fs::create_dir_all(&unit).unwrap();
+        std::fs::write(unit.join("lib.json"), "{").unwrap();
+        assert!(scan_fingerprints(target.path()).unwrap().native);
     }
 }

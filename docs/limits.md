@@ -177,10 +177,10 @@ file wins, so set `SQLX_OFFLINE` in the environment, as above. A crate that
 renames its `sqlx` dependency and names it back with `extern crate db as sqlx`
 is not recognized, and can restore a result for an older schema.
 
-A registry or git dependency that uses `sqlx` without its query macros is
-cached either way. Adding a file for `sqlx::migrate!` does not change the key
-unless a build script declares `cargo:rerun-if-changed=migrations`, which SQLx
-recommends for plain Cargo too.
+A registry or git dependency that uses `sqlx` is cached either way unless its
+sources call a query macro by name or import one under another name. Adding a
+file for `sqlx::migrate!` does not change the key unless a build script declares
+`cargo:rerun-if-changed=migrations`, which SQLx recommends for plain Cargo too.
 
 An [exported cache](/github-action#closure-bundles-for-action-transports) leaves
 out Cargo's scheduler state for crates that depend on `sqlx`. The next build
