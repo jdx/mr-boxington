@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import re
 import tempfile
@@ -129,19 +131,65 @@ class WorkflowPinTest(unittest.TestCase):
             ["expected one pinned version of mr-boxington-action, found 1.10.1, 1.10.2"],
         )
 
-    def test_still_reports_a_run_whose_pin_names_no_version(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            workflow = Path(directory) / "job.yml"
-            workflow.write_text(self.PINS.replace(" # v2.9.3", ""))
-            with mock.patch.object(ci_caches, "JOB_WORKFLOW", workflow):
-                results = ci_caches.summarize("hk", run(), {}, trials=3)
+    def test_ignores_a_commented_out_pin(self) -> None:
+        old = f"        # uses: Swatinem/rust-cache@{'b' * 40} # v2.9.2\n"
 
-        self.assertFalse(results["passed"])
-        self.assertIsNone(results["versions"]["rust-cache"])
-        self.assertIn(
-            "expected one pinned version of rust-cache, found none",
-            ci_caches.markdown(results),
+        self.assertEqual(
+            ci_caches.action_versions(old + self.PINS),
+            ci_caches.action_versions(self.PINS),
         )
+        # Nor does it stand in for the version the active pin leaves out.
+        versions, failures = ci_caches.action_versions(
+            old + self.PINS.replace(" # v2.9.3", "")
+        )
+        self.assertIsNone(versions["rust-cache"])
+        self.assertEqual(len(failures), 1)
+
+    def test_fails_an_action_when_one_of_its_pins_names_no_version(self) -> None:
+        versions, failures = ci_caches.action_versions(
+            self.PINS + f"      - uses: Swatinem/rust-cache@{'b' * 40}\n"
+        )
+
+        self.assertIsNone(versions["rust-cache"])
+        self.assertEqual(
+            failures,
+            [
+                "expected one pinned version of rust-cache, "
+                "found a pin without a version, 2.9.3"
+            ],
+        )
+
+    def test_still_writes_the_results_of_a_run_whose_pin_names_no_version(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workflow = root / "job.yml"
+            workflow.write_text(self.PINS.replace(" # v2.9.3", ""), encoding="utf-8")
+            (root / "records").mkdir()
+            for number, document in enumerate(run()):
+                (root / "records" / f"{number}.json").write_text(
+                    json.dumps(document), encoding="utf-8"
+                )
+            command = ["ci_caches.py", "collect", "--subject", "hk", "--trials", "3"]
+            command += ["--records", str(root / "records")]
+            command += ["--output", str(root / "results.json")]
+            command += ["--summary", str(root / "summary.md")]
+            with (
+                mock.patch.object(ci_caches, "JOB_WORKFLOW", workflow),
+                mock.patch("sys.argv", command),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                status = ci_caches.main()
+            results = json.loads((root / "results.json").read_text(encoding="utf-8"))
+            summary = (root / "summary.md").read_text(encoding="utf-8")
+
+        failure = (
+            "expected one pinned version of rust-cache, found a pin without a version"
+        )
+        self.assertEqual(status, 1)
+        self.assertFalse(results["passed"])
+        self.assertEqual(results["failures"], [failure])
+        self.assertIsNone(results["versions"]["rust-cache"])
+        self.assertIn(failure, summary)
 
     def test_publishes_the_versions_the_workflow_pins(self) -> None:
         workflow = (WORKFLOWS / "bench-ci-caches-job.yml").read_text()
