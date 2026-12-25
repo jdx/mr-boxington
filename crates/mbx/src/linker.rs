@@ -107,7 +107,7 @@ fn file_probes() -> FileProbes {
 ///
 /// Memoized through the agent for the life of the build, since the answer is
 /// the same for every link in it and the probes are several processes.
-/// Describe the default linker, a Clang driver selecting a named Unix linker,
+/// Describe the default linker, a GCC or Clang driver named by a Unix override,
 /// or a recognized Windows linker override.
 ///
 /// `fuse_ld` is a `-fuse-ld=<name>` selection the adapter modeled for a
@@ -157,7 +157,7 @@ pub(crate) fn identity_for(
                 "link" | "link.exe" | "lld-link" | "lld-link.exe" | "rust-lld" | "rust-lld.exe"
             )
         } else {
-            matches!(name.as_str(), "clang" | "clang++")
+            unix_driver(linker).is_some()
         };
         if !recognized {
             bail!("the selected linker is not one mbx can identify");
@@ -253,6 +253,26 @@ pub(crate) fn identity_for(
         identity.linker_version = format!("{}; link {}", identity.linker_version, content.hash);
     }
     Ok((identity, state))
+}
+
+/// A driver that a Unix `-C linker` override can name, and still be described.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnixDriver {
+    /// The name rustc uses by itself. Spelling it out changes nothing: where
+    /// rustc selects the LLD it bundles, it still does.
+    Default,
+    /// A compiler rustc knows by name, for which it leaves the linker to the
+    /// driver on every host.
+    Compiler,
+}
+
+/// The driver `linker` names, told from its file name as rustc tells it.
+pub(crate) fn unix_driver(linker: &Path) -> Option<UnixDriver> {
+    match linker.file_name()?.to_str()? {
+        "cc" => Some(UnixDriver::Default),
+        "gcc" | "clang" | "clang++" => Some(UnixDriver::Compiler),
+        _ => None,
+    }
 }
 
 /// The `-B` directories of one link, watched from before its linker is

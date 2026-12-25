@@ -385,6 +385,45 @@ link_hits() {
   fi
 }
 
+@test "a Linux link through a driver named by -C linker follows the linker rustc has it run" {
+  [[ "$(uname -s)" == Linux ]] || skip "macOS and Windows name their linker otherwise"
+  local name driver expected linkers="$BATS_TEST_TMPDIR/named-linkers"
+  mkdir -p "$linkers"
+  cp -L "$(command -v "$(cc -print-prog-name=ld)")" "$linkers/ld"
+  [[ "$(COMPILER_PATH="$linkers" cc -print-prog-name=ld)" == "$linkers/ld" ]] ||
+    skip "this cc does not search COMPILER_PATH"
+  printf 'fn main() {}\n' >"$BATS_TEST_TMPDIR/main.rs"
+  without_carried_state
+  cd "$PROJECT"
+
+  for name in cc gcc; do
+    driver="$(command -v "$name")" || continue
+    export RUSTFLAGS="-C linker=$name"
+    run link_hits
+    assert_output 0
+    run link_hits
+    assert_output 1
+    # Another ld matters only where rustc does not select its own LLD, which
+    # for the same host depends on the driver's name.
+    expected=0
+    if rustc -C linker="$name" --print link-args -o "$BATS_TEST_TMPDIR/main" \
+      "$BATS_TEST_TMPDIR/main.rs" | grep -q -- -fuse-ld=lld; then
+      expected=1
+    fi
+    export COMPILER_PATH="$linkers"
+    run link_hits
+    assert_output "$expected"
+    run link_hits
+    assert_output 1
+    unset COMPILER_PATH
+    # A path to the same driver is described too.
+    export RUSTFLAGS="-C linker=$driver"
+    run link_hits
+    run link_hits
+    assert_output 1
+  done
+}
+
 @test "a Linux link through Clang misses when its configuration selects another linker" {
   [[ "$(uname -s)" == Linux ]] || skip "macOS and Windows name their linker otherwise"
   command -v clang >/dev/null || skip "clang is not installed"

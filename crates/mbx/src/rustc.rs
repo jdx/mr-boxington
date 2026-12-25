@@ -4772,9 +4772,12 @@ fn driver_link_mode(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Optio
         return Ok(Some(mode.into_iter().map(str::to_owned).collect()));
     }
     let host = host_link(rustc)?;
-    // rustc reads a flavor without LLD from the name of the only overrides
-    // that get an identity, `clang` and `clang++`.
-    if host.bundled_lld && invocation.linker_override().is_none() {
+    // rustc reads a flavor without LLD from the name `gcc` or `clang`, and
+    // none from `cc`. No other override gets an identity.
+    let default_driver = invocation.linker_override().is_none_or(|linker| {
+        crate::linker::unix_driver(linker) == Some(crate::linker::UnixDriver::Default)
+    });
+    if host.bundled_lld && default_driver {
         return Ok(None);
     }
     if invocation.uses_linker_plugin_lto() {

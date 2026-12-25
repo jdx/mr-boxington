@@ -1294,6 +1294,23 @@ fn switching_the_drivers_linker_changes_the_identity() {
     assert_eq!(by_name(&first), by_name(&second));
 }
 
+/// rustc decides from the name alone whether to select its bundled LLD, so a
+/// name in the wrong group would describe a linker that does not run.
+#[cfg(unix)]
+#[test]
+fn a_named_driver_is_grouped_as_rustc_groups_it() {
+    let driver = |name: &str| unix_driver(Path::new(name));
+    for name in ["cc", "/usr/bin/cc"] {
+        assert_eq!(driver(name), Some(UnixDriver::Default), "{name}");
+    }
+    for name in ["gcc", "/usr/bin/gcc", "clang", "clang++"] {
+        assert_eq!(driver(name), Some(UnixDriver::Compiler), "{name}");
+    }
+    for name in ["ld", "GCC", "gcc-15", "aarch64-linux-gnu-gcc", "cc.sh", ""] {
+        assert_eq!(driver(name), None, "{name}");
+    }
+}
+
 #[test]
 fn the_platform_gate_does_not_depend_on_who_set_the_variable() {
     assert_eq!(
