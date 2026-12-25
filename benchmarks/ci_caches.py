@@ -38,14 +38,16 @@ CASES = ("no-change", "commit")
 # The case name of the job that saves a row's cache.
 SEED = "seed"
 
-# The releases of the actions the workflow pins by commit. A test holds these
-# to the comments beside the pins, so the published versions cannot drift from
-# what ran.
-ACTION_VERSIONS = {
-    "rust-cache": "2.9.3",
-    "kache-action": "v1",
-    "mr-boxington-action": "1.10.0",
-}
+# The workflow that runs every row, which pins each cache action by commit.
+JOB_WORKFLOW = (
+    Path(__file__).resolve().parent.parent
+    / ".github"
+    / "workflows"
+    / "bench-ci-caches-job.yml"
+)
+
+# The cache actions whose versions are published with the results.
+ACTIONS = ("mr-boxington-action", "rust-cache", "kache-action")
 
 # One compiler for every job of a run. Runner images roll out over days and
 # ship different toolchains, and every cache here is keyed on the compiler.
@@ -129,6 +131,27 @@ def load(directory: Path) -> tuple[list[dict], dict[str, int]]:
         elif document.get("kind") == "job":
             records.append(document)
     return records, caches
+
+
+def action_versions(workflow: str) -> dict[str, str]:
+    """The release of each cache action, from the comment beside its pin.
+
+    Read from the workflow so that bumping a pin needs no edit here. A full
+    release loses its `v`; a moving tag such as `v1` is kept as written.
+    """
+    found: dict[str, set[str]] = {action: set() for action in ACTIONS}
+    for action, version in re.findall(
+        r"uses: \S+/([\w-]+)@[0-9a-f]{40} # (\S+)", workflow
+    ):
+        if action in found:
+            found[action].add(re.sub(r"^v(?=\d+\.)", "", version))
+    for action, versions in found.items():
+        if len(versions) != 1:
+            raise ValueError(
+                f"expected one pinned version of {action}, "
+                f"found {sorted(versions) or 'none'}"
+            )
+    return {action: versions.pop() for action, versions in found.items()}
 
 
 def total_ns(record: dict) -> int:
@@ -382,6 +405,7 @@ def summarize(
             + f". They ran on {_plural(len(models), 'CPU model')}."
         )
 
+    actions = action_versions(JOB_WORKFLOW.read_text())
     return {
         "schema": 2,
         "subject": subject,
@@ -394,10 +418,10 @@ def summarize(
         "commit": commit,
         "versions": {
             "mbx": version("mbx", "tool"),
-            "mr-boxington-action": ACTION_VERSIONS["mr-boxington-action"],
-            "rust-cache": ACTION_VERSIONS["rust-cache"],
+            "mr-boxington-action": actions["mr-boxington-action"],
+            "rust-cache": actions["rust-cache"],
             "kache": version("kache", "tool"),
-            "kache-action": ACTION_VERSIONS["kache-action"],
+            "kache-action": actions["kache-action"],
             "cargo": _first(sorted({r["versions"]["cargo"] for r in records})),
             "rustc": _first(sorted(rustc)),
         },

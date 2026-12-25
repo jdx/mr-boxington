@@ -94,14 +94,41 @@ class PlanTest(unittest.TestCase):
 
 
 class WorkflowPinTest(unittest.TestCase):
-    def test_published_action_versions_are_the_ones_the_workflow_pins(self) -> None:
-        workflow = (WORKFLOWS / "bench-ci-caches-job.yml").read_text()
-        pins = dict(
-            re.findall(r"uses: \S+/([\w-]+)@[0-9a-f]{40} # v?(\S+)", workflow)
+    PINS = "".join(
+        f"        uses: {action}@{'a' * 40} # {version}\n"
+        for action, version in (
+            ("actions/checkout", "v7.0.1"),
+            ("Swatinem/rust-cache", "v2.9.3"),
+            ("kunobi-ninja/kache-action", "v1"),
+            ("jdx/mr-boxington-action", "v1.10.1"),
+        )
+    )
+
+    def test_reads_each_action_version_from_its_pin(self) -> None:
+        self.assertEqual(
+            ci_caches.action_versions(self.PINS),
+            {
+                "mr-boxington-action": "1.10.1",
+                "rust-cache": "2.9.3",
+                "kache-action": "v1",
+            },
         )
 
-        for action, version in ci_caches.ACTION_VERSIONS.items():
-            self.assertEqual(pins[action].removeprefix("v"), version.removeprefix("v"))
+    def test_refuses_an_action_pinned_at_no_version_or_two(self) -> None:
+        unpinned = self.PINS.replace(" # v2.9.3", "")
+        with self.assertRaisesRegex(ValueError, "rust-cache, found none"):
+            ci_caches.action_versions(unpinned)
+
+        twice = self.PINS + self.PINS.replace("v1.10.1", "v1.10.2")
+        with self.assertRaisesRegex(ValueError, "mr-boxington-action"):
+            ci_caches.action_versions(twice)
+
+    def test_publishes_the_versions_the_workflow_pins(self) -> None:
+        workflow = (WORKFLOWS / "bench-ci-caches-job.yml").read_text()
+        versions = ci_caches.summarize("hk", run(), {}, trials=3)["versions"]
+
+        for action, version in ci_caches.action_versions(workflow).items():
+            self.assertEqual(versions[action], version)
 
     def test_the_workflow_offers_every_subject(self) -> None:
         workflow = (WORKFLOWS / "bench-ci-caches.yml").read_text()
