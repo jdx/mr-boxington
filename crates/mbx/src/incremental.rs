@@ -413,17 +413,33 @@ fn collect_with_unlink(
     )
 }
 
-/// What a collection by the size settings alone would hold, followed beside one
+/// Where the size settings alone would stop, followed beside a collection that
 /// a short disk makes go further.
+///
+/// Both remove the same things in the same order, except what the size settings
+/// spare. So what they would hold is what the collection does, and the files of
+/// the spared that it removed.
 struct SizeOnly {
-    inodes: Inodes,
     limit: u64,
+    spared: HashSet<FileKey>,
+    done: bool,
 }
 
 impl SizeOnly {
-    /// Whether it would remove the next thing this collection does.
-    fn takes(&self, expired: bool) -> bool {
-        expired || self.inodes.bytes > self.limit
+    fn spare(&mut self, files: &[FileKey]) {
+        if !self.done {
+            self.spared.extend(files.iter().cloned());
+        }
+    }
+
+    /// Whether they would remove the next thing the collection does, which
+    /// has left `inodes`. Once something fits, they are done.
+    fn takes(&mut self, inodes: &Inodes) -> bool {
+        self.done = self.done || {
+            let spared: u64 = self.spared.iter().map(|key| inodes.freed(key)).sum();
+            inodes.bytes.saturating_add(spared) <= self.limit
+        };
+        !self.done
     }
 }
 
@@ -483,8 +499,9 @@ fn collect_with_retire_and_unlink(
         Disk::Short {
             size_limit: Some(limit),
         } if !dry_run => Some(SizeOnly {
-            inodes: inodes.clone(),
             limit,
+            spared: HashSet::new(),
+            done: false,
         }),
         _ => None,
     };
@@ -533,9 +550,6 @@ fn collect_with_retire_and_unlink(
                 continue;
             }
             let mut evicted = false;
-            // Whether the size settings alone would have come this far: they
-            // stop at the first session that fits.
-            let mut by_size = !spared;
             let before = markers(&unit.directory);
             for session in &unit.sessions {
                 if satisfied(unit, inodes.bytes) {
@@ -554,11 +568,13 @@ fn collect_with_retire_and_unlink(
                 // inside `evict_session`. A file another owner holds, or that
                 // a compile linked after the snapshot, is still on
                 // disk however many measured owners it has left.
-                let takes = by_size
-                    && size_only
-                        .as_ref()
-                        .is_some_and(|sweep| sweep.takes(expired(unit)));
-                let why = emptied(unit, takes);
+                let by_size = size_only.as_mut().is_some_and(|sweep| {
+                    if spared {
+                        sweep.spare(&session.files);
+                    }
+                    !spared && sweep.takes(&inodes)
+                });
+                let why = emptied(unit, by_size);
                 let mark = || {
                     if !holds_finished_session(&unit.directory) {
                         mark_emptied_since(&unit.directory, why, &before);
@@ -572,21 +588,11 @@ fn collect_with_retire_and_unlink(
                 // The removal touched the crate's directory after the marker.
                 mark();
                 evicted = true;
-                by_size = takes;
                 // Renamed out of rustc's reach but only partly removed, the
                 // unit was still trimmed. rustc's own cleanup of unfinished
                 // sessions, or the unit's removal, takes the rest.
                 if whole {
                     outcome.removed_sessions += 1;
-                }
-                if takes && let Some(sweep) = &mut size_only {
-                    if whole {
-                        sweep.inodes.release(&session.files);
-                    } else {
-                        sweep
-                            .inodes
-                            .release(&taken_from(&session.unfinished(), &session.files));
-                    }
                 }
             }
             if evicted {
@@ -606,9 +612,7 @@ fn collect_with_retire_and_unlink(
         // inside it is open, and these lock files are inside. The registrar is
         // still held, so no mbx compile can start in the unit meanwhile.
         drop(locks);
-        let by_size = size_only
-            .as_ref()
-            .is_some_and(|sweep| sweep.takes(expired(unit)));
+        let by_size = size_only.as_mut().is_some_and(|sweep| sweep.takes(&inodes));
         // Detach the unit and its stamps before another lease can recreate
         // either name. The recursive walk runs without the registrar.
         let mut retired_records = Vec::new();
@@ -641,7 +645,8 @@ fn collect_with_retire_and_unlink(
             // to lose keeps its reason, which its directory may be the only
             // sign of. A staging directory has no markers of its own.
             if !is_leftover_staging(&unit.directory) {
-                if !unit.sessions.is_empty() {
+                // Not the scan's sessions: a build may have finished one since.
+                if holds_finished_session(&unit.directory) {
                     mark_emptied(&unit.directory, emptied(unit, by_size));
                 } else if empty_reason(&unit.directory) == NO_SESSION {
                     mark_emptied(&unit.directory, Emptied::Unfinished);
@@ -669,11 +674,6 @@ fn collect_with_retire_and_unlink(
             if dry_run {
                 inodes.release(&unit.files);
             }
-            // Whatever the unit held: a failed compile's leftovers and a
-            // staging directory take room in the budget too.
-            if by_size && let Some(sweep) = &mut size_only {
-                sweep.inodes.release(&unit.files);
-            }
             let records_removed = if dry_run {
                 true
             } else {
@@ -688,21 +688,12 @@ fn collect_with_retire_and_unlink(
                 if dry_run {
                     inodes.release(&unit.record_files);
                 }
-                if by_size && let Some(sweep) = &mut size_only {
-                    sweep.inodes.release(&unit.record_files);
-                }
             } else {
                 kept_records.insert(index);
             }
             remaining[index] -= 1;
             removed.insert(unit.directory.clone());
             outcome.removed_units += 1;
-        } else if by_size
-            && let Some(sweep) = &mut size_only
-            && let Some(tree) = &retired_unit
-        {
-            // Only partly removed: what is left still takes room.
-            sweep.inodes.release(&taken_from(tree.path(), &unit.files));
         }
     }
     // A stamp whose unit is gone is left over from an interrupted removal, or
@@ -2007,7 +1998,7 @@ fn file_identity(path: &Path, _metadata: &std::fs::Metadata) -> (FileKey, Option
     (FileKey::Path(path.to_path_buf()), None)
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Inodes {
     files: HashMap<FileKey, (u64, usize)>,
     bytes: u64,
@@ -2058,6 +2049,14 @@ impl Inodes {
         }
     }
 
+    /// The bytes of a measured file that is gone from the disk, else none.
+    fn freed(&self, key: &FileKey) -> u64 {
+        match self.files.get(key) {
+            Some((bytes, 0)) => *bytes,
+            _ => 0,
+        }
+    }
+
     /// A file's last link was removed: whatever owners remain, the data is
     /// gone. A file this sweep never measured frees nothing it counted.
     fn forget(&mut self, key: &FileKey) {
@@ -2068,21 +2067,6 @@ impl Inodes {
             self.bytes = self.bytes.saturating_sub(*bytes);
         }
     }
-}
-
-/// Those of an owner's `files` that a removal which stopped halfway took from
-/// it, where `left` is what remains of the owner. Another owner may still link
-/// them.
-fn taken_from(left: &Path, files: &[FileKey]) -> Vec<FileKey> {
-    let left: HashSet<_> = Inodes::default()
-        .measure(left, &HashSet::new())
-        .into_iter()
-        .collect();
-    files
-        .iter()
-        .filter(|key| !left.contains(key))
-        .cloned()
-        .collect()
 }
 
 /// The size of learned state, each distinct file once however many links it
@@ -4096,6 +4080,74 @@ mod tests {
             ),
             ["collected-disk", "collected-size"]
         );
+    }
+
+    /// rustc hard-links its output into the session, so removing a session can
+    /// free less than it holds. The size settings then go on to the next unit.
+    #[test]
+    fn a_file_linked_outside_the_cache_makes_no_room_in_the_budget() {
+        for live in [false, true] {
+            let cache = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let state = touch(cache.path(), workspace.path()).unwrap();
+            let bookkeeping = stats(cache.path()).unwrap().bytes;
+            let older = unit_with_sessions(&state.directory, "older", &[("s-1-a-only", 1)]);
+            std::fs::hard_link(
+                older.join("widget-0abc/s-1-a-only/dep-graph.bin"),
+                workspace.path().join("libwidget.rmeta"),
+            )
+            .unwrap();
+            let unit = unit_with_sessions(&state.directory, "unit", &[("s-1-a-only", 2)]);
+            let lease = live.then_some(state.lease);
+            super::collect(
+                cache.path(),
+                Some(0),
+                None,
+                false,
+                Disk::Short {
+                    size_limit: Some(bookkeeping + 32),
+                },
+                Some(1000),
+            )
+            .unwrap();
+            drop(lease);
+            assert_eq!(empty_reason(&unit), "collected-size", "live: {live}");
+        }
+    }
+
+    /// A build can finish a unit's first session between the scan and the
+    /// removal.
+    #[test]
+    fn a_session_finished_after_the_scan_is_named_as_collected() {
+        let cache = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let state = touch(cache.path(), workspace.path()).unwrap();
+        let unit = state.directory.join("blake3/unit");
+        std::fs::create_dir_all(unit.join("widget-0abc")).unwrap();
+        std::fs::write(use_stamp_path(&unit), b"").unwrap();
+        assert_eq!(empty_reason(&unit), "no-finished-session");
+        drop(state.lease);
+        collect_with_retire_and_unlink(
+            cache.path(),
+            Some(0),
+            None,
+            false,
+            Disk::Ample,
+            None,
+            CollectHooks {
+                // The unit's stamp goes first, once the scan is over.
+                retire: |path: &Path| {
+                    if path == use_stamp_path(&unit) {
+                        std::fs::create_dir(unit.join("widget-0abc/s-1-a-only")).unwrap();
+                    }
+                    RetiredTree::retire(path)
+                },
+                unlink: unlink_retired_checkout_record,
+            },
+        )
+        .unwrap();
+        assert!(!unit.exists());
+        assert_eq!(empty_reason(&unit), "collected-size");
     }
 
     #[test]
