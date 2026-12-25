@@ -413,6 +413,35 @@ link_hits() {
   assert_output 1
 }
 
+@test "a Linux link is not stored when its linker is replaced and put back meanwhile" {
+  [[ "$(uname -s)" == Linux ]] || skip "macOS and Windows name their linker otherwise"
+  command -v clang >/dev/null || skip "clang is not installed"
+  local config="$BATS_TEST_TMPDIR/clang" linker="$BATS_TEST_TMPDIR/other-ld"
+  mkdir -p "$config"
+  cp -L "$(command -v clang)" "$config/clang"
+  cp -L "$(command -v "$(cc -print-prog-name=ld)")" "$linker"
+  echo "--ld-path=$linker" >"$config/clang.cfg"
+  [[ "$("$config/clang" -### -lc 2>&1)" == *"\"$linker\""* ]] ||
+    skip "this Clang does not run from a copy or read its configuration file"
+  without_carried_state
+  export RUSTFLAGS="-C linker=$config/clang"
+  # Runs once mbx has described the linker, and leaves the same content.
+  export RUSTC="$BATS_TEST_TMPDIR/swapping-rustc" SWAP="$BATS_TEST_TMPDIR/swap"
+  printf '#!/bin/sh\ncase "$*" in *--test*) [ ! -e "$SWAP" ] || { cp -p "%s" "%s.new" && mv "%s.new" "%s"; } ;; esac\nexec "%s" "$@"\n' \
+    "$linker" "$linker" "$linker" "$linker" "$(rustc --print sysroot)/bin/rustc" >"$RUSTC"
+  chmod +x "$RUSTC"
+  cd "$PROJECT"
+
+  touch "$SWAP"
+  run link_hits
+  assert_output 0
+  rm "$SWAP"
+  run link_hits
+  assert_output 0
+  run link_hits
+  assert_output 1
+}
+
 @test "a Linux link bypasses when rustc does not say how it links" {
   [[ "$(uname -s)" == Linux ]] || skip "only Linux links depend on the answer"
   local bypasses="$BATS_TEST_TMPDIR/silent-bypasses.tsv"

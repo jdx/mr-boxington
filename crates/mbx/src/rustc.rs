@@ -447,13 +447,14 @@ fn compile_cached(
     // linker cannot be described bypasses here, where the reason is recorded,
     // rather than deep inside key construction where it becomes a warning
     // nobody counts.
+    let (linker, driver_link_state) = linker_for(&invocation, rustc)?;
     let mut compilation = Compilation {
         rustc,
         arguments: &arguments,
         invocation: &invocation,
         working_dir: &working_dir,
         portable: &portable,
-        linker: linker_for(&invocation, rustc)?,
+        linker,
         incremental_state: None,
         invocation_digest: std::cell::OnceCell::new(),
         missed: Default::default(),
@@ -1472,7 +1473,7 @@ fn compile_cached(
         // action.
         if output.status.success() && compiles_a_proc_macro(&arguments, invocation.crate_name()) {
             match prefix_linkers.require_unchanged().and_then(|()| {
-                verify_driver_link(&compilation)?;
+                verify_driver_link(&compilation, driver_link_state.as_deref())?;
                 compiled_action(
                     &compilation,
                     &outputs.dep_info,
@@ -1607,7 +1608,7 @@ fn compile_cached(
                         if old_dwarf {
                             bail!("pre-existing split DWARF objects in unit output directory");
                         }
-                        verify_driver_link(&compilation)?;
+                        verify_driver_link(&compilation, driver_link_state.as_deref())?;
                         let (action, packed) =
                             publish_result(&candidates, &outputs, &output, mappings, state, kind)?;
                         packed_state = packed;
@@ -2194,6 +2195,10 @@ fn compile_execution_only_build_script(
     portable: &Portable,
 ) -> Result<ExitCode> {
     let prefix_linkers = crate::linker::PrefixWatch::start(invocation.driver_prefixes());
+    // Asked before the link where the driver selects the linker, so that the
+    // answer can be compared with one from after it.
+    let driver_link = (!matches!(driver_link_mode(invocation, rustc), Ok(None)))
+        .then(|| linker_for(invocation, rustc));
     let (demand, _) = compiler_demand(
         invocation.crate_name(),
         true,
@@ -2282,20 +2287,25 @@ fn compile_execution_only_build_script(
             // this host's native link cannot be modeled, exact bytes remain a
             // conservative local fallback.
             let modeled = (|| -> Result<CacheDigest> {
+                let (linker, driver_link_state) = match driver_link {
+                    Some(described) => described?,
+                    None => linker_for(invocation, rustc)?,
+                };
                 let compilation = Compilation {
                     rustc,
                     arguments,
                     invocation,
                     working_dir,
                     portable,
-                    linker: linker_for(invocation, rustc)?,
+                    linker,
                     incremental_state: None,
                     invocation_digest: std::cell::OnceCell::new(),
                     missed: Default::default(),
                 };
-                // The linker was identified after it ran, so it has to be the
-                // one that was there before.
+                // The linker may be identified after it ran, so it has to be
+                // the one that was there before.
                 prefix_linkers.require_unchanged()?;
+                verify_driver_link(&compilation, driver_link_state.as_deref())?;
                 Ok(
                     action_from_current_dep_info(&compilation, &outputs.dep_info)?
                         .0
@@ -4719,22 +4729,28 @@ fn with_oso_prefix(arguments: &[OsString], cache_links: bool) -> Cow<'_, [OsStri
     Cow::Owned(extended)
 }
 
-fn linker_for(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<LinkerIdentity>> {
+/// The linker of a native link, and the state [`verify_driver_link`] compares.
+fn linker_for(
+    invocation: &RustcInvocation,
+    rustc: &OsStr,
+) -> Result<(Option<LinkerIdentity>, Option<String>)> {
     if !invocation.links_natively() {
-        return Ok(None);
+        return Ok((None, None));
     }
     let identity = driver_link_mode(invocation, rustc).and_then(|mode| {
         crate::linker::identity_for(
             invocation.linker_override(),
             invocation.fuse_ld(),
-            mode.as_deref(),
+            mode.as_ref()
+                .map(|mode| mode.iter().map(String::as_str).collect::<Vec<_>>())
+                .as_deref(),
             &invocation.driver_prefixes(),
             rustc,
             invocation.sysroot(),
         )
     });
     match identity {
-        Ok(identity) => Ok(Some(identity)),
+        Ok((identity, state)) => Ok((Some(identity), state)),
         Err(error) => Err(BypassReason::UnportableNativeLink(format!(
             "the linker could not be identified: {error:#}"
         ))
@@ -4747,16 +4763,13 @@ fn linker_for(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<Link
 ///
 /// A rustc that does not say how it links is an error, which refuses the link:
 /// a guess would describe the wrong one on some hosts.
-fn driver_link_mode(
-    invocation: &RustcInvocation,
-    rustc: &OsStr,
-) -> Result<Option<Vec<&'static str>>> {
+fn driver_link_mode(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<Vec<String>>> {
     if !cfg!(target_os = "linux") || !invocation.links_natively() || invocation.fuse_ld().is_some()
     {
         return Ok(None);
     }
     if let Some(mode) = invocation.driver_link_mode() {
-        return Ok(Some(mode));
+        return Ok(Some(mode.into_iter().map(str::to_owned).collect()));
     }
     let host = host_link(rustc)?;
     // rustc reads a flavor without LLD from the name of the only overrides
@@ -4767,13 +4780,14 @@ fn driver_link_mode(
     if invocation.uses_linker_plugin_lto() {
         bail!("the linker the driver runs looks for an LTO plugin by itself");
     }
-    Ok(Some(
-        invocation.native_link_mode(host.static_libc, host.static_pie),
-    ))
+    let kind = invocation.native_link_mode(host.static_libc, host.static_pie);
+    let mut mode = host.machine;
+    mode.extend(kind.into_iter().map(str::to_owned));
+    Ok(Some(mode))
 }
 
 /// How rustc links for its host unless told otherwise.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct HostLink {
     /// It tells `cc` to run the LLD in the toolchain, which the compiler's own
     /// identity then covers.
@@ -4782,6 +4796,8 @@ struct HostLink {
     static_libc: bool,
     /// A static program can be position-independent.
     static_pie: bool,
+    /// Options that tell the driver which machine to link for, like `-m64`.
+    machine: Vec<String>,
 }
 
 /// Ask rustc how it links for its host, once per toolchain.
@@ -4847,23 +4863,38 @@ fn parse_host_link(specification: &[u8]) -> Result<HostLink> {
     let flavor = specification["linker-flavor"]
         .as_str()
         .ok_or_else(|| eyre::eyre!("the target specification names no linker flavor"))?;
+    // The others are the same for every link of this rustc, whose identity is
+    // in the key, and do not change which linker runs.
+    let machine = specification["pre-link-args"]["gnu-cc"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|option| option.as_str())
+        .filter(|option| option.starts_with("-m"))
+        .map(str::to_owned)
+        .collect();
     // rustc leaves out an option that has its default, which is false here.
     let enabled = |option: &str| specification[option].as_bool().unwrap_or(false);
     Ok(HostLink {
         bundled_lld: flavor.contains("lld"),
         static_libc: enabled("crt-static-default"),
         static_pie: enabled("static-position-independent-executables"),
+        machine,
     })
 }
 
-/// Refuse to store a link whose driver would now run another one.
+/// Refuse to store a link whose driver would now run another one, or whose
+/// linker or configuration was touched since the driver was asked.
 ///
-/// The driver was asked before rustc ran it. A configuration file edited or a
-/// linker replaced in between leaves an output that the key does not describe.
-fn verify_driver_link(compilation: &Compilation<'_>) -> Result<()> {
-    if driver_link_mode(compilation.invocation, compilation.rustc)?.is_some()
-        && linker_for(compilation.invocation, compilation.rustc)? != compilation.linker
-    {
+/// The driver was asked before rustc ran it, and `state` is from then. A file
+/// replaced in between leaves an output that the key does not describe, even
+/// if it was put back.
+fn verify_driver_link(compilation: &Compilation<'_>, state: Option<&str>) -> Result<()> {
+    if driver_link_mode(compilation.invocation, compilation.rustc)?.is_none() {
+        return Ok(());
+    }
+    let (linker, now) = linker_for(compilation.invocation, compilation.rustc)?;
+    if linker != compilation.linker || now.as_deref() != state {
         bail!("the linker driver's default link changed while rustc ran");
     }
     Ok(())

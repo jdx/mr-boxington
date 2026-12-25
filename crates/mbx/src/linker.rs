@@ -127,6 +127,9 @@ fn file_probes() -> FileProbes {
 ///
 /// `prefixes` are the `-B<dir>` directories the driver searches before its
 /// own. Everything they hold joins the identity; see [`DriverPrefix`].
+///
+/// Returned with the state of the files a `driver_link` was described from,
+/// which a caller compares once the link has run; see [`DriverLink`].
 pub(crate) fn identity_for(
     override_linker: Option<&Path>,
     fuse_ld: Option<&str>,
@@ -134,7 +137,7 @@ pub(crate) fn identity_for(
     prefixes: &[&Path],
     rustc: &OsStr,
     sysroot: Option<&Path>,
-) -> Result<LinkerIdentity> {
+) -> Result<(LinkerIdentity, Option<String>)> {
     if fuse_ld.is_some() && cfg!(windows) {
         bail!("a `-fuse-ld` selection with a Windows linker is not one mbx can identify");
     }
@@ -215,15 +218,15 @@ pub(crate) fn identity_for(
     let driver_link = driver_link
         .map(|mode| resolve_driver_link(&driver, mode, &prefixes, search()))
         .transpose()?;
-    let (selected, content) = match driver_link {
-        Some(DriverLink { linker, content }) => (Some(linker), Some(content)),
+    let (selected, content, state) = match driver_link {
+        Some(link) => (Some(link.linker), Some(link.content), Some(link.state)),
         None => {
             let selected = match (prefixed_linker(&prefixes, fuse_ld), fuse_ld) {
                 (Some(located), _) => Some(located),
                 (None, Some(selection)) => Some(resolve_fuse_ld(&driver, selection, search())?),
                 (None, None) => None,
             };
-            (selected, None)
+            (selected, None, None)
         }
     };
     if !prefixes.is_empty() {
@@ -249,7 +252,7 @@ pub(crate) fn identity_for(
     if let Some(content) = content {
         identity.linker_version = format!("{}; link {}", identity.linker_version, content.hash);
     }
-    Ok(identity)
+    Ok((identity, state))
 }
 
 /// The `-B` directories of one link, watched from before its linker is
@@ -333,7 +336,7 @@ impl DriverPrefix {
     fn read(directory: &Path) -> Result<Self> {
         // A value that is not a directory is a text prefix to the driver:
         // `-B/opt/x86-` finds `/opt/x86-ld`. Listing it fails, which refuses it.
-        let state = directory_state(directory)?;
+        let state = path_state(directory)?;
         let entries = std::fs::read_dir(directory).wrap_err_with(|| {
             format!(
                 "failed to list the `-B` directory `{}`",
@@ -411,19 +414,15 @@ impl DriverPrefix {
     }
 }
 
-/// What tells whether `directory`, or the symlink it is reached through, was
-/// touched. Only Linux links have a `-B` directory to describe.
-fn directory_state(directory: &Path) -> Result<String> {
-    let target = PinnedFile::describe(directory).and_then(|pin| pin.state);
+/// What tells whether the file or directory at `path`, or the symlink it is
+/// reached through, was touched, even if it was put back since.
+fn path_state(path: &Path) -> Result<String> {
+    let target = PinnedFile::describe(path).and_then(|pin| pin.state);
     // Rebuilt from its components to drop a trailing slash, which would make
     // the filesystem follow the symlink.
-    let link: PathBuf = directory.components().collect();
-    let link = std::fs::symlink_metadata(link).wrap_err_with(|| {
-        format!(
-            "failed to describe the `-B` directory `{}`",
-            directory.display()
-        )
-    })?;
+    let link: PathBuf = path.components().collect();
+    let link = std::fs::symlink_metadata(link)
+        .wrap_err_with(|| format!("failed to describe `{}`", path.display()))?;
     #[cfg(unix)]
     let link = {
         use std::os::unix::fs::MetadataExt as _;
@@ -469,18 +468,18 @@ const NIX_LINK_VARIABLES: &[&str] = &[
     "NIX_STORE",
 ];
 
-/// Digest what nixpkgs' `ld` wrapper adds to a link: the linker it runs, and
-/// the options it takes from the environment, which a dry run does not show.
+/// What nixpkgs' `ld` wrapper adds to a link: the linker it runs, and the
+/// options it takes from the environment, which a dry run does not show.
 ///
 /// The wrapper is a script, which in general says nothing about the linker it
 /// runs. This one runs the `ld` of the package its own names, by its path in
 /// the `store`, and store entries never change. Any other script is refused,
 /// and so is a wrapper with a hook, which can run anything.
-fn nix_wrapper_digest(
+fn nix_wrapper_link(
     script: &Path,
     store: &Path,
     environment: impl Iterator<Item = (OsString, OsString)>,
-) -> Result<CacheDigest> {
+) -> Result<(PathBuf, BTreeMap<String, String>)> {
     let in_store = |path: &Path| {
         path.canonicalize()
             .ok()
@@ -534,8 +533,7 @@ fn nix_wrapper_digest(
         };
         options.insert(name.to_owned(), value.to_owned());
     }
-    let program = hash_link_file(&program)?;
-    Ok(CacheDigest::blake3(&canonical_json(&(program, options))?))
+    Ok((program, options))
 }
 
 /// Whether the linker options in `value` read files from the `store` alone. A
@@ -1509,6 +1507,10 @@ struct DriverLink {
     /// configuration file or a GCC specs file can add options and objects to
     /// every link. Nothing else in the key would show any of it.
     content: CacheDigest,
+    /// State of the driver, of the configuration it read, and of every file
+    /// in `content`. One replaced for the link and put back after it leaves
+    /// the content as it was, but not this.
+    state: String,
 }
 
 /// Ask the driver which link it would run by default, given the options in
@@ -1573,18 +1575,37 @@ fn resolve_driver_link(
         locate_printed(program, search)?
     };
     let wrapper = (!is_linker_program(&linker.path))
-        .then(|| nix_wrapper_digest(&linker.path, Path::new(NIX_STORE), std::env::vars_os()))
+        .then(|| nix_wrapper_link(&linker.path, Path::new(NIX_STORE), std::env::vars_os()))
         .transpose()?;
-    let content = link_content_digest(
+    let mut files = link_files(
         &linker.path,
         &command,
         &known_library_directories(prefixes, search),
     )?;
-    let content = match wrapper {
-        Some(wrapper) => CacheDigest::blake3(&canonical_json(&(content, wrapper))?),
-        None => content,
-    };
-    Ok(DriverLink { linker, content })
+    let mut content = link_digest(&command, &files)?;
+    if let Some((program, options)) = wrapper {
+        content = CacheDigest::blake3(&canonical_json(&(
+            content,
+            link_digest(&[], std::slice::from_ref(&program))?,
+            options,
+        ))?);
+        files.push(program);
+    }
+    let configuration = report.lines().filter_map(|line| {
+        line.strip_prefix("Configuration file: ")
+            .or_else(|| line.strip_prefix("Reading specs from "))
+    });
+    let state = std::iter::once(driver)
+        .chain(configuration.map(Path::new))
+        .chain(files.iter().map(PathBuf::as_path))
+        .map(|path| Ok(format!("{} {}", path.display(), path_state(path)?)))
+        .collect::<Result<Vec<_>>>()?
+        .join("\n");
+    Ok(DriverLink {
+        linker,
+        content,
+        state,
+    })
 }
 
 /// Linker options that read no file and take no separate value.
@@ -1641,20 +1662,19 @@ const PLAIN_LINK_PREFIXES: &[&str] = &[
 /// Linker options followed by a value that is not an input.
 const VALUED_LINK_OPTIONS: &[&str] = &["--dynamic-linker", "-dynamic-linker", "-m", "-o", "-z"];
 
-/// Digest a link command with the content of the linker and of each file the
-/// command names.
+/// The files a link command reads: the linker, and each one the command names.
 ///
 /// A configuration file can also add a linker script, a response file, or a
 /// library, and each can lead to more files. Only what is known to read
 /// nothing else is described, and any other word refuses the link.
 /// `library_directories` are the ones the driver searches by itself. Another
 /// one would decide which file a library rustc links by name comes from.
-fn link_content_digest(
+fn link_files(
     linker: &Path,
     command: &[String],
     library_directories: &BTreeSet<PathBuf>,
-) -> Result<CacheDigest> {
-    let mut inputs = vec![hash_link_file(linker)?];
+) -> Result<Vec<PathBuf>> {
+    let mut files = vec![linker.to_owned()];
     let mut words = command.iter().skip(1);
     while let Some(word) = words.next() {
         let word = word.as_str();
@@ -1662,10 +1682,11 @@ fn link_content_digest(
             words.next();
             true
         } else if word == "-plugin" {
-            let plugin = words.next().map(Path::new);
+            let plugin = words.next().map(PathBuf::from);
             let plugin = plugin.filter(|plugin| plugin.is_absolute());
-            inputs.extend(plugin.map(hash_link_file).transpose()?);
-            plugin.is_some()
+            let known = plugin.is_some();
+            files.extend(plugin);
+            known
         } else if let Some(value) = word.strip_prefix("-plugin-opt=") {
             // GCC names the `lto-wrapper` its plugin runs. Any other option
             // can name a file or a library.
@@ -1674,14 +1695,15 @@ fn link_content_digest(
                 && wrapper.file_name() == Some(OsStr::new("lto-wrapper"))
                 && is_linker_program(wrapper);
             if known {
-                inputs.push(hash_link_file(wrapper)?);
+                files.push(wrapper.to_owned());
             }
             known
         } else if let Some(directory) = word.strip_prefix("-L") {
             std::fs::canonicalize(directory)
                 .is_ok_and(|directory| library_directories.contains(&directory))
         } else if Path::new(word).is_absolute() {
-            inputs.push(linked_object_digest(Path::new(word))?);
+            require_plain_object(Path::new(word))?;
+            files.push(word.into());
             true
         } else {
             // `-lc` is the input the dry run was given.
@@ -1695,17 +1717,34 @@ fn link_content_digest(
             bail!("the linker driver adds `{word}` to every link, which mbx cannot describe");
         }
     }
-    Ok(CacheDigest::blake3(&canonical_json(&(command, inputs))?))
+    // glibc's `libc.so` is a script that names this archive next to it. The
+    // probes describe the rest of libc, but not this.
+    files.extend(
+        command
+            .iter()
+            .filter_map(|word| word.strip_prefix("-L"))
+            .map(|directory| Path::new(directory).join("libc_nonshared.a"))
+            .find(|archive| archive.exists()),
+    );
+    Ok(files)
 }
 
-fn hash_link_file(path: &Path) -> Result<CacheDigest> {
-    CacheDigest::blake3_file(path).wrap_err_with(|| format!("failed to hash {}", path.display()))
+/// Digest a link command with the content of the files it reads.
+fn link_digest(command: &[String], files: &[PathBuf]) -> Result<CacheDigest> {
+    let contents = files
+        .iter()
+        .map(|path| {
+            CacheDigest::blake3_file(path)
+                .wrap_err_with(|| format!("failed to hash {}", path.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(CacheDigest::blake3(&canonical_json(&(command, contents))?))
 }
 
-/// Digest an object or an archive. A shared library is refused because it can
+/// Require an object or an archive. A shared library is refused because it can
 /// name others the linker goes on to read, and any other file is read as a
 /// script, which can do the same.
-fn linked_object_digest(path: &Path) -> Result<CacheDigest> {
+fn require_plain_object(path: &Path) -> Result<()> {
     use std::io::Read as _;
 
     let mut header = Vec::new();
@@ -1721,7 +1760,7 @@ fn linked_object_digest(path: &Path) -> Result<CacheDigest> {
             path.display()
         );
     }
-    hash_link_file(path)
+    Ok(())
 }
 
 /// Directories the driver searches for libraries without being configured to:

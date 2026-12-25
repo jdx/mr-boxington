@@ -938,11 +938,8 @@ fn a_link_command_is_described_whole_or_refused() {
             "-lc",
         ];
         command.extend_from_slice(added);
-        link_content_digest(
-            &linker,
-            &command.into_iter().map(str::to_owned).collect::<Vec<_>>(),
-            &directories,
-        )
+        let command = command.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        link_digest(&command, &link_files(&linker, &command, &directories)?)
     };
 
     let plain = digest(&[]).unwrap();
@@ -955,6 +952,11 @@ fn a_link_command_is_described_whole_or_refused() {
     let with_object = digest(&[object]).unwrap();
     std::fs::write(object, elf(1, "two")).unwrap();
     assert_ne!(digest(&[object]).unwrap(), with_object);
+
+    // glibc's `libc.so` names it, so `-lc` reads it.
+    let before = digest(&[]).unwrap();
+    std::fs::write(known.path().join("libc_nonshared.a"), "one").unwrap();
+    assert_ne!(digest(&[]).unwrap(), before);
 
     // GCC loads its plugin, and the plugin runs the wrapper it is told of.
     let wrapper = directory.path().join("lto-wrapper");
@@ -1035,20 +1037,21 @@ fn a_nix_linker_wrapper_is_described_by_what_it_runs() {
     std::fs::write(support.join("orig-bintools"), package.to_str().unwrap()).unwrap();
     let run = format!("{} \"$@\"", program.display());
     let wrapper = write_script(store.join("wrapper/bin/ld"), &run);
-    let digest = |script: &Path, environment: &[(&str, &str)]| {
+    let link = |script: &Path, environment: &[(&str, &str)]| {
         let environment = environment
             .iter()
             .map(|(name, value)| (OsString::from(name), OsString::from(value)));
-        nix_wrapper_digest(script, &store, environment)
+        nix_wrapper_link(script, &store, environment)
     };
 
-    let plain = digest(&wrapper, &[]).unwrap();
+    let plain = link(&wrapper, &[]).unwrap();
+    assert_eq!(plain, (program.clone(), BTreeMap::new()));
     // A profile reaches the wrapper through a symlink.
     let profile = directory.path().join("ld");
     std::os::unix::fs::symlink(&wrapper, &profile).unwrap();
-    assert_eq!(digest(&profile, &[]).unwrap(), plain);
+    assert_eq!(link(&profile, &[]).unwrap(), plain);
     assert_eq!(
-        digest(&wrapper, &[("NIX_BUILD_TOP", "/tmp/a")]).unwrap(),
+        link(&wrapper, &[("NIX_BUILD_TOP", "/tmp/a")]).unwrap(),
         plain
     );
     let library = format!("-rpath /src/outputs/lib  -L{}/openssl/lib", store.display());
@@ -1057,7 +1060,7 @@ fn a_nix_linker_wrapper_is_described_by_what_it_runs() {
         ("NIX_LDFLAGS_x86_64_unknown_linux_gnu", "-z now"),
         ("NIX_HARDENING_ENABLE", "relro bindnow"),
     ] {
-        assert_ne!(digest(&wrapper, &[option]).unwrap(), plain, "{option:?}");
+        assert_ne!(link(&wrapper, &[option]).unwrap(), plain, "{option:?}");
     }
     let outside = format!("-L{}/../lib", store.display());
     for refused in [
@@ -1068,23 +1071,20 @@ fn a_nix_linker_wrapper_is_described_by_what_it_runs() {
         ("NIX_CFLAGS_LINK", "-Wl,-T,/src/link.ld"),
         ("NIX_ENFORCE_PURITY", "1"),
     ] {
-        assert!(digest(&wrapper, &[refused]).is_err(), "{refused:?}");
+        assert!(link(&wrapper, &[refused]).is_err(), "{refused:?}");
     }
-    write_program(&program, b"\x7fELF two");
-    assert_ne!(digest(&wrapper, &[]).unwrap(), plain);
-
     // Scripts that do not run the linker their package names, or that are not
     // in the store, or that run a hook.
     write_script(wrapper.clone(), "exec ld.bfd \"$@\"");
-    assert!(digest(&wrapper, &[]).is_err(), "a linker found on PATH");
+    assert!(link(&wrapper, &[]).is_err(), "a linker found on PATH");
     let loose = write_script(store.join("ld"), &run);
-    assert!(digest(&loose, &[]).is_err(), "no wrapper package");
+    assert!(link(&loose, &[]).is_err(), "no wrapper package");
     let copy = write_script(directory.path().join("copy"), &run);
-    assert!(digest(&copy, &[]).is_err(), "outside the store");
+    assert!(link(&copy, &[]).is_err(), "outside the store");
     write_script(wrapper.clone(), &run);
-    digest(&wrapper, &[]).unwrap();
+    link(&wrapper, &[]).unwrap();
     std::fs::write(support.join("post-link-hook"), "").unwrap();
-    assert!(digest(&wrapper, &[]).is_err(), "a hook");
+    assert!(link(&wrapper, &[]).is_err(), "a hook");
 }
 
 /// The identity follows the link the driver would run: its linker, by path
@@ -1120,6 +1120,29 @@ fn the_drivers_own_link_is_resolved_from_a_dry_run() {
     assert_ne!(clang.content, hardened.content, "options are part of it");
 
     assert_eq!(resolve("/x/collect2 -lc").unwrap().linker.path, ld);
+
+    // A linker or a configuration that was replaced and put back reads the
+    // same, but does not look untouched.
+    let configuration = directory.path().join("cc.cfg");
+    std::fs::write(&configuration, "").unwrap();
+    let configured = format!(
+        "Configuration file: {}\n {} -lc",
+        configuration.display(),
+        ld.display()
+    );
+    let driver = script("configured", &format!("cat >&2 <<'END'\n{configured}\nEND"));
+    let describe = || resolve_driver_link(&driver, &[], &[], None).unwrap();
+    for file in [&ld, &configuration] {
+        let before = describe();
+        assert_eq!(describe().state, before.state);
+        let aside = file.with_extension("aside");
+        std::fs::rename(file, &aside).unwrap();
+        std::fs::copy(&aside, file).unwrap();
+        std::fs::rename(&aside, file).unwrap();
+        let after = describe();
+        assert_eq!(after.content, before.content);
+        assert_ne!(after.state, before.state, "{}", file.display());
+    }
     assert_eq!(
         resolve("/x/collect2 -fuse-ld=bfd -lc").unwrap().linker.path,
         selected,

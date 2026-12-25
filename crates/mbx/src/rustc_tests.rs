@@ -4,13 +4,18 @@ use super::*;
 #[test]
 fn the_host_link_is_read_from_the_target_specification() {
     let link = |specification: &str| parse_host_link(specification.as_bytes()).ok();
-    for (host, specification, bundled_lld, static_libc, static_pie) in [
+    for (host, specification, bundled_lld, static_libc, static_pie, machine) in [
         (
             "x86_64-unknown-linux-gnu",
-            r#"{"linker-flavor": "gnu-lld-cc", "static-position-independent-executables": true}"#,
+            r#"{
+                "linker-flavor": "gnu-lld-cc",
+                "pre-link-args": {"gnu-cc": ["-m64"], "gnu-lld-cc": ["-m64"]},
+                "static-position-independent-executables": true
+            }"#,
             true,
             false,
             true,
+            &["-m64"][..],
         ),
         (
             "aarch64-unknown-linux-gnu",
@@ -18,19 +23,26 @@ fn the_host_link_is_read_from_the_target_specification() {
             false,
             false,
             false,
+            &[],
         ),
         (
-            "aarch64-unknown-linux-musl",
-            r#"{"linker-flavor": "gnu-cc", "crt-static-default": true}"#,
+            "i686-unknown-linux-musl",
+            r#"{
+                "linker-flavor": "gnu-cc",
+                "pre-link-args": {"gnu-cc": ["-m32", "-Wl,-melf_i386"]},
+                "crt-static-default": true
+            }"#,
             false,
             true,
             false,
+            &["-m32"],
         ),
     ] {
         let expected = HostLink {
             bundled_lld,
             static_libc,
             static_pie,
+            machine: machine.iter().map(|&option| option.to_owned()).collect(),
         };
         assert_eq!(link(specification), Some(expected), "{host}");
     }

@@ -670,8 +670,14 @@ impl RustcInvocation {
         });
         // The one target that accepts the option links libc dynamically and
         // supports static position-independent executables.
-        (self.links_natively() && self.fuse_ld().is_none() && without_lld)
-            .then(|| self.native_link_mode(false, true))
+        (self.links_natively() && self.fuse_ld().is_none() && without_lld).then(|| {
+            let mut mode = Vec::new();
+            if cfg!(target_arch = "x86_64") {
+                mode.push("-m64");
+            }
+            mode.extend(self.native_link_mode(false, true));
+            mode
+        })
     }
 
     /// Whether the linker is asked to do LTO, with a plugin that a driver's own
@@ -691,7 +697,8 @@ impl RustcInvocation {
 
     /// The options with which rustc asks the driver for this kind of native
     /// link, on a host that links libc statically by default if `static_libc`
-    /// and can make a static program position-independent if `static_pie`.
+    /// and can make a static program position-independent if `static_pie`. The
+    /// options that select the machine depend on the host, and are not included.
     pub fn native_link_mode(&self, static_libc: bool, static_pie: bool) -> Vec<&'static str> {
         let codegen = |name: &'static str| {
             self.arguments.iter().filter_map(move |argument| {
