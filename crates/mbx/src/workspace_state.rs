@@ -434,12 +434,82 @@ fn restore_reference(root: &Path, reference: &FileReference, source: &Path) -> R
     )
 }
 
+/// Create the bundle's links, refusing any that leads out of `root`.
+///
+/// [`validate_link`] reads one link's text. Links can also combine: through
+/// `u -> .`, the target `u/u/../..` leaves the directory although its own text
+/// does not. The restored tree is asked instead of the list of links, because
+/// it knows which names the file system treats as the same.
 fn restore_symlinks(root: &Path, links: &[Symlink]) -> Result<()> {
     for link in links {
-        let destination = root.join(&link.path);
-        create_symlink(&link.target, &destination, link.directory)?;
+        let mut parent = root.to_path_buf();
+        for component in link.path.parent().into_iter().flat_map(Path::components) {
+            parent.push(component);
+            if std::fs::symlink_metadata(&parent)?.is_symlink() {
+                bail!(
+                    "workspace state places {} below a link",
+                    link.path.display()
+                );
+            }
+        }
+        create_symlink(&link.target, &root.join(&link.path), link.directory)?;
+    }
+    for link in links {
+        if !resolves_inside(root, link)? {
+            bail!(
+                "workspace state contains unsafe link {}",
+                link.path.display()
+            );
+        }
     }
     Ok(())
+}
+
+/// Whether following `link` stays below `root` at every step, whatever the
+/// parts that do not exist yet turn out to be. A loop, or a chain too long for
+/// any system to follow, leads nowhere and so not outside either.
+fn resolves_inside(root: &Path, link: &Symlink) -> Result<bool> {
+    /// The most links any supported system follows in one path, which is
+    /// Windows. Linux stops at 40 and macOS at 32.
+    const MAX_LINKS: usize = 63;
+
+    let parts = |path: &Path| {
+        path.components()
+            .rev()
+            .map(|component| component.as_os_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    // `reached` never holds a link, so removing its last part is what `..` does.
+    let mut reached = link.path.parent().unwrap_or(Path::new("")).to_path_buf();
+    let mut pending = parts(&link.target);
+    // `link` itself is the first.
+    let mut followed = 1;
+    while let Some(part) = pending.pop() {
+        match Path::new(&part).components().next() {
+            None | Some(Component::CurDir) => {}
+            Some(Component::ParentDir) => {
+                if !reached.pop() {
+                    return Ok(false);
+                }
+            }
+            Some(Component::Normal(name)) => {
+                let next = reached.join(name);
+                let path = root.join(&next);
+                match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.is_symlink() => {
+                        followed += 1;
+                        if followed > MAX_LINKS {
+                            return Ok(true);
+                        }
+                        pending.extend(parts(&std::fs::read_link(&path)?));
+                    }
+                    _ => reached = next,
+                }
+            }
+            Some(Component::Prefix(_) | Component::RootDir) => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 fn validate_state(state: &WorkspaceState) -> Result<()> {
@@ -680,6 +750,74 @@ fn create_symlink(target: &Path, destination: &Path, directory: bool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn restore_links(links: &[(&str, &str)]) -> (tempfile::TempDir, Result<()>) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("staging/target");
+        std::fs::create_dir_all(root.join("debug/deps")).unwrap();
+        std::fs::write(root.join("debug/deps/lib.so.1"), b"library").unwrap();
+        let links = links
+            .iter()
+            .map(|(path, target)| Symlink {
+                path: path.into(),
+                target: target.into(),
+                directory: false,
+            })
+            .collect::<Vec<_>>();
+        for link in &links {
+            validate_relative_path(&link.path).unwrap();
+            validate_link(&link.path, &link.target).unwrap();
+        }
+        let restored = restore_symlinks(&root, &links);
+        (directory, restored)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_that_only_leave_the_target_together_are_refused() {
+        for links in [
+            // Each of these passes the check of its own text.
+            &[("u", "."), ("p", "u/u/../..")][..],
+            &[("p", "u/u/../.."), ("u", ".")],
+            &[("u", "."), ("p", "u/u/../.."), ("p/escaped", "anything")],
+            &[("debug/up", ".."), ("p", "debug/up/../missing")],
+            &[("here", "debug"), ("here/link", "deps")],
+        ] {
+            let (directory, restored) = restore_links(links);
+            assert!(restored.is_err(), "{links:?}");
+            for outside in ["escaped", "staging/escaped"] {
+                assert!(
+                    std::fs::symlink_metadata(directory.path().join(outside)).is_err(),
+                    "{links:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_that_stay_in_the_target_are_restored() {
+        let (directory, restored) = restore_links(&[
+            ("debug/deps/lib.so", "lib.so.1"),
+            ("debug/lib.so", "deps/../deps/lib.so"),
+            ("debug/not-built-yet", "../release/app"),
+            ("latest", "debug"),
+            ("through", "latest/deps/lib.so"),
+            ("loop", "loop"),
+            ("debug/there", "back"),
+            ("debug/back", "there"),
+        ]);
+        restored.unwrap();
+        let root = directory.path().join("staging/target");
+        for link in ["debug/deps/lib.so", "debug/lib.so", "through"] {
+            assert_eq!(
+                std::fs::read(root.join(link)).unwrap(),
+                b"library",
+                "{link}"
+            );
+        }
+    }
 
     #[test]
     fn fingerprints_say_what_cargo_would_not_check_again() {

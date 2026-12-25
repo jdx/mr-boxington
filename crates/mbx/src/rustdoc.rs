@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Instant, SystemTime};
@@ -121,7 +121,14 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
     // A crate the cache cannot serve is still documented into its own parts.
     // In rustdoc's default merge mode its entries in the shared files would
     // last only until the next crate's `finalize` rewrote them from the parts.
-    let lookup = match look_up(rustdoc, &invocation) {
+    // So is one whose archive turns out to be bad, before any of it is installed.
+    let lookup = look_up(rustdoc, &invocation).and_then(|lookup| {
+        if let Some((_, cached)) = &lookup.cached {
+            check_archive(&cached.archive)?;
+        }
+        Ok(lookup)
+    });
+    let lookup = match lookup {
         Ok(lookup) => Some(lookup),
         Err(error) => {
             session::record_rustdoc_bypass(&error);
@@ -1082,7 +1089,32 @@ fn collect_archive_files(
     Ok(())
 }
 
-fn install_archive(archive: &Path, invocation: &Invocation) -> Result<InstalledDocs> {
+fn validate_archive_path(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        bail!("cached rustdoc path is unsafe");
+    }
+    Ok(())
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ArchiveRoot {
+    Doc,
+    Parts,
+}
+
+/// One file of an archive. Its contents, `size` bytes, come next in the input.
+struct ArchiveEntry {
+    root: ArchiveRoot,
+    path: PathBuf,
+    size: u64,
+}
+
+/// Open an archive and read how many entries follow.
+fn open_archive(archive: &Path) -> Result<(File, u64)> {
     let mut input = File::open(archive)?;
     let mut magic = vec![0; ARCHIVE_MAGIC.len()];
     input.read_exact(&mut magic)?;
@@ -1093,31 +1125,74 @@ fn install_archive(archive: &Path, invocation: &Invocation) -> Result<InstalledD
     if count > 1_000_000 {
         bail!("cached rustdoc archive has too many files");
     }
+    Ok((input, count))
+}
+
+fn read_archive_entry(input: &mut File) -> Result<ArchiveEntry> {
+    let name_len = read_u32(input)? as usize;
+    if name_len > 1024 * 1024 {
+        bail!("cached rustdoc path is too long");
+    }
+    let mut name = vec![0; name_len];
+    input.read_exact(&mut name)?;
+    let name = String::from_utf8(name)?;
+    let relative = Path::new(&name);
+    validate_archive_path(relative)?;
+    let (root, path) = if let Ok(path) = relative.strip_prefix("doc") {
+        (ArchiveRoot::Doc, path)
+    } else if let Ok(path) = relative.strip_prefix("parts") {
+        (ArchiveRoot::Parts, path)
+    } else {
+        bail!("cached rustdoc path has an unknown root");
+    };
+    // Check again what will be joined: on Windows, `C:` is an ordinary
+    // component inside `doc/C:/file` and a drive in `C:/file`.
+    validate_archive_path(path)?;
+    Ok(ArchiveEntry {
+        root,
+        path: path.to_path_buf(),
+        size: read_u64(input)?,
+    })
+}
+
+/// Refuse a bad archive as a whole. [`install_archive`] writes into output that
+/// other crates share, so it should not find out halfway.
+fn check_archive(archive: &Path) -> Result<()> {
+    let (mut input, count) = open_archive(archive)?;
+    let length = input.metadata()?.len();
+    let mut files = BTreeSet::new();
+    for _ in 0..count {
+        let entry = read_archive_entry(&mut input)?;
+        let end = input
+            .stream_position()?
+            .checked_add(entry.size)
+            .filter(|end| *end <= length)
+            .ok_or_else(|| eyre::eyre!("cached rustdoc archive is truncated"))?;
+        input.seek(std::io::SeekFrom::Start(end))?;
+        files.insert((entry.root, entry.path));
+    }
+    // `w` and `w/index.html` cannot both be files. Paths sort by component, so
+    // whatever is below a file comes right after it.
+    if files
+        .iter()
+        .zip(files.iter().skip(1))
+        .any(|((root, file), (next_root, next))| root == next_root && next.starts_with(file))
+    {
+        bail!("cached rustdoc path is below another file");
+    }
+    Ok(())
+}
+
+fn install_archive(archive: &Path, invocation: &Invocation) -> Result<InstalledDocs> {
+    let (mut input, count) = open_archive(archive)?;
     let parts = invocation.parts_root()?.join(&invocation.crate_name);
     let mut installed = InstalledDocs::default();
     for _ in 0..count {
-        let name_len = read_u32(&mut input)? as usize;
-        if name_len > 1024 * 1024 {
-            bail!("cached rustdoc path is too long");
-        }
-        let mut name = vec![0; name_len];
-        input.read_exact(&mut name)?;
-        let name = String::from_utf8(name)?;
-        let relative = Path::new(&name);
-        if relative
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
-        {
-            bail!("cached rustdoc path is unsafe");
-        }
-        let destination = if let Ok(path) = relative.strip_prefix("doc") {
-            invocation.output.join(path)
-        } else if let Ok(path) = relative.strip_prefix("parts") {
-            parts.join(path)
-        } else {
-            bail!("cached rustdoc path has an unknown root");
+        let ArchiveEntry { root, path, size } = read_archive_entry(&mut input)?;
+        let destination = match root {
+            ArchiveRoot::Doc => invocation.output.join(path),
+            ArchiveRoot::Parts => parts.join(path),
         };
-        let size = read_u64(&mut input)?;
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -1542,6 +1617,92 @@ mod tests {
             std::fs::read(invocation.parts_root().unwrap().join("widget/lib.json")).unwrap(),
             b"parts"
         );
+    }
+
+    #[test]
+    fn an_archive_cannot_name_a_file_outside_its_roots() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("target/doc");
+        let invocation = Invocation {
+            crate_name: "widget".into(),
+            output,
+            manifest: directory.path().into(),
+            arguments: Vec::new(),
+        };
+        let mut names = vec![
+            "/escaped".to_owned(),
+            "doc/../../escaped".to_owned(),
+            "parts/../../../../escaped".to_owned(),
+            "doc".to_owned(),
+            "other/file".to_owned(),
+        ];
+        if cfg!(windows) {
+            // `C:/...` once the root is removed.
+            let outside = directory.path().join("escaped");
+            names.push(format!("doc/{}", outside.display()));
+            names.push(format!("parts/{}", outside.display()));
+            names.push("doc/C:escaped".to_owned());
+        }
+        for name in names {
+            let mut bytes = ARCHIVE_MAGIC.to_vec();
+            bytes.extend(1_u64.to_le_bytes());
+            bytes.extend((name.len() as u32).to_le_bytes());
+            bytes.extend(name.as_bytes());
+            bytes.extend(1_u64.to_le_bytes());
+            bytes.push(b'x');
+            let archive = directory.path().join("archive");
+            std::fs::write(&archive, bytes).unwrap();
+
+            for error in [
+                check_archive(&archive).unwrap_err(),
+                install_archive(&archive, &invocation).err().unwrap(),
+            ] {
+                assert!(
+                    error.to_string().contains("cached rustdoc path"),
+                    "{name}: {error}"
+                );
+            }
+            assert!(!directory.path().join("escaped").exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_bad_entry_is_found_before_any_is_installed() {
+        let archive = |entries: &[(&str, u64)]| {
+            let mut bytes = ARCHIVE_MAGIC.to_vec();
+            bytes.extend((entries.len() as u64).to_le_bytes());
+            for (name, size) in entries {
+                bytes.extend((name.len() as u32).to_le_bytes());
+                bytes.extend(name.as_bytes());
+                bytes.extend(size.to_le_bytes());
+                bytes.push(b'x');
+            }
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            file.write_all(&bytes).unwrap();
+            file
+        };
+        let good = ("doc/widget/index.html", 1);
+        check_archive(archive(&[good, ("parts/lib.json", 1)]).path()).unwrap();
+        // The roots are separate directories.
+        check_archive(archive(&[good, ("parts/widget", 1)]).path()).unwrap();
+        // Neither is a name that only starts the same, and a deep one is no
+        // slower to check than its length.
+        let deep = format!("doc/{}x", "d/".repeat(500_000));
+        check_archive(archive(&[good, ("doc/widget-2", 1), (&deep, 1)]).path()).unwrap();
+        let conflict = [("doc/widget-2", 1), good, ("doc/widget", 1)];
+        assert!(check_archive(archive(&conflict).path()).is_err());
+        for bad in [
+            ("doc/../escaped", 1),
+            ("doc/widget", 1),
+            ("doc/widget/index.html/below", 1),
+            ("parts/lib.json", 2),
+            ("parts/lib.json", u64::MAX),
+        ] {
+            assert!(
+                check_archive(archive(&[good, bad]).path()).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

@@ -3249,11 +3249,14 @@ fn copy_restored_files(files: &[(CacheFileNode, PathBuf)], sources: &[PathBuf]) 
     })
 }
 
+/// Accept only a plain file name. A root or a Windows drive is also a single
+/// component, and joining one would replace the directory being restored.
 fn validate_name(name: &str) -> Result<()> {
-    if name.is_empty() || name == "." || name == ".." || Path::new(name).components().count() != 1 {
-        bail!("cached build-script output has an unsafe name");
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(only)), None) if only == name => Ok(()),
+        _ => bail!("cached build-script output has an unsafe name"),
     }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -3272,6 +3275,20 @@ fn restore_symlink(_: &str, _: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn a_restored_name_is_one_plain_file_name() {
+        for name in ["lib.rs", "..data", "with space", ".hidden"] {
+            validate_name(name).unwrap();
+        }
+        for name in ["", ".", "..", "/", "//", "/etc", "a/b", "a/", "./a", "../a"] {
+            assert!(validate_name(name).is_err(), "{name:?}");
+        }
+        #[cfg(windows)]
+        for name in ["\\", "C:", "C:\\", "C:file", "a\\b", "\\\\server\\share"] {
+            assert!(validate_name(name).is_err(), "{name:?}");
+        }
+    }
 
     /// The prediction payloads that clients of the current manifest
     /// generation write. Released clients read only the first generation and
