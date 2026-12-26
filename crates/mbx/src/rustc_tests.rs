@@ -3686,3 +3686,15 @@ fn state_is_read_again_as_the_compiler_starts() {
     );
     assert_eq!(state_at_launch(None, None), None);
 }
+
+#[test]
+fn the_oso_prefix_is_found_ahead_of_appended_remaps() {
+    let arguments = [
+        "-Clink-arg=-Wl,-oso_prefix,/first/",
+        "-Clink-arg=-Wl,-oso_prefix,/last/",
+        "--remap-path-prefix=/home/me=~",
+    ]
+    .map(OsString::from);
+    assert_eq!(appended_oso_prefix(&arguments), Some("/last/"));
+    assert_eq!(appended_oso_prefix(&arguments[2..]), None);
+}

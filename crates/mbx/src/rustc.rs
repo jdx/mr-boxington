@@ -276,12 +276,14 @@ fn locate_debug_objects(arguments: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-/// The directory of the `-oso_prefix` [`with_oso_prefix`] appended.
+/// The directory of the `-oso_prefix` [`with_oso_prefix`] appended. Path
+/// remapping flags may follow it.
 fn appended_oso_prefix(arguments: &[OsString]) -> Option<&str> {
-    arguments
-        .last()?
-        .to_str()?
-        .strip_prefix("-Clink-arg=-Wl,-oso_prefix,")
+    arguments.iter().rev().find_map(|argument| {
+        argument
+            .to_str()?
+            .strip_prefix("-Clink-arg=-Wl,-oso_prefix,")
+    })
 }
 
 fn compile_cached(
