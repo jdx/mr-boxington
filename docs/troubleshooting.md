@@ -170,7 +170,8 @@ mbx explain build --workspace      # run a build with diagnostics
 
 The first two commands do not run Cargo; see
 [Compare with another build](/cache-results#compare-builds). The last preserves
-Cargo's exit status.
+Cargo's exit status, except that a Windows exit code outside 0–255 is reported
+as 1.
 If Cargo considers every output fresh, there may be no compiler invocations to
 explain. See [Measure cache reuse](/cache-results#measure-cache-reuse) for a
 controlled comparison with fresh targets.

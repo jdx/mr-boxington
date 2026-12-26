@@ -43,7 +43,8 @@ normally have been found on `PATH` and saves the result.
 
 The shims use the same local and remote cache as Cargo builds. mbx passes
 the command's exit status and compiler output through unchanged, and the
-shims stay on `PATH` only while the command runs.
+shims stay on `PATH` only while the command runs. The exception is a Windows exit
+code outside 0–255, which `mbx exec` reports as 1.
 
 ## CMake builds
 
