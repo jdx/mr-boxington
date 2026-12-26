@@ -3824,8 +3824,8 @@ fn incremental_states(
 /// It also crashes on a query cache it cut short, as rustc 1.100 does. Older
 /// ones, 1.94 among them, warn and go on, which leaves nothing to test.
 ///
-/// While `edit` exists, it finishes the fixture, adds that text to its source
-/// and crashes, once.
+/// While `edit` exists, it finishes the fixture, adds that text to the source
+/// that `edited` names and crashes, once.
 #[cfg(unix)]
 struct DamagingRustc {
     directory: tempfile::TempDir,
@@ -3855,7 +3855,7 @@ done
 status=$?
 case " $* " in *" --crate-name fixture "*)
   if [ -e "$here/edit" ]; then
-    cat "$here/edit" >> src/lib.rs
+    cat "$here/edit" >> "$(cat "$here/edited")"
     rm "$here/edit"
     echo "thread 'rustc' panicked: late" >&2
     exit 101
@@ -4011,17 +4011,23 @@ fn an_edit_during_a_late_crash_discards_the_retried_result() {
     let rustc = DamagingRustc::new();
     let root = project.path();
     write_project(root);
-    let (output, _) = rustc.build_on_a_new_machine(root, store.path(), None);
-    assert!(output.status.success());
+    std::fs::write(root.join("src/child.rs"), "pub fn child() {}\n").unwrap();
     let append = |text: &str| {
         let path = root.join("src/lib.rs");
         let source = std::fs::read_to_string(&path).unwrap();
         std::fs::write(path, source + text).unwrap();
     };
+    append("pub mod child;\n");
+    let (output, _) = rustc.build_on_a_new_machine(root, store.path(), None);
+    assert!(output.status.success());
 
     // Without an edit, the second attempt stands.
     append("pub fn first() {}\n");
-    std::fs::write(rustc.directory.path().join("edit"), "").unwrap();
+    let edit = |edited: &str, text: &str| {
+        std::fs::write(rustc.directory.path().join("edited"), edited).unwrap();
+        std::fs::write(rustc.directory.path().join("edit"), text).unwrap();
+    };
+    edit("src/lib.rs", "");
     let (output, log) = rustc.build_on_a_new_machine(root, store.path(), None);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
@@ -4033,17 +4039,22 @@ fn an_edit_during_a_late_crash_discards_the_retried_result() {
     let report: serde_json::Value = serde_json::from_slice(&report).unwrap();
     assert_eq!(count(&report, "shared_state_restored_compilations"), 0);
 
-    append("pub fn second() {}\n");
-    let edit = "pub fn during() {}\n";
-    std::fs::write(rustc.directory.path().join("edit"), edit).unwrap();
-    let (output, log) = rustc.build_on_a_new_machine(root, store.path(), None);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert_eq!(log, ["compiled", "compiled"], "{stderr}");
-    assert!(
-        stderr.contains("compilation result was discarded"),
-        "{stderr}"
-    );
+    // Only the crate root is known before the first attempt, not its modules.
+    for edited in ["src/lib.rs", "src/child.rs"] {
+        let name = edited.trim_start_matches("src/").trim_end_matches(".rs");
+        append(&format!("pub fn before_{name}() {{}}\n"));
+        edit(edited, "pub fn during() {}\n");
+        let (output, log) = rustc.build_on_a_new_machine(root, store.path(), None);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{edited}: {stderr}");
+        assert_eq!(log, ["compiled", "compiled"], "{edited}: {stderr}");
+        assert!(
+            stderr.contains("compilation result was discarded"),
+            "{edited}: {stderr}"
+        );
+        let (output, _) = rustc.build_on_a_new_machine(root, store.path(), None);
+        assert!(output.status.success(), "{edited}");
+    }
 }
 
 /// An error in the crate is reported at once and once, with the state kept.

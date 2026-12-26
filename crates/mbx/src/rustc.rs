@@ -1058,6 +1058,9 @@ fn compile_cached(
     // A crate can read the bootstrap variable and then has to compile again
     // without it, so Cargo must not give dependents this attempt's metadata.
     let bootstrapped = cwd_remap.is_some_and(|remap| remap.bootstrap);
+    // Whether Cargo has heard of the metadata of an attempt that another one
+    // replaced, so that crates may have been compiled against it.
+    let mut replaces_announced = false;
     // What Cargo has heard of the output being held back, which releasing it
     // leaves out.
     let mut heard = Heard::Notifications;
@@ -1228,8 +1231,9 @@ fn compile_cached(
                 // Once Cargo has heard of the first attempt's metadata, crates
                 // may be compiling against it. The second attempt then has to
                 // compile the same inputs, so an edit since the first began
-                // still discards the result.
-                if !(live && announces_artifact(&output.stderr)) {
+                // discards the result, a module's included.
+                replaces_announced = live && announces_artifact(&output.stderr);
+                if !replaces_announced {
                     input_snapshots = crate::util::snapshot_compiler_inputs(
                         required_inputs.iter().map(PathBuf::as_path),
                         Some(&source),
@@ -1405,7 +1409,12 @@ fn compile_cached(
                 &portable,
                 &retry_snapshots,
             )
-            && discard_modified_compiler_result(&outputs, &retry_snapshots, &error)
+            && discard_modified_compiler_result(
+                &outputs,
+                &retry_snapshots,
+                replaces_announced,
+                &error,
+            )
         {
             return Ok(ExitCode::FAILURE);
         }
@@ -1491,19 +1500,28 @@ fn compile_cached(
         && let Some(inputs) = &portable.build_script_inputs
         && let Err(error) = inputs.verify()
     {
-        let invalid = discard_modified_compiler_result(&outputs, &input_snapshots, &error)
-            || (verification.is_none()
-                && validate_compiler_inputs(
-                    &invocation,
+        let invalid = discard_modified_compiler_result(
+            &outputs,
+            &input_snapshots,
+            replaces_announced,
+            &error,
+        ) || (verification.is_none()
+            && validate_compiler_inputs(
+                &invocation,
+                &outputs,
+                &working_dir,
+                &portable,
+                compilation_started,
+                &input_snapshots,
+            )
+            .is_err_and(|error| {
+                discard_modified_compiler_result(
                     &outputs,
-                    &working_dir,
-                    &portable,
-                    compilation_started,
                     &input_snapshots,
+                    replaces_announced,
+                    &error,
                 )
-                .is_err_and(|error| {
-                    discard_modified_compiler_result(&outputs, &input_snapshots, &error)
-                }));
+            }));
         // A shadow compilation still audits the cached outputs below. That
         // path records the invocation and validates rustc's own dep-info;
         // ordinary bypasses and invalid results finish here instead.
@@ -1553,7 +1571,12 @@ fn compile_cached(
                 &input_snapshots,
             )
         {
-            if discard_modified_compiler_result(&outputs, &input_snapshots, &error) {
+            if discard_modified_compiler_result(
+                &outputs,
+                &input_snapshots,
+                replaces_announced,
+                &error,
+            ) {
                 // The same reasoning as the discard below the publication
                 // path: Cargo may already have read the notification.
                 if !forwarded {
@@ -1772,7 +1795,14 @@ fn compile_cached(
         }
         match publication {
             Ok(diagnostic) => current_diagnostic = diagnostic,
-            Err(error) if discard_modified_compiler_result(&outputs, &input_snapshots, &error) => {
+            Err(error)
+                if discard_modified_compiler_result(
+                    &outputs,
+                    &input_snapshots,
+                    replaces_announced,
+                    &error,
+                ) =>
+            {
                 compiler_input_invalid = true;
             }
             Err(error) => session::report_unstored("result", &error),
@@ -2301,17 +2331,24 @@ fn forward_stream_deferring(
 /// a pre-compilation file snapshot instead means the artifact cannot be
 /// trusted. A timestamp-only overlap remains a conservative cache bypass: it
 /// is not reliable enough across skewed filesystem clocks to fail the build.
+/// `replaces_announced` says that crates may have been compiled against the
+/// metadata of an earlier attempt. Then it does fail the build: a module has no
+/// snapshot, and an edited one would leave them built against other metadata.
 fn compiler_input_was_modified(
     error: &eyre::Report,
     input_snapshots: &std::io::Result<BTreeMap<PathBuf, FileSnapshot>>,
+    replaces_announced: bool,
 ) -> bool {
     match error.downcast_ref::<BypassReason>() {
         Some(BypassReason::InputChanged(_) | BypassReason::BuildScriptInputsChanged(_)) => true,
-        Some(BypassReason::InputModifiedDuringCompilation(path)) => input_snapshots
-            .as_ref()
-            .ok()
-            .and_then(|snapshots| snapshots.get(path))
-            .is_some_and(FileSnapshot::proves_content_change),
+        Some(BypassReason::InputModifiedDuringCompilation(path)) => {
+            replaces_announced
+                || input_snapshots
+                    .as_ref()
+                    .ok()
+                    .and_then(|snapshots| snapshots.get(path))
+                    .is_some_and(FileSnapshot::proves_content_change)
+        }
         _ => false,
     }
 }
@@ -2320,9 +2357,10 @@ fn compiler_input_was_modified(
 fn discard_modified_compiler_result(
     outputs: &RustcOutputs,
     input_snapshots: &std::io::Result<BTreeMap<PathBuf, FileSnapshot>>,
+    replaces_announced: bool,
     error: &eyre::Report,
 ) -> bool {
-    if !compiler_input_was_modified(error, input_snapshots) {
+    if !compiler_input_was_modified(error, input_snapshots, replaces_announced) {
         return false;
     }
     if let Err(discard_error) = discard_compiler_outputs(outputs) {
@@ -2523,7 +2561,7 @@ fn compile_execution_only_build_script(
             &input_snapshots,
         )
     {
-        if discard_modified_compiler_result(outputs, &input_snapshots, &error) {
+        if discard_modified_compiler_result(outputs, &input_snapshots, false, &error) {
             if !forwarded {
                 let _ = replay_bytes(&[], &output.stderr);
             }
