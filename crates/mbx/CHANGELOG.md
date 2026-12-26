@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.1](https://github.com/jdx/mr-boxington/compare/v2.6.0...v2.6.1) - 2026-12-26
+
+### Fixed
+
+- *(cli)* keep Windows exit codes above 255 from reading as success ([#1387](https://github.com/jdx/mr-boxington/pull/1387))
+
 ## [2.6.0](https://github.com/jdx/mr-boxington/compare/v2.5.1...v2.6.0) - 2026-12-25
 
 ### Added
