@@ -988,11 +988,27 @@ fn compile_cached(
     let mut compilation_started = SystemTime::now();
     let compiler_timer = Instant::now();
     let mut command = compiler_command(rustc, wrapper_argument);
+    let compiled_arguments = remapped
+        .as_ref()
+        .map_or(&arguments, |(_, out_dir, _)| &out_dir.arguments);
+    // Carried state is otherwise of no use to a program in another checkout.
+    let stable_externs = learned
+        .directory
+        .as_deref()
+        .filter(|_| {
+            remapped.is_some()
+                && invocation.links_natively()
+                && crate::stable_externs::needed(
+                    &profile_arguments(&arguments),
+                    invocation.target(),
+                )
+        })
+        .and_then(|unit| link_stable_externs(compiled_arguments, &working_dir, unit));
     command
         .args(
-            remapped
+            stable_externs
                 .as_ref()
-                .map_or(&arguments, |(_, out_dir, _)| &out_dir.arguments),
+                .map_or(compiled_arguments, |externs| &externs.arguments),
         )
         .current_dir(&working_dir);
     if let Some(flag) = &incremental_flag {
@@ -1188,7 +1204,9 @@ fn compile_cached(
     };
     let local_run = local_run.finish();
     // Done here because every exit below can end the process without running
-    // destructors, which would leave the rewritten response files behind.
+    // destructors, which would leave the dependency links and the rewritten
+    // response files behind.
+    drop(stable_externs);
     if let Some((_, out_dir, _)) = remapped
         && let Err(error) = out_dir.finish(&working_dir.join(&outputs.dep_info))
     {
@@ -3102,6 +3120,28 @@ fn relativized_response_file(
         file.write_all(b"\n")?;
     }
     Ok(Some((file.into_temp_path(), out_dir)))
+}
+
+/// Link a unit's dependencies where every checkout names them alike. See
+/// [`crate::stable_externs`].
+fn link_stable_externs(
+    arguments: &[OsString],
+    working_dir: &Path,
+    unit: &Path,
+) -> Option<crate::stable_externs::StableExterns> {
+    // Beside the checkouts' own state, in the one directory there that is not
+    // taken for a checkout.
+    let directory = incremental_root()?
+        .parent()?
+        .join(incremental::LOCKS_DIR)
+        .join(crate::stable_externs::DIRECTORY)
+        .join(unit.file_name()?);
+    crate::stable_externs::link(arguments, working_dir, &directory).unwrap_or_else(|error| {
+        session::report_shim_debug(&format!(
+            "a program's incremental state will not fit another checkout: {error:#}"
+        ));
+        None
+    })
 }
 
 /// How `shared_incremental_any_path` compiles a unit that carries state.

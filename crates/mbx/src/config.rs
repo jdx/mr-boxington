@@ -285,7 +285,9 @@ pub(crate) struct RawConfig {
     /// relative to the directory rustc runs in. State does not move between
     /// checkouts when the target directory is outside that directory, or, away
     /// from Apple platforms, with `split-debuginfo=unpacked`, unless the output
-    /// path is the same. Needs rustc 1.100 or newer; it does nothing for
+    /// path is the same. On Linux, a program with debug info also needs its
+    /// target directory on the same filesystem as the cache. Needs rustc 1.100
+    /// or newer; it does nothing for
     /// Clippy, for a build that sets
     /// `RUSTC_BOOTSTRAP` itself, or, on stable and beta, for one that passes a
     /// `-Z` flag. Results compiled this way have keys of their own. This may
