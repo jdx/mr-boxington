@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.26.0...mbx-cache-rustc-v0.26.1) - 2026-12-25
+
+### Added
+
+- *(rustc)* cache builds that pass `-C linker-features=-lld` ([#1371](https://github.com/jdx/mr-boxington/pull/1371))
+- *(cache)* cache Linux links that select a linker with -B ([#1369](https://github.com/jdx/mr-boxington/pull/1369))
+
+### Fixed
+
+- *(cache)* stop restoring native-CPU and SQLx results where they are wrong ([#1370](https://github.com/jdx/mr-boxington/pull/1370))
+- *(rustc)* key Linux links by the linker the driver runs ([#1372](https://github.com/jdx/mr-boxington/pull/1372))
+
 ## [0.26.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.25.3...mbx-cache-rustc-v0.26.0) - 2026-12-20
 
 ### Added

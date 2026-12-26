@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.7](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.6...mbx-cache-store-v0.3.7) - 2026-12-25
+
+### Fixed
+
+- *(cache)* stop directory exports from deleting unrelated folders ([#1381](https://github.com/jdx/mr-boxington/pull/1381))
+- *(gc)* recognize deleted checkouts when the cache is on another volume ([#1326](https://github.com/jdx/mr-boxington/pull/1326))
+
+### Other
+
+- fix the random macOS lock failure and unblock the release PR ([#1376](https://github.com/jdx/mr-boxington/pull/1376))
+
 ## [0.3.6](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.5...mbx-cache-store-v0.3.6) - 2026-12-20
 
 ### Other

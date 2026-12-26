@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.32](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.31...mbx-cache-cargo-v0.3.32) - 2026-12-25
+
+### Other
+
+- updated the following local packages: mbx-cache-core
+
 ## [0.3.31](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.30...mbx-cache-cargo-v0.3.31) - 2026-12-20
 
 ### Other
