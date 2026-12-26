@@ -469,6 +469,9 @@ impl Analysis {
                 ("cold", Some("discarded")) => {
                     "started empty: discarded because it could hide a changed file".into()
                 }
+                ("cold", Some("rustc-failed")) => {
+                    "started empty: discarded because rustc failed when it started from it".into()
+                }
                 ("cold", _) => "started empty".into(),
                 (other, _) => other.to_string(),
             };
