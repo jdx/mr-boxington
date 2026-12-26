@@ -89,7 +89,7 @@ const EMPTIED_MARKER_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 
 const RECORD_FILE: &str = "checkout.json";
 const RECORD_VERSION: u8 = 1;
-const LOCKS_DIR: &str = ".locks";
+pub(crate) const LOCKS_DIR: &str = ".locks";
 const REGISTRAR_FILE: &str = "registrar.lock";
 const EPOCH_FILE: &str = "epoch";
 const COPY_STATE_EPOCH: u64 = 1;

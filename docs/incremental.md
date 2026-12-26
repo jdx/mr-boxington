@@ -445,6 +445,11 @@ workspace members is normally the workspace root.
   an absolute path, so state fits only a checkout that uses the same one. So
   does `split-debuginfo=unpacked` away from Apple platforms, where the debug
   info finds its files by that path.
+- **On Linux, keep the target directory and the mbx cache on one filesystem.**
+  A program with debug info records where each dependency was loaded from, so
+  mbx hard-links them to one path for every checkout while it compiles. Where
+  it cannot link them, the program is rebuilt in full in a new checkout.
+  Libraries are unaffected.
 - **It needs rustc 1.100 or newer.** With an older compiler the setting does
   nothing.
 - **It uses `RUSTC_BOOTSTRAP` on stable and beta.** The flag is unstable, so
