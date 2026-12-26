@@ -1941,8 +1941,15 @@ pub(crate) fn holds_damaged_object(unit: &Path) -> bool {
 fn object_is_damaged(bytes: &[u8]) -> bool {
     use object::{Object as _, ObjectSection as _};
 
-    // Kinds the reader is built without: WebAssembly and LLVM bitcode.
-    const UNREAD: [&[u8]; 3] = [b"\0asm", b"BC\xC0\xDE", b"\xDE\xC0\x17\x0B"];
+    // Kinds the reader is built without: WebAssembly, LLVM bitcode, and AIX's
+    // 32-bit and 64-bit XCOFF.
+    const UNREAD: [&[u8]; 5] = [
+        b"\0asm",
+        b"BC\xC0\xDE",
+        b"\xDE\xC0\x17\x0B",
+        b"\x01\xDF",
+        b"\x01\xF7",
+    ];
     if UNREAD.iter().any(|magic| bytes.starts_with(magic)) {
         return false;
     }
@@ -4063,8 +4070,11 @@ mod tests {
         std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
         assert!(holds_damaged_object(&unit));
         // rustc keeps LLVM bitcode under the same name for some builds.
-        std::fs::write(&path, b"BC\xc0\xde and more").unwrap();
-        assert!(!holds_damaged_object(&unit));
+        // The reader knows neither that nor AIX's XCOFF.
+        for unread in [b"BC\xc0\xde and more".as_slice(), b"\x01\xf7 and more"] {
+            std::fs::write(&path, unread).unwrap();
+            assert!(!holds_damaged_object(&unit));
+        }
     }
 
     #[test]

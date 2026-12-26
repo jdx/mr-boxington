@@ -1222,11 +1222,20 @@ fn compile_cached(
                     deferred = true;
                     heard = Heard::Lines(forwarded_lines(&output.stderr, defer));
                 }
-                input_snapshots = crate::util::snapshot_compiler_inputs(
-                    required_inputs.iter().map(PathBuf::as_path),
-                    Some(&source),
-                );
-                compilation_started = SystemTime::now();
+                if let Some(fetched) = &mut fetched_state {
+                    fetched.restored = false;
+                }
+                // Once Cargo has heard of the first attempt's metadata, crates
+                // may be compiling against it. The second attempt then has to
+                // compile the same inputs, so an edit since the first began
+                // still discards the result.
+                if !(live && announces_artifact(&output.stderr)) {
+                    input_snapshots = crate::util::snapshot_compiler_inputs(
+                        required_inputs.iter().map(PathBuf::as_path),
+                        Some(&source),
+                    );
+                    compilation_started = SystemTime::now();
+                }
                 let mut command = compile_command(!recompiled_unmapped);
                 if let Some(permit) = &permit {
                     permit.mark_held(&mut command);
@@ -6998,6 +7007,12 @@ fn forwarded_lines(stderr: &[u8], defer: Defer) -> Vec<u8> {
 fn is_artifact_notification(line: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(line)
         .is_ok_and(|message| !message["artifact"].is_null() && !message["emit"].is_null())
+}
+
+fn announces_artifact(stderr: &[u8]) -> bool {
+    stderr
+        .split(|byte| *byte == b'\n')
+        .any(is_artifact_notification)
 }
 
 /// Unlink what an earlier restore linked where a compilation about to run

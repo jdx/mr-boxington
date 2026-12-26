@@ -3820,6 +3820,12 @@ fn incremental_states(
 
 /// A compiler that leaves damaged incremental state behind while `damage`
 /// names a file pattern, and logs each compilation of the fixture.
+///
+/// It also crashes on a query cache it cut short, as rustc 1.100 does. Older
+/// ones, 1.94 among them, warn and go on, which leaves nothing to test.
+///
+/// While `edit` exists, it finishes the fixture, adds that text to its source
+/// and crashes, once.
 #[cfg(unix)]
 struct DamagingRustc {
     directory: tempfile::TempDir,
@@ -3833,10 +3839,28 @@ impl DamagingRustc {
         std::fs::write(
             &wrapper,
             r#"#!/bin/sh
-"$TEST_REAL_RUSTC" "$@"
-status=$?
 here=$(dirname "$0")
 case " $* " in *" --crate-name fixture "*) echo compiled >> "$here/log";; esac
+for argument in "$@"; do
+  case "$argument" in *incremental=*)
+    find "${argument#*incremental=}" -type f -name query-cache.bin 2>/dev/null | while read -r file; do
+      if [ -e "$here/half" ] && cmp -s "$file" "$here/half"; then
+        echo "thread 'rustc' panicked: failed to load disk-cache" >&2
+        exit 101
+      fi
+    done || exit 101;;
+  esac
+done
+"$TEST_REAL_RUSTC" "$@"
+status=$?
+case " $* " in *" --crate-name fixture "*)
+  if [ -e "$here/edit" ]; then
+    cat "$here/edit" >> src/lib.rs
+    rm "$here/edit"
+    echo "thread 'rustc' panicked: late" >&2
+    exit 101
+  fi;;
+esac
 if [ -e "$here/damage" ] && [ "$status" -eq 0 ]; then
   for argument in "$@"; do
     case "$argument" in *incremental=*)
@@ -3975,6 +3999,51 @@ fn damaged_shared_state_is_replaced_instead_of_failing_each_build() {
             assert!(states.contains(&state), "{state:?}: {states:?}");
         }
     }
+}
+
+/// Cargo starts dependents as soon as it hears of a crate's metadata. A crash
+/// after that must not end in a result compiled from a later edit.
+#[cfg(unix)]
+#[test]
+fn an_edit_during_a_late_crash_discards_the_retried_result() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let rustc = DamagingRustc::new();
+    let root = project.path();
+    write_project(root);
+    let (output, _) = rustc.build_on_a_new_machine(root, store.path(), None);
+    assert!(output.status.success());
+    let append = |text: &str| {
+        let path = root.join("src/lib.rs");
+        let source = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, source + text).unwrap();
+    };
+
+    // Without an edit, the second attempt stands.
+    append("pub fn first() {}\n");
+    std::fs::write(rustc.directory.path().join("edit"), "").unwrap();
+    let (output, log) = rustc.build_on_a_new_machine(root, store.path(), None);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(log, ["compiled", "compiled"], "{stderr}");
+    let states = incremental_states(store.path(), |_| true);
+    let failed = ("cold".to_string(), Some("rustc-failed".to_string()));
+    assert!(states.contains(&failed), "{states:?}");
+    let report = std::fs::read(rustc.directory.path().join("report.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&report).unwrap();
+    assert_eq!(count(&report, "shared_state_restored_compilations"), 0);
+
+    append("pub fn second() {}\n");
+    let edit = "pub fn during() {}\n";
+    std::fs::write(rustc.directory.path().join("edit"), edit).unwrap();
+    let (output, log) = rustc.build_on_a_new_machine(root, store.path(), None);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert_eq!(log, ["compiled", "compiled"], "{stderr}");
+    assert!(
+        stderr.contains("compilation result was discarded"),
+        "{stderr}"
+    );
 }
 
 /// An error in the crate is reported at once and once, with the state kept.
