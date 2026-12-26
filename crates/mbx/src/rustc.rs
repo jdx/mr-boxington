@@ -1198,7 +1198,10 @@ fn compile_cached(
     }
     // The linker was given the output directory through `target`, which the
     // debug map's prefix does not cover. Name those objects as it would have,
-    // before anything reads or stores the program.
+    // before anything reads or stores the program. A program that could not be
+    // rewritten is still the one rustc linked: the compilation stands, and only
+    // storing it is skipped.
+    let mut debug_map_failure = None;
     if out_dir_as_given
         && cwd_remapped
         && output.status.success()
@@ -1206,8 +1209,11 @@ fn compile_cached(
     {
         for path in &outputs.files {
             let path = working_dir.join(path);
-            if outputs.is_executable(&path) && path.is_file() {
-                crate::debug_map::make_relative(&path, Path::new(prefix))?;
+            if outputs.is_executable(&path)
+                && path.is_file()
+                && let Err(error) = crate::debug_map::make_relative(&path, Path::new(prefix))
+            {
+                debug_map_failure = Some(error);
             }
         }
     }
@@ -1616,6 +1622,9 @@ fn compile_cached(
                         record_learned_baseline(&compilation, &discovered);
                     }
                     prefix_linkers.require_unchanged()?;
+                    if let Some(error) = &debug_map_failure {
+                        bail!("its debug map was not made relative: {error:#}");
+                    }
                     // The action names a published result, and also a build
                     // script whose runs are cached under it. Nothing is looked
                     // up under any other private one, so an edited binary does
