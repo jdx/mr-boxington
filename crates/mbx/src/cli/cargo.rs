@@ -1869,8 +1869,11 @@ pub(super) fn exit_code(status: std::process::ExitStatus) -> ExitCode {
 
 #[cfg(not(unix))]
 pub(super) fn exit_code(status: std::process::ExitStatus) -> ExitCode {
+    // Windows codes are 32 bits wide, and keeping the low byte would report 256
+    // as success. One that does not fit is a plain failure, as in the
+    // interactive view.
     match status.code() {
-        Some(code) => ExitCode::from(code as u8),
+        Some(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         None => ExitCode::FAILURE,
     }
 }

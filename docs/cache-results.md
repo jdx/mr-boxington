@@ -108,7 +108,7 @@ Categories marked expected are routine compiler probes with no output to
 cache. Here the `incremental` group, from
 [Cargo incremental mode](/incremental#cargo-incremental-mode), is the one the
 build could act on. `mbx explain` preserves Cargo's exit status after printing
-the explanation.
+the explanation, except that a Windows exit code outside 0–255 is reported as 1.
 
 Actionable bypasses carry their remediation with the reason that produced
 them, and `mbx explain` prints it in place of the category's general guidance.
