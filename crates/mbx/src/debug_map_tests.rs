@@ -221,7 +221,10 @@ fn names_under_the_prefix_become_relative_however_they_are_spelled() {
     let cache = tempfile::tempdir().unwrap();
     let profile = cache.path().join("debug");
     std::fs::create_dir_all(profile.join("deps")).unwrap();
-    let checkout = tempfile::tempdir().unwrap();
+    let checkout = tempfile::Builder::new()
+        .prefix("work (copy) ")
+        .tempdir()
+        .unwrap();
     std::os::unix::fs::symlink(cache.path(), checkout.path().join("target")).unwrap();
     let through_link = checkout.path().join("target/debug/deps");
     // Objects need not exist any more: rustc deletes some after linking.

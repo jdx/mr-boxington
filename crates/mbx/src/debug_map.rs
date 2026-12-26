@@ -668,8 +668,12 @@ pub(crate) fn make_relative(program: &Path, prefix: &Path) -> Result<()> {
     };
     let renamed = entries(&bytes, &layout)
         .filter_map(|(symbol, name)| {
-            // The member of `archive(member)` is no part of the path.
-            let file = name.split_once('(').map_or(name, |(archive, _)| archive);
+            // The member of `archive(member)` is no part of the path, and the
+            // directories in the path may hold parentheses of their own.
+            let file = name
+                .strip_suffix(')')
+                .and_then(|name| name.rsplit_once('('))
+                .map_or(name, |(archive, _)| archive);
             let file = Path::new(file);
             if !file.is_absolute() {
                 return None;
