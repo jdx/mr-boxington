@@ -9,7 +9,11 @@
 //!
 //! Cargo keeps dependencies under the checkout's target directory, so rustc is
 //! given hard links to them in one directory named for the unit. Only the
-//! compiler sees those paths; the links are removed once it exits.
+//! compiler sees those paths; the links are removed once it exits, or by
+//! [`sweep`] where nothing was left to remove them.
+//!
+//! A hard link is reached without passing the directories above the file it
+//! names, so only its owner may enter the directory holding the links.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -17,6 +21,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, WrapErr, bail};
+
+/// Where the links are, under an incremental root's lock directory.
+pub(crate) const DIRECTORY: &str = "externs";
 
 /// A compiler command line whose dependencies are read from `directory`.
 pub(crate) struct StableExterns {
@@ -101,15 +108,11 @@ pub(crate) fn link(
     let parent = directory
         .parent()
         .ok_or_else(|| eyre::eyre!("no directory to link dependencies into"))?;
-    std::fs::create_dir_all(parent)?;
+    create_private(parent)?;
+    sweep(parent);
     let mut lock = fslock::LockFile::open(&directory.with_extension("lock"))?;
     if !lock.try_lock()? {
         return Ok(None);
-    }
-    // Left by a compilation that was killed.
-    match std::fs::remove_dir_all(directory) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-        _ => {}
     }
     std::fs::create_dir(directory)?;
     let mut linked = StableExterns {
@@ -146,6 +149,39 @@ pub(crate) fn link(
         linked._response_files.push(file);
     }
     Ok((!links.sources.is_empty()).then_some(linked))
+}
+
+/// Remove the links of compilations that were killed before they could. Those
+/// still compiling hold their directory's lock and are left alone.
+pub(crate) fn sweep(parent: &Path) {
+    let Ok(listing) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for directory in listing.flatten().map(|entry| entry.path()) {
+        if !directory.is_dir() {
+            continue;
+        }
+        let Ok(mut lock) = fslock::LockFile::open(&directory.with_extension("lock")) else {
+            continue;
+        };
+        if lock.try_lock().unwrap_or(false)
+            && let Err(error) = std::fs::remove_dir_all(&directory)
+        {
+            log::debug!("could not remove {}: {error}", directory.display());
+        }
+    }
+}
+
+/// Create `directory` for its owner alone, or fail where that cannot be had.
+fn create_private(directory: &Path) -> Result<()> {
+    std::fs::create_dir_all(directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+            .wrap_err_with(|| format!("could not restrict {}", directory.display()))?;
+    }
+    Ok(())
 }
 
 struct Links<'a> {
@@ -305,12 +341,14 @@ mod tests {
         let linked = link(&given, root, &directory).unwrap().unwrap();
 
         let dir = directory.display();
+        let a = directory.join("liba-1.rlib");
+        let a = a.display();
         assert_eq!(
             linked.arguments,
             arguments(&[
                 "--extern",
-                &format!("a={dir}/liba-1.rlib"),
-                &format!("--extern=priv:a={dir}/liba-1.rlib"),
+                &format!("a={a}"),
+                &format!("--extern=priv:a={a}"),
                 "--extern",
                 "proc_macro",
                 "-L",
@@ -347,6 +385,42 @@ mod tests {
             rewritten,
             format!("--extern\na={}\n", directory.join("liba-1.rlib").display())
         );
+    }
+
+    #[test]
+    fn links_nothing_holds_are_removed() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        std::fs::write(root.join("liba-1.rlib"), "a").unwrap();
+        let parent = root.join("stable");
+        let given = arguments(&["--extern", "a=liba-1.rlib"]);
+        let held = link(&given, root, &parent.join("held")).unwrap().unwrap();
+        // What a killed compilation leaves: links under a lock nothing holds.
+        let abandoned = parent.join("abandoned");
+        std::fs::create_dir(&abandoned).unwrap();
+        std::fs::hard_link(root.join("liba-1.rlib"), abandoned.join("liba-1.rlib")).unwrap();
+
+        sweep(&parent);
+
+        assert!(!abandoned.exists());
+        assert!(parent.join("held").exists());
+        drop(held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_reaches_the_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        std::fs::write(root.join("liba-1.rlib"), "a").unwrap();
+        let parent = root.join("stable");
+        let given = arguments(&["--extern", "a=liba-1.rlib"]);
+
+        let _linked = link(&given, root, &parent.join("unit")).unwrap();
+
+        let mode = std::fs::metadata(&parent).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

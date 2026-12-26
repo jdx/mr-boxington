@@ -3057,7 +3057,7 @@ fn link_stable_externs(
     let directory = incremental_root()?
         .parent()?
         .join(incremental::LOCKS_DIR)
-        .join("externs")
+        .join(crate::stable_externs::DIRECTORY)
         .join(unit.file_name()?);
     crate::stable_externs::link(arguments, working_dir, &directory).unwrap_or_else(|error| {
         session::report_shim_debug(&format!(

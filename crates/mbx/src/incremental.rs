@@ -451,6 +451,10 @@ fn collect_with_retire_and_unlink(
     >,
 ) -> Result<PruneOutcome> {
     let swept_bytes = sweep_retired(root, dry_run);
+    if !dry_run {
+        let externs = root.join(LOCKS_DIR).join(crate::stable_externs::DIRECTORY);
+        crate::stable_externs::sweep(&externs);
+    }
     let now = now_secs();
     // A preview's retired sweep is projected separately; real sweeps leave
     // any survivors in the snapshot so their bytes stay against the budget.
