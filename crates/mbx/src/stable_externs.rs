@@ -13,7 +13,8 @@
 //! [`sweep`] where nothing was left to remove them.
 //!
 //! A hard link is reached without passing the directories above the file it
-//! names, so only its owner may enter the directory holding the links.
+//! names, so only its owner may enter the directory holding the links. A
+//! Windows host, where mbx does not restrict it, compiles without them.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -50,7 +51,7 @@ pub(crate) fn needed(arguments: &[OsString], target: Option<&str>) -> bool {
             .all(|without| !target.contains(without)),
         None => !cfg!(any(target_os = "macos", target_env = "msvc")),
     };
-    gdb_target && has_debug_info(arguments) && !records_dependency_paths(arguments)
+    cfg!(unix) && gdb_target && has_debug_info(arguments) && !records_dependency_paths(arguments)
 }
 
 /// Whether what rustc writes would name the links, which do not outlive it:
@@ -300,6 +301,7 @@ mod tests {
         values.iter().map(OsString::from).collect()
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_debug_info_on_a_gdb_target_needs_links() {
         let linux = Some("x86_64-unknown-linux-gnu");
