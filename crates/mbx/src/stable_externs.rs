@@ -277,8 +277,10 @@ impl Links<'_> {
                 source.display()
             ),
             None => {
-                // A symlink would not do: rustc resolves it.
-                std::fs::hard_link(source, &link)
+                // A symlink would not do: rustc resolves it. Nor would a hard
+                // link to one, which leads nowhere from here if it is relative.
+                std::fs::canonicalize(source)
+                    .and_then(|file| std::fs::hard_link(file, &link))
                     .wrap_err_with(|| format!("could not link {}", source.display()))?;
                 self.sources.insert(name.to_owned(), source.to_path_buf());
             }
@@ -407,6 +409,21 @@ mod tests {
         assert!(!abandoned.exists());
         assert!(parent.join("held").exists());
         drop(held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_symlink_links_the_file_it_names() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        std::fs::write(root.join("real"), "a").unwrap();
+        std::os::unix::fs::symlink("real", root.join("liba-1.rlib")).unwrap();
+        let unit = root.join("stable").join("unit");
+        let given = arguments(&["--extern", "a=liba-1.rlib"]);
+
+        let _linked = link(&given, root, &unit).unwrap().unwrap();
+
+        assert_eq!(std::fs::read(unit.join("liba-1.rlib")).unwrap(), b"a");
     }
 
     #[cfg(unix)]
