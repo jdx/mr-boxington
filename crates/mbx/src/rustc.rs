@@ -1230,8 +1230,8 @@ fn compile_cached(
                 }
                 // Once Cargo has heard of the first attempt's metadata, crates
                 // may be compiling against it. The second attempt then has to
-                // compile the same inputs, so an edit since the first began
-                // discards the result, a module's included.
+                // compile the same inputs, which is checked below against what
+                // they were before the first.
                 replaces_announced = live && announces_artifact(&output.stderr);
                 if !replaces_announced {
                     input_snapshots = crate::util::snapshot_compiler_inputs(
@@ -1322,7 +1322,10 @@ fn compile_cached(
                 u64::try_from(after.saturating_sub(before).as_nanos()).unwrap_or(u64::MAX)
             })
     });
-    let retry_out_dir = retry_out_dir.filter(|_| shared_out_dir_write_failed(&output));
+    // A third attempt could not be held to the inputs of an announced first
+    // one: it writes some of its own. The next build has no state to fail over.
+    let retry_out_dir =
+        retry_out_dir.filter(|_| !replaces_announced && shared_out_dir_write_failed(&output));
     if deferred && retry_out_dir.is_none() {
         // No retry: release the diagnostics held back, so that from here on
         // the output counts as forwarded like any other.
@@ -1409,12 +1412,7 @@ fn compile_cached(
                 &portable,
                 &retry_snapshots,
             )
-            && discard_modified_compiler_result(
-                &outputs,
-                &retry_snapshots,
-                replaces_announced,
-                &error,
-            )
+            && discard_modified_compiler_result(&outputs, &retry_snapshots, &error)
         {
             return Ok(ExitCode::FAILURE);
         }
@@ -1496,32 +1494,51 @@ fn compile_cached(
         },
         shared_state: fetched_state,
     });
+    // Crates may already be compiled against the attempt this one replaced, so
+    // the result stands only if its inputs are known to be the same. That is
+    // not left to the publication below, which not every result reaches and
+    // which forgives an edited module.
+    if replaces_announced
+        && output.status.success()
+        && let Err(error) = validate_compiler_inputs(
+            &invocation,
+            &outputs,
+            &working_dir,
+            &portable,
+            compilation_started,
+            &input_snapshots,
+        )
+    {
+        discard_compiler_result(&outputs, &error);
+        session::record_compiler_invocation_with_metadata(
+            recorded_outcome,
+            Some(&timing.crate_name),
+            timing.duration_ns,
+            current_diagnostic,
+            metadata,
+        );
+        if !forwarded {
+            let _ = replay_bytes(&[], &output.stderr);
+        }
+        return Ok(ExitCode::FAILURE);
+    }
     if output.status.success()
         && let Some(inputs) = &portable.build_script_inputs
         && let Err(error) = inputs.verify()
     {
-        let invalid = discard_modified_compiler_result(
-            &outputs,
-            &input_snapshots,
-            replaces_announced,
-            &error,
-        ) || (verification.is_none()
-            && validate_compiler_inputs(
-                &invocation,
-                &outputs,
-                &working_dir,
-                &portable,
-                compilation_started,
-                &input_snapshots,
-            )
-            .is_err_and(|error| {
-                discard_modified_compiler_result(
+        let invalid = discard_modified_compiler_result(&outputs, &input_snapshots, &error)
+            || (verification.is_none()
+                && validate_compiler_inputs(
+                    &invocation,
                     &outputs,
+                    &working_dir,
+                    &portable,
+                    compilation_started,
                     &input_snapshots,
-                    replaces_announced,
-                    &error,
                 )
-            }));
+                .is_err_and(|error| {
+                    discard_modified_compiler_result(&outputs, &input_snapshots, &error)
+                }));
         // A shadow compilation still audits the cached outputs below. That
         // path records the invocation and validates rustc's own dep-info;
         // ordinary bypasses and invalid results finish here instead.
@@ -1571,12 +1588,7 @@ fn compile_cached(
                 &input_snapshots,
             )
         {
-            if discard_modified_compiler_result(
-                &outputs,
-                &input_snapshots,
-                replaces_announced,
-                &error,
-            ) {
+            if discard_modified_compiler_result(&outputs, &input_snapshots, &error) {
                 // The same reasoning as the discard below the publication
                 // path: Cargo may already have read the notification.
                 if !forwarded {
@@ -1795,14 +1807,7 @@ fn compile_cached(
         }
         match publication {
             Ok(diagnostic) => current_diagnostic = diagnostic,
-            Err(error)
-                if discard_modified_compiler_result(
-                    &outputs,
-                    &input_snapshots,
-                    replaces_announced,
-                    &error,
-                ) =>
-            {
+            Err(error) if discard_modified_compiler_result(&outputs, &input_snapshots, &error) => {
                 compiler_input_invalid = true;
             }
             Err(error) => session::report_unstored("result", &error),
@@ -2331,24 +2336,17 @@ fn forward_stream_deferring(
 /// a pre-compilation file snapshot instead means the artifact cannot be
 /// trusted. A timestamp-only overlap remains a conservative cache bypass: it
 /// is not reliable enough across skewed filesystem clocks to fail the build.
-/// `replaces_announced` says that crates may have been compiled against the
-/// metadata of an earlier attempt. Then it does fail the build: a module has no
-/// snapshot, and an edited one would leave them built against other metadata.
 fn compiler_input_was_modified(
     error: &eyre::Report,
     input_snapshots: &std::io::Result<BTreeMap<PathBuf, FileSnapshot>>,
-    replaces_announced: bool,
 ) -> bool {
     match error.downcast_ref::<BypassReason>() {
         Some(BypassReason::InputChanged(_) | BypassReason::BuildScriptInputsChanged(_)) => true,
-        Some(BypassReason::InputModifiedDuringCompilation(path)) => {
-            replaces_announced
-                || input_snapshots
-                    .as_ref()
-                    .ok()
-                    .and_then(|snapshots| snapshots.get(path))
-                    .is_some_and(FileSnapshot::proves_content_change)
-        }
+        Some(BypassReason::InputModifiedDuringCompilation(path)) => input_snapshots
+            .as_ref()
+            .ok()
+            .and_then(|snapshots| snapshots.get(path))
+            .is_some_and(FileSnapshot::proves_content_change),
         _ => false,
     }
 }
@@ -2357,19 +2355,23 @@ fn compiler_input_was_modified(
 fn discard_modified_compiler_result(
     outputs: &RustcOutputs,
     input_snapshots: &std::io::Result<BTreeMap<PathBuf, FileSnapshot>>,
-    replaces_announced: bool,
     error: &eyre::Report,
 ) -> bool {
-    if !compiler_input_was_modified(error, input_snapshots, replaces_announced) {
+    if !compiler_input_was_modified(error, input_snapshots) {
         return false;
     }
+    discard_compiler_result(outputs, error);
+    true
+}
+
+/// Remove a successful compiler result and say why.
+fn discard_compiler_result(outputs: &RustcOutputs, error: &eyre::Report) {
     if let Err(discard_error) = discard_compiler_outputs(outputs) {
         session::report_shim_warning(&format!(
             "some invalid compiler outputs could not be removed: {discard_error:#}"
         ));
     }
     session::report_shim_error(&format!("compilation result was discarded: {error:#}"));
-    true
 }
 
 fn validate_compiler_inputs(
@@ -2561,7 +2563,7 @@ fn compile_execution_only_build_script(
             &input_snapshots,
         )
     {
-        if discard_modified_compiler_result(outputs, &input_snapshots, false, &error) {
+        if discard_modified_compiler_result(outputs, &input_snapshots, &error) {
             if !forwarded {
                 let _ = replay_bytes(&[], &output.stderr);
             }

@@ -1381,19 +1381,17 @@ fn only_compiler_input_mutations_invalidate_local_outputs() {
         eyre::Report::new(BypassReason::InputChanged(path.clone())).wrap_err("publication failed");
     let overlapping = eyre::Report::new(BypassReason::InputModifiedDuringCompilation(path));
 
-    assert!(compiler_input_was_modified(&changed, &snapshots, false));
+    assert!(compiler_input_was_modified(&changed, &snapshots));
     assert!(compiler_input_was_modified(
         &eyre::Report::new(BypassReason::BuildScriptInputsChanged(
             "target/debug/build/fixture/output".into()
         )),
-        &snapshots,
-        false
+        &snapshots
     ));
-    assert!(compiler_input_was_modified(&overlapping, &snapshots, false));
+    assert!(compiler_input_was_modified(&overlapping, &snapshots));
     assert!(!compiler_input_was_modified(
         &eyre::eyre!("the cache is unavailable"),
-        &snapshots,
-        false
+        &snapshots
     ));
 }
 
@@ -1405,14 +1403,7 @@ fn timestamp_only_input_overlap_does_not_invalidate_local_outputs() {
 
     assert!(!compiler_input_was_modified(
         &overlapping,
-        &Ok(BTreeMap::new()),
-        false
-    ));
-    // Unless crates may already be compiled against an earlier attempt.
-    assert!(compiler_input_was_modified(
-        &overlapping,
-        &Ok(BTreeMap::new()),
-        true
+        &Ok(BTreeMap::new())
     ));
 }
 
