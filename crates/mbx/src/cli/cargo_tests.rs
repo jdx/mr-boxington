@@ -1467,3 +1467,15 @@ fn nextest_compiles_only_when_it_builds_the_tests_it_uses() {
         );
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn a_windows_exit_code_wider_than_a_byte_stays_a_failure() {
+    use std::os::windows::process::ExitStatusExt as _;
+    let exit = |code| super::cargo::exit_code(std::process::ExitStatus::from_raw(code));
+    for code in [256, 512, 0xC000_0005] {
+        assert_eq!(exit(code), ExitCode::FAILURE, "{code:#x}");
+    }
+    assert_eq!(exit(0), ExitCode::SUCCESS);
+    assert_eq!(exit(101), ExitCode::from(101));
+}
