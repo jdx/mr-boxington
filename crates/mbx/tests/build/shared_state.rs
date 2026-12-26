@@ -940,6 +940,15 @@ fn shared_incremental_any_path_carries_state_to_another_checkout() {
         reused_objects(store.path(), "base") > 0,
         "rustc should reuse the unedited module's object"
     );
+    // A program's native link is where macOS builds name the output directory
+    // another way, which would change what rustc hashes for each checkout.
+    // Linux programs rebuild across checkouts for some other reason.
+    if cfg!(target_os = "macos") {
+        assert!(
+            reused_objects(store.path(), "above") > 0,
+            "rustc should reuse the program's objects"
+        );
+    }
     // Cargo passed an absolute `--out-dir`, and the dep-info says so whatever
     // rustc itself was given.
     let mut directories = vec![second.path().join("target")];

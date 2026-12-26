@@ -3340,6 +3340,21 @@ fn a_cwd_remapped_compile_names_its_output_directory_relative_to_the_checkout() 
 }
 
 #[test]
+fn the_output_directory_cargo_passed_is_put_back() {
+    let arguments = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+    let given = arguments(&["--out-dir", "/work/target/debug/deps", "src/main.rs"]);
+    let mut respelled = arguments(&["--out-dir", "/cache/debug/deps", "src/main.rs"]);
+    assert!(restore_out_dir(&mut respelled, &given));
+    assert_eq!(respelled, given);
+    assert!(!restore_out_dir(&mut respelled, &given));
+
+    let joined = arguments(&["--out-dir=/work/target/debug/deps"]);
+    let mut respelled = arguments(&["--out-dir=/cache/debug/deps"]);
+    assert!(restore_out_dir(&mut respelled, &joined));
+    assert_eq!(respelled, joined);
+}
+
+#[test]
 fn an_output_directory_outside_the_working_directory_stays_absolute() {
     let root = std::env::temp_dir().join("checkout");
     let outside = std::env::temp_dir().join("shared-target");

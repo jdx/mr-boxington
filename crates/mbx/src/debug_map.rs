@@ -343,6 +343,33 @@ impl LinkerSignature {
         })
     }
 
+    /// Hash the pages of `bytes` that `changed` touches into the signature
+    /// parsed from it, which keeps its size and place.
+    fn reseal<'a>(
+        &self,
+        bytes: &mut [u8],
+        code_limit: usize,
+        changed: impl Iterator<Item = &'a Range<usize>>,
+    ) -> Result<()> {
+        let page = usize::try_from(self.page_size)?;
+        let at = be_u32_at(bytes, code_limit + 16)
+            .ok_or_else(|| eyre::eyre!("signature has no CodeDirectory"))?;
+        let slots = code_limit + at as usize + self.header.len();
+        let dirty = changed
+            .flat_map(|range| range.start / page..=(range.end - 1) / page)
+            .collect::<std::collections::BTreeSet<_>>();
+        for index in dirty {
+            let start = index * page;
+            let end = (start + page).min(code_limit);
+            let hash: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes[start..end]).into();
+            bytes
+                .get_mut(slots + index * 32..slots + index * 32 + 32)
+                .ok_or_else(|| eyre::eyre!("signature has no hash for page {index}"))?
+                .copy_from_slice(&hash);
+        }
+        Ok(())
+    }
+
     /// The size [`Self::encode`] gives a signature over `pages` pages.
     fn encoded_size(&self, pages: u64) -> Option<usize> {
         let hashes = usize::try_from(pages).ok()?.checked_mul(32)?;
@@ -624,28 +651,79 @@ fn writable(permissions: std::fs::Permissions) -> std::fs::Permissions {
     permissions
 }
 
-/// Make the debug map of `program` name its objects under `prefix` by absolute
-/// path, signing it again if it was signed. The new program is renamed into
-/// place, so a copy the store shares through a hard link is left alone.
-pub(crate) fn make_absolute(program: &Path, prefix: &Path) -> Result<()> {
-    #[cfg(unix)]
-    match patch(program, prefix)? {
-        Patched::Rewritten | Patched::Unchanged => return Ok(()),
-        Patched::Unsupported => {}
-    }
-    let bytes =
+/// Name each object the debug map of `program` records under `prefix`, however
+/// the directories are spelled, relative to it: what `-oso_prefix` writes for
+/// a name that starts with the prefix itself.
+///
+/// The names are shortened where they are, so nothing in the program moves.
+#[cfg(unix)]
+pub(crate) fn make_relative(program: &Path, prefix: &Path) -> Result<()> {
+    let mut bytes =
         std::fs::read(program).wrap_err_with(|| format!("failed to read {}", program.display()))?;
-    let Some((rebased, signed)) = rebased(&bytes, prefix) else {
+    let Ok(prefix) = prefix.canonicalize() else {
         return Ok(());
     };
+    let Some(layout) = layout(&bytes) else {
+        return Ok(());
+    };
+    let renamed = entries(&bytes, &layout)
+        .filter_map(|(symbol, name)| {
+            // The member of `archive(member)` is no part of the path.
+            let file = name.split_once('(').map_or(name, |(archive, _)| archive);
+            let file = Path::new(file);
+            if !file.is_absolute() {
+                return None;
+            }
+            let directory = file.parent()?.canonicalize().ok()?;
+            let relative = directory
+                .strip_prefix(&prefix)
+                .ok()?
+                .join(file.file_name()?);
+            let mut relative = relative.to_str()?.to_owned();
+            relative.push_str(&name[file.as_os_str().len()..]);
+            let at = layout.strings.start + u32_at(&bytes, symbol)? as usize;
+            (relative.len() <= name.len()).then(|| (at..at + name.len(), relative))
+        })
+        .collect::<Vec<_>>();
+    if renamed.is_empty() {
+        return Ok(());
+    }
+    let signed = layout.signature.map(|(_, code_limit)| code_limit);
+    // Read before the names change.
+    let signature = signed.and_then(|code_limit| {
+        Some((
+            code_limit,
+            LinkerSignature::parse(bytes.get(code_limit..)?, code_limit)?,
+        ))
+    });
+    for (range, name) in &renamed {
+        bytes[range.clone()].fill(0);
+        bytes[range.start..range.start + name.len()].copy_from_slice(name.as_bytes());
+    }
+    if let Some((code_limit, signature)) = &signature {
+        let ranges = renamed.iter().map(|(range, _)| range);
+        signature.reseal(&mut bytes, *code_limit, ranges)?;
+    }
+    replace(program, &bytes, signed.is_some() && signature.is_none())
+}
+
+/// Only ld64 writes a debug map, and only Apple hosts run it.
+#[cfg(not(unix))]
+pub(crate) fn make_relative(_program: &Path, _prefix: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Rename a program holding `bytes` over `program`, signing it again first when
+/// `resign` says its signature no longer covers it.
+fn replace(program: &Path, bytes: &[u8], resign: bool) -> Result<()> {
     let (Some(directory), Some(name)) = (program.parent(), program.file_name()) else {
         return Ok(());
     };
     let staging = tempfile::tempdir_in(directory)?;
     let staged = staging.path().join(name);
-    std::fs::write(&staged, rebased)?;
+    std::fs::write(&staged, bytes)?;
     std::fs::set_permissions(&staged, writable(std::fs::metadata(program)?.permissions()))?;
-    if signed {
+    if resign {
         let output = std::process::Command::new("/usr/bin/codesign")
             .args(["--force", "--sign", "-", "--identifier"])
             .arg(name)
@@ -662,6 +740,23 @@ pub(crate) fn make_absolute(program: &Path, prefix: &Path) -> Result<()> {
     std::fs::rename(&staged, program)
         .wrap_err_with(|| format!("failed to replace {}", program.display()))?;
     Ok(())
+}
+
+/// Make the debug map of `program` name its objects under `prefix` by absolute
+/// path, signing it again if it was signed. The new program is renamed into
+/// place, so a copy the store shares through a hard link is left alone.
+pub(crate) fn make_absolute(program: &Path, prefix: &Path) -> Result<()> {
+    #[cfg(unix)]
+    match patch(program, prefix)? {
+        Patched::Rewritten | Patched::Unchanged => return Ok(()),
+        Patched::Unsupported => {}
+    }
+    let bytes =
+        std::fs::read(program).wrap_err_with(|| format!("failed to read {}", program.display()))?;
+    let Some((rebased, signed)) = rebased(&bytes, prefix) else {
+        return Ok(());
+    };
+    replace(program, &rebased, signed)
 }
 
 #[cfg(test)]

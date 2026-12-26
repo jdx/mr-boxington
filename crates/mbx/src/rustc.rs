@@ -254,11 +254,7 @@ fn locate_debug_objects(arguments: &[OsString]) -> Result<()> {
     let Cow::Owned(extended) = with_oso_prefix(arguments, true) else {
         return Ok(());
     };
-    let Some(prefix) = extended
-        .last()
-        .and_then(|argument| argument.to_str())
-        .and_then(|argument| argument.strip_prefix("-Clink-arg=-Wl,-oso_prefix,"))
-    else {
+    let Some(prefix) = appended_oso_prefix(&extended) else {
         return Ok(());
     };
     let invocation =
@@ -278,6 +274,14 @@ fn locate_debug_objects(arguments: &[OsString]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The directory of the `-oso_prefix` [`with_oso_prefix`] appended.
+fn appended_oso_prefix(arguments: &[OsString]) -> Option<&str> {
+    arguments
+        .last()?
+        .to_str()?
+        .strip_prefix("-Clink-arg=-Wl,-oso_prefix,")
 }
 
 fn compile_cached(
@@ -535,8 +539,18 @@ fn compile_cached(
     .then(|| cwd_remap_for(rustc, &arguments, invocation.crate_name()))
     .flatten();
     // What the compiler is given beside that flag. The key is not affected.
+    // Whether it names a program's output directory as Cargo did, not as
+    // `with_oso_prefix` does.
+    let mut out_dir_as_given = false;
     let remapped = cwd_remap.map(|remap| {
-        let (arguments, prefix) = portable.for_cwd_remap(&arguments, &working_dir);
+        let (mut arguments, prefix) = portable.for_cwd_remap(&arguments, &working_dir);
+        // A managed `target` is a link out of the checkout, so the physical
+        // directory differs in every checkout. Build scripts and proc macros
+        // keep it: their bytes key other compilations, and a link naming
+        // objects by two spellings is not the same in every checkout.
+        if !matches!(unit_kind.as_deref(), Some("build-script" | "proc-macro")) {
+            out_dir_as_given = restore_out_dir(&mut arguments, cargo_arguments);
+        }
         let out_dir = RelativeOutDir::new(arguments, &working_dir, invocation.target());
         (remap, out_dir, prefix)
     });
@@ -1179,6 +1193,21 @@ fn compile_cached(
         session::report_shim_debug(&format!(
             "dep-info still names its outputs relatively: {error}"
         ));
+    }
+    // The linker was given the output directory through `target`, which the
+    // debug map's prefix does not cover. Name those objects as it would have,
+    // before anything reads or stores the program.
+    if out_dir_as_given
+        && cwd_remapped
+        && output.status.success()
+        && let Some(prefix) = appended_oso_prefix(&arguments)
+    {
+        for path in &outputs.files {
+            let path = working_dir.join(path);
+            if outputs.is_executable(&path) && path.is_file() {
+                crate::debug_map::make_relative(&path, Path::new(prefix))?;
+            }
+        }
     }
     // Only now is it known which files the crate is compiled from. State that
     // could hide a change to an assembled file goes before anything uses it or
@@ -2854,6 +2883,43 @@ fn release_builds_sessions_from_scratch(rustc_version: &str) -> bool {
         (1, minor) => minor > 100,
         (major, _) => major > 1,
     }
+}
+
+/// Put the `--out-dir` Cargo passed back where `with_oso_prefix` replaced it,
+/// and say whether it had.
+fn restore_out_dir(arguments: &mut [OsString], given: &[OsString]) -> bool {
+    let value_of = |arguments: &[OsString], index: usize| {
+        if index > 0 && arguments[index - 1] == "--out-dir" {
+            Some((false, arguments[index].clone()))
+        } else {
+            let value = arguments[index].to_str()?.strip_prefix("--out-dir=")?;
+            Some((true, OsString::from(value)))
+        }
+    };
+    let Some((_, original)) = (0..given.len())
+        .rev()
+        .find_map(|index| value_of(given, index))
+    else {
+        return false;
+    };
+    let mut restored = false;
+    for index in 0..arguments.len() {
+        let Some((joined, value)) = value_of(arguments, index) else {
+            continue;
+        };
+        if value == original {
+            continue;
+        }
+        arguments[index] = if joined {
+            let mut flag = OsString::from("--out-dir=");
+            flag.push(&original);
+            flag
+        } else {
+            original.clone()
+        };
+        restored = true;
+    }
+    restored
 }
 
 /// The arguments of a compile that remaps its working directory, naming an
