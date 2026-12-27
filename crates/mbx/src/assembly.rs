@@ -112,7 +112,10 @@ pub(crate) fn assembles(source: &[u8]) -> bool {
                     let counts = any_use || importing || is_given_to_a_macro(&tokens[..at]);
                     pending.push((group.stream(), counts));
                 }
-                TokenTree::Ident(ident) if ident == "use" => importing = true,
+                // `use<...>` is a precise capture.
+                TokenTree::Ident(ident) if ident == "use" => {
+                    importing = !tokens.get(at + 1).is_some_and(|next| is_punct(next, '<'));
+                }
                 TokenTree::Ident(ident)
                     if matches!(name(ident).as_str(), "asm" | "global_asm" | "naked_asm")
                         && (any_use
@@ -521,6 +524,7 @@ mod tests {
             "const TEXT: &str = \"asm!(.incbin)\";",
             "pub mod asm { pub fn nop() {} } fn f() { asm::nop() }",
             "use std::fs; fn f(asm: u8) -> u8 { let global_asm = asm; global_asm }",
+            "fn f<'a>(asm: &'a u8) -> impl Sized + use<'a> { asm }",
             "fn main() {}",
         ] {
             assert!(!assembles(source.as_bytes()), "{source}");
