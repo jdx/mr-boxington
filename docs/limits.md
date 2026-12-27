@@ -175,8 +175,9 @@ file it is compiled from, including one read with `include_str!`, spells
 [no incremental state](/incremental#crates-that-assemble-a-file) for it. Other
 crates in the build are cached as usual. So is a crate without a build script
 that Cargo downloaded from a registry or a Git repository, since its files do
-not change. When mbx recognizes the crate only by compiling it, as in a fresh
-checkout, `mbx explain` lists it but the build summary counts a miss.
+not change. mbx may recognize the crate only by compiling it, as in a fresh
+checkout or with a Cargo that empties a unit's output directory first. Then
+`mbx explain` lists it, but the build summary counts an ordinary compilation.
 
 To cache the crate, read the file with `include_bytes!` or `include_str!`.
 

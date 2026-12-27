@@ -668,11 +668,9 @@ fn a_crate_that_assembles_a_file_is_not_cached() {
                     assert_eq!(log.matches("assembled-file\t").count(), 1, "{case}: {log}");
                     assert_eq!(run(project, "embeds"), format!("{blob}{edit}"), "{case}");
                     assert!(!stderr.contains("not stored"), "{case}: {stderr}");
-                    if fresh && index > 0 {
-                        assert_eq!(count(&stats, "hits"), 1, "{case}: {stats}");
-                    } else if index > 0 {
-                        assert_eq!(stats["bypasses"]["assembled-file"], 1, "{case}: {stats}");
-                    }
+                    // Only `plain` is restored, where there is no copy of it.
+                    let hits = u64::from(fresh && index > 0);
+                    assert_eq!(count(&stats, "hits"), hits, "{case}: {stats}");
                 }
             });
         }
