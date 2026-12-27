@@ -498,14 +498,11 @@ those macros when a file it is compiled from, including one read with
 compiles without state when it is edited, as it does in plain Cargo with
 `CARGO_INCREMENTAL=0`. Inline assembly without such a directive keeps its state.
 
-The cache does not record the file as an input either. Have the build script
-declare it with `cargo:rerun-if-changed`; otherwise, going back to earlier
-source can restore a result made from the old contents.
+Such a crate [is not cached](/limits#rust-crates-that-assemble-a-file) either.
 
 mbx does not see a directive that is put together from pieces, such as
 `concat!(".inc", "bin")`, or one that a dependency's macro brings in. For a
-crate like that, read the file with `include_bytes!`, or build with both
-`MBX_LEARNED_INCREMENTAL=0` and `MBX_SHARED_INCREMENTAL=0`. In
+crate like that, read the file with `include_bytes!`. In
 [Cargo incremental mode](#cargo-incremental-mode) Cargo keeps the state, and
 rustc's limit applies to every crate.
 

@@ -595,3 +595,80 @@ fn a_crate_that_assembles_a_file_keeps_no_state() {
     });
     assert!(stale.is_empty(), "{stale:#?}");
 }
+
+/// The cache key cannot name a file that rustc does not report, so going back
+/// to earlier source must not restore what the file held then, in this target
+/// directory or in a new one. Other crates are still cached.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_crate_that_assembles_a_file_is_not_cached() {
+    let cases = [("warm", false), ("fresh", true)];
+    std::thread::scope(|scope| {
+        for (case, fresh) in cases {
+            scope.spawn(move || {
+                let store = tempfile::tempdir().unwrap();
+                let project = tempfile::tempdir().unwrap();
+                let reports = tempfile::tempdir().unwrap();
+                let project = project.path();
+                let write = |name: &str, text: &str| {
+                    let path = project.join(name);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, text).unwrap();
+                };
+                write(
+                    "Cargo.toml",
+                    "[package]\nname = \"embeds\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                     [dependencies]\nplain = { path = \"plain\" }\n",
+                );
+                write(
+                    "plain/Cargo.toml",
+                    "[package]\nname = \"plain\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                );
+                write("plain/src/lib.rs", "pub fn plain() {}\n");
+                write(
+                    "src/embedded.rs",
+                    &format!(
+                        "core::arch::global_asm!(\".pushsection .rodata\", \
+                         \".globl embedded_blob\", \"embedded_blob:\", \
+                         \".incbin \\\"{}\\\"\", \".popsection\");\n\
+                         extern \"C\" {{ static embedded_blob: u8; }}\n\
+                         pub fn value() -> char {{ unsafe {{ embedded_blob as char }} }}\n",
+                        project.join("blob").display()
+                    ),
+                );
+                for (index, (blob, edit)) in [("a", 1), ("b", 2), ("c", 1)].into_iter().enumerate()
+                {
+                    write("blob", blob);
+                    write(
+                        "src/main.rs",
+                        &format!(
+                            "mod embedded;\nfn main() {{ plain::plain(); \
+                             println!(\"{{}}{edit}\", embedded::value()); }}\n"
+                        ),
+                    );
+                    if index == 0 {
+                        generate_lockfile(project);
+                    } else if fresh {
+                        fresh_runner(project, store.path());
+                    }
+                    let (stats, stderr) = build_with(
+                        project,
+                        store.path(),
+                        &reports.path().join(format!("{index}.json")),
+                        &[("CARGO_INCREMENTAL", "0")],
+                    );
+                    assert_eq!(run(project, "embeds"), format!("{blob}{edit}"), "{case}");
+                    assert!(!stderr.contains("not stored"), "{case}: {stderr}");
+                    if fresh && index > 0 {
+                        assert_eq!(count(&stats, "hits"), 1, "{case}: {stats}");
+                    } else if index > 0 {
+                        assert_eq!(stats["bypasses"]["assembled-file"], 1, "{case}: {stats}");
+                    }
+                }
+            });
+        }
+    });
+}

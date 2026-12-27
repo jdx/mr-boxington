@@ -434,6 +434,14 @@ fn compile_cached(
         forget_private_artifacts(&root, &outputs);
     }
     unrecorded_inputs(rustc, &working_dir, &invocation)?;
+    // Known before any lookup when the last dep-info is there. Without it, the
+    // lookup and the publication each find out from the files they are given.
+    if let Some(files) = compiled_files(&outputs.dep_info, &working_dir) {
+        refuse_untracked_assembly(
+            &working_dir.join(invocation.source()),
+            files.iter().map(PathBuf::as_path),
+        )?;
+    }
     let compiler_files = compiler_files(rustc, &working_dir, &invocation)?;
     let _verification = session::verification::select(|| {
         let context = base_action_context(rustc, &working_dir, &portable, &invocation)?;
@@ -3227,6 +3235,22 @@ fn state_would_hide_a_file(compilation: &Compilation<'_>) -> bool {
     listed_or_beside(listed, &source)
 }
 
+/// Refuse to cache a crate that may assemble a file, since its key cannot name
+/// one that rustc does not report. A crate Cargo downloaded does not change
+/// under its version, and neither do the files it brings, so it is cached.
+fn refuse_untracked_assembly<'a>(
+    source: &Path,
+    files: impl Iterator<Item = &'a Path> + Clone,
+) -> Result<(), BypassReason> {
+    if crate::sqlx::is_published(source) {
+        return Ok(());
+    }
+    match crate::out_dir::untracked_assembly(files) {
+        Some(file) => Err(BypassReason::AssembledFile(file.to_path_buf())),
+        None => Ok(()),
+    }
+}
+
 fn listed_or_beside(listed: Option<Vec<PathBuf>>, source: &Path) -> bool {
     match listed {
         Some(files) => crate::out_dir::assembles_an_untracked_file(&files),
@@ -4732,6 +4756,14 @@ fn restore_prediction_payload(
         &context.path_mappings,
         session::file_digest_cache(),
     )?;
+    // An older mbx stored such results, and predictions that lead to them.
+    if let Err(reason) = refuse_untracked_assembly(
+        &working_dir.join(invocation.source()),
+        discovered.inputs.iter().map(|input| input.path.as_path()),
+    ) {
+        session::report_shim_debug(&format!("prediction was not restored: {reason}"));
+        return Ok(None);
+    }
     discovered.clone().apply_to(&mut context)?;
     crate::proc_macro_identity::apply(&mut context.inputs);
     let candidates = ActionCandidates::build(compilation, context)?;
@@ -5044,6 +5076,16 @@ fn action_from_parsed_dep_info(
         working_dir,
         &portable.mappings,
         session::file_digest_cache(),
+    )?;
+    refuse_untracked_assembly(
+        &working_dir.join(invocation.source()),
+        dep_info
+            .files
+            .iter()
+            .map(|file| working_dir.join(file))
+            .collect::<Vec<_>>()
+            .iter()
+            .map(PathBuf::as_path),
     )?;
     let mut context = base_action_context(compilation.rustc, working_dir, portable, invocation)?;
     discovered.clone().apply_to(&mut context)?;

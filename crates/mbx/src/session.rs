@@ -3233,10 +3233,14 @@ pub(crate) fn is_space_refusal(error: &eyre::Report) -> bool {
 }
 
 /// Report a result that was not stored: a warning, unless the store skipped
-/// it to keep its free-space reserve.
+/// it to keep its free-space reserve or the crate is one that never is.
 pub(crate) fn report_unstored(what: &str, error: &eyre::Report) {
     let message = format!("{what} was not stored: {error:#}");
-    if is_space_refusal(error) {
+    let never_stored = matches!(
+        error.downcast_ref(),
+        Some(mbx_cache_rustc::BypassReason::AssembledFile(_))
+    );
+    if never_stored || is_space_refusal(error) {
         report_shim_debug(&message);
     } else {
         report_shim_warning(&message);
@@ -3297,6 +3301,7 @@ fn expected_rustc_bypass(reason: Option<&mbx_cache_rustc::BypassReason>) -> bool
                 | AmbiguousOutputName(_)
                 | BuildScriptInputOverlapsOutputs(_)
                 | BuildScriptDeclarationsPending(_)
+                | AssembledFile(_)
         )
     )
 }

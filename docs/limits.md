@@ -98,9 +98,10 @@ the implicit package tree of a script that declares nothing, declared
 `rerun-if-env-changed` values, and the always-changing empty declaration. The
 build script's own compile, and the crates that depend on the library, are not
 affected by the exception. One gap remains: a library that embeds git metadata
-through an assembler directive, such as `.incbin` in `global_asm!`, reads a
-file no dep-info records. If its script watches that file, it can reuse a
-result built from another clone's copy.
+through an assembler directive that mbx
+[does not see](#rust-crates-that-assemble-a-file) reads a file no dep-info
+records. If its script watches that file, it can reuse a result built from
+another clone's copy.
 
 Many scripts read the commit with `git rev-parse HEAD` without declaring git
 metadata as an input. Plain Cargo still reruns them in a fresh checkout, so
@@ -163,6 +164,27 @@ covers `CFLAGS="-march=native"` with the `cc` crate. Two cases are not detected:
   `rustflags`, and arguments to `cargo rustc`. An exported cache restores
   Cargo's scheduler state for them on any processor. Set the flags in
   `RUSTFLAGS` or a `rustflags` setting instead.
+
+## Rust crates that assemble a file
+
+rustc does not report a file that inline assembly reads with a directive such
+as `.incbin` or `.include`, so no cache key can name it. mbx therefore does not
+cache a crate whose code names `asm!`, `global_asm!`, or `naked_asm!` when a
+file it is compiled from, including one read with `include_str!`, spells
+`incbin` or the `.include` directive (`assembled-file`). mbx also keeps
+[no incremental state](/incremental#crates-that-assemble-a-file) for it. Other
+crates in the build are cached as usual, and so is a crate Cargo downloaded from
+a registry or a Git repository, whose files do not change.
+
+To cache the crate, read the file with `include_bytes!` or `include_str!`.
+
+- The directive is found by its text, so a mention in a comment counts.
+- A directive put together from pieces, such as `concat!(".inc", "bin")`, or
+  brought in by a dependency's macro is not seen.
+- Cargo does not watch the file. Declare it with `cargo:rerun-if-changed` in a
+  build script, or a change to it alone compiles nothing.
+- [`mbx cache export`](/cli/cache/export) includes Cargo's record of the crate,
+  so a checkout that imports it can keep the exported output.
 
 ## SQLx query macros
 
