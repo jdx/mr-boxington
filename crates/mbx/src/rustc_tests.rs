@@ -3715,6 +3715,71 @@ fn a_source_list_that_cannot_be_read_is_not_taken_for_clean() {
     }
 }
 
+/// rustc links unchanged metadata out of its state with the time it has there.
+#[test]
+fn saved_metadata_is_made_current_before_the_compiler_starts() {
+    let checkout = tempfile::tempdir().unwrap();
+    let unit = checkout.path().join("unit");
+    let old = SystemTime::now() - std::time::Duration::from_secs(3600);
+    let saved = |session: &str, file: &str| {
+        let session = unit.join("widget-0abc").join(session);
+        std::fs::create_dir_all(&session).unwrap();
+        let path = session.join(file);
+        std::fs::write(&path, b"saved").unwrap();
+        crate::materialize::set_modified(&path, old).unwrap();
+        path
+    };
+    let metadata = saved("s-1-a-finished", "metadata.rmeta");
+    let object = saved("s-1-a-finished", "widget.o");
+    let unfinished = saved("s-2-b-working", "metadata.rmeta");
+    let is_old = |path: &Path| {
+        let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+        modified < old + std::time::Duration::from_secs(1800)
+    };
+
+    assert!(state_is_usable(&unit));
+
+    assert!(!is_old(&metadata));
+    assert!(is_old(&object));
+    assert!(is_old(&unfinished));
+}
+
+/// The time of an unreadable file cannot be set, so its state has to go. When
+/// the directory is read-only too, the compiler is kept away from it.
+#[cfg(unix)]
+#[test]
+fn state_whose_metadata_stays_old_is_not_used() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let checkout = tempfile::tempdir().unwrap();
+    let unit = checkout.path().join("unit");
+    let krate = unit.join("widget-0abc");
+    let session = krate.join("s-1-a-finished");
+    let metadata = session.join("metadata.rmeta");
+    std::fs::create_dir_all(&session).unwrap();
+    std::fs::write(&metadata, b"saved").unwrap();
+    std::fs::write(krate.join("s-1-a.lock"), b"").unwrap();
+    let set_mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(&metadata, 0o000);
+    if std::fs::File::open(&metadata).is_ok() {
+        // Root is refused nothing.
+        return;
+    }
+
+    set_mode(&session, 0o555);
+    set_mode(&krate, 0o555);
+    let usable = state_is_usable(&unit);
+    set_mode(&krate, 0o755);
+    set_mode(&session, 0o755);
+    assert!(!usable);
+    assert!(metadata.exists());
+
+    assert!(state_is_usable(&unit));
+    assert!(!session.exists());
+}
+
 /// A compile can wait long for its turn, and collection does not wait for it.
 #[test]
 fn state_is_read_again_as_the_compiler_starts() {

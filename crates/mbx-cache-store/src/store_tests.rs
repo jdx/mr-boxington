@@ -3009,7 +3009,7 @@ fn replaced_registry_versions_stop_being_rooted() {
         let payload = serde_json::json!({ "version": 1, "inputs": inputs });
         (label, "rustc", payload)
     };
-    let [old, current, metadata, c_old, local] = record_payloads(
+    let [old, current, metadata, c_old, c_older, local] = record_payloads(
         &store,
         &"a".repeat(64),
         &checkout,
@@ -3017,7 +3017,12 @@ fn replaced_registry_versions_stop_being_rooted() {
             record("old", &compacted),
             record("current", &registry_inputs("dep-2.0.0")),
             record("metadata", &registry_inputs("other-1.0.0+meta")),
-            ("c", "cc-path-binding-v3", c_payload("lib.rs", &c_inputs)),
+            ("c", "cc-path-binding-v5", c_payload("lib.rs", &c_inputs)),
+            (
+                "older c",
+                "cc-path-binding-v3",
+                c_payload("lib.rs", &c_inputs),
+            ),
             record("local", &["${workspace}/src/lib.rs".to_string()]),
         ],
     );
@@ -3029,6 +3034,7 @@ fn replaced_registry_versions_stop_being_rooted() {
             (&current, true),
             (&metadata, true),
             (&c_old, false),
+            (&c_older, false),
             (&local, true),
         ],
     );
@@ -3062,17 +3068,17 @@ fn compilations_that_only_touch_a_replaced_version_stay_rooted() {
             ("include", "rustc", rust(&with("${workspace}/src/lib.rs"))),
             (
                 "workspace c",
-                "cc-path-binding-v3",
+                "cc-path-binding-v5",
                 c_payload("shim.c", &with("${workspace}/shim.c")),
             ),
             (
                 "generated c",
-                "cc-path-binding-v3",
+                "cc-path-binding-v5",
                 c_payload("wrap.c", &with("${target}/debug/build/app/out/wrap.c")),
             ),
             (
                 "unnamed c",
-                "cc-path-binding-v3",
+                "cc-path-binding-v5",
                 c_payload("", std::slice::from_ref(&replaced)),
             ),
         ],

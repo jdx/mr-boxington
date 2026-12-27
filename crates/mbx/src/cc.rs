@@ -30,6 +30,7 @@ use mbx_cache_core::{
     CcMetadata, FileDigestScope, FileIdentity, FileSnapshot, PathMapping, PinnedFile,
     RecordedFileDigest, RemoteActionResult, RestoreStats, canonical_json, normalize_mapped_path,
 };
+use mbx_cache_store::CC_PREDICTION_ADAPTER_PREFIX;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -49,6 +50,30 @@ const PREDICTION_ADAPTER: &str = "cc-path-binding-v5";
 /// That release did not look for wide or packed paths, so an object it may
 /// have stored is searched before it is used; see [`needs_path_search`].
 const EARLIER_PREDICTION_ADAPTER: &str = "cc-path-binding-v4";
+
+// Cleanup finds C records by this prefix. A name without it would leave the
+// records of replaced packages in the store, so it does not build.
+const _: () = assert!(
+    has_prefix(PREDICTION_ADAPTER, CC_PREDICTION_ADAPTER_PREFIX)
+        && has_prefix(EARLIER_PREDICTION_ADAPTER, CC_PREDICTION_ADAPTER_PREFIX)
+);
+
+/// `str::starts_with`, which cannot be called in a constant.
+const fn has_prefix(name: &str, prefix: &str) -> bool {
+    match name.as_bytes().split_at_checked(prefix.len()) {
+        Some((start, _)) => {
+            let mut index = 0;
+            while index < start.len() {
+                if start[index] != prefix.as_bytes()[index] {
+                    return false;
+                }
+                index += 1;
+            }
+            true
+        }
+        None => false,
+    }
+}
 
 /// Compile one C or C++ translation unit, consulting the cache around it.
 ///

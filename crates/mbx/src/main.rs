@@ -1,6 +1,8 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    mbx::util::restrict_dll_search();
     if let Some(code) = mbx::supervision::dispatch() {
         return code;
     }

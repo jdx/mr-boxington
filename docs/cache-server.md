@@ -72,8 +72,9 @@ A local shell is read-only even when `mode` is `read-write`; use
 [trusted CI](/remote-cache#read-and-write-policy) to populate the remote
 through mbx. For an authenticated deployment, use HTTPS and add a token or OIDC
 audience as described in [Authenticate](/remote-cache#authenticate). mbx
-refuses a plain-HTTP URL when a token or OIDC audience is set, unless the host
-is a loopback address.
+refuses a plain-HTTP URL when a token or OIDC audience is set, or when the URL
+holds a user or password, unless the host is a loopback address. A plain-HTTP
+loopback server is always reached directly, without `HTTP_PROXY` or `ALL_PROXY`.
 
 ## Configuration
 

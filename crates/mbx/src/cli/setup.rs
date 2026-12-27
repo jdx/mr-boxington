@@ -998,7 +998,9 @@ pub(super) fn cargo_shim_target_on(install_dir: &Path, path: Option<&OsStr>) -> 
     // it cannot stand in for the mbx that setup recorded.
     if let Some(target) = path.and_then(|path| {
         std::env::split_paths(path)
-            .filter(|directory| !same_path(directory, install_dir))
+            // A relative entry names a different mbx.exe in every directory
+            // Cargo is run from, including one a project brought along.
+            .filter(|directory| directory.is_absolute() && !same_path(directory, install_dir))
             .map(|directory| directory.join("mbx.exe"))
             .find(|candidate| candidate.is_file() && !super::shim::is_mise_shim_path(candidate))
     }) {

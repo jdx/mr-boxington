@@ -314,7 +314,11 @@ impl Analysis {
     pub(crate) fn text(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "last recorded build: {}", self.command);
-        let _ = writeln!(out, "workspace: {}", self.workspace.display());
+        let _ = writeln!(
+            out,
+            "workspace: {}",
+            crate::explain::printable_path(&self.workspace)
+        );
         let _ = write!(
             out,
             "compiler time: {} in {} uncached {}",

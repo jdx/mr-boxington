@@ -935,6 +935,20 @@ fn compile_cached(
             }
         }
     }
+    // Before anything is derived from the directory, such as the compiler's flag.
+    learned.directory = learned
+        .directory
+        .take()
+        .filter(|unit| state_is_usable(unit));
+    // Fetched state that was given up is not what this compilation starts from.
+    if let Some(fetched) = &mut fetched_state
+        && !learned
+            .directory
+            .as_deref()
+            .is_some_and(incremental::holds_finished_session)
+    {
+        fetched.restored = false;
+    }
     // The machine-wide permit is taken after every chance to hit the cache,
     // and before anything expensive starts. The timer starts afterwards: time
     // spent waiting for the machine is not time this compilation cost.
@@ -3005,6 +3019,35 @@ fn cold_state(reason: &str) -> IncrementalState {
     IncrementalState {
         source: "cold".into(),
         reason: Some(reason.into()),
+    }
+}
+
+/// Whether a compiler may start from the state in `directory`, once its saved
+/// metadata has been given the current time
+/// (see [`incremental::freshen_saved_metadata`]).
+///
+/// State whose metadata keeps its old time is removed, since the compiler could
+/// produce an `.rmeta` from it that is older than dependents built against
+/// another one. When it cannot be removed either, the compiler must not be given
+/// the directory.
+pub(crate) fn state_is_usable(directory: &Path) -> bool {
+    if !incremental::holds_finished_session(directory) {
+        return true;
+    }
+    let Err(error) = incremental::freshen_saved_metadata(directory) else {
+        return true;
+    };
+    session::report_shim_debug(&format!(
+        "incremental state is discarded because its metadata kept an old time: {error:#}"
+    ));
+    match incremental::remove_finished_sessions(directory) {
+        Ok(()) => true,
+        Err(error) => {
+            session::report_shim_debug(&format!(
+                "compiling without incremental state, which could not be removed: {error:#}"
+            ));
+            false
+        }
     }
 }
 

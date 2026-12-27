@@ -1569,6 +1569,51 @@ fn remote_urls_require_https_for_authenticated_requests() {
     assert!(validate_remote_url(&"ftp://localhost/cache".parse().unwrap(), false).is_err());
 }
 
+fn client_for_url(base_url: &str) -> Result<HttpRemoteCache> {
+    HttpRemoteCache::new(RemoteCacheConfig {
+        base_url: base_url.parse().unwrap(),
+        namespace: "test".into(),
+        token: None,
+        token_file: None,
+        oidc_audience: None,
+        connect_timeout: Duration::from_secs(1),
+        read_timeout: Duration::from_secs(1),
+        download_timeout: Duration::from_secs(1),
+        retries: 0,
+    })
+}
+
+#[test]
+fn credentials_in_a_url_count_as_authentication() {
+    for url in ["http://u:p@cache.example/", "http://u@cache.example/"] {
+        assert!(client_for_url(url).is_err(), "{url}");
+    }
+    client_for_url("https://u:p@cache.example/").unwrap();
+    client_for_url("http://u:p@127.0.0.1:1/").unwrap();
+}
+
+#[tokio::test]
+async fn credentials_in_a_url_are_sent_but_not_kept_in_request_urls() {
+    let mut server = mockito::Server::new_async().await;
+    let request = server
+        .mock("GET", "/v1/capabilities")
+        // "user:p@ss", which the URL has to percent-encode.
+        .match_header("authorization", "Basic dXNlcjpwQHNz")
+        .with_status(500)
+        .expect(1)
+        .create_async()
+        .await;
+    let url = server.url().replace("http://", "http://user:p%40ss@");
+    let client = client_for_url(&url).unwrap();
+
+    let endpoint = client.capabilities_endpoint().unwrap();
+    assert_eq!(endpoint.username(), "");
+    assert_eq!(endpoint.password(), None);
+    let error = client.fetch_capabilities(false).await.err().unwrap();
+    assert!(!format!("{error:?}").contains("p%40ss"), "{error:?}");
+    request.assert_async().await;
+}
+
 /// `download_timeout` is a deadline for the whole download rather than a budget
 /// each attempt gets afresh, so it has to expire while retries are still
 /// unspent. Four retries sleep at least 100ms + 500ms + 2s + 7.5s between

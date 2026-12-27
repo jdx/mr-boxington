@@ -938,7 +938,13 @@ async fn remote_checks_with_policy(
         .await
         .wrap_err("connection check failed")
     {
-        Ok(()) => Check::pass("remote", format!("{base_url} ({namespace}) is compatible")),
+        Ok(()) => Check::pass(
+            "remote",
+            format!(
+                "{} ({namespace}) is compatible",
+                crate::remote::printable_url_text(base_url)
+            ),
+        ),
         Err(error) => {
             let mut check = Check::fail("remote", format!("{error:#}"));
             if mbx_cache_core::is_remote_throttled(&error) {

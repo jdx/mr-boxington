@@ -12,6 +12,7 @@ use mbx_cache_core::{
     RemoteCacheConfig, S3Compression, S3ConditionalWrites, S3Credentials, S3RemoteCacheConfig,
     parse_oci_url, reject_oci_parent_segments,
 };
+use std::borrow::Cow;
 use std::time::{Duration, SystemTime};
 use url::Url;
 
@@ -383,7 +384,10 @@ pub(crate) fn remote_client_with(
         return oci_client(config, &url, namespace).map(Some);
     }
     if has_s3_settings(&config.remote) {
-        bail!("remote.s3_* settings apply to an s3:// remote cache URL, but remote.url is {url}");
+        bail!(
+            "remote.s3_* settings apply to an s3:// remote cache URL, but remote.url is {}",
+            printable_url(url.clone())
+        );
     }
     Ok(Some(
         RemoteCacheClient::new(RemoteCacheConfig {
@@ -400,6 +404,36 @@ pub(crate) fn remote_client_with(
         .with_read_stall_budget(config.http.read_stall_budget)
         .with_write_stall_budget(config.http.write_stall_budget),
     ))
+}
+
+/// `url` without the user and password it may hold, for messages and reports.
+pub(crate) fn printable_url(mut url: Url) -> Url {
+    // These fail only for a URL that cannot hold credentials.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url
+}
+
+/// [`printable_url`] for a configured value, which is left as it was written
+/// unless it is a URL that holds credentials.
+///
+/// A value that does not parse may still hold a password, and an unescaped
+/// `/`, `?` or `#` in one is a common reason that it does not. So everything up
+/// to the last `@` is left out, wherever that is.
+pub(crate) fn printable_url_text(text: &str) -> Cow<'_, str> {
+    match text.trim().parse::<Url>() {
+        Ok(url) if !url.username().is_empty() || url.password().is_some() => {
+            Cow::Owned(printable_url(url).into())
+        }
+        Ok(_) => Cow::Borrowed(text),
+        Err(_) => match text.split_once("//") {
+            Some((scheme, rest)) if rest.contains('@') => {
+                let rest = rest.rsplit('@').next().unwrap_or_default();
+                Cow::Owned(format!("{scheme}//{rest}"))
+            }
+            _ => Cow::Borrowed(text),
+        },
+    }
 }
 
 fn has_s3_settings(remote: &crate::config::RemoteSettings) -> bool {
@@ -445,7 +479,10 @@ fn oci_client(config: &Config, url: &Url, namespace: String) -> Result<RemoteCac
         );
     }
     if has_s3_settings(&config.remote) {
-        bail!("remote.s3_* settings apply to an s3:// remote cache URL, but remote.url is {url}");
+        bail!(
+            "remote.s3_* settings apply to an s3:// remote cache URL, but remote.url is {}",
+            printable_url(url.clone())
+        );
     }
     let (registry, repository) = parse_oci_url(url)?;
     let (token, _) = oci_token(config, registry.host_str(), github_token())?;
@@ -671,7 +708,16 @@ fn region(
 /// The same rule the protocol client applies to its own URL: a signature and
 /// the objects it fetches are readable in transit without TLS, and a developer
 /// running MinIO on loopback is the one case where that does not matter.
+///
+/// A user or password in it is refused too: requests are signed instead, and
+/// the endpoint is part of every URL that is printed.
 fn validate_endpoint(endpoint: &Url) -> Result<()> {
+    if !endpoint.username().is_empty() || endpoint.password().is_some() {
+        bail!(
+            "remote.s3_endpoint must not contain credentials; set AWS_ACCESS_KEY_ID and \
+             AWS_SECRET_ACCESS_KEY instead"
+        );
+    }
     if endpoint.scheme() == "https" {
         return Ok(());
     }
@@ -1269,6 +1315,69 @@ mod tests {
             .unwrap()
             .is_some()
         );
+    }
+
+    #[test]
+    fn only_a_url_with_credentials_is_rewritten_for_printing() {
+        for (text, printed) in [
+            (
+                "https://u:p@cache.example/team",
+                "https://cache.example/team",
+            ),
+            ("https://token@cache.example", "https://cache.example/"),
+            ("https://cache.example", "https://cache.example"),
+            ("read-only", "read-only"),
+            // None of these parse, two of them for what the password holds.
+            ("//u:p@cache.example/team", "//cache.example/team"),
+            ("https://cache.example:bad/", "https://cache.example:bad/"),
+            (
+                "https://u:p@cache.example:bad/",
+                "https://cache.example:bad/",
+            ),
+            (
+                "https://u:p/w@cache.example/team",
+                "https://cache.example/team",
+            ),
+            (
+                "https://u:p#w@cache.example/team",
+                "https://cache.example/team",
+            ),
+        ] {
+            assert_eq!(printable_url_text(text), printed);
+        }
+    }
+
+    #[test]
+    fn a_refused_url_is_named_without_its_credentials() {
+        let refusal = refusal(
+            RemoteSettings {
+                url: Some("https://user:hunter2@cache.example.com/team".into()),
+                namespace: Some("acme".into()),
+                s3_region: Some("us-east-1".into()),
+                ..RemoteSettings::default()
+            },
+            aws(),
+        );
+        assert!(
+            refusal.ends_with("https://cache.example.com/team"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn an_endpoint_with_credentials_is_refused_without_naming_them() {
+        let refusal = refusal(
+            RemoteSettings {
+                s3_endpoint: Some("https://user:hunter2@minio.example.com".into()),
+                ..s3_remote()
+            },
+            aws(),
+        );
+        assert!(
+            refusal.contains("must not contain credentials"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("hunter2"), "{refusal}");
     }
 
     #[test]
