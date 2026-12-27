@@ -2676,13 +2676,17 @@ fn run_transparent_rustc(
                 if let Some(objects) = objects {
                     objects.remove_superseded(&status);
                 }
-                if let Some(directory) = &incremental_directory {
-                    crate::rustc::forget_bypassed_state_that_hides_a_file(
+                let state_kept = incremental_directory.as_deref().is_some_and(|directory| {
+                    let forgotten = crate::rustc::forget_bypassed_state_that_hides_a_file(
                         directory,
                         described,
                         status.success(),
                     );
-                }
+                    if let Err(error) = &forgotten {
+                        report_shim_error(&format!("compilation result was refused: {error:#}"));
+                    }
+                    forgotten.is_err()
+                });
                 record_transparent_compilation(
                     incremental_flag.is_some(),
                     incremental_state,
@@ -2690,6 +2694,9 @@ fn run_transparent_rustc(
                     described,
                     duration_ns(started.elapsed()),
                 );
+                if state_kept && status.success() {
+                    return ExitCode::FAILURE;
+                }
                 crate::materialize::exit_code(status)
             }
             Err(error) => {
@@ -2722,7 +2729,7 @@ fn run_transparent_rustc(
         let run = run.finish();
         drop(compiler);
         match waited {
-            Ok((exit_code, status)) => {
+            Ok((mut exit_code, status)) => {
                 let own_permit = permit.is_some();
                 // Recorded first, for another copy of this program waiting on it.
                 if let Some(demand) = &demand {
@@ -2735,13 +2742,17 @@ fn run_transparent_rustc(
                 if let Some(objects) = objects {
                     objects.remove_superseded(&status);
                 }
-                if let Some(directory) = &incremental_directory {
-                    crate::rustc::forget_bypassed_state_that_hides_a_file(
+                let state_kept = incremental_directory.as_deref().is_some_and(|directory| {
+                    let forgotten = crate::rustc::forget_bypassed_state_that_hides_a_file(
                         directory,
                         described,
                         status.success(),
                     );
-                }
+                    if let Err(error) = &forgotten {
+                        report_shim_error(&format!("compilation result was refused: {error:#}"));
+                    }
+                    forgotten.is_err()
+                });
                 record_transparent_compilation(
                     incremental_flag.is_some(),
                     incremental_state,
@@ -2749,6 +2760,9 @@ fn run_transparent_rustc(
                     described,
                     duration_ns(started.elapsed()),
                 );
+                if state_kept && status.success() {
+                    exit_code = 1;
+                }
                 // ExitProcess skips Rust destructors, including the timer.
                 crate::phase_timing::finish();
                 // SAFETY: This process is only a transparent compiler wrapper.

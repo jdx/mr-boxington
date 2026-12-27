@@ -3345,14 +3345,16 @@ fn bypassed_dep_info(arguments: &[OsString], working_dir: &Path) -> Option<PathB
 }
 
 /// Remove the state in `directory` if the bypassed unit that just compiled with
-/// it assembles a file, which only its dep-info can tell for certain.
+/// it assembles a file, which only its dep-info can tell for certain. Fails when
+/// that state could not be removed: a later compilation that no dep-info is left
+/// for might start from it, so this one must not pass for finished.
 pub(crate) fn forget_bypassed_state_that_hides_a_file(
     directory: &Path,
     arguments: &[OsString],
     succeeded: bool,
-) {
+) -> Result<()> {
     let Ok(working_dir) = std::env::current_dir() else {
-        return;
+        return Ok(());
     };
     if bypassed_dep_info(arguments, &working_dir).is_some_and(|dep_info| {
         compiled_from_any(
@@ -3362,8 +3364,10 @@ pub(crate) fn forget_bypassed_state_that_hides_a_file(
             crate::out_dir::assembles_an_untracked_file,
         )
     }) {
-        discard_hiding_state(directory);
+        incremental::remove_finished_sessions(directory)
+            .wrap_err("incremental state that may hide a changed file was kept")?;
     }
+    Ok(())
 }
 
 /// Whether this compiler builds every incremental session directory from
@@ -5139,6 +5143,9 @@ fn action_from_parsed_dep_info(
         &portable.mappings,
         session::file_digest_cache(),
     )?;
+    let mut context = base_action_context(compilation.rustc, working_dir, portable, invocation)?;
+    // Only now, since the context notices saved SQLx queries that changed while
+    // the crate compiled, and then the result must not be used at all.
     refuse_untracked_assembly(
         &working_dir.join(invocation.source()),
         dep_info
@@ -5149,7 +5156,6 @@ fn action_from_parsed_dep_info(
             .iter()
             .map(PathBuf::as_path),
     )?;
-    let mut context = base_action_context(compilation.rustc, working_dir, portable, invocation)?;
     discovered.clone().apply_to(&mut context)?;
     crate::proc_macro_identity::apply(&mut context.inputs);
     let candidates = ActionCandidates::build(compilation, context)?;

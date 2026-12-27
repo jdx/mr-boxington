@@ -1244,11 +1244,14 @@ fn shared_incremental_any_path_compiles_again_when_state_cannot_be_removed() {
     if !rustc_remaps_carried_state() || version.contains("-nightly") || version.contains("-dev") {
         return;
     }
-    let Some((compiled, succeeded, stderr)) = build_with_state_that_cannot_be_removed(&[
+    let environment = [
         SHARED[0],
         SHARED[1],
         ("MBX_SHARED_INCREMENTAL_ANY_PATH", "1"),
-    ]) else {
+    ];
+    let Some((compiled, succeeded, stderr)) =
+        build_with_state_that_cannot_be_removed("", &environment)
+    else {
         return;
     };
     assert_eq!(compiled, "compiled\ncompiled\n", "{stderr}");
