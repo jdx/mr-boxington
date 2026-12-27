@@ -2327,7 +2327,7 @@ const EMBEDDABLE_ROOTS: [&str; 5] = [
 /// [`checkout_roots`].
 const CHECKOUT_ROOTS: [&str; 2] = ["workspace_checkout", "package_checkout"];
 
-/// The git checkouts around the workspace and the package, where they reach
+/// The checkouts around the workspace and the package, where they reach
 /// past both. A Cargo workspace in a subfolder of its repository can have
 /// scripts that name files elsewhere in that repository, and such a path
 /// belongs to one checkout as much as a path into the workspace does.
@@ -2351,8 +2351,9 @@ fn checkout_roots(environment: impl Fn(&str) -> Option<PathBuf>) -> Vec<(&'stati
     roots
 }
 
-/// The root of the checkout that holds `start`: the nearest directory with a
-/// `.git`, or for a submodule the checkout of the project it is part of.
+/// The root of the checkout that holds `start`, under any version control
+/// [`crate::util::is_checkout_root`] knows. For a git submodule it is the
+/// checkout of the project it is part of.
 fn enclosing_checkout(start: &Path) -> Option<PathBuf> {
     let search = |start: &Path| {
         let mut found = None;
@@ -2361,14 +2362,13 @@ fn enclosing_checkout(start: &Path) -> Option<PathBuf> {
             if directory.parent().is_none() {
                 break;
             }
-            let dot_git = directory.join(".git");
-            let Ok(metadata) = std::fs::metadata(&dot_git) else {
+            if !crate::util::is_checkout_root(directory) {
                 continue;
-            };
+            }
             found = Some(directory.to_path_buf());
             // A `.git` file is a linked worktree's, whose git directory names
             // the one it shares, or a submodule's, which has a parent project.
-            let submodule = metadata.is_file()
+            let submodule = directory.join(".git").is_file()
                 && find_git_dir(directory)
                     .is_ok_and(|git| git.is_some_and(|git| !git.join("commondir").exists()));
             if !submodule {
@@ -4330,6 +4330,12 @@ mod tests {
         assert_eq!(enclosing_checkout(&submodule.join("ws")), Some(repository));
         // A linked worktree is a checkout of its own, wherever it is kept.
         assert_eq!(enclosing_checkout(&worktree.join("ws")), Some(worktree));
+
+        // A jj workspace has no `.git`.
+        let jj = directory.path().join("jj");
+        std::fs::create_dir_all(jj.join(".jj")).unwrap();
+        std::fs::create_dir(jj.join("ws")).unwrap();
+        assert_eq!(enclosing_checkout(&jj.join("ws")), Some(jj));
     }
 
     #[test]

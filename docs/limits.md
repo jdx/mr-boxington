@@ -123,19 +123,20 @@ the time of the build. Declare the git files such a script reads with
 `cargo:rerun-if-changed`, or turn off build-script caching for the workspace.
 
 Cached directives remap `OUT_DIR`, `CARGO_HOME`, the package, workspace, and
-target roots, and the root of the git checkout around the workspace or package
+target roots, and the root of the checkout around the workspace or package
 to the restoring environment. Output trees that contain none
 of those paths can therefore cross target directories. An output file that
 embeds one of them puts that path into the action key, so the result is reused
 only where the path is the same: one that embeds the output directory, the
 target directory, the workspace root, a workspace package's root, or, when the
-workspace is in a subfolder of its repository, any other path in that git
+workspace is in a subfolder of its repository, any other path in that
 checkout stays with its checkout, while one that embeds only `CARGO_HOME` or a registry package's source directory is
 shared by every checkout using that Cargo home. This includes the spelling a
 script gets from `canonicalize`, which resolves the managed target symlink. A
 symlink that may escape `OUT_DIR` makes the execution uncacheable.
 
-mbx finds the checkout by its `.git`. In copies of a repository without one, a
+mbx finds the checkout by its version-control directory, such as `.git` or
+`.jj`. In copies of a repository without one, a
 script that embeds the path of a file outside the workspace can be given another
 copy's path.
 
