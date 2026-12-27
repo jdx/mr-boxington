@@ -2452,6 +2452,14 @@ fn models_embedded_metadata_selection_in_the_action_key() {
             "{flag} should bypass"
         );
     }
+
+    // Cargo 1.103 passes the same selection as a codegen option.
+    let disabled = invocation(&["-Cembed-metadata=no"]);
+    assert_eq!(disabled, invocation(&["-C", "embed-metadata=no"]));
+    assert_eq!(disabled, invocation(&["--codegen=embed-metadata=no"]));
+    let disabled = key(disabled);
+    assert_ne!(disabled, key(invocation(&["-Cembed-metadata=yes"])));
+    assert_ne!(disabled, key(invocation(&[])));
 }
 
 /// Cargo's `-Zbuild-std` compiles `core`, `alloc`, `std` and their siblings

@@ -146,6 +146,9 @@ const SUPPORTED_CODEGEN_OPTIONS: &[&str] = &[
     "debuginfo",
     "default-linker-libraries",
     "embed-bitcode",
+    // Nightly Cargo passes `no` when it compiles a library. Older
+    // nightlies spelled it `-Zembed-metadata`.
+    "embed-metadata",
     "extra-filename",
     "force-frame-pointers",
     "force-unwind-tables",
