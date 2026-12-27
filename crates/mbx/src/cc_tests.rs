@@ -984,3 +984,112 @@ fn probe_msvc_accepts_the_real_compiler() {
         mbx_cache_cc::CcCompilerFamily::Msvc
     );
 }
+
+/// Cleanup reads C records by adapter name and payload, both of which this
+/// crate chooses. A record it does not recognise stays for as long as the
+/// checkout does, so this stores what a compile would write and collects.
+#[test]
+fn cleanup_drops_c_records_of_packages_no_lockfile_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let checkout = directory.path().join("checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(
+        checkout.join("Cargo.lock"),
+        "version = 4\n[[package]]\nname = \"native-sys\"\nversion = \"2.0.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+
+    let cas = mbx_cache_core::LocalCas::new(&store);
+    let store_bytes = |bytes: &[u8]| {
+        let digest = CacheDigest::blake3(bytes);
+        cas.store_bytes(&digest, bytes).unwrap();
+        digest
+    };
+    let record = |adapter: &str, package: &str| {
+        let label = format!("{adapter} {package}");
+        let output = store_bytes(format!("{label} object").repeat(100).as_bytes());
+        let tree = CacheDirectory {
+            directories: Vec::new(),
+            files: vec![CacheFileNode {
+                digest: output.clone(),
+                executable: false,
+                mode: 0o644,
+                name: "shim.o".into(),
+            }],
+            symlinks: Vec::new(),
+            version: 1,
+        };
+        let action = store_bytes(label.as_bytes());
+        mbx_cache_core::LocalActionCache::new(&store)
+            .store(&RemoteActionResult {
+                version: 1,
+                action: action.clone(),
+                metadata: None,
+                output_root: Some(store_bytes(&serde_json::to_vec(&tree).unwrap())),
+            })
+            .unwrap();
+        let root = format!("${{cargo_registry}}/src/index.crates.io-0000/{package}");
+        // Read back and written again, so the payload is in the form a compile
+        // records.
+        let prediction: CcInputPrediction = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "inputs": [
+                format!("@include-manifest:{root}/include"),
+                format!("{root}/include/shim.h"),
+                format!("{root}/src/shim.c"),
+            ],
+            "environment": [],
+            "source_name": "shim.c",
+        }))
+        .unwrap();
+        let payload = serde_json::to_string(&prediction).unwrap();
+        let prediction = ActionPrediction {
+            invocation: CacheDigest::blake3(format!("{label} invocation").as_bytes()),
+            action,
+            adapter: adapter.into(),
+            payload,
+        };
+        (output, prediction)
+    };
+    let (locked, locked_prediction) = record(PREDICTION_ADAPTER, "native-sys-2.0.0");
+    let (replaced, replaced_prediction) = record(PREDICTION_ADAPTER, "native-sys-1.0.0");
+    let (earlier, earlier_prediction) = record(EARLIER_PREDICTION_ADAPTER, "native-sys-1.0.0");
+
+    let build = "a".repeat(64);
+    mbx_cache_store::record_checkout(&store, &build, &checkout, &checkout).unwrap();
+    let manifests = store.join("task-manifests/v1");
+    std::fs::create_dir_all(&manifests).unwrap();
+    let manifest = serde_json::json!({
+        "version": 1,
+        "task": build,
+        "predictions": [locked_prediction, replaced_prediction, earlier_prediction],
+    });
+    std::fs::write(
+        manifests.join(format!("{build}.json")),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // The object still wanted is the least recently used, so it goes first
+    // unless cleanup knows that nothing asks for the other two.
+    let used = SystemTime::now() - std::time::Duration::from_secs(60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(cas.path_for(&locked).unwrap())
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(used)
+                .set_modified(used),
+        )
+        .unwrap();
+    let total = mbx_cache_store::stats(&store).unwrap().total_bytes();
+    mbx_cache_store::gc(&store, total - replaced.size - earlier.size).unwrap();
+
+    let kept = |output| cas.find(output).unwrap().is_some();
+    assert!(kept(&locked), "the lockfile still names this package");
+    assert!(!kept(&replaced), "no lockfile names this package");
+    assert!(!kept(&earlier), "nor this one, from an earlier release");
+}
