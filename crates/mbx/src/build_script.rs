@@ -2386,8 +2386,9 @@ fn checkout_roots(
 /// recognise. The same package or workspace deeper in another repository,
 /// where the same climb stays inside, must not reuse that result. Every
 /// checkout of one repository has them in the same place. A dependency kept
-/// elsewhere, as in `CARGO_HOME`, does not depend on the workspace's place, so
-/// workspaces of any layout share its result.
+/// elsewhere does not depend on the workspace's place, so workspaces of any
+/// layout share its result. One in `CARGO_HOME` has no position at all, even
+/// where a checkout, such as a home directory kept in git, holds both.
 fn checkout_positions(
     environment: impl Fn(&str) -> Option<PathBuf>,
 ) -> BTreeMap<&'static str, BTreeSet<String>> {
@@ -2415,6 +2416,15 @@ fn checkout_positions(
             .collect::<BTreeSet<_>>()
     };
     let package = located("CARGO_MANIFEST_DIR");
+    let shared = cargo_home(&environment).is_some_and(|home| {
+        let resolved = plain_canonical(&home);
+        package.iter().any(|(_, path)| {
+            path.starts_with(&home) || resolved.as_ref().is_some_and(|home| path.starts_with(home))
+        })
+    });
+    if shared {
+        return BTreeMap::new();
+    }
     let workspace = located(session::WORKSPACE_ROOT_ENV);
     let together = workspace
         .iter()
@@ -3237,6 +3247,15 @@ fn execution_profile(out_dir: &Path, mappings: &[PathMapping]) -> String {
     }
 }
 
+/// Cargo's home directory, where Cargo itself would find it.
+fn cargo_home(environment: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    environment("CARGO_HOME").or_else(|| {
+        ["HOME", "USERPROFILE"]
+            .into_iter()
+            .find_map(|name| environment(name).map(|home| home.join(".cargo")))
+    })
+}
+
 /// Construct build-script mappings from an injectable environment lookup.
 ///
 /// There is deliberately no profile root: only the path keeps profiles apart.
@@ -3254,12 +3273,7 @@ fn build_script_mappings_with_env(
             mappings.push(PathMapping::new(root, placeholder));
         }
     }
-    let cargo_home = environment("CARGO_HOME").or_else(|| {
-        ["HOME", "USERPROFILE"]
-            .into_iter()
-            .find_map(|name| environment(name).map(|home| home.join(".cargo")))
-    });
-    if let Some(cargo_home) = cargo_home {
+    if let Some(cargo_home) = cargo_home(&environment) {
         mappings.push(PathMapping::new(
             cargo_home.join("registry"),
             "cargo_registry",
@@ -4510,6 +4524,22 @@ mod tests {
             positions(&repository.join("ws"), &other),
             BTreeMap::from([("package", at(&[""]))])
         );
+
+        // So does one in `CARGO_HOME`, below a home directory kept in git.
+        std::fs::create_dir(directory.join(".git")).unwrap();
+        let project = directory.join("project/ws");
+        std::fs::create_dir_all(&project).unwrap();
+        let home = directory.join("registry");
+        let with_home = |home: Option<&Path>| {
+            checkout_positions(|name| match name {
+                session::WORKSPACE_ROOT_ENV => Some(project.clone()),
+                "CARGO_MANIFEST_DIR" => Some(registry.clone()),
+                "CARGO_HOME" => home.map(Path::to_path_buf),
+                _ => None,
+            })
+        };
+        assert!(with_home(Some(&home)).is_empty());
+        assert_eq!(with_home(None).len(), 2);
 
         #[cfg(unix)]
         {
