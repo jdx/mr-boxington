@@ -2441,6 +2441,11 @@ fn models_embedded_metadata_selection_in_the_action_key() {
     assert_eq!(disabled, invocation(&["-Z", "embed-metadata=no"]));
     assert_ne!(key(disabled), key(invocation(&["-Zembed-metadata=yes"])));
 
+    // Cargo 1.103 passes the stable spelling to every rlib.
+    let stable = invocation(&["-Cembed-metadata=no"]);
+    assert_eq!(stable, invocation(&["-C", "embed-metadata=no"]));
+    assert_ne!(key(stable), key(invocation(&["-Cembed-metadata=yes"])));
+
     // Only the two documented spellings are admitted. Any other value keeps
     // bypassing, so a selection this adapter cannot describe never reaches a
     // key that claims to describe it.
