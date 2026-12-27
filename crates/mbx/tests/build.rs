@@ -4777,6 +4777,102 @@ fn build_script_execution_and_out_dir_restore_across_checkouts() {
     assert!(count(&warm, "hits") >= 1, "build script should hit: {warm}");
 }
 
+/// A workspace in a subfolder of its repository can have a build script that
+/// names a file elsewhere in the repository. Written to `OUT_DIR`, that path
+/// belongs to the checkout that ran the script; printed, it is rewritten for
+/// the checkout that restores it.
+#[test]
+fn a_build_script_naming_a_file_outside_the_workspace_keeps_each_checkouts_file() {
+    for embeds in [true, false] {
+        let store = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        let package = first.join("ws/demo");
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::create_dir(first.join("shared")).unwrap();
+        std::fs::write(first.join("shared/data.txt"), "one").unwrap();
+        std::fs::write(first.join(".gitignore"), "target\nran\n").unwrap();
+        std::fs::write(
+            first.join("ws/Cargo.toml"),
+            "[workspace]\nmembers = [\"demo\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let report = if embeds {
+            r#"let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("data.rs"), format!("include_str!({data:?})")).unwrap();"#
+        } else {
+            r#"println!("cargo::rustc-env=DATA={}", data.display());"#
+        };
+        std::fs::write(
+            package.join("build.rs"),
+            format!(
+                r#"fn main() {{
+    std::fs::write("ran", "").unwrap();
+    let data = std::fs::canonicalize("../../shared/data.txt").unwrap();
+    println!("cargo::rerun-if-changed={{}}", data.display());
+    {report}
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let data = if embeds {
+            r#"include!(concat!(env!("OUT_DIR"), "/data.rs"))"#
+        } else {
+            r#"include_str!(env!("DATA"))"#
+        };
+        std::fs::write(
+            package.join("src/main.rs"),
+            format!("fn main() {{ print!(\"{{}}\", {data}); }}\n"),
+        )
+        .unwrap();
+        generate_lockfile(&first.join("ws"));
+        fixture_git(&first, &["init", "-q", "-b", "main"]);
+        fixture_git(&first, &["add", "-A"]);
+        fixture_git(&first, &["commit", "-q", "-m", "initial"]);
+        fixture_git(&first, &["worktree", "add", "-q", second.to_str().unwrap()]);
+
+        let settings = [
+            ("MBX_BUILD_SCRIPT_EXECUTION", "1"),
+            ("MBX_CACHE_LINKS", "0"),
+        ];
+        let run = |checkout: &Path, name: &str| {
+            let workspace = checkout.join("ws");
+            let (_, stderr) = build_with(
+                &workspace,
+                store.path(),
+                &reports.path().join(name),
+                &settings,
+            );
+            let binary = format!("target/debug/demo{}", std::env::consts::EXE_SUFFIX);
+            let output = Command::new(workspace.join(binary)).output().unwrap();
+            (String::from_utf8(output.stdout).unwrap(), stderr)
+        };
+        run(&first, "first.json");
+        assert!(package.join("ran").exists());
+        run(&second, "second.json");
+        assert_eq!(
+            second.join("ws/demo/ran").exists(),
+            embeds,
+            "only a result that holds the path in a file belongs to one checkout"
+        );
+
+        std::fs::write(first.join("shared/data.txt"), "two").unwrap();
+        let main = second.join("ws/demo/src/main.rs");
+        let source = std::fs::read_to_string(&main).unwrap();
+        std::fs::write(&main, format!("{source}// edited\n")).unwrap();
+        let (printed, stderr) = run(&second, "edited.json");
+        assert_eq!(printed, "one", "embeds: {embeds}\n{stderr}");
+    }
+}
+
 /// An OUT_DIR that is wide and deep, with repeated and empty files, restores
 /// exactly, including a directory with more files than one blob lookup asks
 /// about.
