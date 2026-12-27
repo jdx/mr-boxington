@@ -250,6 +250,33 @@ impl UntrackedAssembly {
     }
 }
 
+/// Whether a crate compiled from `files` may assemble a file that rustc does
+/// not know about, so that incremental state would keep what the file held.
+///
+/// The assembly and the directive can be in different files, as with
+/// `global_asm!(include_str!("start.s"))`. What a dependency's macro assembles
+/// is in none of them.
+pub(crate) fn assembles_an_untracked_file(files: &[PathBuf]) -> bool {
+    // Few crates name a directive at all, and splitting into tokens is slow.
+    files.iter().any(|file| {
+        crate::target_seed::may_be_source(file)
+            && std::fs::read(file)
+                .is_ok_and(|contents| crate::assembly::names_a_file_directive(&contents))
+    }) && files.iter().any(|file| {
+        crate::target_seed::may_be_source(file)
+            && std::fs::read(file).is_ok_and(|contents| crate::assembly::assembles(&contents))
+    })
+}
+
+/// [`assembles_an_untracked_file`] of the Rust files beside `source`, for a
+/// crate that no dep-info lists the files of.
+pub(crate) fn may_assemble_an_untracked_file(source: &Path) -> bool {
+    source.parent().is_some_and(|sources| {
+        any_rust_source(sources, false, crate::assembly::names_a_file_directive)
+            && any_rust_source(sources, false, crate::assembly::assembles)
+    })
+}
+
 /// Hand a compilation that bypasses the cache the `OUT_DIR` Cargo gave it.
 ///
 /// A bypassed compilation may replace this process with rustc, and a lease

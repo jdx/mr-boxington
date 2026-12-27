@@ -935,6 +935,11 @@ pub(crate) fn source_may_hold(path: &Path, texts: &[String]) -> bool {
     }
 }
 
+/// Whether the file at `path` can be read and may be source code.
+pub(crate) fn may_be_source(path: &Path) -> bool {
+    cannot_be_source(path).is_ok_and(|cannot| !cannot)
+}
+
 /// How much of a file is looked at to tell whether it could be source code.
 const SOURCE_PROBE: u64 = 1024 * 1024;
 

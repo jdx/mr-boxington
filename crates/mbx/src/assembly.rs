@@ -66,6 +66,56 @@ pub(crate) fn may_assemble_in(mut source: impl std::io::Read) -> std::io::Result
     }
 }
 
+/// Whether `text` spells a directive that makes an assembler read another
+/// file: `.incbin` in any form, or `.include` where it is not a method call.
+/// One put together from pieces is not seen.
+pub(crate) fn names_a_file_directive(text: &[u8]) -> bool {
+    let starts_with = |at: usize, word: &[u8]| {
+        text.get(at..at + word.len())
+            .is_some_and(|found| found.eq_ignore_ascii_case(word))
+    };
+    memchr::memchr2_iter(b'i', b'I', text).any(|at| {
+        starts_with(at, b"incbin")
+            || (at > 0
+                && text[at - 1] == b'.'
+                && starts_with(at, b"include")
+                && text.get(at + b"include".len()).is_none_or(|next| {
+                    !next.is_ascii_alphanumeric() && !matches!(next, b'_' | b'(' | b':')
+                }))
+    })
+}
+
+/// Whether the code of `source` names an inline assembly macro, rather than a
+/// comment or a string in it. A source that cannot be split into tokens, or is
+/// larger than [`SOURCE_LIMIT`], counts when it [may](may_assemble).
+pub(crate) fn assembles(source: &[u8]) -> bool {
+    if !may_assemble(source) {
+        return false;
+    }
+    let Some(tokens) = std::str::from_utf8(source)
+        .ok()
+        .filter(|source| source.len() as u64 <= SOURCE_LIMIT)
+        .and_then(|source| source.parse::<TokenStream>().ok())
+    else {
+        return true;
+    };
+    let mut pending = vec![tokens];
+    while let Some(tokens) = pending.pop() {
+        for token in tokens {
+            match token {
+                TokenTree::Group(group) => pending.push(group.stream()),
+                TokenTree::Ident(ident)
+                    if matches!(name(&ident).as_str(), "asm" | "global_asm" | "naked_asm") =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// Whether every use of inline assembly in `source` is an `asm!` whose
 /// templates are string literals that hold no directive, or an import of it.
 /// Either has to name `core::arch` or `std::arch` if it names a path, since
@@ -409,7 +459,56 @@ fn is_punct(token: &TokenTree, character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{may_assemble, reads_no_file};
+    use super::{assembles, may_assemble, names_a_file_directive, reads_no_file};
+
+    #[test]
+    fn directives_that_read_a_file_are_found() {
+        for text in [
+            r#".incbin \"blob\""#,
+            r#"\t.INCBIN "blob""#,
+            r#"concat!(".", "incbin")"#,
+            ".include \"macros.inc\"",
+            r#"".include", " \"macros.inc\"""#,
+            ".INCLUDE\t\"macros.inc\"",
+            ".include",
+        ] {
+            assert!(names_a_file_directive(text.as_bytes()), "{text}");
+        }
+        for text in [
+            "include!(\"a.rs\")",
+            "include_bytes!(\"a\")",
+            "globs.include(pattern)",
+            "globs.include::<T>(pattern)",
+            "options.included",
+            "options.include_all",
+            ".section .rodata",
+            "incbi",
+            "",
+        ] {
+            assert!(!names_a_file_directive(text.as_bytes()), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_code_assembles() {
+        for source in [
+            "core::arch::global_asm!(\"nop\");",
+            "macro_rules! embed { ($p:expr) => { global_asm!($p); } }",
+            "use core::arch::asm as assemble;",
+            "fn f() { unsafe { r#asm!(\"nop\") } }",
+            "asm!(\"nop\") }",
+        ] {
+            assert!(assembles(source.as_bytes()), "{source}");
+        }
+        for source in [
+            "// asm!(\"nop\")\nfn main() {}",
+            "/// `asm!` and `global_asm!`\nfn main() {}",
+            "const TEXT: &str = \"asm!(.incbin)\";",
+            "fn main() {}",
+        ] {
+            assert!(!assembles(source.as_bytes()), "{source}");
+        }
+    }
 
     #[test]
     fn a_rename_split_over_lines_may_assemble() {

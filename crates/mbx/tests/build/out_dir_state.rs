@@ -477,3 +477,121 @@ fn a_file_the_assembler_starts_to_read_is_never_stale() {
     }
     assert!(stale.is_empty(), "the old file was embedded: {stale:?}");
 }
+
+/// rustc does not track a file the assembler reads, so state would keep what
+/// it held. Cargo compiles without state here, and so has to mbx, whichever
+/// file asks for the assembly and whichever names the file.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_crate_that_assembles_a_file_keeps_no_state() {
+    let symbol = "extern \"C\" { static embedded_blob: u8; }\n\
+                  pub fn value() -> char { unsafe { embedded_blob as char } }\n";
+    let text = |path: &str| {
+        format!(
+            ".pushsection .rodata\\n.globl embedded_blob\\nembedded_blob:\\n\
+             .incbin \\\"{path}\\\"\\n.popsection"
+        )
+    };
+    let local: &[(&str, &str)] = &[];
+    let carried: &[(&str, &str)] = &[("CI", "true")];
+    let mut stale = Vec::new();
+    std::thread::scope(|scope| {
+        let mut cases = Vec::new();
+        for (kind, crate_type) in [
+            ("in source", ""),
+            ("in a text file", ""),
+            ("in source", "cdylib"),
+            ("in a text file", "cdylib"),
+        ] {
+            for (mode, settings) in [("local", local), ("carried", carried)] {
+                let text = &text;
+                cases.push(scope.spawn(move || {
+                    let store = tempfile::tempdir().unwrap();
+                    let project = tempfile::tempdir().unwrap();
+                    let reports = tempfile::tempdir().unwrap();
+                    let project = project.path();
+                    let write =
+                        |name: &str, text: &str| std::fs::write(project.join(name), text).unwrap();
+                    std::fs::create_dir_all(project.join("src")).unwrap();
+                    std::fs::create_dir_all(project.join("asm")).unwrap();
+                    let library = if crate_type.is_empty() {
+                        String::new()
+                    } else {
+                        format!("[lib]\ncrate-type = [\"{crate_type}\", \"rlib\"]\n")
+                    };
+                    write(
+                        "Cargo.toml",
+                        &format!(
+                            "[package]\nname = \"assembles\"\nversion = \"0.1.0\"\n\
+                             edition = \"2021\"\n{library}"
+                        ),
+                    );
+                    write(
+                        "build.rs",
+                        "fn main() {\n    println!(\"cargo:rerun-if-changed=blob.txt\");\n    \
+                         std::fs::copy(\"blob.txt\", \"asm/blob\").unwrap();\n}\n",
+                    );
+                    let blob = project.join("asm/blob").display().to_string();
+                    let assembly = if kind == "in a text file" {
+                        write(
+                            "asm/blob.s",
+                            &text(&blob).replace("\\n", "\n").replace("\\\"", "\""),
+                        );
+                        "core::arch::global_asm!(include_str!(\"../asm/blob.s\"));".to_owned()
+                    } else {
+                        format!("core::arch::global_asm!(\"{}\");", text(&blob))
+                    };
+                    let mut printed = Vec::new();
+                    for (index, contents) in ["a", "b", "c", "d"].into_iter().enumerate() {
+                        write("blob.txt", contents);
+                        // Of its own, so that the edit leaves its object alone.
+                        write("src/embedded.rs", &format!("{assembly}\n{symbol}"));
+                        let main = if crate_type.is_empty() {
+                            format!(
+                                "mod embedded;\nfn main() {{ \
+                                 println!(\"{{}}{index}\", embedded::value()); }}\n"
+                            )
+                        } else {
+                            write(
+                                "src/lib.rs",
+                                &format!(
+                                    "mod embedded;\npub use embedded::value;\n\
+                                     pub const EDIT: usize = {index};\n"
+                                ),
+                            );
+                            "fn main() { println!(\"{}{}\", assembles::value(), \
+                             assembles::EDIT); }\n"
+                                .to_owned()
+                        };
+                        write("src/main.rs", &main);
+                        if index == 0 {
+                            generate_lockfile(project);
+                        } else if mode == "carried" {
+                            fresh_runner(project, store.path());
+                        }
+                        let mut environment = vec![("CARGO_INCREMENTAL", "0")];
+                        environment.extend(settings);
+                        build_with(
+                            project,
+                            store.path(),
+                            &reports.path().join(format!("{index}.json")),
+                            &environment,
+                        );
+                        printed.push(run(project, "assembles"));
+                    }
+                    (kind, crate_type, mode, printed)
+                }));
+            }
+        }
+        for case in cases {
+            let (kind, crate_type, mode, printed) = case.join().unwrap();
+            if printed != ["a0", "b1", "c2", "d3"] {
+                stale.push((kind, crate_type, mode, printed));
+            }
+        }
+    });
+    assert!(stale.is_empty(), "{stale:#?}");
+}

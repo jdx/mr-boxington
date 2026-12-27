@@ -393,13 +393,8 @@ Restored state helps only where rustc would have reused it locally:
   keeps none for an optimized compile that would run local ThinLTO, which is
   any opt-level above 0 unless `lto = "off"` or `codegen-units = 1` is set. The
   exception is opt-level 1 on rustc 1.100 and later.
-- rustc tracks the files a crate reads through `include_bytes!`,
-  `include_str!`, and its modules, but not files an assembler directive such as
-  `.incbin` or `.include` inside `global_asm!` or `asm!` reads. When such a
-  file changes, rustc can reuse a result built from the old contents. Plain
-  Cargo on one machine has the same limit, and carried state takes it to the
-  next runner. Read such files with `include_bytes!` or `include_str!`, or
-  turn the setting off for that workspace.
+- A crate that [assembles a file](#crates-that-assemble-a-file) keeps no state,
+  so it carries none.
 - State from an mbx that names its state differently is not used, and the
   crate compiles from scratch once.
 - rustc loads incremental state without verifying it. Allow
@@ -489,6 +484,30 @@ discarded state. If the second attempt fails too, mbx reports its result. When
 the second attempt succeeds and mbx [carries state in the
 cache](#carry-state-in-the-cache), later checkouts start from the new state. An
 ordinary compile error is never compiled twice.
+
+## Crates that assemble a file
+
+rustc tracks the files a crate reads through `include_bytes!`, `include_str!`,
+and its modules, but not those an assembler directive such as `.incbin` or
+`.include` reads inside `asm!`, `global_asm!`, or `naked_asm!`. With incremental
+state, rustc can reuse an object made from the old contents of such a file.
+
+mbx therefore keeps no incremental state for a crate whose code names one of
+those macros when a file it is compiled from, including one read with
+`include_str!`, spells `incbin` or the `.include` directive. The crate then
+compiles without state when it is edited, as it does in plain Cargo with
+`CARGO_INCREMENTAL=0`. Inline assembly without such a directive keeps its state.
+
+The cache does not record the file as an input either. Have the build script
+declare it with `cargo:rerun-if-changed`; otherwise, going back to earlier
+source can restore a result made from the old contents.
+
+mbx does not see a directive that is put together from pieces, such as
+`concat!(".inc", "bin")`, or one that a dependency's macro brings in. For a
+crate like that, read the file with `include_bytes!`, or build with both
+`MBX_LEARNED_INCREMENTAL=0` and `MBX_SHARED_INCREMENTAL=0`. In
+[Cargo incremental mode](#cargo-incremental-mode) Cargo keeps the state, and
+rustc's limit applies to every crate.
 
 ## Cargo incremental mode
 

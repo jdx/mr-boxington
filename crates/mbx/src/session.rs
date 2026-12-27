@@ -2676,6 +2676,13 @@ fn run_transparent_rustc(
                 if let Some(objects) = objects {
                     objects.remove_superseded(&status);
                 }
+                if let Some(directory) = &incremental_directory {
+                    crate::rustc::forget_bypassed_state_that_hides_a_file(
+                        directory,
+                        described,
+                        status.success(),
+                    );
+                }
                 record_transparent_compilation(
                     incremental_flag.is_some(),
                     incremental_state,
@@ -2727,6 +2734,13 @@ fn run_transparent_rustc(
                 }
                 if let Some(objects) = objects {
                     objects.remove_superseded(&status);
+                }
+                if let Some(directory) = &incremental_directory {
+                    crate::rustc::forget_bypassed_state_that_hides_a_file(
+                        directory,
+                        described,
+                        status.success(),
+                    );
                 }
                 record_transparent_compilation(
                     incremental_flag.is_some(),
