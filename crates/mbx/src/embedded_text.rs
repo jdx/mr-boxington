@@ -39,6 +39,32 @@ pub(crate) fn may_hide_text(contents: &[u8]) -> bool {
         .any(|marker| find(contents, marker).is_some())
 }
 
+/// Whether `contents` may hold some path as UTF-16 or UTF-32: a separator with
+/// a printable ASCII character on either side of it.
+///
+/// Numbers can look the same, so this suits only a caller for which a wrong
+/// yes is cheap.
+pub(crate) fn may_hold_wide_path(contents: &[u8]) -> bool {
+    [2, 4].into_iter().any(|width| {
+        let character = |unit: Option<&[u8]>| {
+            unit.is_some_and(|unit| {
+                unit[0].is_ascii_graphic() && unit[1..].iter().all(|byte| *byte == 0)
+            })
+        };
+        b"/\\".iter().any(|separator| {
+            let mut wide = vec![0; width];
+            wide[0] = *separator;
+            memchr::memmem::find_iter(contents, &wide).any(|at| {
+                character(contents.get(at + width..at + 2 * width))
+                    || character(
+                        at.checked_sub(width)
+                            .and_then(|from| contents.get(from..at)),
+                    )
+            })
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,6 +83,26 @@ mod tests {
             assert!(!contains(&contents, "/work/other"));
             assert!(!may_hide_text(&contents));
         }
+    }
+
+    #[test]
+    fn finds_a_wide_path_without_knowing_it() {
+        let holds = |text: &str| {
+            let utf16 = text
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+            let utf32 = text
+                .chars()
+                .flat_map(|character| u32::from(character).to_le_bytes())
+                .collect::<Vec<_>>();
+            [utf16, utf32].map(|text| may_hold_wide_path(&[b"\x01", &text[..], b"\0\0"].concat()))
+        };
+        assert_eq!(holds("/work/main.c"), [true, true]);
+        assert_eq!(holds("C:\\work\\main.c"), [true, true]);
+        assert_eq!(holds("no path here"), [false, false]);
+        assert!(!may_hold_wide_path(b"/work/main.c"));
+        assert!(!may_hold_wide_path(&[0x2f, 0, 0, 0, 0, 0, 0, 0]));
     }
 
     #[test]

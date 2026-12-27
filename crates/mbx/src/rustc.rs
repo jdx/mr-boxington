@@ -203,6 +203,8 @@ struct Compilation<'a> {
     /// (incremental identity, predictions, flights) avoid re-normalizing every
     /// `--extern` and required input path from scratch.
     invocation_digest: std::cell::OnceCell<CacheDigest>,
+    /// [`compiler_files`] from before the compiler ran.
+    compiler_files: BTreeMap<String, Option<String>>,
     /// The action key of the last lookup that missed, for a workspace crate's
     /// flight; see [`join_flight`].
     missed: std::cell::RefCell<Option<CacheDigest>>,
@@ -420,6 +422,7 @@ fn compile_cached(
         forget_private_artifacts(&root, &outputs);
     }
     unrecorded_inputs(rustc, &working_dir, &invocation)?;
+    let compiler_files = compiler_files(rustc, &working_dir, &invocation)?;
     let _verification = session::verification::select(|| {
         let context = base_action_context(rustc, &working_dir, &portable, &invocation)?;
         Ok(invocation.invocation_digest(&context)?)
@@ -464,6 +467,7 @@ fn compile_cached(
         linker,
         incremental_state: None,
         invocation_digest: std::cell::OnceCell::new(),
+        compiler_files,
         missed: Default::default(),
     };
     // Verification may select a consumer of an unsampled private artifact,
@@ -1718,6 +1722,7 @@ fn compile_cached(
                             }
                             Err(error) => return Err(error),
                         };
+                    verify_compiler_files(&compilation)?;
                     discovered.verify_not_modified_since_with_snapshots(
                         compilation_started,
                         input_snapshots,
@@ -2497,6 +2502,7 @@ fn compile_execution_only_build_script(
     portable: &Portable,
 ) -> Result<ExitCode> {
     let prefix_linkers = crate::linker::PrefixWatch::start(invocation.driver_prefixes());
+    let compiler_files = compiler_files(rustc, working_dir, invocation);
     // Asked before the link where the driver selects the linker, so that the
     // answer can be compared with one from after it.
     let driver_link = (!matches!(driver_link_mode(invocation, rustc), Ok(None)))
@@ -2602,12 +2608,14 @@ fn compile_execution_only_build_script(
                     linker,
                     incremental_state: None,
                     invocation_digest: std::cell::OnceCell::new(),
+                    compiler_files: compiler_files?,
                     missed: Default::default(),
                 };
                 // The linker may be identified after it ran, so it has to be
                 // the one that was there before.
                 prefix_linkers.require_unchanged()?;
                 verify_driver_link(&compilation, driver_link_state.as_deref())?;
+                verify_compiler_files(&compilation)?;
                 Ok(
                     action_from_current_dep_info(&compilation, &outputs.dep_info)?
                         .0
@@ -4921,6 +4929,7 @@ fn compiled_action(
         .as_ref()
         .map_err(|error| eyre::eyre!(error.to_string()))?;
     let (candidates, discovered) = action_from_dep_info(compilation, dep_info)?;
+    verify_compiler_files(compilation)?;
     discovered.verify_not_modified_since_with_snapshots(started, snapshots)?;
     discovered.verify()?;
     Ok(candidates.literal.digest)
@@ -4955,6 +4964,30 @@ fn unrecorded_inputs(
             .insert(crate::sqlx::KEY.into(), Some(data.selection));
         unrecorded.inputs = data.inputs;
     }
+    unrecorded
+        .environment
+        .extend(compiler_files(rustc, working_dir, invocation)?);
+    if cfg!(target_os = "linux")
+        && invocation.links_natively()
+        && let Some(value) = std::env::var_os("LD_RUN_PATH")
+    {
+        // GNU ld takes the program's run path from it when given no `-rpath`.
+        // The debug form keeps values that are not UTF-8 apart.
+        unrecorded
+            .environment
+            .insert("LD_RUN_PATH".into(), Some(format!("{value:?}")));
+    }
+    Ok(unrecorded)
+}
+
+/// Key entries for the files rustc itself loads: a custom target specification,
+/// and the libraries of an explicit `--sysroot`.
+fn compiler_files(
+    rustc: &OsStr,
+    working_dir: &Path,
+    invocation: &RustcInvocation,
+) -> Result<BTreeMap<String, Option<String>>> {
+    let mut files = BTreeMap::new();
     // Keyed by content alone: rustc records the target's name in what it
     // writes, never where it found the specification.
     if let NamedTarget::Specification(path) = named_target(
@@ -4967,9 +5000,7 @@ fn unrecorded_inputs(
             path,
             message: error.to_string(),
         })?;
-        unrecorded
-            .environment
-            .insert("mbx=target-specification".into(), Some(digest.hash));
+        files.insert("mbx=target-specification".into(), Some(digest.hash));
     }
     // A store path names one immutable directory, so its text is enough.
     if let Some(sysroot) = invocation
@@ -4978,22 +5009,26 @@ fn unrecorded_inputs(
         .filter(|sysroot| !sysroot.starts_with(crate::linker::NIX_STORE))
     {
         let host = compiler_identity(rustc)?.host;
-        unrecorded.environment.insert(
+        files.insert(
             "mbx=sysroot-libraries".into(),
             Some(sysroot_libraries(&sysroot, invocation.target(), &host)?),
         );
     }
-    if cfg!(target_os = "linux")
-        && invocation.links_natively()
-        && let Some(value) = std::env::var_os("LD_RUN_PATH")
-    {
-        // GNU ld takes the program's run path from it when given no `-rpath`.
-        // The debug form keeps values that are not UTF-8 apart.
-        unrecorded
-            .environment
-            .insert("LD_RUN_PATH".into(), Some(format!("{value:?}")));
+    Ok(files)
+}
+
+/// Refuse a compilation during which those files changed. The key is built
+/// from what they hold now, which may not be what rustc read.
+fn verify_compiler_files(compilation: &Compilation<'_>) -> Result<()> {
+    let after = compiler_files(
+        compilation.rustc,
+        compilation.working_dir,
+        compilation.invocation,
+    )?;
+    if after != compilation.compiler_files {
+        bail!("the target specification or a sysroot library changed during the compilation");
     }
-    Ok(unrecorded)
+    Ok(())
 }
 
 /// Digest the libraries an explicit `--sysroot` supplies.

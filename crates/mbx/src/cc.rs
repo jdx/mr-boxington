@@ -22,8 +22,8 @@ use eyre::{Context, Result, bail};
 use mbx_cache_cc::{
     BYPASS_ENVIRONMENT, CcAction, CcActionContext, CcBypassReason, CcCompilerFamily,
     CcCompilerIdentity, CcDepfile, CcDiscoveredInputs, CcInputPrediction, CcInvocation, CcLanguage,
-    SEARCH_PATH_ENVIRONMENT, environment_inputs_for, environment_search_directories,
-    is_system_path, manifest_snapshot, msvc_search_directories,
+    CcPathBindingScope, SEARCH_PATH_ENVIRONMENT, environment_inputs_for,
+    environment_search_directories, is_system_path, manifest_snapshot, msvc_search_directories,
 };
 use mbx_cache_core::{
     ActionPrediction, AgentRequest, AgentResponse, CacheDigest, CacheDirectory, CacheFileNode,
@@ -40,12 +40,15 @@ use std::time::{Instant, SystemTime};
 const ADAPTER: &str = "cc";
 // Keep the extended prediction payload out of older shims' manifests and
 // flights. They reject unknown fields before checking the payload version.
-const PREDICTION_ADAPTER: &str = "cc-path-binding-v4";
+const PREDICTION_ADAPTER: &str = "cc-path-binding-v5";
 /// The name the previous payload was recorded under. This release reads it
 /// when it has no record of its own, so updating mbx does not recompile every
 /// C object once. Nothing is written under it. It can go once stores no longer
 /// hold records an earlier release wrote.
-const EARLIER_PREDICTION_ADAPTER: &str = "cc-path-binding-v3";
+///
+/// That release did not look for wide or packed paths, so an object restored
+/// through such a record is searched again before it is used.
+const EARLIER_PREDICTION_ADAPTER: &str = "cc-path-binding-v4";
 
 /// Compile one C or C++ translation unit, consulting the cache around it.
 ///
@@ -72,6 +75,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     } else {
         Portable::detect(&mappings, identity.family, &working_dir)
     };
+    let given_arguments = arguments;
     let arguments = portable.applied_to(arguments);
     let arguments = arguments.as_ref();
     let invocation = CcInvocation::parse_for(arguments, identity.family)?;
@@ -122,7 +126,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // with the same stale prediction failing the same way on every later build.
     // Falling through compiles and republishes, which replaces it.
     let found = find_prediction(&invocation_digest, &earlier_digest)?;
-    let usable = found.and_then(|prediction| {
+    let usable = found.and_then(|(prediction, earlier)| {
         let _phase = crate::phase_timing::phase("key");
         let discovered = prediction
             .discover(
@@ -131,13 +135,13 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
                 session::file_digest_cache(),
             )
             .ok()?;
-        Some((prediction, discovered))
+        Some((prediction, discovered, earlier))
     });
     // Whether an action lookup actually ran. A cold compilation has no
     // prediction to build a key from, so nothing was ever asked of the cache --
     // which the summary and the TUI report separately from a lookup that missed.
     let mut lookup = LookupState::default();
-    if let Some((prediction, discovered)) = usable {
+    if let Some((prediction, discovered, earlier)) = usable {
         let mut candidate = context.clone();
         discovered.clone().apply_to(&mut candidate)?;
         let action = crate::phase_timing::measure("key", || {
@@ -167,15 +171,25 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
                 None
             }
         };
+        let restored = restored.filter(|_| {
+            !earlier
+                || verify
+                || prediction.path_binding() == CcPathBindingScope::EveryRoot
+                || earlier_object_is_usable(&invocation.output_in(&working_dir))
+        });
         if let Some(cached) = restored {
-            record_prediction(
-                &task,
-                &invocation_digest,
-                &action.digest,
-                &prediction,
-                None,
-                None,
-            );
+            // Verification leaves the object unread, and a record under this
+            // release's name says it was searched.
+            if !(earlier && verify) {
+                record_prediction(
+                    &task,
+                    &invocation_digest,
+                    &action.digest,
+                    &prediction,
+                    None,
+                    None,
+                );
+            }
             if !verify {
                 write_caller_depfile(
                     &invocation,
@@ -388,22 +402,26 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // replace it with the fresh result, especially when they differ.
     // A failure to publish must not fail a compilation that already succeeded.
     if !verified
-        && let Err(error) = publish(
-            &invocation,
-            &mut context,
-            &depfile,
-            &output,
-            compilation_started,
-            &input_snapshots,
-            &task,
-            &invocation_digest,
-            duration_ns,
-            &searchable,
-            before,
-            flight.as_ref(),
-            remote_claim.as_deref(),
-            &portable,
-        )
+        && let Err(error) =
+            verify_compiler_unchanged(compiler, language, given_arguments, &context.compiler)
+                .and_then(|()| {
+                    publish(
+                        &invocation,
+                        &mut context,
+                        &depfile,
+                        &output,
+                        compilation_started,
+                        &input_snapshots,
+                        &task,
+                        &invocation_digest,
+                        duration_ns,
+                        &searchable,
+                        before,
+                        flight.as_ref(),
+                        remote_claim.as_deref(),
+                        &portable,
+                    )
+                })
     {
         session::report_cc_publication_failure(&compilation_name(&invocation), &error);
     }
@@ -1043,6 +1061,17 @@ impl Retained {
     }
 }
 
+/// Whether an object restored through an earlier release's record holds nothing
+/// that release's search for paths passed over.
+///
+/// Another checkout may have built the object, and the record does not say
+/// where that was, so any wide path counts and not only those of this one.
+fn earlier_object_is_usable(object: &Path) -> bool {
+    std::fs::read(object).is_ok_and(|contents| {
+        !embedded_text::may_hide_text(&contents) && !embedded_text::may_hold_wide_path(&contents)
+    })
+}
+
 /// The placeholder of the root a directory lies under, by either spelling.
 fn root_placeholder(value: &str, mappings: &[PathMapping]) -> Option<String> {
     let canonical = std::fs::canonicalize(value).unwrap_or_else(|_| PathBuf::from(value));
@@ -1175,11 +1204,19 @@ fn msvc_include_names(
     let directories = msvc_search_directories(environment, working_dir)
         .into_iter()
         .filter(|directory| !is_system_include_path(directory))
-        .collect::<BTreeSet<_>>();
+        .collect::<Vec<_>>();
     if directories.is_empty() {
         return Ok(None);
     }
-    let names = crate::phase_timing::measure("include_scan", || manifest_snapshot(&directories))?;
+    let searched = directories.iter().cloned().collect();
+    let names = crate::phase_timing::measure("include_scan", || manifest_snapshot(&searched))?;
+    // In search order and without the paths. The key has the variables as
+    // written, and a relative directory resolves differently in each checkout.
+    // One listed within another has no digest of its own.
+    let names = directories
+        .iter()
+        .map(|directory| names.get(directory))
+        .collect::<Vec<_>>();
     Ok(Some(CacheDigest::blake3(&canonical_json(&names)?).hash))
 }
 
@@ -1357,7 +1394,7 @@ fn compiler_identity(
     if matches!(
         family,
         CcCompilerFamily::Clang | CcCompilerFamily::AppleClang
-    ) && let Some(configuration) = clang_configuration(&executable, &probe, arguments)?
+    ) && let Some(configuration) = clang_configuration(&executable, arguments)?
     {
         probe.push_str(&format!("\nmbx configuration digest: {configuration}"));
     }
@@ -1377,24 +1414,19 @@ fn compiler_identity(
 /// only their paths. The target selects the files, as in
 /// `aarch64-linux-gnu-clang.cfg`, so a command line that names one is asked
 /// about separately.
-fn clang_configuration(
-    executable: &Path,
-    probe: &str,
-    arguments: &[OsString],
-) -> Result<Option<String>> {
+///
+/// The report is remembered for as long as the directories Clang looks in are
+/// unchanged, so a file added to one during a build is noticed.
+fn clang_configuration(executable: &Path, arguments: &[OsString]) -> Result<Option<String>> {
     let selection = configuration_selection(arguments);
-    let selected;
-    let report = if selection.is_empty() {
-        probe
-    } else {
-        let options = selection
-            .iter()
-            .map(String::as_str)
-            .chain(["-v"])
-            .collect::<Vec<_>>();
-        selected = probe_executable(executable, &options, &executable.join(selection.join(" ")))?;
-        &selected
-    };
+    let options = selection
+        .iter()
+        .map(String::as_str)
+        .chain(["-v"])
+        .collect::<Vec<_>>();
+    let state = configuration_directories_state(&configuration_directories(executable));
+    let memo = executable.join(format!("mbx-configuration {state} {}", selection.join(" ")));
+    let report = probe_executable(executable, &options, &memo)?;
     let files = report
         .lines()
         .filter_map(|line| line.strip_prefix("Configuration file: "))
@@ -1404,6 +1436,57 @@ fn clang_configuration(
         return Ok(None);
     }
     Ok(Some(configuration_digest(files)?))
+}
+
+/// Directories Clang may look for configuration files in: its own, by either
+/// spelling, and those distributions build it to use. Clang does not report
+/// the latter, so one built to use some other directory notices a file added
+/// there only in the next build.
+fn configuration_directories(executable: &Path) -> Vec<PathBuf> {
+    let resolved = std::fs::canonicalize(executable).ok();
+    [Some(executable), resolved.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(Path::parent)
+        .map(Path::to_path_buf)
+        .chain(
+            [
+                "/etc/clang",
+                "/opt/homebrew/etc/clang",
+                "/usr/local/etc/clang",
+            ]
+            .map(PathBuf::from),
+        )
+        .chain(std::env::home_dir().map(|home| home.join(".config/clang")))
+        .collect()
+}
+
+/// A digest that changes when a file is added to one of `directories`, or
+/// removed from it.
+fn configuration_directories_state(directories: &[PathBuf]) -> String {
+    let modified = directories
+        .iter()
+        .map(|directory| {
+            std::fs::metadata(directory)
+                .and_then(|state| state.modified())
+                .ok()
+        })
+        .collect::<Vec<_>>();
+    CacheDigest::blake3(format!("{modified:?}").as_bytes()).hash
+}
+
+/// Reject a compilation during which its compiler, or a configuration file the
+/// compiler reads, changed.
+fn verify_compiler_unchanged(
+    compiler: &OsStr,
+    language: CcLanguage,
+    arguments: &[OsString],
+    before: &CcCompilerIdentity,
+) -> Result<()> {
+    if compiler_identity(compiler, language, arguments)? != *before {
+        bail!("the compiler or its configuration changed during the compilation");
+    }
+    Ok(())
 }
 
 /// The options that decide which configuration files Clang looks for.
@@ -1449,6 +1532,7 @@ fn configuration_digest(files: Vec<PathBuf>) -> Result<String> {
             pending.extend(
                 line.split_whitespace()
                     .filter_map(|option| option.trim_matches(['"', '\'']).strip_prefix('@'))
+                    .map(|name| name.trim_matches(['"', '\'']))
                     .map(|name| {
                         directory.join(name.replace("<CFGDIR>", &directory.to_string_lossy()))
                     }),
@@ -1620,10 +1704,12 @@ fn versioned_invocation(adapter: &str, invocation: &CacheDigest) -> CacheDigest 
 /// This release's prediction for a compile, or failing that the one an earlier
 /// release recorded. Both are asked for at once, so a build with nothing
 /// recorded pays for one exchange with the agent, as it did before.
+///
+/// The flag says whether an earlier release recorded it.
 fn find_prediction(
     invocation: &CacheDigest,
     earlier: &CacheDigest,
-) -> Result<Option<CcInputPrediction>> {
+) -> Result<Option<(CcInputPrediction, bool)>> {
     find_prediction_with(
         session::request_agent,
         std::env::var(session::BUILD_ENV).ok(),
@@ -1638,7 +1724,7 @@ fn find_prediction_with(
     build: Option<String>,
     invocation: &CacheDigest,
     earlier: &CacheDigest,
-) -> Result<Option<CcInputPrediction>> {
+) -> Result<Option<(CcInputPrediction, bool)>> {
     let recorded = prediction_lookups(build, invocation, earlier);
     let requests = recorded
         .clone()
@@ -1662,7 +1748,7 @@ fn find_prediction_with(
             continue;
         }
         let payload: CcInputPrediction = serde_json::from_str(&prediction.payload)?;
-        return Ok(Some(payload));
+        return Ok(Some((payload, adapter == EARLIER_PREDICTION_ADAPTER)));
     }
     Ok(None)
 }

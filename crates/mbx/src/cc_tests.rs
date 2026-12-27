@@ -873,7 +873,9 @@ fn a_failed_exchange_for_both_records_still_finds_this_releases() {
         &earlier,
     )
     .unwrap();
-    assert_eq!(found.unwrap().source_name, "current.c");
+    let (found, earlier_release) = found.unwrap();
+    assert_eq!(found.source_name, "current.c");
+    assert!(!earlier_release);
     assert_eq!(*asked.borrow(), [2, 1]);
 
     // With nothing of its own, the record an earlier release wrote is used.
@@ -889,7 +891,9 @@ fn a_failed_exchange_for_both_records_still_finds_this_releases() {
         &earlier,
     )
     .unwrap();
-    assert_eq!(found.unwrap().source_name, "earlier.c");
+    let (found, earlier_release) = found.unwrap();
+    assert_eq!(found.source_name, "earlier.c");
+    assert!(earlier_release);
 
     // A record another adapter wrote is not this compile's.
     let found = find_prediction_with(
@@ -915,7 +919,7 @@ fn earlier_predictions_are_filed_apart_from_this_release() {
     assert_ne!(prediction_invocation(&invocation), earlier);
     assert_eq!(
         earlier,
-        CacheDigest::blake3(format!("cc-path-binding-v3\0{}", invocation.hash).as_bytes())
+        CacheDigest::blake3(format!("cc-path-binding-v4\0{}", invocation.hash).as_bytes())
     );
 }
 
@@ -1053,7 +1057,7 @@ fn editing_a_clang_configuration_file_changes_its_digest() {
     let directory = tempfile::tempdir().unwrap();
     let main = directory.path().join("clang.cfg");
     let common = directory.path().join("common.cfg");
-    std::fs::write(&main, "# see @missing.cfg\n-DVALUE=1 @common.cfg\n").unwrap();
+    std::fs::write(&main, "# see @missing.cfg\n-DVALUE=1 @\"common.cfg\"\n").unwrap();
     // A cycle ends.
     std::fs::write(&common, "-O1\n@<CFGDIR>/clang.cfg\n").unwrap();
     let digest = || configuration_digest(vec![main.clone()]);
@@ -1082,4 +1086,59 @@ fn the_target_selects_the_clang_configuration() {
         selection(&["-target", "a", "-m32", "--target=b", "-c"]),
         ["--target=a", "-m32", "--target=b"]
     );
+}
+
+/// A relative directory resolves inside each checkout, and names the same
+/// files there.
+#[test]
+fn a_relative_include_variable_folder_has_the_same_msvc_names_in_every_checkout() {
+    let environment = BTreeMap::from([("INCLUDE".to_owned(), Some("one;two".to_owned()))]);
+    let names = |first: &str, second: &str| {
+        let checkout = tempfile::tempdir().unwrap();
+        for (directory, header) in [("one", first), ("two", second)] {
+            std::fs::create_dir_all(checkout.path().join(directory)).unwrap();
+            std::fs::write(checkout.path().join(directory).join(header), "").unwrap();
+        }
+        msvc_include_names(&environment, checkout.path()).unwrap()
+    };
+    assert_eq!(names("a.h", "b.h"), names("a.h", "b.h"));
+    assert_ne!(names("a.h", "b.h"), names("b.h", "a.h"));
+}
+
+/// The object names a checkout nothing here knows of.
+#[test]
+fn an_earlier_object_that_may_name_another_checkout_is_not_used() {
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("object.o");
+    let wide = "/another/checkout/main.c"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    for (contents, usable) in [
+        (b"machine code".to_vec(), true),
+        (wide, false),
+        (b"BC\xc0\xde".to_vec(), false),
+    ] {
+        std::fs::write(&object, contents).unwrap();
+        assert_eq!(earlier_object_is_usable(&object), usable);
+    }
+    assert!(!earlier_object_is_usable(
+        &directory.path().join("missing.o")
+    ));
+}
+
+#[test]
+fn adding_a_clang_configuration_file_changes_the_directory_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("etc");
+    let directories = [directory.path().to_path_buf(), missing.clone()];
+    let past = SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::open(directory.path())
+        .and_then(|directory| directory.set_modified(past))
+        .ok();
+    let state = || configuration_directories_state(&directories);
+    let before = state();
+    assert_eq!(before, state());
+    std::fs::create_dir(&missing).unwrap();
+    assert_ne!(before, state());
 }
