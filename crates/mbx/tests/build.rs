@@ -5098,6 +5098,168 @@ fn build_script_execution_and_out_dir_restore_across_checkouts() {
     assert!(count(&warm, "hits") >= 1, "build script should hit: {warm}");
 }
 
+/// A workspace in a subfolder of its repository can have a build script that
+/// names a file elsewhere in the repository. That path belongs to the checkout
+/// that ran the script, whether it is written to `OUT_DIR` or printed. A script
+/// that only watches such a file by a relative path is still shared.
+#[test]
+fn a_build_script_naming_a_file_outside_the_workspace_keeps_each_checkouts_file() {
+    for names in ["file", "directive", "nothing"] {
+        let store = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        let package = first.join("ws/demo");
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::create_dir(first.join("shared")).unwrap();
+        std::fs::write(first.join("shared/data.txt"), "one").unwrap();
+        std::fs::write(first.join(".gitignore"), "target\nran\n").unwrap();
+        std::fs::write(
+            first.join("ws/Cargo.toml"),
+            "[workspace]\nmembers = [\"demo\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let report = match names {
+            "file" => {
+                r#"let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("data.rs"), format!("include_str!({data:?})")).unwrap();"#
+            }
+            "directive" => r#"println!("cargo::rustc-env=DATA={}", data.display());"#,
+            _ => r#"println!("cargo::rustc-env=DATA={}", data.is_file());"#,
+        };
+        std::fs::write(
+            package.join("build.rs"),
+            format!(
+                r#"fn main() {{
+    std::fs::write("ran", "").unwrap();
+    let data = std::fs::canonicalize("../../shared/data.txt").unwrap();
+    println!("cargo::rerun-if-changed=../../shared/data.txt");
+    {report}
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let data = match names {
+            "file" => r#"include!(concat!(env!("OUT_DIR"), "/data.rs"))"#,
+            "directive" => r#"include_str!(env!("DATA"))"#,
+            _ => r#"concat!("one", env!("DATA"))"#,
+        };
+        std::fs::write(
+            package.join("src/main.rs"),
+            format!("fn main() {{ print!(\"{{}}\", {data}); }}\n"),
+        )
+        .unwrap();
+        generate_lockfile(&first.join("ws"));
+        fixture_git(&first, &["init", "-q", "-b", "main"]);
+        fixture_git(&first, &["add", "-A"]);
+        fixture_git(&first, &["commit", "-q", "-m", "initial"]);
+        fixture_git(&first, &["worktree", "add", "-q", second.to_str().unwrap()]);
+
+        let settings = [
+            ("MBX_BUILD_SCRIPT_EXECUTION", "1"),
+            ("MBX_CACHE_LINKS", "0"),
+        ];
+        let run = |checkout: &Path, name: &str| {
+            let workspace = checkout.join("ws");
+            let (_, stderr) = build_with(
+                &workspace,
+                store.path(),
+                &reports.path().join(name),
+                &settings,
+            );
+            let binary = format!("target/debug/demo{}", std::env::consts::EXE_SUFFIX);
+            let output = Command::new(workspace.join(binary)).output().unwrap();
+            (String::from_utf8(output.stdout).unwrap(), stderr)
+        };
+        run(&first, "first.json");
+        assert!(package.join("ran").exists());
+        run(&second, "second.json");
+        assert_eq!(
+            second.join("ws/demo/ran").exists(),
+            names != "nothing",
+            "only a result that names the path belongs to one checkout: {names}"
+        );
+
+        std::fs::write(first.join("shared/data.txt"), "two").unwrap();
+        let main = second.join("ws/demo/src/main.rs");
+        let source = std::fs::read_to_string(&main).unwrap();
+        std::fs::write(&main, format!("{source}// edited\n")).unwrap();
+        let (printed, stderr) = run(&second, "edited.json");
+        let expected = if names == "nothing" { "onetrue" } else { "one" };
+        assert_eq!(printed, expected, "{names}\n{stderr}");
+    }
+}
+
+/// A script can climb out of one repository and print a path mbx cannot
+/// recognise. The same package deeper in another repository, where the same
+/// climb stays inside, runs its own script.
+#[test]
+fn a_build_script_result_does_not_move_to_another_place_in_a_repository() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    // The repository is the workspace in the first, and holds it in the second.
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    let settings = [
+        ("MBX_BUILD_SCRIPT_EXECUTION", "1"),
+        ("MBX_CACHE_LINKS", "0"),
+    ];
+    for (holder, repository) in [(&first, first.join("ws")), (&second, second.clone())] {
+        let workspace = holder.join("ws");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::create_dir(holder.join("shared")).unwrap();
+        std::fs::write(holder.join("shared/data.txt"), "same").unwrap();
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            "[package]\nname = \"moved-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("build.rs"),
+            r#"fn main() {
+    println!("cargo::rerun-if-changed=../shared/data.txt");
+    let data = std::fs::canonicalize("../shared/data.txt").unwrap();
+    println!("cargo::rustc-env=DATA={}", data.display());
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("src/main.rs"),
+            "fn main() { print!(\"{}\", env!(\"DATA\")); }\n",
+        )
+        .unwrap();
+        generate_lockfile(&workspace);
+        fixture_git(&repository, &["init", "-q", "-b", "main"]);
+
+        let name = holder.file_name().unwrap().to_str().unwrap();
+        build_with(
+            &workspace,
+            store.path(),
+            &reports.path().join(format!("{name}.json")),
+            &settings,
+        );
+        let binary = format!("target/debug/moved-fixture{}", std::env::consts::EXE_SUFFIX);
+        let output = Command::new(workspace.join(binary)).output().unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            std::fs::canonicalize(holder.join("shared/data.txt"))
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "{name} names another repository's file"
+        );
+    }
+}
+
 /// An OUT_DIR that is wide and deep, with repeated and empty files, restores
 /// exactly, including a directory with more files than one blob lookup asks
 /// about.
@@ -5232,6 +5394,10 @@ fn fixture_git(directory: &Path, arguments: &[&str]) -> String {
             "user.name=mbx",
             "-c",
             "user.email=mbx@example.invalid",
+            // Git for Windows can be set to check files out with other line
+            // endings, which makes them other inputs in a second worktree.
+            "-c",
+            "core.autocrlf=false",
         ])
         .args(arguments)
         .output()

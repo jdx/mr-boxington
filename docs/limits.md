@@ -133,6 +133,14 @@ shared by every checkout using that Cargo home. This includes the spelling a
 script gets from `canonicalize`, which resolves the managed target symlink. A
 symlink that may escape `OUT_DIR` makes the execution uncacheable.
 
+When the workspace is in a subfolder of its repository, a script can also name
+files elsewhere in the repository. A result that holds such a path, in an output
+file or in what the script printed, stays with its checkout. mbx finds the
+checkout by its version-control directory, such as `.git` or `.jj`. Results are
+also shared only between checkouts that hold the package and the workspace at the
+same paths. In copies of a repository without one, a script that embeds the path of a file outside the
+workspace can be given another copy's path.
+
 The launcher mbx leaves in a target directory is transparent when the build
 later runs under plain Cargo, outside a build session.
 
