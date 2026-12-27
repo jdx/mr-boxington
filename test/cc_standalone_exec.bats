@@ -293,6 +293,150 @@ EOF
   assert_output --partial 'CL.EXE COMPATIBILITY OPTIONS'
 }
 
+@test "clang with linker options in its configuration file caches compiles" {
+  if ! command -v clang >/dev/null 2>&1; then
+    skip "clang is not available"
+  fi
+  local project="$BATS_TEST_TMPDIR/configured" config="$BATS_TEST_TMPDIR/config"
+  local bin="$BATS_TEST_TMPDIR/bin" report="$BATS_TEST_TMPDIR/report.json"
+  mkdir -p "$project" "$config" "$bin"
+  printf '#!/bin/sh\nexec "%s" "--config-user-dir=%s" "$@"\n' \
+    "$(command -v clang)" "$config" >"$bin/clang"
+  chmod +x "$bin/clang"
+  printf -- '-Wl,-z,relro\n-Xlinker --as-needed\n-DVALUE=1\n' >"$config/clang.cfg"
+  if [[ "$("$bin/clang" -### -v 2>&1)" != *"Configuration file: $config/clang.cfg"* ]]; then
+    skip "this clang does not read a configuration file from --config-user-dir"
+  fi
+  export PATH="$bin:$PATH"
+  cd "$project"
+  echo 'int value(void) { return VALUE; }' >value.c
+
+  compile_hits() {
+    rm -f value.o
+    MBX_STATS_REPORT="$report" "$MBX_BIN" exec clang -c value.c -o value.o 2>/dev/null || return
+    grep -oE '"hits"[[:space:]]*:[[:space:]]*[0-9]+' "$report" | head -n 1 | grep -oE '[0-9]+$'
+  }
+
+  run compile_hits
+  assert_success
+  assert_output 0
+  run compile_hits
+  assert_success
+  assert_output 1
+
+  printf -- '-Wl,-z,relro\n-Xlinker --as-needed\n-DVALUE=2\n' >"$config/clang.cfg"
+  run compile_hits
+  assert_success
+  assert_output 0
+  run compile_hits
+  assert_success
+  assert_output 1
+}
+
+@test "a Clang configuration file added during a build is noticed in a custom directory" {
+  if ! command -v clang >/dev/null 2>&1; then
+    skip "clang is not available"
+  fi
+  local project="$BATS_TEST_TMPDIR/added" bin="$BATS_TEST_TMPDIR/bin" selected
+  local report="$BATS_TEST_TMPDIR/report.json"
+  export USER_CONFIG="$BATS_TEST_TMPDIR/user" SYSTEM_CONFIG="$BATS_TEST_TMPDIR/system"
+  TARGET="--target=$(clang -dumpmachine)"
+  export TARGET
+  mkdir -p "$project" "$bin" "$USER_CONFIG" "$SYSTEM_CONFIG"
+  printf -- '-Wl,-z,relro\n-DVALUE=1\n' >"$SYSTEM_CONFIG/profile.cfg"
+  export PATH="$bin:$PATH"
+  local real
+  real="$(PATH="${PATH#"$bin:"}" command -v clang)"
+  cd "$project"
+  echo 'int value(void) { return VALUE; }' >value.c
+
+  # A wrapper chooses the directories for every call, or only for a target.
+  for selected in '*' '*--target=*'; do
+    export MBX_CACHE_DIR="$BATS_TEST_TMPDIR/store-${#selected}"
+    rm -f "$USER_CONFIG/profile.cfg"
+    cat >"$bin/clang" <<EOF
+#!/bin/sh
+case "\$*" in
+$selected) exec "$real" "--config-user-dir=$USER_CONFIG" "--config-system-dir=$SYSTEM_CONFIG" --config profile.cfg "\$@" ;;
+esac
+exec "$real" "\$@"
+EOF
+    chmod +x "$bin/clang"
+    if [[ "$("$bin/clang" "$TARGET" -### -v 2>&1)" != *"Configuration file: $SYSTEM_CONFIG/profile.cfg"* ]]; then
+      skip "this clang does not read a configuration file from --config-system-dir"
+    fi
+
+    # Clang prefers the user's file. One session remembers what Clang reported.
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    MBX_STATS_REPORT="$report" run "$MBX_BIN" exec sh -ec '
+      clang "$TARGET" -c value.c -o value.o
+      clang "$TARGET" -c value.c -o value.o
+      cp value.o one.o
+      printf -- "-Wl,-z,relro\n-DVALUE=2\n" >"$USER_CONFIG/profile.cfg"
+      clang "$TARGET" -c value.c -o value.o'
+    assert_success
+    # Only the repeated compile is a hit, and none is left uncached.
+    run grep -E '"hits"[[:space:]]*:[[:space:]]*1,' "$report"
+    assert_success
+    run grep -E '"bypasses"[[:space:]]*:[[:space:]]*\{\}' "$report"
+    assert_success
+    "$bin/clang" "$TARGET" -c value.c -o expected.o
+    run cmp value.o expected.o
+    assert_success
+    run cmp one.o value.o
+    assert_failure
+  done
+}
+
+@test "a relative Clang configuration directory is read from each working directory" {
+  if ! command -v clang >/dev/null 2>&1; then
+    skip "clang is not available"
+  fi
+  local root="$BATS_TEST_TMPDIR/relative" bin="$BATS_TEST_TMPDIR/bin"
+  local report="$BATS_TEST_TMPDIR/report.json" real name selected
+  real="$(command -v clang)"
+  mkdir -p "$bin" "$root/a/config" "$root/b/config"
+  for name in a b; do
+    printf '#ifndef VALUE\n#define VALUE 0\n#endif\nint value(void) { return VALUE; }\n' >"$root/$name/value.c"
+  done
+  echo '-DVALUE=1' >"$root/a/config/clang.cfg"
+  export PATH="$bin:$PATH"
+  cd "$root"
+
+  # A wrapper names the directory everywhere, or only in some directories.
+  for selected in '*' '*/b'; do
+    export MBX_CACHE_DIR="$BATS_TEST_TMPDIR/store-${#selected}"
+    echo '-DVALUE=2' >b/config/clang.cfg
+    cat >"$bin/clang" <<EOF
+#!/bin/sh
+case "\$(pwd)" in
+$selected) exec "$real" --config-user-dir=config "\$@" ;;
+esac
+exec "$real" "\$@"
+EOF
+    chmod +x "$bin/clang"
+    if [[ "$(cd b && "$bin/clang" -v 2>&1)" != *"Configuration file: $root/b/config/clang.cfg"* ]]; then
+      skip "this clang does not read a configuration file from --config-user-dir"
+    fi
+
+    MBX_STATS_REPORT="$report" run "$MBX_BIN" exec sh -ec '
+      (cd a && clang -c value.c -o value.o)
+      (cd b && clang -c value.c -o value.o)
+      (cd b && clang -c value.c -o value.o)
+      echo -DVALUE=3 >b/config/clang.cfg
+      (cd b && clang -c value.c -o value.o)'
+    assert_success
+    # Only the repeated compile is a hit, and none is left uncached.
+    run grep -E '"hits"[[:space:]]*:[[:space:]]*1,' "$report"
+    assert_success
+    run grep -E '"bypasses"[[:space:]]*:[[:space:]]*\{\}' "$report"
+    assert_success
+    (cd b && "$bin/clang" -c value.c -o expected.o)
+    run cmp b/value.o b/expected.o
+    assert_success
+  done
+}
+
 @test "a failing command's exit code passes through" {
   local project="$BATS_TEST_TMPDIR/failing"
   write_project "$project"

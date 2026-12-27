@@ -1130,6 +1130,45 @@ fn adding_a_clang_configuration_file_changes_the_directory_state() {
     assert_ne!(before, state());
 }
 
+#[test]
+fn directories_clang_reports_are_searched_for_configuration_files() {
+    let directories = reported_configuration_directories(
+        "clang version 21.1.8\nConfiguration file: /sys tem/a.cfg\n\
+         System configuration file directory: /sys tem\n\
+         User configuration file directory: /user\n",
+    );
+    assert!(directories.eq(["/sys tem", "/user"].map(PathBuf::from)));
+}
+
+#[test]
+fn a_wrapper_script_is_told_from_a_compiler() {
+    let directory = tempfile::tempdir().unwrap();
+    let driver = directory.path().join("clang");
+    for (contents, script) in [("#!/bin/sh\n", true), ("\x7fELF", false), ("#", false)] {
+        std::fs::write(&driver, contents).unwrap();
+        assert_eq!(is_script(&driver), script, "{contents:?}");
+    }
+    assert!(!is_script(&directory.path().join("missing")));
+}
+
+/// Such as a wrapper that makes a new directory for every call.
+#[cfg(unix)]
+#[test]
+fn a_clang_that_always_names_another_configuration_directory_is_not_identified() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let driver = directory.path().join("clang");
+    std::fs::write(
+        &driver,
+        "#!/bin/sh\necho \"User configuration file directory: /new/$$\" >&2\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let error = clang_configuration(&driver, &[], "").unwrap_err();
+    assert!(error.to_string().contains("keeps changing"), "{error}");
+}
+
 /// A shared cache may hold another object than the one a record is about.
 #[test]
 fn a_shared_result_without_the_wide_text_mark_is_searched() {
@@ -1215,6 +1254,51 @@ fn a_quoted_native_cpu_in_a_clang_configuration_is_refused() {
     let before = configuration_digest(vec![main.clone()]).unwrap();
     std::fs::write(nested.join("x.cfg"), "-O2").unwrap();
     assert_ne!(before, configuration_digest(vec![main]).unwrap());
+}
+
+/// A driver whose `-v` prints and exits as given, and whose dry run succeeds.
+#[cfg(unix)]
+fn fake_driver(directory: &Path, verbose: &str, status: i32, dry_run: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(directory.join("verbose"), verbose).unwrap();
+    std::fs::write(directory.join("dry-run"), dry_run).unwrap();
+    let driver = directory.join("clang");
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in\n*-###*) cat '{0}/dry-run' >&2 ;;\n\
+         *) cat '{0}/verbose' >&2; exit {status} ;;\nesac\n",
+        directory.display()
+    );
+    std::fs::write(&driver, script).unwrap();
+    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    driver
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linker_option_in_a_clang_configuration_does_not_hide_the_compiler() {
+    let directory = tempfile::tempdir().unwrap();
+    let description =
+        "clang version 21.1.8\nTarget: x86_64-pc-linux-gnu\nConfiguration file: /etc/clang.cfg\n";
+    let probe = |verbose: &str, status, dry_run: &str| {
+        let driver = fake_driver(directory.path(), verbose, status, dry_run);
+        probe_driver(&driver, &["--target=x86_64-linux-gnu".into()], &driver)
+    };
+
+    // The command that would link can name a temporary file.
+    let dry_run = format!("{description} \"/usr/bin/ld\" \"-o\" \"/tmp/lto-1a2b.o\"\n");
+    assert_eq!(
+        probe("undefined reference to `main'\n", 1, &dry_run).unwrap(),
+        description
+    );
+
+    // The text is part of every key, so a probe that works is used as it is.
+    let verbose = "clang version 21.1.8\n \"a line\"\nno newline";
+    assert_eq!(probe(verbose, 0, &dry_run).unwrap(), verbose);
+
+    // Without a configuration file, the failure has some other cause.
+    let error = probe("", 1, "clang version 21.1.8\n").unwrap_err();
+    assert!(error.to_string().contains("exit status: 1"), "{error}");
 }
 
 #[test]
