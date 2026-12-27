@@ -277,11 +277,15 @@ pub(crate) fn assembles_an_untracked_file(files: &[PathBuf]) -> bool {
 }
 
 /// [`assembles_an_untracked_file`] of the Rust files beside `source`, for a
-/// crate that no dep-info lists the files of.
+/// crate that no dep-info lists the files of. A file that assembles and reads
+/// text from another counts, since nothing here says what that text holds.
 pub(crate) fn may_assemble_an_untracked_file(source: &Path) -> bool {
     source.parent().is_some_and(|sources| {
-        any_rust_source(sources, false, crate::assembly::names_a_file_directive)
-            && any_rust_source(sources, false, crate::assembly::assembles)
+        any_rust_source(sources, false, |contents| {
+            memchr::memmem::find(contents, b"include_str").is_some()
+                && crate::assembly::assembles(contents)
+        }) || (any_rust_source(sources, false, crate::assembly::names_a_file_directive)
+            && any_rust_source(sources, false, crate::assembly::assembles))
     })
 }
 

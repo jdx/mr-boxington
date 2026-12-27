@@ -1344,3 +1344,25 @@ fn a_crate_that_may_assemble_an_untracked_file_is_found() {
     std::fs::remove_dir_all(&sources).unwrap();
     assert!(found(new, ""), "sources that cannot be read are not clean");
 }
+
+#[test]
+fn without_dep_info_assembly_from_another_file_counts() {
+    let assembles = |sources: &[(&str, &str)]| {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, text) in sources {
+            std::fs::write(directory.path().join(name), text).unwrap();
+        }
+        super::may_assemble_an_untracked_file(&directory.path().join("lib.rs"))
+    };
+    let included = "core::arch::global_asm!(include_str!(\"../asm/start.s\"));";
+    let embedded = "core::arch::global_asm!(\".incbin \\\"blob\\\"\");";
+    assert!(assembles(&[
+        ("lib.rs", "mod start;"),
+        ("start.rs", included)
+    ]));
+    assert!(assembles(&[("lib.rs", embedded)]));
+    let nop = "pub fn f() { unsafe { core::arch::asm!(\"nop\") } }";
+    let text = "pub const TEXT: &str = include_str!(\"a.txt\");";
+    assert!(!assembles(&[("lib.rs", nop), ("text.rs", text)]));
+    assert!(!assembles(&[("lib.rs", "// .incbin")]));
+}

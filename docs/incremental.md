@@ -501,7 +501,8 @@ compiles without state when it is edited, as it does in plain Cargo with
 Such a crate [is not cached](/limits#rust-crates-that-assemble-a-file) either.
 
 mbx does not see a directive that is put together from pieces, such as
-`concat!(".inc", "bin")`, or one that a dependency's macro brings in. For a
+`concat!(".inc", "bin")`, spelled with escapes, such as `".inc\x62in"`, or
+brought in by a dependency's macro. For a
 crate like that, read the file with `include_bytes!`. In
 [Cargo incremental mode](#cargo-incremental-mode) Cargo keeps the state, and
 rustc's limit applies to every crate.

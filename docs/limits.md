@@ -179,8 +179,9 @@ a registry or a Git repository, whose files do not change.
 To cache the crate, read the file with `include_bytes!` or `include_str!`.
 
 - The directive is found by its text, so a mention in a comment counts.
-- A directive put together from pieces, such as `concat!(".inc", "bin")`, or
-  brought in by a dependency's macro is not seen.
+- A directive put together from pieces, such as `concat!(".inc", "bin")`,
+  spelled with escapes, such as `".inc\x62in"`, or brought in by a dependency's
+  macro is not seen.
 - Cargo does not watch the file. Declare it with `cargo:rerun-if-changed` in a
   build script, or a change to it alone compiles nothing.
 - [`mbx cache export`](/cli/cache/export) includes Cargo's record of the crate,
