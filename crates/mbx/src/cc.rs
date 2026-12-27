@@ -1785,40 +1785,44 @@ fn probe_executable(executable: &Path, arguments: &[&str], memo: &Path) -> Resul
 /// memoized like [`probe_executable`].
 ///
 /// A linker option in a Clang configuration file gives `clang -v` something to
-/// link, which fails without an object. `-###` prints the same description and
-/// runs nothing. It is only a fallback, because the text is part of every key.
+/// link, and that link replaces or removes `a.out` in the working directory.
+/// `-###` prints the same description and runs nothing, so it goes first, and
+/// `-v` is skipped if it would run a command. Otherwise the text is that of
+/// `-v`, because it is part of every key and not every driver knows `-###`.
 fn probe_driver(executable: &Path, selection: &[String], memo: &Path) -> Result<String> {
-    let arguments = |last: &[&'static str]| {
+    let run = |last: &[&'static str]| {
         let mut arguments = selection.iter().map(String::as_str).collect::<Vec<_>>();
         arguments.extend(last);
-        arguments
+        run_probe(executable, &arguments)
     };
     remembered_probe(executable, memo, || {
-        run_probe(executable, &arguments(&["-v"])).or_else(|error| {
-            run_probe(executable, &arguments(&["-###", "-v"]))
-                .ok()
-                .and_then(|report| configured_description(&report))
-                .ok_or(error)
-        })
+        match run(&["-###", "-v"])
+            .ok()
+            .and_then(|report| configured_description(&report))
+        {
+            Some(description) => Ok(description),
+            None => run(&["-v"]),
+        }
     })
 }
 
 /// The description in a Clang dry run, without the commands it would run, or
-/// nothing when no configuration file explains why `-v` failed.
+/// nothing unless a configuration file gives it commands to run.
 ///
 /// The commands are left out because they can name temporary files, and the
 /// options in the configuration file are digested from the file itself.
 fn configured_description(report: &str) -> Option<String> {
-    report
+    let is_command = |line: &str| line.starts_with(" \"");
+    let configured = report
         .lines()
-        .any(|line| line.starts_with("Configuration file: "))
-        .then(|| {
-            report
-                .lines()
-                .filter(|line| !line.starts_with(" \""))
-                .map(|line| format!("{line}\n"))
-                .collect()
-        })
+        .any(|line| line.starts_with("Configuration file: "));
+    (configured && report.lines().any(is_command)).then(|| {
+        report
+            .lines()
+            .filter(|line| !is_command(line))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    })
 }
 
 /// The answer remembered under `memo`, or that of `probe`, which is then
