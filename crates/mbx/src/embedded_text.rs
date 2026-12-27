@@ -11,22 +11,24 @@ const LTO_MARKERS: &[&[u8]] = &[
 ];
 
 /// Whether `contents` holds `text` as UTF-8, or as the UTF-16 or UTF-32 of a
-/// wide string literal. A wide `__FILE__` is one, and the assertion macros of
-/// MSVC's C runtime use it.
+/// wide string literal, in the byte order of any target. A wide `__FILE__` is
+/// one, and the assertion macros of MSVC's C runtime use it.
 pub(crate) fn contains(contents: &[u8], text: &str) -> bool {
-    let utf16 = || {
-        text.encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>()
-    };
-    let utf32 = || {
-        text.chars()
-            .flat_map(|character| u32::from(character).to_le_bytes())
-            .collect::<Vec<_>>()
-    };
     find(contents, text.as_bytes()).is_some()
-        || find(contents, &utf16()).is_some()
-        || find(contents, &utf32()).is_some()
+        || wide_spellings(text).any(|wide| find(contents, &wide).is_some())
+}
+
+/// `text` as UTF-16 and UTF-32, each in both byte orders.
+fn wide_spellings(text: &str) -> impl Iterator<Item = Vec<u8>> {
+    let utf16 = |bytes: fn(u16) -> [u8; 2]| text.encode_utf16().flat_map(bytes).collect();
+    let utf32 = |bytes: fn(u32) -> [u8; 4]| text.chars().map(u32::from).flat_map(bytes).collect();
+    [
+        utf16(u16::to_le_bytes),
+        utf32(u32::to_le_bytes),
+        utf16(u16::to_be_bytes),
+        utf32(u32::to_be_bytes),
+    ]
+    .into_iter()
 }
 
 /// Whether `contents` may hold text that [`contains`] cannot find.
@@ -47,17 +49,31 @@ pub(crate) fn may_hide_text(contents: &[u8]) -> bool {
 /// wrong yes is cheap. Asking for less than this flagged two in five of the
 /// objects ordinary C dependencies compile to.
 pub(crate) fn may_hold_wide_path(contents: &[u8]) -> bool {
+    let big_endian = is_big_endian(contents);
     [2, 4]
         .into_iter()
-        .any(|width| holds_path_of_width(contents, width))
+        .any(|width| holds_path_in(contents, width, big_endian))
 }
 
-fn holds_path_of_width(contents: &[u8], width: usize) -> bool {
+/// Whether an object file's header says it is for a big-endian target: ELF,
+/// Mach-O, or the XCOFF of AIX.
+fn is_big_endian(object: &[u8]) -> bool {
+    match object {
+        [0x7f, b'E', b'L', b'F', _, order, ..] => *order == 2,
+        [0xfe, 0xed, 0xfa, 0xce | 0xcf, ..] | [0x01, 0xdf | 0xf7, ..] => true,
+        _ => false,
+    }
+}
+
+fn holds_path_in(contents: &[u8], width: usize, big_endian: bool) -> bool {
     let unit = |at: usize| {
         contents.get(at..at + width).map(|unit| {
-            unit.iter()
-                .rev()
-                .fold(0_u32, |value, byte| value << 8 | u32::from(*byte))
+            let append = |value: u32, byte: &u8| value << 8 | u32::from(*byte);
+            if big_endian {
+                unit.iter().fold(0, append)
+            } else {
+                unit.iter().rev().fold(0, append)
+            }
         })
     };
     // Surrogates count: they are how UTF-16 spells the rarer characters.
@@ -66,7 +82,7 @@ fn holds_path_of_width(contents: &[u8], width: usize) -> bool {
     };
     b"/\\".iter().any(|separator| {
         let mut wide = vec![0; width];
-        wide[0] = *separator;
+        wide[if big_endian { width - 1 } else { 0 }] = *separator;
         memchr::memmem::find_iter(contents, &wide).any(|at| {
             let mut start = at;
             while let Some(before) = start.checked_sub(width)
@@ -92,13 +108,8 @@ mod tests {
 
     #[test]
     fn finds_narrow_and_wide_text() {
-        let path = "/work/é/main.c";
-        let utf16 = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let utf32 = path
-            .chars()
-            .flat_map(|character| u32::from(character).to_le_bytes())
-            .collect();
-        for stored in [path.as_bytes().to_vec(), utf16, utf32] {
+        let path = "/work/ł/main.c";
+        for stored in wide_spellings(path).chain([path.as_bytes().to_vec()]) {
             let contents = [b"\x01".to_vec(), stored, b"\0\0".to_vec()].concat();
             assert!(contains(&contents, path));
             assert!(!contains(&contents, "/work/other"));
@@ -108,25 +119,23 @@ mod tests {
 
     #[test]
     fn finds_a_wide_path_without_knowing_it() {
+        // `Some` when every spelling gives the same answer.
         let holds = |text: &str| {
-            let utf16 = text
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes)
-                .collect::<Vec<_>>();
-            let utf32 = text
-                .chars()
-                .flat_map(|character| u32::from(character).to_le_bytes())
-                .collect::<Vec<_>>();
-            [utf16, utf32]
-                .map(|text| may_hold_wide_path(&[b"\x01", &text[..], b"\0\0\0\0"].concat()))
+            let text = format!("{text}\0");
+            let headers = [1, 2].map(|order| [b"\x7fELF\x02", &[order][..], &[0; 10]].concat());
+            let mut answers = wide_spellings(&text)
+                .zip([&headers[0], &headers[0], &headers[1], &headers[1]])
+                .map(|(text, header)| may_hold_wide_path(&[&header[..], &text].concat()));
+            let first = answers.next()?;
+            answers.all(|answer| answer == first).then_some(first)
         };
-        assert_eq!(holds("/work/main.c"), [true, true]);
-        assert_eq!(holds("C:\\work\\main.c"), [true, true]);
-        assert_eq!(holds("/é/ø/å.c"), [true, true]);
-        assert_eq!(holds("/e\u{301}/𠮷"), [true, true]);
-        assert_eq!(holds("/work"), [true, true]);
-        assert_eq!(holds("failed at /work/main.c\n"), [true, true]);
-        assert_eq!(holds("no path here"), [false, false]);
+        assert_eq!(holds("/work/main.c"), Some(true));
+        assert_eq!(holds("C:\\work\\main.c"), Some(true));
+        assert_eq!(holds("/é/ø/å.c"), Some(true));
+        assert_eq!(holds("/e\u{301}/𠮷"), Some(true));
+        assert_eq!(holds("/work"), Some(true));
+        assert_eq!(holds("failed at /work/main.c\n"), Some(true));
+        assert_eq!(holds("no path here"), Some(false));
         assert!(!may_hold_wide_path(b"/work/main.c"));
         assert!(!may_hold_wide_path(&[0x2f, 0, 0, 0, 0, 0, 0, 0]));
         // From the line table of an ordinary object.
