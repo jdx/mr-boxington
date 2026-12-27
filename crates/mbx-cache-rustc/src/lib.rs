@@ -146,6 +146,7 @@ const SUPPORTED_CODEGEN_OPTIONS: &[&str] = &[
     "debuginfo",
     "default-linker-libraries",
     "embed-bitcode",
+    "embed-metadata",
     "extra-filename",
     "force-frame-pointers",
     "force-unwind-tables",
