@@ -172,10 +172,12 @@ as `.incbin` or `.include`, so no cache key can name it. mbx therefore does not
 cache a crate whose code names `asm!`, `global_asm!`, or `naked_asm!` when a
 file it is compiled from, including one read with `include_str!`, spells
 `incbin` or the `.include` directive (`assembled-file`). mbx also keeps
-[no incremental state](/incremental#crates-that-assemble-a-file) for it. Other
+[no incremental state](/incremental#crates-that-assemble-a-file) for it, though
+the first build after an update may need `mbx clean`. Other
 crates in the build are cached as usual. So is a crate without a build script
-that Cargo downloaded from a registry or a Git repository, since its files do
-not change. mbx may recognize the crate only by compiling it, as in a fresh
+that Cargo downloaded from a registry or a Git repository, since the files it
+brings do not change. If such a crate assembles a file from anywhere else, mbx
+does not notice a change to that file. mbx may recognize the crate only by compiling it, as in a fresh
 checkout or with a Cargo that empties a unit's output directory first. Then
 `mbx explain` lists it, but the build summary counts an ordinary compilation.
 

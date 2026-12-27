@@ -434,14 +434,6 @@ fn compile_cached(
         forget_private_artifacts(&root, &outputs);
     }
     unrecorded_inputs(rustc, &working_dir, &invocation)?;
-    // Known before any lookup when the last dep-info is there. Without it, the
-    // lookup and the publication each find out from the files they are given.
-    if let Some(files) = compiled_files(&outputs.dep_info, &working_dir) {
-        refuse_untracked_assembly(
-            &working_dir.join(invocation.source()),
-            files.iter().map(PathBuf::as_path),
-        )?;
-    }
     let compiler_files = compiler_files(rustc, &working_dir, &invocation)?;
     let _verification = session::verification::select(|| {
         let context = base_action_context(rustc, &working_dir, &portable, &invocation)?;
@@ -490,6 +482,17 @@ fn compile_cached(
         compiler_files,
         missed: Default::default(),
     };
+    // Known before any lookup when the last dep-info is there. Without it, the
+    // lookup and the publication each find out from the files they are given.
+    if let Some(files) = compiled_files(&outputs.dep_info, &working_dir)
+        && let Err(refused) = refuse_untracked_assembly(
+            &working_dir.join(invocation.source()),
+            files.iter().map(PathBuf::as_path),
+        )
+    {
+        discard_unit_hiding_state(&compilation);
+        return Err(refused.into());
+    }
     // Verification may select a consumer of an unsampled private artifact,
     // and Cargo may also retain such an artifact from an earlier build. The
     // consumer must stay private even when it compiles without incremental state.
@@ -1856,6 +1859,20 @@ fn compile_cached(
             Err(error) => match error.downcast_ref() {
                 Some(reason @ BypassReason::AssembledFile(_)) => {
                     session::report_never_stored(invocation.crate_name(), reason);
+                    discard_unit_hiding_state(&compilation);
+                    // Refused before the publication compared the inputs that
+                    // rustc does report.
+                    compiler_input_invalid = validate_compiler_inputs(
+                        &invocation,
+                        &outputs,
+                        &working_dir,
+                        &portable,
+                        compilation_started,
+                        &input_snapshots,
+                    )
+                    .is_err_and(|error| {
+                        discard_modified_compiler_result(&outputs, &input_snapshots, &error)
+                    });
                 }
                 _ => session::report_unstored("result", &error),
             },
@@ -3271,6 +3288,17 @@ fn discard_hiding_state(directory: &Path) {
         session::report_shim_debug(&format!(
             "incremental state that may hide a changed file was kept: {error:#}"
         ));
+    }
+}
+
+/// [`discard_hiding_state`] of a unit that was refused without a
+/// [`LearnedPlan`] that looked at its state.
+fn discard_unit_hiding_state(compilation: &Compilation<'_>) {
+    if let Some(directory) = incremental_unit_identity(compilation)
+        .ok()
+        .and_then(|unit| incremental_unit_path(&unit))
+    {
+        discard_hiding_state(&directory);
     }
 }
 

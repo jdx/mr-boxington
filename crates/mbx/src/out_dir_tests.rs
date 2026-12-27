@@ -1366,3 +1366,36 @@ fn without_dep_info_assembly_from_another_file_counts() {
     assert!(!assembles(&[("lib.rs", nop), ("text.rs", text)]));
     assert!(!assembles(&[("lib.rs", "// .incbin")]));
 }
+
+/// An earlier build's dep-info can list a file that has since become a pipe,
+/// which nothing may ever write to.
+#[cfg(unix)]
+#[test]
+fn a_listed_pipe_is_not_opened() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let directory = tempfile::tempdir().unwrap();
+    let pipe = directory.path().join("old.txt");
+    let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+    // SAFETY: name is a live NUL-terminated path; mkfifo only creates that entry.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let source = directory.path().join("lib.rs");
+    std::fs::write(
+        &source,
+        "core::arch::global_asm!(\".incbin \\\"blob\\\"\");",
+    )
+    .unwrap();
+    let link = directory.path().join("link.rs");
+    std::os::unix::fs::symlink(&source, &link).unwrap();
+    let (sent, received) = std::sync::mpsc::channel();
+    // Left behind if it blocks, so that the test fails instead of waiting.
+    std::thread::spawn(move || {
+        let _ = sent.send([
+            super::assembles_an_untracked_file(std::slice::from_ref(&pipe)),
+            super::assembles_an_untracked_file(&[pipe, link]),
+        ]);
+    });
+    assert_eq!(
+        received.recv_timeout(Duration::from_secs(10)),
+        Ok([false, true])
+    );
+}

@@ -676,3 +676,31 @@ fn a_crate_that_assembles_a_file_is_not_cached() {
         }
     });
 }
+
+/// A crate that starts to assemble a file is compiled without the state it had,
+/// which must not wait there for it to stop.
+#[test]
+fn a_crate_that_starts_to_assemble_a_file_loses_its_state() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let source = project.path().join("src/lib.rs");
+    let plain = std::fs::read_to_string(&source).unwrap();
+    let state = |prefix: &str, name: &str| {
+        std::fs::write(&source, format!("{prefix}{plain}")).unwrap();
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join(name),
+            &[("CARGO_INCREMENTAL", "0")],
+        );
+        find_files(&store.path().join("incremental"), |path| {
+            file_name_is(path, |name| name == "dep-graph.bin")
+        })
+        .len()
+    };
+    assert_eq!(state("", "before.json"), 1);
+    let assembles = "// `.incbin`\ncore::arch::global_asm!(\"\");\n";
+    assert_eq!(state(assembles, "after.json"), 0);
+}

@@ -86,8 +86,10 @@ pub(crate) fn names_a_file_directive(text: &[u8]) -> bool {
 }
 
 /// Whether the code of `source` names an inline assembly macro, rather than a
-/// comment or a string in it. A source that cannot be split into tokens, or is
-/// larger than [`SOURCE_LIMIT`], counts when it [may](may_assemble).
+/// comment or a string in it. Outside a macro's arguments, only a call or an
+/// import does, not a module or a variable of that name. A source that cannot
+/// be split into tokens, or is larger than [`SOURCE_LIMIT`], counts when it
+/// [may](may_assemble).
 pub(crate) fn assembles(source: &[u8]) -> bool {
     if !may_assemble(source) {
         return false;
@@ -99,16 +101,27 @@ pub(crate) fn assembles(source: &[u8]) -> bool {
     else {
         return true;
     };
-    let mut pending = vec![tokens];
-    while let Some(tokens) = pending.pop() {
-        for token in tokens {
+    // Each stream goes with whether any use of the name in it counts.
+    let mut pending = vec![(tokens, false)];
+    while let Some((tokens, any_use)) = pending.pop() {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut importing = false;
+        for (at, token) in tokens.iter().enumerate() {
             match token {
-                TokenTree::Group(group) => pending.push(group.stream()),
+                TokenTree::Group(group) => {
+                    let counts = any_use || importing || is_given_to_a_macro(&tokens[..at]);
+                    pending.push((group.stream(), counts));
+                }
+                TokenTree::Ident(ident) if ident == "use" => importing = true,
                 TokenTree::Ident(ident)
-                    if matches!(name(&ident).as_str(), "asm" | "global_asm" | "naked_asm") =>
+                    if matches!(name(ident).as_str(), "asm" | "global_asm" | "naked_asm")
+                        && (any_use
+                            || importing
+                            || tokens.get(at + 1).is_some_and(|next| is_punct(next, '!'))) =>
                 {
                     return true;
                 }
+                token if is_punct(token, ';') => importing = false,
                 _ => {}
             }
         }
@@ -496,6 +509,8 @@ mod tests {
             "macro_rules! embed { ($p:expr) => { global_asm!($p); } }",
             "use core::arch::asm as assemble;",
             "fn f() { unsafe { r#asm!(\"nop\") } }",
+            "use core::arch::{asm as assemble, global_asm as embed};",
+            "with!(asm);",
             "asm!(\"nop\") }",
         ] {
             assert!(assembles(source.as_bytes()), "{source}");
@@ -504,6 +519,8 @@ mod tests {
             "// asm!(\"nop\")\nfn main() {}",
             "/// `asm!` and `global_asm!`\nfn main() {}",
             "const TEXT: &str = \"asm!(.incbin)\";",
+            "pub mod asm { pub fn nop() {} } fn f() { asm::nop() }",
+            "use std::fs; fn f(asm: u8) -> u8 { let global_asm = asm; global_asm }",
             "fn main() {}",
         ] {
             assert!(!assembles(source.as_bytes()), "{source}");

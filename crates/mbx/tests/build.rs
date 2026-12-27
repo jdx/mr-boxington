@@ -733,11 +733,29 @@ fn rustc_workspace_wrapper_is_preserved_without_becoming_the_compiler() {
 #[cfg(unix)]
 #[test]
 fn a_mid_compilation_input_edit_discards_the_result() {
+    mid_compilation_input_edit_discards_the_result("");
+}
+
+/// Not being cached does not make a result of inputs that changed usable.
+#[cfg(unix)]
+#[test]
+fn a_mid_compilation_input_edit_discards_the_result_of_a_crate_that_is_not_cached() {
+    mid_compilation_input_edit_discards_the_result(
+        "// Assembles no `.incbin`, but is taken to.\ncore::arch::global_asm!(\"\");\n",
+    );
+}
+
+/// Edit a crate that ends with `assembly` while rustc compiles it.
+#[cfg(unix)]
+fn mid_compilation_input_edit_discards_the_result(assembly: &str) {
     use std::os::unix::fs::PermissionsExt as _;
 
     let store = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     write_dependent_project(project.path());
+    let base = project.path().join("base/src/lib.rs");
+    let source = std::fs::read_to_string(&base).unwrap();
+    std::fs::write(&base, format!("{source}{assembly}")).unwrap();
 
     // Let rustc produce the old metadata, then hold the wrapper open until the
     // test edits both the crate and its dependent. This makes the race exact
@@ -788,8 +806,8 @@ fn a_mid_compilation_input_edit_discards_the_result() {
     );
 
     std::fs::write(
-        project.path().join("base/src/lib.rs"),
-        "pub fn value() -> u32 { 1 }\npub fn added() -> u32 { 2 }\n",
+        &base,
+        format!("pub fn value() -> u32 {{ 1 }}\npub fn added() -> u32 {{ 2 }}\n{assembly}"),
     )
     .unwrap();
     std::fs::write(
