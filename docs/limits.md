@@ -721,7 +721,11 @@ mbx leaves these C and C++ calls uncached:
   coverage instrumentation, compiler plugins, and response files
 - Unmodeled sub-tool options, including `-Wp,`, `-Wl,`, `-Xclang`, and
   unsupported `-Wa,` options
-- Assembler-time `.include`, `.sinclude`, and `.incbin` inputs
+- Assembler-time `.include`, `.sinclude`, and `.incbin` inputs, in assembly
+  sources and in the inline assembly of C and C++, because the compiler does
+  not report the file they read. mbx looks for the directive in the text of the
+  source, its headers, and `-D` definitions, so a mention in a comment counts
+  too. A name put together from pieces, such as `"." "incbin"`, is not seen
 - MSVC compiler PDBs, modules, and other unsupported extra outputs
 - Sources or headers that expand `__DATE__`, `__TIME__`, or `__TIMESTAMP__`,
   because the result depends on when compilation runs. A `-D` or `/D`

@@ -1248,6 +1248,49 @@ pub(crate) fn contains_assembler_input_directive(path: &Path) -> Result<bool, Cc
     }
 }
 
+/// Whether inline assembly in a C or C++ input can make the assembler read
+/// another file.
+pub(crate) fn contains_inline_assembler_input_directive(
+    path: &Path,
+) -> Result<bool, CcBypassReason> {
+    let contents = std::fs::read(path).map_err(|error| CcBypassReason::InputRead {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })?;
+    Ok(names_assembler_input(&contents))
+}
+
+/// Whether C or C++ text names a directive that reads a file.
+///
+/// The text is not parsed, so a directive in a comment or an inactive branch
+/// counts, as it does for assembly sources. `.include` is also how C and C++
+/// spell a member of that name, so a mention is passed over when what follows
+/// rules out the directive: a longer name, or a character that cannot begin
+/// its operand. The operand is a string, which may come from a macro.
+pub(crate) fn names_assembler_input(text: &[u8]) -> bool {
+    memchr::memchr_iter(b'.', text).any(|start| {
+        let text = &text[start..];
+        ASSEMBLER_INPUT_DIRECTIVES.iter().any(|directive| {
+            text.get(..directive.len())
+                .is_some_and(|name| name.eq_ignore_ascii_case(directive))
+                && can_take_operand(&text[directive.len()..])
+        })
+    })
+}
+
+fn can_take_operand(rest: &[u8]) -> bool {
+    if rest
+        .first()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
+    {
+        return false;
+    }
+    let next = rest.iter().find(|byte| !matches!(byte, b' ' | b'\t'));
+    // A call, an assignment, or a further member access; a backquote only
+    // occurs in prose.
+    !matches!(next, Some(b'(' | b'=' | b'.' | b'-' | b'[' | b';' | b'`'))
+}
+
 #[cfg(test)]
 #[path = "depfile_tests.rs"]
 mod tests;

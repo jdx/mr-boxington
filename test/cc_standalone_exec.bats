@@ -812,3 +812,32 @@ SOURCE
   echo '#define VALUE 9' >vendor/early/value.h
   build 9
 }
+
+@test "a file embedded by inline assembly is followed when only it changes" {
+  if [ "$(uname)" = Darwin ]; then
+    skip "the fixture names an ELF section"
+  fi
+  local project="$BATS_TEST_TMPDIR/incbin"
+  mkdir -p "$project"
+  cd "$project"
+  echo 'version = 4' >Cargo.lock
+  cat >embed.h <<'SOURCE'
+__asm__(".section .rodata\n.globl blob_data\nblob_data:\n"
+        ".incbin \"blob.txt\"\n.byte 0\n.text\n");
+SOURCE
+  cat >embed.c <<'SOURCE'
+#include "embed.h"
+int unrelated(void) { return 1; }
+SOURCE
+  local content
+  for content in OLD OLD NEW; do
+    printf '%s' "$content" >blob.txt
+    rm -f embed.o
+    run env MBX_STATS_REPORT="$BATS_TEST_TMPDIR/embed.json" "$MBX_BIN" exec cc -c embed.c -o embed.o
+    assert_success
+    run grep -E '"hits"[[:space:]]*:[[:space:]]*0' "$BATS_TEST_TMPDIR/embed.json"
+    assert_success
+    run grep -c "$content" embed.o
+    assert_success
+  done
+}

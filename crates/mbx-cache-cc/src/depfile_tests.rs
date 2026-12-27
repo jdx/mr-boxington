@@ -53,6 +53,34 @@ fn assembler_scan_preserves_conservative_matches_and_near_misses() {
 }
 
 #[test]
+fn inline_assembly_directives_are_told_from_members_of_the_same_name() {
+    for text in [
+        r#"asm(".incbin \"blob\"");"#,
+        r#"asm(".INCBIN\t\"blob\"");"#,
+        r#"asm(".include " FILE);"#,
+        r#"#define DIRECTIVE ".incbin""#,
+        "asm(STRINGIFY(.sinclude PATH));",
+        "#define DIRECTIVE .incbin",
+        "#define DIRECTIVE .include\n(void)0;",
+    ] {
+        assert!(names_assembler_input(text.as_bytes()), "{text}");
+    }
+    for text in [
+        "box.include(point);",
+        "box.include (point);",
+        "options.include = true;",
+        "struct options o = { .include = 1 };",
+        "if (o.include.size()) o.include[0] = o.include->next;",
+        "bool b = o.include;",
+        "o.includes, o.include_dirs, o.incbin2",
+        "/// paths to search for `.include` directives",
+        "#include <stdio.h>",
+    ] {
+        assert!(!names_assembler_input(text.as_bytes()), "{text}");
+    }
+}
+
+#[test]
 fn parses_gnu_depfiles_with_continuations_escaped_spaces_and_dollar_signs() {
     let depfile = "entropy.o: lib/entropy.c \\\n  lib/entropy.h \\\n  /usr/include/stdio.h\n";
     let parsed = CcDepfile::parse(depfile).expect("depfile should parse");

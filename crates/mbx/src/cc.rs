@@ -39,12 +39,12 @@ use std::time::{Instant, SystemTime};
 const ADAPTER: &str = "cc";
 // Keep the extended prediction payload out of older shims' manifests and
 // flights. They reject unknown fields before checking the payload version.
-const PREDICTION_ADAPTER: &str = "cc-path-binding-v4";
+const PREDICTION_ADAPTER: &str = "cc-path-binding-v5";
 /// The name the previous payload was recorded under. This release reads it
 /// when it has no record of its own, so updating mbx does not recompile every
 /// C object once. Nothing is written under it. It can go once stores no longer
 /// hold records an earlier release wrote.
-const EARLIER_PREDICTION_ADAPTER: &str = "cc-path-binding-v3";
+const EARLIER_PREDICTION_ADAPTER: &str = "cc-path-binding-v4";
 
 /// Compile one C or C++ translation unit, consulting the cache around it.
 ///
@@ -116,7 +116,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // with the same stale prediction failing the same way on every later build.
     // Falling through compiles and republishes, which replaces it.
     let found = find_prediction(&invocation_digest, &earlier_digest)?;
-    let usable = found.and_then(|prediction| {
+    let usable = found.and_then(|mut prediction| {
         let _phase = crate::phase_timing::phase("key");
         let discovered = prediction
             .discover(
@@ -124,6 +124,9 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
                 &context.path_mappings,
                 session::file_digest_cache(),
             )
+            .ok()?;
+        prediction
+            .confirm_assembler_inputs(&invocation, &discovered)
             .ok()?;
         Some((prediction, discovered))
     });
@@ -579,12 +582,13 @@ fn restore_flight_prediction(
     recorded_action: Option<&CacheDigest>,
 ) -> Result<Option<(CacheDigest, CachedCompilation, CcDiscoveredInputs)>> {
     let _phase = crate::phase_timing::phase("key");
-    let prediction: CcInputPrediction = serde_json::from_str(payload)?;
+    let mut prediction: CcInputPrediction = serde_json::from_str(payload)?;
     let discovered = prediction.discover(
         &context.working_dir,
         &context.path_mappings,
         session::file_digest_cache(),
     )?;
+    prediction.confirm_assembler_inputs(invocation, &discovered)?;
     let mut candidate = context.clone();
     discovered.clone().apply_to(&mut candidate)?;
     let action = crate::phase_timing::measure("key", || {

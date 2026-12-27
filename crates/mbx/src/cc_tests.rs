@@ -852,6 +852,7 @@ fn a_failed_exchange_for_both_records_still_finds_this_releases() {
                 search_order_dependent: None,
                 search_order_scanned: None,
                 search_order_operands: None,
+                assembler_scanned: None,
             })
             .unwrap(),
         }),
@@ -915,7 +916,7 @@ fn earlier_predictions_are_filed_apart_from_this_release() {
     assert_ne!(prediction_invocation(&invocation), earlier);
     assert_eq!(
         earlier,
-        CacheDigest::blake3(format!("cc-path-binding-v3\0{}", invocation.hash).as_bytes())
+        CacheDigest::blake3(format!("cc-path-binding-v4\0{}", invocation.hash).as_bytes())
     );
 }
 
