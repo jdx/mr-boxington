@@ -1463,7 +1463,8 @@ fn compiler_identity(
     ) {
         // Parsed, so that the value of another option is not taken for one.
         let invocation = CcInvocation::parse_for(arguments, family)?;
-        if let Some(configuration) = clang_configuration(&executable, invocation.target_options())?
+        if let Some(configuration) =
+            clang_configuration(&executable, invocation.target_options(), &probe)?
         {
             probe.push_str(&format!("\nmbx configuration digest: {configuration}"));
         }
@@ -1487,8 +1488,15 @@ fn compiler_identity(
 ///
 /// The report is remembered for as long as the directories Clang looks in are
 /// unchanged, so a file added to one during a build is noticed.
-fn clang_configuration(executable: &Path, selection: &[String]) -> Result<Option<String>> {
-    let state = configuration_directories_state(&configuration_directories(executable));
+///
+/// `description` is what the driver printed about itself.
+fn clang_configuration(
+    executable: &Path,
+    selection: &[String],
+    description: &str,
+) -> Result<Option<String>> {
+    let directories = configuration_directories(executable, description);
+    let state = configuration_directories_state(&directories);
     let memo = executable.join(format!("mbx-configuration {state} {}", selection.join(" ")));
     let report = probe_driver(executable, selection, &memo)?;
     let files = report
@@ -1503,10 +1511,9 @@ fn clang_configuration(executable: &Path, selection: &[String]) -> Result<Option
 }
 
 /// Directories Clang may look for configuration files in: its own, by either
-/// spelling, and those distributions build it to use. Clang does not report
-/// the latter, so one built to use some other directory notices a file added
-/// there only in the next build.
-fn configuration_directories(executable: &Path) -> Vec<PathBuf> {
+/// spelling, those distributions build it to use, and those named in
+/// `description`, which a wrapper may have chosen with `--config-user-dir`.
+fn configuration_directories(executable: &Path, description: &str) -> Vec<PathBuf> {
     let resolved = std::fs::canonicalize(executable).ok();
     [Some(executable), resolved.as_deref()]
         .into_iter()
@@ -1522,6 +1529,11 @@ fn configuration_directories(executable: &Path) -> Vec<PathBuf> {
             .map(PathBuf::from),
         )
         .chain(std::env::home_dir().map(|home| home.join(".config/clang")))
+        .chain(description.lines().filter_map(|line| {
+            line.strip_prefix("User configuration file directory: ")
+                .or_else(|| line.strip_prefix("System configuration file directory: "))
+                .map(PathBuf::from)
+        }))
         .collect()
 }
 
