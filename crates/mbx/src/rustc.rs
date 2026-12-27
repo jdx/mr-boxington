@@ -2739,7 +2739,8 @@ fn cold_state(reason: &str) -> IncrementalState {
 /// since, or another build filled it.
 ///
 /// An empty start is recorded, so that the next compiler to find the directory
-/// empty knows this one saved no state.
+/// empty knows this one saved no state. State that is found is readied for the
+/// compiler (see [`incremental::freshen_saved_metadata`]).
 pub(crate) fn state_at_launch(
     directory: Option<&Path>,
     planned: Option<IncrementalState>,
@@ -2747,6 +2748,21 @@ pub(crate) fn state_at_launch(
     let Some(directory) = directory else {
         return planned;
     };
+    // Without this the compiler could produce an `.rmeta` older than dependents
+    // built against another one, so state that cannot be brought up to date is
+    // given up.
+    if incremental::holds_finished_session(directory)
+        && let Err(error) = incremental::freshen_saved_metadata(directory)
+    {
+        session::report_shim_debug(&format!(
+            "incremental state is discarded because its metadata kept an old time: {error:#}"
+        ));
+        if let Err(error) = incremental::remove_finished_sessions(directory) {
+            session::report_shim_warning(&format!(
+                "dependents may not be rebuilt, since old incremental state was kept: {error:#}"
+            ));
+        }
+    }
     if incremental::holds_finished_session(directory) {
         return Some(
             planned

@@ -1914,6 +1914,49 @@ pub(crate) fn holds_finished_session(unit: &Path) -> bool {
     })
 }
 
+/// Give the metadata saved in `unit`'s finished sessions the current time, for
+/// a compiler about to start from them.
+///
+/// When a crate's metadata is unchanged from its session, rustc hard links the
+/// saved file into place as the new `.rmeta`, with the time of the compilation
+/// that first wrote it. A cache hit since then may have put other metadata
+/// there and dependents may have been built against that. Cargo compares file
+/// times, so it would take those dependents for newer than this `.rmeta` and
+/// never rebuild them.
+///
+/// This has to happen before the compiler runs: Cargo starts dependents as soon
+/// as it hears of the metadata, and a time set after that would make them look
+/// out of date instead.
+///
+/// The file is never the store's: the store copies an output that has a second
+/// name.
+pub(crate) fn freshen_saved_metadata(unit: &Path) -> Result<()> {
+    let list = |directory: &Path| -> Result<Vec<std::fs::DirEntry>> {
+        std::fs::read_dir(directory)
+            .and_then(Iterator::collect)
+            .wrap_err_with(|| format!("could not list {}", directory.display()))
+    };
+    for krate in list(unit)? {
+        if !krate.file_type()?.is_dir() {
+            continue;
+        }
+        for session in list(&krate.path())? {
+            let name = session.file_name();
+            if session_lock_name(&name).is_none() || is_unfinished_session(&name) {
+                continue;
+            }
+            let metadata = session.path().join("metadata.rmeta");
+            // A program has none.
+            if metadata.is_file() {
+                crate::materialize::set_modified_now(&metadata).wrap_err_with(|| {
+                    format!("could not set the time of {}", metadata.display())
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The name of the lock file rustc keeps beside a session: the session's name
 /// up to its third `-`, `s-<time>-<random>.lock`, the same before and after
 /// rustc finishes the session.

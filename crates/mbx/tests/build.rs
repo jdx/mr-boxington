@@ -3562,6 +3562,65 @@ fn returning_to_cached_content_restores_dependents_too() {
     );
 }
 
+/// The incremental state of the last build still holds the metadata of the
+/// content being returned to, and rustc links that file into place with its old
+/// time. Cargo then took `above`, restored from the cache in between, for newer
+/// than the `base` it has to be rebuilt against.
+#[test]
+fn a_dependent_restored_before_a_package_build_is_rebuilt_after_it() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_dependent_project(project.path());
+    std::fs::write(
+        project.path().join("above/src/main.rs"),
+        "fn main() { println!(\"{}\", above::doubled()); }\n",
+    )
+    .unwrap();
+    let edit = |value: u32| {
+        std::fs::write(
+            project.path().join("base/src/lib.rs"),
+            format!("pub fn value() -> u32 {{ {value} }}\n"),
+        )
+        .unwrap();
+    };
+    let run = |name: &str, arguments: &[&str]| {
+        cargo_with(
+            project.path(),
+            store.path(),
+            &reports.path().join(format!("{name}.json")),
+            arguments,
+            &[],
+        )
+        .0
+    };
+
+    edit(1);
+    run("first", &["build", "--offline"]);
+    edit(7);
+    run("edited", &["build", "--offline"]);
+    edit(1);
+    let restored = run("restored", &["build", "--offline"]);
+    assert!(
+        restored["hits"].as_u64().unwrap_or(0) >= 2,
+        "both libraries should come from the cache: {restored}"
+    );
+    edit(7);
+    let package = run("package", &["build", "--offline", "-p", "base"]);
+    assert!(
+        compiled_incrementally(&package) > 0,
+        "base should compile from its earlier state: {package}"
+    );
+    run("last", &["build", "--offline"]);
+
+    let program = project
+        .path()
+        .join("target/debug")
+        .join(format!("above{}", std::env::consts::EXE_SUFFIX));
+    let output = Command::new(program).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "14");
+}
+
 /// A compilation that failed left nothing behind to compare against, so the
 /// retry that follows -- with nothing edited in between -- must not read as a
 /// crate that had settled and drop it back to compiling from scratch.

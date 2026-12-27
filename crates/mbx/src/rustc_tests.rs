@@ -3650,6 +3650,36 @@ fn a_source_list_that_cannot_be_read_is_not_taken_for_clean() {
     }
 }
 
+/// rustc links unchanged metadata out of its state with the time it has there.
+#[test]
+fn saved_metadata_is_made_current_as_the_compiler_starts() {
+    let checkout = tempfile::tempdir().unwrap();
+    let unit = checkout.path().join("unit");
+    let old = SystemTime::now() - std::time::Duration::from_secs(3600);
+    let saved = |session: &str, file: &str| {
+        let session = unit.join("widget-0abc").join(session);
+        std::fs::create_dir_all(&session).unwrap();
+        let path = session.join(file);
+        std::fs::write(&path, b"saved").unwrap();
+        crate::materialize::set_modified(&path, old).unwrap();
+        path
+    };
+    let metadata = saved("s-1-a-finished", "metadata.rmeta");
+    let object = saved("s-1-a-finished", "widget.o");
+    let unfinished = saved("s-2-b-working", "metadata.rmeta");
+    let is_old = |path: &Path| {
+        let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+        modified < old + std::time::Duration::from_secs(1800)
+    };
+
+    let state = state_at_launch(Some(&unit), None).unwrap();
+
+    assert_eq!(state.source, "existing");
+    assert!(!is_old(&metadata));
+    assert!(is_old(&object));
+    assert!(is_old(&unfinished));
+}
+
 /// A compile can wait long for its turn, and collection does not wait for it.
 #[test]
 fn state_is_read_again_as_the_compiler_starts() {
