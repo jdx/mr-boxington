@@ -124,8 +124,8 @@ which names them. That command explains only compilations that run, so run
 `--target-dir`, which `mbx clean` does not remove. A restored build script runs
 no C compiler, so set `MBX_BUILD_SCRIPT_EXECUTION=0` to see C compilation
 bypasses. Build-script bypasses are not part of that detail. For `cc-unsupported-environment`, `explain --last`
-also lists which of `COMPILER_PATH`, `GCC_EXEC_PREFIX`, `DEPENDENCIES_OUTPUT`,
-and `SUNPRO_DEPENDENCIES` are set in the current environment, plus `CL` and
+also lists which of `CCC_OVERRIDE_OPTIONS`, `COMPILER_PATH`,
+`GCC_EXEC_PREFIX`, `DEPENDENCIES_OUTPUT`, and `SUNPRO_DEPENDENCIES` are set in the current environment, plus `CL` and
 `_CL_` on Windows, which only MSVC reads. `LIBRARY_PATH` affects only linking
 and does not bypass C compilations.
 
