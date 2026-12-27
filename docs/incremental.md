@@ -475,6 +475,21 @@ workspace members is normally the workspace root.
 State restored at another path is still subject to the other limits above: it
 helps as far as rustc would have reused it in the directory it came from.
 
+## State that rustc fails with
+
+rustc trusts its incremental state. A damaged file in it, or a mistake in
+rustc's own incremental support, can make rustc crash with an internal compiler
+error, or produce an object that the linker cannot read. Without help, every
+later build that starts from that state fails the same way until it is deleted.
+
+When rustc crashes after starting from existing state, or cannot link or archive
+a crate whose state holds a damaged object file, mbx deletes that state and
+compiles the crate once more without it. The build then warns once that it
+discarded state. If the second attempt fails too, mbx reports its result. When
+the second attempt succeeds and mbx [carries state in the
+cache](#carry-state-in-the-cache), later checkouts start from the new state. An
+ordinary compile error is never compiled twice.
+
 ## Cargo incremental mode
 
 By default, mbx sets `CARGO_INCREMENTAL=0` and uses learned incremental reuse
