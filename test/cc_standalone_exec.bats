@@ -392,29 +392,49 @@ EOF
   if ! command -v clang >/dev/null 2>&1; then
     skip "clang is not available"
   fi
-  local root="$BATS_TEST_TMPDIR/relative" bin="$BATS_TEST_TMPDIR/bin" name
+  local root="$BATS_TEST_TMPDIR/relative" bin="$BATS_TEST_TMPDIR/bin"
+  local report="$BATS_TEST_TMPDIR/report.json" real name selected
+  real="$(command -v clang)"
   mkdir -p "$bin" "$root/a/config" "$root/b/config"
-  printf '#!/bin/sh\nexec "%s" --config-user-dir=config "$@"\n' "$(command -v clang)" >"$bin/clang"
-  chmod +x "$bin/clang"
   for name in a b; do
-    echo 'int value(void) { return VALUE; }' >"$root/$name/value.c"
-    echo '-DVALUE=1' >"$root/$name/config/clang.cfg"
+    printf '#ifndef VALUE\n#define VALUE 0\n#endif\nint value(void) { return VALUE; }\n' >"$root/$name/value.c"
   done
-  if [[ "$(cd "$root/a" && "$bin/clang" -v 2>&1)" != *"Configuration file: $root/a/config/clang.cfg"* ]]; then
-    skip "this clang does not read a configuration file from --config-user-dir"
-  fi
+  echo '-DVALUE=1' >"$root/a/config/clang.cfg"
   export PATH="$bin:$PATH"
   cd "$root"
 
-  run "$MBX_BIN" exec sh -ec '
-    (cd a && clang -c value.c -o value.o)
-    (cd b && clang -c value.c -o value.o)
-    echo -DVALUE=2 >b/config/clang.cfg
-    (cd b && clang -c value.c -o value.o)'
-  assert_success
-  (cd b && "$bin/clang" -c value.c -o expected.o)
-  run cmp b/value.o b/expected.o
-  assert_success
+  # A wrapper names the directory everywhere, or only in some directories.
+  for selected in '*' '*/b'; do
+    export MBX_CACHE_DIR="$BATS_TEST_TMPDIR/store-${#selected}"
+    echo '-DVALUE=2' >b/config/clang.cfg
+    cat >"$bin/clang" <<EOF
+#!/bin/sh
+case "\$(pwd)" in
+$selected) exec "$real" --config-user-dir=config "\$@" ;;
+esac
+exec "$real" "\$@"
+EOF
+    chmod +x "$bin/clang"
+    if [[ "$(cd b && "$bin/clang" -v 2>&1)" != *"Configuration file: $root/b/config/clang.cfg"* ]]; then
+      skip "this clang does not read a configuration file from --config-user-dir"
+    fi
+
+    MBX_STATS_REPORT="$report" run "$MBX_BIN" exec sh -ec '
+      (cd a && clang -c value.c -o value.o)
+      (cd b && clang -c value.c -o value.o)
+      (cd b && clang -c value.c -o value.o)
+      echo -DVALUE=3 >b/config/clang.cfg
+      (cd b && clang -c value.c -o value.o)'
+    assert_success
+    # Only the repeated compile is a hit, and none is left uncached.
+    run grep -E '"hits"[[:space:]]*:[[:space:]]*1,' "$report"
+    assert_success
+    run grep -E '"bypasses"[[:space:]]*:[[:space:]]*\{\}' "$report"
+    assert_success
+    (cd b && "$bin/clang" -c value.c -o expected.o)
+    run cmp b/value.o b/expected.o
+    assert_success
+  done
 }
 
 @test "a failing command's exit code passes through" {

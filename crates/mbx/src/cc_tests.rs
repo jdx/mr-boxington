@@ -1140,6 +1140,17 @@ fn directories_clang_reports_are_searched_for_configuration_files() {
     assert!(directories.eq(["/sys tem", "/user"].map(PathBuf::from)));
 }
 
+#[test]
+fn a_wrapper_script_is_told_from_a_compiler() {
+    let directory = tempfile::tempdir().unwrap();
+    let driver = directory.path().join("clang");
+    for (contents, script) in [("#!/bin/sh\n", true), ("\x7fELF", false), ("#", false)] {
+        std::fs::write(&driver, contents).unwrap();
+        assert_eq!(is_script(&driver), script, "{contents:?}");
+    }
+    assert!(!is_script(&directory.path().join("missing")));
+}
+
 /// Such as a wrapper that makes a new directory for every call.
 #[cfg(unix)]
 #[test]
