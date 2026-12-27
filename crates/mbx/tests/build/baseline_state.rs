@@ -328,6 +328,54 @@ fn a_second_checkout_hits_a_baseline_while_the_first_one_edits() {
     assert_eq!(run_above(first.path()), "0");
 }
 
+/// A checkout moves to sources another checkout has built, in which a crate has
+/// gained a module. Its own dep-info does not name the new file, so only the
+/// other checkout's input list leads to the stored result.
+#[test]
+fn a_checkout_moving_to_a_commit_that_added_a_module_restores_it() {
+    let store = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let build = |checkout: &Path, report: &str| {
+        build_with(checkout, store.path(), &reports.path().join(report), &LOCAL).0
+    };
+    let add_module = |checkout: &Path, value: u32| {
+        std::fs::write(
+            checkout.join("base/src/lib.rs"),
+            "#![doc = include_str!(\"../../README.md\")]\nmod added;\npub fn value() -> u32 { added::value() }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            checkout.join("base/src/added.rs"),
+            format!("pub fn value() -> u32 {{ {value} }}\n"),
+        )
+        .unwrap();
+    };
+    for checkout in [&first, &second] {
+        write_baseline_project(checkout.path());
+    }
+    build(first.path(), "first.json");
+
+    add_module(second.path(), 21);
+    let stored = build(second.path(), "second.json");
+    assert!(count(&stored, "stored_bytes") > 0, "{stored}");
+
+    add_module(first.path(), 21);
+    let moved = build(first.path(), "first-moved.json");
+    assert_eq!(count(&moved, "hits"), 3, "{moved}");
+    assert_eq!(count(&moved, "misses"), 0, "{moved}");
+    assert_eq!(compiled_incrementally(&moved), 0, "{moved}");
+    assert_eq!(run_above(first.path()), "42");
+
+    // Contents nobody stored miss under either list, and stay private.
+    add_module(first.path(), 22);
+    let edited = build(first.path(), "first-edited.json");
+    assert_eq!(compiled_incrementally(&edited), 3, "{edited}");
+    assert_eq!(count(&edited, "stored_bytes"), 0, "{edited}");
+    assert_eq!(run_above(first.path()), "44");
+}
+
 /// A checkout that restored its workspace crates compiled nothing, so it has
 /// no state for them, but the restore recorded what their sources were. The
 /// first edit there is an edit like any other: it creates the state, and the

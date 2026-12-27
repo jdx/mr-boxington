@@ -606,6 +606,7 @@ fn compile_cached(
         Some(std::mem::take(&mut learned))
     };
     let mut unshareable = false;
+    let mut dep_info_missed = false;
     if !private_inputs
         && !learned.engaged()
         && outputs.dep_info.is_file()
@@ -679,6 +680,7 @@ fn compile_cached(
                 }
             }
             Ok(None) => {
+                dep_info_missed = true;
                 compilation
                     .missed
                     .replace(Some(candidates.publishable().digest.clone()));
@@ -704,7 +706,12 @@ fn compile_cached(
     }
     let mut prediction_missing = private_inputs;
     let mut prediction_error = false;
-    if !private_inputs && !learned.engaged() && !action_lookup_attempted {
+    // This checkout's dep-info lists what the crate read when it was last built
+    // here. After moving to a commit that added a source file it still lists the
+    // old files, so its key misses even when another checkout stored the crate.
+    // The prediction has that checkout's list, so try it before compiling, even
+    // when the miss planned private state.
+    if !private_inputs && (dep_info_missed || (!learned.engaged() && !action_lookup_attempted)) {
         match restore_predicted_result(
             &compilation,
             &outputs,
@@ -712,7 +719,8 @@ fn compile_cached(
             &mut action_lookup_attempted,
             learned_enabled,
             &mut learned,
-            Some(&mut current_diagnostic),
+            // A second miss keeps describing this checkout's own inputs.
+            (!dep_info_missed).then_some(&mut current_diagnostic),
         ) {
             Ok(Some(cached)) => {
                 if verify {
@@ -851,6 +859,7 @@ fn compile_cached(
                             &flight.invocation,
                             &prediction.payload,
                             Some(&prediction.action),
+                            None,
                             true,
                             &mut action_lookup_attempted,
                             learned_enabled,
@@ -4769,6 +4778,7 @@ fn restore_predicted_result(
     if prediction.adapter != "rustc" || prediction.invocation != invocation_digest {
         bail!("cache agent returned an incompatible rustc action prediction");
     }
+    let known_miss = compilation.missed.borrow().clone();
     restore_prediction_payload(
         compilation,
         outputs,
@@ -4780,6 +4790,7 @@ fn restore_predicted_result(
         // Only a completed remote promise must still name the exact action it
         // promised before any of that action's outputs may be materialized.
         None,
+        known_miss.as_ref(),
         restore_outputs,
         action_lookup_attempted,
         learned_enabled,
@@ -4794,6 +4805,10 @@ fn restore_predicted_result(
 /// predicted inputs, and everything after that -- rehashing them, building
 /// the candidates, the lookup itself -- has to be identical, or the two
 /// paths would drift in what they accept.
+///
+/// `known_miss` is the key an earlier lookup from this checkout's dep-info
+/// missed. An edit that leaves the crate's file list alone predicts that same
+/// key, which is not looked up again.
 #[allow(clippy::too_many_arguments)]
 fn restore_prediction_payload(
     compilation: &Compilation<'_>,
@@ -4802,6 +4817,7 @@ fn restore_prediction_payload(
     invocation_digest: &CacheDigest,
     payload: &str,
     expected_action: Option<&CacheDigest>,
+    known_miss: Option<&CacheDigest>,
     restore_outputs: bool,
     action_lookup_attempted: &mut bool,
     learned_enabled: bool,
@@ -4835,6 +4851,9 @@ fn restore_prediction_payload(
     discovered.clone().apply_to(&mut context)?;
     crate::proc_macro_identity::apply(&mut context.inputs);
     let candidates = ActionCandidates::build(compilation, context)?;
+    if known_miss.is_some_and(|missed| candidates.contains(missed)) {
+        return Ok(None);
+    }
     if let Some(diagnostic) = diagnostic {
         *diagnostic = candidates
             .ordered()
@@ -4905,8 +4924,9 @@ fn restore_prediction_payload(
                 .missed
                 .replace(Some(candidates.publishable().digest.clone()));
             // A plan an earlier lookup already made carries this checkout's
-            // churn record; replacing it would only repeat the work.
-            if learned.record.is_none() {
+            // churn record; replacing it would only repeat the work. After a
+            // dep-info miss the caller has planned, from this checkout's files.
+            if known_miss.is_none() && learned.record.is_none() {
                 *learned = plan_learned_reuse(compilation, &discovered, &[], learned_enabled);
             }
             Ok(None)
@@ -5907,6 +5927,8 @@ fn restore_flight_prediction(
         context,
         invocation_digest,
         payload,
+        None,
+        // The build this one waited for may have stored a key that missed.
         None,
         true,
         action_lookup_attempted,
