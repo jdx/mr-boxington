@@ -5335,6 +5335,10 @@ fn fixture_git(directory: &Path, arguments: &[&str]) -> String {
             "user.name=mbx",
             "-c",
             "user.email=mbx@example.invalid",
+            // Git for Windows can be set to check files out with other line
+            // endings, which makes them other inputs in a second worktree.
+            "-c",
+            "core.autocrlf=false",
         ])
         .args(arguments)
         .output()
