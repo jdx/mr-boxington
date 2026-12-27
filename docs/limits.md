@@ -137,8 +137,8 @@ When the workspace is in a subfolder of its repository, a script can also name
 files elsewhere in the repository. A result that holds such a path, in an output
 file or in what the script printed, stays with its checkout. mbx finds the
 checkout by its version-control directory, such as `.git` or `.jj`. Results are
-also shared only between checkouts that hold the package at the same path. In copies
-of a repository without one, a script that embeds the path of a file outside the
+also shared only between checkouts that hold the package and the workspace at the
+same paths. In copies of a repository without one, a script that embeds the path of a file outside the
 workspace can be given another copy's path.
 
 The launcher mbx leaves in a target directory is transparent when the build

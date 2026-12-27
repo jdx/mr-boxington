@@ -106,10 +106,10 @@ struct Action<'a> {
     out_dir: Option<&'a str>,
     /// [`PORTABILITY_VERSION`].
     portability: u8,
-    /// Where the package sits in its checkout, from [`checkout_position`].
-    /// Absent from the key of a package in none.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    position: Option<&'a str>,
+    /// Where the package and its workspace sit in their checkout, from
+    /// [`checkout_positions`]. Absent from the key of a package in none.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    positions: &'a BTreeMap<&'static str, BTreeSet<String>>,
     /// The profile directory the script runs for, such as `${target}/debug`.
     /// `OUT_DIR`'s placeholder hides it and the binary's own key is the same
     /// in every profile that compiles it identically, yet a script can read
@@ -1459,8 +1459,7 @@ fn build_action(
     let profile = std::env::var_os("OUT_DIR")
         .map(|out_dir| execution_profile(Path::new(&out_dir), &mappings))
         .unwrap_or_default();
-    let position = std::env::var_os("CARGO_MANIFEST_DIR")
-        .and_then(|package| checkout_position(Path::new(&package)));
+    let positions = checkout_positions(|name| std::env::var_os(name).map(PathBuf::from));
     let archive_timestamps = archive_timestamp_key();
     let host_cpu = if prediction
         .environment
@@ -1494,7 +1493,7 @@ fn build_action(
         link_dirs: &link_dirs,
         out_dir: out_dir.as_deref(),
         portability: PORTABILITY_VERSION,
-        position: position.as_deref(),
+        positions: &positions,
         profile: &profile,
         version: ACTION_SCHEMA_VERSION,
     })?;
@@ -2379,28 +2378,61 @@ fn checkout_roots(
         .collect()
 }
 
-/// Where `package` sits below the outermost checkout [`enclosing_checkouts`]
-/// finds for it, spelled with `/`.
+/// Where the package sits below the outermost checkout [`enclosing_checkouts`]
+/// finds for it, and where the workspace does if that checkout holds both.
+/// Each is spelled with `/`, for the path as given and as resolved.
 ///
 /// A script that climbs out of its checkout prints a path nothing here can
-/// recognise. The same package deeper in another repository, where the same
-/// climb stays inside, must not reuse that result. Every checkout of one
-/// repository has the package in the same place.
-fn checkout_position(package: &Path) -> Option<String> {
-    let position = |package: &Path| {
-        let checkout = enclosing_checkouts(package).pop()?;
-        let parts = package
-            .strip_prefix(checkout)
-            .ok()?
-            .components()
-            .map(|part| part.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        Some(parts.join("/"))
+/// recognise. The same package or workspace deeper in another repository,
+/// where the same climb stays inside, must not reuse that result. Every
+/// checkout of one repository has them in the same place. A dependency kept
+/// elsewhere, as in `CARGO_HOME`, does not depend on the workspace's place, so
+/// workspaces of any layout share its result.
+fn checkout_positions(
+    environment: impl Fn(&str) -> Option<PathBuf>,
+) -> BTreeMap<&'static str, BTreeSet<String>> {
+    let located = |name: &str| {
+        let given = environment(name).filter(|path| path.is_absolute());
+        let resolved = given.as_deref().and_then(plain_canonical);
+        given
+            .into_iter()
+            .chain(resolved)
+            .filter_map(|path| Some((enclosing_checkouts(&path).pop()?, path)))
+            .collect::<Vec<_>>()
     };
-    if !package.is_absolute() {
-        return None;
-    }
-    position(package).or_else(|| position(&plain_canonical(package)?))
+    let positions = |located: &[(PathBuf, PathBuf)]| {
+        located
+            .iter()
+            .filter_map(|(checkout, path)| {
+                let parts = path
+                    .strip_prefix(checkout)
+                    .ok()?
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>();
+                Some(parts.join("/"))
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let package = located("CARGO_MANIFEST_DIR");
+    let workspace = located(session::WORKSPACE_ROOT_ENV);
+    let together = workspace
+        .iter()
+        .any(|(checkout, _)| package.iter().any(|(other, _)| other == checkout));
+    [
+        ("package", positions(&package)),
+        (
+            "workspace",
+            if together {
+                positions(&workspace)
+            } else {
+                BTreeSet::new()
+            },
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, positions)| !positions.is_empty())
+    .collect()
 }
 
 /// `path` with its symlinks resolved, without the prefix Windows adds.
@@ -4416,20 +4448,8 @@ mod tests {
 
         assert_eq!(
             enclosing_checkouts(&submodule.join("ws")),
-            [submodule.clone(), repository]
+            [submodule, repository]
         );
-        // A submodule is placed by its parent project, which its scripts can
-        // reach, and so not where a clone of it alone would be.
-        assert_eq!(
-            checkout_position(&submodule.join("ws")).as_deref(),
-            Some("submodule/ws")
-        );
-        assert_eq!(
-            checkout_position(&worktree.join("ws")).as_deref(),
-            Some("ws")
-        );
-        assert_eq!(checkout_position(&directory), None);
-
         // A linked worktree is a checkout of its own, wherever it is kept.
         assert_eq!(
             enclosing_checkouts(&worktree.join("ws")),
@@ -4452,6 +4472,54 @@ mod tests {
         std::fs::create_dir_all(jj.join(".jj")).unwrap();
         std::fs::create_dir(jj.join("ws")).unwrap();
         assert_eq!(enclosing_checkouts(&jj.join("ws")), [jj]);
+    }
+
+    #[test]
+    fn a_position_covers_the_package_the_workspace_and_what_links_resolve_to() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = plain_canonical(temporary.path()).unwrap();
+        let repository = directory.join("repository");
+        let package = repository.join("ws/demo");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir(repository.join(".git")).unwrap();
+        let positions = |workspace: &Path, package: &Path| {
+            checkout_positions(|name| match name {
+                session::WORKSPACE_ROOT_ENV => Some(workspace.to_path_buf()),
+                "CARGO_MANIFEST_DIR" => Some(package.to_path_buf()),
+                _ => None,
+            })
+        };
+        let at = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
+        assert_eq!(
+            positions(&repository.join("ws"), &package),
+            BTreeMap::from([("package", at(&["ws/demo"])), ("workspace", at(&["ws"]))])
+        );
+        // The same package in a workspace at another depth.
+        assert_eq!(
+            positions(&repository, &package),
+            BTreeMap::from([("package", at(&["ws/demo"])), ("workspace", at(&[""]))])
+        );
+
+        // A dependency in no checkout, or in its own, ignores the workspace.
+        let registry = directory.join("registry/dependency");
+        std::fs::create_dir_all(&registry).unwrap();
+        assert!(positions(&repository.join("ws"), &registry).is_empty());
+        let other = directory.join("other");
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        assert_eq!(
+            positions(&repository.join("ws"), &other),
+            BTreeMap::from([("package", at(&[""]))])
+        );
+
+        #[cfg(unix)]
+        {
+            let link = repository.join("link");
+            std::os::unix::fs::symlink(&package, &link).unwrap();
+            assert_eq!(
+                positions(&repository, &link)["package"],
+                at(&["link", "ws/demo"])
+            );
+        }
     }
 
     #[test]
