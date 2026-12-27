@@ -1367,7 +1367,8 @@ fn compile_cached(
                 return Err(error);
             }
             if deferred {
-                release_held(&output, &heard)?;
+                // An error here must not have it compiled again either.
+                let _ = release_held(&output, &heard);
             }
             discard_compiler_result(&outputs, &error);
             return Ok(ExitCode::FAILURE);
