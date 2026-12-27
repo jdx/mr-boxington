@@ -1440,7 +1440,7 @@ fn compiler_identity(
     let mut probe = if is_cl {
         probe_msvc(&executable)?
     } else {
-        probe_executable(&executable, &["-v"], &executable)?
+        probe_driver(&executable, &[], &executable)?
     };
     let family = CcCompilerFamily::classify(&probe)?;
     let target = if family.is_msvc() {
@@ -1488,14 +1488,9 @@ fn compiler_identity(
 /// The report is remembered for as long as the directories Clang looks in are
 /// unchanged, so a file added to one during a build is noticed.
 fn clang_configuration(executable: &Path, selection: &[String]) -> Result<Option<String>> {
-    let options = selection
-        .iter()
-        .map(String::as_str)
-        .chain(["-v"])
-        .collect::<Vec<_>>();
     let state = configuration_directories_state(&configuration_directories(executable));
     let memo = executable.join(format!("mbx-configuration {state} {}", selection.join(" ")));
-    let report = probe_executable(executable, &options, &memo)?;
+    let report = probe_driver(executable, selection, &memo)?;
     let files = report
         .lines()
         .filter_map(|line| line.strip_prefix("Configuration file: "))
@@ -1783,6 +1778,56 @@ fn probe_key(executable: &Path, memo: &Path) -> PathBuf {
 /// return each other's output; a caller asking a compiler something other than
 /// its version passes a key that cannot collide with a real path.
 fn probe_executable(executable: &Path, arguments: &[&str], memo: &Path) -> Result<String> {
+    remembered_probe(executable, memo, || run_probe(executable, arguments))
+}
+
+/// Ask a C driver to describe itself under the options in `selection`,
+/// memoized like [`probe_executable`].
+///
+/// A linker option in a Clang configuration file gives `clang -v` something to
+/// link, which fails without an object. `-###` prints the same description and
+/// runs nothing. It is only a fallback, because the text is part of every key.
+fn probe_driver(executable: &Path, selection: &[String], memo: &Path) -> Result<String> {
+    let arguments = |last: &[&'static str]| {
+        let mut arguments = selection.iter().map(String::as_str).collect::<Vec<_>>();
+        arguments.extend(last);
+        arguments
+    };
+    remembered_probe(executable, memo, || {
+        run_probe(executable, &arguments(&["-v"])).or_else(|error| {
+            run_probe(executable, &arguments(&["-###", "-v"]))
+                .ok()
+                .and_then(|report| configured_description(&report))
+                .ok_or(error)
+        })
+    })
+}
+
+/// The description in a Clang dry run, without the commands it would run, or
+/// nothing when no configuration file explains why `-v` failed.
+///
+/// The commands are left out because they can name temporary files, and the
+/// options in the configuration file are digested from the file itself.
+fn configured_description(report: &str) -> Option<String> {
+    report
+        .lines()
+        .any(|line| line.starts_with("Configuration file: "))
+        .then(|| {
+            report
+                .lines()
+                .filter(|line| !line.starts_with(" \""))
+                .map(|line| format!("{line}\n"))
+                .collect()
+        })
+}
+
+/// The answer remembered under `memo`, or that of `probe`, which is then
+/// remembered.
+fn remembered_probe(
+    executable: &Path,
+    memo: &Path,
+    probe: impl FnOnce() -> Result<String>,
+) -> Result<String> {
     let key = probe_key(executable, memo);
     // No environment variable changes what a C driver prints for these, so the
     // memo needs nothing beyond the key.
@@ -1797,6 +1842,18 @@ fn probe_executable(executable: &Path, arguments: &[&str], memo: &Path) -> Resul
     {
         return Ok(String::from_utf8_lossy(&text).into_owned());
     }
+    let text = probe()?;
+    let _ = session::request_agent(&[AgentRequest::StoreExecutableIdentity {
+        executable: key,
+        environment,
+        stdout: text.clone().into_bytes(),
+        pins: Vec::new(),
+    }]);
+    Ok(text)
+}
+
+/// What `executable` prints for `arguments`.
+fn run_probe(executable: &Path, arguments: &[&str]) -> Result<String> {
     let output = Command::new(executable)
         .args(arguments)
         .output()
@@ -1814,12 +1871,6 @@ fn probe_executable(executable: &Path, arguments: &[&str], memo: &Path) -> Resul
     if text.trim().is_empty() {
         text = String::from_utf8_lossy(&output.stdout).into_owned();
     }
-    let _ = session::request_agent(&[AgentRequest::StoreExecutableIdentity {
-        executable: key,
-        environment,
-        stdout: text.clone().into_bytes(),
-        pins: Vec::new(),
-    }]);
     Ok(text)
 }
 

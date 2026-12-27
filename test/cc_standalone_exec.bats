@@ -293,6 +293,46 @@ EOF
   assert_output --partial 'CL.EXE COMPATIBILITY OPTIONS'
 }
 
+@test "clang with linker options in its configuration file caches compiles" {
+  if ! command -v clang >/dev/null 2>&1; then
+    skip "clang is not available"
+  fi
+  local project="$BATS_TEST_TMPDIR/configured" config="$BATS_TEST_TMPDIR/config"
+  local bin="$BATS_TEST_TMPDIR/bin" report="$BATS_TEST_TMPDIR/report.json"
+  mkdir -p "$project" "$config" "$bin"
+  printf '#!/bin/sh\nexec "%s" "--config-user-dir=%s" "$@"\n' \
+    "$(command -v clang)" "$config" >"$bin/clang"
+  chmod +x "$bin/clang"
+  printf -- '-Wl,-z,relro\n-Xlinker --as-needed\n-DVALUE=1\n' >"$config/clang.cfg"
+  if [[ "$("$bin/clang" -### -v 2>&1)" != *"Configuration file: $config/clang.cfg"* ]]; then
+    skip "this clang does not read a configuration file from --config-user-dir"
+  fi
+  export PATH="$bin:$PATH"
+  cd "$project"
+  echo 'int value(void) { return VALUE; }' >value.c
+
+  compile_hits() {
+    rm -f value.o
+    MBX_STATS_REPORT="$report" "$MBX_BIN" exec clang -c value.c -o value.o 2>/dev/null || return
+    grep -oE '"hits"[[:space:]]*:[[:space:]]*[0-9]+' "$report" | head -n 1 | grep -oE '[0-9]+$'
+  }
+
+  run compile_hits
+  assert_success
+  assert_output 0
+  run compile_hits
+  assert_success
+  assert_output 1
+
+  printf -- '-Wl,-z,relro\n-Xlinker --as-needed\n-DVALUE=2\n' >"$config/clang.cfg"
+  run compile_hits
+  assert_success
+  assert_output 0
+  run compile_hits
+  assert_success
+  assert_output 1
+}
+
 @test "a failing command's exit code passes through" {
   local project="$BATS_TEST_TMPDIR/failing"
   write_project "$project"
