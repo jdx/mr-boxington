@@ -76,6 +76,9 @@ pub(super) struct SetArgs {
 /// paste somewhere it should not go.
 const SECRETS: &[&str] = &["remote.token"];
 
+/// Settings that hold a URL, which `ls` prints without its credentials.
+const URLS: &[&str] = &["remote.url", "remote.s3_endpoint"];
+
 pub(super) fn run(args: SettingsArgs) -> Result<ExitCode> {
     match args.command {
         SettingsCommands::Ls(args) => list(args.key.as_deref()),
@@ -113,7 +116,7 @@ fn list(filter: Option<&str>) -> Result<()> {
                     meta.key, meta.key
                 )
             }
-            (Some(Value::String(text)), _) => {
+            (Some(Value::String(text)), _) if URLS.contains(&meta.key) => {
                 let shown = crate::remote::printable_url_text(text).into_owned();
                 println!("{} = {}", meta.key, toml_value(&Value::String(shown)));
             }
