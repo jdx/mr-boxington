@@ -1935,6 +1935,8 @@ fn tuning_for_the_local_cpu_bypasses() {
         "-mcpu=native",
         "-mtune=native",
         "-march=host",
+        "-mcpu=native+crc",
+        "-mcpu=Native",
     ] {
         let arguments = argv(&[flag, "-c", "-o", "a.o", "a.c"]);
         assert_eq!(
@@ -2856,4 +2858,107 @@ fn include_next_in_a_system_header_does_not_keep_the_order() {
     }
     let prediction = invocation.prediction(&context, 0).unwrap();
     assert_eq!(prediction.search_order_dependent, Some(false));
+}
+
+#[cfg(windows)]
+#[test]
+fn msvc_include_variables_name_the_directories_cl_searches() {
+    let (workspace, _) = checkout("one");
+    let environment = environment_inputs_for(
+        |name| match name {
+            "INCLUDE" => Some("first;;second;".into()),
+            "EXTERNAL_INCLUDE" => Some("external".into()),
+            _ => None,
+        },
+        None,
+        CcCompilerFamily::Msvc,
+    )
+    .unwrap();
+    assert_eq!(environment["EXTERNAL_INCLUDE"], Some("external".into()));
+    assert_eq!(
+        msvc_search_directories(&environment, &workspace),
+        ["first", "second", "external"].map(|name| workspace.join(name))
+    );
+
+    let unset = environment_inputs_for(|_| None, None, CcCompilerFamily::Msvc).unwrap();
+    assert!(!unset.contains_key("EXTERNAL_INCLUDE"));
+    assert!(msvc_search_directories(&unset, &workspace).is_empty());
+}
+
+#[test]
+fn target_options_leave_out_the_values_of_other_options() {
+    let options = |arguments: &[&str]| {
+        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        CcInvocation::parse(&arguments)
+            .unwrap()
+            .target_options()
+            .to_vec()
+    };
+    assert!(options(&["-c", "a.c", "-o", "-main.o", "-D", "-m32"]).is_empty());
+    assert_eq!(
+        options(&[
+            "-target",
+            "a",
+            "-m32",
+            "--target=b",
+            "-arch",
+            "arm64",
+            "-mavx2",
+            "-c",
+            "a.c",
+            "-o",
+            "a.o",
+        ]),
+        [
+            "--target=a",
+            "-m32",
+            "--target=b",
+            "-arch",
+            "arm64",
+            "-mavx2"
+        ]
+    );
+}
+
+#[test]
+fn configuration_files_obey_the_refusals_of_the_command_line() {
+    let check = |options: &[&str]| {
+        let options = options
+            .iter()
+            .map(|&option| option.into())
+            .collect::<Vec<_>>();
+        CcInvocation::check_configuration(&options)
+    };
+    for options in [
+        &["-fplugin=/opt/p.so"][..],
+        &["-fpass-plugin=/opt/p.so"],
+        &["--unknown", "-Xclang", "-load", "-Xclang", "/opt/p.so"],
+        &["-include-pch", "a.pch"],
+        &["-fprofile-use=/a.profdata"],
+        &["--coverage"],
+        &["-gsplit-dwarf"],
+        &["-save-temps"],
+        &["-mcpu=native"],
+        &["-DBUILT=__DATE__"],
+        &["-D", "DATA=.incbin \"a.bin\""],
+        &["-Xlinker", "-D", "-fplugin=/opt/p.so"],
+        &["--unknown", "-o", "-mcpu=native"],
+    ] {
+        assert!(check(options).is_err(), "{options:?}");
+    }
+    // What distributions write, and values that only look like such options.
+    for options in [
+        &["--gcc-triple=x86_64-redhat-linux"][..],
+        &[
+            "--rtlib=compiler-rt",
+            "--unwindlib=libunwind",
+            "-fuse-ld=lld",
+        ],
+        &["-isysroot", "/Library/SDKs/MacOSX.sdk", "-L/opt/lib"],
+        &["-Wl,-z,relro", "-Xlinker", "--as-needed"],
+        &["-include", "/usr/include/fortify.h", "@common.cfg"],
+        &["-Xlinker", "--coverage", "-DVALUE=-march=native"],
+    ] {
+        check(options).unwrap_or_else(|error| panic!("{options:?}: {error}"));
+    }
 }

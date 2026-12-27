@@ -112,7 +112,7 @@ impl FileIdentity {
             path: path.to_path_buf(),
             len: metadata.len(),
             modified: metadata.modified().ok()?,
-            changed: change_token(metadata),
+            changed: change_token(path, metadata),
             object: metadata_object_identity(metadata),
         })
     }
@@ -148,8 +148,28 @@ impl FileIdentity {
     }
 
     /// Whether this identity is strong enough to stand in for a second read.
+    ///
+    /// A change time is not on Windows, where a program can set it.
     pub fn can_skip_content_verification(&self) -> bool {
-        self.changed.is_some() || self.object.is_some()
+        self.object.is_some() || (!cfg!(windows) && self.changed.is_some())
+    }
+
+    /// Whether two identities describe the same file state around a
+    /// compilation.
+    ///
+    /// Windows moves the change time for attribute, link and security changes
+    /// that leave the bytes alone, and a program can set it. It decides there
+    /// whether a digest from an earlier build is reused, not whether a source
+    /// changed under the compiler.
+    fn same_state(&self, other: &Self) -> bool {
+        if cfg!(windows) {
+            self.path == other.path
+                && self.len == other.len
+                && self.modified == other.modified
+                && self.object == other.object
+        } else {
+            self == other
+        }
     }
 }
 
@@ -222,12 +242,12 @@ impl FileSnapshot {
     /// refreshing; this comparison performs no additional reads.
     pub fn matches(&self, identity: Option<&FileIdentity>, content: &CacheDigest) -> bool {
         self.content.as_ref().map_or_else(
-            || identity == Some(&self.identity),
+            || identity.is_some_and(|after| self.identity.same_state(after)),
             |before| {
                 before == content
                     && identity.is_some_and(|after| {
                         if self.require_full_identity {
-                            &self.identity == after
+                            self.identity.same_state(after)
                         } else {
                             self.identity.path == after.path
                                 && self.identity.len == after.len
@@ -260,7 +280,7 @@ impl FileSnapshot {
 
     /// Whether a mismatch proves the file's contents changed.
     pub fn proves_content_change(&self) -> bool {
-        self.content.is_some() || self.identity.changed.is_some()
+        self.content.is_some() || (!cfg!(windows) && self.identity.changed.is_some())
     }
 }
 
@@ -480,15 +500,60 @@ fn system_time(seconds: i64, nanos: u32) -> io::Result<SystemTime> {
 
 /// The metadata-change time as an opaque token, where the platform has one.
 #[cfg(unix)]
-fn change_token(metadata: &std::fs::Metadata) -> Option<(i64, i64)> {
+fn change_token(_path: &Path, metadata: &std::fs::Metadata) -> Option<(i64, i64)> {
     use std::os::unix::fs::MetadataExt;
     Some((metadata.ctime(), metadata.ctime_nsec()))
 }
 
-/// Windows reports creation rather than metadata-change time, which a rewrite
-/// does not move, so no token is better than a misleading one.
-#[cfg(not(unix))]
-fn change_token(_metadata: &std::fs::Metadata) -> Option<(i64, i64)> {
+/// The change time NTFS keeps for a file, as seconds and nanoseconds since the
+/// Unix epoch. A rewrite moves it even when the modification time is put back.
+///
+/// `std` does not report it, so the file is opened once more, for its
+/// attributes only. A filesystem without one, such as FAT, reports zero.
+#[cfg(windows)]
+fn change_token(path: &Path, _metadata: &std::fs::Metadata) -> Option<(i64, i64)> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FileBasicInfo,
+        GetFileInformationByHandleEx,
+    };
+
+    /// 1601 to 1970, in the 100-nanosecond intervals Windows counts.
+    const UNIX_EPOCH_INTERVALS: i64 = 116_444_736_000_000_000;
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut info = std::mem::MaybeUninit::<FILE_BASIC_INFO>::zeroed();
+    // SAFETY: `file` is an open handle, and `info` is writable storage of the
+    // size given, which the call fills before it returns success.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if read == 0 {
+        return None;
+    }
+    // SAFETY: the call returned success and filled `info`.
+    let changed = unsafe { info.assume_init() }.ChangeTime;
+    let since_epoch = changed.checked_sub(UNIX_EPOCH_INTERVALS)?;
+    (changed != 0).then(|| {
+        (
+            since_epoch.div_euclid(10_000_000),
+            since_epoch.rem_euclid(10_000_000) * 100,
+        )
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn change_token(_path: &Path, _metadata: &std::fs::Metadata) -> Option<(i64, i64)> {
     None
 }
 
@@ -1319,6 +1384,31 @@ mod tests {
             .unwrap();
             assert_eq!(snapshot.content, Some(CacheDigest::blake3(b"fn main() {}")));
         }
+    }
+
+    /// Unpacking an archive or a copy that keeps times does this.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_same_size_rewrite_with_a_restored_modification_time_is_noticed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("main.rs");
+        std::fs::write(&path, "1").unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let identity = FileIdentity::for_digest_cache(&path, &metadata)
+            .unwrap()
+            .unwrap();
+        assert!(identity.changed.is_some());
+        assert!(identity.still_describes().unwrap());
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&path, "2").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(metadata.modified().unwrap())
+            .unwrap();
+        assert!(!identity.still_describes().unwrap());
     }
 
     #[test]

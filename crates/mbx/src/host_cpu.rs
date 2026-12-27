@@ -53,14 +53,24 @@ pub(crate) fn selects_native(flags: &str) -> bool {
         // Cargo separates `CARGO_ENCODED_RUSTFLAGS` with a unit separator.
         .split(|c: char| c.is_whitespace() || c == '\u{1f}')
         .any(|flag| {
-            flag.trim_matches(['"', '\''])
+            // A shell, or Clang reading a file, drops quotes wherever they are.
+            flag.replace(['"', '\''], "")
                 .rsplit_once('=')
                 .is_some_and(|(name, cpu)| {
                     let name = name.replace('_', "-");
-                    matches!(cpu, "native" | "host")
-                        && (name.ends_with("target-cpu")
-                            || name.ends_with("tune-cpu")
-                            || matches!(name.as_str(), "-march" | "-mcpu" | "-mtune"))
+                    // The option may itself be a value, as in `RUSTFLAGS=-C…`.
+                    let option = name.rsplit('=').next().unwrap_or(&name);
+                    // A C compiler takes extensions after the name, and
+                    // Clang ignores its letter case.
+                    let cpu = cpu.split('+').next().unwrap_or(cpu);
+                    (cpu.eq_ignore_ascii_case("native") || cpu.eq_ignore_ascii_case("host"))
+                        && (matches!(
+                            option,
+                            "-Ctarget-cpu" | "-Ztune-cpu" | "-march" | "-mcpu" | "-mtune"
+                        ) || name.ends_with("--codegen=target-cpu")
+                            // After a separate `-C` or `-Z`. Behind anything
+                            // else it is only text, as in a macro's value.
+                            || matches!(name.as_str(), "target-cpu" | "tune-cpu"))
                 })
         })
 }
@@ -189,6 +199,15 @@ attributes #0 = { nounwind "probe-stack"="inline-asm" "target-cpu"="znver4" "tar
             "-O2 -march=native",
             "'-mcpu=native'",
             "-mtune=native -g",
+            "-mcpu=native+crc",
+            "-mcpu=Native",
+            "-C target-cpu=native",
+            "--codegen=target-cpu=native",
+            "--codegen target_cpu=native",
+            "-Ztune-cpu=native",
+            "RUSTFLAGS=-Ctarget-cpu=native",
+            "RUSTFLAGS=--codegen=target-cpu=native",
+            "-Z tune-cpu=native",
         ] {
             assert!(selects_native(flags), "{flags}");
         }
@@ -199,6 +218,10 @@ attributes #0 = { nounwind "probe-stack"="inline-asm" "target-cpu"="znver4" "tar
             "-Ctarget-cpu=znver4",
             "-Lnative=/usr/lib",
             "--cfg=backend=native",
+            "-Dtarget_cpu=\\\"native\\\"",
+            "-Dtarget_cpu=native",
+            "-DVALUE=target_cpu=native",
+            "-D VALUE=target_cpu=native",
         ] {
             assert!(!selects_native(flags), "{flags}");
         }

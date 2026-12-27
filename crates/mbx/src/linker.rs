@@ -2118,7 +2118,7 @@ fn sdk_identity_for(root: Option<String>) -> Result<Option<String>> {
     })
 }
 
-const NIX_STORE: &str = "/nix/store";
+pub(crate) const NIX_STORE: &str = "/nix/store";
 
 /// Identity of an SDK that `xcrun` cannot describe but that lives in a Nix
 /// store, which is what nixpkgs' `apple-sdk` puts in `SDKROOT`.

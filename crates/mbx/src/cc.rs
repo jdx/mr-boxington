@@ -9,6 +9,7 @@
 //! fingerprint finds the inputs the last identical compile read, and those are
 //! rehashed to rebuild the full key.
 
+use crate::embedded_text;
 use crate::materialize::{
     CachedCompilation, CachedOutput, Materialization, StagedOutputs, denormalize_output_text,
     executable_mode_matches, exit_code, file_mode, find_blobs, normalize_output_text,
@@ -21,13 +22,13 @@ use eyre::{Context, Result, bail};
 use mbx_cache_cc::{
     BYPASS_ENVIRONMENT, CcAction, CcActionContext, CcBypassReason, CcCompilerFamily,
     CcCompilerIdentity, CcDepfile, CcDiscoveredInputs, CcInputPrediction, CcInvocation, CcLanguage,
-    SEARCH_PATH_ENVIRONMENT, environment_inputs_for, environment_search_directories,
-    is_system_path, manifest_snapshot,
+    CcPathBindingScope, SEARCH_PATH_ENVIRONMENT, environment_inputs_for,
+    environment_search_directories, is_system_path, manifest_snapshot, msvc_search_directories,
 };
 use mbx_cache_core::{
     ActionPrediction, AgentRequest, AgentResponse, CacheDigest, CacheDirectory, CacheFileNode,
-    CcMetadata, FileDigestScope, FileIdentity, FileSnapshot, PathMapping, RecordedFileDigest,
-    RemoteActionResult, RestoreStats, canonical_json, normalize_mapped_path,
+    CcMetadata, FileDigestScope, FileIdentity, FileSnapshot, PathMapping, PinnedFile,
+    RecordedFileDigest, RemoteActionResult, RestoreStats, canonical_json, normalize_mapped_path,
 };
 use mbx_cache_store::CC_PREDICTION_ADAPTER_PREFIX;
 use std::borrow::Cow;
@@ -45,6 +46,9 @@ const PREDICTION_ADAPTER: &str = "cc-path-binding-v5";
 /// when it has no record of its own, so updating mbx does not recompile every
 /// C object once. Nothing is written under it. It can go once stores no longer
 /// hold records an earlier release wrote.
+///
+/// That release did not look for wide or packed paths, so an object it may
+/// have stored is searched before it is used; see [`needs_path_search`].
 const EARLIER_PREDICTION_ADAPTER: &str = "cc-path-binding-v4";
 
 // Cleanup finds C records by this prefix. A name without it would leave the
@@ -81,7 +85,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     let setup = crate::phase_timing::phase("key");
     let working_dir = std::env::current_dir()?;
     let mappings = path_mappings(&working_dir);
-    let identity = compiler_identity(compiler, language)?;
+    let identity = compiler_identity(compiler, language, arguments)?;
     // Prefix maps enter the final parse so they are keyed like caller flags.
     // Named preprocessor output retains its original path spellings instead.
     let preprocessing = CcInvocation::parse_for(arguments, identity.family)?.is_preprocessing();
@@ -96,6 +100,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     } else {
         Portable::detect(&mappings, identity.family, &working_dir)
     };
+    let given_arguments = arguments;
     let arguments = portable.applied_to(arguments);
     let arguments = arguments.as_ref();
     let invocation = CcInvocation::parse_for(arguments, identity.family)?;
@@ -115,6 +120,11 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
         // With debug working-directory markers, GCC can honor a logical PWD
         // alias. It is output text, so it must also be part of the action key.
         environment.insert("PWD".into(), std::env::var("PWD").ok());
+    }
+    if identity.family.is_msvc()
+        && let Some(names) = msvc_include_names(&environment, &working_dir)?
+    {
+        environment.insert(INCLUDE_NAMES_KEY.into(), Some(names));
     }
     let mut context = CcActionContext {
         compiler: identity,
@@ -162,6 +172,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     if let Some((prediction, discovered)) = usable {
         let mut candidate = context.clone();
         discovered.clone().apply_to(&mut candidate)?;
+        carry_wide_text_mark(&prediction, &mut candidate);
         let action = crate::phase_timing::measure("key", || {
             invocation.action_bound_to(candidate, prediction.path_binding())
         })?;
@@ -180,6 +191,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
             &invocation,
             &discovered,
             !verify,
+            needs_path_search(&prediction),
             &context.path_mappings,
             &context.working_dir,
         ) {
@@ -410,22 +422,26 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // replace it with the fresh result, especially when they differ.
     // A failure to publish must not fail a compilation that already succeeded.
     if !verified
-        && let Err(error) = publish(
-            &invocation,
-            &mut context,
-            &depfile,
-            &output,
-            compilation_started,
-            &input_snapshots,
-            &task,
-            &invocation_digest,
-            duration_ns,
-            &searchable,
-            before,
-            flight.as_ref(),
-            remote_claim.as_deref(),
-            &portable,
-        )
+        && let Err(error) =
+            verify_compiler_unchanged(compiler, language, given_arguments, &context.compiler)
+                .and_then(|()| {
+                    publish(
+                        &invocation,
+                        &mut context,
+                        &depfile,
+                        &output,
+                        compilation_started,
+                        &input_snapshots,
+                        &task,
+                        &invocation_digest,
+                        duration_ns,
+                        &searchable,
+                        before,
+                        flight.as_ref(),
+                        remote_claim.as_deref(),
+                        &portable,
+                    )
+                })
     {
         session::report_cc_publication_failure(&compilation_name(&invocation), &error);
     }
@@ -485,6 +501,7 @@ fn publish(
     let discovered = discover(invocation, context, depfile)?;
     discovered.verify_not_modified_since_with_snapshots(compilation_started, input_snapshots)?;
     verify_search_path_unchanged(searchable, before)?;
+    verify_msvc_include_names(context)?;
     discovered.verify()?;
     discovered.clone().apply_to(context)?;
     // Debug remapping does not change runtime strings such as __FILE__. If
@@ -494,8 +511,14 @@ fn publish(
     // working directory, and the cache agent that stores the object does not
     // share it. OpenSSL's makefiles compile every object that way.
     let object = invocation.output_in(&context.working_dir);
-    let mut prediction = invocation.prediction(context, duration_ns)?;
     let retained = portable.retained(&object, &context.path_mappings);
+    if retained != Retained::Unknown && embedded_text::may_hold_wide_path(&std::fs::read(&object)?)
+    {
+        context
+            .environment
+            .insert(WIDE_TEXT_KEY.into(), Some("1".into()));
+    }
+    let mut prediction = invocation.prediction(context, duration_ns)?;
     prediction.path_specific = !retained.is_clean();
     prediction.bound_roots = retained.bound_roots();
     if retained.names_the_checkout()
@@ -518,6 +541,8 @@ fn publish(
             &action,
             invocation,
             &discovered,
+            false,
+            // Accepted below only if it equals the object just searched.
             false,
             &context.path_mappings,
             &context.working_dir,
@@ -616,6 +641,7 @@ fn restore_flight_prediction(
     prediction.confirm_assembler_inputs(invocation, &discovered)?;
     let mut candidate = context.clone();
     discovered.clone().apply_to(&mut candidate)?;
+    carry_wide_text_mark(&prediction, &mut candidate);
     let action = crate::phase_timing::measure("key", || {
         invocation.action_bound_to(candidate, prediction.path_binding())
     })?;
@@ -633,6 +659,7 @@ fn restore_flight_prediction(
         invocation,
         &discovered,
         true,
+        needs_path_search(&prediction),
         &context.path_mappings,
         &context.working_dir,
     )?;
@@ -983,13 +1010,13 @@ impl Portable {
                 }
             }
         }
-        if spellings.is_empty() {
-            return Retained::Roots(BTreeSet::new());
-        }
         let Ok(contents) = std::fs::read(path) else {
             // Unreadable is not evidence of cleanliness.
             return Retained::Unknown;
         };
+        if embedded_text::may_hide_text(&contents) {
+            return Retained::Unknown;
+        }
         let mut roots = BTreeSet::new();
         for (value, placeholders) in &spellings {
             let slashes = value.replace('\\', "/");
@@ -1002,7 +1029,7 @@ impl Portable {
             };
             if ![value.as_str(), &slashes, &plain, &plain.replace('/', "\\")]
                 .iter()
-                .any(|spelling| memchr::memmem::find(&contents, spelling.as_bytes()).is_some())
+                .any(|spelling| embedded_text::contains(&contents, spelling))
             {
                 continue;
             }
@@ -1060,6 +1087,52 @@ impl Retained {
             _ => None,
         }
     }
+}
+
+/// The key entry of an object that holds what looks like a wide path, and was
+/// searched before it was stored. An earlier release never stores a result
+/// under such a key, so the object needs no second search, which could only
+/// turn it away. No variable has `=` in its name.
+const WIDE_TEXT_KEY: &str = "mbx=wide-text";
+
+fn holds_marked_wide_text(prediction: &CcInputPrediction) -> bool {
+    prediction
+        .environment
+        .iter()
+        .any(|name| name == WIDE_TEXT_KEY)
+}
+
+/// Look for the result a prediction describes under the key it was stored by.
+fn carry_wide_text_mark(prediction: &CcInputPrediction, context: &mut CcActionContext) {
+    if holds_marked_wide_text(prediction) {
+        context
+            .environment
+            .insert(WIDE_TEXT_KEY.into(), Some("1".into()));
+    }
+}
+
+/// Whether a stored object has to be searched for the paths that earlier
+/// releases passed over, which may have stored it under the same key.
+///
+/// A record of this release does not settle it: a shared cache keeps the first
+/// result stored under a key, which need not be the one the record is about.
+/// An object this release stores under such a key always passes the search.
+fn needs_path_search(prediction: &CcInputPrediction) -> bool {
+    // A result tied to every root is only ever used where it was built, and
+    // only a release that searched it marks one as holding wide text.
+    prediction.path_binding() != CcPathBindingScope::EveryRoot
+        && !holds_marked_wide_text(prediction)
+}
+
+/// Whether an object an earlier release may have stored holds nothing that its
+/// search for paths passed over.
+///
+/// Another checkout may have built the object, and the record does not say
+/// where that was, so any wide path counts and not only those of this one.
+fn earlier_object_is_usable(object: &Path) -> bool {
+    std::fs::read(object).is_ok_and(|contents| {
+        !embedded_text::may_hide_text(&contents) && !embedded_text::may_hold_wide_path(&contents)
+    })
 }
 
 /// The placeholder of the root a directory lies under, by either spelling.
@@ -1174,6 +1247,58 @@ fn verify_search_path_unchanged(
                 CcBypassReason::SearchPathModifiedDuringCompilation(directory.clone()).into(),
             );
         }
+    }
+    Ok(())
+}
+
+/// The key entry for the file names in the directories `INCLUDE` lists. No
+/// variable has `=` in its name, so this cannot collide with one.
+const INCLUDE_NAMES_KEY: &str = "mbx=include-names";
+
+/// Digest the file names in the directories `INCLUDE` and `EXTERNAL_INCLUDE`
+/// list, so a header that newly shadows one from a later directory changes the
+/// key. Nothing when every directory belongs to the toolset or an SDK.
+///
+/// A directory given with `/I` has a manifest among the inputs instead. That
+/// needs a mapped root, and a Visual Studio prompt lists directories under
+/// none, such as the .NET Framework SDK's. The key holds these paths as text
+/// already, so naming the files beside it binds nothing further.
+fn msvc_include_names(
+    environment: &BTreeMap<String, Option<String>>,
+    working_dir: &Path,
+) -> Result<Option<String>> {
+    let directories = msvc_search_directories(environment, working_dir)
+        .into_iter()
+        .filter(|directory| !is_system_include_path(directory))
+        .collect::<Vec<_>>();
+    if directories.is_empty() {
+        return Ok(None);
+    }
+    let searched = directories.iter().cloned().collect();
+    let names = crate::phase_timing::measure("include_scan", || manifest_snapshot(&searched))?;
+    // In search order and without the paths. The key has the variables as
+    // written, and a relative directory resolves differently in each checkout.
+    // One listed within another has no digest of its own.
+    let names = directories
+        .iter()
+        .map(|directory| names.get(directory))
+        .collect::<Vec<_>>();
+    Ok(Some(CacheDigest::blake3(&canonical_json(&names)?).hash))
+}
+
+/// Reject a compilation during which those names changed.
+fn verify_msvc_include_names(context: &CcActionContext) -> Result<()> {
+    if !context.compiler.family.is_msvc() {
+        return Ok(());
+    }
+    let after = msvc_include_names(&context.environment, &context.working_dir)?;
+    let before = context
+        .environment
+        .get(INCLUDE_NAMES_KEY)
+        .cloned()
+        .flatten();
+    if after != before {
+        return Err(CcBypassReason::SearchPathModifiedDuringCompilation("INCLUDE".into()).into());
     }
     Ok(())
 }
@@ -1301,14 +1426,18 @@ fn session_path(name: &str) -> Option<PathBuf> {
 /// The probe output is memoized through the agent, because a build script may
 /// compile hundreds of translation units and each one would otherwise re-run
 /// the compiler just to ask its version.
-fn compiler_identity(compiler: &OsStr, language: CcLanguage) -> Result<CcCompilerIdentity> {
+fn compiler_identity(
+    compiler: &OsStr,
+    language: CcLanguage,
+    arguments: &[OsString],
+) -> Result<CcCompilerIdentity> {
     let _phase = crate::phase_timing::phase("key");
     let executable = resolve_executable(compiler)?;
     let is_cl = executable
         .file_stem()
         .and_then(OsStr::to_str)
         .is_some_and(|stem| stem.eq_ignore_ascii_case("cl"));
-    let probe = if is_cl {
+    let mut probe = if is_cl {
         probe_msvc(&executable)?
     } else {
         probe_executable(&executable, &["-v"], &executable)?
@@ -1328,6 +1457,17 @@ fn compiler_identity(compiler: &OsStr, language: CcLanguage) -> Result<CcCompile
     } else {
         String::new()
     };
+    if matches!(
+        family,
+        CcCompilerFamily::Clang | CcCompilerFamily::AppleClang
+    ) {
+        // Parsed, so that the value of another option is not taken for one.
+        let invocation = CcInvocation::parse_for(arguments, family)?;
+        if let Some(configuration) = clang_configuration(&executable, invocation.target_options())?
+        {
+            probe.push_str(&format!("\nmbx configuration digest: {configuration}"));
+        }
+    }
     let _ = language;
     Ok(CcCompilerIdentity {
         family,
@@ -1337,6 +1477,191 @@ fn compiler_identity(compiler: &OsStr, language: CcLanguage) -> Result<CcCompile
     })
 }
 
+/// Digest the configuration files Clang reads for this command line, or
+/// nothing when it reads none.
+///
+/// Clang adds the options in them to every compilation, and `clang -v` prints
+/// only their paths. The target selects the files, as in
+/// `aarch64-linux-gnu-clang.cfg`, so a command line that names one is asked
+/// about separately.
+///
+/// The report is remembered for as long as the directories Clang looks in are
+/// unchanged, so a file added to one during a build is noticed.
+fn clang_configuration(executable: &Path, selection: &[String]) -> Result<Option<String>> {
+    let options = selection
+        .iter()
+        .map(String::as_str)
+        .chain(["-v"])
+        .collect::<Vec<_>>();
+    let state = configuration_directories_state(&configuration_directories(executable));
+    let memo = executable.join(format!("mbx-configuration {state} {}", selection.join(" ")));
+    let report = probe_executable(executable, &options, &memo)?;
+    let files = report
+        .lines()
+        .filter_map(|line| line.strip_prefix("Configuration file: "))
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(configuration_digest(files)?))
+}
+
+/// Directories Clang may look for configuration files in: its own, by either
+/// spelling, and those distributions build it to use. Clang does not report
+/// the latter, so one built to use some other directory notices a file added
+/// there only in the next build.
+fn configuration_directories(executable: &Path) -> Vec<PathBuf> {
+    let resolved = std::fs::canonicalize(executable).ok();
+    [Some(executable), resolved.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(Path::parent)
+        .map(Path::to_path_buf)
+        .chain(
+            [
+                "/etc/clang",
+                "/opt/homebrew/etc/clang",
+                "/usr/local/etc/clang",
+            ]
+            .map(PathBuf::from),
+        )
+        .chain(std::env::home_dir().map(|home| home.join(".config/clang")))
+        .collect()
+}
+
+/// A digest that changes when a file is added to one of `directories`, or
+/// removed from it.
+fn configuration_directories_state(directories: &[PathBuf]) -> String {
+    let modified = directories
+        .iter()
+        .map(|directory| {
+            std::fs::metadata(directory)
+                .and_then(|state| state.modified())
+                .ok()
+        })
+        .collect::<Vec<_>>();
+    CacheDigest::blake3(format!("{modified:?}").as_bytes()).hash
+}
+
+/// Reject a compilation during which its compiler, or a configuration file the
+/// compiler reads, changed.
+fn verify_compiler_unchanged(
+    compiler: &OsStr,
+    language: CcLanguage,
+    arguments: &[OsString],
+    before: &CcCompilerIdentity,
+) -> Result<()> {
+    if compiler_identity(compiler, language, arguments)? != *before {
+        bail!("the compiler or its configuration changed during the compilation");
+    }
+    Ok(())
+}
+
+/// The options in a Clang configuration file, split as Clang splits them on
+/// every platform: a line whose first character is `#` is a comment, quotes
+/// may open anywhere in an option, a backslash takes the next character
+/// literally, and one at the end of a line continues it.
+fn configuration_options(contents: &str) -> Vec<String> {
+    let contents = contents.replace("\r\n", "\n");
+    let mut options = Vec::new();
+    let mut option: Option<String> = None;
+    let mut quote = None;
+    let mut line_start = true;
+    let mut characters = contents.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '#' if line_start => {
+                characters.by_ref().find(|character| *character == '\n');
+                continue;
+            }
+            '\\' => match characters.next() {
+                Some('\n') => {}
+                escaped => option.get_or_insert_default().push(escaped.unwrap_or('\\')),
+            },
+            '\n' => {
+                options.extend(option.take());
+                quote = None;
+                line_start = true;
+                continue;
+            }
+            _ if quote == Some(character) => quote = None,
+            _ if quote.is_some() => option.get_or_insert_default().push(character),
+            '"' | '\'' => {
+                quote = Some(character);
+                option.get_or_insert_default();
+            }
+            _ if character.is_ascii_whitespace() => {
+                options.extend(option.take());
+                continue;
+            }
+            _ => option.get_or_insert_default().push(character),
+        }
+        line_start = false;
+    }
+    options.extend(option);
+    options
+}
+
+/// Digest configuration files and the files they include with `@file`.
+fn configuration_digest(files: Vec<PathBuf>) -> Result<String> {
+    let mut digests = Vec::new();
+    for file in files {
+        // Clang parses the options of each file it finds apart from the others,
+        // together with those of the files it includes.
+        let mut options = Vec::new();
+        expand_configuration(&file, &mut Vec::new(), &mut digests, &mut options)?;
+        CcInvocation::check_configuration(&options)?;
+    }
+    Ok(CacheDigest::blake3(&canonical_json(&digests)?).hash)
+}
+
+/// More options than any real configuration holds, which files that include
+/// each other over and over would exceed.
+const MAX_CONFIGURATION_OPTIONS: usize = 64 * 1024;
+
+/// Append the options in `file` to `options`, with those of an included file in
+/// the place of the option that names it, as Clang does before it parses any.
+/// `including` holds the files this one is included from.
+fn expand_configuration(
+    file: &Path,
+    including: &mut Vec<PathBuf>,
+    digests: &mut Vec<CacheDigest>,
+    options: &mut Vec<String>,
+) -> Result<()> {
+    // Clang refuses a file that includes itself.
+    if including.iter().any(|ancestor| ancestor == file) {
+        return Ok(());
+    }
+    let unavailable = |problem: &str| {
+        CcBypassReason::CompilerIdentityUnavailable(format!(
+            "could not read the Clang configuration file {}: {problem}",
+            file.display()
+        ))
+    };
+    let contents = std::fs::read(file).map_err(|error| unavailable(&error.to_string()))?;
+    digests.push(CacheDigest::blake3(&contents));
+    if digests.len() > MAX_CONFIGURATION_OPTIONS {
+        return Err(unavailable("too many included files").into());
+    }
+    let directory = file.parent().unwrap_or(Path::new(""));
+    including.push(file.to_path_buf());
+    for option in configuration_options(&String::from_utf8_lossy(&contents)) {
+        // Relative to the file that names it, which `<CFGDIR>` stands for.
+        if let Some(name) = option.strip_prefix('@') {
+            let included = directory.join(name.replace("<CFGDIR>", &directory.to_string_lossy()));
+            expand_configuration(&included, including, digests, options)?;
+        } else {
+            options.push(option);
+        }
+        if options.len() > MAX_CONFIGURATION_OPTIONS {
+            return Err(unavailable("too many options").into());
+        }
+    }
+    including.pop();
+    Ok(())
+}
+
 /// Ask `cl.exe` for its `_MSC_VER`, `_MSC_FULL_VER` and `_MSC_BUILD` by
 /// preprocessing a tiny source.
 ///
@@ -1344,8 +1669,9 @@ fn compiler_identity(compiler: &OsStr, language: CcLanguage) -> Result<CcCompile
 /// identity. The macros are, and `/EP` prints them without compiling anything.
 fn probe_msvc(executable: &Path) -> Result<String> {
     let environment = BTreeMap::new();
+    let key = probe_key(executable, executable);
     if let Ok(responses) = session::request_agent(&[AgentRequest::FindExecutableIdentity {
-        executable: executable.to_path_buf(),
+        executable: key.clone(),
         environment: environment.clone(),
     }]) && let Some(AgentResponse::ExecutableIdentity { stdout: Some(text) }) =
         responses.into_iter().next()
@@ -1354,7 +1680,7 @@ fn probe_msvc(executable: &Path) -> Result<String> {
     }
     let text = run_msvc_probe(executable)?;
     let _ = session::request_agent(&[AgentRequest::StoreExecutableIdentity {
-        executable: executable.to_path_buf(),
+        executable: key,
         environment,
         stdout: text.clone().into_bytes(),
         pins: Vec::new(),
@@ -1438,6 +1764,18 @@ fn assembler_identity(compiler: &Path) -> String {
     format!("{}; {version}", assembler.display())
 }
 
+/// The key a probe's answer is remembered under: `memo`, and the state of the
+/// executable, so one replaced during a build is asked again.
+fn probe_key(executable: &Path, memo: &Path) -> PathBuf {
+    match PinnedFile::describe(executable) {
+        Some(file) => {
+            let state = CacheDigest::blake3(format!("{:?}", file.state).as_bytes());
+            memo.join(format!("mbx-state {}", state.hash))
+        }
+        None => memo.to_path_buf(),
+    }
+}
+
 /// Run a probe once per session, memoized by the agent.
 ///
 /// `memo` is the key the answer is stored under. The agent keys an executable
@@ -1445,7 +1783,7 @@ fn assembler_identity(compiler: &Path) -> String {
 /// return each other's output; a caller asking a compiler something other than
 /// its version passes a key that cannot collide with a real path.
 fn probe_executable(executable: &Path, arguments: &[&str], memo: &Path) -> Result<String> {
-    let key = memo.to_path_buf();
+    let key = probe_key(executable, memo);
     // No environment variable changes what a C driver prints for these, so the
     // memo needs nothing beyond the key.
     let environment = BTreeMap::new();
@@ -1540,8 +1878,7 @@ fn find_prediction_with(
         if prediction.adapter != adapter {
             continue;
         }
-        let payload: CcInputPrediction = serde_json::from_str(&prediction.payload)?;
-        return Ok(Some(payload));
+        return Ok(Some(serde_json::from_str(&prediction.payload)?));
     }
     Ok(None)
 }
@@ -1650,6 +1987,7 @@ fn restore_result(
     invocation: &CcInvocation,
     discovered: &CcDiscoveredInputs,
     restore_outputs: bool,
+    search_paths: bool,
     mappings: &[PathMapping],
     working_dir: &Path,
 ) -> Result<Option<CachedCompilation>> {
@@ -1751,6 +2089,13 @@ fn restore_result(
             }
         }
         staged_files.push((temporary, destination.clone()));
+    }
+    // Before anything replaces the caller's object.
+    let object = staged_files
+        .first()
+        .map_or(destination.as_path(), |(staged, _)| staged);
+    if search_paths && !earlier_object_is_usable(object) {
+        return Ok(None);
     }
     let staged = StagedOutputs {
         directory: staging,

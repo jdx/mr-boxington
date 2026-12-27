@@ -65,7 +65,10 @@ pub const KEYED_ENVIRONMENT: &[&str] = &[
 ///
 /// Each one either redirects sub-tool resolution beneath the identity probe or
 /// makes the driver write an output the adapter does not model.
+/// `CCC_OVERRIDE_OPTIONS` edits Clang's command line, so argv no longer
+/// describes the compile.
 pub const BYPASS_ENVIRONMENT: &[&str] = &[
+    "CCC_OVERRIDE_OPTIONS",
     "COMPILER_PATH",
     "DEPENDENCIES_OUTPUT",
     "GCC_EXEC_PREFIX",
@@ -105,6 +108,11 @@ pub const SEARCH_PATH_ENVIRONMENT: &[&str] = &[
 /// `cl.exe` prepends their contents to the command line, so argv no longer
 /// describes the compile.
 pub const MSVC_BYPASS_ENVIRONMENT: &[&str] = &["CL", "_CL_"];
+
+/// Environment variables that list the header directories `cl.exe` searches
+/// after those on the command line. `EXTERNAL_INCLUDE` holds the ones whose
+/// headers count as external.
+const MSVC_SEARCH_PATH_ENVIRONMENT: &[&str] = &["INCLUDE", "EXTERNAL_INCLUDE"];
 
 /// Absolute roots whose contents are keyed verbatim rather than through a
 /// placeholder.
@@ -1086,6 +1094,7 @@ pub struct CcInvocation {
     /// Whether this compiles C or C++ whose inline assembly can read a file.
     inline_assembly: bool,
     preprocessing_arguments: Option<Vec<String>>,
+    target_options: Vec<String>,
     sysroot: Option<PathBuf>,
     caller_depfile: Option<CallerDepfile>,
     /// Positions in the parsed command line of the dependency-list flags the
@@ -1182,6 +1191,51 @@ impl CcInvocation {
         MsvcParser::new(arguments).parse()
     }
 
+    /// Refuse options a Clang configuration file adds to every compile when they
+    /// make the object depend on something no key names, or write a file beside
+    /// it, as the same options are refused on a command line.
+    ///
+    /// The text of the file is part of the key, so a flag this adapter does not
+    /// model is let through here, and so are the linker options distributions
+    /// put in these files.
+    ///
+    /// Every position is checked as the start of an option, because the value of
+    /// a flag that is not modeled could otherwise pass for one that takes the
+    /// next option as its own value. A value that spells a refused option is
+    /// refused with it, which costs only the caching.
+    pub fn check_configuration(options: &[String]) -> Result<(), CcBypassReason> {
+        let options = options.iter().map(OsString::from).collect::<Vec<_>>();
+        let mut parser = Parser::new(&options);
+        let mut start = 0;
+        while start < options.len() {
+            parser.index = start;
+            let option = parser.current()?.to_string();
+            parser.index += 1;
+            // The linker gets the option after this one, and nothing else does.
+            start += if option == "-Xlinker" { 2 } else { 1 };
+            if !option.starts_with('-') || option.starts_with("-Wl,") || option == "-Xlinker" {
+                continue;
+            }
+            if let Err(
+                reason @ (CcBypassReason::Plugin(_)
+                | CcBypassReason::ToolPassthrough(_)
+                | CcBypassReason::PrecompiledHeader(_)
+                | CcBypassReason::CoverageInstrumentation(_)
+                | CcBypassReason::SplitDebugOutput(_)
+                | CcBypassReason::SaveTemps(_)
+                | CcBypassReason::LocalCpuTarget(_)
+                | CcBypassReason::EmbeddedTimestampMacro(_)),
+            ) = parser.parse_flag(&option)
+            {
+                return Err(reason);
+            }
+        }
+        match parser.assembler_input_definition {
+            Some(definition) => Err(CcBypassReason::AssemblerInputDirective(definition)),
+            None => Ok(()),
+        }
+    }
+
     /// Source file this invocation compiles.
     pub fn source(&self) -> &Path {
         &self.source
@@ -1190,6 +1244,15 @@ impl CcInvocation {
     /// Whether this invocation writes named preprocessor text.
     pub fn is_preprocessing(&self) -> bool {
         self.preprocessing_arguments.is_some()
+    }
+
+    /// The options that decide the target this compiles for, in order and
+    /// spelled for the driver.
+    ///
+    /// Options besides the one that names the target can change it, such as
+    /// `-arch`, so every machine option is among them. Empty for `cl.exe`.
+    pub fn target_options(&self) -> &[String] {
+        &self.target_options
     }
 
     /// Output file this invocation produces.
@@ -1630,6 +1693,10 @@ where
         ] {
             environment.insert(name.into(), lookup(name));
         }
+        // Recorded only when set, so a build without it keeps the key it had.
+        if let Some(value) = lookup("EXTERNAL_INCLUDE") {
+            environment.insert("EXTERNAL_INCLUDE".into(), Some(value));
+        }
         for name in MSVC_BYPASS_ENVIRONMENT {
             if lookup(name).is_some() {
                 return Err(CcBypassReason::UnsupportedEnvironment((*name).into()));
@@ -1692,6 +1759,27 @@ pub fn environment_search_directories(
         .iter()
         .filter_map(|name| environment.get(*name)?.as_deref())
         .flat_map(search_path_entries)
+        .map(|directory| working_dir.join(directory))
+        .collect()
+}
+
+/// The directories `INCLUDE` and `EXTERNAL_INCLUDE` name for `cl.exe`, made
+/// absolute against the compiler's working directory. An empty entry names
+/// none.
+///
+/// [`environment_inputs_for`] keys both values as text, because the toolset
+/// and SDK directories they list are often outside every mapped root. The text
+/// does not show a header that appears in one of the directories, so the
+/// caller keys their file names as well.
+pub fn msvc_search_directories(
+    environment: &BTreeMap<String, Option<String>>,
+    working_dir: &Path,
+) -> Vec<PathBuf> {
+    MSVC_SEARCH_PATH_ENVIRONMENT
+        .iter()
+        .filter_map(|name| environment.get(*name)?.as_deref())
+        .flat_map(|value| value.split(';'))
+        .filter(|entry| !entry.is_empty())
         .map(|directory| working_dir.join(directory))
         .collect()
 }
@@ -2237,6 +2325,7 @@ struct Parser<'a> {
     /// The first `-D` whose value names a directive that reads a file. Only
     /// refused once every flag is known, since `-E` assembles nothing.
     assembler_input_definition: Option<PathBuf>,
+    target_options: Vec<String>,
     dependency: DependencyRequest,
 }
 
@@ -2271,6 +2360,7 @@ impl<'a> Parser<'a> {
             compiling: false,
             preprocessing: false,
             assembler_input_definition: None,
+            target_options: Vec::new(),
             dependency: DependencyRequest::default(),
         }
     }
@@ -2367,6 +2457,7 @@ impl<'a> Parser<'a> {
             preprocessed_assembly,
             // `-E` writes the directives out as text and assembles nothing.
             inline_assembly: !preprocessed_assembly && !self.preprocessing,
+            target_options: self.target_options,
             preprocessing_arguments: self.preprocessing.then(|| {
                 self.arguments
                     .iter()
@@ -2652,18 +2743,21 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         if let Some(target) = value.strip_prefix("--target=") {
+            self.target_options.push(value.into());
             self.parsed
                 .push(Argument::Plain(format!("--target={target}")));
             return Ok(());
         }
         if value == "-target" {
             let target = self.take_value("-target", None)?;
+            self.target_options.push(format!("--target={target}"));
             self.parsed
                 .push(Argument::Plain(format!("--target={target}")));
             return Ok(());
         }
         if value == "-arch" {
             let arch = self.take_value("-arch", None)?;
+            self.target_options.extend([value.into(), arch.clone()]);
             self.parsed.push(Argument::Plain(format!("-arch={arch}")));
             return Ok(());
         }
@@ -2714,10 +2808,12 @@ impl<'a> Parser<'a> {
         // `-march=native` and its relatives resolve against whatever CPU this
         // machine has. The resulting object is not a function of the key, so
         // another machine could otherwise restore code its processor cannot
-        // run.
+        // run. Extensions can follow the name, as in `-mcpu=native+crc`, and
+        // Clang ignores its letter case.
         if let Some((name, selection)) = option.split_once('=')
             && matches!(name, "arch" | "cpu" | "tune")
-            && matches!(selection, "native" | "host")
+            && let cpu = selection.split('+').next().unwrap_or(selection)
+            && (cpu.eq_ignore_ascii_case("native") || cpu.eq_ignore_ascii_case("host"))
         {
             return Err(CcBypassReason::LocalCpuTarget(value.into()));
         }
@@ -2725,6 +2821,7 @@ impl<'a> Parser<'a> {
         if SUPPORTED_M_FLAGS.binary_search(&name).is_err() {
             return Err(CcBypassReason::UnknownFlag(value.into()));
         }
+        self.target_options.push(value.into());
         self.parsed.push(Argument::Plain(value.into()));
         Ok(())
     }
@@ -2801,6 +2898,7 @@ impl<'a> MsvcParser<'a> {
             // `cl.exe` has no directive that reads a file from `__asm`.
             inline_assembly: false,
             preprocessing_arguments: None,
+            target_options: Vec::new(),
             sysroot: None,
             caller_depfile: None,
             dependency_argument_indices: Vec::new(),

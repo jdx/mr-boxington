@@ -292,7 +292,9 @@ and Windows by putting the rest of the link into the key:
 | macOS | The resolved `cc` driver and its version, the linker it selects, and the SDK |
 | Windows | `link.exe` or `lld-link`, the MSVC toolset and Windows SDK versions, and the selected VC and Universal CRT libraries |
 
-Two hosts that differ in any of those produce different keys and miss.
+Two hosts that differ in any of those produce different keys and miss. On Linux
+the key also holds `LD_RUN_PATH`. On Windows a link bypasses while `LINK` or
+`_LINK_` is set, because the linker adds the options in them to its command line.
 [`cache_links`](/configuration#cache-links) (`MBX_CACHE_LINKS=0`) turns
 native-link caching off.
 
@@ -612,7 +614,8 @@ the same bytes.
 An object that still embeds a path is stored under a key tied to the roots it
 names. One that names only a path outside the checkout, such as a registry
 source through `__FILE__`, is shared by every checkout with the same Cargo home.
-One that names the checkout or its target directory is reused only there.
+One that names the checkout or its target directory is reused only there. So is
+an object built with `-flto` or `/GL`, whose packed contents can hide a path.
 `mbx settings set cc_store_path_specific false` (or
 `MBX_CC_STORE_PATH_SPECIFIC=0`) skips storing those checkout-specific objects;
 existing entries remain readable. Windows debug information can also record the
@@ -734,6 +737,12 @@ mbx leaves these C and C++ calls uncached:
   not report the file they read. mbx looks for the directive in the text of the
   source, its headers, and `-D` definitions, so a mention in a comment counts
   too. A name put together from pieces, such as `"." "incbin"`, is not seen
+- Clang configuration files that add a plugin, `-Xclang`, coverage, split debug
+  output, a precompiled header, or a native CPU. Other options there are cached,
+  and an edit to the file recompiles. mbx does not see a change to a file that
+  an option it does not know names. A linker option such as `-Wl,-z,relro` there
+  also leaves compiles uncached, because `clang -v`, which mbx identifies the
+  compiler with, then tries to link and fails
 - MSVC compiler PDBs, modules, and other unsupported extra outputs
 - Sources or headers that expand `__DATE__`, `__TIME__`, or `__TIMESTAMP__`,
   because the result depends on when compilation runs. A `-D` or `/D`
@@ -759,7 +768,8 @@ file it read is unchanged. That covers directories given on the command line
 and those listed in `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, and
 `OBJC_INCLUDE_PATH`, which also enter the key in the order listed and as they
 are spelled. A directory one of those variables reaches through `..` is not
-modeled, and the compilation bypasses.
+modeled, and the compilation bypasses. For MSVC it also covers the directories
+in `INCLUDE` and `EXTERNAL_INCLUDE` outside the toolset and the Windows SDK.
 
 The manifest lists the names that could answer an `#include`: headers, sources
 (`#include "generated.c"` is unusual but legal), names without an extension,

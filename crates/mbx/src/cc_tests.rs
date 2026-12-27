@@ -874,7 +874,8 @@ fn a_failed_exchange_for_both_records_still_finds_this_releases() {
         &earlier,
     )
     .unwrap();
-    assert_eq!(found.unwrap().source_name, "current.c");
+    let found = found.unwrap();
+    assert_eq!(found.source_name, "current.c");
     assert_eq!(*asked.borrow(), [2, 1]);
 
     // With nothing of its own, the record an earlier release wrote is used.
@@ -890,7 +891,8 @@ fn a_failed_exchange_for_both_records_still_finds_this_releases() {
         &earlier,
     )
     .unwrap();
-    assert_eq!(found.unwrap().source_name, "earlier.c");
+    let found = found.unwrap();
+    assert_eq!(found.source_name, "earlier.c");
 
     // A record another adapter wrote is not this compile's.
     let found = find_prediction_with(
@@ -984,6 +986,259 @@ fn probe_msvc_accepts_the_real_compiler() {
         mbx_cache_cc::CcCompilerFamily::classify(&probe).unwrap(),
         mbx_cache_cc::CcCompilerFamily::Msvc
     );
+}
+
+/// Nothing is read from the first directory, so only its file names can show a
+/// header that `cl.exe` would now find there.
+#[test]
+fn a_new_header_in_an_include_variable_folder_changes_the_msvc_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("first");
+    let second = directory.path().join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(second.join("config.h"), "#define VALUE 2").unwrap();
+    let environment = BTreeMap::from([(
+        "INCLUDE".to_owned(),
+        Some(format!("{};{}", first.display(), second.display())),
+    )]);
+    let names = || msvc_include_names(&environment, directory.path()).unwrap();
+
+    let before = names();
+    assert!(before.is_some());
+    assert_eq!(before, names());
+    std::fs::write(first.join("config.h"), "#define VALUE 1").unwrap();
+    assert_ne!(before, names());
+
+    assert_eq!(
+        msvc_include_names(&BTreeMap::new(), directory.path()).unwrap(),
+        None
+    );
+}
+
+/// A wide `__FILE__` is UTF-16 on Windows and UTF-32 elsewhere.
+#[test]
+fn a_wide_path_in_an_object_is_retained() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(directory.path()).unwrap();
+    let object = workspace.join("object.o");
+    let portable = Portable {
+        msvc: false,
+        arguments: Vec::new(),
+        values: Vec::new(),
+    };
+    let mappings = [PathMapping::new(&workspace, "workspace")];
+    let path = workspace.join("main.c");
+    let path = path.to_str().unwrap();
+    let utf16 = path
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    let utf32 = path
+        .chars()
+        .flat_map(|character| u32::from(character).to_le_bytes())
+        .collect::<Vec<_>>();
+    for contents in [utf16, utf32] {
+        std::fs::write(&object, contents).unwrap();
+        assert_eq!(
+            portable.retained(&object, &mappings),
+            Retained::Roots(BTreeSet::from(["workspace".to_owned()]))
+        );
+    }
+
+    // LTO data is packed, so no search shows that it names no path.
+    std::fs::write(&object, b"BC\xc0\xde").unwrap();
+    assert_eq!(portable.retained(&object, &mappings), Retained::Unknown);
+}
+
+#[test]
+fn editing_a_clang_configuration_file_changes_its_digest() {
+    let directory = tempfile::tempdir().unwrap();
+    let main = directory.path().join("clang.cfg");
+    let common = directory.path().join("common.cfg");
+    std::fs::write(&main, "# see @missing.cfg\n-DVALUE=1 @\"common.cfg\"\n").unwrap();
+    // A cycle ends.
+    std::fs::write(&common, "-O1\n@<CFGDIR>/clang.cfg\n").unwrap();
+    let digest = || configuration_digest(vec![main.clone()]);
+
+    let before = digest().unwrap();
+    assert_eq!(before, digest().unwrap());
+    std::fs::write(&common, "-O2\n@<CFGDIR>/clang.cfg\n").unwrap();
+    let included = digest().unwrap();
+    assert_ne!(before, included);
+    std::fs::write(&main, "-DVALUE=2 @common.cfg\n").unwrap();
+    assert_ne!(included, digest().unwrap());
+
+    std::fs::write(&common, "-march=native\n").unwrap();
+    assert!(digest().is_err());
+    std::fs::remove_file(&common).unwrap();
+    assert!(digest().is_err());
+}
+
+/// A relative directory resolves inside each checkout, and names the same
+/// files there.
+#[test]
+fn a_relative_include_variable_folder_has_the_same_msvc_names_in_every_checkout() {
+    let environment = BTreeMap::from([("INCLUDE".to_owned(), Some("one;two".to_owned()))]);
+    let names = |first: &str, second: &str| {
+        let checkout = tempfile::tempdir().unwrap();
+        for (directory, header) in [("one", first), ("two", second)] {
+            std::fs::create_dir_all(checkout.path().join(directory)).unwrap();
+            std::fs::write(checkout.path().join(directory).join(header), "").unwrap();
+        }
+        msvc_include_names(&environment, checkout.path()).unwrap()
+    };
+    assert_eq!(names("a.h", "b.h"), names("a.h", "b.h"));
+    assert_ne!(names("a.h", "b.h"), names("b.h", "a.h"));
+}
+
+/// The object names a checkout nothing here knows of.
+#[test]
+fn an_earlier_object_that_may_name_another_checkout_is_not_used() {
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("object.o");
+    let wide = "/another/checkout/main.c\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    for (contents, usable) in [
+        (b"machine code".to_vec(), true),
+        (wide, false),
+        (b"BC\xc0\xde".to_vec(), false),
+    ] {
+        std::fs::write(&object, contents).unwrap();
+        assert_eq!(earlier_object_is_usable(&object), usable);
+    }
+    assert!(!earlier_object_is_usable(
+        &directory.path().join("missing.o")
+    ));
+}
+
+#[test]
+fn adding_a_clang_configuration_file_changes_the_directory_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("etc");
+    let directories = [directory.path().to_path_buf(), missing.clone()];
+    let past = SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::open(directory.path())
+        .and_then(|directory| directory.set_modified(past))
+        .ok();
+    let state = || configuration_directories_state(&directories);
+    let before = state();
+    assert_eq!(before, state());
+    std::fs::create_dir(&missing).unwrap();
+    assert_ne!(before, state());
+}
+
+/// A shared cache may hold another object than the one a record is about.
+#[test]
+fn a_shared_result_without_the_wide_text_mark_is_searched() {
+    let mut prediction = CcInputPrediction {
+        path_specific: false,
+        bound_roots: None,
+        version: mbx_cache_cc::PREDICTION_VERSION,
+        inputs: Vec::new(),
+        environment: Vec::new(),
+        compiler_duration_ns: 0,
+        source_name: String::new(),
+        search_order_dependent: None,
+        search_order_scanned: None,
+        search_order_operands: None,
+        assembler_scanned: None,
+    };
+    assert!(needs_path_search(&prediction));
+    prediction.path_specific = true;
+    assert!(!needs_path_search(&prediction));
+
+    // One this release marked was searched, whatever it is tied to.
+    prediction.bound_roots = Some(vec!["workspace".into()]);
+    assert!(needs_path_search(&prediction));
+    prediction.environment = vec![WIDE_TEXT_KEY.into()];
+    assert!(!needs_path_search(&prediction));
+}
+
+#[test]
+fn clang_configuration_options_are_split_as_clang_splits_them() {
+    let options = |contents: &str| configuration_options(contents);
+    assert_eq!(
+        options("  # -DA @b\n-DA=1 -O2 # -DB\r\n\t@\"my dir/x.cfg\"\n"),
+        ["-DA=1", "-O2", "#", "-DB", "@my dir/x.cfg"]
+    );
+    assert_eq!(
+        options("-march=na\"tive\" 'a\\'b' c\\ d \"\""),
+        ["-march=native", "a'b", "c d", ""]
+    );
+    assert_eq!(options("-DA=\\\n1 -DB\n"), ["-DA=1", "-DB"]);
+    assert_eq!(options("'open\n-DA"), ["open", "-DA"]);
+}
+
+#[test]
+fn a_quoted_native_cpu_in_a_clang_configuration_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let main = directory.path().join("clang.cfg");
+    std::fs::write(&main, "-march=na\"tive\"\n").unwrap();
+    assert!(configuration_digest(vec![main.clone()]).is_err());
+
+    for option in ["-mcpu=native", "-mtune=native", "-O2 '-march=native'"] {
+        std::fs::write(&main, option).unwrap();
+        assert!(
+            configuration_digest(vec![main.clone()]).is_err(),
+            "{option}"
+        );
+    }
+
+    // Here the same text is only the value of a macro.
+    for value in ["target_cpu=native", "-march=native", "'-O2 -march=native'"] {
+        for define in ["-D", "-D "] {
+            std::fs::write(&main, format!("{define}VALUE={value}\n")).unwrap();
+            assert!(configuration_digest(vec![main.clone()]).is_ok(), "{value}");
+        }
+    }
+
+    // A changed plugin would not change the text of the file.
+    std::fs::write(&main, "-O2 -fplugin=/opt/p.so\n").unwrap();
+    assert!(configuration_digest(vec![main.clone()]).is_err());
+
+    // An included file can hold the value of the option before it.
+    let value = directory.path().join("value.cfg");
+    std::fs::write(&main, "-D @value.cfg -O2\n").unwrap();
+    std::fs::write(&value, "BUILT=1").unwrap();
+    assert!(configuration_digest(vec![main.clone()]).is_ok());
+    std::fs::write(&value, "BUILT=__DATE__").unwrap();
+    assert!(configuration_digest(vec![main.clone()]).is_err());
+
+    // The file with a space in its name is the one read.
+    let nested = directory.path().join("my dir");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(&main, "@\"my dir/x.cfg\"\n").unwrap();
+    std::fs::write(nested.join("x.cfg"), "-O1").unwrap();
+    let before = configuration_digest(vec![main.clone()]).unwrap();
+    std::fs::write(nested.join("x.cfg"), "-O2").unwrap();
+    assert_ne!(before, configuration_digest(vec![main]).unwrap());
+}
+
+#[test]
+fn replacing_a_compiler_changes_the_key_its_probe_is_remembered_under() {
+    let directory = tempfile::tempdir().unwrap();
+    let compiler = directory.path().join("cc");
+    std::fs::write(&compiler, "one").unwrap();
+    let before = probe_key(&compiler, &compiler);
+    assert_eq!(before, probe_key(&compiler, &compiler));
+    std::fs::write(&compiler, "another").unwrap();
+    assert_ne!(before, probe_key(&compiler, &compiler));
+
+    // One of the same length, renamed into place as an installer does.
+    std::fs::write(&compiler, "one").unwrap();
+    let before = probe_key(&compiler, &compiler);
+    let replacement = directory.path().join("next");
+    std::fs::write(&replacement, "two").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .and_then(|file| file.set_modified(SystemTime::now() + std::time::Duration::from_secs(60)))
+        .unwrap();
+    std::fs::rename(&replacement, &compiler).unwrap();
+    assert_ne!(before, probe_key(&compiler, &compiler));
 }
 
 /// Cleanup reads C records by adapter name and payload, both of which this
