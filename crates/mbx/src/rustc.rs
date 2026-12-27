@@ -931,6 +931,11 @@ fn compile_cached(
             }
         }
     }
+    // Before anything is derived from the directory, such as the compiler's flag.
+    learned.directory = learned
+        .directory
+        .take()
+        .filter(|unit| state_is_usable(unit));
     // The machine-wide permit is taken after every chance to hit the cache,
     // and before anything expensive starts. The timer starts afterwards: time
     // spent waiting for the machine is not time this compilation cost.
@@ -2965,13 +2970,41 @@ fn cold_state(reason: &str) -> IncrementalState {
     }
 }
 
+/// Whether a compiler may start from the state in `directory`, once its saved
+/// metadata has been given the current time
+/// (see [`incremental::freshen_saved_metadata`]).
+///
+/// State whose metadata keeps its old time is removed, since the compiler could
+/// produce an `.rmeta` from it that is older than dependents built against
+/// another one. When it cannot be removed either, the compiler must not be given
+/// the directory.
+pub(crate) fn state_is_usable(directory: &Path) -> bool {
+    if !incremental::holds_finished_session(directory) {
+        return true;
+    }
+    let Err(error) = incremental::freshen_saved_metadata(directory) else {
+        return true;
+    };
+    session::report_shim_debug(&format!(
+        "incremental state is discarded because its metadata kept an old time: {error:#}"
+    ));
+    match incremental::remove_finished_sessions(directory) {
+        Ok(()) => true,
+        Err(error) => {
+            session::report_shim_debug(&format!(
+                "compiling without incremental state, which could not be removed: {error:#}"
+            ));
+            false
+        }
+    }
+}
+
 /// The state a compiler finds in `directory` as it starts, given what `planned`
 /// found before it waited for its turn: a collection may have emptied the unit
 /// since, or another build filled it.
 ///
 /// An empty start is recorded, so that the next compiler to find the directory
-/// empty knows this one saved no state. State that is found is readied for the
-/// compiler (see [`incremental::freshen_saved_metadata`]).
+/// empty knows this one saved no state.
 pub(crate) fn state_at_launch(
     directory: Option<&Path>,
     planned: Option<IncrementalState>,
@@ -2979,21 +3012,6 @@ pub(crate) fn state_at_launch(
     let Some(directory) = directory else {
         return planned;
     };
-    // Without this the compiler could produce an `.rmeta` older than dependents
-    // built against another one, so state that cannot be brought up to date is
-    // given up.
-    if incremental::holds_finished_session(directory)
-        && let Err(error) = incremental::freshen_saved_metadata(directory)
-    {
-        session::report_shim_debug(&format!(
-            "incremental state is discarded because its metadata kept an old time: {error:#}"
-        ));
-        if let Err(error) = incremental::remove_finished_sessions(directory) {
-            session::report_shim_warning(&format!(
-                "dependents may not be rebuilt, since old incremental state was kept: {error:#}"
-            ));
-        }
-    }
     if incremental::holds_finished_session(directory) {
         return Some(
             planned
