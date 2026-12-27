@@ -2387,8 +2387,9 @@ fn checkout_roots(
 /// where the same climb stays inside, must not reuse that result. Every
 /// checkout of one repository has them in the same place. A dependency kept
 /// elsewhere does not depend on the workspace's place, so workspaces of any
-/// layout share its result. One in `CARGO_HOME` has no position at all, even
-/// where a checkout, such as a home directory kept in git, holds both.
+/// layout share its result. One that Cargo downloaded has no position at all,
+/// even where a checkout, such as a home directory kept in git, holds both. A
+/// local package below `CARGO_HOME` has one like any other.
 fn checkout_positions(
     environment: impl Fn(&str) -> Option<PathBuf>,
 ) -> BTreeMap<&'static str, BTreeSet<String>> {
@@ -2416,12 +2417,14 @@ fn checkout_positions(
             .collect::<BTreeSet<_>>()
     };
     let package = located("CARGO_MANIFEST_DIR");
-    let shared = cargo_home(&environment).is_some_and(|home| {
-        let resolved = plain_canonical(&home);
-        package.iter().any(|(_, path)| {
-            path.starts_with(&home) || resolved.as_ref().is_some_and(|home| path.starts_with(home))
-        })
-    });
+    let downloads = cargo_home(&environment)
+        .into_iter()
+        .flat_map(|home| ["registry", "git"].map(|name| home.join(name)))
+        .flat_map(|downloads| plain_canonical(&downloads).into_iter().chain([downloads]))
+        .collect::<Vec<_>>();
+    let shared = package
+        .iter()
+        .any(|(_, path)| downloads.iter().any(|root| path.starts_with(root)));
     if shared {
         return BTreeMap::new();
     }
@@ -3249,7 +3252,8 @@ fn execution_profile(out_dir: &Path, mappings: &[PathMapping]) -> String {
 
 /// Cargo's home directory, where Cargo itself would find it.
 fn cargo_home(environment: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
-    environment("CARGO_HOME").or_else(|| {
+    let set = environment("CARGO_HOME").filter(|home| !home.as_os_str().is_empty());
+    set.or_else(|| {
         ["HOME", "USERPROFILE"]
             .into_iter()
             .find_map(|name| environment(name).map(|home| home.join(".cargo")))
@@ -4525,21 +4529,25 @@ mod tests {
             BTreeMap::from([("package", at(&[""]))])
         );
 
-        // So does one in `CARGO_HOME`, below a home directory kept in git.
+        // So does one Cargo downloaded, below a home directory kept in git. A
+        // local package there keeps its position.
         std::fs::create_dir(directory.join(".git")).unwrap();
         let project = directory.join("project/ws");
-        std::fs::create_dir_all(&project).unwrap();
-        let home = directory.join("registry");
-        let with_home = |home: Option<&Path>| {
+        let downloaded = directory.join("registry/src/dependency");
+        for path in [&project, &downloaded] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let with_home = |home: &Path, package: &Path| {
             checkout_positions(|name| match name {
                 session::WORKSPACE_ROOT_ENV => Some(project.clone()),
-                "CARGO_MANIFEST_DIR" => Some(registry.clone()),
-                "CARGO_HOME" => home.map(Path::to_path_buf),
+                "CARGO_MANIFEST_DIR" => Some(package.to_path_buf()),
+                "CARGO_HOME" => Some(home.to_path_buf()),
                 _ => None,
             })
         };
-        assert!(with_home(Some(&home)).is_empty());
-        assert_eq!(with_home(None).len(), 2);
+        assert!(with_home(&directory, &downloaded).is_empty());
+        assert_eq!(with_home(&directory, &project).len(), 2);
+        assert_eq!(with_home(Path::new(""), &project).len(), 2);
 
         #[cfg(unix)]
         {
