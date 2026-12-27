@@ -416,12 +416,23 @@ pub(crate) fn printable_url(mut url: Url) -> Url {
 
 /// [`printable_url`] for a configured value, which is left as it was written
 /// unless it is a URL that holds credentials.
+///
+/// A value that does not parse may still hold a password, and an unescaped
+/// `/`, `?` or `#` in one is a common reason that it does not. So everything up
+/// to the last `@` is left out, wherever that is.
 pub(crate) fn printable_url_text(text: &str) -> Cow<'_, str> {
     match text.trim().parse::<Url>() {
         Ok(url) if !url.username().is_empty() || url.password().is_some() => {
             Cow::Owned(printable_url(url).into())
         }
-        _ => Cow::Borrowed(text),
+        Ok(_) => Cow::Borrowed(text),
+        Err(_) => match text.split_once("://") {
+            Some((scheme, rest)) if rest.contains('@') => {
+                let rest = rest.rsplit('@').next().unwrap_or_default();
+                Cow::Owned(format!("{scheme}://{rest}"))
+            }
+            _ => Cow::Borrowed(text),
+        },
     }
 }
 
@@ -1316,6 +1327,20 @@ mod tests {
             ("https://token@cache.example", "https://cache.example/"),
             ("https://cache.example", "https://cache.example"),
             ("read-only", "read-only"),
+            // None of these parse, and the last two for what the password holds.
+            ("https://cache.example:bad/", "https://cache.example:bad/"),
+            (
+                "https://u:p@cache.example:bad/",
+                "https://cache.example:bad/",
+            ),
+            (
+                "https://u:p/w@cache.example/team",
+                "https://cache.example/team",
+            ),
+            (
+                "https://u:p#w@cache.example/team",
+                "https://cache.example/team",
+            ),
         ] {
             assert_eq!(printable_url_text(text), printed);
         }

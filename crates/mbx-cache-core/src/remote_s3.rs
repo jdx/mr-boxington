@@ -15,7 +15,7 @@
 
 use crate::imds::InstanceRoleCredentials;
 use crate::reachability::Reachability;
-use crate::remote_client::client_builder;
+use crate::remote_client::{client_builder, is_loopback_http};
 use crate::sigv4::{PayloadHash, S3Credentials, SigningContext, sign};
 use crate::stall::StallBudget;
 use crate::upload_timer::{UploadTimer, diagnostic_chunk};
@@ -378,20 +378,34 @@ impl S3RemoteCache {
         validate_s3_compression_level(config.compression_level)?;
         let base_url = base_url(&config)?;
         // The endpoint as configured, since a bucket may be part of the host
-        // in `base_url`.
+        // in `base_url`. A name under `localhost` is this machine too, but not
+        // every resolver knows that, and these requests skip the proxy and are
+        // plain HTTP, so the address is not left to one.
         let destination = config.endpoint.as_ref().unwrap_or(&base_url);
+        let builder = || {
+            let builder = client_builder(destination, config.connect_timeout, config.read_timeout);
+            match base_url.host_str() {
+                Some(host) if is_loopback_http(destination) && !is_loopback_http(&base_url) => {
+                    builder.resolve_to_addrs(
+                        host,
+                        &[
+                            (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+                            (std::net::Ipv6Addr::LOCALHOST, 0).into(),
+                        ],
+                    )
+                }
+                _ => builder,
+            }
+        };
         // Disable reqwest's transparent zstd decompression so GET responses
         // keep their `Content-Encoding` header and decompression is explicitly
         // bounded against `digest.size`.
-        let client = client_builder(destination, config.connect_timeout, config.read_timeout)
+        let client = builder()
             .read_timeout(config.read_timeout)
             .no_zstd()
             .build()?;
         // Blob uploads are bounded by `UploadTimer` instead of a read timeout.
-        let upload_client =
-            client_builder(destination, config.connect_timeout, config.read_timeout)
-                .no_zstd()
-                .build()?;
+        let upload_client = builder().no_zstd().build()?;
         Ok(Self {
             reachability: Reachability::new(client.clone(), base_url.clone()),
             client,

@@ -1063,7 +1063,8 @@ pub(crate) fn is_transient(error: &eyre::Report) -> bool {
 const MAX_THROTTLED_RETRIES: u32 = 100;
 /// The longest one throttled retry of a request without a stall budget sleeps,
 /// and the most such a request sleeps in all. A request that is not extended
-/// for throttling gives up instead when asked to wait longer than the first.
+/// for throttling gives up instead when asked to wait longer than the first,
+/// and an extended one when asked to wait past its lookup deadline.
 const MAX_UNBUDGETED_THROTTLE_WAIT: Duration = Duration::from_secs(30);
 const MAX_UNBUDGETED_THROTTLE_TOTAL: Duration = Duration::from_secs(300);
 
@@ -1150,13 +1151,19 @@ where
                     delay
                 };
                 let requested = requested_retry_wait(&error);
-                // Nothing else bounds this wait: a read has no budget to charge,
-                // and the store may ask for any time at all. Not retrying costs
-                // a local build, and never asks sooner than the store wanted.
+                // A read has no budget to charge, and the store may ask for any
+                // time at all. Not retrying costs a local build, while a lookup
+                // that waited past its deadline would fail anyway.
+                let longest = if extend_throttled {
+                    stall::LOOKUP_DEADLINE
+                        .try_with(stall::LookupDeadline::remaining)
+                        .unwrap_or(MAX_UNBUDGETED_THROTTLE_TOTAL)
+                } else {
+                    MAX_UNBUDGETED_THROTTLE_WAIT
+                };
                 if budget.is_none()
-                    && !extend_throttled
                     && let Some(wait) = requested
-                    && wait > MAX_UNBUDGETED_THROTTLE_WAIT
+                    && wait > longest
                 {
                     warn!(
                         "HTTP {verb} {url} attempt {attempt} failed: {error}; not retrying, because the remote asked for a {wait:?} wait"

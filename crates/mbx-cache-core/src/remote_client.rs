@@ -39,6 +39,7 @@ pub(crate) fn is_loopback_http(url: &Url) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote_oci::OciRemoteCache;
     use crate::{
         OciRemoteCacheConfig, RemoteCacheClient, RemoteCacheConfig, S3Compression,
         S3ConditionalWrites, S3Credentials, S3RemoteCacheConfig,
@@ -137,35 +138,48 @@ mod tests {
         let _ = http.check_connection().await;
         capabilities.assert_async().await;
 
-        let probe = server
-            .mock("GET", "/cache-bucket/acme/v1/connectivity-probe")
-            .with_status(404)
-            .expect(1)
-            .create_async()
-            .await;
-        let s3 = RemoteCacheClient::new_s3(S3RemoteCacheConfig {
-            bucket: "cache-bucket".into(),
-            prefix: String::new(),
-            namespace: "acme".into(),
-            region: "us-east-1".into(),
-            endpoint: Some(url.clone()),
-            force_path_style: None,
-            conditional_writes: S3ConditionalWrites::default(),
-            compression: S3Compression::default(),
-            compression_level: 3,
-            credentials: Some(S3Credentials {
-                access_key_id: "key".into(),
-                secret_access_key: "secret".into(),
-                session_token: None,
-            }),
-            connect_timeout: TIMEOUT,
-            read_timeout: TIMEOUT,
-            download_timeout: TIMEOUT,
-            retries: 0,
-        })
-        .unwrap();
-        s3.check_connection().await.unwrap();
-        probe.assert_async().await;
+        // With the bucket in the host the name is no longer `localhost`, but
+        // the requests must still go to this machine and not to the proxy.
+        let mut endpoint = url.clone();
+        endpoint.set_host(Some("localhost")).unwrap();
+        for (endpoint, force_path_style, path) in [
+            (
+                url.clone(),
+                None,
+                "/cache-bucket/acme/v1/connectivity-probe",
+            ),
+            (endpoint, Some(false), "/acme/v1/connectivity-probe"),
+        ] {
+            let probe = server
+                .mock("GET", path)
+                .with_status(404)
+                .expect(1)
+                .create_async()
+                .await;
+            let s3 = RemoteCacheClient::new_s3(S3RemoteCacheConfig {
+                bucket: "cache-bucket".into(),
+                prefix: String::new(),
+                namespace: "acme".into(),
+                region: "us-east-1".into(),
+                endpoint: Some(endpoint),
+                force_path_style,
+                conditional_writes: S3ConditionalWrites::default(),
+                compression: S3Compression::default(),
+                compression_level: 3,
+                credentials: Some(S3Credentials {
+                    access_key_id: "key".into(),
+                    secret_access_key: "secret".into(),
+                    session_token: None,
+                }),
+                connect_timeout: TIMEOUT,
+                read_timeout: TIMEOUT,
+                download_timeout: TIMEOUT,
+                retries: 0,
+            })
+            .unwrap();
+            s3.check_connection().await.unwrap();
+            probe.assert_async().await;
+        }
 
         let registry = server
             .mock("GET", "/v2/")
@@ -173,8 +187,8 @@ mod tests {
             .expect_at_least(1)
             .create_async()
             .await;
-        let oci = RemoteCacheClient::new_oci(OciRemoteCacheConfig {
-            registry: url,
+        let oci_config = |registry: Url| OciRemoteCacheConfig {
+            registry,
             repository: "acme/cache".into(),
             namespace: "acme".into(),
             token: Some("secret".into()),
@@ -182,9 +196,23 @@ mod tests {
             read_timeout: TIMEOUT,
             download_timeout: TIMEOUT,
             retries: 0,
-        })
-        .unwrap();
+        };
+        let oci = RemoteCacheClient::new_oci(oci_config(url.clone())).unwrap();
         let _ = oci.check_connection().await;
         registry.assert_async().await;
+
+        // An HTTPS registry on this machine may name a plain-HTTP token
+        // service on it, which gets the registry token.
+        let realm = server
+            .mock("GET", "/token")
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let oci =
+            OciRemoteCache::new(oci_config("https://localhost:5000".parse().unwrap())).unwrap();
+        let realm_url = url.join("token").unwrap();
+        let _ = oci.client_for(&realm_url).get(realm_url).send().await;
+        realm.assert_async().await;
     }
 }

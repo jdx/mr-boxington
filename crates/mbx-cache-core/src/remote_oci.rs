@@ -110,14 +110,22 @@ struct Bearer {
     token: String,
 }
 
+/// A client for ordinary requests, and one for uploads, which may take longer
+/// to send than the read timeout of the first.
+#[derive(Clone)]
+struct ClientPair {
+    ordinary: reqwest::Client,
+    upload: reqwest::Client,
+}
+
 pub(crate) struct OciRemoteCache {
+    /// For ordinary requests to the registry itself.
     client: reqwest::Client,
-    /// Uploads may take longer to send than the read timeout of `client`.
-    upload_client: reqwest::Client,
-    /// `client` and `upload_client` for a host other than this machine, which
-    /// differ from them only when the registry itself is on loopback.
-    outside_client: reqwest::Client,
-    outside_upload_client: reqwest::Client,
+    /// For plain HTTP to this machine and for anything else. All of these are
+    /// the same clients unless the registry itself is on loopback, since no
+    /// other registry may send this one's credential to a loopback URL.
+    loopback: ClientPair,
+    outside: ClientPair,
     upload_idle_timeout: Duration,
     registry: Url,
     repository: String,
@@ -144,20 +152,20 @@ impl OciRemoteCache {
     }
 
     /// The client for a URL the registry named, which may be on another host.
-    fn client_for(&self, url: &Url) -> &reqwest::Client {
-        if is_loopback_http(url) {
-            &self.client
-        } else {
-            &self.outside_client
-        }
+    pub(crate) fn client_for(&self, url: &Url) -> &reqwest::Client {
+        &self.clients_for(url).ordinary
     }
 
     /// [`Self::client_for`] for an upload.
     fn upload_client_for(&self, url: &Url) -> &reqwest::Client {
+        &self.clients_for(url).upload
+    }
+
+    fn clients_for(&self, url: &Url) -> &ClientPair {
         if is_loopback_http(url) {
-            &self.upload_client
+            &self.loopback
         } else {
-            &self.outside_upload_client
+            &self.outside
         }
     }
 
@@ -171,25 +179,30 @@ impl OciRemoteCache {
         let clients = |destination: &Url| -> Result<_> {
             let builder =
                 || client_builder(destination, config.connect_timeout, config.read_timeout);
-            Ok((
-                builder().read_timeout(config.read_timeout).build()?,
-                builder().build()?,
-            ))
+            Ok(ClientPair {
+                ordinary: builder().read_timeout(config.read_timeout).build()?,
+                upload: builder().build()?,
+            })
         };
-        let (client, upload_client) = clients(&registry)?;
         // A loopback registry can still name a token service or blob storage
-        // elsewhere, which may only be reachable through a proxy.
-        let (outside_client, outside_upload_client) = if is_loopback_http(&registry) {
-            clients(&"https://outside.invalid".parse()?)?
+        // elsewhere, which may only be reachable through a proxy, and one that
+        // uses HTTPS can name a token service on plain HTTP beside it.
+        let outside = clients(&"https://outside.invalid".parse()?)?;
+        let loopback = if registry.host_str().is_some_and(is_loopback_host) {
+            clients(&"http://localhost".parse()?)?
         } else {
-            (client.clone(), upload_client.clone())
+            outside.clone()
+        };
+        let client = if is_loopback_http(&registry) {
+            loopback.ordinary.clone()
+        } else {
+            outside.ordinary.clone()
         };
         Ok(Self {
             reachability: Reachability::new(client.clone(), registry.clone()),
             client,
-            upload_client,
-            outside_client,
-            outside_upload_client,
+            loopback,
+            outside,
             upload_idle_timeout: config.read_timeout,
             registry,
             repository: config.repository,

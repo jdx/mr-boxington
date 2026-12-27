@@ -64,6 +64,16 @@ impl LookupDeadline {
         }
         Ok(())
     }
+
+    /// The longest this lookup can still wait before its deadline.
+    pub(crate) fn remaining(&self) -> Duration {
+        let first = *self
+            .first_throttled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.limit
+            .saturating_sub(first.map(|first| first.elapsed()).unwrap_or_default())
+    }
 }
 
 /// Wall clock a session may lose to failed requests of one kind before it
@@ -392,6 +402,52 @@ mod tests {
         assert!(crate::is_remote_throttled(&result.unwrap_err()));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(started_at.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn a_lookup_gives_up_at_once_when_asked_to_wait_past_its_deadline() {
+        let url: url::Url = "https://registry.test/v2/".parse().unwrap();
+        for throttled in [true, false] {
+            let calls = std::sync::atomic::AtomicU32::new(0);
+            let started_at = Instant::now();
+            let result: Result<()> = LOOKUP_DEADLINE
+                .scope(LookupDeadline::new(Duration::from_secs(60)), async {
+                    crate::retry_async_throttled("GET", &url, 3, || async {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Err(eyre::Report::new(TransientRequest::Registry {
+                            throttled,
+                            retry_after: Some(Duration::from_secs(3600)),
+                        }))
+                    })
+                    .await
+                })
+                .await;
+
+            assert!(result.is_err());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert!(started_at.elapsed() < Duration::from_secs(10));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lookup_waits_when_its_deadline_allows_the_requested_wait() {
+        let url: url::Url = "https://registry.test/v2/".parse().unwrap();
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let result = LOOKUP_DEADLINE
+            .scope(LookupDeadline::new(Duration::from_secs(60)), async {
+                crate::retry_async_throttled("GET", &url, 0, || async {
+                    if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                        Err(throttled(Some(Duration::from_secs(1))))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await
+            })
+            .await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
