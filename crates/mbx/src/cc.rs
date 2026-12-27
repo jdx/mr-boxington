@@ -144,6 +144,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     if let Some((prediction, discovered, searched)) = usable {
         let mut candidate = context.clone();
         discovered.clone().apply_to(&mut candidate)?;
+        carry_wide_text_mark(&prediction, &mut candidate);
         let action = crate::phase_timing::measure("key", || {
             invocation.action_bound_to(candidate, prediction.path_binding())
         })?;
@@ -482,8 +483,14 @@ fn publish(
     // working directory, and the cache agent that stores the object does not
     // share it. OpenSSL's makefiles compile every object that way.
     let object = invocation.output_in(&context.working_dir);
-    let mut prediction = invocation.prediction(context, duration_ns)?;
     let retained = portable.retained(&object, &context.path_mappings);
+    if retained != Retained::Unknown && embedded_text::may_hold_wide_path(&std::fs::read(&object)?)
+    {
+        context
+            .environment
+            .insert(WIDE_TEXT_KEY.into(), Some("1".into()));
+    }
+    let mut prediction = invocation.prediction(context, duration_ns)?;
     prediction.path_specific = !retained.is_clean();
     prediction.bound_roots = retained.bound_roots();
     if retained.names_the_checkout()
@@ -605,6 +612,7 @@ fn restore_flight_prediction(
     )?;
     let mut candidate = context.clone();
     discovered.clone().apply_to(&mut candidate)?;
+    carry_wide_text_mark(&prediction, &mut candidate);
     let action = crate::phase_timing::measure("key", || {
         invocation.action_bound_to(candidate, prediction.path_binding())
     })?;
@@ -1057,6 +1065,28 @@ impl Retained {
     }
 }
 
+/// The key entry of an object that holds what looks like a wide path, and was
+/// searched before it was stored. An earlier release never stores a result
+/// under such a key, so the object needs no second search, which could only
+/// turn it away. No variable has `=` in its name.
+const WIDE_TEXT_KEY: &str = "mbx=wide-text";
+
+fn holds_marked_wide_text(prediction: &CcInputPrediction) -> bool {
+    prediction
+        .environment
+        .iter()
+        .any(|name| name == WIDE_TEXT_KEY)
+}
+
+/// Look for the result a prediction describes under the key it was stored by.
+fn carry_wide_text_mark(prediction: &CcInputPrediction, context: &mut CcActionContext) {
+    if holds_marked_wide_text(prediction) {
+        context
+            .environment
+            .insert(WIDE_TEXT_KEY.into(), Some("1".into()));
+    }
+}
+
 /// Whether a stored object still has to be searched for the paths that earlier
 /// releases passed over.
 ///
@@ -1076,8 +1106,12 @@ impl PathSearch {
         action: &CacheDigest,
         searched: Option<&CacheDigest>,
     ) -> Self {
-        // A result tied to every root is only ever used where it was built.
-        if searched == Some(action) || prediction.path_binding() == CcPathBindingScope::EveryRoot {
+        // A result tied to every root is only ever used where it was built,
+        // and only a release that searched it marks one as holding wide text.
+        if searched == Some(action)
+            || prediction.path_binding() == CcPathBindingScope::EveryRoot
+            || holds_marked_wide_text(prediction)
+        {
             Self::Done
         } else {
             Self::Needed

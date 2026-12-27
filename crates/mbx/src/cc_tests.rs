@@ -1167,6 +1167,12 @@ fn a_result_other_than_the_recorded_one_is_searched() {
     assert_eq!(search(&prediction, None), PathSearch::Needed);
     prediction.path_specific = true;
     assert_eq!(search(&prediction, None), PathSearch::Done);
+
+    // One this release marked was searched, whatever it is tied to.
+    prediction.bound_roots = Some(vec!["workspace".into()]);
+    assert_eq!(search(&prediction, None), PathSearch::Needed);
+    prediction.environment = vec![WIDE_TEXT_KEY.into()];
+    assert_eq!(search(&prediction, None), PathSearch::Done);
 }
 
 #[test]
