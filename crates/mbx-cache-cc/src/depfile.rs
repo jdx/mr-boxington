@@ -9,6 +9,7 @@ use mbx_cache_core::{
     FileSnapshot, RecordedFileDigest, digest_file, digest_file_validated,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -18,6 +19,16 @@ pub const INCLUDE_MANIFEST_PREFIX: &str = "@include-manifest:";
 /// Directives whose operands are consumed by the assembler, after the
 /// compiler has finished producing its dependency list.
 const ASSEMBLER_INPUT_DIRECTIVES: &[&[u8]] = &[b".include", b".incbin", b".sinclude"];
+
+const SCAN_CHUNK_BYTES: usize = 64 * 1024;
+
+/// How much text after a directive is certain to be in view when it is judged.
+/// An operand further away than this counts as one that reads a file.
+const SCAN_LOOKAHEAD_BYTES: usize = 256;
+
+/// Whether a mention of a directive starts in the first `starts` bytes of a
+/// text. What follows those bytes is there to judge the mention by.
+pub(crate) type DirectiveSearch = fn(text: &[u8], starts: usize) -> bool;
 
 /// A parsed GNU-style dependency list.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1195,22 +1206,63 @@ fn include_names_with(
     Ok(names)
 }
 
+/// Search a file for a directive that reads another file, and digest the bytes
+/// searched. `None` means one was found.
+///
+/// The file is read in pieces, because a source that carries data as an array
+/// can be large and this memory is not part of what a compile was admitted for.
+pub(crate) fn digest_without_directive(
+    path: &Path,
+    search: DirectiveSearch,
+) -> std::io::Result<Option<CacheDigest>> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut size = 0_u64;
+    let mut window = Vec::with_capacity(SCAN_CHUNK_BYTES + SCAN_LOOKAHEAD_BYTES);
+    loop {
+        let kept = window.len();
+        let read = file
+            .by_ref()
+            .take(SCAN_CHUNK_BYTES as u64)
+            .read_to_end(&mut window)?;
+        hasher.update(&window[kept..]);
+        size += read as u64;
+        let starts = if read == 0 {
+            window.len()
+        } else {
+            window.len().saturating_sub(SCAN_LOOKAHEAD_BYTES)
+        };
+        if search(&window, starts) {
+            return Ok(None);
+        }
+        if read == 0 {
+            return Ok(Some(CacheDigest {
+                algorithm: "blake3".into(),
+                hash: hasher.finalize().to_hex().to_string(),
+                size,
+            }));
+        }
+        window.drain(..starts);
+    }
+}
+
 /// Whether preprocessed assembly can make the assembler read another file.
 ///
 /// Searching for the directive text, including in comments and inactive
 /// conditional branches, deliberately accepts false positives. Missing a real
 /// directive would publish an object whose complete inputs are absent from the
 /// key; bypassing an otherwise cacheable object is the safe outcome instead.
-pub(crate) fn mentions_assembler_input(text: &[u8]) -> bool {
+pub(crate) fn mentions_assembler_input(text: &[u8], starts: usize) -> bool {
     // Every directive begins with a dot and an ASCII letter. Search for that
     // letter in either case, then check the dot and complete token. Searching
     // for the letter also skips runs of dots in assembly labels.
     ASSEMBLER_INPUT_DIRECTIVES.iter().any(|directive| {
         memchr::memchr2_iter(directive[1], directive[1].to_ascii_uppercase(), text).any(|offset| {
             offset.checked_sub(1).is_some_and(|start| {
-                text[start..]
-                    .get(..directive.len())
-                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(directive))
+                start < starts
+                    && text[start..]
+                        .get(..directive.len())
+                        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(directive))
             })
         })
     })
@@ -1223,8 +1275,8 @@ pub(crate) fn mentions_assembler_input(text: &[u8]) -> bool {
 /// spell a member of that name, so a mention is passed over when what follows
 /// rules out the directive: a longer name, or a character that cannot begin
 /// its operand. The operand is a string, which may come from a macro.
-pub(crate) fn names_assembler_input(text: &[u8]) -> bool {
-    memchr::memchr_iter(b'.', text).any(|start| {
+pub(crate) fn names_assembler_input(text: &[u8], starts: usize) -> bool {
+    memchr::memchr_iter(b'.', &text[..starts]).any(|start| {
         let text = &text[start..];
         ASSEMBLER_INPUT_DIRECTIVES.iter().any(|directive| {
             text.get(..directive.len())

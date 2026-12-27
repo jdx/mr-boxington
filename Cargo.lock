@@ -1487,6 +1487,7 @@ dependencies = [
 name = "mbx-cache-cc"
 version = "0.26.1"
 dependencies = [
+ "blake3",
  "mbx-cache-core",
  "memchr",
  "serde",

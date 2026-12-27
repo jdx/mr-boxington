@@ -7,8 +7,32 @@ use std::collections::BTreeSet;
 fn assembler_directives_are_found_in_either_case() {
     for directive in ASSEMBLER_INPUT_DIRECTIVES {
         for directive in [directive.to_vec(), directive.to_ascii_uppercase()] {
-            assert!(mentions_assembler_input(&directive));
-            assert!(mentions_assembler_input(&[b"xx", &*directive].concat()));
+            assert!(mentions_assembler_input(&directive, directive.len()));
+        }
+    }
+}
+
+/// A mention cut by the end of a piece, or parted there from the text that
+/// tells a directive from a member, is judged as if the file were read whole.
+#[test]
+fn directives_are_judged_across_every_piece_boundary() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("input");
+    let member = "o.include (x);";
+    let directive = r#".incbin "x""#;
+    for shift in 0..SCAN_LOOKAHEAD_BYTES + 20 {
+        for (text, search, reads) in [
+            (member, names_assembler_input as DirectiveSearch, false),
+            (directive, names_assembler_input, true),
+            (directive, mentions_assembler_input, true),
+        ] {
+            let mut bytes = vec![b'x'; SCAN_CHUNK_BYTES + 4 - shift];
+            bytes.extend_from_slice(text.as_bytes());
+            bytes.resize(bytes.len() + 300, b'x');
+            std::fs::write(&path, &bytes).unwrap();
+            let digest = digest_without_directive(&path, search).unwrap();
+            let expected = (!reads).then(|| CacheDigest::blake3(&bytes));
+            assert_eq!(digest, expected, "{text} at {shift}");
         }
     }
 }
@@ -22,14 +46,14 @@ fn assembler_scan_preserves_conservative_matches_and_near_misses() {
         b".Lloop: nop",
         &[0xff, 0, b'.'],
     ] {
-        assert!(!mentions_assembler_input(bytes));
+        assert!(!mentions_assembler_input(bytes, bytes.len()));
     }
     for bytes in [
         b"/* .iNcLuDe */".as_slice(),
         b"prefix.INCBINsuffix",
         b"...sINCLUDE",
     ] {
-        assert!(mentions_assembler_input(bytes));
+        assert!(mentions_assembler_input(bytes, bytes.len()));
     }
     // Keep the candidate-byte optimization tied to the directive list.
     assert!(ASSEMBLER_INPUT_DIRECTIVES.iter().all(
@@ -48,7 +72,7 @@ fn inline_assembly_directives_are_told_from_members_of_the_same_name() {
         "#define DIRECTIVE .incbin",
         "#define DIRECTIVE .include\n(void)0;",
     ] {
-        assert!(names_assembler_input(text.as_bytes()), "{text}");
+        assert!(names_assembler_input(text.as_bytes(), text.len()), "{text}");
     }
     for text in [
         "box.include(point);",
@@ -61,7 +85,10 @@ fn inline_assembly_directives_are_told_from_members_of_the_same_name() {
         "/// paths to search for `.include` directives",
         "#include <stdio.h>",
     ] {
-        assert!(!names_assembler_input(text.as_bytes()), "{text}");
+        assert!(
+            !names_assembler_input(text.as_bytes(), text.len()),
+            "{text}"
+        );
     }
 }
 

@@ -1228,7 +1228,7 @@ impl CcInvocation {
         &self,
         discovered: &CcDiscoveredInputs,
     ) -> Result<(), CcBypassReason> {
-        let reads_a_file = if self.preprocessed_assembly {
+        let search: depfile::DirectiveSearch = if self.preprocessed_assembly {
             depfile::mentions_assembler_input
         } else if self.inline_assembly {
             depfile::names_assembler_input
@@ -1236,15 +1236,17 @@ impl CcInvocation {
             return Ok(());
         };
         for input in discovered.files() {
-            let contents =
-                std::fs::read(&input.path).map_err(|error| CcBypassReason::InputRead {
-                    path: input.path.clone(),
-                    message: error.to_string(),
+            let searched =
+                depfile::digest_without_directive(&input.path, search).map_err(|error| {
+                    CcBypassReason::InputRead {
+                        path: input.path.clone(),
+                        message: error.to_string(),
+                    }
                 })?;
-            if reads_a_file(&contents) {
+            let Some(digest) = searched else {
                 return Err(CcBypassReason::AssemblerInputDirective(input.path.clone()));
-            }
-            if CacheDigest::blake3(&contents) != input.digest {
+            };
+            if digest != input.digest {
                 return Err(CcBypassReason::InputChanged(input.path.clone()));
             }
         }
@@ -2626,7 +2628,7 @@ impl<'a> Parser<'a> {
                 // A definition is not a file, so the scan of the inputs would
                 // not see a directive in it.
                 if self.assembler_input_definition.is_none()
-                    && depfile::names_assembler_input(definition.as_bytes())
+                    && depfile::names_assembler_input(definition.as_bytes(), definition.len())
                 {
                     self.assembler_input_definition = Some(described_definition(&definition));
                 }
