@@ -851,7 +851,10 @@ SOURCE
   mkfifo pipe.h
   printf '#include "pipe.h"\nint b;\n' >pipe.c
   echo 'int a;' >pipe.h 3>&- &
+  local writer=$!
   run timeout 60 "$MBX_BIN" exec cc -c pipe.c -o pipe.o
+  # If nothing opened the pipe, the writer still waits, and Bats for it.
+  kill "$writer" 2>/dev/null || true
   assert_success
   assert [ -f pipe.o ]
 }
