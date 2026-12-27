@@ -337,33 +337,47 @@ EOF
   if ! command -v clang >/dev/null 2>&1; then
     skip "clang is not available"
   fi
-  local project="$BATS_TEST_TMPDIR/added" bin="$BATS_TEST_TMPDIR/bin"
+  local project="$BATS_TEST_TMPDIR/added" bin="$BATS_TEST_TMPDIR/bin" selected
   export USER_CONFIG="$BATS_TEST_TMPDIR/user" SYSTEM_CONFIG="$BATS_TEST_TMPDIR/system"
+  TARGET="--target=$(clang -dumpmachine)"
+  export TARGET
   mkdir -p "$project" "$bin" "$USER_CONFIG" "$SYSTEM_CONFIG"
-  printf '#!/bin/sh\nexec "%s" "--config-user-dir=%s" "--config-system-dir=%s" --config profile.cfg "$@"\n' \
-    "$(command -v clang)" "$USER_CONFIG" "$SYSTEM_CONFIG" >"$bin/clang"
-  chmod +x "$bin/clang"
   printf -- '-Wl,-z,relro\n-DVALUE=1\n' >"$SYSTEM_CONFIG/profile.cfg"
-  if [[ "$("$bin/clang" -### -v 2>&1)" != *"Configuration file: $SYSTEM_CONFIG/profile.cfg"* ]]; then
-    skip "this clang does not read a configuration file from --config-system-dir"
-  fi
   export PATH="$bin:$PATH"
+  local real
+  real="$(PATH="${PATH#"$bin:"}" command -v clang)"
   cd "$project"
   echo 'int value(void) { return VALUE; }' >value.c
 
-  # Clang prefers the user's file. One session remembers what Clang reported.
-  # shellcheck disable=SC2016 # expanded by the inner shell
-  run "$MBX_BIN" exec sh -ec '
-    clang -c value.c -o value.o
-    cp value.o one.o
-    printf -- "-Wl,-z,relro\n-DVALUE=2\n" >"$USER_CONFIG/profile.cfg"
-    clang -c value.c -o value.o'
-  assert_success
-  "$bin/clang" -c value.c -o expected.o
-  run cmp value.o expected.o
-  assert_success
-  run cmp one.o value.o
-  assert_failure
+  # A wrapper chooses the directories for every call, or only for a target.
+  for selected in '*' '*--target=*'; do
+    rm -f "$USER_CONFIG/profile.cfg"
+    cat >"$bin/clang" <<EOF
+#!/bin/sh
+case "\$*" in
+$selected) exec "$real" "--config-user-dir=$USER_CONFIG" "--config-system-dir=$SYSTEM_CONFIG" --config profile.cfg "\$@" ;;
+esac
+exec "$real" "\$@"
+EOF
+    chmod +x "$bin/clang"
+    if [[ "$("$bin/clang" "$TARGET" -### -v 2>&1)" != *"Configuration file: $SYSTEM_CONFIG/profile.cfg"* ]]; then
+      skip "this clang does not read a configuration file from --config-system-dir"
+    fi
+
+    # Clang prefers the user's file. One session remembers what Clang reported.
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    run "$MBX_BIN" exec sh -ec '
+      clang "$TARGET" -c value.c -o value.o
+      cp value.o one.o
+      printf -- "-Wl,-z,relro\n-DVALUE=2\n" >"$USER_CONFIG/profile.cfg"
+      clang "$TARGET" -c value.c -o value.o'
+    assert_success
+    "$bin/clang" "$TARGET" -c value.c -o expected.o
+    run cmp value.o expected.o
+    assert_success
+    run cmp one.o value.o
+    assert_failure
+  done
 }
 
 @test "a failing command's exit code passes through" {
