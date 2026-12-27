@@ -732,7 +732,7 @@ fn a_crate_with_a_field_named_include_keeps_its_state() {
             ),
         );
         let log = reports.path().join(format!("{edit}.tsv"));
-        build_with(
+        let (stats, _) = build_with(
             project.path(),
             store.path(),
             &reports.path().join(format!("{edit}.json")),
@@ -743,10 +743,11 @@ fn a_crate_with_a_field_named_include_keeps_its_state() {
         );
         let log = std::fs::read_to_string(log).unwrap_or_default();
         assert!(!log.contains("assembled-file"), "{log}");
-        let state = find_files(&store.path().join("incremental"), |path| {
-            file_name_is(path, |name| name == "dep-graph.bin")
-        });
-        assert_eq!(state.len(), 1);
+        assert_eq!(
+            count(&stats, "private_state_existing_compilations"),
+            edit,
+            "the edit starts from the first build's state: {stats}"
+        );
     }
 }
 

@@ -104,11 +104,24 @@ fn is_include_directive(before: &[u8], after: &[u8]) -> bool {
                 || !last.is_ascii()
                 || matches!(last, b')' | b']' | b'}' | b'?') =>
         {
-            let after = after.trim_ascii_start();
-            matches!(after.first(), None | Some(b'"' | b'\\' | b'$')) || after.starts_with(b"/*")
+            matches!(
+                skip_block_comments(after).first(),
+                None | Some(b'"' | b'\\' | b'$')
+            )
         }
         _ => true,
     }
+}
+
+/// What follows the whitespace and block comments `text` begins with. Nothing
+/// does when the last of them is not closed.
+fn skip_block_comments(text: &[u8]) -> &[u8] {
+    let mut text = text.trim_ascii_start();
+    while let Some(comment) = text.strip_prefix(b"/*") {
+        text = memchr::memmem::find(comment, b"*/")
+            .map_or(&[][..], |end| comment[end + 2..].trim_ascii_start());
+    }
+    text
 }
 
 /// Whether `text` ends with an escape that stands for one character, other than
@@ -526,6 +539,8 @@ mod tests {
             "start:.include \"macros.inc\"",
             "/* macros */.include \"macros.inc\"",
             ".text\n.include /* macros */ \"macros.inc\"",
+            ".text\n.include/**/ /* macros */\"macros.inc\"",
+            ".text\n.include /* macros",
             ".macro load file\n.include \\file\n.endm",
             r#"asm!("nop\n.include \"macros.inc\"")"#,
             r#"asm!("nop\t.include\t\"macros.inc\"")"#,
@@ -558,6 +573,8 @@ mod tests {
             "find(name)?.include;",
             "all[0].include,",
             "load().include }",
+            "load().include /* flag */ && x",
+            "all[0].include/* a */ /* b */;",
             "self.form\n    .include\n    .any()",
             "match self.form\n    .include\n{",
             "\"tsconfig.include\"",
