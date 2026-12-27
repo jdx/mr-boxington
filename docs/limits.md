@@ -122,23 +122,23 @@ tag name, a dirty-tree flag, an abbreviation shorter than seven characters, or
 the time of the build. Declare the git files such a script reads with
 `cargo:rerun-if-changed`, or turn off build-script caching for the workspace.
 
-Cached directives remap `OUT_DIR`, `CARGO_HOME`, the package, workspace, and
-target roots, and the root of the checkout around the workspace or package
-to the restoring environment. Output trees that contain none
+Cached directives remap `OUT_DIR`, `CARGO_HOME`, and the package, workspace,
+and target roots to the restoring environment. Output trees that contain none
 of those paths can therefore cross target directories. An output file that
 embeds one of them puts that path into the action key, so the result is reused
 only where the path is the same: one that embeds the output directory, the
-target directory, the workspace root, a workspace package's root, or, when the
-workspace is in a subfolder of its repository, any other path in that
-checkout stays with its checkout, while one that embeds only `CARGO_HOME` or a registry package's source directory is
+target directory, the workspace root, or a workspace package's root stays with
+its checkout, while one that embeds only `CARGO_HOME` or a registry package's source directory is
 shared by every checkout using that Cargo home. This includes the spelling a
 script gets from `canonicalize`, which resolves the managed target symlink. A
 symlink that may escape `OUT_DIR` makes the execution uncacheable.
 
-mbx finds the checkout by its version-control directory, such as `.git` or
-`.jj`. In copies of a repository without one, a
-script that embeds the path of a file outside the workspace can be given another
-copy's path.
+When the workspace is in a subfolder of its repository, a script can also name
+files elsewhere in the repository. A result that holds such a path, in an output
+file or in what the script printed, stays with its checkout. mbx finds the
+checkout by its version-control directory, such as `.git` or `.jj`. In copies
+of a repository without one, a script that embeds the path of a file outside the
+workspace can be given another copy's path.
 
 The launcher mbx leaves in a target directory is transparent when the build
 later runs under plain Cargo, outside a build session.

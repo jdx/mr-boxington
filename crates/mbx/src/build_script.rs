@@ -1269,6 +1269,15 @@ fn parse_prediction(
     {
         prediction.head = prediction.head || embeds_commit(stderr, commit);
     }
+    if let Some(prediction) = &mut prediction {
+        let roots = embedded_root_needles(|name| std::env::var_os(name));
+        for name in printed_checkouts(stdout, stderr, &roots, &mappings) {
+            if !prediction.embedded_roots.iter().any(|root| root == name) {
+                prediction.embedded_roots.push(name.into());
+            }
+        }
+        prediction.portable_out_dir = prediction.embedded_roots.is_empty();
+    }
     Ok(prediction)
 }
 
@@ -2322,9 +2331,10 @@ const EMBEDDABLE_ROOTS: [&str; 5] = [
     "CARGO_HOME",
 ];
 
-/// The checkouts a build script may read outside its workspace, each named
-/// alike in predictions and in placeholders. No variable holds them; see
-/// [`checkout_roots`].
+/// The checkouts a build script may read outside its workspace, as predictions
+/// name them. No variable holds them; see [`checkout_roots`]. Unlike the other
+/// roots they have no placeholder, so a result that names one, in a file or in
+/// what it printed, is keyed on the checkout's path.
 const CHECKOUT_ROOTS: [&str; 2] = ["workspace_checkout", "package_checkout"];
 
 /// The checkouts around the workspace and the package, where they reach
@@ -2367,10 +2377,15 @@ fn enclosing_checkout(start: &Path) -> Option<PathBuf> {
             }
             found = Some(directory.to_path_buf());
             // A `.git` file is a linked worktree's, whose git directory names
-            // the one it shares, or a submodule's, which has a parent project.
+            // the one it shares, a submodule's, which its parent project keeps
+            // under `modules`, or that of `git init --separate-git-dir`.
             let submodule = directory.join(".git").is_file()
-                && find_git_dir(directory)
-                    .is_ok_and(|git| git.is_some_and(|git| !git.join("commondir").exists()));
+                && find_git_dir(directory).is_ok_and(|git| {
+                    git.is_some_and(|git| {
+                        !git.join("commondir").exists()
+                            && git.components().any(|part| part.as_os_str() == "modules")
+                    })
+                });
             if !submodule {
                 break;
             }
@@ -2384,14 +2399,6 @@ fn enclosing_checkout(start: &Path) -> Option<PathBuf> {
         let plain = resolved.to_str().and_then(without_verbatim_prefix);
         search(&plain.map_or(resolved, PathBuf::from))
     })
-}
-
-/// Whether restored text still holds a checkout's placeholder: it names a file
-/// in a checkout that this location does not have.
-fn names_absent_checkout(text: &[u8]) -> bool {
-    CHECKOUT_ROOTS
-        .iter()
-        .any(|name| memchr::memmem::find(text, format!("${{{name}").as_bytes()).is_some())
 }
 
 /// A Windows verbatim path as most programs write it: `\\?\C:\work` as
@@ -2444,6 +2451,27 @@ fn embedded_root_needles(
         roots.push((name, needles));
     }
     roots
+}
+
+/// The checkouts whose paths a script printed, other than those below a root
+/// that has a placeholder.
+fn printed_checkouts(
+    stdout: &[u8],
+    stderr: &[u8],
+    roots: &[(&'static str, BTreeSet<String>)],
+    mappings: &[PathMapping],
+) -> Vec<&'static str> {
+    roots
+        .iter()
+        .filter(|(name, _)| CHECKOUT_ROOTS.contains(name))
+        .filter(|(_, needles)| {
+            let paths = needles.iter().cloned().collect::<Vec<_>>();
+            [stdout, stderr]
+                .into_iter()
+                .any(|stream| names_unmapped_path(stream, mappings, &paths))
+        })
+        .map(|(name, _)| *name)
+        .collect()
 }
 
 /// The roots whose paths appear in the output tree, in a file or a symlink
@@ -2830,9 +2858,7 @@ fn names_short_child(text: &[u8]) -> bool {
     [
         "${build_script_out_dir",
         "${build_script_manifest_dir",
-        // Also `${workspace_checkout`.
         "${workspace",
-        "${package_checkout",
         "${target",
     ]
     .iter()
@@ -3074,9 +3100,6 @@ fn restore(
         return Ok(None);
     }
     let stderr = denormalize_output_text(&stderr, &mappings);
-    if names_absent_checkout(&stdout) || names_absent_checkout(&stderr) {
-        return Ok(None);
-    }
     let parent = out_dir
         .parent()
         .ok_or_else(|| eyre::eyre!("OUT_DIR has no parent"))?;
@@ -3144,11 +3167,6 @@ fn build_script_mappings_with_env(
             mappings.push(PathMapping::new(root, placeholder));
         }
     }
-    mappings.extend(
-        checkout_roots(&environment)
-            .into_iter()
-            .map(|(name, root)| PathMapping::new(root, name)),
-    );
     let cargo_home = environment("CARGO_HOME").or_else(|| {
         ["HOME", "USERPROFILE"]
             .into_iter()
@@ -4329,7 +4347,20 @@ mod tests {
 
         assert_eq!(enclosing_checkout(&submodule.join("ws")), Some(repository));
         // A linked worktree is a checkout of its own, wherever it is kept.
-        assert_eq!(enclosing_checkout(&worktree.join("ws")), Some(worktree));
+        assert_eq!(
+            enclosing_checkout(&worktree.join("ws")),
+            Some(worktree.clone())
+        );
+
+        // So is a repository whose git directory is kept elsewhere.
+        let separate = worktree.join("separate");
+        std::fs::create_dir_all(directory.path().join("git-dir")).unwrap();
+        std::fs::create_dir_all(separate.join("ws")).unwrap();
+        std::fs::write(separate.join(".git"), "gitdir: ../../../git-dir\n").unwrap();
+        assert_eq!(
+            enclosing_checkout(&separate.join("ws")),
+            Some(separate.clone())
+        );
 
         // A jj workspace has no `.git`.
         let jj = directory.path().join("jj");
@@ -4339,14 +4370,26 @@ mod tests {
     }
 
     #[test]
-    fn a_checkouts_placeholder_left_in_restored_text_is_noticed() {
-        let mapping = [PathMapping::new("/first", "workspace_checkout")];
-        let stored = normalize_output_text(b"cargo::rustc-env=DATA=/first/shared", &mapping);
-        assert!(names_absent_checkout(&stored));
-        let here = [PathMapping::new("/second", "workspace_checkout")];
-        let restored = denormalize_output_text(&stored, &here);
-        assert_eq!(restored, b"cargo::rustc-env=DATA=/second/shared");
-        assert!(!names_absent_checkout(&restored));
+    fn a_printed_path_names_a_checkout_only_outside_the_mapped_roots() {
+        let roots = [
+            ("workspace_checkout", BTreeSet::from(["/repo".to_string()])),
+            (
+                session::WORKSPACE_ROOT_ENV,
+                BTreeSet::from(["/repo/ws".to_string()]),
+            ),
+        ];
+        let mappings = [PathMapping::new("/repo/ws", "workspace")];
+        let named = |text: &str| printed_checkouts(text.as_bytes(), b"", &roots, &mappings);
+        assert_eq!(
+            named("cargo::rustc-env=DATA=/repo/shared"),
+            ["workspace_checkout"]
+        );
+        assert_eq!(
+            named("cargo::rustc-env=DATA=/repo/ws-shared"),
+            ["workspace_checkout"]
+        );
+        assert!(named("cargo::rustc-env=DATA=/repo/ws/shared").is_empty());
+        assert!(named("cargo::rustc-env=DATA=/repo-two/shared").is_empty());
     }
 
     #[test]

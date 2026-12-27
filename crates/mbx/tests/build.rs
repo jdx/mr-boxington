@@ -4778,12 +4778,12 @@ fn build_script_execution_and_out_dir_restore_across_checkouts() {
 }
 
 /// A workspace in a subfolder of its repository can have a build script that
-/// names a file elsewhere in the repository. Written to `OUT_DIR`, that path
-/// belongs to the checkout that ran the script; printed, it is rewritten for
-/// the checkout that restores it.
+/// names a file elsewhere in the repository. That path belongs to the checkout
+/// that ran the script, whether it is written to `OUT_DIR` or printed. A script
+/// that only watches such a file by a relative path is still shared.
 #[test]
 fn a_build_script_naming_a_file_outside_the_workspace_keeps_each_checkouts_file() {
-    for embeds in [true, false] {
+    for names in ["file", "directive", "nothing"] {
         let store = tempfile::tempdir().unwrap();
         let reports = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
@@ -4804,11 +4804,13 @@ fn a_build_script_naming_a_file_outside_the_workspace_keeps_each_checkouts_file(
             "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
         )
         .unwrap();
-        let report = if embeds {
-            r#"let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let report = match names {
+            "file" => {
+                r#"let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("data.rs"), format!("include_str!({data:?})")).unwrap();"#
-        } else {
-            r#"println!("cargo::rustc-env=DATA={}", data.display());"#
+            }
+            "directive" => r#"println!("cargo::rustc-env=DATA={}", data.display());"#,
+            _ => r#"println!("cargo::rustc-env=DATA={}", data.is_file());"#,
         };
         std::fs::write(
             package.join("build.rs"),
@@ -4816,17 +4818,17 @@ fn a_build_script_naming_a_file_outside_the_workspace_keeps_each_checkouts_file(
                 r#"fn main() {{
     std::fs::write("ran", "").unwrap();
     let data = std::fs::canonicalize("../../shared/data.txt").unwrap();
-    println!("cargo::rerun-if-changed={{}}", data.display());
+    println!("cargo::rerun-if-changed=../../shared/data.txt");
     {report}
 }}
 "#
             ),
         )
         .unwrap();
-        let data = if embeds {
-            r#"include!(concat!(env!("OUT_DIR"), "/data.rs"))"#
-        } else {
-            r#"include_str!(env!("DATA"))"#
+        let data = match names {
+            "file" => r#"include!(concat!(env!("OUT_DIR"), "/data.rs"))"#,
+            "directive" => r#"include_str!(env!("DATA"))"#,
+            _ => r#"concat!("one", env!("DATA"))"#,
         };
         std::fs::write(
             package.join("src/main.rs"),
@@ -4860,8 +4862,8 @@ fn a_build_script_naming_a_file_outside_the_workspace_keeps_each_checkouts_file(
         run(&second, "second.json");
         assert_eq!(
             second.join("ws/demo/ran").exists(),
-            embeds,
-            "only a result that holds the path in a file belongs to one checkout"
+            names != "nothing",
+            "only a result that names the path belongs to one checkout: {names}"
         );
 
         std::fs::write(first.join("shared/data.txt"), "two").unwrap();
@@ -4869,7 +4871,8 @@ fn a_build_script_naming_a_file_outside_the_workspace_keeps_each_checkouts_file(
         let source = std::fs::read_to_string(&main).unwrap();
         std::fs::write(&main, format!("{source}// edited\n")).unwrap();
         let (printed, stderr) = run(&second, "edited.json");
-        assert_eq!(printed, "one", "embeds: {embeds}\n{stderr}");
+        let expected = if names == "nothing" { "onetrue" } else { "one" };
+        assert_eq!(printed, expected, "{names}\n{stderr}");
     }
 }
 
