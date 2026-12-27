@@ -812,3 +812,49 @@ SOURCE
   echo '#define VALUE 9' >vendor/early/value.h
   build 9
 }
+
+@test "a file embedded by inline assembly is followed when only it changes" {
+  if [ "$(uname)" = Darwin ]; then
+    skip "the fixture names an ELF section"
+  fi
+  local project="$BATS_TEST_TMPDIR/incbin"
+  mkdir -p "$project"
+  cd "$project"
+  echo 'version = 4' >Cargo.lock
+  cat >embed.h <<'SOURCE'
+__asm__(".section .rodata\n.globl blob_data\nblob_data:\n"
+        ".incbin \"blob.txt\"\n.byte 0\n.text\n");
+SOURCE
+  cat >embed.c <<'SOURCE'
+#include "embed.h"
+int unrelated(void) { return 1; }
+SOURCE
+  local content
+  for content in OLD OLD NEW; do
+    printf '%s' "$content" >blob.txt
+    rm -f embed.o
+    run env MBX_STATS_REPORT="$BATS_TEST_TMPDIR/embed.json" "$MBX_BIN" exec cc -c embed.c -o embed.o
+    assert_success
+    run grep -E '"hits"[[:space:]]*:[[:space:]]*0' "$BATS_TEST_TMPDIR/embed.json"
+    assert_success
+    run grep -c "$content" embed.o
+    assert_success
+  done
+}
+
+@test "a header read from a pipe is not opened again after the compile" {
+  command -v timeout >/dev/null || skip "needs timeout to notice a hang"
+  local project="$BATS_TEST_TMPDIR/pipe"
+  mkdir -p "$project"
+  cd "$project"
+  echo 'version = 4' >Cargo.lock
+  mkfifo pipe.h
+  printf '#include "pipe.h"\nint b;\n' >pipe.c
+  echo 'int a;' >pipe.h 3>&- &
+  local writer=$!
+  run timeout 60 "$MBX_BIN" exec cc -c pipe.c -o pipe.o
+  # If nothing opened the pipe, the writer still waits, and Bats for it.
+  kill "$writer" 2>/dev/null || true
+  assert_success
+  assert [ -f pipe.o ]
+}

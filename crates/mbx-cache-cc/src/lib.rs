@@ -482,9 +482,9 @@ pub enum CcBypassReason {
     /// of its inputs.
     #[error("input expands a timestamp macro: {0}")]
     EmbeddedTimestampMacro(PathBuf),
-    /// Preprocessed assembly names an input that compiler dependency output
-    /// does not report.
-    #[error("preprocessed assembly uses an assembler input directive in {0}")]
+    /// Assembly, in its own source or inline in C or C++, names an input that
+    /// compiler dependency output does not report.
+    #[error("an assembler directive reads a file the compiler does not report, in {0}")]
     AssemblerInputDirective(PathBuf),
     /// The injected depfile could not be parsed exactly.
     #[error("could not model the compiler depfile: {0}")]
@@ -932,6 +932,11 @@ pub struct CcInputPrediction {
     /// when `search_order_dependent` is `false`. A name that exists in two
     /// directories matters only if one of these asks for it.
     pub search_order_operands: Option<Vec<String>>,
+    /// Digest of the file contents last found to hold no assembler directive
+    /// that reads a file. `None` is a record from a release that did not look
+    /// for one in C and C++, whose object may be missing an input. See
+    /// [`CcInputPrediction::confirm_assembler_inputs`].
+    pub assembler_scanned: Option<String>,
 }
 
 /// Current [`CcInputPrediction`] schema version.
@@ -962,6 +967,8 @@ struct CcInputPredictionWire {
     search_order_scanned: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     search_order_operands: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assembler_scanned: Option<String>,
 }
 
 impl Serialize for CcInputPrediction {
@@ -986,6 +993,7 @@ impl Serialize for CcInputPrediction {
                 }
                 operands => operands.clone(),
             },
+            assembler_scanned: self.assembler_scanned.clone(),
         }
         .serialize(serializer)
     }
@@ -1023,6 +1031,7 @@ impl<'de> Deserialize<'de> for CcInputPrediction {
             search_order_dependent: wire.search_order_dependent,
             search_order_scanned: wire.search_order_scanned,
             search_order_operands,
+            assembler_scanned: wire.assembler_scanned,
         })
     }
 }
@@ -1074,6 +1083,8 @@ pub struct CcInvocation {
     required_inputs: Vec<PathBuf>,
     language: CcLanguage,
     preprocessed_assembly: bool,
+    /// Whether this compiles C or C++ whose inline assembly can read a file.
+    inline_assembly: bool,
     preprocessing_arguments: Option<Vec<String>>,
     sysroot: Option<PathBuf>,
     caller_depfile: Option<CallerDepfile>,
@@ -1202,21 +1213,41 @@ impl CcInvocation {
     }
 
     /// Reject assembler-time file directives that the preprocessor's
-    /// dependency list cannot name.
+    /// dependency list cannot report.
     ///
-    /// This is a no-op for C and C++ inputs. For preprocessed assembly, every
-    /// file reported by dependency discovery is scanned conservatively before
-    /// an object can be published.
-    pub fn validate_discovered_inputs<'a>(
+    /// Every input is scanned as text, headers included, because any of them
+    /// can supply the assembly. In preprocessed assembly any mention of a
+    /// directive counts. In C and C++ a mention that can only be ordinary code,
+    /// such as a call to a method named `include`, does not. A directive whose
+    /// name is put together from pieces (`"." "incbin"`) is not seen.
+    ///
+    /// The contents read here must be the ones `discovered` was digested from:
+    /// a pass is recorded against those digests, so it may not come from a
+    /// file that was swapped in between.
+    pub fn validate_discovered_inputs(
         &self,
-        paths: impl IntoIterator<Item = &'a Path>,
+        discovered: &CcDiscoveredInputs,
     ) -> Result<(), CcBypassReason> {
-        if !self.preprocessed_assembly {
+        let search: depfile::DirectiveSearch = if self.preprocessed_assembly {
+            depfile::mentions_assembler_input
+        } else if self.inline_assembly {
+            depfile::names_assembler_input
+        } else {
             return Ok(());
-        }
-        for path in paths {
-            if depfile::contains_assembler_input_directive(path)? {
-                return Err(CcBypassReason::AssemblerInputDirective(path.to_path_buf()));
+        };
+        for input in discovered.files() {
+            let searched =
+                depfile::digest_without_directive(&input.path, search).map_err(|error| {
+                    CcBypassReason::InputRead {
+                        path: input.path.clone(),
+                        message: error.to_string(),
+                    }
+                })?;
+            let Some(digest) = searched else {
+                return Err(CcBypassReason::AssemblerInputDirective(input.path.clone()));
+            };
+            if digest != input.digest {
+                return Err(CcBypassReason::InputChanged(input.path.clone()));
             }
         }
         Ok(())
@@ -1315,6 +1346,9 @@ impl CcInvocation {
 
     /// Record the normalized inputs of a successful compile so the next cold
     /// invocation can rebuild the same key before compiling.
+    ///
+    /// The record says these inputs passed
+    /// [`CcInvocation::validate_discovered_inputs`], so they must have.
     pub fn prediction(
         &self,
         context: &CcActionContext,
@@ -1342,6 +1376,7 @@ impl CcInvocation {
             search_order_operands: scan
                 .filter(|scan| !scan.dependent)
                 .map(|scan| scan.operands.into_iter().collect()),
+            assembler_scanned: Some(scanned_contents(&context.inputs)),
         })
     }
 }
@@ -1354,6 +1389,27 @@ impl CcInputPrediction {
     pub fn lend_search_order_to(&self, context: &mut CcActionContext) {
         context.search_order_dependent = self.search_order_dependent;
         context.search_order_operands = self.search_order_operands.clone();
+    }
+
+    /// Refuse inputs whose assembly reads a file the compiler does not report.
+    ///
+    /// An object published without this check is keyed as if that file did not
+    /// exist, so it would be reused after the file changed. Releases that
+    /// checked only assembly sources left such objects behind, and an edit can
+    /// bring a tree back to contents one of them was made from. The inputs are
+    /// therefore read again unless this record says these same contents
+    /// passed, and the record is updated so the next build reads nothing.
+    pub fn confirm_assembler_inputs(
+        &mut self,
+        invocation: &CcInvocation,
+        discovered: &CcDiscoveredInputs,
+    ) -> Result<(), CcBypassReason> {
+        let contents = scanned_contents(&discovered.inputs);
+        if self.assembler_scanned.as_ref() != Some(&contents) {
+            invocation.validate_discovered_inputs(discovered)?;
+            self.assembler_scanned = Some(contents);
+        }
+        Ok(())
     }
 
     /// What the action of this compilation is tied to.
@@ -2178,6 +2234,9 @@ struct Parser<'a> {
     preprocessed_assembly: bool,
     compiling: bool,
     preprocessing: bool,
+    /// The first `-D` whose value names a directive that reads a file. Only
+    /// refused once every flag is known, since `-E` assembles nothing.
+    assembler_input_definition: Option<PathBuf>,
     dependency: DependencyRequest,
 }
 
@@ -2211,6 +2270,7 @@ impl<'a> Parser<'a> {
             preprocessed_assembly: false,
             compiling: false,
             preprocessing: false,
+            assembler_input_definition: None,
             dependency: DependencyRequest::default(),
         }
     }
@@ -2239,6 +2299,11 @@ impl<'a> Parser<'a> {
         let output = self.output.clone().ok_or(CcBypassReason::MissingOutput)?;
         if self.preprocessing && output == Path::new("-") {
             return Err(CcBypassReason::NonObjectOutput("-E -o -".into()));
+        }
+        if !self.preprocessing
+            && let Some(definition) = self.assembler_input_definition
+        {
+            return Err(CcBypassReason::AssemblerInputDirective(definition));
         }
         // GCC interprets -o as the dependency output with -E -MD unless -MF
         // is explicit. Do not turn that command into a different operation.
@@ -2300,6 +2365,8 @@ impl<'a> Parser<'a> {
             required_inputs: self.required_inputs,
             language,
             preprocessed_assembly,
+            // `-E` writes the directives out as text and assembles nothing.
+            inline_assembly: !preprocessed_assembly && !self.preprocessing,
             preprocessing_arguments: self.preprocessing.then(|| {
                 self.arguments
                     .iter()
@@ -2558,6 +2625,13 @@ impl<'a> Parser<'a> {
             let definition = self.take_value(flag, Some(rest))?;
             if flag == "-D" {
                 reject_hidden_timestamp(&definition)?;
+                // A definition is not a file, so the scan of the inputs would
+                // not see a directive in it.
+                if self.assembler_input_definition.is_none()
+                    && depfile::names_assembler_input(definition.as_bytes(), definition.len())
+                {
+                    self.assembler_input_definition = Some(described_definition(&definition));
+                }
             }
             self.parsed
                 .push(Argument::Plain(format!("{flag}{definition}")));
@@ -2724,6 +2798,8 @@ impl<'a> MsvcParser<'a> {
             required_inputs: self.required_inputs,
             language,
             preprocessed_assembly: false,
+            // `cl.exe` has no directive that reads a file from `__asm`.
+            inline_assembly: false,
             preprocessing_arguments: None,
             sysroot: None,
             caller_depfile: None,
@@ -2928,17 +3004,21 @@ fn reject_hidden_timestamp(definition: &str) -> Result<(), CcBypassReason> {
         .iter()
         .any(|spelling| definition.contains(spelling))
     {
-        // Only the leading identifier: `=`, `(` and MSVC's `#` all end the name,
-        // and whatever follows is the value.
-        let end = definition
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(definition.len());
-        let name = &definition[..end];
-        return Err(CcBypassReason::EmbeddedTimestampMacro(PathBuf::from(
-            format!("definition of {name}"),
-        )));
+        return Err(CcBypassReason::EmbeddedTimestampMacro(
+            described_definition(definition),
+        ));
     }
     Ok(())
+}
+
+/// The macro a command-line definition defines, without its value.
+fn described_definition(definition: &str) -> PathBuf {
+    // Only the leading identifier: `=`, `(` and MSVC's `#` all end the name,
+    // and whatever follows is the value.
+    let end = definition
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(definition.len());
+    PathBuf::from(format!("definition of {}", &definition[..end]))
 }
 
 #[cfg(test)]
