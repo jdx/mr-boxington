@@ -3311,9 +3311,11 @@ fn listed_or_beside(listed: Option<Vec<PathBuf>>, source: &Path) -> bool {
 
 /// Remove state no compilation is going to use, which an older mbx may have
 /// left, so that none starts from it after the unit stops assembling a file.
+/// The result of this compilation is right even when the state stays, so that
+/// is only warned about.
 fn discard_hiding_state(directory: &Path) {
     if let Err(error) = incremental::remove_finished_sessions(directory) {
-        session::report_shim_debug(&format!(
+        session::report_shim_warning(&format!(
             "incremental state that may hide a changed file was kept: {error:#}"
         ));
     }

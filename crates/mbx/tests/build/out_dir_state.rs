@@ -704,3 +704,54 @@ fn a_crate_that_starts_to_assemble_a_file_loses_its_state() {
     let assembles = "// `.incbin`\ncore::arch::global_asm!(\"\");\n";
     assert_eq!(state(assembles, "after.json"), 0);
 }
+
+/// State that such a crate does not use cannot make its result wrong, so the
+/// build goes on and names what has to be removed.
+#[cfg(unix)]
+#[test]
+fn unused_state_that_cannot_be_removed_is_warned_about() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Permissions do not stop root.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let build = |name: &str| {
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join(name),
+            &[("CARGO_INCREMENTAL", "0")],
+        )
+        .1
+    };
+    build("before.json");
+    let graphs = find_files(&store.path().join("incremental"), |path| {
+        file_name_is(path, |name| name == "dep-graph.bin")
+    });
+    let [graph] = graphs.as_slice() else {
+        panic!("one unit should have state: {graphs:?}");
+    };
+    // The directory that holds the session.
+    let holder = graph.ancestors().nth(2).unwrap();
+    let writable = std::fs::metadata(holder).unwrap().permissions();
+    std::fs::set_permissions(holder, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let source = project.path().join("src/lib.rs");
+    let plain = std::fs::read_to_string(&source).unwrap();
+    std::fs::write(
+        &source,
+        format!("// `.incbin`\ncore::arch::global_asm!(\"\");\n{plain}"),
+    )
+    .unwrap();
+    let stderr = build("after.json");
+    std::fs::set_permissions(holder, writable).unwrap();
+    assert!(
+        stderr.contains("mbx[warning]: incremental state that may hide a changed file was kept"),
+        "{stderr}"
+    );
+}
