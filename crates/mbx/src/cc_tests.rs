@@ -1110,7 +1110,7 @@ fn a_relative_include_variable_folder_has_the_same_msvc_names_in_every_checkout(
 fn an_earlier_object_that_may_name_another_checkout_is_not_used() {
     let directory = tempfile::tempdir().unwrap();
     let object = directory.path().join("object.o");
-    let wide = "/another/checkout/main.c"
+    let wide = "/another/checkout/main.c\0"
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect::<Vec<_>>();

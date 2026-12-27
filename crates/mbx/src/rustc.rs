@@ -2615,13 +2615,13 @@ fn compile_execution_only_build_script(
                 // the one that was there before.
                 prefix_linkers.require_unchanged()?;
                 verify_driver_link(&compilation, driver_link_state.as_deref())?;
+                let action = action_from_current_dep_info(&compilation, &outputs.dep_info)?
+                    .0
+                    .literal
+                    .digest;
+                // After the key, which hashes those files itself.
                 verify_compiler_files(&compilation)?;
-                Ok(
-                    action_from_current_dep_info(&compilation, &outputs.dep_info)?
-                        .0
-                        .literal
-                        .digest,
-                )
+                Ok(action)
             })();
             // Cargo's extra-filename disambiguator distinguishes package units
             // but can vary across equivalent Windows checkouts. The modeled
