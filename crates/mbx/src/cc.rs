@@ -1495,10 +1495,22 @@ fn clang_configuration(
     selection: &[String],
     description: &str,
 ) -> Result<Option<String>> {
-    let directories = configuration_directories(executable, description);
-    let state = configuration_directories_state(&directories);
-    let memo = executable.join(format!("mbx-configuration {state} {}", selection.join(" ")));
-    let report = probe_driver(executable, selection, &memo)?;
+    let report_while_unchanged = |directories: &[PathBuf]| {
+        let state = configuration_directories_state(directories);
+        let memo = executable.join(format!("mbx-configuration {state} {}", selection.join(" ")));
+        probe_driver(executable, selection, &memo)
+    };
+    let mut directories = configuration_directories(executable, description);
+    let mut report = report_while_unchanged(&directories)?;
+    // A wrapper may choose other directories for this target than it does
+    // without one.
+    let selected = reported_configuration_directories(&report)
+        .filter(|directory| !directories.contains(directory))
+        .collect::<Vec<_>>();
+    if !selected.is_empty() {
+        directories.extend(selected);
+        report = report_while_unchanged(&directories)?;
+    }
     let files = report
         .lines()
         .filter_map(|line| line.strip_prefix("Configuration file: "))
@@ -1529,12 +1541,17 @@ fn configuration_directories(executable: &Path, description: &str) -> Vec<PathBu
             .map(PathBuf::from),
         )
         .chain(std::env::home_dir().map(|home| home.join(".config/clang")))
-        .chain(description.lines().filter_map(|line| {
-            line.strip_prefix("User configuration file directory: ")
-                .or_else(|| line.strip_prefix("System configuration file directory: "))
-                .map(PathBuf::from)
-        }))
+        .chain(reported_configuration_directories(description))
         .collect()
+}
+
+/// The directories Clang says it looks for configuration files in.
+fn reported_configuration_directories(report: &str) -> impl Iterator<Item = PathBuf> + '_ {
+    report.lines().filter_map(|line| {
+        line.strip_prefix("User configuration file directory: ")
+            .or_else(|| line.strip_prefix("System configuration file directory: "))
+            .map(PathBuf::from)
+    })
 }
 
 /// A digest that changes when a file is added to one of `directories`, or
