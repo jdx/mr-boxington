@@ -426,10 +426,10 @@ pub(crate) fn printable_url_text(text: &str) -> Cow<'_, str> {
             Cow::Owned(printable_url(url).into())
         }
         Ok(_) => Cow::Borrowed(text),
-        Err(_) => match text.split_once("://") {
+        Err(_) => match text.split_once("//") {
             Some((scheme, rest)) if rest.contains('@') => {
                 let rest = rest.rsplit('@').next().unwrap_or_default();
-                Cow::Owned(format!("{scheme}://{rest}"))
+                Cow::Owned(format!("{scheme}//{rest}"))
             }
             _ => Cow::Borrowed(text),
         },
@@ -1327,7 +1327,8 @@ mod tests {
             ("https://token@cache.example", "https://cache.example/"),
             ("https://cache.example", "https://cache.example"),
             ("read-only", "read-only"),
-            // None of these parse, and the last two for what the password holds.
+            // None of these parse, two of them for what the password holds.
+            ("//u:p@cache.example/team", "//cache.example/team"),
             ("https://cache.example:bad/", "https://cache.example:bad/"),
             (
                 "https://u:p@cache.example:bad/",
