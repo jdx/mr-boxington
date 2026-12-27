@@ -1460,9 +1460,13 @@ fn compiler_identity(
     if matches!(
         family,
         CcCompilerFamily::Clang | CcCompilerFamily::AppleClang
-    ) && let Some(configuration) = clang_configuration(&executable, arguments)?
-    {
-        probe.push_str(&format!("\nmbx configuration digest: {configuration}"));
+    ) {
+        // Parsed, so that the value of another option is not taken for one.
+        let invocation = CcInvocation::parse_for(arguments, family)?;
+        if let Some(configuration) = clang_configuration(&executable, invocation.target_options())?
+        {
+            probe.push_str(&format!("\nmbx configuration digest: {configuration}"));
+        }
     }
     let _ = language;
     Ok(CcCompilerIdentity {
@@ -1483,8 +1487,7 @@ fn compiler_identity(
 ///
 /// The report is remembered for as long as the directories Clang looks in are
 /// unchanged, so a file added to one during a build is noticed.
-fn clang_configuration(executable: &Path, arguments: &[OsString]) -> Result<Option<String>> {
-    let selection = configuration_selection(arguments);
+fn clang_configuration(executable: &Path, selection: &[String]) -> Result<Option<String>> {
     let options = selection
         .iter()
         .map(String::as_str)
@@ -1553,27 +1556,6 @@ fn verify_compiler_unchanged(
         bail!("the compiler or its configuration changed during the compilation");
     }
     Ok(())
-}
-
-/// The options that decide which configuration files Clang looks for.
-///
-/// The target does, and options besides the one that names it can change it,
-/// such as `-arch`. Clang works that out, so it is given every machine option.
-fn configuration_selection(arguments: &[OsString]) -> Vec<String> {
-    let mut selection = Vec::new();
-    let mut arguments = arguments.iter().filter_map(|argument| argument.to_str());
-    while let Some(argument) = arguments.next() {
-        if argument == "-target" {
-            selection.extend(arguments.next().map(|target| format!("--target={target}")));
-        } else if argument == "-arch" {
-            if let Some(architecture) = arguments.next() {
-                selection.extend([argument.to_owned(), architecture.to_owned()]);
-            }
-        } else if argument.starts_with("--target=") || argument.starts_with("-m") {
-            selection.push(argument.to_owned());
-        }
-    }
-    selection
 }
 
 /// The options in a Clang configuration file, split as Clang splits them on

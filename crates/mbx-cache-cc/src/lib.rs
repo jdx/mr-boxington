@@ -1094,6 +1094,7 @@ pub struct CcInvocation {
     /// Whether this compiles C or C++ whose inline assembly can read a file.
     inline_assembly: bool,
     preprocessing_arguments: Option<Vec<String>>,
+    target_options: Vec<String>,
     sysroot: Option<PathBuf>,
     caller_depfile: Option<CallerDepfile>,
     /// Positions in the parsed command line of the dependency-list flags the
@@ -1198,6 +1199,15 @@ impl CcInvocation {
     /// Whether this invocation writes named preprocessor text.
     pub fn is_preprocessing(&self) -> bool {
         self.preprocessing_arguments.is_some()
+    }
+
+    /// The options that decide the target this compiles for, in order and
+    /// spelled for the driver.
+    ///
+    /// Options besides the one that names the target can change it, such as
+    /// `-arch`, so every machine option is among them. Empty for `cl.exe`.
+    pub fn target_options(&self) -> &[String] {
+        &self.target_options
     }
 
     /// Output file this invocation produces.
@@ -2270,6 +2280,7 @@ struct Parser<'a> {
     /// The first `-D` whose value names a directive that reads a file. Only
     /// refused once every flag is known, since `-E` assembles nothing.
     assembler_input_definition: Option<PathBuf>,
+    target_options: Vec<String>,
     dependency: DependencyRequest,
 }
 
@@ -2304,6 +2315,7 @@ impl<'a> Parser<'a> {
             compiling: false,
             preprocessing: false,
             assembler_input_definition: None,
+            target_options: Vec::new(),
             dependency: DependencyRequest::default(),
         }
     }
@@ -2400,6 +2412,7 @@ impl<'a> Parser<'a> {
             preprocessed_assembly,
             // `-E` writes the directives out as text and assembles nothing.
             inline_assembly: !preprocessed_assembly && !self.preprocessing,
+            target_options: self.target_options,
             preprocessing_arguments: self.preprocessing.then(|| {
                 self.arguments
                     .iter()
@@ -2685,18 +2698,21 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         if let Some(target) = value.strip_prefix("--target=") {
+            self.target_options.push(value.into());
             self.parsed
                 .push(Argument::Plain(format!("--target={target}")));
             return Ok(());
         }
         if value == "-target" {
             let target = self.take_value("-target", None)?;
+            self.target_options.push(format!("--target={target}"));
             self.parsed
                 .push(Argument::Plain(format!("--target={target}")));
             return Ok(());
         }
         if value == "-arch" {
             let arch = self.take_value("-arch", None)?;
+            self.target_options.extend([value.into(), arch.clone()]);
             self.parsed.push(Argument::Plain(format!("-arch={arch}")));
             return Ok(());
         }
@@ -2760,6 +2776,7 @@ impl<'a> Parser<'a> {
         if SUPPORTED_M_FLAGS.binary_search(&name).is_err() {
             return Err(CcBypassReason::UnknownFlag(value.into()));
         }
+        self.target_options.push(value.into());
         self.parsed.push(Argument::Plain(value.into()));
         Ok(())
     }
@@ -2836,6 +2853,7 @@ impl<'a> MsvcParser<'a> {
             // `cl.exe` has no directive that reads a file from `__asm`.
             inline_assembly: false,
             preprocessing_arguments: None,
+            target_options: Vec::new(),
             sysroot: None,
             caller_depfile: None,
             dependency_argument_indices: Vec::new(),

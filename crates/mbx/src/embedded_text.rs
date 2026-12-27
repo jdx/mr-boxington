@@ -42,8 +42,9 @@ pub(crate) fn may_hide_text(contents: &[u8]) -> bool {
 }
 
 /// Whether `contents` may hold some path as UTF-16 or UTF-32: a run of at least
-/// four characters up to a terminating zero, with two separators in it, or with
-/// one and nothing but ASCII.
+/// four characters with two separators in it, or with one and nothing but
+/// ASCII. It ends in a zero, unless it is ASCII with two separators, which an
+/// array without room for the zero can hold.
 ///
 /// Code and tables can look the same, so this suits only a caller for which a
 /// wrong yes is cheap. Asking for less than this flagged two in five of the
@@ -80,6 +81,7 @@ fn holds_path_in(contents: &[u8], width: usize, big_endian: bool) -> bool {
     let text = |at: usize| {
         unit(at).filter(|unit| matches!(unit, 0x09 | 0x0a | 0x0d | 0x20..=0x7e | 0x80..=0x10_ffff))
     };
+    let is_separator = |unit: &u32| matches!(*unit, 0x2f | 0x5c);
     b"/\\".iter().any(|separator| {
         let mut wide = vec![0; width];
         wide[if big_endian { width - 1 } else { 0 }] = *separator;
@@ -99,13 +101,14 @@ fn holds_path_in(contents: &[u8], width: usize, big_endian: bool) -> bool {
             let run = (start..).step_by(width).map_while(text).collect::<Vec<_>>();
             let end = start + run.len() * width;
             read[at % width] = end;
-            let separators = run
-                .iter()
-                .filter(|unit| matches!(**unit, 0x2f | 0x5c))
-                .count();
-            run.len() >= 4
+            let separators = run.iter().filter(|unit| is_separator(unit)).count();
+            let terminated = run.len() >= 4
                 && unit(end) == Some(0)
-                && (separators >= 2 || run.iter().all(|unit| *unit < 0x80))
+                && (separators >= 2 || run.iter().all(|unit| *unit < 0x80));
+            terminated
+                || run.split(|unit| *unit >= 0x80).any(|ascii| {
+                    ascii.len() >= 4 && ascii.iter().filter(|unit| is_separator(unit)).count() >= 2
+                })
         })
     })
 }
@@ -144,10 +147,17 @@ mod tests {
         assert_eq!(holds("/work"), Some(true));
         assert_eq!(holds("failed at /work/main.c\n"), Some(true));
         assert_eq!(holds("no path here"), Some(false));
+        // An array without room for the zero, with other data on both sides.
+        for path in ["/work/main", "/work/\u{e9}/main"] {
+            for text in wide_spellings(path).take(2) {
+                let ending = [&[1; 8][..], &text, &[1; 8]].concat();
+                assert!(may_hold_wide_path(&ending), "{path}");
+            }
+        }
         assert!(!may_hold_wide_path(b"/work/main.c"));
         assert!(!may_hold_wide_path(&[0x2f, 0, 0, 0, 0, 0, 0, 0]));
         // A rejected run is read once, not once for each separator in it.
-        let slashes = [b"/\0".repeat(1 << 20), b"\x7f\0".to_vec()].concat();
+        let slashes = [b"/\0\x80\0".repeat(1 << 20), b"\x7f\0".to_vec()].concat();
         assert!(!may_hold_wide_path(&slashes));
         // From the line table of an ordinary object.
         assert!(!may_hold_wide_path(b"\0\x70\x2f\0\0\x35\x36\x3c"));

@@ -1075,22 +1075,6 @@ fn editing_a_clang_configuration_file_changes_its_digest() {
     assert!(digest().is_err());
 }
 
-#[test]
-fn the_target_selects_the_clang_configuration() {
-    let selection = |arguments: &[&str]| {
-        configuration_selection(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
-    };
-    assert_eq!(selection(&["-c", "a.c"]), Vec::<String>::new());
-    assert_eq!(
-        selection(&["-target", "a", "-m32", "--target=b", "-c"]),
-        ["--target=a", "-m32", "--target=b"]
-    );
-    assert_eq!(
-        selection(&["-O2", "-arch", "arm64", "-mbig-endian", "-mabi=n32", "-g"]),
-        ["-arch", "arm64", "-mbig-endian", "-mabi=n32"]
-    );
-}
-
 /// A relative directory resolves inside each checkout, and names the same
 /// files there.
 #[test]
@@ -1229,6 +1213,19 @@ fn replacing_a_compiler_changes_the_key_its_probe_is_remembered_under() {
     let before = probe_key(&compiler, &compiler);
     assert_eq!(before, probe_key(&compiler, &compiler));
     std::fs::write(&compiler, "another").unwrap();
+    assert_ne!(before, probe_key(&compiler, &compiler));
+
+    // One of the same length, renamed into place as an installer does.
+    std::fs::write(&compiler, "one").unwrap();
+    let before = probe_key(&compiler, &compiler);
+    let replacement = directory.path().join("next");
+    std::fs::write(&replacement, "two").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .and_then(|file| file.set_modified(SystemTime::now() + std::time::Duration::from_secs(60)))
+        .unwrap();
+    std::fs::rename(&replacement, &compiler).unwrap();
     assert_ne!(before, probe_key(&compiler, &compiler));
 }
 

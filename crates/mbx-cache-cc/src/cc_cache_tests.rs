@@ -2884,3 +2884,38 @@ fn msvc_include_variables_name_the_directories_cl_searches() {
     assert!(!unset.contains_key("EXTERNAL_INCLUDE"));
     assert!(msvc_search_directories(&unset, &workspace).is_empty());
 }
+
+#[test]
+fn target_options_leave_out_the_values_of_other_options() {
+    let options = |arguments: &[&str]| {
+        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        CcInvocation::parse(&arguments)
+            .unwrap()
+            .target_options()
+            .to_vec()
+    };
+    assert!(options(&["-c", "a.c", "-o", "-main.o", "-D", "-m32"]).is_empty());
+    assert_eq!(
+        options(&[
+            "-target",
+            "a",
+            "-m32",
+            "--target=b",
+            "-arch",
+            "arm64",
+            "-mavx2",
+            "-c",
+            "a.c",
+            "-o",
+            "a.o",
+        ]),
+        [
+            "--target=a",
+            "-m32",
+            "--target=b",
+            "-arch",
+            "arm64",
+            "-mavx2"
+        ]
+    );
+}
