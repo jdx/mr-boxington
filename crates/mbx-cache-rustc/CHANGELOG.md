@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.26.1...mbx-cache-rustc-v0.27.0) - 2026-12-27
+
+### Fixed
+
+- *(incremental)* rebuild a crate when a file its inline assembly embeds changes ([#1405](https://github.com/jdx/mr-boxington/pull/1405))
+- *(cache)* cache crates built with the newest nightly Cargo ([#1400](https://github.com/jdx/mr-boxington/pull/1400))
+
 ## [0.26.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.26.0...mbx-cache-rustc-v0.26.1) - 2026-12-25
 
 ### Added

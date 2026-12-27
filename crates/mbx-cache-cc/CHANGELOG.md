@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.26.1...mbx-cache-cc-v0.27.0) - 2026-12-27
+
+### Fixed
+
+- *(cache)* recompile when unrecorded headers, options, or libraries change ([#1399](https://github.com/jdx/mr-boxington/pull/1399))
+- *(cc)* do not reuse a C object after a file its inline assembly embeds changes ([#1397](https://github.com/jdx/mr-boxington/pull/1397))
+
 ## [0.26.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.26.0...mbx-cache-cc-v0.26.1) - 2026-12-25
 
 ### Fixed

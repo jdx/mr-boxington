@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.1](https://github.com/jdx/mr-boxington/compare/v2.6.0...v2.6.1) - 2026-12-27
+
+### Fixed
+
+- *(cache)* restore a crate after moving to a commit that added a source file ([#1408](https://github.com/jdx/mr-boxington/pull/1408))
+- *(cc)* keep a.out when a Clang configuration file has linker options ([#1404](https://github.com/jdx/mr-boxington/pull/1404))
+- *(cc)* cache compiles when a Clang configuration file has linker options ([#1403](https://github.com/jdx/mr-boxington/pull/1403))
+- *(incremental)* rebuild a crate when a file its inline assembly embeds changes ([#1405](https://github.com/jdx/mr-boxington/pull/1405))
+- *(cache)* recompile when unrecorded headers, options, or libraries change ([#1399](https://github.com/jdx/mr-boxington/pull/1399))
+- *(cache)* keep build scripts from reusing another worktree's file paths ([#1395](https://github.com/jdx/mr-boxington/pull/1395))
+- *(cc)* do not reuse a C object after a file its inline assembly embeds changes ([#1397](https://github.com/jdx/mr-boxington/pull/1397))
+- *(cache)* rebuild dependents after a package build returns to earlier source ([#1398](https://github.com/jdx/mr-boxington/pull/1398))
+- keep remote cache credentials out of output and proxies, and harden file lookups ([#1396](https://github.com/jdx/mr-boxington/pull/1396))
+- *(gc)* evict C objects of replaced dependency versions first again ([#1402](https://github.com/jdx/mr-boxington/pull/1402))
+- *(incremental)* recompile without state that makes rustc crash ([#1392](https://github.com/jdx/mr-boxington/pull/1392))
+- *(cache)* reuse a Linux program's incremental state in another checkout ([#1391](https://github.com/jdx/mr-boxington/pull/1391))
+- *(cache)* keep macOS programs incremental when target is managed ([#1390](https://github.com/jdx/mr-boxington/pull/1390))
+- *(cli)* keep Windows exit codes above 255 from reading as success ([#1387](https://github.com/jdx/mr-boxington/pull/1387))
+
 ## [2.6.0](https://github.com/jdx/mr-boxington/compare/v2.5.1...v2.6.0) - 2026-12-25
 
 ### Added
