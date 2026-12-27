@@ -106,6 +106,10 @@ struct Action<'a> {
     out_dir: Option<&'a str>,
     /// [`PORTABILITY_VERSION`].
     portability: u8,
+    /// Where the package sits in its checkout, from [`checkout_position`].
+    /// Absent from the key of a package in none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position: Option<&'a str>,
     /// The profile directory the script runs for, such as `${target}/debug`.
     /// `OUT_DIR`'s placeholder hides it and the binary's own key is the same
     /// in every profile that compiles it identically, yet a script can read
@@ -1455,6 +1459,8 @@ fn build_action(
     let profile = std::env::var_os("OUT_DIR")
         .map(|out_dir| execution_profile(Path::new(&out_dir), &mappings))
         .unwrap_or_default();
+    let position = std::env::var_os("CARGO_MANIFEST_DIR")
+        .and_then(|package| checkout_position(Path::new(&package)));
     let archive_timestamps = archive_timestamp_key();
     let host_cpu = if prediction
         .environment
@@ -1488,6 +1494,7 @@ fn build_action(
         link_dirs: &link_dirs,
         out_dir: out_dir.as_deref(),
         portability: PORTABILITY_VERSION,
+        position: position.as_deref(),
         profile: &profile,
         version: ACTION_SCHEMA_VERSION,
     })?;
@@ -2370,6 +2377,30 @@ fn checkout_roots(
             (!checkouts.is_empty()).then_some((name, checkouts))
         })
         .collect()
+}
+
+/// Where `package` sits below the outermost checkout [`enclosing_checkouts`]
+/// finds for it, spelled with `/`.
+///
+/// A script that climbs out of its checkout prints a path nothing here can
+/// recognise. The same package deeper in another repository, where the same
+/// climb stays inside, must not reuse that result. Every checkout of one
+/// repository has the package in the same place.
+fn checkout_position(package: &Path) -> Option<String> {
+    let position = |package: &Path| {
+        let checkout = enclosing_checkouts(package).pop()?;
+        let parts = package
+            .strip_prefix(checkout)
+            .ok()?
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        Some(parts.join("/"))
+    };
+    if !package.is_absolute() {
+        return None;
+    }
+    position(package).or_else(|| position(&plain_canonical(package)?))
 }
 
 /// `path` with its symlinks resolved, without the prefix Windows adds.
@@ -4385,8 +4416,20 @@ mod tests {
 
         assert_eq!(
             enclosing_checkouts(&submodule.join("ws")),
-            [submodule, repository]
+            [submodule.clone(), repository]
         );
+        // A submodule is placed by its parent project, which its scripts can
+        // reach, and so not where a clone of it alone would be.
+        assert_eq!(
+            checkout_position(&submodule.join("ws")).as_deref(),
+            Some("submodule/ws")
+        );
+        assert_eq!(
+            checkout_position(&worktree.join("ws")).as_deref(),
+            Some("ws")
+        );
+        assert_eq!(checkout_position(&directory), None);
+
         // A linked worktree is a checkout of its own, wherever it is kept.
         assert_eq!(
             enclosing_checkouts(&worktree.join("ws")),

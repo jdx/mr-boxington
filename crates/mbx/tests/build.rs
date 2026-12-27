@@ -5138,6 +5138,69 @@ fn a_build_script_naming_a_file_outside_the_workspace_keeps_each_checkouts_file(
     }
 }
 
+/// A script can climb out of one repository and print a path mbx cannot
+/// recognise. The same package deeper in another repository, where the same
+/// climb stays inside, runs its own script.
+#[test]
+fn a_build_script_result_does_not_move_to_another_place_in_a_repository() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    // The repository is the workspace in the first, and holds it in the second.
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    let settings = [
+        ("MBX_BUILD_SCRIPT_EXECUTION", "1"),
+        ("MBX_CACHE_LINKS", "0"),
+    ];
+    for (holder, repository) in [(&first, first.join("ws")), (&second, second.clone())] {
+        let workspace = holder.join("ws");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::create_dir(holder.join("shared")).unwrap();
+        std::fs::write(holder.join("shared/data.txt"), "same").unwrap();
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            "[package]\nname = \"moved-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("build.rs"),
+            r#"fn main() {
+    println!("cargo::rerun-if-changed=../shared/data.txt");
+    let data = std::fs::canonicalize("../shared/data.txt").unwrap();
+    println!("cargo::rustc-env=DATA={}", data.display());
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("src/main.rs"),
+            "fn main() { print!(\"{}\", env!(\"DATA\")); }\n",
+        )
+        .unwrap();
+        generate_lockfile(&workspace);
+        fixture_git(&repository, &["init", "-q", "-b", "main"]);
+
+        let name = holder.file_name().unwrap().to_str().unwrap();
+        build_with(
+            &workspace,
+            store.path(),
+            &reports.path().join(format!("{name}.json")),
+            &settings,
+        );
+        let binary = format!("target/debug/moved-fixture{}", std::env::consts::EXE_SUFFIX);
+        let output = Command::new(workspace.join(binary)).output().unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            std::fs::canonicalize(holder.join("shared/data.txt"))
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "{name} names another repository's file"
+        );
+    }
+}
+
 /// An OUT_DIR that is wide and deep, with repeated and empty files, restores
 /// exactly, including a directory with more files than one blob lookup asks
 /// about.

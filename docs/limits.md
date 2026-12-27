@@ -136,7 +136,8 @@ symlink that may escape `OUT_DIR` makes the execution uncacheable.
 When the workspace is in a subfolder of its repository, a script can also name
 files elsewhere in the repository. A result that holds such a path, in an output
 file or in what the script printed, stays with its checkout. mbx finds the
-checkout by its version-control directory, such as `.git` or `.jj`. In copies
+checkout by its version-control directory, such as `.git` or `.jj`. Results are
+also shared only between checkouts that hold the package at the same path. In copies
 of a repository without one, a script that embeds the path of a file outside the
 workspace can be given another copy's path.
 
