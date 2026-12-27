@@ -2919,3 +2919,44 @@ fn target_options_leave_out_the_values_of_other_options() {
         ]
     );
 }
+
+#[test]
+fn configuration_files_obey_the_refusals_of_the_command_line() {
+    let check = |options: &[&str]| {
+        let options = options
+            .iter()
+            .map(|&option| option.into())
+            .collect::<Vec<_>>();
+        CcInvocation::check_configuration(&options)
+    };
+    for options in [
+        &["-fplugin=/opt/p.so"][..],
+        &["-fpass-plugin=/opt/p.so"],
+        &["--unknown", "-Xclang", "-load", "-Xclang", "/opt/p.so"],
+        &["-include-pch", "a.pch"],
+        &["-fprofile-use=/a.profdata"],
+        &["--coverage"],
+        &["-gsplit-dwarf"],
+        &["-save-temps"],
+        &["-mcpu=native"],
+        &["-DBUILT=__DATE__"],
+        &["-D", "DATA=.incbin \"a.bin\""],
+    ] {
+        assert!(check(options).is_err(), "{options:?}");
+    }
+    // What distributions write, and values that only look like such options.
+    for options in [
+        &["--gcc-triple=x86_64-redhat-linux"][..],
+        &[
+            "--rtlib=compiler-rt",
+            "--unwindlib=libunwind",
+            "-fuse-ld=lld",
+        ],
+        &["-isysroot", "/Library/SDKs/MacOSX.sdk", "-L/opt/lib"],
+        &["-Wl,-z,relro", "-Xlinker", "--as-needed"],
+        &["-include", "/usr/include/fortify.h", "@common.cfg"],
+        &["-D", "-fplugin=a", "-DVALUE=-march=native"],
+    ] {
+        check(options).unwrap_or_else(|error| panic!("{options:?}: {error}"));
+    }
+}

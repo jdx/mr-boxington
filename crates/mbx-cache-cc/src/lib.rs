@@ -1191,6 +1191,42 @@ impl CcInvocation {
         MsvcParser::new(arguments).parse()
     }
 
+    /// Refuse options a Clang configuration file adds to every compile when they
+    /// make the object depend on something no key names, or write a file beside
+    /// it, as the same options are refused on a command line.
+    ///
+    /// The text of the file is part of the key, so a flag this adapter does not
+    /// model is let through here, and so are the linker options distributions
+    /// put in these files.
+    pub fn check_configuration(options: &[String]) -> Result<(), CcBypassReason> {
+        let options = options.iter().map(OsString::from).collect::<Vec<_>>();
+        let mut parser = Parser::new(&options);
+        while parser.index < options.len() {
+            let option = parser.current()?.to_string();
+            parser.index += 1;
+            if !option.starts_with('-') || option.starts_with("-Wl,") || option == "-Xlinker" {
+                continue;
+            }
+            if let Err(
+                reason @ (CcBypassReason::Plugin(_)
+                | CcBypassReason::ToolPassthrough(_)
+                | CcBypassReason::PrecompiledHeader(_)
+                | CcBypassReason::CoverageInstrumentation(_)
+                | CcBypassReason::SplitDebugOutput(_)
+                | CcBypassReason::SaveTemps(_)
+                | CcBypassReason::LocalCpuTarget(_)
+                | CcBypassReason::EmbeddedTimestampMacro(_)),
+            ) = parser.parse_flag(&option)
+            {
+                return Err(reason);
+            }
+        }
+        match parser.assembler_input_definition {
+            Some(definition) => Err(CcBypassReason::AssemblerInputDirective(definition)),
+            None => Ok(()),
+        }
+    }
+
     /// Source file this invocation compiles.
     pub fn source(&self) -> &Path {
         &self.source

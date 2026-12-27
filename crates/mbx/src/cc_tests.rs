@@ -1195,6 +1195,10 @@ fn a_quoted_native_cpu_in_a_clang_configuration_is_refused() {
         }
     }
 
+    // A changed plugin would not change the text of the file.
+    std::fs::write(&main, "-O2 -fplugin=/opt/p.so\n").unwrap();
+    assert!(configuration_digest(vec![main.clone()]).is_err());
+
     // The file with a space in its name is the one read.
     let nested = directory.path().join("my dir");
     std::fs::create_dir(&nested).unwrap();

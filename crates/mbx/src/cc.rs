@@ -1621,12 +1621,9 @@ fn configuration_digest(files: Vec<PathBuf>) -> Result<String> {
         })?;
         digests.push(CacheDigest::blake3(&contents));
         let directory = file.parent().unwrap_or(Path::new(""));
-        for option in configuration_options(&String::from_utf8_lossy(&contents)) {
-            // Clang's options for a processor all start this way. The same text
-            // inside another option, or a macro's value, selects nothing.
-            if option.starts_with("-m") && crate::host_cpu::selects_native(&option) {
-                return Err(CcBypassReason::LocalCpuTarget(option).into());
-            }
+        let options = configuration_options(&String::from_utf8_lossy(&contents));
+        CcInvocation::check_configuration(&options)?;
+        for option in options {
             // Relative to the file that names it, which `<CFGDIR>` stands for.
             if let Some(name) = option.strip_prefix('@') {
                 pending

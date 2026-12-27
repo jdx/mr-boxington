@@ -729,6 +729,10 @@ mbx leaves these C and C++ calls uncached:
   not report the file they read. mbx looks for the directive in the text of the
   source, its headers, and `-D` definitions, so a mention in a comment counts
   too. A name put together from pieces, such as `"." "incbin"`, is not seen
+- Clang configuration files that add a plugin, `-Xclang`, coverage, split debug
+  output, a precompiled header, or a native CPU. Other options there are cached,
+  and an edit to the file recompiles. mbx does not see a change to a file that
+  an option it does not know names
 - MSVC compiler PDBs, modules, and other unsupported extra outputs
 - Sources or headers that expand `__DATE__`, `__TIME__`, or `__TIMESTAMP__`,
   because the result depends on when compilation runs. A `-D` or `/D`
