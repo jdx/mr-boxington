@@ -705,6 +705,51 @@ fn a_crate_that_starts_to_assemble_a_file_loses_its_state() {
     assert_eq!(state(assembles, "after.json"), 0);
 }
 
+/// A field named `include` is not the directive of that name, so inline assembly
+/// elsewhere in the crate costs it neither its state nor the cache.
+#[test]
+fn a_crate_with_a_field_named_include_keeps_its_state() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let write = |name: &str, text: &str| {
+        std::fs::write(project.path().join("src").join(name), text).unwrap();
+    };
+    write(
+        "config.rs",
+        "pub struct Config { pub include: bool }\n\
+         pub fn included(config: &Config) -> u8 { if config.include { 1 } else { 0 } }\n",
+    );
+    let source = project.path().join("src/lib.rs");
+    let plain = std::fs::read_to_string(&source).unwrap();
+    for edit in 0..2 {
+        write(
+            "lib.rs",
+            &format!(
+                "{plain}\npub mod config;\npub const EDIT: u8 = {edit};\n\
+                 pub fn nop() {{ unsafe {{ core::arch::asm!(\"nop\") }} }}\n"
+            ),
+        );
+        let log = reports.path().join(format!("{edit}.tsv"));
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join(format!("{edit}.json")),
+            &[
+                ("CARGO_INCREMENTAL", "0"),
+                ("MBX_BYPASS_LOG", log.to_str().unwrap()),
+            ],
+        );
+        let log = std::fs::read_to_string(log).unwrap_or_default();
+        assert!(!log.contains("assembled-file"), "{log}");
+        let state = find_files(&store.path().join("incremental"), |path| {
+            file_name_is(path, |name| name == "dep-graph.bin")
+        });
+        assert_eq!(state.len(), 1);
+    }
+}
+
 /// State that such a crate does not use cannot make its result wrong, so the
 /// build goes on and names what has to be removed.
 #[cfg(unix)]

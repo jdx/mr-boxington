@@ -67,8 +67,8 @@ pub(crate) fn may_assemble_in(mut source: impl std::io::Read) -> std::io::Result
 }
 
 /// Whether `text` spells a directive that makes an assembler read another
-/// file: `.incbin` in any form, or `.include` where it is not a method call.
-/// One put together from pieces is not seen.
+/// file: `.incbin` in any form, or `.include` where it is not a field or a
+/// method. One put together from pieces is not seen.
 pub(crate) fn names_a_file_directive(text: &[u8]) -> bool {
     let starts_with = |at: usize, word: &[u8]| {
         text.get(at..at + word.len())
@@ -79,10 +79,44 @@ pub(crate) fn names_a_file_directive(text: &[u8]) -> bool {
             || (at > 0
                 && text[at - 1] == b'.'
                 && starts_with(at, b"include")
-                && text.get(at + b"include".len()).is_none_or(|next| {
-                    !next.is_ascii_alphanumeric() && !matches!(next, b'_' | b'(' | b':')
-                }))
+                && is_include_directive(&text[..at - 1], &text[at + b"include".len()..]))
     })
+}
+
+/// Whether a `.include` between `before` and `after` can be the directive. Rust
+/// spells a field or a method of that name the same way.
+fn is_include_directive(before: &[u8], after: &[u8]) -> bool {
+    if after.first().is_some_and(|next| {
+        next.is_ascii_alphanumeric() || matches!(next, b'_' | b'(' | b':' | b'`')
+    }) {
+        return false;
+    }
+    match before.last() {
+        // An escape ends a line or a word of the assembly, as in `nop\n.include`.
+        _ if ends_with_escape(before) => true,
+        // An assembler takes `.` for part of a name, so this is a longer one.
+        Some(last) if last.is_ascii_alphanumeric() || matches!(last, b'_' | b'.') => false,
+        // Either a statement of its own or, in Rust, a line of a method chain
+        // or a field of what the bracket closes. The directive needs a string,
+        // which may be escaped, in the next literal, or a macro's argument.
+        Some(last)
+            if last.is_ascii_whitespace()
+                || !last.is_ascii()
+                || matches!(last, b')' | b']' | b'}' | b'?') =>
+        {
+            let after = after.trim_ascii_start();
+            matches!(after.first(), None | Some(b'"' | b'\\' | b'$')) || after.starts_with(b"/*")
+        }
+        _ => true,
+    }
+}
+
+/// Whether `text` ends with an escape that stands for one character, other than
+/// `\u{...}`.
+fn ends_with_escape(text: &[u8]) -> bool {
+    matches!(text, [.., b'\\', b'n' | b'r' | b't' | b'0'])
+        || matches!(text, [.., b'\\', b'x', high, low]
+            if high.is_ascii_hexdigit() && low.is_ascii_hexdigit())
 }
 
 /// Whether the code of `source` names an inline assembly macro, rather than a
@@ -487,6 +521,20 @@ mod tests {
             r#"".include", " \"macros.inc\"""#,
             ".INCLUDE\t\"macros.inc\"",
             ".include",
+            "nop\n    .include \"macros.inc\"",
+            "nop;.include \"macros.inc\"",
+            "start:.include \"macros.inc\"",
+            "/* macros */.include \"macros.inc\"",
+            ".text\n.include /* macros */ \"macros.inc\"",
+            ".macro load file\n.include \\file\n.endm",
+            r#"asm!("nop\n.include \"macros.inc\"")"#,
+            r#"asm!("nop\t.include\t\"macros.inc\"")"#,
+            r#"asm!("nop\x0a.include \"macros.inc\"")"#,
+            r#"asm!("nop\u{a}.include \"macros.inc\"")"#,
+            r#"asm!("nop; .include ", "\"macros.inc\"")"#,
+            r#"asm!("nop; .include", " \"macros.inc\"")"#,
+            "stringify!(nop; .include $file)",
+            "// .include \"macros.inc\"",
         ] {
             assert!(names_a_file_directive(text.as_bytes()), "{text}");
         }
@@ -497,6 +545,23 @@ mod tests {
             "globs.include::<T>(pattern)",
             "options.included",
             "options.include_all",
+            "c.include",
+            "if c.include { 1 } else { 2 }",
+            "c.include && x",
+            "skip(job.include);",
+            "form.include.any()",
+            "form.include?.any()",
+            "c.include = true;",
+            "Cfg { include: c.include }",
+            "pair.0.include as u8",
+            "0..include",
+            "find(name)?.include;",
+            "all[0].include,",
+            "load().include }",
+            "self.form\n    .include\n    .any()",
+            "match self.form\n    .include\n{",
+            "\"tsconfig.include\"",
+            "/// The `.include` field.",
             ".section .rodata",
             "incbi",
             "",

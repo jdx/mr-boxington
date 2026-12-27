@@ -183,7 +183,8 @@ checkout or with a Cargo that empties a unit's output directory first. Then
 
 To cache the crate, read the file with `include_bytes!` or `include_str!`.
 
-- The directive is found by its text, so a mention in a comment counts.
+- The directive is found by its text, so one written out in a comment counts. A
+  field or method named `include`, as in `config.include`, does not.
 - A directive put together from pieces, such as `concat!(".inc", "bin")`,
   spelled with escapes, such as `".inc\x62in"`, or brought in by a dependency's
   macro is not seen.

@@ -1365,6 +1365,8 @@ fn without_dep_info_assembly_from_another_file_counts() {
     let text = "pub const TEXT: &str = include_str!(\"a.txt\");";
     assert!(!assembles(&[("lib.rs", nop), ("text.rs", text)]));
     assert!(!assembles(&[("lib.rs", "// .incbin")]));
+    let field = "pub fn g(c: &Cfg) -> u8 { if c.include { 1 } else { 0 } }";
+    assert!(!assembles(&[("lib.rs", nop), ("config.rs", field)]));
 }
 
 /// An earlier build's dep-info can list a file that has since become a pipe,
