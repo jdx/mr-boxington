@@ -22,7 +22,8 @@ const RUSTC_ADAPTER: &str = "rustc";
 /// What the adapter name of every C prediction starts with, whichever payload
 /// version follows. Cleanup matches this rather than one version, because a
 /// store holds records of several releases at once. A record whose payload
-/// cleanup cannot read is kept, so a new version is safe to add.
+/// cleanup cannot read is kept, but a version that gives `inputs` or
+/// `source_name` another meaning needs a name without this prefix.
 pub const CC_PREDICTION_ADAPTER_PREFIX: &str = "cc-path-binding-v";
 
 /// Roots holding the sources of whoever is building: the workspace, and a path
