@@ -1031,23 +1031,20 @@ fn cleanup_drops_c_records_of_packages_no_lockfile_names() {
             })
             .unwrap();
         let root = format!("${{cargo_registry}}/src/index.crates.io-0000/{package}");
-        let payload = serde_json::to_string(&CcInputPrediction {
-            path_specific: false,
-            bound_roots: None,
-            version: mbx_cache_cc::PREDICTION_VERSION,
-            inputs: vec![
+        // Read back and written again, so the payload is in the form a compile
+        // records.
+        let prediction: CcInputPrediction = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "inputs": [
                 format!("@include-manifest:{root}/include"),
                 format!("{root}/include/shim.h"),
                 format!("{root}/src/shim.c"),
             ],
-            environment: Vec::new(),
-            compiler_duration_ns: 0,
-            source_name: "shim.c".into(),
-            search_order_dependent: None,
-            search_order_scanned: None,
-            search_order_operands: None,
-        })
+            "environment": [],
+            "source_name": "shim.c",
+        }))
         .unwrap();
+        let payload = serde_json::to_string(&prediction).unwrap();
         let prediction = ActionPrediction {
             invocation: CacheDigest::blake3(format!("{label} invocation").as_bytes()),
             action,
