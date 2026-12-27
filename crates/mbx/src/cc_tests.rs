@@ -873,9 +873,8 @@ fn a_failed_exchange_for_both_records_still_finds_this_releases() {
         &earlier,
     )
     .unwrap();
-    let (found, searched) = found.unwrap();
+    let found = found.unwrap();
     assert_eq!(found.source_name, "current.c");
-    assert_eq!(searched, Some(CacheDigest::blake3(b"action")));
     assert_eq!(*asked.borrow(), [2, 1]);
 
     // With nothing of its own, the record an earlier release wrote is used.
@@ -891,9 +890,8 @@ fn a_failed_exchange_for_both_records_still_finds_this_releases() {
         &earlier,
     )
     .unwrap();
-    let (found, searched) = found.unwrap();
+    let found = found.unwrap();
     assert_eq!(found.source_name, "earlier.c");
-    assert_eq!(searched, None);
 
     // A record another adapter wrote is not this compile's.
     let found = find_prediction_with(
@@ -1143,9 +1141,9 @@ fn adding_a_clang_configuration_file_changes_the_directory_state() {
     assert_ne!(before, state());
 }
 
-/// A record says nothing of the result its inputs lead to after they change.
+/// A shared cache may hold another object than the one a record is about.
 #[test]
-fn a_result_other_than_the_recorded_one_is_searched() {
+fn a_shared_result_without_the_wide_text_mark_is_searched() {
     let mut prediction = CcInputPrediction {
         path_specific: false,
         bound_roots: None,
@@ -1158,21 +1156,15 @@ fn a_result_other_than_the_recorded_one_is_searched() {
         search_order_scanned: None,
         search_order_operands: None,
     };
-    let [recorded, other] = [b"recorded", b"changed!"].map(|name| CacheDigest::blake3(name));
-    let search = |prediction: &CcInputPrediction, searched| {
-        PathSearch::for_result(prediction, &recorded, searched)
-    };
-    assert_eq!(search(&prediction, Some(&recorded)), PathSearch::Done);
-    assert_eq!(search(&prediction, Some(&other)), PathSearch::Needed);
-    assert_eq!(search(&prediction, None), PathSearch::Needed);
+    assert!(needs_path_search(&prediction));
     prediction.path_specific = true;
-    assert_eq!(search(&prediction, None), PathSearch::Done);
+    assert!(!needs_path_search(&prediction));
 
     // One this release marked was searched, whatever it is tied to.
     prediction.bound_roots = Some(vec!["workspace".into()]);
-    assert_eq!(search(&prediction, None), PathSearch::Needed);
+    assert!(needs_path_search(&prediction));
     prediction.environment = vec![WIDE_TEXT_KEY.into()];
-    assert_eq!(search(&prediction, None), PathSearch::Done);
+    assert!(!needs_path_search(&prediction));
 }
 
 #[test]

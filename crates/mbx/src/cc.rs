@@ -47,7 +47,7 @@ const PREDICTION_ADAPTER: &str = "cc-path-binding-v5";
 /// hold records an earlier release wrote.
 ///
 /// That release did not look for wide or packed paths, so an object it may
-/// have stored is searched before it is used; see [`PathSearch`].
+/// have stored is searched before it is used; see [`needs_path_search`].
 const EARLIER_PREDICTION_ADAPTER: &str = "cc-path-binding-v4";
 
 /// Compile one C or C++ translation unit, consulting the cache around it.
@@ -126,7 +126,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // with the same stale prediction failing the same way on every later build.
     // Falling through compiles and republishes, which replaces it.
     let found = find_prediction(&invocation_digest, &earlier_digest)?;
-    let usable = found.and_then(|(prediction, searched)| {
+    let usable = found.and_then(|prediction| {
         let _phase = crate::phase_timing::phase("key");
         let discovered = prediction
             .discover(
@@ -135,13 +135,13 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
                 session::file_digest_cache(),
             )
             .ok()?;
-        Some((prediction, discovered, searched))
+        Some((prediction, discovered))
     });
     // Whether an action lookup actually ran. A cold compilation has no
     // prediction to build a key from, so nothing was ever asked of the cache --
     // which the summary and the TUI report separately from a lookup that missed.
     let mut lookup = LookupState::default();
-    if let Some((prediction, discovered, searched)) = usable {
+    if let Some((prediction, discovered)) = usable {
         let mut candidate = context.clone();
         discovered.clone().apply_to(&mut candidate)?;
         carry_wide_text_mark(&prediction, &mut candidate);
@@ -163,7 +163,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
             &invocation,
             &discovered,
             !verify,
-            PathSearch::for_result(&prediction, &action.digest, searched.as_ref()),
+            needs_path_search(&prediction),
             &context.path_mappings,
             &context.working_dir,
         ) {
@@ -515,7 +515,7 @@ fn publish(
             &discovered,
             false,
             // Accepted below only if it equals the object just searched.
-            PathSearch::Done,
+            false,
             &context.path_mappings,
             &context.working_dir,
         );
@@ -630,9 +630,7 @@ fn restore_flight_prediction(
         invocation,
         &discovered,
         true,
-        // A promise names the result its record is about. A local flight does
-        // not, and its inputs may have changed since.
-        PathSearch::for_result(&prediction, &action.digest, recorded_action),
+        needs_path_search(&prediction),
         &context.path_mappings,
         &context.working_dir,
     )?;
@@ -983,9 +981,6 @@ impl Portable {
                 }
             }
         }
-        if spellings.is_empty() {
-            return Retained::Roots(BTreeSet::new());
-        }
         let Ok(contents) = std::fs::read(path) else {
             // Unreadable is not evidence of cleanliness.
             return Retained::Unknown;
@@ -1087,36 +1082,17 @@ fn carry_wide_text_mark(prediction: &CcInputPrediction, context: &mut CcActionCo
     }
 }
 
-/// Whether a stored object still has to be searched for the paths that earlier
-/// releases passed over.
+/// Whether a stored object has to be searched for the paths that earlier
+/// releases passed over, which may have stored it under the same key.
 ///
-/// Those releases may have stored it under the same key, so a record counts
-/// only for the result it was made for: once an input changes, the key names
-/// another result, which nothing here has read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PathSearch {
-    Needed,
-    Done,
-}
-
-impl PathSearch {
-    /// `searched` is the result this release recorded, if it recorded one.
-    fn for_result(
-        prediction: &CcInputPrediction,
-        action: &CacheDigest,
-        searched: Option<&CacheDigest>,
-    ) -> Self {
-        // A result tied to every root is only ever used where it was built,
-        // and only a release that searched it marks one as holding wide text.
-        if searched == Some(action)
-            || prediction.path_binding() == CcPathBindingScope::EveryRoot
-            || holds_marked_wide_text(prediction)
-        {
-            Self::Done
-        } else {
-            Self::Needed
-        }
-    }
+/// A record of this release does not settle it: a shared cache keeps the first
+/// result stored under a key, which need not be the one the record is about.
+/// An object this release stores under such a key always passes the search.
+fn needs_path_search(prediction: &CcInputPrediction) -> bool {
+    // A result tied to every root is only ever used where it was built, and
+    // only a release that searched it marks one as holding wide text.
+    prediction.path_binding() != CcPathBindingScope::EveryRoot
+        && !holds_marked_wide_text(prediction)
 }
 
 /// Whether an object an earlier release may have stored holds nothing that its
@@ -1813,13 +1789,10 @@ fn versioned_invocation(adapter: &str, invocation: &CacheDigest) -> CacheDigest 
 /// This release's prediction for a compile, or failing that the one an earlier
 /// release recorded. Both are asked for at once, so a build with nothing
 /// recorded pays for one exchange with the agent, as it did before.
-///
-/// With it comes the result it was recorded for, unless an earlier release
-/// recorded it.
 fn find_prediction(
     invocation: &CacheDigest,
     earlier: &CacheDigest,
-) -> Result<Option<(CcInputPrediction, Option<CacheDigest>)>> {
+) -> Result<Option<CcInputPrediction>> {
     find_prediction_with(
         session::request_agent,
         std::env::var(session::BUILD_ENV).ok(),
@@ -1834,7 +1807,7 @@ fn find_prediction_with(
     build: Option<String>,
     invocation: &CacheDigest,
     earlier: &CacheDigest,
-) -> Result<Option<(CcInputPrediction, Option<CacheDigest>)>> {
+) -> Result<Option<CcInputPrediction>> {
     let recorded = prediction_lookups(build, invocation, earlier);
     let requests = recorded
         .clone()
@@ -1857,9 +1830,7 @@ fn find_prediction_with(
         if prediction.adapter != adapter {
             continue;
         }
-        let payload: CcInputPrediction = serde_json::from_str(&prediction.payload)?;
-        let searched = (adapter == PREDICTION_ADAPTER).then_some(prediction.action);
-        return Ok(Some((payload, searched)));
+        return Ok(Some(serde_json::from_str(&prediction.payload)?));
     }
     Ok(None)
 }
@@ -1968,7 +1939,7 @@ fn restore_result(
     invocation: &CcInvocation,
     discovered: &CcDiscoveredInputs,
     restore_outputs: bool,
-    path_search: PathSearch,
+    search_paths: bool,
     mappings: &[PathMapping],
     working_dir: &Path,
 ) -> Result<Option<CachedCompilation>> {
@@ -2075,7 +2046,7 @@ fn restore_result(
     let object = staged_files
         .first()
         .map_or(destination.as_path(), |(staged, _)| staged);
-    if path_search == PathSearch::Needed && !earlier_object_is_usable(object) {
+    if search_paths && !earlier_object_is_usable(object) {
         return Ok(None);
     }
     let staged = StagedOutputs {

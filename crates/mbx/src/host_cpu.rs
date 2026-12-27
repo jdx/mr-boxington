@@ -57,14 +57,23 @@ pub(crate) fn selects_native(flags: &str) -> bool {
             flag.replace(['"', '\''], "")
                 .rsplit_once('=')
                 .is_some_and(|(name, cpu)| {
-                    let name = name.replace('_', "-");
+                    // The option may itself be a value, as in `RUSTFLAGS=-C…`.
+                    let name = name.rsplit('=').next().unwrap_or(name).replace('_', "-");
                     // A C compiler takes extensions after the name, and
                     // Clang ignores its letter case.
                     let cpu = cpu.split('+').next().unwrap_or(cpu);
                     (cpu.eq_ignore_ascii_case("native") || cpu.eq_ignore_ascii_case("host"))
-                        && (name.ends_with("target-cpu")
-                            || name.ends_with("tune-cpu")
-                            || matches!(name.as_str(), "-march" | "-mcpu" | "-mtune"))
+                        && matches!(
+                            name.as_str(),
+                            // Bare after `--codegen=`, or a separate `-C` or `-Z`.
+                            "target-cpu"
+                                | "-Ctarget-cpu"
+                                | "tune-cpu"
+                                | "-Ztune-cpu"
+                                | "-march"
+                                | "-mcpu"
+                                | "-mtune"
+                        )
                 })
         })
 }
@@ -195,6 +204,12 @@ attributes #0 = { nounwind "probe-stack"="inline-asm" "target-cpu"="znver4" "tar
             "-mtune=native -g",
             "-mcpu=native+crc",
             "-mcpu=Native",
+            "-C target-cpu=native",
+            "--codegen=target-cpu=native",
+            "--codegen target_cpu=native",
+            "-Ztune-cpu=native",
+            "RUSTFLAGS=-Ctarget-cpu=native",
+            "-Z tune-cpu=native",
         ] {
             assert!(selects_native(flags), "{flags}");
         }
@@ -205,6 +220,8 @@ attributes #0 = { nounwind "probe-stack"="inline-asm" "target-cpu"="znver4" "tar
             "-Ctarget-cpu=znver4",
             "-Lnative=/usr/lib",
             "--cfg=backend=native",
+            "-Dtarget_cpu=\\\"native\\\"",
+            "-Dtarget_cpu=native",
         ] {
             assert!(!selects_native(flags), "{flags}");
         }
