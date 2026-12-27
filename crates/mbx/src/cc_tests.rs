@@ -1132,15 +1132,30 @@ fn adding_a_clang_configuration_file_changes_the_directory_state() {
 
 #[test]
 fn directories_clang_reports_are_searched_for_configuration_files() {
-    let directories = configuration_directories(
-        Path::new("/opt/bin/clang"),
+    let directories = reported_configuration_directories(
         "clang version 21.1.8\nConfiguration file: /sys tem/a.cfg\n\
          System configuration file directory: /sys tem\n\
          User configuration file directory: /user\n",
     );
-    for expected in ["/opt/bin", "/etc/clang", "/sys tem", "/user"] {
-        assert!(directories.contains(&expected.into()), "{expected}");
-    }
+    assert!(directories.eq(["/sys tem", "/user"].map(PathBuf::from)));
+}
+
+/// Such as a wrapper that makes a new directory for every call.
+#[cfg(unix)]
+#[test]
+fn a_clang_that_always_names_another_configuration_directory_is_not_identified() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let driver = directory.path().join("clang");
+    std::fs::write(
+        &driver,
+        "#!/bin/sh\necho \"User configuration file directory: /new/$$\" >&2\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let error = clang_configuration(&driver, &[], "").unwrap_err();
+    assert!(error.to_string().contains("keeps changing"), "{error}");
 }
 
 /// A shared cache may hold another object than the one a record is about.

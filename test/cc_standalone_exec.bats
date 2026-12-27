@@ -338,6 +338,7 @@ EOF
     skip "clang is not available"
   fi
   local project="$BATS_TEST_TMPDIR/added" bin="$BATS_TEST_TMPDIR/bin" selected
+  local report="$BATS_TEST_TMPDIR/report.json"
   export USER_CONFIG="$BATS_TEST_TMPDIR/user" SYSTEM_CONFIG="$BATS_TEST_TMPDIR/system"
   TARGET="--target=$(clang -dumpmachine)"
   export TARGET
@@ -351,6 +352,7 @@ EOF
 
   # A wrapper chooses the directories for every call, or only for a target.
   for selected in '*' '*--target=*'; do
+    export MBX_CACHE_DIR="$BATS_TEST_TMPDIR/store-${#selected}"
     rm -f "$USER_CONFIG/profile.cfg"
     cat >"$bin/clang" <<EOF
 #!/bin/sh
@@ -366,11 +368,17 @@ EOF
 
     # Clang prefers the user's file. One session remembers what Clang reported.
     # shellcheck disable=SC2016 # expanded by the inner shell
-    run "$MBX_BIN" exec sh -ec '
+    MBX_STATS_REPORT="$report" run "$MBX_BIN" exec sh -ec '
+      clang "$TARGET" -c value.c -o value.o
       clang "$TARGET" -c value.c -o value.o
       cp value.o one.o
       printf -- "-Wl,-z,relro\n-DVALUE=2\n" >"$USER_CONFIG/profile.cfg"
       clang "$TARGET" -c value.c -o value.o'
+    assert_success
+    # Only the repeated compile is a hit, and none is left uncached.
+    run grep -E '"hits"[[:space:]]*:[[:space:]]*1,' "$report"
+    assert_success
+    run grep -E '"bypasses"[[:space:]]*:[[:space:]]*\{\}' "$report"
     assert_success
     "$bin/clang" "$TARGET" -c value.c -o expected.o
     run cmp value.o expected.o
@@ -378,6 +386,35 @@ EOF
     run cmp one.o value.o
     assert_failure
   done
+}
+
+@test "a relative Clang configuration directory is read from each working directory" {
+  if ! command -v clang >/dev/null 2>&1; then
+    skip "clang is not available"
+  fi
+  local root="$BATS_TEST_TMPDIR/relative" bin="$BATS_TEST_TMPDIR/bin" name
+  mkdir -p "$bin" "$root/a/config" "$root/b/config"
+  printf '#!/bin/sh\nexec "%s" --config-user-dir=config "$@"\n' "$(command -v clang)" >"$bin/clang"
+  chmod +x "$bin/clang"
+  for name in a b; do
+    echo 'int value(void) { return VALUE; }' >"$root/$name/value.c"
+    echo '-DVALUE=1' >"$root/$name/config/clang.cfg"
+  done
+  if [[ "$(cd "$root/a" && "$bin/clang" -v 2>&1)" != *"Configuration file: $root/a/config/clang.cfg"* ]]; then
+    skip "this clang does not read a configuration file from --config-user-dir"
+  fi
+  export PATH="$bin:$PATH"
+  cd "$root"
+
+  run "$MBX_BIN" exec sh -ec '
+    (cd a && clang -c value.c -o value.o)
+    (cd b && clang -c value.c -o value.o)
+    echo -DVALUE=2 >b/config/clang.cfg
+    (cd b && clang -c value.c -o value.o)'
+  assert_success
+  (cd b && "$bin/clang" -c value.c -o expected.o)
+  run cmp b/value.o b/expected.o
+  assert_success
 }
 
 @test "a failing command's exit code passes through" {

@@ -1495,37 +1495,60 @@ fn clang_configuration(
     selection: &[String],
     description: &str,
 ) -> Result<Option<String>> {
-    let report_while_unchanged = |directories: &[PathBuf]| {
-        let state = configuration_directories_state(directories);
-        let memo = executable.join(format!("mbx-configuration {state} {}", selection.join(" ")));
-        probe_driver(executable, selection, &memo)
-    };
-    let mut directories = configuration_directories(executable, description);
-    let mut report = report_while_unchanged(&directories)?;
-    // A wrapper may choose other directories for this target than it does
-    // without one.
-    let selected = reported_configuration_directories(&report)
-        .filter(|directory| !directories.contains(directory))
-        .collect::<Vec<_>>();
-    if !selected.is_empty() {
-        directories.extend(selected);
-        report = report_while_unchanged(&directories)?;
+    let mut directories = configuration_directories(executable);
+    let standard = directories.len();
+    let mut reported = description.to_owned();
+    // The directories a wrapper chooses can depend on the target, and on the
+    // working directory when it names them by a relative path. A report made
+    // elsewhere is then remembered under another key, and one that names a
+    // directory not watched yet is asked for again.
+    for _ in 0..MAX_CONFIGURATION_PROBES {
+        for directory in reported_configuration_directories(&reported) {
+            if !directories.contains(&directory) {
+                directories.push(directory);
+            }
+        }
+        let state = configuration_directories_state(&directories);
+        let place = if directories.len() > standard {
+            let directory = std::env::current_dir()?;
+            CacheDigest::blake3(directory.as_os_str().as_encoded_bytes()).hash
+        } else {
+            String::new()
+        };
+        let memo = executable.join(format!(
+            "mbx-configuration {state} {place} {}",
+            selection.join(" ")
+        ));
+        reported = probe_driver(executable, selection, &memo)?;
+        if reported_configuration_directories(&reported)
+            .any(|directory| !directories.contains(&directory))
+        {
+            continue;
+        }
+        let files = reported
+            .lines()
+            .filter_map(|line| line.strip_prefix("Configuration file: "))
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        if files.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(configuration_digest(files)?));
     }
-    let files = report
-        .lines()
-        .filter_map(|line| line.strip_prefix("Configuration file: "))
-        .map(PathBuf::from)
-        .collect::<Vec<_>>();
-    if files.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(configuration_digest(files)?))
+    Err(CcBypassReason::CompilerIdentityUnavailable(
+        "the compiler keeps changing where it looks for configuration files".into(),
+    )
+    .into())
 }
 
+/// How often to ask a driver that names further configuration directories.
+/// Three settles one that depends on both the target and the working directory.
+const MAX_CONFIGURATION_PROBES: usize = 4;
+
 /// Directories Clang may look for configuration files in: its own, by either
-/// spelling, those distributions build it to use, and those named in
-/// `description`, which a wrapper may have chosen with `--config-user-dir`.
-fn configuration_directories(executable: &Path, description: &str) -> Vec<PathBuf> {
+/// spelling, and those distributions build it to use. It reports any others,
+/// such as those a wrapper chooses with `--config-user-dir`.
+fn configuration_directories(executable: &Path) -> Vec<PathBuf> {
     let resolved = std::fs::canonicalize(executable).ok();
     [Some(executable), resolved.as_deref()]
         .into_iter()
@@ -1541,7 +1564,6 @@ fn configuration_directories(executable: &Path, description: &str) -> Vec<PathBu
             .map(PathBuf::from),
         )
         .chain(std::env::home_dir().map(|home| home.join(".config/clang")))
-        .chain(reported_configuration_directories(description))
         .collect()
 }
 
