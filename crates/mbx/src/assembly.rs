@@ -91,14 +91,6 @@ fn is_include_directive(before: &[u8], after: &[u8]) -> bool {
     }) {
         return false;
     }
-    let operand_follows = || {
-        // A string, which may be escaped, in the next literal, or a macro's
-        // argument.
-        matches!(
-            skip_comments(after).first(),
-            None | Some(b'"' | b'\\' | b'$')
-        )
-    };
     match before.last() {
         // An escape ends a line or a word of the assembly, as in `nop\n.include`.
         _ if ends_with_escape(before) => true,
@@ -108,7 +100,7 @@ fn is_include_directive(before: &[u8], after: &[u8]) -> bool {
         // `stringify!($before.include "file")`, where it can be a `;`.
         Some(last) if is_name_byte(*last) || *last == b'.' => {
             let name = before.iter().rev().take_while(|byte| is_name_byte(**byte));
-            before.iter().rev().nth(name.count()) == Some(&b'$') && operand_follows()
+            before.iter().rev().nth(name.count()) == Some(&b'$') && operand_may_follow(after)
         }
         // Either a statement of its own or, in Rust, a line of a method chain
         // or a field of what the bracket closes.
@@ -118,7 +110,7 @@ fn is_include_directive(before: &[u8], after: &[u8]) -> bool {
                 || matches!(last, b')' | b']' | b'}' | b'?')
                 || before.ends_with(b"*/") =>
         {
-            operand_follows()
+            operand_may_follow(after)
         }
         _ => true,
     }
@@ -128,25 +120,40 @@ fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// What follows the whitespace and comments `text` begins with, which rustc
-/// removes from what a macro is given. Nothing does after a block comment that
-/// is not closed or holds another, since they nest in Rust but not in assembly,
-/// nor after a longer line than anyone writes. Either also keeps many comments
-/// from being searched to the same distant end.
-fn skip_comments(text: &[u8]) -> &[u8] {
-    const LINE_LIMIT: usize = 4096;
-    let mut text = text.trim_ascii_start();
+/// Whether `text` begins with what can be the operand of a directive: a string,
+/// which may be escaped, in the next literal, or a macro's argument. Whitespace
+/// and comments can come first, since rustc removes them from what a macro is
+/// given.
+///
+/// A block comment that is not closed or holds another counts, since they nest
+/// in Rust but not in assembly. So does anything not settled within a short
+/// distance, or many mentions could each search the same long text.
+fn operand_may_follow(text: &[u8]) -> bool {
+    const LIMIT: usize = 1024;
+    let goes_on = text.len() > LIMIT;
+    let mut text = &text[..text.len().min(LIMIT)];
     loop {
-        let after = if let Some(comment) = text.strip_prefix(b"/*") {
-            memchr::memmem::find(comment, b"*/")
-                .filter(|end| memchr::memmem::find(&comment[..*end], b"/*").is_none())
-                .map(|end| &comment[end + 2..])
+        text = text.trim_ascii_start();
+        if let Some(comment) = text.strip_prefix(b"/*") {
+            match memchr::memmem::find(comment, b"*/") {
+                Some(end) if memchr::memmem::find(&comment[..end], b"/*").is_none() => {
+                    text = &comment[end + 2..];
+                }
+                _ => return true,
+            }
         } else if text.starts_with(b"//") {
-            memchr::memchr(b'\n', &text[..text.len().min(LINE_LIMIT)]).map(|end| &text[end..])
+            match memchr::memchr(b'\n', text) {
+                Some(end) => text = &text[end..],
+                // An operand cannot follow a comment that ends the file.
+                None => return goes_on,
+            }
         } else {
-            return text;
-        };
-        text = after.unwrap_or_default().trim_ascii_start();
+            // Rust takes some other characters for whitespace, and the limit may
+            // have cut the start of a comment in two.
+            return text.first().is_none_or(|next| {
+                matches!(next, b'"' | b'\\' | b'$') || next.is_ascii_control() || !next.is_ascii()
+            }) || (goes_on && text == b"/");
+        }
     }
 }
 
@@ -573,6 +580,8 @@ mod tests {
             ".text\n.include/**/ /* macros */\"macros.inc\"",
             ".text\n.include /* macros",
             "stringify!(nop; .include /* a /* b */ c */ \"macros.inc\")",
+            "stringify!(nop; .include\u{200e}\"macros.inc\")",
+            "stringify!(nop; .include\u{b}\"macros.inc\")",
             "stringify!(nop; .include // macros\n \"macros.inc\")",
             "stringify!(nop; .include // a\n /* b */ // c\n \"macros.inc\")",
             "load().include /* flag */ && x;\n.include /* macros */ \"macros.inc\"",
@@ -617,6 +626,7 @@ mod tests {
             "load().include /* flag */ && x",
             "all[0].include/* a */ /* b */;",
             "self.form\n    .include // see https://example.com\n    .any()",
+            "self.form\n    .include // the last line",
             "self.form\n    .include\n    .any()",
             "match self.form\n    .include\n{",
             "\"tsconfig.include\"",
@@ -626,6 +636,19 @@ mod tests {
             "",
         ] {
             assert!(!names_a_file_directive(text.as_bytes()), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_operand_far_from_the_directive_is_not_ruled_out() {
+        for length in 1000..1040 {
+            for comment in ["/* a */", "// a\n"] {
+                let text = format!("nop\n.include{}{comment} \"a.inc\"", " ".repeat(length));
+                assert!(
+                    names_a_file_directive(text.as_bytes()),
+                    "{length} {comment}"
+                );
+            }
         }
     }
 
