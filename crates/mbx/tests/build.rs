@@ -906,10 +906,15 @@ fn mid_compilation_input_edit_discards_the_result(assembly: &str) {
 #[cfg(unix)]
 #[test]
 fn state_that_cannot_be_removed_does_not_compile_an_announced_crate_again() {
-    // The second kind is compiled without the cache from the start.
-    for manifest in ["", "\n[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n"] {
+    // The second kind is compiled without the cache from the start, and has
+    // state only outside CI.
+    let local: &[_] = &[("CI", "0"), ("GITHUB_ACTIONS", "0")];
+    for (manifest, environment) in [
+        ("", &[][..]),
+        ("\n[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n", local),
+    ] {
         let Some((compiled, succeeded, stderr)) =
-            build_with_state_that_cannot_be_removed(manifest, &[])
+            build_with_state_that_cannot_be_removed(manifest, environment)
         else {
             return;
         };
