@@ -95,7 +95,7 @@ fn is_include_directive(before: &[u8], after: &[u8]) -> bool {
         // A string, which may be escaped, in the next literal, or a macro's
         // argument.
         matches!(
-            skip_block_comments(after).first(),
+            skip_comments(after).first(),
             None | Some(b'"' | b'\\' | b'$')
         )
     };
@@ -128,15 +128,26 @@ fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// What follows the whitespace and block comments `text` begins with. Nothing
-/// does when the last of them is not closed.
-fn skip_block_comments(text: &[u8]) -> &[u8] {
+/// What follows the whitespace and comments `text` begins with, which rustc
+/// removes from what a macro is given. Nothing does after a block comment that
+/// is not closed or holds another, since they nest in Rust but not in assembly,
+/// nor after a longer line than anyone writes. Either also keeps many comments
+/// from being searched to the same distant end.
+fn skip_comments(text: &[u8]) -> &[u8] {
+    const LINE_LIMIT: usize = 4096;
     let mut text = text.trim_ascii_start();
-    while let Some(comment) = text.strip_prefix(b"/*") {
-        text = memchr::memmem::find(comment, b"*/")
-            .map_or(&[][..], |end| comment[end + 2..].trim_ascii_start());
+    loop {
+        let after = if let Some(comment) = text.strip_prefix(b"/*") {
+            memchr::memmem::find(comment, b"*/")
+                .filter(|end| memchr::memmem::find(&comment[..*end], b"/*").is_none())
+                .map(|end| &comment[end + 2..])
+        } else if text.starts_with(b"//") {
+            memchr::memchr(b'\n', &text[..text.len().min(LINE_LIMIT)]).map(|end| &text[end..])
+        } else {
+            return text;
+        };
+        text = after.unwrap_or_default().trim_ascii_start();
     }
-    text
 }
 
 /// Whether `text` ends with an escape that stands for one character, other than
@@ -561,6 +572,10 @@ mod tests {
             ".macro load a\n\\a\\().include \"macros.inc\"\n.endm",
             ".text\n.include/**/ /* macros */\"macros.inc\"",
             ".text\n.include /* macros",
+            "stringify!(nop; .include /* a /* b */ c */ \"macros.inc\")",
+            "stringify!(nop; .include // macros\n \"macros.inc\")",
+            "stringify!(nop; .include // a\n /* b */ // c\n \"macros.inc\")",
+            "load().include /* flag */ && x;\n.include /* macros */ \"macros.inc\"",
             ".macro load file\n.include \\file\n.endm",
             r#"asm!("nop\n.include \"macros.inc\"")"#,
             r#"asm!("nop\t.include\t\"macros.inc\"")"#,
@@ -601,6 +616,7 @@ mod tests {
             "macro_rules! get { ($c:expr) => { $c.include && $c.exclude } }",
             "load().include /* flag */ && x",
             "all[0].include/* a */ /* b */;",
+            "self.form\n    .include // see https://example.com\n    .any()",
             "self.form\n    .include\n    .any()",
             "match self.form\n    .include\n{",
             "\"tsconfig.include\"",
