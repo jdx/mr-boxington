@@ -1354,8 +1354,24 @@ fn compile_cached(
             },
         )
     {
-        incremental::remove_finished_sessions(directory)
-            .wrap_err("incremental state that may hide a changed file was kept")?;
+        let removed = incremental::remove_finished_sessions(directory)
+            .wrap_err("incremental state that may hide a changed file was kept");
+        if let Err(error) = removed {
+            // An error has the crate compiled again without mbx. Once Cargo has
+            // heard of the metadata, crates may be compiling against it, and
+            // Cargo takes hearing of it twice for an error.
+            if !(announced
+                || replaces_announced
+                || (forwarded && announces_artifact(&output.stderr)))
+            {
+                return Err(error);
+            }
+            if deferred {
+                release_held(&output, &heard)?;
+            }
+            discard_compiler_result(&outputs, &error);
+            return Ok(ExitCode::FAILURE);
+        }
     }
     // This process reaped rustc, and rustc reaped its linker, so the growth of
     // the children's total is the compiler process tree's. A build server

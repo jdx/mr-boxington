@@ -901,6 +901,76 @@ fn mid_compilation_input_edit_discards_the_result(assembly: &str) {
     );
 }
 
+/// State that has to go but cannot be removed fails the build once Cargo knows
+/// of the metadata, rather than compiling the crate a second time.
+#[cfg(unix)]
+#[test]
+fn state_that_cannot_be_removed_does_not_compile_an_announced_crate_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Permissions do not stop root.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    write_dependent_project(project.path());
+    // Only the dep-info tells that this file is part of the crate.
+    std::fs::write(
+        project.path().join("base/src/assembly.txt"),
+        "// `.incbin`\n\"\"",
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("base/src/lib.rs"),
+        "core::arch::global_asm!(include!(\"assembly.txt\"));\npub fn value() -> u32 { 0 }\n",
+    )
+    .unwrap();
+    let wrapper = project.path().join("locking-rustc");
+    let compiled = project.path().join("compiled");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\n\"$TEST_REAL_RUSTC\" \"$@\"\nstatus=$?\ncase \" $* \" in\n  *\" --crate-name base \"*)\n    echo compiled >> \"$TEST_COMPILED\"\n    find \"$MBX_CACHE_DIR/incremental\" -type d -name 'base-*' -exec chmod 555 {} +\n    ;;\nesac\nexit \"$status\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = mbx_command()
+        .current_dir(project.path())
+        .args(["build", "--offline"])
+        .env("MBX_CACHE_DIR", store.path())
+        .env("MBX_TARGET_VIEWS", "0")
+        .env("CARGO_INCREMENTAL", "0")
+        .env("RUSTC", &wrapper)
+        .env("TEST_REAL_RUSTC", which::which("rustc").unwrap())
+        .env("TEST_COMPILED", &compiled)
+        .env_remove("MBX_SOCKET")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .output()
+        .unwrap();
+    // Let the store be removed.
+    let restored = Command::new("chmod")
+        .args(["-R", "u+w"])
+        .arg(store.path())
+        .status()
+        .unwrap();
+    assert!(restored.success());
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        std::fs::read_to_string(&compiled).unwrap(),
+        "compiled\n",
+        "{stderr}"
+    );
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("incremental state that may hide a changed file was kept"),
+        "{stderr}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_mid_compilation_build_script_edit_discards_the_execution_only_result() {
