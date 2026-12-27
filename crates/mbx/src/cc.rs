@@ -1091,13 +1091,16 @@ fn discover(
     {
         files.insert(absolute(&path, &context.working_dir));
     }
-    invocation.validate_discovered_inputs(files.iter().map(PathBuf::as_path))?;
-    Ok(CcDiscoveredInputs::collect(
+    let discovered = CcDiscoveredInputs::collect(
         &context.working_dir,
         files.clone(),
         manifest_directories(invocation, context, &files),
         session::file_digest_cache(),
-    )?)
+    )?;
+    // After collecting, which refuses anything but a regular file: opening a
+    // pipe the compiler drained would wait for a writer that is gone.
+    invocation.validate_discovered_inputs(&discovered)?;
+    Ok(discovered)
 }
 
 /// Directories a shadowing header could appear in that are known before the

@@ -9,7 +9,6 @@ use mbx_cache_core::{
     FileSnapshot, RecordedFileDigest, digest_file, digest_file_validated,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -19,8 +18,6 @@ pub const INCLUDE_MANIFEST_PREFIX: &str = "@include-manifest:";
 /// Directives whose operands are consumed by the assembler, after the
 /// compiler has finished producing its dependency list.
 const ASSEMBLER_INPUT_DIRECTIVES: &[&[u8]] = &[b".include", b".incbin", b".sinclude"];
-
-const SCAN_CHUNK_BYTES: usize = 64 * 1024;
 
 /// A parsed GNU-style dependency list.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1198,66 +1195,25 @@ fn include_names_with(
     Ok(names)
 }
 
-/// Whether a preprocessor input can make the assembler read another file.
+/// Whether preprocessed assembly can make the assembler read another file.
 ///
 /// Searching for the directive text, including in comments and inactive
 /// conditional branches, deliberately accepts false positives. Missing a real
 /// directive would publish an object whose complete inputs are absent from the
 /// key; bypassing an otherwise cacheable object is the safe outcome instead.
-pub(crate) fn contains_assembler_input_directive(path: &Path) -> Result<bool, CcBypassReason> {
-    let needles = ASSEMBLER_INPUT_DIRECTIVES;
-    let file = std::fs::File::open(path).map_err(|error| CcBypassReason::InputRead {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })?;
-    let longest = needles
-        .iter()
-        .map(|needle| needle.len())
-        .max()
-        .unwrap_or_default();
-    let mut reader = std::io::BufReader::new(file);
-    let mut window = Vec::with_capacity(SCAN_CHUNK_BYTES + longest);
-    let mut chunk = vec![0_u8; SCAN_CHUNK_BYTES];
-    loop {
-        let read = reader
-            .read(&mut chunk)
-            .map_err(|error| CcBypassReason::InputRead {
-                path: path.to_path_buf(),
-                message: error.to_string(),
-            })?;
-        if read == 0 {
-            return Ok(false);
-        }
-        window.extend_from_slice(&chunk[..read]);
-        // Every directive begins with a dot and an ASCII letter. Search for
-        // that letter in either case, then check the dot and complete token.
-        // Searching for the letter also skips runs of dots in assembly labels.
-        if needles.iter().any(|needle| {
-            memchr::memchr2_iter(needle[1], needle[1].to_ascii_uppercase(), &window).any(|offset| {
-                offset.checked_sub(1).is_some_and(|start| {
-                    window[start..]
-                        .get(..needle.len())
-                        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(needle))
-                })
+pub(crate) fn mentions_assembler_input(text: &[u8]) -> bool {
+    // Every directive begins with a dot and an ASCII letter. Search for that
+    // letter in either case, then check the dot and complete token. Searching
+    // for the letter also skips runs of dots in assembly labels.
+    ASSEMBLER_INPUT_DIRECTIVES.iter().any(|directive| {
+        memchr::memchr2_iter(directive[1], directive[1].to_ascii_uppercase(), text).any(|offset| {
+            offset.checked_sub(1).is_some_and(|start| {
+                text[start..]
+                    .get(..directive.len())
+                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(directive))
             })
-        }) {
-            return Ok(true);
-        }
-        let keep = window.len().saturating_sub(longest.saturating_sub(1));
-        window.drain(..keep);
-    }
-}
-
-/// Whether inline assembly in a C or C++ input can make the assembler read
-/// another file.
-pub(crate) fn contains_inline_assembler_input_directive(
-    path: &Path,
-) -> Result<bool, CcBypassReason> {
-    let contents = std::fs::read(path).map_err(|error| CcBypassReason::InputRead {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })?;
-    Ok(names_assembler_input(&contents))
+        })
+    })
 }
 
 /// Whether C or C++ text names a directive that reads a file.
@@ -1285,6 +1241,8 @@ fn can_take_operand(rest: &[u8]) -> bool {
     {
         return false;
     }
+    // Stop at a line break: it ends a macro's definition, so a parenthesis on
+    // the next line says nothing about the name before it.
     let next = rest.iter().find(|byte| !matches!(byte, b' ' | b'\t'));
     // A call, an assignment, or a further member access; a backquote only
     // occurs in prose.

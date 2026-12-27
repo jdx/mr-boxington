@@ -841,3 +841,17 @@ SOURCE
     assert_success
   done
 }
+
+@test "a header read from a pipe is not opened again after the compile" {
+  command -v timeout >/dev/null || skip "needs timeout to notice a hang"
+  local project="$BATS_TEST_TMPDIR/pipe"
+  mkdir -p "$project"
+  cd "$project"
+  echo 'version = 4' >Cargo.lock
+  mkfifo pipe.h
+  printf '#include "pipe.h"\nint b;\n' >pipe.c
+  echo 'int a;' >pipe.h 3>&- &
+  run timeout 60 "$MBX_BIN" exec cc -c pipe.c -o pipe.o
+  assert_success
+  assert [ -f pipe.o ]
+}

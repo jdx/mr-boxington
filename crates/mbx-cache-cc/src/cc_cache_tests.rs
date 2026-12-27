@@ -2106,6 +2106,16 @@ fn preprocessed_assembly_is_admitted_and_plain_assembly_is_not() {
     }
 }
 
+fn collect_file(path: &Path) -> CcDiscoveredInputs {
+    CcDiscoveredInputs::collect(
+        path.parent().unwrap(),
+        BTreeSet::from([path.to_path_buf()]),
+        BTreeSet::new(),
+        &mbx_cache_core::NoFileDigestCache,
+    )
+    .unwrap()
+}
+
 #[test]
 fn assembler_input_directives_bypass_assembly_and_inline_assembly() {
     let directory = tempfile::tempdir().unwrap();
@@ -2115,7 +2125,7 @@ fn assembler_input_directives_bypass_assembly_and_inline_assembly() {
         std::fs::write(&source, format!("{directive} \"constants.inc\"\n")).unwrap();
         assert_eq!(
             assembly
-                .validate_discovered_inputs([source.as_path()])
+                .validate_discovered_inputs(&collect_file(&source))
                 .unwrap_err()
                 .kind(),
             "assembler-input-directive",
@@ -2126,14 +2136,14 @@ fn assembler_input_directives_bypass_assembly_and_inline_assembly() {
     let c = CcInvocation::parse(&argv(&["-c", "-o", "a.o", "a.c"])).unwrap();
     std::fs::write(&source, r#"__asm__(".incbin \"blob\"");"#).unwrap();
     assert_eq!(
-        c.validate_discovered_inputs([source.as_path()])
+        c.validate_discovered_inputs(&collect_file(&source))
             .unwrap_err()
             .kind(),
         "assembler-input-directive"
     );
     let preprocess = CcInvocation::parse(&argv(&["-E", "-o", "a.i", "a.c"])).unwrap();
     preprocess
-        .validate_discovered_inputs([source.as_path()])
+        .validate_discovered_inputs(&collect_file(&source))
         .expect("preprocessing assembles nothing");
 }
 
@@ -2155,6 +2165,15 @@ fn a_definition_that_names_an_assembler_input_is_refused() {
         "{error}"
     );
     CcInvocation::parse(&argv(&["-DGET=opts.include()", "-c", "-o", "a.o", "a.c"])).unwrap();
+
+    // `-E` writes the directive out as text, wherever it stands.
+    let define = r#"-DEMBED=".incbin \"secret\"""#;
+    for arguments in [
+        ["-E", define, "-o", "a.i", "a.c"],
+        [define, "-E", "-o", "a.i", "a.c"],
+    ] {
+        CcInvocation::parse(&argv(&arguments)).unwrap();
+    }
 }
 
 /// A release that did not look at C left records with no word on it, and a
@@ -2164,20 +2183,11 @@ fn a_prediction_rescans_contents_it_does_not_vouch_for() {
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("a.c");
     let invocation = CcInvocation::parse(&argv(&["-c", "-o", "a.o", "a.c"])).unwrap();
-    let collect = || {
-        CcDiscoveredInputs::collect(
-            directory.path(),
-            BTreeSet::from([source.clone()]),
-            BTreeSet::new(),
-            &mbx_cache_core::NoFileDigestCache,
-        )
-        .unwrap()
-    };
     let mut earlier = header_heavy_prediction();
     assert_eq!(earlier.assembler_scanned, None);
 
     std::fs::write(&source, "int a;").unwrap();
-    let clean = collect();
+    let clean = collect_file(&source);
     earlier
         .confirm_assembler_inputs(&invocation, &clean)
         .unwrap();
@@ -2190,7 +2200,7 @@ fn a_prediction_rescans_contents_it_does_not_vouch_for() {
         .unwrap();
 
     std::fs::write(&source, r#"__asm__(".incbin \"blob\"");"#).unwrap();
-    let embeds = collect();
+    let embeds = collect_file(&source);
     for mut prediction in [header_heavy_prediction(), earlier] {
         assert_eq!(
             prediction
@@ -2200,6 +2210,24 @@ fn a_prediction_rescans_contents_it_does_not_vouch_for() {
             "assembler-input-directive"
         );
     }
+}
+
+/// A pass is recorded against the digests taken earlier, so it must not come
+/// from other contents that happened to be there when the scan ran.
+#[test]
+fn a_scan_of_other_contents_vouches_for_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("a.c");
+    let invocation = CcInvocation::parse(&argv(&["-c", "-o", "a.o", "a.c"])).unwrap();
+    std::fs::write(&source, r#"__asm__(".incbin \"blob\"");"#).unwrap();
+    let embeds = collect_file(&source);
+    std::fs::write(&source, "int a;").unwrap();
+    let mut prediction = header_heavy_prediction();
+    assert!(matches!(
+        prediction.confirm_assembler_inputs(&invocation, &embeds),
+        Err(CcBypassReason::InputChanged(path)) if path == source
+    ));
+    assert_eq!(prediction.assembler_scanned, None);
 }
 
 #[test]

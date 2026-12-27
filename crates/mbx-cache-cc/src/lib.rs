@@ -1220,20 +1220,32 @@ impl CcInvocation {
     /// directive counts. In C and C++ a mention that can only be ordinary code,
     /// such as a call to a method named `include`, does not. A directive whose
     /// name is put together from pieces (`"." "incbin"`) is not seen.
-    pub fn validate_discovered_inputs<'a>(
+    ///
+    /// The contents read here must be the ones `discovered` was digested from:
+    /// a pass is recorded against those digests, so it may not come from a
+    /// file that was swapped in between.
+    pub fn validate_discovered_inputs(
         &self,
-        paths: impl IntoIterator<Item = &'a Path>,
+        discovered: &CcDiscoveredInputs,
     ) -> Result<(), CcBypassReason> {
         let reads_a_file = if self.preprocessed_assembly {
-            depfile::contains_assembler_input_directive
+            depfile::mentions_assembler_input
         } else if self.inline_assembly {
-            depfile::contains_inline_assembler_input_directive
+            depfile::names_assembler_input
         } else {
             return Ok(());
         };
-        for path in paths {
-            if reads_a_file(path)? {
-                return Err(CcBypassReason::AssemblerInputDirective(path.to_path_buf()));
+        for input in discovered.files() {
+            let contents =
+                std::fs::read(&input.path).map_err(|error| CcBypassReason::InputRead {
+                    path: input.path.clone(),
+                    message: error.to_string(),
+                })?;
+            if reads_a_file(&contents) {
+                return Err(CcBypassReason::AssemblerInputDirective(input.path.clone()));
+            }
+            if CacheDigest::blake3(&contents) != input.digest {
+                return Err(CcBypassReason::InputChanged(input.path.clone()));
             }
         }
         Ok(())
@@ -1392,8 +1404,7 @@ impl CcInputPrediction {
     ) -> Result<(), CcBypassReason> {
         let contents = scanned_contents(&discovered.inputs);
         if self.assembler_scanned.as_ref() != Some(&contents) {
-            invocation
-                .validate_discovered_inputs(discovered.files().map(|input| input.path.as_path()))?;
+            invocation.validate_discovered_inputs(discovered)?;
             self.assembler_scanned = Some(contents);
         }
         Ok(())
@@ -2221,6 +2232,9 @@ struct Parser<'a> {
     preprocessed_assembly: bool,
     compiling: bool,
     preprocessing: bool,
+    /// The first `-D` whose value names a directive that reads a file. Only
+    /// refused once every flag is known, since `-E` assembles nothing.
+    assembler_input_definition: Option<PathBuf>,
     dependency: DependencyRequest,
 }
 
@@ -2254,6 +2268,7 @@ impl<'a> Parser<'a> {
             preprocessed_assembly: false,
             compiling: false,
             preprocessing: false,
+            assembler_input_definition: None,
             dependency: DependencyRequest::default(),
         }
     }
@@ -2282,6 +2297,11 @@ impl<'a> Parser<'a> {
         let output = self.output.clone().ok_or(CcBypassReason::MissingOutput)?;
         if self.preprocessing && output == Path::new("-") {
             return Err(CcBypassReason::NonObjectOutput("-E -o -".into()));
+        }
+        if !self.preprocessing
+            && let Some(definition) = self.assembler_input_definition
+        {
+            return Err(CcBypassReason::AssemblerInputDirective(definition));
         }
         // GCC interprets -o as the dependency output with -E -MD unless -MF
         // is explicit. Do not turn that command into a different operation.
@@ -2605,10 +2625,10 @@ impl<'a> Parser<'a> {
                 reject_hidden_timestamp(&definition)?;
                 // A definition is not a file, so the scan of the inputs would
                 // not see a directive in it.
-                if depfile::names_assembler_input(definition.as_bytes()) {
-                    return Err(CcBypassReason::AssemblerInputDirective(
-                        described_definition(&definition),
-                    ));
+                if self.assembler_input_definition.is_none()
+                    && depfile::names_assembler_input(definition.as_bytes())
+                {
+                    self.assembler_input_definition = Some(described_definition(&definition));
                 }
             }
             self.parsed

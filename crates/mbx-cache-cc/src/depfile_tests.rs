@@ -4,30 +4,17 @@ use mbx_cache_core::NoFileDigestCache;
 use std::collections::BTreeSet;
 
 #[test]
-fn assembler_directives_are_found_across_every_chunk_boundary_split() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("input.S");
+fn assembler_directives_are_found_in_either_case() {
     for directive in ASSEMBLER_INPUT_DIRECTIVES {
-        for uppercase in [false, true] {
-            let directive = if uppercase {
-                directive.to_ascii_uppercase()
-            } else {
-                directive.to_vec()
-            };
-            for split in 0..=directive.len() {
-                let mut bytes = vec![b'x'; SCAN_CHUNK_BYTES - split];
-                bytes.extend_from_slice(&directive);
-                std::fs::write(&path, bytes).unwrap();
-                assert!(contains_assembler_input_directive(&path).unwrap());
-            }
+        for directive in [directive.to_vec(), directive.to_ascii_uppercase()] {
+            assert!(mentions_assembler_input(&directive));
+            assert!(mentions_assembler_input(&[b"xx", &*directive].concat()));
         }
     }
 }
 
 #[test]
 fn assembler_scan_preserves_conservative_matches_and_near_misses() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("input.S");
     for bytes in [
         b"".as_slice(),
         b".",
@@ -35,16 +22,14 @@ fn assembler_scan_preserves_conservative_matches_and_near_misses() {
         b".Lloop: nop",
         &[0xff, 0, b'.'],
     ] {
-        std::fs::write(&path, bytes).unwrap();
-        assert!(!contains_assembler_input_directive(&path).unwrap());
+        assert!(!mentions_assembler_input(bytes));
     }
     for bytes in [
         b"/* .iNcLuDe */".as_slice(),
         b"prefix.INCBINsuffix",
         b"...sINCLUDE",
     ] {
-        std::fs::write(&path, bytes).unwrap();
-        assert!(contains_assembler_input_directive(&path).unwrap());
+        assert!(mentions_assembler_input(bytes));
     }
     // Keep the candidate-byte optimization tied to the directive list.
     assert!(ASSEMBLER_INPUT_DIRECTIVES.iter().all(
@@ -420,7 +405,7 @@ fn file_macro_alone_does_not_bypass() {
 fn a_timestamp_macro_split_across_a_read_boundary_is_still_found() {
     let directory = tempfile::tempdir().expect("tempdir");
     let root = directory.path();
-    let mut contents = "a".repeat(SCAN_CHUNK_BYTES - 4);
+    let mut contents = "a".repeat(64 * 1024 - 4);
     contents.push_str("__TIMESTAMP__");
     let source = write(root, "a.c", &contents);
     let reason = CcDiscoveredInputs::collect(
