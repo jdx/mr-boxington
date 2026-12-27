@@ -2580,6 +2580,7 @@ fn run_transparent_rustc(
     }
     let (incremental_directory, incremental_state) = bypassed
         .and_then(|bypass| crate::rustc::bypassed_library_incremental(&rustc, described, bypass))
+        .filter(|(directory, _)| crate::rustc::state_is_usable(directory))
         .map_or((None, None), |(directory, state)| (Some(directory), state));
     let incremental_flag = incremental_directory
         .as_deref()
