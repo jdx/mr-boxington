@@ -1981,7 +1981,7 @@ impl InputTree {
 
 /// Reuse only digests whose file identities still match; validate and publish
 /// misses under the same content scope used by rustc's dep-info inputs.
-fn compilation_file_digests(
+pub(crate) fn compilation_file_digests(
     paths: BTreeSet<PathBuf>,
     digests: &dyn FileDigestCache,
 ) -> Result<BTreeMap<PathBuf, CacheDigest>> {
@@ -2414,6 +2414,10 @@ fn search_output_tree(
     let mut found = BTreeSet::new();
     let mut found_commit = false;
     let mut search = |haystack: &[u8]| {
+        // Such an output may name any of them.
+        if crate::embedded_text::may_hide_text(haystack) {
+            found.extend(written.iter().map(|(name, _)| *name));
+        }
         if let Some(commit) = commit
             && !found_commit
         {
@@ -2424,7 +2428,7 @@ fn search_output_tree(
         // it, so it does not tie the archive to this checkout.
         let labels = crate::ar::long_names(haystack).unwrap_or(0..0);
         let names = |needle: &str| {
-            let find = |text: &[u8]| memchr::memmem::find(text, needle.as_bytes()).is_some();
+            let find = |text: &[u8]| crate::embedded_text::contains(text, needle);
             if has_numbered_short_name(needle.as_bytes()) {
                 find(&haystack[..labels.start]) || find(&haystack[labels.end..])
             } else {

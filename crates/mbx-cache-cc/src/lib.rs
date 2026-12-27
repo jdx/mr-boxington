@@ -65,7 +65,10 @@ pub const KEYED_ENVIRONMENT: &[&str] = &[
 ///
 /// Each one either redirects sub-tool resolution beneath the identity probe or
 /// makes the driver write an output the adapter does not model.
+/// `CCC_OVERRIDE_OPTIONS` edits Clang's command line, so argv no longer
+/// describes the compile.
 pub const BYPASS_ENVIRONMENT: &[&str] = &[
+    "CCC_OVERRIDE_OPTIONS",
     "COMPILER_PATH",
     "DEPENDENCIES_OUTPUT",
     "GCC_EXEC_PREFIX",
@@ -105,6 +108,11 @@ pub const SEARCH_PATH_ENVIRONMENT: &[&str] = &[
 /// `cl.exe` prepends their contents to the command line, so argv no longer
 /// describes the compile.
 pub const MSVC_BYPASS_ENVIRONMENT: &[&str] = &["CL", "_CL_"];
+
+/// Environment variables that list the header directories `cl.exe` searches
+/// after those on the command line. `EXTERNAL_INCLUDE` holds the ones whose
+/// headers count as external.
+const MSVC_SEARCH_PATH_ENVIRONMENT: &[&str] = &["INCLUDE", "EXTERNAL_INCLUDE"];
 
 /// Absolute roots whose contents are keyed verbatim rather than through a
 /// placeholder.
@@ -1574,6 +1582,10 @@ where
         ] {
             environment.insert(name.into(), lookup(name));
         }
+        // Recorded only when set, so a build without it keeps the key it had.
+        if let Some(value) = lookup("EXTERNAL_INCLUDE") {
+            environment.insert("EXTERNAL_INCLUDE".into(), Some(value));
+        }
         for name in MSVC_BYPASS_ENVIRONMENT {
             if lookup(name).is_some() {
                 return Err(CcBypassReason::UnsupportedEnvironment((*name).into()));
@@ -1636,6 +1648,27 @@ pub fn environment_search_directories(
         .iter()
         .filter_map(|name| environment.get(*name)?.as_deref())
         .flat_map(search_path_entries)
+        .map(|directory| working_dir.join(directory))
+        .collect()
+}
+
+/// The directories `INCLUDE` and `EXTERNAL_INCLUDE` name for `cl.exe`, made
+/// absolute against the compiler's working directory. An empty entry names
+/// none.
+///
+/// [`environment_inputs_for`] keys both values as text, because the toolset
+/// and SDK directories they list are often outside every mapped root. The text
+/// does not show a header that appears in one of the directories, so the
+/// caller keys their file names as well.
+pub fn msvc_search_directories(
+    environment: &BTreeMap<String, Option<String>>,
+    working_dir: &Path,
+) -> Vec<PathBuf> {
+    MSVC_SEARCH_PATH_ENVIRONMENT
+        .iter()
+        .filter_map(|name| environment.get(*name)?.as_deref())
+        .flat_map(|value| value.split(';'))
+        .filter(|entry| !entry.is_empty())
         .map(|directory| working_dir.join(directory))
         .collect()
 }
@@ -2640,10 +2673,12 @@ impl<'a> Parser<'a> {
         // `-march=native` and its relatives resolve against whatever CPU this
         // machine has. The resulting object is not a function of the key, so
         // another machine could otherwise restore code its processor cannot
-        // run.
+        // run. Extensions can follow the name, as in `-mcpu=native+crc`, and
+        // Clang ignores its letter case.
         if let Some((name, selection)) = option.split_once('=')
             && matches!(name, "arch" | "cpu" | "tune")
-            && matches!(selection, "native" | "host")
+            && let cpu = selection.split('+').next().unwrap_or(selection)
+            && (cpu.eq_ignore_ascii_case("native") || cpu.eq_ignore_ascii_case("host"))
         {
             return Err(CcBypassReason::LocalCpuTarget(value.into()));
         }

@@ -57,7 +57,10 @@ pub(crate) fn selects_native(flags: &str) -> bool {
                 .rsplit_once('=')
                 .is_some_and(|(name, cpu)| {
                     let name = name.replace('_', "-");
-                    matches!(cpu, "native" | "host")
+                    // A C compiler takes extensions after the name, and
+                    // Clang ignores its letter case.
+                    let cpu = cpu.split('+').next().unwrap_or(cpu);
+                    (cpu.eq_ignore_ascii_case("native") || cpu.eq_ignore_ascii_case("host"))
                         && (name.ends_with("target-cpu")
                             || name.ends_with("tune-cpu")
                             || matches!(name.as_str(), "-march" | "-mcpu" | "-mtune"))
@@ -189,6 +192,8 @@ attributes #0 = { nounwind "probe-stack"="inline-asm" "target-cpu"="znver4" "tar
             "-O2 -march=native",
             "'-mcpu=native'",
             "-mtune=native -g",
+            "-mcpu=native+crc",
+            "-mcpu=Native",
         ] {
             assert!(selects_native(flags), "{flags}");
         }

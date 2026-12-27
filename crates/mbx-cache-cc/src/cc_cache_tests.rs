@@ -1933,6 +1933,8 @@ fn tuning_for_the_local_cpu_bypasses() {
         "-mcpu=native",
         "-mtune=native",
         "-march=host",
+        "-mcpu=native+crc",
+        "-mcpu=Native",
     ] {
         let arguments = argv(&[flag, "-c", "-o", "a.o", "a.c"]);
         assert_eq!(
@@ -2752,4 +2754,29 @@ fn include_next_in_a_system_header_does_not_keep_the_order() {
     }
     let prediction = invocation.prediction(&context, 0).unwrap();
     assert_eq!(prediction.search_order_dependent, Some(false));
+}
+
+#[cfg(windows)]
+#[test]
+fn msvc_include_variables_name_the_directories_cl_searches() {
+    let (workspace, _) = checkout("one");
+    let environment = environment_inputs_for(
+        |name| match name {
+            "INCLUDE" => Some("first;;second;".into()),
+            "EXTERNAL_INCLUDE" => Some("external".into()),
+            _ => None,
+        },
+        None,
+        CcCompilerFamily::Msvc,
+    )
+    .unwrap();
+    assert_eq!(environment["EXTERNAL_INCLUDE"], Some("external".into()));
+    assert_eq!(
+        msvc_search_directories(&environment, &workspace),
+        ["first", "second", "external"].map(|name| workspace.join(name))
+    );
+
+    let unset = environment_inputs_for(|_| None, None, CcCompilerFamily::Msvc).unwrap();
+    assert!(!unset.contains_key("EXTERNAL_INCLUDE"));
+    assert!(msvc_search_directories(&unset, &workspace).is_empty());
 }

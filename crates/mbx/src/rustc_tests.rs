@@ -3759,3 +3759,71 @@ fn the_oso_prefix_is_found_ahead_of_appended_remaps() {
     assert_eq!(appended_oso_prefix(&arguments), Some("/last/"));
     assert_eq!(appended_oso_prefix(&arguments[2..]), None);
 }
+
+#[test]
+fn a_bare_target_name_resolves_to_the_specification_rustc_reads() {
+    let directory = tempfile::tempdir().unwrap();
+    let specs = directory.path().join("specs");
+    let sysroot = directory.path().join("sysroot");
+    let in_sysroot = sysroot.join("lib/rustlib/mine");
+    std::fs::create_dir_all(&specs).unwrap();
+    std::fs::create_dir_all(&in_sysroot).unwrap();
+    let named = |target| {
+        named_target(
+            OsStr::new("rustc"),
+            Some(target),
+            Some(&sysroot),
+            Some(specs.as_os_str()),
+        )
+    };
+    assert_eq!(named("mine"), NamedTarget::BuiltIn);
+    std::fs::write(in_sysroot.join("target.json"), "{}").unwrap();
+    assert_eq!(
+        named("mine"),
+        NamedTarget::Specification(in_sysroot.join("target.json"))
+    );
+    std::fs::write(specs.join("mine.json"), "{}").unwrap();
+    assert_eq!(
+        named("mine"),
+        NamedTarget::Specification(specs.join("mine.json"))
+    );
+    assert_eq!(named("specs/mine.json"), NamedTarget::BuiltIn);
+}
+
+#[test]
+fn changing_a_library_in_an_explicit_sysroot_changes_its_digest() {
+    let directory = tempfile::tempdir().unwrap();
+    let sysroot = directory.path();
+    let library = |target: &str| {
+        let path = sysroot.join("lib/rustlib").join(target).join("lib");
+        std::fs::create_dir_all(&path).unwrap();
+        path.join("libcore.rlib")
+    };
+    let digest = |target| sysroot_libraries(sysroot, target, "host").unwrap();
+    std::fs::write(library("host"), "one").unwrap();
+    std::fs::write(library("mine"), "one").unwrap();
+
+    let host = digest(None);
+    let custom = digest(Some("mine"));
+    assert_ne!(host, custom);
+    assert_eq!(custom, digest(Some("specs/mine.json")));
+
+    std::fs::write(library("mine"), "two").unwrap();
+    assert_eq!(host, digest(None));
+    assert_ne!(custom, digest(Some("mine")));
+    // Procedural macros load the host's.
+    let custom = digest(Some("mine"));
+    std::fs::write(library("host"), "two").unwrap();
+    assert_ne!(custom, digest(Some("mine")));
+}
+
+#[test]
+fn variables_that_add_linker_options_are_found() {
+    let set = |wanted: &'static str, value: &'static str| {
+        linker_option_variable(move |name| (name == wanted).then(|| value.into()))
+    };
+    assert_eq!(set("LINK", "/VERSION:2.0"), Some("LINK"));
+    assert_eq!(set("_LINK_", "/DEBUG"), Some("_LINK_"));
+    assert_eq!(set("LINK", ""), None);
+    assert_eq!(set("LIB", "C:\\lib"), None);
+}

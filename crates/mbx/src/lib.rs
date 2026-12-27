@@ -78,6 +78,7 @@ mod detached;
 mod digest_ledger;
 mod disk_usage;
 mod elastic;
+mod embedded_text;
 #[cfg(test)]
 mod filetime_compat;
 mod host_cpu;

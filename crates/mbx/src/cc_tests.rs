@@ -984,3 +984,102 @@ fn probe_msvc_accepts_the_real_compiler() {
         mbx_cache_cc::CcCompilerFamily::Msvc
     );
 }
+
+/// Nothing is read from the first directory, so only its file names can show a
+/// header that `cl.exe` would now find there.
+#[test]
+fn a_new_header_in_an_include_variable_folder_changes_the_msvc_names() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("first");
+    let second = directory.path().join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(second.join("config.h"), "#define VALUE 2").unwrap();
+    let environment = BTreeMap::from([(
+        "INCLUDE".to_owned(),
+        Some(format!("{};{}", first.display(), second.display())),
+    )]);
+    let names = || msvc_include_names(&environment, directory.path()).unwrap();
+
+    let before = names();
+    assert!(before.is_some());
+    assert_eq!(before, names());
+    std::fs::write(first.join("config.h"), "#define VALUE 1").unwrap();
+    assert_ne!(before, names());
+
+    assert_eq!(
+        msvc_include_names(&BTreeMap::new(), directory.path()).unwrap(),
+        None
+    );
+}
+
+/// A wide `__FILE__` is UTF-16 on Windows and UTF-32 elsewhere.
+#[test]
+fn a_wide_path_in_an_object_is_retained() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(directory.path()).unwrap();
+    let object = workspace.join("object.o");
+    let portable = Portable {
+        msvc: false,
+        arguments: Vec::new(),
+        values: Vec::new(),
+    };
+    let mappings = [PathMapping::new(&workspace, "workspace")];
+    let path = workspace.join("main.c");
+    let path = path.to_str().unwrap();
+    let utf16 = path
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    let utf32 = path
+        .chars()
+        .flat_map(|character| u32::from(character).to_le_bytes())
+        .collect::<Vec<_>>();
+    for contents in [utf16, utf32] {
+        std::fs::write(&object, contents).unwrap();
+        assert_eq!(
+            portable.retained(&object, &mappings),
+            Retained::Roots(BTreeSet::from(["workspace".to_owned()]))
+        );
+    }
+
+    // LTO data is packed, so no search shows that it names no path.
+    std::fs::write(&object, b"BC\xc0\xde").unwrap();
+    assert_eq!(portable.retained(&object, &mappings), Retained::Unknown);
+}
+
+#[test]
+fn editing_a_clang_configuration_file_changes_its_digest() {
+    let directory = tempfile::tempdir().unwrap();
+    let main = directory.path().join("clang.cfg");
+    let common = directory.path().join("common.cfg");
+    std::fs::write(&main, "# see @missing.cfg\n-DVALUE=1 @common.cfg\n").unwrap();
+    // A cycle ends.
+    std::fs::write(&common, "-O1\n@<CFGDIR>/clang.cfg\n").unwrap();
+    let digest = || configuration_digest(vec![main.clone()]);
+
+    let before = digest().unwrap();
+    assert_eq!(before, digest().unwrap());
+    std::fs::write(&common, "-O2\n@<CFGDIR>/clang.cfg\n").unwrap();
+    let included = digest().unwrap();
+    assert_ne!(before, included);
+    std::fs::write(&main, "-DVALUE=2 @common.cfg\n").unwrap();
+    assert_ne!(included, digest().unwrap());
+
+    std::fs::write(&common, "-march=native\n").unwrap();
+    assert!(digest().is_err());
+    std::fs::remove_file(&common).unwrap();
+    assert!(digest().is_err());
+}
+
+#[test]
+fn the_target_selects_the_clang_configuration() {
+    let selection = |arguments: &[&str]| {
+        configuration_selection(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+    };
+    assert_eq!(selection(&["-c", "a.c"]), Vec::<String>::new());
+    assert_eq!(
+        selection(&["-target", "a", "-m32", "--target=b", "-c"]),
+        ["--target=a", "-m32", "--target=b"]
+    );
+}

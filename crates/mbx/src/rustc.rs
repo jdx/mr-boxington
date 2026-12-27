@@ -2666,33 +2666,61 @@ fn compile_execution_only_build_script(
 /// toolchain's own rustc sits in; a compiler laid out any other way, such as
 /// a rustup proxy at `~/.cargo/bin/rustc`, is asked for its sysroot.
 fn custom_target_may_resolve(rustc: &OsStr, arguments: &[OsString]) -> bool {
-    let Some(target) = flag_value(arguments, "--target") else {
-        return false;
+    let target = flag_value(arguments, "--target");
+    let sysroot = flag_value(arguments, "--sysroot").map(PathBuf::from);
+    // A name that cannot be proven built in is reported as possibly custom and
+    // `-l static` bypasses: the only job of this check is to never guess a
+    // file name rustc would not use.
+    named_target(
+        rustc,
+        target.as_deref(),
+        sysroot.as_deref(),
+        std::env::var_os("RUST_TARGET_PATH").as_deref(),
+    ) != NamedTarget::BuiltIn
+}
+
+/// What a `--target` name stands for; see [`custom_target_may_resolve`].
+#[derive(Debug, PartialEq, Eq)]
+enum NamedTarget {
+    /// No specification file has the name, or no bare name was given.
+    BuiltIn,
+    /// The file rustc reads unless the name is one of its built-in targets.
+    Specification(PathBuf),
+    /// There is no sysroot to look in.
+    Unknown,
+}
+
+fn named_target(
+    rustc: &OsStr,
+    target: Option<&str>,
+    sysroot: Option<&Path>,
+    target_path: Option<&OsStr>,
+) -> NamedTarget {
+    let Some(target) =
+        target.filter(|target| !target.ends_with(".json") && !target.contains(['/', '\\']))
+    else {
+        return NamedTarget::BuiltIn;
     };
-    if target.ends_with(".json") || target.contains(['/', '\\']) {
-        return false;
-    }
-    let under_target_path = std::env::var_os("RUST_TARGET_PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths)
-            .any(|directory| directory.join(format!("{target}.json")).is_file())
+    let under_target_path = target_path.and_then(|paths| {
+        std::env::split_paths(paths)
+            .map(|directory| directory.join(format!("{target}.json")))
+            .find(|path| path.is_file())
     });
-    if under_target_path {
-        return true;
+    if let Some(path) = under_target_path {
+        return NamedTarget::Specification(path);
     }
-    // With no sysroot to look in, the name cannot be proven built in, so it
-    // is reported as possibly custom and `-l static` bypasses: the only job
-    // of this check is to never guess a file name rustc would not use.
-    let Some(sysroot) = flag_value(arguments, "--sysroot")
-        .map(PathBuf::from)
+    let Some(sysroot) = sysroot
+        .map(Path::to_path_buf)
         .or_else(|| compiler_sysroot(rustc))
     else {
-        return true;
+        return NamedTarget::Unknown;
     };
-    sysroot
-        .join("lib/rustlib")
-        .join(&target)
-        .join("target.json")
-        .is_file()
+    let path = sysroot.join("lib/rustlib").join(target).join("target.json");
+    if path.is_file() {
+        NamedTarget::Specification(path)
+    } else {
+        NamedTarget::BuiltIn
+    }
 }
 
 /// The sysroot of the compiler the shim was handed. See
@@ -2709,14 +2737,21 @@ pub(crate) fn compiler_sysroot(rustc: &OsStr) -> Option<PathBuf> {
     {
         return Some(root.to_path_buf());
     }
-    let output = Command::new(rustc)
+    // Several steps of one compilation ask, all about one compiler.
+    static ANSWER: OnceLock<(OsString, Option<PathBuf>)> = OnceLock::new();
+    if let Some((known, sysroot)) = ANSWER.get()
+        && known.as_os_str() == rustc
+    {
+        return sysroot.clone();
+    }
+    let sysroot = Command::new(rustc)
         .args(["--print", "sysroot"])
         .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()));
+    let _ = ANSWER.set((rustc.to_os_string(), sysroot.clone()));
+    sysroot
 }
 
 /// The value of `--flag=VALUE` or `--flag VALUE`, whichever comes first.
@@ -4920,7 +4955,102 @@ fn unrecorded_inputs(
             .insert(crate::sqlx::KEY.into(), Some(data.selection));
         unrecorded.inputs = data.inputs;
     }
+    // Keyed by content alone: rustc records the target's name in what it
+    // writes, never where it found the specification.
+    if let NamedTarget::Specification(path) = named_target(
+        rustc,
+        invocation.target(),
+        invocation.sysroot(),
+        std::env::var_os("RUST_TARGET_PATH").as_deref(),
+    ) {
+        let digest = CacheDigest::blake3_file(&path).map_err(|error| BypassReason::InputRead {
+            path,
+            message: error.to_string(),
+        })?;
+        unrecorded
+            .environment
+            .insert("mbx=target-specification".into(), Some(digest.hash));
+    }
+    // A store path names one immutable directory, so its text is enough.
+    if let Some(sysroot) = invocation
+        .sysroot()
+        .map(|sysroot| working_dir.join(sysroot))
+        .filter(|sysroot| !sysroot.starts_with(crate::linker::NIX_STORE))
+    {
+        let host = compiler_identity(rustc)?.host;
+        unrecorded.environment.insert(
+            "mbx=sysroot-libraries".into(),
+            Some(sysroot_libraries(&sysroot, invocation.target(), &host)?),
+        );
+    }
+    if cfg!(target_os = "linux")
+        && invocation.links_natively()
+        && let Some(value) = std::env::var_os("LD_RUN_PATH")
+    {
+        // GNU ld takes the program's run path from it when given no `-rpath`.
+        // The debug form keeps values that are not UTF-8 apart.
+        unrecorded
+            .environment
+            .insert("LD_RUN_PATH".into(), Some(format!("{value:?}")));
+    }
     Ok(unrecorded)
+}
+
+/// Digest the libraries an explicit `--sysroot` supplies.
+///
+/// rustc loads them without naming them in dep-info, and the compiler's
+/// identity covers only those of its own sysroot. Procedural macros load the
+/// host's, everything else the target's.
+fn sysroot_libraries(sysroot: &Path, target: Option<&str>, host: &str) -> Result<String> {
+    let unreadable = |path: &Path, error: &dyn std::fmt::Display| BypassReason::InputRead {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    };
+    // A specification file's stem names its directory.
+    let target = target.map(|target| match target.strip_suffix(".json") {
+        Some(_) => Path::new(target).file_stem().unwrap_or_default(),
+        None => OsStr::new(target),
+    });
+    let mut pending = BTreeSet::from([OsStr::new(host), target.unwrap_or(OsStr::new(host))])
+        .into_iter()
+        .map(|target| sysroot.join("lib/rustlib").join(target).join("lib"))
+        .collect::<Vec<_>>();
+    let mut files = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    while let Some(directory) = pending.pop() {
+        let resolved = match std::fs::canonicalize(&directory) {
+            Ok(resolved) => resolved,
+            // A sysroot need not hold libraries for both.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(unreadable(&directory, &error).into()),
+        };
+        if !visited.insert(resolved) {
+            continue;
+        }
+        let entries =
+            std::fs::read_dir(&directory).map_err(|error| unreadable(&directory, &error))?;
+        for entry in entries {
+            let path = entry
+                .map_err(|error| unreadable(&directory, &error))?
+                .path();
+            let metadata = std::fs::metadata(&path).map_err(|error| unreadable(&path, &error))?;
+            if metadata.is_dir() {
+                pending.push(path);
+            } else {
+                files.insert(path);
+            }
+        }
+    }
+    let digests =
+        crate::build_script::compilation_file_digests(files, session::file_digest_cache())
+            .map_err(|error| unreadable(sysroot, &error))?
+            .into_iter()
+            .map(|(path, digest)| {
+                let name = path.strip_prefix(sysroot).unwrap_or(&path);
+                (name.to_string_lossy().replace('\\', "/"), digest)
+            })
+            .collect::<Vec<_>>();
+    Ok(CacheDigest::blake3(&canonical_json(&digests)?).hash)
 }
 
 /// Build the shared key context for dep-info and prediction lookups, including
@@ -5160,6 +5290,14 @@ fn linker_for(
     if !invocation.links_natively() {
         return Ok((None, None));
     }
+    if cfg!(windows)
+        && let Some(name) = linker_option_variable(|name| std::env::var_os(name))
+    {
+        return Err(BypassReason::UnportableNativeLink(format!(
+            "`{name}` adds options to the linker's command line"
+        ))
+        .into());
+    }
     let identity = driver_link_mode(invocation, rustc).and_then(|mode| {
         crate::linker::identity_for(
             invocation.linker_override(),
@@ -5179,6 +5317,15 @@ fn linker_for(
         ))
         .into()),
     }
+}
+
+/// The variable that adds options to every `link.exe` and `lld-link` command
+/// line, if one is set. An option can name files, so the text would not be
+/// enough to key.
+fn linker_option_variable(lookup: impl Fn(&str) -> Option<OsString>) -> Option<&'static str> {
+    ["LINK", "_LINK_"]
+        .into_iter()
+        .find(|name| lookup(name).is_some_and(|value| !value.is_empty()))
 }
 
 /// The options that say which kind of link this is, where the linker for it is
