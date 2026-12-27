@@ -3940,3 +3940,14 @@ fn a_downloaded_crate_may_assemble_a_file_only_without_a_build_script() {
         );
     }
 }
+
+#[test]
+fn an_artifact_is_heard_only_when_its_notification_was_sent() {
+    let notification = br#"{"artifact":"libbase.rmeta","emit":"metadata"}"#;
+    assert!(!Heard::Nothing.an_artifact(notification));
+    assert!(Heard::Notifications.an_artifact(notification));
+    assert!(!Heard::Notifications.an_artifact(b"warning: unused"));
+    // Another attempt printed what was heard.
+    assert!(!Heard::Lines(b"warning: unused".to_vec()).an_artifact(notification));
+    assert!(Heard::Lines(notification.to_vec()).an_artifact(b"warning: unused"));
+}

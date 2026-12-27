@@ -1233,6 +1233,28 @@ fn shared_incremental_any_path_hides_its_bootstrap_variable() {
     assert_eq!(run_above(project.path()), "None");
 }
 
+/// Until Cargo has heard of the metadata, a crate whose state cannot be removed
+/// can still be compiled again.
+#[cfg(unix)]
+#[test]
+fn shared_incremental_any_path_compiles_again_when_state_cannot_be_removed() {
+    // A nightly needs no variable for the flag, so nothing is held back.
+    let version = Command::new("rustc").arg("--version").output().unwrap();
+    let version = String::from_utf8(version.stdout).unwrap();
+    if !rustc_remaps_carried_state() || version.contains("-nightly") || version.contains("-dev") {
+        return;
+    }
+    let Some((compiled, succeeded, stderr)) = build_with_state_that_cannot_be_removed(&[
+        SHARED[0],
+        SHARED[1],
+        ("MBX_SHARED_INCREMENTAL_ANY_PATH", "1"),
+    ]) else {
+        return;
+    };
+    assert_eq!(compiled, "compiled\ncompiled\n", "{stderr}");
+    assert!(succeeded, "{stderr}");
+}
+
 #[test]
 fn shared_incremental_is_on_in_ci_unless_turned_off() {
     let project = tempfile::tempdir().unwrap();

@@ -906,11 +906,25 @@ fn mid_compilation_input_edit_discards_the_result(assembly: &str) {
 #[cfg(unix)]
 #[test]
 fn state_that_cannot_be_removed_does_not_compile_an_announced_crate_again() {
+    let Some((compiled, succeeded, stderr)) = build_with_state_that_cannot_be_removed(&[]) else {
+        return;
+    };
+    assert_eq!(compiled, "compiled\n", "{stderr}");
+    assert!(!succeeded, "{stderr}");
+}
+
+/// Build a crate that turns out to assemble a file, with state that cannot be
+/// removed. Returns a line for each time it was compiled, whether the build
+/// succeeded, and what it printed, or `None` where permissions stop nothing.
+#[cfg(unix)]
+fn build_with_state_that_cannot_be_removed(
+    environment: &[(&str, &str)],
+) -> Option<(String, bool, String)> {
     use std::os::unix::fs::PermissionsExt as _;
 
     // Permissions do not stop root.
     if unsafe { libc::geteuid() } == 0 {
-        return;
+        return None;
     }
     let store = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
@@ -944,6 +958,7 @@ fn state_that_cannot_be_removed_does_not_compile_an_announced_crate_again() {
         .env("RUSTC", &wrapper)
         .env("TEST_REAL_RUSTC", which::which("rustc").unwrap())
         .env("TEST_COMPILED", &compiled)
+        .envs(environment.iter().copied())
         .env_remove("MBX_SOCKET")
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("RUSTC_WRAPPER")
@@ -958,17 +973,13 @@ fn state_that_cannot_be_removed_does_not_compile_an_announced_crate_again() {
         .unwrap();
     assert!(restored.success());
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        std::fs::read_to_string(&compiled).unwrap(),
-        "compiled\n",
-        "{stderr}"
-    );
-    assert!(!output.status.success(), "{stderr}");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
         stderr.contains("incremental state that may hide a changed file was kept"),
         "{stderr}"
     );
+    let compiled = std::fs::read_to_string(&compiled).unwrap();
+    Some((compiled, output.status.success(), stderr))
 }
 
 #[cfg(unix)]

@@ -1362,7 +1362,7 @@ fn compile_cached(
             // Cargo takes hearing of it twice for an error.
             if !(announced
                 || replaces_announced
-                || (forwarded && announces_artifact(&output.stderr)))
+                || (forwarded && heard.an_artifact(&output.stderr)))
             {
                 return Err(error);
             }
@@ -2173,6 +2173,17 @@ enum Heard {
     Notifications,
     /// These lines, which another attempt may have printed.
     Lines(Vec<u8>),
+}
+
+impl Heard {
+    /// Whether an artifact was among it, when the output is `stderr`.
+    fn an_artifact(&self, stderr: &[u8]) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Notifications => announces_artifact(stderr),
+            Self::Lines(lines) => announces_artifact(lines),
+        }
+    }
 }
 
 /// A compilation that may be offered to a build server, when this process
