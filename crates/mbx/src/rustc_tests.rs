@@ -1388,7 +1388,11 @@ fn only_compiler_input_mutations_invalidate_local_outputs() {
         )),
         &snapshots
     ));
-    assert!(compiler_input_was_modified(&overlapping, &snapshots));
+    // Windows moves the change time without a write, so it proves nothing there.
+    assert_eq!(
+        compiler_input_was_modified(&overlapping, &snapshots),
+        !cfg!(windows)
+    );
     assert!(!compiler_input_was_modified(
         &eyre::eyre!("the cache is unavailable"),
         &snapshots

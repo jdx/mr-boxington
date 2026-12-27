@@ -149,9 +149,9 @@ impl FileIdentity {
 
     /// Whether this identity is strong enough to stand in for a second read.
     ///
-    /// Never on Windows, where a program can set the change time.
+    /// A change time is not on Windows, where a program can set it.
     pub fn can_skip_content_verification(&self) -> bool {
-        !cfg!(windows) && (self.changed.is_some() || self.object.is_some())
+        self.object.is_some() || (!cfg!(windows) && self.changed.is_some())
     }
 
     /// Whether two identities describe the same file state around a
