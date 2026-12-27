@@ -654,12 +654,18 @@ fn a_crate_that_assembles_a_file_is_not_cached() {
                     } else if fresh {
                         fresh_runner(project, store.path());
                     }
+                    let log = reports.path().join(format!("{index}.tsv"));
                     let (stats, stderr) = build_with(
                         project,
                         store.path(),
                         &reports.path().join(format!("{index}.json")),
-                        &[("CARGO_INCREMENTAL", "0")],
+                        &[
+                            ("CARGO_INCREMENTAL", "0"),
+                            ("MBX_BYPASS_LOG", log.to_str().unwrap()),
+                        ],
                     );
+                    let log = std::fs::read_to_string(log).unwrap_or_default();
+                    assert_eq!(log.matches("assembled-file\t").count(), 1, "{case}: {log}");
                     assert_eq!(run(project, "embeds"), format!("{blob}{edit}"), "{case}");
                     assert!(!stderr.contains("not stored"), "{case}: {stderr}");
                     if fresh && index > 0 {

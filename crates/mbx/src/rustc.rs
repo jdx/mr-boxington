@@ -1853,7 +1853,12 @@ fn compile_cached(
             Err(error) if discard_modified_compiler_result(&outputs, &input_snapshots, &error) => {
                 compiler_input_invalid = true;
             }
-            Err(error) => session::report_unstored("result", &error),
+            Err(error) => match error.downcast_ref() {
+                Some(reason @ BypassReason::AssembledFile(_)) => {
+                    session::report_never_stored(invocation.crate_name(), reason);
+                }
+                _ => session::report_unstored("result", &error),
+            },
         }
     }
     if !compiler_input_invalid && let Some(objects) = objects.take() {
@@ -3237,12 +3242,13 @@ fn state_would_hide_a_file(compilation: &Compilation<'_>) -> bool {
 
 /// Refuse to cache a crate that may assemble a file, since its key cannot name
 /// one that rustc does not report. A crate Cargo downloaded does not change
-/// under its version, and neither do the files it brings, so it is cached.
+/// under its version, and neither do the files it brings, so it is cached
+/// unless it has a build script, which could generate the file or point to one.
 fn refuse_untracked_assembly<'a>(
     source: &Path,
     files: impl Iterator<Item = &'a Path> + Clone,
 ) -> Result<(), BypassReason> {
-    if crate::sqlx::is_published(source) {
+    if std::env::var_os("OUT_DIR").is_none() && crate::sqlx::is_published(source) {
         return Ok(());
     }
     match crate::out_dir::untracked_assembly(files) {

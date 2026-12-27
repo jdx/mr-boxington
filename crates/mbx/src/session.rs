@@ -3233,18 +3233,23 @@ pub(crate) fn is_space_refusal(error: &eyre::Report) -> bool {
 }
 
 /// Report a result that was not stored: a warning, unless the store skipped
-/// it to keep its free-space reserve or the crate is one that never is.
+/// it to keep its free-space reserve.
 pub(crate) fn report_unstored(what: &str, error: &eyre::Report) {
     let message = format!("{what} was not stored: {error:#}");
-    let never_stored = matches!(
-        error.downcast_ref(),
-        Some(mbx_cache_rustc::BypassReason::AssembledFile(_))
-    );
-    if never_stored || is_space_refusal(error) {
+    if is_space_refusal(error) {
         report_shim_debug(&message);
     } else {
         report_shim_warning(&message);
     }
+}
+
+/// A crate that is never cached was only recognized by what it compiled from.
+/// `mbx explain` lists it like any bypass. The compilation already has an
+/// outcome, so no second one is counted.
+pub(crate) fn report_never_stored(unit: &str, reason: &mbx_cache_rustc::BypassReason) {
+    let error = eyre::eyre!("{reason}");
+    append_bypass_log(Some(unit), reason.kind(), &error, reason.remediation());
+    report_shim_debug(&format!("result was not stored: {reason}"));
 }
 
 /// A compiler succeeded but its result could not be cached. Do not count a
