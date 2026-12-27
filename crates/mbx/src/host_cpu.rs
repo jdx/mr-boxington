@@ -53,7 +53,8 @@ pub(crate) fn selects_native(flags: &str) -> bool {
         // Cargo separates `CARGO_ENCODED_RUSTFLAGS` with a unit separator.
         .split(|c: char| c.is_whitespace() || c == '\u{1f}')
         .any(|flag| {
-            flag.trim_matches(['"', '\''])
+            // A shell, or Clang reading a file, drops quotes wherever they are.
+            flag.replace(['"', '\''], "")
                 .rsplit_once('=')
                 .is_some_and(|(name, cpu)| {
                     let name = name.replace('_', "-");

@@ -4972,10 +4972,11 @@ fn unrecorded_inputs(
         && let Some(value) = std::env::var_os("LD_RUN_PATH")
     {
         // GNU ld takes the program's run path from it when given no `-rpath`.
-        // The debug form keeps values that are not UTF-8 apart.
+        // The debug form keeps values that are not UTF-8 apart. A source can
+        // read the variable too, and dep-info then has it as written.
         unrecorded
             .environment
-            .insert("LD_RUN_PATH".into(), Some(format!("{value:?}")));
+            .insert("mbx=LD_RUN_PATH".into(), Some(format!("{value:?}")));
     }
     Ok(unrecorded)
 }
@@ -5017,9 +5018,16 @@ fn compiler_files(
     Ok(files)
 }
 
-/// Refuse a compilation during which those files changed. The key is built
-/// from what they hold now, which may not be what rustc read.
+/// Refuse a compilation during which those files or the compiler changed. The
+/// key is built from what the files hold now, and from the compiler as it was.
 fn verify_compiler_files(compilation: &Compilation<'_>) -> Result<()> {
+    if !identified_compiler(compilation.rustc)?
+        .pins
+        .iter()
+        .all(PinnedFile::holds)
+    {
+        bail!("the compiler changed during the compilation");
+    }
     let after = compiler_files(
         compilation.rustc,
         compilation.working_dir,
@@ -6521,19 +6529,40 @@ fn debug_object(outputs: &RustcOutputs, name: &str) -> Option<PathBuf> {
 }
 
 fn compiler_identity(rustc: &OsStr) -> Result<CompilerIdentity> {
+    Ok(identified_compiler(rustc)?.identity)
+}
+
+/// What this process knows of its compiler.
+#[derive(Clone)]
+struct IdentifiedCompiler {
+    identity: CompilerIdentity,
+    /// The compiler's files from before it was identified.
+    pins: Vec<PinnedFile>,
+}
+
+fn identified_compiler(rustc: &OsStr) -> Result<IdentifiedCompiler> {
     let _phase = crate::phase_timing::phase("key");
     // One shim process serves one compiler, but several steps of one
     // compilation each build an action context. Asking the agent every time
     // turns one identity into several round trips per compilation.
-    static IDENTITY: OnceLock<(OsString, CompilerIdentity)> = OnceLock::new();
-    if let Some((known, identity)) = IDENTITY.get()
+    static IDENTIFIED: OnceLock<(OsString, IdentifiedCompiler)> = OnceLock::new();
+    if let Some((known, identified)) = IDENTIFIED.get()
         && known.as_os_str() == rustc
     {
-        return Ok(identity.clone());
+        return Ok(identified.clone());
     }
-    let identity = query_compiler_identity(rustc)?;
-    let _ = IDENTITY.set((rustc.to_os_string(), identity.clone()));
-    Ok(identity)
+    let executable = resolve_executable(rustc)?;
+    let library = compiler_driver_library(&executable);
+    let pins = std::iter::once(executable)
+        .chain(library)
+        .filter_map(PinnedFile::describe)
+        .collect();
+    let identified = IdentifiedCompiler {
+        identity: query_compiler_identity(rustc)?,
+        pins,
+    };
+    let _ = IDENTIFIED.set((rustc.to_os_string(), identified.clone()));
+    Ok(identified)
 }
 
 fn query_compiler_identity(rustc: &OsStr) -> Result<CompilerIdentity> {

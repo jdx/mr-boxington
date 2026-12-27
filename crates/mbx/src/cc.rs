@@ -27,8 +27,8 @@ use mbx_cache_cc::{
 };
 use mbx_cache_core::{
     ActionPrediction, AgentRequest, AgentResponse, CacheDigest, CacheDirectory, CacheFileNode,
-    CcMetadata, FileDigestScope, FileIdentity, FileSnapshot, PathMapping, RecordedFileDigest,
-    RemoteActionResult, RestoreStats, canonical_json, normalize_mapped_path,
+    CcMetadata, FileDigestScope, FileIdentity, FileSnapshot, PathMapping, PinnedFile,
+    RecordedFileDigest, RemoteActionResult, RestoreStats, canonical_json, normalize_mapped_path,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,8 +46,8 @@ const PREDICTION_ADAPTER: &str = "cc-path-binding-v5";
 /// C object once. Nothing is written under it. It can go once stores no longer
 /// hold records an earlier release wrote.
 ///
-/// That release did not look for wide or packed paths, so an object restored
-/// through such a record is searched again before it is used.
+/// That release did not look for wide or packed paths, so an object it may
+/// have stored is searched before it is used; see [`PathSearch`].
 const EARLIER_PREDICTION_ADAPTER: &str = "cc-path-binding-v4";
 
 /// Compile one C or C++ translation unit, consulting the cache around it.
@@ -126,7 +126,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // with the same stale prediction failing the same way on every later build.
     // Falling through compiles and republishes, which replaces it.
     let found = find_prediction(&invocation_digest, &earlier_digest)?;
-    let usable = found.and_then(|(prediction, earlier)| {
+    let usable = found.and_then(|(prediction, searched)| {
         let _phase = crate::phase_timing::phase("key");
         let discovered = prediction
             .discover(
@@ -135,13 +135,13 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
                 session::file_digest_cache(),
             )
             .ok()?;
-        Some((prediction, discovered, earlier))
+        Some((prediction, discovered, searched))
     });
     // Whether an action lookup actually ran. A cold compilation has no
     // prediction to build a key from, so nothing was ever asked of the cache --
     // which the summary and the TUI report separately from a lookup that missed.
     let mut lookup = LookupState::default();
-    if let Some((prediction, discovered, earlier)) = usable {
+    if let Some((prediction, discovered, searched)) = usable {
         let mut candidate = context.clone();
         discovered.clone().apply_to(&mut candidate)?;
         let action = crate::phase_timing::measure("key", || {
@@ -162,6 +162,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
             &invocation,
             &discovered,
             !verify,
+            PathSearch::for_result(&prediction, &action.digest, searched.as_ref()),
             &context.path_mappings,
             &context.working_dir,
         ) {
@@ -171,25 +172,15 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
                 None
             }
         };
-        let restored = restored.filter(|_| {
-            !earlier
-                || verify
-                || prediction.path_binding() == CcPathBindingScope::EveryRoot
-                || earlier_object_is_usable(&invocation.output_in(&working_dir))
-        });
         if let Some(cached) = restored {
-            // Verification leaves the object unread, and a record under this
-            // release's name says it was searched.
-            if !(earlier && verify) {
-                record_prediction(
-                    &task,
-                    &invocation_digest,
-                    &action.digest,
-                    &prediction,
-                    None,
-                    None,
-                );
-            }
+            record_prediction(
+                &task,
+                &invocation_digest,
+                &action.digest,
+                &prediction,
+                None,
+                None,
+            );
             if !verify {
                 write_caller_depfile(
                     &invocation,
@@ -516,6 +507,8 @@ fn publish(
             invocation,
             &discovered,
             false,
+            // Accepted below only if it equals the object just searched.
+            PathSearch::Done,
             &context.path_mappings,
             &context.working_dir,
         );
@@ -629,6 +622,9 @@ fn restore_flight_prediction(
         invocation,
         &discovered,
         true,
+        // A promise names the result its record is about. A local flight does
+        // not, and its inputs may have changed since.
+        PathSearch::for_result(&prediction, &action.digest, recorded_action),
         &context.path_mappings,
         &context.working_dir,
     )?;
@@ -1061,8 +1057,36 @@ impl Retained {
     }
 }
 
-/// Whether an object restored through an earlier release's record holds nothing
-/// that release's search for paths passed over.
+/// Whether a stored object still has to be searched for the paths that earlier
+/// releases passed over.
+///
+/// Those releases may have stored it under the same key, so a record counts
+/// only for the result it was made for: once an input changes, the key names
+/// another result, which nothing here has read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathSearch {
+    Needed,
+    Done,
+}
+
+impl PathSearch {
+    /// `searched` is the result this release recorded, if it recorded one.
+    fn for_result(
+        prediction: &CcInputPrediction,
+        action: &CacheDigest,
+        searched: Option<&CacheDigest>,
+    ) -> Self {
+        // A result tied to every root is only ever used where it was built.
+        if searched == Some(action) || prediction.path_binding() == CcPathBindingScope::EveryRoot {
+            Self::Done
+        } else {
+            Self::Needed
+        }
+    }
+}
+
+/// Whether an object an earlier release may have stored holds nothing that its
+/// search for paths passed over.
 ///
 /// Another checkout may have built the object, and the record does not say
 /// where that was, so any wide path counts and not only those of this one.
@@ -1503,6 +1527,51 @@ fn configuration_selection(arguments: &[OsString]) -> Vec<String> {
     selection
 }
 
+/// The options in a Clang configuration file, split as Clang splits them on
+/// every platform: a line whose first character is `#` is a comment, quotes
+/// may open anywhere in an option, a backslash takes the next character
+/// literally, and one at the end of a line continues it.
+fn configuration_options(contents: &str) -> Vec<String> {
+    let contents = contents.replace("\r\n", "\n");
+    let mut options = Vec::new();
+    let mut option: Option<String> = None;
+    let mut quote = None;
+    let mut line_start = true;
+    let mut characters = contents.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '#' if line_start => {
+                characters.by_ref().find(|character| *character == '\n');
+                continue;
+            }
+            '\\' => match characters.next() {
+                Some('\n') => {}
+                escaped => option.get_or_insert_default().push(escaped.unwrap_or('\\')),
+            },
+            '\n' => {
+                options.extend(option.take());
+                quote = None;
+                line_start = true;
+                continue;
+            }
+            _ if quote == Some(character) => quote = None,
+            _ if quote.is_some() => option.get_or_insert_default().push(character),
+            '"' | '\'' => {
+                quote = Some(character);
+                option.get_or_insert_default();
+            }
+            _ if character.is_ascii_whitespace() => {
+                options.extend(option.take());
+                continue;
+            }
+            _ => option.get_or_insert_default().push(character),
+        }
+        line_start = false;
+    }
+    options.extend(option);
+    options
+}
+
 /// Digest configuration files and the files they include with `@file`.
 fn configuration_digest(files: Vec<PathBuf>) -> Result<String> {
     let mut digests = Vec::new();
@@ -1521,22 +1590,15 @@ fn configuration_digest(files: Vec<PathBuf>) -> Result<String> {
         })?;
         digests.push(CacheDigest::blake3(&contents));
         let directory = file.parent().unwrap_or(Path::new(""));
-        for line in String::from_utf8_lossy(&contents).lines() {
-            if line.trim_start().starts_with('#') {
-                continue;
-            }
-            if crate::host_cpu::selects_native(line) {
-                return Err(CcBypassReason::LocalCpuTarget(line.trim().into()).into());
+        for option in configuration_options(&String::from_utf8_lossy(&contents)) {
+            if crate::host_cpu::selects_native(&option) {
+                return Err(CcBypassReason::LocalCpuTarget(option).into());
             }
             // Relative to the file that names it, which `<CFGDIR>` stands for.
-            pending.extend(
-                line.split_whitespace()
-                    .filter_map(|option| option.trim_matches(['"', '\'']).strip_prefix('@'))
-                    .map(|name| name.trim_matches(['"', '\'']))
-                    .map(|name| {
-                        directory.join(name.replace("<CFGDIR>", &directory.to_string_lossy()))
-                    }),
-            );
+            if let Some(name) = option.strip_prefix('@') {
+                pending
+                    .push(directory.join(name.replace("<CFGDIR>", &directory.to_string_lossy())));
+            }
         }
     }
     Ok(CacheDigest::blake3(&canonical_json(&digests)?).hash)
@@ -1549,8 +1611,9 @@ fn configuration_digest(files: Vec<PathBuf>) -> Result<String> {
 /// identity. The macros are, and `/EP` prints them without compiling anything.
 fn probe_msvc(executable: &Path) -> Result<String> {
     let environment = BTreeMap::new();
+    let key = probe_key(executable, executable);
     if let Ok(responses) = session::request_agent(&[AgentRequest::FindExecutableIdentity {
-        executable: executable.to_path_buf(),
+        executable: key.clone(),
         environment: environment.clone(),
     }]) && let Some(AgentResponse::ExecutableIdentity { stdout: Some(text) }) =
         responses.into_iter().next()
@@ -1559,7 +1622,7 @@ fn probe_msvc(executable: &Path) -> Result<String> {
     }
     let text = run_msvc_probe(executable)?;
     let _ = session::request_agent(&[AgentRequest::StoreExecutableIdentity {
-        executable: executable.to_path_buf(),
+        executable: key,
         environment,
         stdout: text.clone().into_bytes(),
         pins: Vec::new(),
@@ -1643,6 +1706,18 @@ fn assembler_identity(compiler: &Path) -> String {
     format!("{}; {version}", assembler.display())
 }
 
+/// The key a probe's answer is remembered under: `memo`, and the state of the
+/// executable, so one replaced during a build is asked again.
+fn probe_key(executable: &Path, memo: &Path) -> PathBuf {
+    match PinnedFile::describe(executable) {
+        Some(file) => {
+            let state = CacheDigest::blake3(format!("{:?}", file.state).as_bytes());
+            memo.join(format!("mbx-state {}", state.hash))
+        }
+        None => memo.to_path_buf(),
+    }
+}
+
 /// Run a probe once per session, memoized by the agent.
 ///
 /// `memo` is the key the answer is stored under. The agent keys an executable
@@ -1650,7 +1725,7 @@ fn assembler_identity(compiler: &Path) -> String {
 /// return each other's output; a caller asking a compiler something other than
 /// its version passes a key that cannot collide with a real path.
 fn probe_executable(executable: &Path, arguments: &[&str], memo: &Path) -> Result<String> {
-    let key = memo.to_path_buf();
+    let key = probe_key(executable, memo);
     // No environment variable changes what a C driver prints for these, so the
     // memo needs nothing beyond the key.
     let environment = BTreeMap::new();
@@ -1705,11 +1780,12 @@ fn versioned_invocation(adapter: &str, invocation: &CacheDigest) -> CacheDigest 
 /// release recorded. Both are asked for at once, so a build with nothing
 /// recorded pays for one exchange with the agent, as it did before.
 ///
-/// The flag says whether an earlier release recorded it.
+/// With it comes the result it was recorded for, unless an earlier release
+/// recorded it.
 fn find_prediction(
     invocation: &CacheDigest,
     earlier: &CacheDigest,
-) -> Result<Option<(CcInputPrediction, bool)>> {
+) -> Result<Option<(CcInputPrediction, Option<CacheDigest>)>> {
     find_prediction_with(
         session::request_agent,
         std::env::var(session::BUILD_ENV).ok(),
@@ -1724,7 +1800,7 @@ fn find_prediction_with(
     build: Option<String>,
     invocation: &CacheDigest,
     earlier: &CacheDigest,
-) -> Result<Option<(CcInputPrediction, bool)>> {
+) -> Result<Option<(CcInputPrediction, Option<CacheDigest>)>> {
     let recorded = prediction_lookups(build, invocation, earlier);
     let requests = recorded
         .clone()
@@ -1748,7 +1824,8 @@ fn find_prediction_with(
             continue;
         }
         let payload: CcInputPrediction = serde_json::from_str(&prediction.payload)?;
-        return Ok(Some((payload, adapter == EARLIER_PREDICTION_ADAPTER)));
+        let searched = (adapter == PREDICTION_ADAPTER).then_some(prediction.action);
+        return Ok(Some((payload, searched)));
     }
     Ok(None)
 }
@@ -1857,6 +1934,7 @@ fn restore_result(
     invocation: &CcInvocation,
     discovered: &CcDiscoveredInputs,
     restore_outputs: bool,
+    path_search: PathSearch,
     mappings: &[PathMapping],
     working_dir: &Path,
 ) -> Result<Option<CachedCompilation>> {
@@ -1958,6 +2036,13 @@ fn restore_result(
             }
         }
         staged_files.push((temporary, destination.clone()));
+    }
+    // Before anything replaces the caller's object.
+    let object = staged_files
+        .first()
+        .map_or(destination.as_path(), |(staged, _)| staged);
+    if path_search == PathSearch::Needed && !earlier_object_is_usable(object) {
+        return Ok(None);
     }
     let staged = StagedOutputs {
         directory: staging,

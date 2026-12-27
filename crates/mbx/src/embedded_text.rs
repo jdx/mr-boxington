@@ -83,7 +83,13 @@ fn holds_path_in(contents: &[u8], width: usize, big_endian: bool) -> bool {
     b"/\\".iter().any(|separator| {
         let mut wide = vec![0; width];
         wide[if big_endian { width - 1 } else { 0 }] = *separator;
+        // How far the runs at each alignment have been read, so that one with
+        // many separators in it is read once.
+        let mut read = vec![0; width];
         memchr::memmem::find_iter(contents, &wide).any(|at| {
+            if at < read[at % width] {
+                return false;
+            }
             let mut start = at;
             while let Some(before) = start.checked_sub(width)
                 && text(before).is_some()
@@ -91,12 +97,14 @@ fn holds_path_in(contents: &[u8], width: usize, big_endian: bool) -> bool {
                 start = before;
             }
             let run = (start..).step_by(width).map_while(text).collect::<Vec<_>>();
+            let end = start + run.len() * width;
+            read[at % width] = end;
             let separators = run
                 .iter()
                 .filter(|unit| matches!(**unit, 0x2f | 0x5c))
                 .count();
             run.len() >= 4
-                && unit(start + run.len() * width) == Some(0)
+                && unit(end) == Some(0)
                 && (separators >= 2 || run.iter().all(|unit| *unit < 0x80))
         })
     })
@@ -138,6 +146,9 @@ mod tests {
         assert_eq!(holds("no path here"), Some(false));
         assert!(!may_hold_wide_path(b"/work/main.c"));
         assert!(!may_hold_wide_path(&[0x2f, 0, 0, 0, 0, 0, 0, 0]));
+        // A rejected run is read once, not once for each separator in it.
+        let slashes = [b"/\0".repeat(1 << 20), b"\x7f\0".to_vec()].concat();
+        assert!(!may_hold_wide_path(&slashes));
         // From the line table of an ordinary object.
         assert!(!may_hold_wide_path(b"\0\x70\x2f\0\0\x35\x36\x3c"));
     }

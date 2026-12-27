@@ -873,9 +873,9 @@ fn a_failed_exchange_for_both_records_still_finds_this_releases() {
         &earlier,
     )
     .unwrap();
-    let (found, earlier_release) = found.unwrap();
+    let (found, searched) = found.unwrap();
     assert_eq!(found.source_name, "current.c");
-    assert!(!earlier_release);
+    assert_eq!(searched, Some(CacheDigest::blake3(b"action")));
     assert_eq!(*asked.borrow(), [2, 1]);
 
     // With nothing of its own, the record an earlier release wrote is used.
@@ -891,9 +891,9 @@ fn a_failed_exchange_for_both_records_still_finds_this_releases() {
         &earlier,
     )
     .unwrap();
-    let (found, earlier_release) = found.unwrap();
+    let (found, searched) = found.unwrap();
     assert_eq!(found.source_name, "earlier.c");
-    assert!(earlier_release);
+    assert_eq!(searched, None);
 
     // A record another adapter wrote is not this compile's.
     let found = find_prediction_with(
@@ -1141,4 +1141,73 @@ fn adding_a_clang_configuration_file_changes_the_directory_state() {
     assert_eq!(before, state());
     std::fs::create_dir(&missing).unwrap();
     assert_ne!(before, state());
+}
+
+/// A record says nothing of the result its inputs lead to after they change.
+#[test]
+fn a_result_other_than_the_recorded_one_is_searched() {
+    let mut prediction = CcInputPrediction {
+        path_specific: false,
+        bound_roots: None,
+        version: mbx_cache_cc::PREDICTION_VERSION,
+        inputs: Vec::new(),
+        environment: Vec::new(),
+        compiler_duration_ns: 0,
+        source_name: String::new(),
+        search_order_dependent: None,
+        search_order_scanned: None,
+        search_order_operands: None,
+    };
+    let [recorded, other] = [b"recorded", b"changed!"].map(|name| CacheDigest::blake3(name));
+    let search = |prediction: &CcInputPrediction, searched| {
+        PathSearch::for_result(prediction, &recorded, searched)
+    };
+    assert_eq!(search(&prediction, Some(&recorded)), PathSearch::Done);
+    assert_eq!(search(&prediction, Some(&other)), PathSearch::Needed);
+    assert_eq!(search(&prediction, None), PathSearch::Needed);
+    prediction.path_specific = true;
+    assert_eq!(search(&prediction, None), PathSearch::Done);
+}
+
+#[test]
+fn clang_configuration_options_are_split_as_clang_splits_them() {
+    let options = |contents: &str| configuration_options(contents);
+    assert_eq!(
+        options("  # -DA @b\n-DA=1 -O2 # -DB\r\n\t@\"my dir/x.cfg\"\n"),
+        ["-DA=1", "-O2", "#", "-DB", "@my dir/x.cfg"]
+    );
+    assert_eq!(
+        options("-march=na\"tive\" 'a\\'b' c\\ d \"\""),
+        ["-march=native", "a'b", "c d", ""]
+    );
+    assert_eq!(options("-DA=\\\n1 -DB\n"), ["-DA=1", "-DB"]);
+    assert_eq!(options("'open\n-DA"), ["open", "-DA"]);
+}
+
+#[test]
+fn a_quoted_native_cpu_in_a_clang_configuration_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let main = directory.path().join("clang.cfg");
+    std::fs::write(&main, "-march=na\"tive\"\n").unwrap();
+    assert!(configuration_digest(vec![main.clone()]).is_err());
+
+    // The file with a space in its name is the one read.
+    let nested = directory.path().join("my dir");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(&main, "@\"my dir/x.cfg\"\n").unwrap();
+    std::fs::write(nested.join("x.cfg"), "-O1").unwrap();
+    let before = configuration_digest(vec![main.clone()]).unwrap();
+    std::fs::write(nested.join("x.cfg"), "-O2").unwrap();
+    assert_ne!(before, configuration_digest(vec![main]).unwrap());
+}
+
+#[test]
+fn replacing_a_compiler_changes_the_key_its_probe_is_remembered_under() {
+    let directory = tempfile::tempdir().unwrap();
+    let compiler = directory.path().join("cc");
+    std::fs::write(&compiler, "one").unwrap();
+    let before = probe_key(&compiler, &compiler);
+    assert_eq!(before, probe_key(&compiler, &compiler));
+    std::fs::write(&compiler, "another").unwrap();
+    assert_ne!(before, probe_key(&compiler, &compiler));
 }
