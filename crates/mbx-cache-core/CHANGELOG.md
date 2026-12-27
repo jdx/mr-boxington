@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.26.1...mbx-cache-core-v0.27.0) - 2026-12-27
+
+### Fixed
+
+- *(cache)* recompile when unrecorded headers, options, or libraries change ([#1399](https://github.com/jdx/mr-boxington/pull/1399))
+- keep remote cache credentials out of output and proxies, and harden file lookups ([#1396](https://github.com/jdx/mr-boxington/pull/1396))
+- *(incremental)* recompile without state that makes rustc crash ([#1392](https://github.com/jdx/mr-boxington/pull/1392))
+
 ## [0.26.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.26.0...mbx-cache-core-v0.26.1) - 2026-12-25
 
 ### Added
