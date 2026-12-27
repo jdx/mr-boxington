@@ -64,7 +64,10 @@ const PRIVATE_ARTIFACT_VERSION: u8 = 1;
 struct LearnedPlan {
     /// Whether this unit has churned often enough to keep incremental state.
     hot: bool,
-    backstop_rejected: bool,
+    /// Whether the unit compiles without state for a reason that looking at it
+    /// again would not change: its state is past the budget, or could hide a
+    /// change to a file.
+    state_refused: bool,
     /// Consecutive changed-content misses, including this one.
     streak: u32,
     /// Where that state lives, once somewhere to put it has been resolved.
@@ -81,6 +84,15 @@ impl LearnedPlan {
         if self.hot {
             // Check this checkout's state before engaging private compilation.
             let directory = incremental_unit_path(unit);
+            if state_would_hide_a_file(compilation) {
+                if let Some(directory) = &directory {
+                    discard_hiding_state(directory);
+                }
+                self.state_refused = true;
+                self.hot = false;
+                self.directory = None;
+                return self;
+            }
             let rejected = directory
                 .as_deref()
                 .zip(session::incremental_budget())
@@ -90,7 +102,7 @@ impl LearnedPlan {
             if let Some((directory, budget)) = rejected {
                 // Hits stop refreshing its last use, so it is collected.
                 incremental::mark_rejected(directory, budget);
-                self.backstop_rejected = true;
+                self.state_refused = true;
                 self.hot = false;
                 self.directory = None;
             } else {
@@ -470,6 +482,17 @@ fn compile_cached(
         compiler_files,
         missed: Default::default(),
     };
+    // Known before any lookup when the last dep-info is there. Without it, the
+    // lookup and the publication each find out from the files they are given.
+    if let Some(files) = compiled_files(&outputs.dep_info, &working_dir)
+        && let Err(refused) = refuse_untracked_assembly(
+            &working_dir.join(invocation.source()),
+            files.iter().map(PathBuf::as_path),
+        )
+    {
+        discard_unit_hiding_state(&compilation);
+        return Err(refused.into());
+    }
     // Verification may select a consumer of an unsampled private artifact,
     // and Cargo may also retain such an artifact from an earlier build. The
     // consumer must stay private even when it compiles without incremental state.
@@ -660,7 +683,7 @@ fn compile_cached(
                     .missed
                     .replace(Some(candidates.publishable().digest.clone()));
                 // The fast plan already measured this unit for this compile.
-                if !learned.backstop_rejected && hot_after_lookup.is_none() {
+                if !learned.state_refused && hot_after_lookup.is_none() {
                     learned = plan_learned_reuse(&compilation, &discovered, &[], learned_enabled);
                 }
             }
@@ -1318,17 +1341,38 @@ fn compile_cached(
     // stores it for another runner; the next compilation finds the same files
     // listed and keeps its state only for this tree. A failed compilation is
     // looked at too, since rustc finishes its state before it links.
-    if let Some(assembly) = &state_outlives_out_dir
-        && let Some(directory) = &learned.directory
+    if let Some(directory) = &learned.directory
         && compiled_from_any(
             &working_dir.join(&outputs.dep_info),
             &working_dir,
             output.status.success(),
-            |files| assembly.in_files(files),
+            |files| {
+                crate::out_dir::assembles_an_untracked_file(files)
+                    || state_outlives_out_dir
+                        .as_ref()
+                        .is_some_and(|assembly| assembly.in_files(files))
+            },
         )
     {
-        incremental::remove_finished_sessions(directory)
-            .wrap_err("incremental state that may hide a changed file was kept")?;
+        let removed = incremental::remove_finished_sessions(directory)
+            .wrap_err("incremental state that may hide a changed file was kept");
+        if let Err(error) = removed {
+            // An error has the crate compiled again without mbx. Once Cargo has
+            // heard of the metadata, crates may be compiling against it, and
+            // Cargo takes hearing of it twice for an error.
+            if !(announced
+                || replaces_announced
+                || (forwarded && heard.an_artifact(&output.stderr)))
+            {
+                return Err(error);
+            }
+            if deferred {
+                // An error here must not have it compiled again either.
+                let _ = release_held(&output, &heard);
+            }
+            discard_compiler_result(&outputs, &error);
+            return Ok(ExitCode::FAILURE);
+        }
     }
     // This process reaped rustc, and rustc reaped its linker, so the growth of
     // the children's total is the compiler process tree's. A build server
@@ -1829,7 +1873,26 @@ fn compile_cached(
             Err(error) if discard_modified_compiler_result(&outputs, &input_snapshots, &error) => {
                 compiler_input_invalid = true;
             }
-            Err(error) => session::report_unstored("result", &error),
+            Err(error) => match error.downcast_ref() {
+                Some(reason @ BypassReason::AssembledFile(_)) => {
+                    session::report_never_stored(invocation.crate_name(), reason);
+                    discard_unit_hiding_state(&compilation);
+                    // Refused before the publication compared the inputs that
+                    // rustc does report.
+                    compiler_input_invalid = validate_compiler_inputs(
+                        &invocation,
+                        &outputs,
+                        &working_dir,
+                        &portable,
+                        compilation_started,
+                        &input_snapshots,
+                    )
+                    .is_err_and(|error| {
+                        discard_modified_compiler_result(&outputs, &input_snapshots, &error)
+                    });
+                }
+                _ => session::report_unstored("result", &error),
+            },
         }
     }
     if !compiler_input_invalid && let Some(objects) = objects.take() {
@@ -2111,6 +2174,17 @@ enum Heard {
     Notifications,
     /// These lines, which another attempt may have printed.
     Lines(Vec<u8>),
+}
+
+impl Heard {
+    /// Whether an artifact was among it, when the output is `stderr`.
+    fn an_artifact(&self, stderr: &[u8]) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Notifications => announces_artifact(stderr),
+            Self::Lines(lines) => announces_artifact(lines),
+        }
+    }
 }
 
 /// A compilation that may be offered to a build server, when this process
@@ -2894,7 +2968,7 @@ fn learned_plan(
     };
     LearnedPlan {
         hot: enabled && streak >= threshold,
-        backstop_rejected: false,
+        state_refused: false,
         streak,
         directory: None,
         incremental_state: None,
@@ -3194,6 +3268,108 @@ fn compiled_from_any(
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         }
     }
+}
+
+/// Whether incremental state could keep what a file held that this unit
+/// assembles, going by its last dep-info or, without one, by the Rust files
+/// beside its source. [`compiled_from_any`] is asked again once it compiled.
+fn state_would_hide_a_file(compilation: &Compilation<'_>) -> bool {
+    let listed = compilation
+        .invocation
+        .outputs(compilation.working_dir)
+        .ok()
+        .and_then(|outputs| compiled_files(&outputs.dep_info, compilation.working_dir));
+    let source = compilation
+        .working_dir
+        .join(compilation.invocation.source());
+    listed_or_beside(listed, &source)
+}
+
+/// Refuse to cache a crate that may assemble a file, since its key cannot name
+/// one that rustc does not report. A crate Cargo downloaded does not change
+/// under its version, and neither do the files it brings, so it is cached
+/// unless it has a build script, which could generate the file or point to one.
+fn refuse_untracked_assembly<'a>(
+    source: &Path,
+    files: impl Iterator<Item = &'a Path> + Clone,
+) -> Result<(), BypassReason> {
+    if std::env::var_os("OUT_DIR").is_none() && crate::sqlx::is_published(source) {
+        return Ok(());
+    }
+    match crate::out_dir::untracked_assembly(files) {
+        Some(file) => Err(BypassReason::AssembledFile(file.to_path_buf())),
+        None => Ok(()),
+    }
+}
+
+fn listed_or_beside(listed: Option<Vec<PathBuf>>, source: &Path) -> bool {
+    match listed {
+        Some(files) => crate::out_dir::assembles_an_untracked_file(&files),
+        None => crate::out_dir::may_assemble_an_untracked_file(source),
+    }
+}
+
+/// Remove state no compilation is going to use, which an older mbx may have
+/// left, so that none starts from it after the unit stops assembling a file.
+/// The result of this compilation is right even when the state stays, so that
+/// is only warned about.
+fn discard_hiding_state(directory: &Path) {
+    if let Err(error) = incremental::remove_finished_sessions(directory) {
+        session::report_shim_warning(&format!(
+            "incremental state that may hide a changed file was kept: {error:#}"
+        ));
+    }
+}
+
+/// [`discard_hiding_state`] of a unit that was refused without a
+/// [`LearnedPlan`] that looked at its state.
+fn discard_unit_hiding_state(compilation: &Compilation<'_>) {
+    if let Some(directory) = incremental_unit_identity(compilation)
+        .ok()
+        .and_then(|unit| incremental_unit_path(&unit))
+    {
+        discard_hiding_state(&directory);
+    }
+}
+
+/// Where a bypassed unit's dep-info is, by the names Cargo gives its outputs.
+fn bypassed_dep_info(arguments: &[OsString], working_dir: &Path) -> Option<PathBuf> {
+    let crate_name = session::crate_name_argument(arguments)?;
+    let extra = crate::unit_graph::codegen_options(arguments)
+        .filter_map(|option| option.split_once('='))
+        .filter(|(name, _)| {
+            crate::unit_graph::codegen_option_name(name).as_ref() == "extra-filename"
+        })
+        .last()
+        .map_or("", |(_, value)| value);
+    let out_dir = working_dir.join(flag_value(arguments, "--out-dir")?);
+    Some(out_dir.join(format!("{crate_name}{extra}.d")))
+}
+
+/// Remove the state in `directory` if the bypassed unit that just compiled with
+/// it assembles a file, which only its dep-info can tell for certain. Fails when
+/// that state could not be removed: a later compilation that no dep-info is left
+/// for might start from it, so this one must not pass for finished.
+pub(crate) fn forget_bypassed_state_that_hides_a_file(
+    directory: &Path,
+    arguments: &[OsString],
+    succeeded: bool,
+) -> Result<()> {
+    let Ok(working_dir) = std::env::current_dir() else {
+        return Ok(());
+    };
+    if bypassed_dep_info(arguments, &working_dir).is_some_and(|dep_info| {
+        compiled_from_any(
+            &dep_info,
+            &working_dir,
+            succeeded,
+            crate::out_dir::assembles_an_untracked_file,
+        )
+    }) {
+        incremental::remove_finished_sessions(directory)
+            .wrap_err("incremental state that may hide a changed file was kept")?;
+    }
+    Ok(())
 }
 
 /// Whether this compiler builds every incremental session directory from
@@ -3745,19 +3921,27 @@ pub(crate) fn bypassed_library_incremental(
     let crate_name = session::crate_name_argument(arguments)?;
     let root = std::fs::canonicalize(std::env::var_os(session::WORKSPACE_ROOT_ENV)?).ok()?;
     let working_dir = std::env::current_dir().ok()?;
-    let in_workspace = arguments.iter().any(|argument| {
+    let source = arguments.iter().find_map(|argument| {
         let path = Path::new(argument);
-        path.extension().is_some_and(|extension| extension == "rs")
-            && !argument.as_encoded_bytes().starts_with(b"-")
-            && std::fs::canonicalize(working_dir.join(path))
-                .is_ok_and(|source| source.starts_with(&root))
-    });
-    if !in_workspace {
-        return None;
-    }
+        if path.extension().is_none_or(|extension| extension != "rs")
+            || argument.as_encoded_bytes().starts_with(b"-")
+        {
+            return None;
+        }
+        let source = working_dir.join(path);
+        std::fs::canonicalize(&source)
+            .is_ok_and(|resolved| resolved.starts_with(&root))
+            .then_some(source)
+    })?;
     let (directory, state) =
         incremental_directory_with_state(&bypassed_library_identity(arguments), &crate_name);
     let directory = directory?;
+    let listed = bypassed_dep_info(arguments, &working_dir)
+        .and_then(|dep_info| compiled_files(&dep_info, &working_dir));
+    if listed_or_beside(listed, &source) {
+        discard_hiding_state(&directory);
+        return None;
+    }
     if incremental_state_exceeds_backstop(&directory, session::incremental_budget()) {
         return None;
     }
@@ -4066,7 +4250,7 @@ fn baseline_incremental_plan(
         }
         .resolved(compilation, &unit);
         // State past its budget compiles without any, as a hot unit's does.
-        Ok((plan.engaged() || plan.backstop_rejected).then_some(plan))
+        Ok((plan.engaged() || plan.state_refused).then_some(plan))
     })();
     planned.unwrap_or_else(|error| {
         session::report_shim_debug(&format!("baseline state was not prepared: {error:#}"));
@@ -4140,7 +4324,7 @@ fn reuse_hot_workspace_plan(
         };
         Ok(LearnedPlan {
             hot: true,
-            backstop_rejected: false,
+            state_refused: false,
             streak,
             directory: None,
             incremental_state: None,
@@ -4640,6 +4824,14 @@ fn restore_prediction_payload(
         &context.path_mappings,
         session::file_digest_cache(),
     )?;
+    // An older mbx stored such results, and predictions that lead to them.
+    if let Err(reason) = refuse_untracked_assembly(
+        &working_dir.join(invocation.source()),
+        discovered.inputs.iter().map(|input| input.path.as_path()),
+    ) {
+        session::report_shim_debug(&format!("prediction was not restored: {reason}"));
+        return Ok(None);
+    }
     discovered.clone().apply_to(&mut context)?;
     crate::proc_macro_identity::apply(&mut context.inputs);
     let candidates = ActionCandidates::build(compilation, context)?;
@@ -4954,6 +5146,18 @@ fn action_from_parsed_dep_info(
         session::file_digest_cache(),
     )?;
     let mut context = base_action_context(compilation.rustc, working_dir, portable, invocation)?;
+    // Only now, since the context notices saved SQLx queries that changed while
+    // the crate compiled, and then the result must not be used at all.
+    refuse_untracked_assembly(
+        &working_dir.join(invocation.source()),
+        dep_info
+            .files
+            .iter()
+            .map(|file| working_dir.join(file))
+            .collect::<Vec<_>>()
+            .iter()
+            .map(PathBuf::as_path),
+    )?;
     discovered.clone().apply_to(&mut context)?;
     crate::proc_macro_identity::apply(&mut context.inputs);
     let candidates = ActionCandidates::build(compilation, context)?;

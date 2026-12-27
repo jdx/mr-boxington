@@ -68,19 +68,20 @@ pub(crate) fn query_inputs(
     Ok(Some(data))
 }
 
-/// Whether Cargo unpacked this package from a registry or a Git repository.
-fn is_published(manifest_dir: &Path) -> bool {
+/// Whether Cargo unpacked the package `path` is, or is in, from a registry or a
+/// Git repository.
+pub(crate) fn is_published(path: &Path) -> bool {
     let Some(cargo_home) = crate::target_seed::cargo_home() else {
         return false;
     };
-    let Ok(manifest_dir) = manifest_dir.canonicalize() else {
+    let Ok(path) = path.canonicalize() else {
         return false;
     };
     ["registry", "git"].into_iter().any(|kind| {
         cargo_home
             .join(kind)
             .canonicalize()
-            .is_ok_and(|root| manifest_dir.starts_with(root))
+            .is_ok_and(|root| path.starts_with(root))
     })
 }
 

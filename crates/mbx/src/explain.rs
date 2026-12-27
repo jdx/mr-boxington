@@ -1384,6 +1384,9 @@ pub(crate) fn guidance(kind: &str) -> &'static str {
         "live-database" => {
             "SQLx's query macros ask this database about each query while the crate compiles, and a schema change leaves no trace mbx could key. `cargo sqlx prepare` saves the answers, and building with `SQLX_OFFLINE=true` makes the crate cacheable against them."
         }
+        "assembled-file" => {
+            "The crate's inline assembly names a directive that reads a file, such as `.incbin`, and rustc does not say which. Reading the file with `include_bytes!` or `include_str!` instead makes the crate cacheable."
+        }
         "no-dep-info" | "malformed-dep-info" => {
             "mbx needs valid rustc dep-info to discover every input. Inspect the detail below for the rejected output."
         }

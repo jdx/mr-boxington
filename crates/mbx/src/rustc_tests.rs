@@ -3896,3 +3896,58 @@ fn variables_that_add_linker_options_are_found() {
     assert_eq!(set("LINK", ""), None);
     assert_eq!(set("LIB", "C:\\lib"), None);
 }
+
+#[test]
+fn a_downloaded_crate_may_assemble_a_file_only_without_a_build_script() {
+    const CHILD_ENV: &str = "MBX_TEST_DOWNLOADED_ASSEMBLY";
+    let name = "rustc::tests::a_downloaded_crate_may_assemble_a_file_only_without_a_build_script";
+    if let Some(expected) = std::env::var_os(CHILD_ENV) {
+        let source = std::env::current_dir().unwrap().join("lib.rs");
+        let refused = refuse_untracked_assembly(&source, std::iter::once(source.as_path()));
+        assert_eq!(refused.is_err(), expected == "refused");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let out_dir = home.path().join("out");
+    for (package, out_dir, expected) in [
+        ("registry/src/index/one-1.0.0", None, "cached"),
+        ("registry/src/index/two-1.0.0", Some(&out_dir), "refused"),
+        ("elsewhere", None, "refused"),
+    ] {
+        let package = home.path().join(package);
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("lib.rs"),
+            "core::arch::global_asm!(\".incbin \\\"blob\\\"\");",
+        )
+        .unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([name, "--exact"])
+            .current_dir(&package)
+            .env(CHILD_ENV, expected)
+            .env("CARGO_HOME", home.path())
+            .env_remove("OUT_DIR");
+        if let Some(out_dir) = out_dir {
+            command.env("OUT_DIR", out_dir);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}: {}",
+            package.display(),
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
+fn an_artifact_is_heard_only_when_its_notification_was_sent() {
+    let notification = br#"{"artifact":"libbase.rmeta","emit":"metadata"}"#;
+    assert!(!Heard::Nothing.an_artifact(notification));
+    assert!(Heard::Notifications.an_artifact(notification));
+    assert!(!Heard::Notifications.an_artifact(b"warning: unused"));
+    // Another attempt printed what was heard.
+    assert!(!Heard::Lines(b"warning: unused".to_vec()).an_artifact(notification));
+    assert!(Heard::Lines(notification.to_vec()).an_artifact(b"warning: unused"));
+}

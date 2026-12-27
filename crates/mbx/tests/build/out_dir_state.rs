@@ -477,3 +477,281 @@ fn a_file_the_assembler_starts_to_read_is_never_stale() {
     }
     assert!(stale.is_empty(), "the old file was embedded: {stale:?}");
 }
+
+/// rustc does not track a file the assembler reads, so state would keep what
+/// it held. Cargo compiles without state here, and so has to mbx, whichever
+/// file asks for the assembly and whichever names the file.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_crate_that_assembles_a_file_keeps_no_state() {
+    let symbol = "extern \"C\" { static embedded_blob: u8; }\n\
+                  pub fn value() -> char { unsafe { embedded_blob as char } }\n";
+    let text = |path: &str| {
+        format!(
+            ".pushsection .rodata\\n.globl embedded_blob\\nembedded_blob:\\n\
+             .incbin \\\"{path}\\\"\\n.popsection"
+        )
+    };
+    let local: &[(&str, &str)] = &[];
+    let carried: &[(&str, &str)] = &[("CI", "true")];
+    let mut stale = Vec::new();
+    std::thread::scope(|scope| {
+        let mut cases = Vec::new();
+        for (kind, crate_type) in [
+            ("in source", ""),
+            ("in a text file", ""),
+            ("in source", "cdylib"),
+            ("in a text file", "cdylib"),
+        ] {
+            for (mode, settings) in [("local", local), ("carried", carried)] {
+                let text = &text;
+                cases.push(scope.spawn(move || {
+                    let store = tempfile::tempdir().unwrap();
+                    let project = tempfile::tempdir().unwrap();
+                    let reports = tempfile::tempdir().unwrap();
+                    let project = project.path();
+                    let write =
+                        |name: &str, text: &str| std::fs::write(project.join(name), text).unwrap();
+                    std::fs::create_dir_all(project.join("src")).unwrap();
+                    std::fs::create_dir_all(project.join("asm")).unwrap();
+                    let library = if crate_type.is_empty() {
+                        String::new()
+                    } else {
+                        format!("[lib]\ncrate-type = [\"{crate_type}\", \"rlib\"]\n")
+                    };
+                    write(
+                        "Cargo.toml",
+                        &format!(
+                            "[package]\nname = \"assembles\"\nversion = \"0.1.0\"\n\
+                             edition = \"2021\"\n{library}"
+                        ),
+                    );
+                    write(
+                        "build.rs",
+                        "fn main() {\n    println!(\"cargo:rerun-if-changed=blob.txt\");\n    \
+                         std::fs::copy(\"blob.txt\", \"asm/blob\").unwrap();\n}\n",
+                    );
+                    let blob = project.join("asm/blob").display().to_string();
+                    let assembly = if kind == "in a text file" {
+                        write(
+                            "asm/blob.s",
+                            &text(&blob).replace("\\n", "\n").replace("\\\"", "\""),
+                        );
+                        "core::arch::global_asm!(include_str!(\"../asm/blob.s\"));".to_owned()
+                    } else {
+                        format!("core::arch::global_asm!(\"{}\");", text(&blob))
+                    };
+                    let mut printed = Vec::new();
+                    for (index, contents) in ["a", "b", "c", "d"].into_iter().enumerate() {
+                        write("blob.txt", contents);
+                        // Of its own, so that the edit leaves its object alone.
+                        write("src/embedded.rs", &format!("{assembly}\n{symbol}"));
+                        let main = if crate_type.is_empty() {
+                            format!(
+                                "mod embedded;\nfn main() {{ \
+                                 println!(\"{{}}{index}\", embedded::value()); }}\n"
+                            )
+                        } else {
+                            write(
+                                "src/lib.rs",
+                                &format!(
+                                    "mod embedded;\npub use embedded::value;\n\
+                                     pub const EDIT: usize = {index};\n"
+                                ),
+                            );
+                            "fn main() { println!(\"{}{}\", assembles::value(), \
+                             assembles::EDIT); }\n"
+                                .to_owned()
+                        };
+                        write("src/main.rs", &main);
+                        if index == 0 {
+                            generate_lockfile(project);
+                        } else if mode == "carried" {
+                            fresh_runner(project, store.path());
+                        }
+                        let mut environment = vec![("CARGO_INCREMENTAL", "0")];
+                        environment.extend(settings);
+                        build_with(
+                            project,
+                            store.path(),
+                            &reports.path().join(format!("{index}.json")),
+                            &environment,
+                        );
+                        printed.push(run(project, "assembles"));
+                    }
+                    (kind, crate_type, mode, printed)
+                }));
+            }
+        }
+        for case in cases {
+            let (kind, crate_type, mode, printed) = case.join().unwrap();
+            if printed != ["a0", "b1", "c2", "d3"] {
+                stale.push((kind, crate_type, mode, printed));
+            }
+        }
+    });
+    assert!(stale.is_empty(), "{stale:#?}");
+}
+
+/// The cache key cannot name a file that rustc does not report, so going back
+/// to earlier source must not restore what the file held then, in this target
+/// directory or in a new one. Other crates are still cached.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn a_crate_that_assembles_a_file_is_not_cached() {
+    let cases = [("warm", false), ("fresh", true)];
+    std::thread::scope(|scope| {
+        for (case, fresh) in cases {
+            scope.spawn(move || {
+                let store = tempfile::tempdir().unwrap();
+                let project = tempfile::tempdir().unwrap();
+                let reports = tempfile::tempdir().unwrap();
+                let project = project.path();
+                let write = |name: &str, text: &str| {
+                    let path = project.join(name);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, text).unwrap();
+                };
+                write(
+                    "Cargo.toml",
+                    "[package]\nname = \"embeds\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                     [dependencies]\nplain = { path = \"plain\" }\n",
+                );
+                write(
+                    "plain/Cargo.toml",
+                    "[package]\nname = \"plain\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                );
+                write("plain/src/lib.rs", "pub fn plain() {}\n");
+                write(
+                    "src/embedded.rs",
+                    &format!(
+                        "core::arch::global_asm!(\".pushsection .rodata\", \
+                         \".globl embedded_blob\", \"embedded_blob:\", \
+                         \".incbin \\\"{}\\\"\", \".popsection\");\n\
+                         extern \"C\" {{ static embedded_blob: u8; }}\n\
+                         pub fn value() -> char {{ unsafe {{ embedded_blob as char }} }}\n",
+                        project.join("blob").display()
+                    ),
+                );
+                for (index, (blob, edit)) in [("a", 1), ("b", 2), ("c", 1)].into_iter().enumerate()
+                {
+                    write("blob", blob);
+                    write(
+                        "src/main.rs",
+                        &format!(
+                            "mod embedded;\nfn main() {{ plain::plain(); \
+                             println!(\"{{}}{edit}\", embedded::value()); }}\n"
+                        ),
+                    );
+                    if index == 0 {
+                        generate_lockfile(project);
+                    } else if fresh {
+                        fresh_runner(project, store.path());
+                    }
+                    let log = reports.path().join(format!("{index}.tsv"));
+                    let (stats, stderr) = build_with(
+                        project,
+                        store.path(),
+                        &reports.path().join(format!("{index}.json")),
+                        &[
+                            ("CARGO_INCREMENTAL", "0"),
+                            ("MBX_BYPASS_LOG", log.to_str().unwrap()),
+                        ],
+                    );
+                    let log = std::fs::read_to_string(log).unwrap_or_default();
+                    assert_eq!(log.matches("assembled-file\t").count(), 1, "{case}: {log}");
+                    assert_eq!(run(project, "embeds"), format!("{blob}{edit}"), "{case}");
+                    assert!(!stderr.contains("not stored"), "{case}: {stderr}");
+                    // Only `plain` is restored, where there is no copy of it.
+                    let hits = u64::from(fresh && index > 0);
+                    assert_eq!(count(&stats, "hits"), hits, "{case}: {stats}");
+                }
+            });
+        }
+    });
+}
+
+/// A crate that starts to assemble a file is compiled without the state it had,
+/// which must not wait there for it to stop.
+#[test]
+fn a_crate_that_starts_to_assemble_a_file_loses_its_state() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let source = project.path().join("src/lib.rs");
+    let plain = std::fs::read_to_string(&source).unwrap();
+    let state = |prefix: &str, name: &str| {
+        std::fs::write(&source, format!("{prefix}{plain}")).unwrap();
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join(name),
+            &[("CARGO_INCREMENTAL", "0")],
+        );
+        find_files(&store.path().join("incremental"), |path| {
+            file_name_is(path, |name| name == "dep-graph.bin")
+        })
+        .len()
+    };
+    assert_eq!(state("", "before.json"), 1);
+    let assembles = "// `.incbin`\ncore::arch::global_asm!(\"\");\n";
+    assert_eq!(state(assembles, "after.json"), 0);
+}
+
+/// State that such a crate does not use cannot make its result wrong, so the
+/// build goes on and names what has to be removed.
+#[cfg(unix)]
+#[test]
+fn unused_state_that_cannot_be_removed_is_warned_about() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Permissions do not stop root.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let build = |name: &str| {
+        build_with(
+            project.path(),
+            store.path(),
+            &reports.path().join(name),
+            &[("CARGO_INCREMENTAL", "0")],
+        )
+        .1
+    };
+    build("before.json");
+    let graphs = find_files(&store.path().join("incremental"), |path| {
+        file_name_is(path, |name| name == "dep-graph.bin")
+    });
+    let [graph] = graphs.as_slice() else {
+        panic!("one unit should have state: {graphs:?}");
+    };
+    // The directory that holds the session.
+    let holder = graph.ancestors().nth(2).unwrap();
+    let writable = std::fs::metadata(holder).unwrap().permissions();
+    std::fs::set_permissions(holder, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let source = project.path().join("src/lib.rs");
+    let plain = std::fs::read_to_string(&source).unwrap();
+    std::fs::write(
+        &source,
+        format!("// `.incbin`\ncore::arch::global_asm!(\"\");\n{plain}"),
+    )
+    .unwrap();
+    let stderr = build("after.json");
+    std::fs::set_permissions(holder, writable).unwrap();
+    assert!(
+        stderr.contains("mbx[warning]: incremental state that may hide a changed file was kept"),
+        "{stderr}"
+    );
+}

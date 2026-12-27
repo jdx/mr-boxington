@@ -250,6 +250,45 @@ impl UntrackedAssembly {
     }
 }
 
+/// Which of `files`, that a crate is compiled from, names a directive that may
+/// make it assemble a file that rustc does not know about. Neither incremental
+/// state nor the cache would notice a change to such a file.
+///
+/// The assembly and the directive can be in different files, as with
+/// `global_asm!(include_str!("start.s"))`. What a dependency's macro assembles
+/// is in none of them.
+pub(crate) fn untracked_assembly<'a>(
+    files: impl Iterator<Item = &'a Path> + Clone,
+) -> Option<&'a Path> {
+    let find = |matches: fn(&[u8]) -> bool| {
+        files.clone().find(|file| {
+            crate::target_seed::may_be_source(file)
+                && std::fs::read(file).is_ok_and(|contents| matches(&contents))
+        })
+    };
+    // Few crates name a directive at all, and splitting into tokens is slow.
+    let named = find(crate::assembly::names_a_file_directive)?;
+    find(crate::assembly::assembles).map(|_| named)
+}
+
+/// Whether [`untracked_assembly`] finds any.
+pub(crate) fn assembles_an_untracked_file(files: &[PathBuf]) -> bool {
+    untracked_assembly(files.iter().map(PathBuf::as_path)).is_some()
+}
+
+/// [`assembles_an_untracked_file`] of the Rust files beside `source`, for a
+/// crate that no dep-info lists the files of. A file that assembles and reads
+/// text from another counts, since nothing here says what that text holds.
+pub(crate) fn may_assemble_an_untracked_file(source: &Path) -> bool {
+    source.parent().is_some_and(|sources| {
+        any_rust_source(sources, false, |contents| {
+            memchr::memmem::find(contents, b"include_str").is_some()
+                && crate::assembly::assembles(contents)
+        }) || (any_rust_source(sources, false, crate::assembly::names_a_file_directive)
+            && any_rust_source(sources, false, crate::assembly::assembles))
+    })
+}
+
 /// Hand a compilation that bypasses the cache the `OUT_DIR` Cargo gave it.
 ///
 /// A bypassed compilation may replace this process with rustc, and a lease

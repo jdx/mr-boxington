@@ -36,6 +36,10 @@ fn bypass_kinds_are_stable_and_field_independent() {
         BypassReason::LiveDatabase("DATABASE_URL".into()).kind(),
         "live-database"
     );
+    assert_eq!(
+        BypassReason::AssembledFile(PathBuf::from("src/lib.rs")).kind(),
+        "assembled-file"
+    );
     // Two reasons of one kind group together despite differing fields.
     assert_eq!(
         BypassReason::UnmappedAbsolutePath(PathBuf::from("/a")).kind(),
@@ -61,6 +65,10 @@ fn actionable_bypasses_carry_remediation() {
         .remediation()
         .unwrap();
     assert!(database_remediation.contains("SQLX_OFFLINE"));
+    let assembly_remediation = BypassReason::AssembledFile(PathBuf::from("src/lib.rs"))
+        .remediation()
+        .unwrap();
+    assert!(assembly_remediation.contains("include_bytes!"));
     assert!(BypassReason::CompilerQuery.remediation().is_none());
 }
 
