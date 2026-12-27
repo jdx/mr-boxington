@@ -1496,11 +1496,17 @@ fn clang_configuration(
     description: &str,
 ) -> Result<Option<String>> {
     let mut directories = configuration_directories(executable);
-    let standard = directories.len();
+    // A wrapper script can choose directories by the working directory, for
+    // example with a relative path. Clang itself never does, so what it reports
+    // is remembered for the whole build.
+    let place = if is_script(executable) {
+        let directory = std::env::current_dir()?;
+        CacheDigest::blake3(directory.as_os_str().as_encoded_bytes()).hash
+    } else {
+        String::new()
+    };
     let mut reported = description.to_owned();
-    // The directories a wrapper chooses can depend on the target, and on the
-    // working directory when it names them by a relative path. A report made
-    // elsewhere is then remembered under another key, and one that names a
+    // The choice can also depend on the target, so a report that names a
     // directory not watched yet is asked for again.
     for _ in 0..MAX_CONFIGURATION_PROBES {
         for directory in reported_configuration_directories(&reported) {
@@ -1509,12 +1515,6 @@ fn clang_configuration(
             }
         }
         let state = configuration_directories_state(&directories);
-        let place = if directories.len() > standard {
-            let directory = std::env::current_dir()?;
-            CacheDigest::blake3(directory.as_os_str().as_encoded_bytes()).hash
-        } else {
-            String::new()
-        };
         let memo = executable.join(format!(
             "mbx-configuration {state} {place} {}",
             selection.join(" ")
@@ -1542,8 +1542,19 @@ fn clang_configuration(
 }
 
 /// How often to ask a driver that names further configuration directories.
-/// Three settles one that depends on both the target and the working directory.
+/// Two settles one whose choice depends on the target and the working directory.
 const MAX_CONFIGURATION_PROBES: usize = 4;
+
+/// Whether `executable` is a script rather than a compiler itself.
+fn is_script(executable: &Path) -> bool {
+    use std::io::Read;
+
+    let mut start = [0; 2];
+    std::fs::File::open(executable)
+        .and_then(|mut file| file.read_exact(&mut start))
+        .is_ok()
+        && start == *b"#!"
+}
 
 /// Directories Clang may look for configuration files in: its own, by either
 /// spelling, and those distributions build it to use. It reports any others,

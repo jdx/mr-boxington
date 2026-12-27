@@ -102,6 +102,9 @@ impl BypassReason {
             Self::LiveDatabase(_) => Some(
                 "Run `cargo sqlx prepare` and build with `SQLX_OFFLINE=true`; mbx then caches against the saved query data.",
             ),
+            Self::AssembledFile(_) => Some(
+                "Read the file with `include_bytes!` or `include_str!`, which rustc reports as an input.",
+            ),
             Self::BuildScriptInputOverlapsOutputs(_) => Some(
                 "Keep compiler output directories outside watched trees, or narrow `rerun-if-changed` to source and asset paths.",
             ),
@@ -397,6 +400,10 @@ pub enum BypassReason {
     /// no cache key can name. The field is the variable that selects it.
     #[error("SQLx queries are checked against the live database in `{0}`")]
     LiveDatabase(String),
+    /// The crate's inline assembly may read a file, which rustc does not
+    /// report as an input. The field is the source that names the directive.
+    #[error("inline assembly may read a file that rustc does not report, as named in `{0}`")]
+    AssembledFile(PathBuf),
     /// Discovered inputs and the action use different working directories.
     #[error("discovered inputs were collected from a different working directory")]
     DiscoveryWorkingDirectory,

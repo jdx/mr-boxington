@@ -733,11 +733,29 @@ fn rustc_workspace_wrapper_is_preserved_without_becoming_the_compiler() {
 #[cfg(unix)]
 #[test]
 fn a_mid_compilation_input_edit_discards_the_result() {
+    mid_compilation_input_edit_discards_the_result("");
+}
+
+/// Not being cached does not make a result of inputs that changed usable.
+#[cfg(unix)]
+#[test]
+fn a_mid_compilation_input_edit_discards_the_result_of_a_crate_that_is_not_cached() {
+    mid_compilation_input_edit_discards_the_result(
+        "// Assembles no `.incbin`, but is taken to.\ncore::arch::global_asm!(\"\");\n",
+    );
+}
+
+/// Edit a crate that ends with `assembly` while rustc compiles it.
+#[cfg(unix)]
+fn mid_compilation_input_edit_discards_the_result(assembly: &str) {
     use std::os::unix::fs::PermissionsExt as _;
 
     let store = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     write_dependent_project(project.path());
+    let base = project.path().join("base/src/lib.rs");
+    let source = std::fs::read_to_string(&base).unwrap();
+    std::fs::write(&base, format!("{source}{assembly}")).unwrap();
 
     // Let rustc produce the old metadata, then hold the wrapper open until the
     // test edits both the crate and its dependent. This makes the race exact
@@ -788,8 +806,8 @@ fn a_mid_compilation_input_edit_discards_the_result() {
     );
 
     std::fs::write(
-        project.path().join("base/src/lib.rs"),
-        "pub fn value() -> u32 { 1 }\npub fn added() -> u32 { 2 }\n",
+        &base,
+        format!("pub fn value() -> u32 {{ 1 }}\npub fn added() -> u32 {{ 2 }}\n{assembly}"),
     )
     .unwrap();
     std::fs::write(
@@ -881,6 +899,101 @@ fn a_mid_compilation_input_edit_discards_the_result() {
         !retry_stderr.contains("compilation result was discarded"),
         "Cargo must not replay the rejected-result diagnostic: {retry_stderr}"
     );
+}
+
+/// State that has to go but cannot be removed fails the build once Cargo knows
+/// of the metadata, rather than compiling the crate a second time.
+#[cfg(unix)]
+#[test]
+fn state_that_cannot_be_removed_does_not_compile_an_announced_crate_again() {
+    // The second kind is compiled without the cache from the start, and has
+    // state only outside CI.
+    let local: &[_] = &[("CI", "0"), ("GITHUB_ACTIONS", "0")];
+    for (manifest, environment) in [
+        ("", &[][..]),
+        ("\n[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n", local),
+    ] {
+        let Some((compiled, succeeded, stderr)) =
+            build_with_state_that_cannot_be_removed(manifest, environment)
+        else {
+            return;
+        };
+        assert_eq!(compiled, "compiled\n", "{manifest}: {stderr}");
+        assert!(!succeeded, "{manifest}: {stderr}");
+    }
+}
+
+/// Build a crate that turns out to assemble a file, with state that cannot be
+/// removed. Returns a line for each time it was compiled, whether the build
+/// succeeded, and what it printed, or `None` where permissions stop nothing.
+#[cfg(unix)]
+fn build_with_state_that_cannot_be_removed(
+    manifest: &str,
+    environment: &[(&str, &str)],
+) -> Option<(String, bool, String)> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Permissions do not stop root.
+    if unsafe { libc::geteuid() } == 0 {
+        return None;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    write_dependent_project(project.path());
+    let base = project.path().join("base/Cargo.toml");
+    let given = std::fs::read_to_string(&base).unwrap();
+    std::fs::write(&base, format!("{given}{manifest}")).unwrap();
+    // Only the dep-info tells that this file is part of the crate.
+    std::fs::write(
+        project.path().join("base/src/assembly.txt"),
+        "// `.incbin`\n\"\"",
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("base/src/lib.rs"),
+        "core::arch::global_asm!(include!(\"assembly.txt\"));\npub fn value() -> u32 { 0 }\n",
+    )
+    .unwrap();
+    let wrapper = project.path().join("locking-rustc");
+    let compiled = project.path().join("compiled");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\n\"$TEST_REAL_RUSTC\" \"$@\"\nstatus=$?\ncase \" $* \" in\n  *\" --crate-name base \"*)\n    echo compiled >> \"$TEST_COMPILED\"\n    find \"$MBX_CACHE_DIR/incremental\" -type d -name 'base-*' -exec chmod 555 {} +\n    ;;\nesac\nexit \"$status\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = mbx_command()
+        .current_dir(project.path())
+        .args(["build", "--offline"])
+        .env("MBX_CACHE_DIR", store.path())
+        .env("MBX_TARGET_VIEWS", "0")
+        .env("CARGO_INCREMENTAL", "0")
+        .env("RUSTC", &wrapper)
+        .env("TEST_REAL_RUSTC", which::which("rustc").unwrap())
+        .env("TEST_COMPILED", &compiled)
+        .envs(environment.iter().copied())
+        .env_remove("MBX_SOCKET")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .output()
+        .unwrap();
+    // Let the store be removed.
+    let restored = Command::new("chmod")
+        .args(["-R", "u+w"])
+        .arg(store.path())
+        .status()
+        .unwrap();
+    assert!(restored.success());
+
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr.contains("incremental state that may hide a changed file was kept"),
+        "{stderr}"
+    );
+    let compiled = std::fs::read_to_string(&compiled).unwrap();
+    Some((compiled, output.status.success(), stderr))
 }
 
 #[cfg(unix)]
@@ -13084,6 +13197,59 @@ fn a_crate_checked_against_a_live_database_is_not_restored() {
     assert_eq!(run(Some("{}"), &offline), (1, 1, 0));
     assert_eq!(run(Some("{}"), &offline), (2, 0, 0));
     assert_eq!(run(Some("{\"changed\":true}"), &offline), (1, 1, 0));
+}
+
+/// Whether a crate may be cached has no bearing on whether its query data
+/// changed while it compiled.
+#[cfg(unix)]
+#[test]
+fn query_data_that_changes_during_a_compilation_discards_its_result() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for assembly in ["", "// `.incbin`\ncore::arch::global_asm!(\"\");\n"] {
+        let store = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        write_sqlx_workspace(root);
+        let source = root.join("app/src/lib.rs");
+        let given = std::fs::read_to_string(&source).unwrap();
+        std::fs::write(&source, format!("{given}{assembly}")).unwrap();
+        let query = root.join(".sqlx/query-1.json");
+        std::fs::create_dir(root.join(".sqlx")).unwrap();
+        std::fs::write(&query, "{}").unwrap();
+        generate_lockfile(root);
+        let wrapper = root.join("preparing-rustc");
+        std::fs::write(
+            &wrapper,
+            "#!/bin/sh\n\"$TEST_REAL_RUSTC\" \"$@\" || exit\ncase \" $* \" in\n  *\" --crate-name app \"*) echo '{\"changed\":true}' > \"$TEST_QUERY\" ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let output = mbx_command()
+            .current_dir(root)
+            .args(["build", "--offline"])
+            .env("MBX_CACHE_DIR", store.path())
+            .env("MBX_TARGET_VIEWS", "0")
+            .env("CARGO_INCREMENTAL", "0")
+            .env("DATABASE_URL", "sqlite:app.db")
+            .env("SQLX_OFFLINE", "true")
+            .env("RUSTC", &wrapper)
+            .env("TEST_REAL_RUSTC", which::which("rustc").unwrap())
+            .env("TEST_QUERY", &query)
+            .env_remove("MBX_SOCKET")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{assembly}: {stderr}");
+        assert!(
+            stderr.contains("compilation result was discarded"),
+            "{assembly}: {stderr}"
+        );
+    }
 }
 
 /// Restored scheduler state must not vouch for a crate that was checked against

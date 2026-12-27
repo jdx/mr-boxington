@@ -2676,6 +2676,17 @@ fn run_transparent_rustc(
                 if let Some(objects) = objects {
                     objects.remove_superseded(&status);
                 }
+                let state_kept = incremental_directory.as_deref().is_some_and(|directory| {
+                    let forgotten = crate::rustc::forget_bypassed_state_that_hides_a_file(
+                        directory,
+                        described,
+                        status.success(),
+                    );
+                    if let Err(error) = &forgotten {
+                        report_shim_error(&format!("compilation result was refused: {error:#}"));
+                    }
+                    forgotten.is_err()
+                });
                 record_transparent_compilation(
                     incremental_flag.is_some(),
                     incremental_state,
@@ -2683,6 +2694,9 @@ fn run_transparent_rustc(
                     described,
                     duration_ns(started.elapsed()),
                 );
+                if state_kept && status.success() {
+                    return ExitCode::FAILURE;
+                }
                 crate::materialize::exit_code(status)
             }
             Err(error) => {
@@ -2715,7 +2729,7 @@ fn run_transparent_rustc(
         let run = run.finish();
         drop(compiler);
         match waited {
-            Ok((exit_code, status)) => {
+            Ok((mut exit_code, status)) => {
                 let own_permit = permit.is_some();
                 // Recorded first, for another copy of this program waiting on it.
                 if let Some(demand) = &demand {
@@ -2728,6 +2742,17 @@ fn run_transparent_rustc(
                 if let Some(objects) = objects {
                     objects.remove_superseded(&status);
                 }
+                let state_kept = incremental_directory.as_deref().is_some_and(|directory| {
+                    let forgotten = crate::rustc::forget_bypassed_state_that_hides_a_file(
+                        directory,
+                        described,
+                        status.success(),
+                    );
+                    if let Err(error) = &forgotten {
+                        report_shim_error(&format!("compilation result was refused: {error:#}"));
+                    }
+                    forgotten.is_err()
+                });
                 record_transparent_compilation(
                     incremental_flag.is_some(),
                     incremental_state,
@@ -2735,6 +2760,9 @@ fn run_transparent_rustc(
                     described,
                     duration_ns(started.elapsed()),
                 );
+                if state_kept && status.success() {
+                    exit_code = 1;
+                }
                 // ExitProcess skips Rust destructors, including the timer.
                 crate::phase_timing::finish();
                 // SAFETY: This process is only a transparent compiler wrapper.
@@ -3229,6 +3257,15 @@ pub(crate) fn report_unstored(what: &str, error: &eyre::Report) {
     }
 }
 
+/// A crate that is never cached was only recognized by what it compiled from.
+/// `mbx explain` lists it like any bypass. The compilation already has an
+/// outcome, so no second one is counted.
+pub(crate) fn report_never_stored(unit: &str, reason: &mbx_cache_rustc::BypassReason) {
+    let error = eyre::eyre!("{reason}");
+    append_bypass_log(Some(unit), reason.kind(), &error, reason.remediation());
+    report_shim_debug(&format!("result was not stored: {reason}"));
+}
+
 /// A compiler succeeded but its result could not be cached. Do not count a
 /// second outcome: this invocation already recorded its compilation outcome.
 pub(crate) fn report_cc_publication_failure(unit: &str, error: &eyre::Report) {
@@ -3283,6 +3320,7 @@ fn expected_rustc_bypass(reason: Option<&mbx_cache_rustc::BypassReason>) -> bool
                 | AmbiguousOutputName(_)
                 | BuildScriptInputOverlapsOutputs(_)
                 | BuildScriptDeclarationsPending(_)
+                | AssembledFile(_)
         )
     )
 }
