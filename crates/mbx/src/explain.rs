@@ -359,10 +359,11 @@ fn read_session(path: &Path) -> Result<Option<RecordedSession>> {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error).wrap_err_with(|| format!("failed to read {}", path.display()));
+            return Err(error).wrap_err_with(|| format!("failed to read {}", printable_path(path)));
         }
     };
-    let events = crate::events::parse_events(&contents);
+    let mut events = crate::events::parse_events(&contents);
+    events.iter_mut().for_each(escape_controls);
     let Some((recorded_id, workspace, command, identity)) =
         events.iter().find_map(|event| match event {
             SessionEvent::SessionStarted {
@@ -386,7 +387,7 @@ fn read_session(path: &Path) -> Result<Option<RecordedSession>> {
     // often is; the file name stands in only for a stream that lacks one.
     let id = if recorded_id.is_empty() {
         path.file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
+            .map(|stem| printable(&stem.to_string_lossy()).into_owned())
             .unwrap_or_default()
     } else {
         recorded_id
@@ -398,6 +399,92 @@ fn read_session(path: &Path) -> Result<Option<RecordedSession>> {
         command,
         events,
     }))
+}
+
+/// Escape control characters in the recorded text a report prints.
+///
+/// A session file may come from another machine, and JSON can spell a terminal
+/// escape sequence or a line break, which would let the file rewrite what the
+/// report shows. Every recording goes through this, and [`printable`] keeps
+/// different names different, so names still match across events and builds
+/// exactly when the recorded ones do. The workspace is left as recorded, since
+/// it is resolved as a path; [`printable_path`] prints it.
+fn escape_controls(event: &mut SessionEvent) {
+    let escape = |text: &mut String| {
+        if let Cow::Owned(escaped) = printable(text) {
+            *text = escaped;
+        }
+    };
+    match event {
+        SessionEvent::SessionStarted {
+            session, command, ..
+        } => {
+            escape(session);
+            command.iter_mut().for_each(escape);
+        }
+        SessionEvent::Action {
+            outcome,
+            crate_name,
+            diagnostic,
+            metadata,
+            ..
+        } => {
+            metadata.private_dependencies.iter_mut().for_each(escape);
+            if let Some(state) = &mut metadata.incremental_state {
+                escape(&mut state.source);
+            }
+            if let ActionOutcome::Bypass { reason } = outcome {
+                escape(reason);
+            }
+            if let Some(crate_name) = crate_name {
+                escape(crate_name);
+            }
+            if let Some(diagnostic) = diagnostic {
+                for names in [&mut diagnostic.components, &mut diagnostic.inputs] {
+                    if names.keys().any(|name| needs_escaping(name)) {
+                        *names = std::mem::take(names)
+                            .into_iter()
+                            .map(|(name, digest)| (printable(&name).into_owned(), digest))
+                            .collect();
+                    }
+                }
+            }
+        }
+        SessionEvent::WrapperTiming { timing, .. } => {
+            escape(&mut timing.adapter);
+            timing.unit.iter_mut().for_each(escape);
+        }
+        _ => {}
+    }
+}
+
+/// `text` with its control characters written as `\u{..}` escapes.
+///
+/// Different texts stay different: one that already spells such an escape has
+/// its backslashes doubled, so it cannot come out as another's escaped form.
+/// Any other text, a Windows path included, is returned as it is.
+fn printable(text: &str) -> Cow<'_, str> {
+    if !needs_escaping(text) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\\' => escaped.push_str(r"\\"),
+            _ if character.is_control() => escaped.extend(character.escape_unicode()),
+            _ => escaped.push(character),
+        }
+    }
+    Cow::Owned(escaped)
+}
+
+fn needs_escaping(text: &str) -> bool {
+    text.contains(char::is_control) || text.contains(r"\u{")
+}
+
+/// A recorded path as a report prints it.
+pub(crate) fn printable_path(path: &Path) -> String {
+    printable(&path.to_string_lossy()).into_owned()
 }
 
 fn recorded_sessions(store: &Path) -> Result<Vec<RecordedSession>> {
@@ -477,7 +564,7 @@ fn display_last(
         "cache explanation: {} recorded build\n  build: {}\n  workspace: {}\n  command: {command}\n  results: {summary}",
         if named { "a" } else { "last" },
         session.id,
-        session.workspace.display()
+        printable_path(&session.workspace)
     );
     if let Some(against) = against {
         let _ = write!(
@@ -693,7 +780,7 @@ fn lacked_a_prediction(metadata: &mbx_cache_core::CompileMetadata) -> bool {
 fn source_line(source: &BaselineSource, session: &RecordedSession) -> String {
     let mut line = format!("{}: {}", source.id, command_line(&source.command));
     if source.workspace != session.workspace {
-        let _ = write!(line, "\n  in {}", source.workspace.display());
+        let _ = write!(line, "\n  in {}", printable_path(&source.workspace));
     }
     line
 }
@@ -2282,6 +2369,131 @@ mod tests {
                 "  Cargo's hash for this unit moved as a result: --extern and -C metadata",
             ]
         );
+    }
+
+    #[test]
+    fn recorded_control_characters_are_escaped_before_they_are_printed() {
+        let hostile = "a\u{1b}[2J\nb\u{9b}c";
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("copied.jsonl");
+        let start = SessionEvent::SessionStarted {
+            v: 1,
+            ts_ms: 0,
+            session: hostile.into(),
+            pid: 1,
+            mbx_version: String::new(),
+            workspace_root: hostile.into(),
+            command: vec![hostile.into()],
+            identity: None,
+        };
+        let mut miss = action_event(
+            ActionOutcome::Miss,
+            hostile,
+            unit_diagnostic("unit", "action", &[(hostile, "value")]),
+            None,
+        );
+        if let SessionEvent::Action {
+            diagnostic: Some(diagnostic),
+            ..
+        } = &mut miss
+        {
+            let digest = diagnostic.action.clone();
+            diagnostic.inputs.insert(hostile.into(), digest);
+        }
+        if let SessionEvent::Action { metadata, .. } = &mut miss {
+            metadata.private_dependencies = vec![hostile.into()];
+            metadata.incremental_state = Some(mbx_cache_core::IncrementalState {
+                source: hostile.into(),
+                reason: None,
+            });
+        }
+        let mut timing = mbx_cache_core::WrapperTiming::default();
+        timing.adapter = hostile.into();
+        timing.unit = Some(hostile.into());
+        timing.unit_id = Some("unit".into());
+        timing.duration_ns = 1_000_000;
+        let timing = SessionEvent::WrapperTiming {
+            v: 1,
+            ts_ms: 0,
+            timing,
+        };
+        let bypass = action_event(
+            ActionOutcome::Bypass {
+                reason: hostile.into(),
+            },
+            hostile,
+            unit_diagnostic("unit", "action", &[]),
+            None,
+        );
+        let lines =
+            [start, miss, bypass, timing].map(|event| serde_json::to_string(&event).unwrap());
+        std::fs::write(&file, lines.join("\n")).unwrap();
+
+        let session = read_session(&file).unwrap().unwrap();
+        let escaped = r"a\u{1b}[2J\u{a}b\u{9b}c";
+        assert_eq!(session.id, escaped);
+        assert_eq!(session.command, [escaped]);
+        assert_eq!(printable_path(&session.workspace), escaped);
+        assert_eq!(session.workspace, Path::new(hostile));
+        let SessionEvent::Action {
+            crate_name,
+            diagnostic: Some(diagnostic),
+            ..
+        } = &session.events[1]
+        else {
+            panic!("the miss was not read back");
+        };
+        assert_eq!(crate_name.as_deref(), Some(escaped));
+        assert!(diagnostic.components.contains_key(escaped));
+        assert!(diagnostic.inputs.contains_key(escaped));
+        let SessionEvent::Action { outcome, .. } = &session.events[2] else {
+            panic!("the bypass was not read back");
+        };
+        assert_eq!(outcome.label(), escaped);
+        let SessionEvent::Action { metadata, .. } = &session.events[1] else {
+            unreachable!("matched above");
+        };
+        assert_eq!(metadata.private_dependencies, [escaped]);
+        assert_eq!(metadata.incremental_state.as_ref().unwrap().source, escaped);
+        let SessionEvent::WrapperTiming { timing, .. } = &session.events[3] else {
+            panic!("the timing was not read back");
+        };
+        assert_eq!(timing.adapter, escaped);
+        assert_eq!(timing.unit.as_deref(), Some(escaped));
+        // The whole report, whichever field a line comes from.
+        let report = crate::analyze::Analysis::of(&session, &Baselines::default()).text();
+        assert!(report.contains(escaped), "{report}");
+        assert!(
+            !report.contains(|character: char| character.is_control() && character != '\n'),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn escaping_keeps_different_names_different() {
+        let names = ["x\n.rs", r"x\n.rs", r"x\u{a}.rs", r"x\\u{a}.rs", "x\\\n.rs"];
+        let printed: BTreeSet<_> = names.iter().map(|name| printable(name)).collect();
+        assert_eq!(printed.len(), names.len(), "{printed:?}");
+        assert_eq!(printable(r"C:\new\src.rs"), r"C:\new\src.rs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_name_that_stands_in_for_an_id_is_escaped() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("a\u{1b}[2Jb.jsonl");
+        let start = SessionEvent::SessionStarted {
+            v: 1,
+            ts_ms: 0,
+            session: String::new(),
+            pid: 1,
+            mbx_version: String::new(),
+            workspace_root: "/work".into(),
+            command: Vec::new(),
+            identity: None,
+        };
+        std::fs::write(&file, serde_json::to_string(&start).unwrap()).unwrap();
+        assert_eq!(read_session(&file).unwrap().unwrap().id, r"a\u{1b}[2Jb");
     }
 
     #[test]

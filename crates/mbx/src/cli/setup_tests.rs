@@ -492,6 +492,25 @@ fn cargo_shim_skips_the_mise_mbx_shim_on_path() {
 
 #[cfg(windows)]
 #[test]
+fn cargo_shim_ignores_relative_path_entries() {
+    let directory = tempfile::tempdir().unwrap();
+    let recorded = directory.path().join("recorded/mbx.exe");
+    std::fs::create_dir_all(recorded.parent().unwrap()).unwrap();
+    std::fs::write(&recorded, b"mbx binary").unwrap();
+    let install = directory.path().join("data/bin");
+    setup_at(&recorded, &install).unwrap();
+    // Inside the current directory, so a relative entry can name it.
+    let nearby = tempfile::tempdir_in(".").unwrap();
+    std::fs::write(nearby.path().join("mbx.exe"), b"project binary").unwrap();
+    let relative = Path::new(nearby.path().file_name().unwrap());
+    assert!(relative.join("mbx.exe").is_file());
+
+    let path = std::env::join_paths([&install, relative, Path::new("")]).unwrap();
+    assert_eq!(cargo_shim_target_on(&install, Some(&path)), Some(recorded));
+}
+
+#[cfg(windows)]
+#[test]
 fn cargo_shim_skips_the_mise_mbx_shim_however_path_spells_it() {
     let directory = tempfile::tempdir().unwrap();
     let recorded = directory.path().join("recorded/mbx.exe");

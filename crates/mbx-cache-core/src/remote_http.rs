@@ -5,6 +5,7 @@
 //! batched-lookup extensions that only a protocol server offers.
 
 use crate::reachability::Reachability;
+use crate::remote_client::client_builder;
 use crate::stall::StallBudget;
 use crate::upload_timer::{UploadTimer, diagnostic_chunk};
 use crate::{
@@ -222,26 +223,27 @@ impl HttpRemoteCache {
             || config
                 .oidc_audience
                 .as_deref()
-                .is_some_and(|audience| !audience.trim().is_empty());
+                .is_some_and(|audience| !audience.trim().is_empty())
+            || has_url_credentials(&config.base_url);
         validate_remote_url(&config.base_url, authenticated)?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(crate::reachability::connect_timeout(
-                config.connect_timeout,
-                config.read_timeout,
-            ))
-            .read_timeout(config.read_timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let client = client_builder(
+            &config.base_url,
+            config.connect_timeout,
+            config.read_timeout,
+        )
+        .read_timeout(config.read_timeout)
+        .build()?;
         // Blob uploads are bounded by `UploadTimer` instead of a read timeout.
-        let upload_client = reqwest::Client::builder()
-            .connect_timeout(crate::reachability::connect_timeout(
-                config.connect_timeout,
-                config.read_timeout,
-            ))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        let credential = remote_credential(&config, client.clone())?;
-        let base_url = normalized_base_url(config.base_url);
+        let upload_client = client_builder(
+            &config.base_url,
+            config.connect_timeout,
+            config.read_timeout,
+        )
+        .build()?;
+        let credential = remote_credential(&config, &client)?;
+        // The credential carries what the URL did, so no request URL has to,
+        // and none that is printed can show it.
+        let base_url = normalized_base_url(without_url_credentials(config.base_url));
         Ok(Self {
             reachability: Reachability::new(client.clone(), base_url.clone()),
             base_url,
@@ -1672,7 +1674,7 @@ struct JwtExpiry {
 
 fn remote_credential(
     config: &RemoteCacheConfig,
-    client: reqwest::Client,
+    client: &reqwest::Client,
 ) -> Result<RemoteCacheCredential> {
     if let Some(authorization) = authorization_header(config.token.as_deref())? {
         return Ok(RemoteCacheCredential::Static(authorization));
@@ -1686,11 +1688,39 @@ fn remote_credential(
         .map(str::trim)
         .filter(|audience| !audience.is_empty())
     else {
-        return Ok(RemoteCacheCredential::None);
+        return Ok(
+            match url_authorization_header(client, config.base_url.clone())? {
+                Some(authorization) => RemoteCacheCredential::Static(authorization),
+                None => RemoteCacheCredential::None,
+            },
+        );
     };
     Ok(RemoteCacheCredential::GithubActions(Arc::new(
-        GithubActionsOidcCredential::from_env(audience, client, config.retries)?,
+        GithubActionsOidcCredential::from_env(audience, config)?,
     )))
+}
+
+fn has_url_credentials(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+fn without_url_credentials(mut url: Url) -> Url {
+    // These fail only for a URL that cannot hold credentials.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url
+}
+
+/// The Basic credential reqwest makes of a user and password in a URL.
+fn url_authorization_header(client: &reqwest::Client, url: Url) -> Result<Option<HeaderValue>> {
+    let mut request = client.get(url).build()?;
+    Ok(request
+        .headers_mut()
+        .remove(AUTHORIZATION)
+        .map(|mut value| {
+            value.set_sensitive(true);
+            value
+        }))
 }
 
 fn authorization_header(token: Option<&str>) -> Result<Option<HeaderValue>> {
@@ -1724,7 +1754,7 @@ impl RemoteCacheCredential {
 }
 
 impl GithubActionsOidcCredential {
-    fn from_env(audience: &str, client: reqwest::Client, retries: i64) -> Result<Self> {
+    fn from_env(audience: &str, config: &RemoteCacheConfig) -> Result<Self> {
         let request_url = std::env::var("ACTIONS_ID_TOKEN_REQUEST_URL").map_err(|_| {
             eyre!(
                 "remote cache OIDC audience requires GitHub Actions OIDC; \
@@ -1740,7 +1770,18 @@ impl GithubActionsOidcCredential {
         let request_url: Url = request_url
             .parse()
             .map_err(|err| eyre!("invalid GitHub Actions OIDC request URL: {err}"))?;
-        Self::new(audience, request_url, &request_token, client, retries)
+        // Its own client: a loopback cache server is reached without the
+        // proxy this may need.
+        let client = client_builder(&request_url, config.connect_timeout, config.read_timeout)
+            .read_timeout(config.read_timeout)
+            .build()?;
+        Self::new(
+            audience,
+            request_url,
+            &request_token,
+            client,
+            config.retries,
+        )
     }
 
     fn new(

@@ -322,6 +322,21 @@ global_config_file() {
   assert_output "very-secret"
 }
 
+@test "settings ls does not print credentials in the remote URL" {
+  MBX_REMOTE_URL=https://ci:very-secret@cache.example/team run "$MBX_BIN" settings ls remote
+  assert_success
+  assert_line 'remote.url = "https://cache.example/team"'
+  refute_output --partial "very-secret"
+
+  # Only the settings that hold a URL are rewritten.
+  MBX_REMOTE_S3_ENDPOINT=https://ci:very-secret@s3.example/ MBX_REMOTE_NAMESPACE=acme//dev@corp \
+    run "$MBX_BIN" settings ls remote
+  assert_success
+  assert_line 'remote.s3_endpoint = "https://s3.example/"'
+  assert_line 'remote.namespace = "acme//dev@corp"'
+  refute_output --partial "very-secret"
+}
+
 @test "explain reports why compilations bypass the cache" {
   cargo init --lib --vcs none explained-project
   cd explained-project

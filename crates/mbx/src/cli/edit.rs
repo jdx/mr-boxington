@@ -73,7 +73,13 @@ where
         std::fs::create_dir_all(parent)
             .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
     }
-    match OpenOptions::new().write(true).create_new(true).open(path) {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    // The file may come to hold `remote.token`, so it is created as private
+    // as `mbx settings set` creates it.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(path) {
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => {
@@ -264,6 +270,20 @@ mod tests {
         });
 
         assert_eq!(result.unwrap(), ExitCode::SUCCESS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn creates_a_file_only_its_owner_can_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+
+        let result = run_with(&path, None, Some("vim"), |_, _| Ok(exit_status(0)));
+        assert_eq!(result.unwrap(), ExitCode::SUCCESS);
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
     }
 
     #[test]

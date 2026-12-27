@@ -1056,6 +1056,22 @@ pub(crate) fn private_temp_dir(prefix: &str) -> std::io::Result<tempfile::TempDi
     builder.tempdir()
 }
 
+/// Have Windows look for DLLs loaded by bare name only next to mbx.exe, in
+/// System32, and in directories added explicitly.
+///
+/// By default it also looks in the current directory and on `PATH`, and the
+/// terminal library asks for an optional `conpty.dll` by name, so a build
+/// could load one that a project or another program left there.
+#[cfg(windows)]
+pub fn restrict_dll_search() {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, SetDefaultDllDirectories,
+    };
+    // SAFETY: the call takes flags alone. If it fails, the default order
+    // stays in place, which is no reason to refuse to build.
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) };
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(windows)]
@@ -1182,6 +1198,66 @@ mod tests {
     }
 
     use super::*;
+
+    /// The search order and the current directory belong to the process, so
+    /// the libraries are loaded in a child.
+    #[cfg(windows)]
+    #[test]
+    fn dll_search_skips_the_current_directory_and_path() {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+        const CHILD: &str = "MBX_TEST_DLL_SEARCH_CHILD";
+        let loads = |name: &str| {
+            let name: Vec<u16> = std::ffi::OsStr::new(name)
+                .encode_wide()
+                .chain([0])
+                .collect();
+            // SAFETY: the name is NUL-terminated and outlives the call.
+            !unsafe { LoadLibraryW(name.as_ptr()) }.is_null()
+        };
+        if std::env::var_os(CHILD).is_some() {
+            // Without the restriction both are found, or this proves nothing.
+            assert!(loads("mbx-test-cwd-control.dll"));
+            assert!(loads("mbx-test-path-control.dll"));
+            restrict_dll_search();
+            assert!(!loads("mbx-test-cwd.dll"));
+            assert!(!loads("mbx-test-path.dll"));
+            assert!(loads("version.dll"));
+            return;
+        }
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let current = tempfile::tempdir().unwrap();
+        let on_path = tempfile::tempdir().unwrap();
+        for (directory, names) in [
+            (&current, ["mbx-test-cwd-control.dll", "mbx-test-cwd.dll"]),
+            (&on_path, ["mbx-test-path-control.dll", "mbx-test-path.dll"]),
+        ] {
+            for name in names {
+                std::fs::copy(system.join("version.dll"), directory.path().join(name)).unwrap();
+            }
+        }
+        let path = std::env::join_paths(std::iter::once(on_path.path().to_path_buf()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "util::tests::dll_search_skips_the_current_directory_and_path",
+                "--nocapture",
+            ])
+            .current_dir(current.path())
+            .env("PATH", path)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[cfg(windows)]
     #[test]
