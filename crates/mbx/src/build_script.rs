@@ -2466,9 +2466,24 @@ fn printed_checkouts(
         .filter(|(name, _)| CHECKOUT_ROOTS.contains(name))
         .filter(|(_, needles)| {
             let paths = needles.iter().cloned().collect::<Vec<_>>();
+            // A root at the checkout's own path, such as a `CARGO_HOME` that
+            // other checkouts share, would hide the paths looked for here.
+            let is_checkout =
+                |root: &Path| root.to_str().is_some_and(|root| needles.contains(root));
+            let mappings = mappings
+                .iter()
+                .filter(|mapping| {
+                    !is_checkout(&mapping.root)
+                        && !mapping
+                            .root
+                            .canonicalize()
+                            .is_ok_and(|root| is_checkout(&root))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
             [stdout, stderr]
                 .into_iter()
-                .any(|stream| names_unmapped_path(stream, mappings, &paths))
+                .any(|stream| names_unmapped_path(stream, &mappings, &paths))
         })
         .map(|(name, _)| *name)
         .collect()
@@ -4390,6 +4405,18 @@ mod tests {
         );
         assert!(named("cargo::rustc-env=DATA=/repo/ws/shared").is_empty());
         assert!(named("cargo::rustc-env=DATA=/repo-two/shared").is_empty());
+
+        // Another root at the checkout's own path does not hide it.
+        let mappings = [
+            PathMapping::new("/repo", "cargo_home"),
+            PathMapping::new("/repo/ws", "workspace"),
+        ];
+        let named = |text: &str| printed_checkouts(text.as_bytes(), b"", &roots, &mappings);
+        assert_eq!(
+            named("cargo::rustc-env=DATA=/repo/shared"),
+            ["workspace_checkout"]
+        );
+        assert!(named("cargo::rustc-env=DATA=/repo/ws/shared").is_empty());
     }
 
     #[test]
