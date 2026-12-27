@@ -1191,10 +1191,20 @@ fn a_quoted_native_cpu_in_a_clang_configuration_is_refused() {
     std::fs::write(&main, "-march=na\"tive\"\n").unwrap();
     assert!(configuration_digest(vec![main.clone()]).is_err());
 
+    for option in ["-mcpu=native", "-mtune=native", "-O2 '-march=native'"] {
+        std::fs::write(&main, option).unwrap();
+        assert!(
+            configuration_digest(vec![main.clone()]).is_err(),
+            "{option}"
+        );
+    }
+
     // Here the same text is only the value of a macro.
     for value in ["target_cpu=native", "-march=native", "'-O2 -march=native'"] {
-        std::fs::write(&main, format!("-DVALUE={value}\n")).unwrap();
-        assert!(configuration_digest(vec![main.clone()]).is_ok(), "{value}");
+        for define in ["-D", "-D "] {
+            std::fs::write(&main, format!("{define}VALUE={value}\n")).unwrap();
+            assert!(configuration_digest(vec![main.clone()]).is_ok(), "{value}");
+        }
     }
 
     // The file with a space in its name is the one read.
