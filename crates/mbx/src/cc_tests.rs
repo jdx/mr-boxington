@@ -1130,6 +1130,19 @@ fn adding_a_clang_configuration_file_changes_the_directory_state() {
     assert_ne!(before, state());
 }
 
+#[test]
+fn directories_clang_reports_are_searched_for_configuration_files() {
+    let directories = configuration_directories(
+        Path::new("/opt/bin/clang"),
+        "clang version 21.1.8\nConfiguration file: /sys tem/a.cfg\n\
+         System configuration file directory: /sys tem\n\
+         User configuration file directory: /user\n",
+    );
+    for expected in ["/opt/bin", "/etc/clang", "/sys tem", "/user"] {
+        assert!(directories.contains(&expected.into()), "{expected}");
+    }
+}
+
 /// A shared cache may hold another object than the one a record is about.
 #[test]
 fn a_shared_result_without_the_wide_text_mark_is_searched() {
