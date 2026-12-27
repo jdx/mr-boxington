@@ -22,7 +22,7 @@ use mbx_cache_rustc::{
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -254,11 +254,7 @@ fn locate_debug_objects(arguments: &[OsString]) -> Result<()> {
     let Cow::Owned(extended) = with_oso_prefix(arguments, true) else {
         return Ok(());
     };
-    let Some(prefix) = extended
-        .last()
-        .and_then(|argument| argument.to_str())
-        .and_then(|argument| argument.strip_prefix("-Clink-arg=-Wl,-oso_prefix,"))
-    else {
+    let Some(prefix) = appended_oso_prefix(&extended) else {
         return Ok(());
     };
     let invocation =
@@ -278,6 +274,16 @@ fn locate_debug_objects(arguments: &[OsString]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The directory of the `-oso_prefix` [`with_oso_prefix`] appended. Path
+/// remapping flags may follow it.
+fn appended_oso_prefix(arguments: &[OsString]) -> Option<&str> {
+    arguments.iter().rev().find_map(|argument| {
+        argument
+            .to_str()?
+            .strip_prefix("-Clink-arg=-Wl,-oso_prefix,")
+    })
 }
 
 fn compile_cached(
@@ -535,8 +541,18 @@ fn compile_cached(
     .then(|| cwd_remap_for(rustc, &arguments, invocation.crate_name()))
     .flatten();
     // What the compiler is given beside that flag. The key is not affected.
+    // Whether it names a program's output directory as Cargo did, not as
+    // `with_oso_prefix` does.
+    let mut out_dir_as_given = false;
     let remapped = cwd_remap.map(|remap| {
-        let (arguments, prefix) = portable.for_cwd_remap(&arguments, &working_dir);
+        let (mut arguments, prefix) = portable.for_cwd_remap(&arguments, &working_dir);
+        // A managed `target` is a link out of the checkout, so the physical
+        // directory differs in every checkout. Build scripts and proc macros
+        // keep it: their bytes key other compilations, and a link naming
+        // objects by two spellings is not the same in every checkout.
+        if !matches!(unit_kind.as_deref(), Some("build-script" | "proc-macro")) {
+            out_dir_as_given = restore_out_dir(&mut arguments, cargo_arguments);
+        }
         let out_dir = RelativeOutDir::new(arguments, &working_dir, invocation.target());
         (remap, out_dir, prefix)
     });
@@ -971,20 +987,40 @@ fn compile_cached(
     );
     let mut compilation_started = SystemTime::now();
     let compiler_timer = Instant::now();
-    let mut command = compiler_command(rustc, wrapper_argument);
-    command
-        .args(
-            remapped
-                .as_ref()
-                .map_or(&arguments, |(_, out_dir, _)| &out_dir.arguments),
-        )
-        .current_dir(&working_dir);
-    if let Some(flag) = &incremental_flag {
-        command.arg(flag);
-    }
-    if let Some((remap, _, prefix)) = &remapped {
-        remap.apply(&mut command, prefix);
-    }
+    let compiled_arguments = remapped
+        .as_ref()
+        .map_or(&arguments, |(_, out_dir, _)| &out_dir.arguments);
+    // Carried state is otherwise of no use to a program in another checkout.
+    let stable_externs = learned
+        .directory
+        .as_deref()
+        .filter(|_| {
+            remapped.is_some()
+                && invocation.links_natively()
+                && crate::stable_externs::needed(
+                    &profile_arguments(&arguments),
+                    invocation.target(),
+                )
+        })
+        .and_then(|unit| link_stable_externs(compiled_arguments, &working_dir, unit));
+    let stable_arguments = stable_externs
+        .as_ref()
+        .map_or(compiled_arguments, |externs| &externs.arguments);
+    // `remap` is false for a crate that has to compile without it.
+    let compile_command = |remap: bool| {
+        let mut command = compiler_command(rustc, wrapper_argument);
+        command
+            .args(if remap { stable_arguments } else { &arguments })
+            .current_dir(&working_dir);
+        if let Some(flag) = &incremental_flag {
+            command.arg(flag);
+        }
+        if let Some((cwd, _, prefix)) = remapped.as_ref().filter(|_| remap) {
+            cwd.apply(&mut command, prefix);
+        }
+        command
+    };
+    let mut command = compile_command(true);
     if let Some(permit) = &permit {
         permit.mark_held(&mut command);
     }
@@ -1022,9 +1058,12 @@ fn compile_cached(
     // A crate can read the bootstrap variable and then has to compile again
     // without it, so Cargo must not give dependents this attempt's metadata.
     let bootstrapped = cwd_remap.is_some_and(|remap| remap.bootstrap);
-    // Whether Cargo has heard nothing of the output being held back, so that
-    // releasing it includes the artifact notifications.
-    let mut unsent = false;
+    // Whether Cargo has heard of the metadata of an attempt that another one
+    // replaced, so that crates may have been compiled against it.
+    let mut replaces_announced = false;
+    // What Cargo has heard of the output being held back, which releasing it
+    // leaves out.
+    let mut heard = Heard::Notifications;
     // An earlier hit may have linked these very paths to the store's objects,
     // which are read-only so that nothing rewrites them in place. rustc would
     // refuse them rather than overwrite them.
@@ -1102,6 +1141,13 @@ fn compile_cached(
         }
     }
     let ran_remotely = remote.is_some();
+    // A compiler that starts from state can fail because of the state, and
+    // then has to run again without it. What it prints from the first sign of
+    // that on is held back, so Cargo never sees a failure that went away.
+    let started_from_state = learned
+        .directory
+        .as_deref()
+        .filter(|unit| incremental::holds_finished_session(unit));
     learned.incremental_state = state_at_launch(
         learned.directory.as_deref(),
         learned.incremental_state.take(),
@@ -1120,24 +1166,23 @@ fn compile_cached(
                 deferred = true;
             } else if forwarded && bootstrapped {
                 deferred = true;
-                unsent = true;
+                heard = Heard::Nothing;
             }
-            let output = crate::phase_timing::measure("compiler", || {
-                run_compiler_with(
-                    &mut command,
-                    live,
-                    live && deferred,
-                    eligible,
-                    &portable.mappings,
-                )
+            let defer = match started_from_state {
+                _ if deferred => Defer::Diagnostics,
+                Some(_) => Defer::Failure,
+                None => Defer::Nothing,
+            };
+            let mut output = crate::phase_timing::measure("compiler", || {
+                run_compiler_with(&mut command, live, defer, eligible, &portable.mappings)
             })
             .wrap_err("failed to execute rustc")?;
             // A crate that fails only while the variable is set may stop
             // before rustc writes its dep-info; its diagnostic names it.
-            if bootstrapped
+            let recompiled_unmapped = bootstrapped
                 && (reads_bootstrap(&working_dir.join(&outputs.dep_info))
-                    || (!output.status.success() && names_bootstrap(&output.stderr)))
-            {
+                    || (!output.status.success() && names_bootstrap(&output.stderr)));
+            if recompiled_unmapped {
                 session::report_shim_debug(&format!(
                     "{} reads RUSTC_BOOTSTRAP; compiling it again without the remap",
                     invocation.crate_name()
@@ -1150,35 +1195,105 @@ fn compile_cached(
                     Some(&source),
                 );
                 compilation_started = SystemTime::now();
-                let mut command = compiler_command(rustc, wrapper_argument);
-                command.args(&arguments).current_dir(&working_dir);
-                if let Some(flag) = &incremental_flag {
-                    command.arg(flag);
-                }
+                let mut command = compile_command(false);
                 if let Some(permit) = &permit {
                     permit.mark_held(&mut command);
                 }
-                let output = crate::phase_timing::measure("compiler", || {
-                    run_compiler_with(&mut command, false, false, eligible, &portable.mappings)
+                output = crate::phase_timing::measure("compiler", || {
+                    run_compiler_with(
+                        &mut command,
+                        false,
+                        Defer::Nothing,
+                        eligible,
+                        &portable.mappings,
+                    )
                 })
                 .wrap_err("failed to execute rustc")?;
                 deferred = forwarded;
-                unsent = forwarded && !announced;
-                (output, None)
-            } else {
-                (output, None)
+                if forwarded && !announced {
+                    heard = Heard::Nothing;
+                }
             }
+            // Compiling from the same state would only fail again, now and in
+            // every later build here.
+            if let Some(unit) = started_from_state
+                && state_failed_compiler(&output, unit)
+                && discard_failing_state(unit, invocation.crate_name(), &output.status)
+            {
+                learned.incremental_state = state_at_launch(Some(unit), None);
+                if live {
+                    deferred = true;
+                    heard = Heard::Lines(forwarded_lines(&output.stderr, defer));
+                }
+                if let Some(fetched) = &mut fetched_state {
+                    fetched.restored = false;
+                }
+                // Once Cargo has heard of the first attempt's metadata, crates
+                // may be compiling against it. The second attempt then has to
+                // compile the same inputs, which is checked below against what
+                // they were before the first.
+                replaces_announced = live && announces_artifact(&output.stderr);
+                if !replaces_announced {
+                    input_snapshots = crate::util::snapshot_compiler_inputs(
+                        required_inputs.iter().map(PathBuf::as_path),
+                        Some(&source),
+                    );
+                    compilation_started = SystemTime::now();
+                }
+                let mut command = compile_command(!recompiled_unmapped);
+                if let Some(permit) = &permit {
+                    permit.mark_held(&mut command);
+                }
+                output = crate::phase_timing::measure("compiler", || {
+                    run_compiler_with(
+                        &mut command,
+                        false,
+                        Defer::Nothing,
+                        eligible,
+                        &portable.mappings,
+                    )
+                })
+                .wrap_err("failed to execute rustc")?;
+            } else if live && defer == Defer::Failure {
+                // Whatever was held is this compilation's own output.
+                deferred = true;
+                heard = Heard::Lines(forwarded_lines(&output.stderr, defer));
+            }
+            (output, None)
         }
     };
     let local_run = local_run.finish();
     // Done here because every exit below can end the process without running
-    // destructors, which would leave the rewritten response files behind.
+    // destructors, which would leave the dependency links and the rewritten
+    // response files behind.
+    drop(stable_externs);
     if let Some((_, out_dir, _)) = remapped
         && let Err(error) = out_dir.finish(&working_dir.join(&outputs.dep_info))
     {
         session::report_shim_debug(&format!(
             "dep-info still names its outputs relatively: {error}"
         ));
+    }
+    // The linker was given the output directory through `target`, which the
+    // debug map's prefix does not cover. Name those objects as it would have,
+    // before anything reads or stores the program. A program that could not be
+    // rewritten is still the one rustc linked: the compilation stands, and only
+    // storing it is skipped.
+    let mut debug_map_failure = None;
+    if out_dir_as_given
+        && cwd_remapped
+        && output.status.success()
+        && let Some(prefix) = appended_oso_prefix(&arguments)
+    {
+        for path in &outputs.files {
+            let path = working_dir.join(path);
+            if outputs.is_executable(&path)
+                && path.is_file()
+                && let Err(error) = crate::debug_map::make_relative(&path, Path::new(prefix))
+            {
+                debug_map_failure = Some(error);
+            }
+        }
     }
     // Only now is it known which files the crate is compiled from. State that
     // could hide a change to an assembled file goes before anything uses it or
@@ -1207,11 +1322,14 @@ fn compile_cached(
                 u64::try_from(after.saturating_sub(before).as_nanos()).unwrap_or(u64::MAX)
             })
     });
-    let retry_out_dir = retry_out_dir.filter(|_| shared_out_dir_write_failed(&output));
+    // A third attempt could not be held to the inputs of an announced first
+    // one: it writes some of its own. The next build has no state to fail over.
+    let retry_out_dir =
+        retry_out_dir.filter(|_| !replaces_announced && shared_out_dir_write_failed(&output));
     if deferred && retry_out_dir.is_none() {
         // No retry: release the diagnostics held back, so that from here on
         // the output counts as forwarded like any other.
-        let _ = release_held(&output, unsent);
+        let _ = release_held(&output, &heard);
     }
     if let Some(original) = retry_out_dir {
         // The first attempt's snapshot would blame the retry for an edit made
@@ -1299,7 +1417,7 @@ fn compile_cached(
             return Ok(ExitCode::FAILURE);
         }
         if deferred && std::ptr::eq(final_output, &output) {
-            release_held(final_output, unsent)?;
+            release_held(final_output, &heard)?;
         } else {
             replay_output(final_output)?;
         }
@@ -1376,6 +1494,34 @@ fn compile_cached(
         },
         shared_state: fetched_state,
     });
+    // Crates may already be compiled against the attempt this one replaced, so
+    // the result stands only if its inputs are known to be the same. That is
+    // not left to the publication below, which not every result reaches and
+    // which forgives an edited module.
+    if replaces_announced
+        && output.status.success()
+        && let Err(error) = validate_compiler_inputs(
+            &invocation,
+            &outputs,
+            &working_dir,
+            &portable,
+            compilation_started,
+            &input_snapshots,
+        )
+    {
+        discard_compiler_result(&outputs, &error);
+        session::record_compiler_invocation_with_metadata(
+            recorded_outcome,
+            Some(&timing.crate_name),
+            timing.duration_ns,
+            current_diagnostic,
+            metadata,
+        );
+        if !forwarded {
+            let _ = replay_bytes(&[], &output.stderr);
+        }
+        return Ok(ExitCode::FAILURE);
+    }
     if output.status.success()
         && let Some(inputs) = &portable.build_script_inputs
         && let Err(error) = inputs.verify()
@@ -1585,6 +1731,9 @@ fn compile_cached(
                         record_learned_baseline(&compilation, &discovered);
                     }
                     prefix_linkers.require_unchanged()?;
+                    if let Some(error) = &debug_map_failure {
+                        bail!("its debug map was not made relative: {error:#}");
+                    }
                     // The action names a published result, and also a build
                     // script whose runs are cached under it. Nothing is looked
                     // up under any other private one, so an edited binary does
@@ -1723,6 +1872,97 @@ fn compile_cached(
     }
 }
 
+/// The errors rustc reports when it cannot put the objects of a crate together.
+const OBJECT_FAILURES: [&str; 2] = ["linking with ", "failed to build archive"];
+
+/// Whether a line of rustc's standard error may be about its incremental state:
+/// what a crash or a panic prints, which is not JSON, or an error about the
+/// objects, some of which come from the state.
+fn may_report_state_failure(line: &[u8]) -> bool {
+    let Ok(message) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return true;
+    };
+    match message["level"].as_str() {
+        Some("error") => reports_object_failure(&message),
+        Some(level) => level.starts_with("error:"),
+        None => false,
+    }
+}
+
+fn reports_object_failure(message: &serde_json::Value) -> bool {
+    message["level"] == "error"
+        && message["message"].as_str().is_some_and(|message| {
+            OBJECT_FAILURES
+                .iter()
+                .any(|failure| message.starts_with(failure))
+        })
+}
+
+/// Whether a compiler that started from `unit`'s state may have failed because
+/// of that state, so that compiling again without it can succeed.
+///
+/// rustc trusts its state. When a file of it is damaged, or was written by a
+/// compilation that rustc's own incremental support got wrong, it crashes or
+/// hands the linker an object that cannot be read. An error in the crate is
+/// neither, and compiling it twice would only delay the report.
+fn state_failed_compiler(output: &Output, unit: &Path) -> bool {
+    match output.status.code() {
+        // rustc's exit code for a panic of its own.
+        Some(101) => true,
+        Some(1) => {
+            output
+                .stderr
+                .split(|byte| *byte == b'\n')
+                .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+                .any(|message| reports_object_failure(&message))
+                && incremental::holds_damaged_object(unit)
+        }
+        _ => crashed(&output.status),
+    }
+}
+
+/// Whether a process ended by its own fault, rather than being stopped.
+#[cfg(unix)]
+fn crashed(status: &std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    matches!(
+        status.signal(),
+        Some(libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGABRT)
+    )
+}
+
+/// Whether a process ended by its own fault, rather than being stopped. Such an
+/// exit code is an NTSTATUS error, as is the one for Ctrl+C.
+#[cfg(windows)]
+fn crashed(status: &std::process::ExitStatus) -> bool {
+    const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+    status
+        .code()
+        .map(i32::cast_unsigned)
+        .is_some_and(|code| code >= 0xC000_0000 && code != STATUS_CONTROL_C_EXIT)
+}
+
+/// Remove the state that rustc failed with. Returns false when some of it is
+/// still there, where another attempt would find it.
+fn discard_failing_state(unit: &Path, crate_name: &str, status: &std::process::ExitStatus) -> bool {
+    match incremental::remove_failing_sessions(unit) {
+        Ok(()) => {
+            session::report_shim_warning(STATE_FAILED_COMPILER_WARNING);
+            session::report_shim_debug(&format!(
+                "{crate_name} failed with incremental state ({status}); compiling it again without"
+            ));
+            true
+        }
+        Err(error) => {
+            session::report_shim_debug(&format!(
+                "incremental state that rustc failed with was kept: {error:#}"
+            ));
+            false
+        }
+    }
+}
+
 /// Do not rerun ordinary compiler errors or cancelled compilations. Most
 /// macros preserve the underlying filesystem error in their diagnostic; Tauri
 /// calls the same error a missing OUT_DIR, which we know was supplied.
@@ -1818,12 +2058,42 @@ fn run_compiler(
     eligible: bool,
     mappings: &[PathMapping],
 ) -> std::io::Result<Output> {
-    run_compiler_with(command, forward, false, eligible, mappings)
+    run_compiler_with(command, forward, Defer::Nothing, eligible, mappings)
 }
 
-/// [`run_compiler`] that, when `defer` is set, forwards only artifact
-/// notifications live and holds every other line for the caller to replay with
-/// [`replay_unforwarded`] once it knows no retry follows.
+/// Which lines of a forwarded compiler's output are held back for the caller,
+/// which releases them with [`release_held`] once it knows whether another
+/// attempt replaces this one. Artifact notifications always go out live, and
+/// standard output is held whenever anything is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Defer {
+    Nothing,
+    /// Everything from the first line that may report a compiler failing over
+    /// its incremental state. Diagnostics of the crate itself come before it.
+    Failure,
+    /// Every line.
+    Diagnostics,
+}
+
+impl Defer {
+    /// Whether holding back starts at `line`.
+    fn starts_at(self, line: &[u8]) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Failure => may_report_state_failure(line),
+            Self::Diagnostics => true,
+        }
+    }
+}
+
+/// What Cargo has already heard of an output that was held back.
+enum Heard {
+    Nothing,
+    Notifications,
+    /// These lines, which another attempt may have printed.
+    Lines(Vec<u8>),
+}
+
 /// A compilation that may be offered to a build server, when this process
 /// can describe its compiler to one.
 fn build_server_candidate(
@@ -1863,7 +2133,7 @@ fn run_compiler_remotely(
     let forward = request.forward;
     let completed = accepted.run(request, &mut |source| {
         if forward {
-            forward_stream_deferring(source, std::io::stderr(), mappings, true)
+            forward_stream_deferring(source, std::io::stderr(), mappings, Defer::Diagnostics)
         } else {
             let mut raw = Vec::new();
             source.read_to_end(&mut raw)?;
@@ -1887,7 +2157,7 @@ fn run_compiler_remotely(
 fn run_compiler_with(
     command: &mut Command,
     forward: bool,
-    defer: bool,
+    defer: Defer,
     eligible: bool,
     mappings: &[PathMapping],
 ) -> std::io::Result<Output> {
@@ -1921,7 +2191,14 @@ fn run_compiler_forwarding(
     action: Option<crate::supervision::Action>,
     mappings: &[PathMapping],
 ) -> std::io::Result<Output> {
-    run_compiler_deferring(command, stdout_sink, stderr_sink, action, mappings, false)
+    run_compiler_deferring(
+        command,
+        stdout_sink,
+        stderr_sink,
+        action,
+        mappings,
+        Defer::Nothing,
+    )
 }
 
 fn run_compiler_deferring(
@@ -1930,7 +2207,7 @@ fn run_compiler_deferring(
     stderr_sink: impl Write,
     mut action: Option<crate::supervision::Action>,
     mappings: &[PathMapping],
-    defer: bool,
+    defer: Defer,
 ) -> std::io::Result<Output> {
     let mut child = command
         .stdin(Stdio::null())
@@ -1947,8 +2224,13 @@ fn run_compiler_deferring(
     // read here; standard output is drained alongside so that neither pipe
     // can fill up and stall the compiler.
     let stdout_mappings = mappings.to_vec();
+    // The caller releases or drops held standard output as a whole.
+    let stdout_defer = match defer {
+        Defer::Nothing => Defer::Nothing,
+        Defer::Failure | Defer::Diagnostics => Defer::Diagnostics,
+    };
     let stdout = std::thread::spawn(move || {
-        forward_stream_deferring(stdout, stdout_sink, &stdout_mappings, defer)
+        forward_stream_deferring(stdout, stdout_sink, &stdout_mappings, stdout_defer)
     });
     let stderr = forward_stream_deferring(stderr, stderr_sink, mappings, defer);
     let status = child.wait()?;
@@ -2012,20 +2294,21 @@ fn forward_stream_mapped(
     sink: impl Write,
     mappings: &[PathMapping],
 ) -> std::io::Result<Vec<u8>> {
-    forward_stream_deferring(source, sink, mappings, false)
+    forward_stream_deferring(source, sink, mappings, Defer::Nothing)
 }
 
-/// [`forward_stream_mapped`] that, when `defer` is set, forwards only artifact
-/// notifications and leaves every other line captured but unforwarded.
+/// [`forward_stream_mapped`] that leaves the lines `defer` holds back captured
+/// but unforwarded.
 fn forward_stream_deferring(
     source: impl Read,
     mut sink: impl Write,
     mappings: &[PathMapping],
-    defer: bool,
+    defer: Defer,
 ) -> std::io::Result<Vec<u8>> {
     let mut reader = BufReader::new(source);
     let mut captured = Vec::new();
     let mut forwarding = true;
+    let mut holding = false;
     let mut line = Vec::new();
     let paths = OutputPaths::new(mappings);
     loop {
@@ -2035,7 +2318,8 @@ fn forward_stream_deferring(
             break;
         }
         captured.extend_from_slice(&paths.denormalize(&line));
-        if forwarding && (!defer || is_artifact_notification(&captured[start..])) {
+        holding = holding || defer.starts_at(&captured[start..]);
+        if forwarding && (!holding || is_artifact_notification(&captured[start..])) {
             forwarding = sink
                 .write_all(&crate::out_dir::for_display(&captured[start..]))
                 .and_then(|()| sink.flush())
@@ -2076,13 +2360,18 @@ fn discard_modified_compiler_result(
     if !compiler_input_was_modified(error, input_snapshots) {
         return false;
     }
+    discard_compiler_result(outputs, error);
+    true
+}
+
+/// Remove a successful compiler result and say why.
+fn discard_compiler_result(outputs: &RustcOutputs, error: &eyre::Report) {
     if let Err(discard_error) = discard_compiler_outputs(outputs) {
         session::report_shim_warning(&format!(
             "some invalid compiler outputs could not be removed: {discard_error:#}"
         ));
     }
     session::report_shim_error(&format!("compilation result was discarded: {error:#}"));
-    true
 }
 
 fn validate_compiler_inputs(
@@ -2856,6 +3145,43 @@ fn release_builds_sessions_from_scratch(rustc_version: &str) -> bool {
     }
 }
 
+/// Put the `--out-dir` Cargo passed back where `with_oso_prefix` replaced it,
+/// and say whether it had.
+fn restore_out_dir(arguments: &mut [OsString], given: &[OsString]) -> bool {
+    let value_of = |arguments: &[OsString], index: usize| {
+        if index > 0 && arguments[index - 1] == "--out-dir" {
+            Some((false, arguments[index].clone()))
+        } else {
+            let value = arguments[index].to_str()?.strip_prefix("--out-dir=")?;
+            Some((true, OsString::from(value)))
+        }
+    };
+    let Some((_, original)) = (0..given.len())
+        .rev()
+        .find_map(|index| value_of(given, index))
+    else {
+        return false;
+    };
+    let mut restored = false;
+    for index in 0..arguments.len() {
+        let Some((joined, value)) = value_of(arguments, index) else {
+            continue;
+        };
+        if value == original {
+            continue;
+        }
+        arguments[index] = if joined {
+            let mut flag = OsString::from("--out-dir=");
+            flag.push(&original);
+            flag
+        } else {
+            original.clone()
+        };
+        restored = true;
+    }
+    restored
+}
+
 /// The arguments of a compile that remaps its working directory, naming an
 /// output directory under it relative to it.
 ///
@@ -3025,6 +3351,28 @@ fn relativized_response_file(
         file.write_all(b"\n")?;
     }
     Ok(Some((file.into_temp_path(), out_dir)))
+}
+
+/// Link a unit's dependencies where every checkout names them alike. See
+/// [`crate::stable_externs`].
+fn link_stable_externs(
+    arguments: &[OsString],
+    working_dir: &Path,
+    unit: &Path,
+) -> Option<crate::stable_externs::StableExterns> {
+    // Beside the checkouts' own state, in the one directory there that is not
+    // taken for a checkout.
+    let directory = incremental_root()?
+        .parent()?
+        .join(incremental::LOCKS_DIR)
+        .join(crate::stable_externs::DIRECTORY)
+        .join(unit.file_name()?);
+    crate::stable_externs::link(arguments, working_dir, &directory).unwrap_or_else(|error| {
+        session::report_shim_debug(&format!(
+            "a program's incremental state will not fit another checkout: {error:#}"
+        ));
+        None
+    })
 }
 
 /// How `shared_incremental_any_path` compiles a unit that carries state.
@@ -6650,14 +6998,48 @@ fn replay_output(output: &Output) -> Result<()> {
     replay_bytes(&output.stdout, &output.stderr)
 }
 
-/// Release output that was held back: all of it if `unsent`, and otherwise
-/// without the artifact notifications, which Cargo has already had.
-fn release_held(output: &Output, unsent: bool) -> Result<()> {
-    if unsent {
-        replay_output(output)
-    } else {
-        replay_unforwarded(output)
-    }
+/// Release output that was held back, without what Cargo has already heard.
+fn release_held(output: &Output, heard: &Heard) -> Result<()> {
+    replay_bytes(&output.stdout, &unheard_lines(&output.stderr, heard))
+}
+
+fn unheard_lines(stderr: &[u8], heard: &Heard) -> Vec<u8> {
+    let mut already: VecDeque<&[u8]> = match heard {
+        Heard::Lines(lines) => lines.split_inclusive(|byte| *byte == b'\n').collect(),
+        Heard::Nothing | Heard::Notifications => VecDeque::new(),
+    };
+    stderr
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter(|line| match heard {
+            Heard::Nothing => true,
+            Heard::Notifications => !is_artifact_notification(line),
+            // Each line heard leaves out one, so a diagnostic that is really
+            // printed twice is still released once.
+            Heard::Lines(_) => match already.iter().position(|known| known == line) {
+                Some(known) => {
+                    already.remove(known);
+                    false
+                }
+                None => true,
+            },
+        })
+        .flatten()
+        .copied()
+        .collect()
+}
+
+/// The lines of a captured stream that [`forward_stream_deferring`] sent on.
+fn forwarded_lines(stderr: &[u8], defer: Defer) -> Vec<u8> {
+    let mut holding = false;
+    stderr
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter(|line| {
+            holding = holding || defer.starts_at(line);
+            !holding || is_artifact_notification(line)
+        })
+        .flatten()
+        .copied()
+        .collect()
 }
 
 /// A line of the JSON message stream that tells Cargo a crate's metadata or
@@ -6667,18 +7049,10 @@ fn is_artifact_notification(line: &[u8]) -> bool {
         .is_ok_and(|message| !message["artifact"].is_null() && !message["emit"].is_null())
 }
 
-/// Replay what [`run_compiler_with`] held back: all of standard output and the
-/// lines of standard error that are not artifact notifications, which already
-/// reached Cargo.
-fn replay_unforwarded(output: &Output) -> Result<()> {
-    let stderr: Vec<u8> = output
-        .stderr
-        .split_inclusive(|byte| *byte == b'\n')
-        .filter(|line| !is_artifact_notification(line))
-        .flatten()
-        .copied()
-        .collect();
-    replay_bytes(&output.stdout, &stderr)
+fn announces_artifact(stderr: &[u8]) -> bool {
+    stderr
+        .split(|byte| *byte == b'\n')
+        .any(is_artifact_notification)
 }
 
 /// Unlink what an earlier restore linked where a compilation about to run
@@ -7468,6 +7842,9 @@ fn elapsed_ns(started: Instant) -> u64 {
 /// Said once per build however many units cannot use the state their
 /// previous result carried: each only compiles without the head start.
 const STATE_NOT_FETCHED_WARNING: &str = "incremental state from earlier results could not be used for some units; they compile from scratch";
+
+/// Said once per build however many units it happened to.
+const STATE_FAILED_COMPILER_WARNING: &str = "rustc failed with the incremental state of some units; the state was discarded and they were compiled again without it";
 
 /// Said once per build, on the first build after the checkout moved: the
 /// results it stores record this path, so the next build here finds none from

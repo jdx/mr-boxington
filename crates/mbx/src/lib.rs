@@ -98,6 +98,7 @@ mod rustdoc;
 mod scheduler;
 mod shared_disk;
 mod sqlx;
+mod stable_externs;
 mod storage;
 #[doc(hidden)]
 pub mod supervision;

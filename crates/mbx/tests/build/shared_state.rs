@@ -940,6 +940,15 @@ fn shared_incremental_any_path_carries_state_to_another_checkout() {
         reused_objects(store.path(), "base") > 0,
         "rustc should reuse the unedited module's object"
     );
+    // A program's native link is where macOS builds name the output directory
+    // another way, which would change what rustc hashes for each checkout.
+    // Linux programs rebuild across checkouts for some other reason.
+    if cfg!(target_os = "macos") {
+        assert!(
+            reused_objects(store.path(), "above") > 0,
+            "rustc should reuse the program's objects"
+        );
+    }
     // Cargo passed an absolute `--out-dir`, and the dep-info says so whatever
     // rustc itself was given.
     let mut directories = vec![second.path().join("target")];
@@ -978,6 +987,64 @@ fn shared_incremental_any_path_carries_state_to_another_checkout() {
     assert_eq!(plain["hits"].as_u64(), Some(0), "{plain}");
     assert_restored(&plain, 0);
     assert!(warnings(&stderr).is_empty(), "{stderr}");
+}
+
+/// A program's debug info has rustc hash where each dependency is, which
+/// differs between checkouts unless mbx names them alike.
+#[test]
+#[cfg(target_os = "linux")]
+fn shared_incremental_any_path_reuses_a_programs_objects_in_another_checkout() {
+    if !rustc_remaps_carried_state() {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let anywhere = [
+        SHARED[0],
+        SHARED[1],
+        ("MBX_SHARED_INCREMENTAL_ANY_PATH", "1"),
+    ];
+    let write = |project: &Path| {
+        write_shared_project(project);
+        add_unedited_module(project);
+        let main = project.join("above/src/main.rs");
+        let mut text = std::fs::read_to_string(&main).unwrap();
+        text.push_str("pub mod untouched { pub fn value() -> u32 { 7 } }\n");
+        std::fs::write(main, text).unwrap();
+    };
+    write(first.path());
+    build_with(
+        first.path(),
+        store.path(),
+        &reports.path().join("seed.json"),
+        &anywhere,
+    );
+
+    write(second.path());
+    forget_private_state(store.path());
+    edit_base(second.path(), 21);
+    let (_, stderr) = build_with(
+        second.path(),
+        store.path(),
+        &reports.path().join("moved.json"),
+        &anywhere,
+    );
+    assert!(warnings(&stderr).is_empty(), "{stderr}");
+    assert_eq!(run_above(second.path()), "42");
+    assert!(
+        reused_objects(store.path(), "above") > 0,
+        "rustc should reuse the program's unedited module"
+    );
+    // The names rustc was given are gone with the compiler.
+    let externs = store.path().join("incremental/.locks/externs");
+    let left: Vec<_> = std::fs::read_dir(externs)
+        .expect("the program was compiled against links")
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 /// The setting alone, in a local build: only an unedited compile carries its

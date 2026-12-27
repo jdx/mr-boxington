@@ -217,6 +217,53 @@ fn assert_sealed(bytes: &[u8]) {
 
 #[cfg(unix)]
 #[test]
+fn names_under_the_prefix_become_relative_however_they_are_spelled() {
+    let cache = tempfile::tempdir().unwrap();
+    let profile = cache.path().join("debug");
+    std::fs::create_dir_all(profile.join("deps")).unwrap();
+    let checkout = tempfile::Builder::new()
+        .prefix("work (copy) ")
+        .tempdir()
+        .unwrap();
+    std::os::unix::fs::symlink(cache.path(), checkout.path().join("target")).unwrap();
+    let through_link = checkout.path().join("target/debug/deps");
+    // Objects need not exist any more: rustc deletes some after linking.
+    let object = through_link.join("app.1.rcgu.o").display().to_string();
+    let member = format!("{}(dep.o)", through_link.join("libdep.rlib").display());
+    let listed = [
+        object.as_str(),
+        member.as_str(),
+        "deps/libother.rlib(other.o)",
+        "/toolchain/libstd.rlib(std.o)",
+    ];
+
+    let path = profile.join("deps/app");
+    std::fs::write(&path, linker_signed(program(&listed, true), 12)).unwrap();
+    let length = std::fs::metadata(&path).unwrap().len();
+    make_relative(&path, &profile).unwrap();
+
+    let output = std::fs::read(&path).unwrap();
+    assert_eq!(
+        names(&output),
+        [
+            "deps/app.1.rcgu.o",
+            "deps/libdep.rlib(dep.o)",
+            "deps/libother.rlib(other.o)",
+            "/toolchain/libstd.rlib(std.o)",
+        ]
+    );
+    assert_eq!(output.len() as u64, length);
+    let spelled = checkout.path().display().to_string();
+    assert!(
+        !output
+            .windows(spelled.len())
+            .any(|window| window == spelled.as_bytes())
+    );
+    assert_sealed(&output);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_linker_signed_program_is_patched_and_sealed_again() {
     let profile = tempfile::tempdir().unwrap();
     std::fs::create_dir(profile.path().join("deps")).unwrap();

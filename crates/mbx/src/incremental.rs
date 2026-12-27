@@ -54,17 +54,20 @@ enum Emptied {
     Disk,
     /// Discarded after a compile, because it could hide a changed file.
     Discarded,
+    /// Discarded because rustc failed when it started from it.
+    Failing,
     /// rustc was started without state. Once it saves a session, that session
     /// says so instead; until then it failed, or is still running.
     Unfinished,
 }
 
 impl Emptied {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Size,
         Self::Age,
         Self::Disk,
         Self::Discarded,
+        Self::Failing,
         Self::Unfinished,
     ];
 
@@ -74,6 +77,7 @@ impl Emptied {
             Self::Age => "collected-age",
             Self::Disk => "collected-disk",
             Self::Discarded => "discarded",
+            Self::Failing => "rustc-failed",
             Self::Unfinished => NO_SESSION,
         }
     }
@@ -89,7 +93,7 @@ const EMPTIED_MARKER_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 
 const RECORD_FILE: &str = "checkout.json";
 const RECORD_VERSION: u8 = 1;
-const LOCKS_DIR: &str = ".locks";
+pub(crate) const LOCKS_DIR: &str = ".locks";
 const REGISTRAR_FILE: &str = "registrar.lock";
 const EPOCH_FILE: &str = "epoch";
 const COPY_STATE_EPOCH: u64 = 1;
@@ -451,6 +455,10 @@ fn collect_with_retire_and_unlink(
     >,
 ) -> Result<PruneOutcome> {
     let swept_bytes = sweep_retired(root, dry_run);
+    if !dry_run {
+        let externs = root.join(LOCKS_DIR).join(crate::stable_externs::DIRECTORY);
+        crate::stable_externs::sweep(&externs);
+    }
     let now = now_secs();
     // A preview's retired sweep is projected separately; real sweeps leave
     // any survivors in the snapshot so their bytes stay against the budget.
@@ -1527,6 +1535,15 @@ fn evict_session(
 /// Fails when one may still be there for a compiler to start from, which a
 /// directory that cannot be listed counts as.
 pub(crate) fn remove_finished_sessions(unit: &Path) -> Result<()> {
+    remove_sessions(unit, Emptied::Discarded)
+}
+
+/// [`remove_finished_sessions`] for state that rustc fails with.
+pub(crate) fn remove_failing_sessions(unit: &Path) -> Result<()> {
+    remove_sessions(unit, Emptied::Failing)
+}
+
+fn remove_sessions(unit: &Path, why: Emptied) -> Result<()> {
     let list = |directory: &Path| -> Result<Vec<std::fs::DirEntry>> {
         match std::fs::read_dir(directory) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -1556,7 +1573,7 @@ pub(crate) fn remove_finished_sessions(unit: &Path) -> Result<()> {
                 lock: krate.path().join(lock),
                 files: Vec::new(),
             };
-            let mark = || mark_emptied_since(unit, Emptied::Discarded, &before);
+            let mark = || mark_emptied_since(unit, why, &before);
             evict_session(
                 &session,
                 &mut inodes,
@@ -1908,6 +1925,38 @@ pub(crate) fn holds_finished_session(unit: &Path) -> bool {
             })
         })
     })
+}
+
+/// Whether a finished session of `unit` holds an object file that is cut short
+/// or otherwise unreadable, which no linker or archiver accepts.
+pub(crate) fn holds_damaged_object(unit: &Path) -> bool {
+    finished_sessions(unit)
+        .iter()
+        .flat_map(|(session, _)| nested_entries(session))
+        .map(|file| file.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "o"))
+        .any(|path| std::fs::read(path).is_ok_and(|bytes| object_is_damaged(&bytes)))
+}
+
+fn object_is_damaged(bytes: &[u8]) -> bool {
+    use object::{Object as _, ObjectSection as _};
+
+    // Kinds the reader is built without: WebAssembly, LLVM bitcode, and AIX's
+    // 32-bit and 64-bit XCOFF.
+    const UNREAD: [&[u8]; 5] = [
+        b"\0asm",
+        b"BC\xC0\xDE",
+        b"\xDE\xC0\x17\x0B",
+        b"\x01\xDF",
+        b"\x01\xF7",
+    ];
+    if UNREAD.iter().any(|magic| bytes.starts_with(magic)) {
+        return false;
+    }
+    match object::File::parse(bytes) {
+        Ok(object) => object.sections().any(|section| section.data().is_err()),
+        Err(_) => true,
+    }
 }
 
 /// The name of the lock file rustc keeps beside a session: the session's name
@@ -3989,6 +4038,43 @@ mod tests {
         std::fs::create_dir_all(failed.join("widget-0abc")).unwrap();
         remove_finished_sessions(&failed).unwrap();
         assert_eq!(empty_reason(&failed), "no-finished-session");
+    }
+
+    #[test]
+    fn state_rustc_failed_with_is_removed_and_says_why() {
+        let checkout = tempfile::tempdir().unwrap();
+        let unit = unit_with_sessions(checkout.path(), "unit", &[("s-1-a-only", 1)]);
+        assert!(holds_finished_session(&unit));
+        remove_failing_sessions(&unit).unwrap();
+        assert!(!holds_finished_session(&unit));
+        assert_eq!(empty_reason(&unit), "rustc-failed");
+    }
+
+    #[test]
+    fn only_an_object_cut_short_counts_as_damaged() {
+        let checkout = tempfile::tempdir().unwrap();
+        let unit = unit_with_sessions(checkout.path(), "unit", &[("s-1-a-only", 1)]);
+        assert!(!holds_damaged_object(&unit));
+        let mut object = object::write::Object::new(
+            object::BinaryFormat::Elf,
+            object::Architecture::X86_64,
+            object::Endianness::Little,
+        );
+        let text = object.section_id(object::write::StandardSection::Text);
+        object.append_section_data(text, &[0x90; 256], 16);
+        let bytes = object.write().unwrap();
+        let session = finished_sessions(&unit).remove(0).0;
+        let path = session.join("one.o");
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(!holds_damaged_object(&unit));
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(holds_damaged_object(&unit));
+        // rustc keeps LLVM bitcode under the same name for some builds.
+        // The reader knows neither that nor AIX's XCOFF.
+        for unread in [b"BC\xc0\xde and more".as_slice(), b"\x01\xf7 and more"] {
+            std::fs::write(&path, unread).unwrap();
+            assert!(!holds_damaged_object(&unit));
+        }
     }
 
     #[test]

@@ -2954,12 +2954,73 @@ fn a_non_utf8_workspace_root_is_keyed_to_its_checkout() {
 fn deferred_forwarding_releases_only_artifact_notifications() {
     let mut sink = Sink::default();
     let input = b"{\"message\":\"boom\",\"level\":\"error\"}\n{\"artifact\":\"/t/libx.rmeta\",\"emit\":\"metadata\"}\n";
-    let captured = forward_stream_deferring(&input[..], &mut sink, &[], true).unwrap();
+    let captured =
+        forward_stream_deferring(&input[..], &mut sink, &[], Defer::Diagnostics).unwrap();
     assert_eq!(captured, input);
     assert_eq!(
         sink.bytes(),
         b"{\"artifact\":\"/t/libx.rmeta\",\"emit\":\"metadata\"}\n"
     );
+}
+
+/// Warnings go out as they come even when a failure would be compiled again.
+/// From the first sign of such a failure on, only notifications do, and
+/// releasing the rest repeats nothing.
+#[test]
+fn a_failure_that_may_be_retried_is_held_from_its_first_line() {
+    let warning = "{\"message\":\"unused\",\"level\":\"warning\"}\n";
+    let error = "{\"message\":\"mismatched types\",\"level\":\"error\"}\n";
+    let metadata = "{\"artifact\":\"/t/libx.rmeta\",\"emit\":\"metadata\"}\n";
+    for failure in [
+        "thread 'rustc' panicked at compiler/x.rs:1:1:\n",
+        "{\"message\":\"unexpected panic\",\"level\":\"error: internal compiler error\"}\n",
+        "{\"message\":\"linking with `cc` failed: exit status: 1\",\"level\":\"error\"}\n",
+        "{\"message\":\"failed to build archive at `x`\",\"level\":\"error\"}\n",
+    ] {
+        let input = [warning, error, failure, warning, metadata].concat();
+        let mut sink = Sink::default();
+        let captured =
+            forward_stream_deferring(input.as_bytes(), &mut sink, &[], Defer::Failure).unwrap();
+        assert_eq!(captured, input.as_bytes());
+        assert_eq!(sink.bytes(), [warning, error, metadata].concat().as_bytes());
+        let heard = Heard::Lines(forwarded_lines(&captured, Defer::Failure));
+        assert_eq!(
+            String::from_utf8(unheard_lines(&captured, &heard)).unwrap(),
+            [failure, warning].concat()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_failure_the_state_can_cause_is_blamed_on_it() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let unit = tempfile::tempdir().unwrap();
+    let blamed = |status: i32, stderr: &str| {
+        let output = Output {
+            status: std::process::ExitStatus::from_raw(status),
+            stdout: Vec::new(),
+            stderr: stderr.into(),
+        };
+        state_failed_compiler(&output, unit.path())
+    };
+    let link = "{\"message\":\"linking with `cc` failed\",\"level\":\"error\"}\n";
+    let error = "{\"message\":\"mismatched types\",\"level\":\"error\"}\n";
+    assert!(blamed(101 << 8, ""));
+    assert!(blamed(libc::SIGSEGV, ""));
+    assert!(blamed(libc::SIGABRT, ""));
+    // Stopped, not crashed.
+    assert!(!blamed(libc::SIGKILL, ""));
+    assert!(!blamed(libc::SIGINT, ""));
+    assert!(!blamed(1 << 8, error));
+    // A link that fails with readable objects is the crate's own error.
+    assert!(!blamed(1 << 8, link));
+    assert!(!blamed(0, ""));
+    let session = unit.path().join("demo-0abc/s-1-a-only");
+    std::fs::create_dir_all(&session).unwrap();
+    std::fs::write(session.join("one.o"), b"\x7fELF cut short").unwrap();
+    assert!(blamed(1 << 8, link));
+    assert!(!blamed(1 << 8, error));
 }
 
 fn convergence_file(name: &str, bytes: &[u8]) -> CacheFileNode {
@@ -3340,6 +3401,21 @@ fn a_cwd_remapped_compile_names_its_output_directory_relative_to_the_checkout() 
 }
 
 #[test]
+fn the_output_directory_cargo_passed_is_put_back() {
+    let arguments = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+    let given = arguments(&["--out-dir", "/work/target/debug/deps", "src/main.rs"]);
+    let mut respelled = arguments(&["--out-dir", "/cache/debug/deps", "src/main.rs"]);
+    assert!(restore_out_dir(&mut respelled, &given));
+    assert_eq!(respelled, given);
+    assert!(!restore_out_dir(&mut respelled, &given));
+
+    let joined = arguments(&["--out-dir=/work/target/debug/deps"]);
+    let mut respelled = arguments(&["--out-dir=/cache/debug/deps"]);
+    assert!(restore_out_dir(&mut respelled, &joined));
+    assert_eq!(respelled, joined);
+}
+
+#[test]
 fn an_output_directory_outside_the_working_directory_stays_absolute() {
     let root = std::env::temp_dir().join("checkout");
     let outside = std::env::temp_dir().join("shared-target");
@@ -3670,4 +3746,16 @@ fn state_is_read_again_as_the_compiler_starts() {
         ("cold".into(), Some("no-finished-session".into()))
     );
     assert_eq!(state_at_launch(None, None), None);
+}
+
+#[test]
+fn the_oso_prefix_is_found_ahead_of_appended_remaps() {
+    let arguments = [
+        "-Clink-arg=-Wl,-oso_prefix,/first/",
+        "-Clink-arg=-Wl,-oso_prefix,/last/",
+        "--remap-path-prefix=/home/me=~",
+    ]
+    .map(OsString::from);
+    assert_eq!(appended_oso_prefix(&arguments), Some("/last/"));
+    assert_eq!(appended_oso_prefix(&arguments[2..]), None);
 }

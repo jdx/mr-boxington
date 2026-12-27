@@ -445,6 +445,11 @@ workspace members is normally the workspace root.
   an absolute path, so state fits only a checkout that uses the same one. So
   does `split-debuginfo=unpacked` away from Apple platforms, where the debug
   info finds its files by that path.
+- **On Linux, keep the target directory and the mbx cache on one filesystem.**
+  A program with debug info records where each dependency was loaded from, so
+  mbx hard-links them to one path for every checkout while it compiles. Where
+  it cannot link them, the program is rebuilt in full in a new checkout.
+  Libraries are unaffected.
 - **It needs rustc 1.100 or newer.** With an older compiler the setting does
   nothing.
 - **It uses `RUSTC_BOOTSTRAP` on stable and beta.** The flag is unstable, so
@@ -469,6 +474,21 @@ workspace members is normally the workspace root.
 
 State restored at another path is still subject to the other limits above: it
 helps as far as rustc would have reused it in the directory it came from.
+
+## State that rustc fails with
+
+rustc trusts its incremental state. A damaged file in it, or a mistake in
+rustc's own incremental support, can make rustc crash with an internal compiler
+error, or produce an object that the linker cannot read. Without help, every
+later build that starts from that state fails the same way until it is deleted.
+
+When rustc crashes after starting from existing state, or cannot link or archive
+a crate whose state holds a damaged object file, mbx deletes that state and
+compiles the crate once more without it. The build then warns once that it
+discarded state. If the second attempt fails too, mbx reports its result. When
+the second attempt succeeds and mbx [carries state in the
+cache](#carry-state-in-the-cache), later checkouts start from the new state. An
+ordinary compile error is never compiled twice.
 
 ## Cargo incremental mode
 
