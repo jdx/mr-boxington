@@ -18,6 +18,7 @@ mod locked;
 mod volume;
 
 use eyre::{Context, Result};
+pub use locked::CC_PREDICTION_ADAPTER_PREFIX;
 use locked::LockedPackages;
 use mbx_cache_core::{
     ActionPrediction, ActionSlot, CacheDigest, CacheDirectory, CapturedOutput, LocalCas,

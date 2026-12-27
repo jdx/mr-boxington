@@ -18,7 +18,12 @@ const REGISTRY_SOURCES: &str = "${cargo_registry}/src/";
 /// The adapters whose predictions list what a compilation read. Others, such
 /// as build-script runs, list inputs that say less about what was compiled.
 const RUSTC_ADAPTER: &str = "rustc";
-const CC_ADAPTER: &str = "cc-path-binding-v3";
+
+/// What the adapter name of every C prediction starts with, whichever payload
+/// version follows. Cleanup matches this rather than one version, because a
+/// store holds records of several releases at once. A record whose payload
+/// cleanup cannot read is kept, so a new version is safe to add.
+pub const CC_PREDICTION_ADAPTER_PREFIX: &str = "cc-path-binding-v";
 
 /// Roots holding the sources of whoever is building: the workspace, and a path
 /// dependency outside it.
@@ -78,7 +83,7 @@ impl LockedPackages {
     pub(crate) fn supersedes(&self, identity: &str, prediction: &ActionPrediction) -> bool {
         let compiles_c = match prediction.adapter.as_str() {
             RUSTC_ADAPTER => false,
-            CC_ADAPTER => true,
+            adapter if adapter.starts_with(CC_PREDICTION_ADAPTER_PREFIX) => true,
             _ => return false,
         };
         if self.unknown.contains(identity) {
