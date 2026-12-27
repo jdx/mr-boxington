@@ -1556,13 +1556,20 @@ fn verify_compiler_unchanged(
 }
 
 /// The options that decide which configuration files Clang looks for.
+///
+/// The target does, and options besides the one that names it can change it,
+/// such as `-arch`. Clang works that out, so it is given every machine option.
 fn configuration_selection(arguments: &[OsString]) -> Vec<String> {
     let mut selection = Vec::new();
     let mut arguments = arguments.iter().filter_map(|argument| argument.to_str());
     while let Some(argument) = arguments.next() {
         if argument == "-target" {
             selection.extend(arguments.next().map(|target| format!("--target={target}")));
-        } else if argument.starts_with("--target=") || matches!(argument, "-m32" | "-m64") {
+        } else if argument == "-arch" {
+            if let Some(architecture) = arguments.next() {
+                selection.extend([argument.to_owned(), architecture.to_owned()]);
+            }
+        } else if argument.starts_with("--target=") || argument.starts_with("-m") {
             selection.push(argument.to_owned());
         }
     }

@@ -1085,6 +1085,10 @@ fn the_target_selects_the_clang_configuration() {
         selection(&["-target", "a", "-m32", "--target=b", "-c"]),
         ["--target=a", "-m32", "--target=b"]
     );
+    assert_eq!(
+        selection(&["-O2", "-arch", "arm64", "-mbig-endian", "-mabi=n32", "-g"]),
+        ["-arch", "arm64", "-mbig-endian", "-mabi=n32"]
+    );
 }
 
 /// A relative directory resolves inside each checkout, and names the same
