@@ -57,23 +57,20 @@ pub(crate) fn selects_native(flags: &str) -> bool {
             flag.replace(['"', '\''], "")
                 .rsplit_once('=')
                 .is_some_and(|(name, cpu)| {
+                    let name = name.replace('_', "-");
                     // The option may itself be a value, as in `RUSTFLAGS=-C…`.
-                    let name = name.rsplit('=').next().unwrap_or(name).replace('_', "-");
+                    let option = name.rsplit('=').next().unwrap_or(&name);
                     // A C compiler takes extensions after the name, and
                     // Clang ignores its letter case.
                     let cpu = cpu.split('+').next().unwrap_or(cpu);
                     (cpu.eq_ignore_ascii_case("native") || cpu.eq_ignore_ascii_case("host"))
-                        && matches!(
-                            name.as_str(),
-                            // Bare after `--codegen=`, or a separate `-C` or `-Z`.
-                            "target-cpu"
-                                | "-Ctarget-cpu"
-                                | "tune-cpu"
-                                | "-Ztune-cpu"
-                                | "-march"
-                                | "-mcpu"
-                                | "-mtune"
-                        )
+                        && (matches!(
+                            option,
+                            "-Ctarget-cpu" | "-Ztune-cpu" | "-march" | "-mcpu" | "-mtune"
+                        ) || name.ends_with("--codegen=target-cpu")
+                            // After a separate `-C` or `-Z`. Behind anything
+                            // else it is only text, as in a macro's value.
+                            || matches!(name.as_str(), "target-cpu" | "tune-cpu"))
                 })
         })
 }
@@ -209,6 +206,7 @@ attributes #0 = { nounwind "probe-stack"="inline-asm" "target-cpu"="znver4" "tar
             "--codegen target_cpu=native",
             "-Ztune-cpu=native",
             "RUSTFLAGS=-Ctarget-cpu=native",
+            "RUSTFLAGS=--codegen=target-cpu=native",
             "-Z tune-cpu=native",
         ] {
             assert!(selects_native(flags), "{flags}");
@@ -222,6 +220,8 @@ attributes #0 = { nounwind "probe-stack"="inline-asm" "target-cpu"="znver4" "tar
             "--cfg=backend=native",
             "-Dtarget_cpu=\\\"native\\\"",
             "-Dtarget_cpu=native",
+            "-DVALUE=target_cpu=native",
+            "-D VALUE=target_cpu=native",
         ] {
             assert!(!selects_native(flags), "{flags}");
         }

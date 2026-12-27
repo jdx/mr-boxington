@@ -1626,7 +1626,8 @@ fn configuration_digest(files: Vec<PathBuf>) -> Result<String> {
         digests.push(CacheDigest::blake3(&contents));
         let directory = file.parent().unwrap_or(Path::new(""));
         for option in configuration_options(&String::from_utf8_lossy(&contents)) {
-            if crate::host_cpu::selects_native(&option) {
+            // A macro's value can hold any text, and selects nothing.
+            if !option.starts_with("-D") && crate::host_cpu::selects_native(&option) {
                 return Err(CcBypassReason::LocalCpuTarget(option).into());
             }
             // Relative to the file that names it, which `<CFGDIR>` stands for.
