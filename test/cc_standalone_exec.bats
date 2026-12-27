@@ -333,6 +333,43 @@ EOF
   assert_output 1
 }
 
+@test "identifying clang leaves a.out alone when its configuration file links" {
+  if ! command -v clang >/dev/null 2>&1; then
+    skip "clang is not available"
+  fi
+  local project="$BATS_TEST_TMPDIR/linking" config="$BATS_TEST_TMPDIR/config"
+  local bin="$BATS_TEST_TMPDIR/bin" options
+  mkdir -p "$project" "$config" "$bin"
+  printf '#!/bin/sh\nexec "%s" "--config-user-dir=%s" "$@"\n' \
+    "$(command -v clang)" "$config" >"$bin/clang"
+  chmod +x "$bin/clang"
+  echo 'int main(void) { return 0; }' >"$config/main.c"
+  clang -c "$config/main.c" -o "$config/main.o"
+  : >"$config/clang.cfg"
+  if [[ "$("$bin/clang" -### -v 2>&1)" != *"Configuration file: $config/clang.cfg"* ]]; then
+    skip "this clang does not read a configuration file from --config-user-dir"
+  fi
+  export PATH="$bin:$PATH"
+  cd "$project"
+  echo 'int value(void) { return 1; }' >value.c
+
+  # The first link fails for want of a main function, and the second succeeds.
+  for options in -lm "-Wl,$config/main.o"; do
+    echo "$options" >"$config/clang.cfg"
+    rm -f a.out value.o
+    run "$MBX_BIN" exec clang -c value.c -o value.o
+    assert_success
+    assert [ -f value.o ]
+    assert [ ! -e a.out ]
+
+    echo 'kept' >a.out
+    echo "$options -DAGAIN" >"$config/clang.cfg"
+    run "$MBX_BIN" exec clang -c value.c -o value.o
+    assert_success
+    assert_equal "$(cat a.out)" kept
+  done
+}
+
 @test "a Clang configuration file added during a build is noticed in a custom directory" {
   if ! command -v clang >/dev/null 2>&1; then
     skip "clang is not available"

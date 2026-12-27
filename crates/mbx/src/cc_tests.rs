@@ -1256,7 +1256,8 @@ fn a_quoted_native_cpu_in_a_clang_configuration_is_refused() {
     assert_ne!(before, configuration_digest(vec![main]).unwrap());
 }
 
-/// A driver whose `-v` prints and exits as given, and whose dry run succeeds.
+/// A driver whose `-v` prints and exits as given and leaves a file named `ran`,
+/// and whose dry run succeeds.
 #[cfg(unix)]
 fn fake_driver(directory: &Path, verbose: &str, status: i32, dry_run: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -1266,7 +1267,7 @@ fn fake_driver(directory: &Path, verbose: &str, status: i32, dry_run: &str) -> P
     let driver = directory.join("clang");
     let script = format!(
         "#!/bin/sh\ncase \"$*\" in\n*-###*) cat '{0}/dry-run' >&2 ;;\n\
-         *) cat '{0}/verbose' >&2; exit {status} ;;\nesac\n",
+         *) : >'{0}/ran'; cat '{0}/verbose' >&2; exit {status} ;;\nesac\n",
         directory.display()
     );
     std::fs::write(&driver, script).unwrap();
@@ -1285,16 +1286,19 @@ fn a_linker_option_in_a_clang_configuration_does_not_hide_the_compiler() {
         probe_driver(&driver, &["--target=x86_64-linux-gnu".into()], &driver)
     };
 
-    // The command that would link can name a temporary file.
+    // The command that would link can name a temporary file. `-v` would run it,
+    // whether or not it succeeds, and so write to `a.out`.
     let dry_run = format!("{description} \"/usr/bin/ld\" \"-o\" \"/tmp/lto-1a2b.o\"\n");
-    assert_eq!(
-        probe("undefined reference to `main'\n", 1, &dry_run).unwrap(),
-        description
-    );
+    for status in [0, 1] {
+        assert_eq!(probe("linked\n", status, &dry_run).unwrap(), description);
+        assert!(!directory.path().join("ran").exists());
+    }
 
-    // The text is part of every key, so a probe that works is used as it is.
+    // The text is part of every key, so a probe that runs nothing is used as
+    // it is.
     let verbose = "clang version 21.1.8\n \"a line\"\nno newline";
-    assert_eq!(probe(verbose, 0, &dry_run).unwrap(), verbose);
+    assert_eq!(probe(verbose, 0, description).unwrap(), verbose);
+    assert!(directory.path().join("ran").exists());
 
     // Without a configuration file, the failure has some other cause.
     let error = probe("", 1, "clang version 21.1.8\n").unwrap_err();
