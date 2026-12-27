@@ -4390,7 +4390,7 @@ mod tests {
         // A linked worktree is a checkout of its own, wherever it is kept.
         assert_eq!(
             enclosing_checkouts(&worktree.join("ws")),
-            [worktree.clone()]
+            std::slice::from_ref(&worktree)
         );
 
         // A repository whose git directory is kept elsewhere looks like a
