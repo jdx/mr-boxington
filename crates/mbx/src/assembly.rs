@@ -91,26 +91,40 @@ fn is_include_directive(before: &[u8], after: &[u8]) -> bool {
     }) {
         return false;
     }
+    let operand_follows = || {
+        // A string, which may be escaped, in the next literal, or a macro's
+        // argument.
+        matches!(
+            skip_block_comments(after).first(),
+            None | Some(b'"' | b'\\' | b'$')
+        )
+    };
     match before.last() {
         // An escape ends a line or a word of the assembly, as in `nop\n.include`.
         _ if ends_with_escape(before) => true,
-        // An assembler takes `.` for part of a name, so this is a longer one.
-        Some(last) if last.is_ascii_alphanumeric() || matches!(last, b'_' | b'.') => false,
+        // An assembler takes `.` for part of a name, so this is a longer one,
+        // unless the name is a macro's argument, such as `$0`, which an
+        // assembler for Apple's systems replaces first.
+        Some(last) if is_name_byte(*last) || *last == b'.' => {
+            let name = before.iter().rev().take_while(|byte| is_name_byte(**byte));
+            before.iter().rev().nth(name.count()) == Some(&b'$') && operand_follows()
+        }
         // Either a statement of its own or, in Rust, a line of a method chain
-        // or a field of what the bracket closes. The directive needs a string,
-        // which may be escaped, in the next literal, or a macro's argument.
+        // or a field of what the bracket closes.
         Some(last)
             if last.is_ascii_whitespace()
                 || !last.is_ascii()
-                || matches!(last, b')' | b']' | b'}' | b'?') =>
+                || matches!(last, b')' | b']' | b'}' | b'?')
+                || before.ends_with(b"*/") =>
         {
-            matches!(
-                skip_block_comments(after).first(),
-                None | Some(b'"' | b'\\' | b'$')
-            )
+            operand_follows()
         }
         _ => true,
     }
+}
+
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 /// What follows the whitespace and block comments `text` begins with. Nothing
@@ -539,6 +553,10 @@ mod tests {
             "start:.include \"macros.inc\"",
             "/* macros */.include \"macros.inc\"",
             ".text\n.include /* macros */ \"macros.inc\"",
+            "nop;/**/.include \"macros.inc\"",
+            ".macro load\n$0.include \"macros.inc\"\n.endmacro",
+            ".macro load\n$0$1.include $2\n.endmacro",
+            ".macro load a\n\\a\\().include \"macros.inc\"\n.endm",
             ".text\n.include/**/ /* macros */\"macros.inc\"",
             ".text\n.include /* macros",
             ".macro load file\n.include \\file\n.endm",
@@ -573,6 +591,10 @@ mod tests {
             "find(name)?.include;",
             "all[0].include,",
             "load().include }",
+            "c/**/.include;",
+            "c /* cfg */.include;",
+            "/* cfg */ c.include;",
+            "macro_rules! get { ($c:expr) => { $c.include } }",
             "load().include /* flag */ && x",
             "all[0].include/* a */ /* b */;",
             "self.form\n    .include\n    .any()",
