@@ -103,6 +103,12 @@ build, which list the files each compilation read. It records the set as a
 key to look up yet. mbx still stores it after compiling, so it can warm the
 next build.
 
+When a checkout has dep-info of its own, mbx looks up the key made from it
+first. If that misses, mbx tries the recorded prediction before compiling. A
+checkout that moves to a commit which added a source file to a crate can then
+restore the crate from another checkout's build, although its own dep-info does
+not name the new file.
+
 Predictions are grouped by the `Cargo.lock` digest. When a dependency update
 creates a new group, mbx looks for earlier predictions in up to eight lockfile
 states from Git history, then in recent local store records. Each borrowed
