@@ -852,6 +852,7 @@ fn a_failed_exchange_for_both_records_still_finds_this_releases() {
                 search_order_dependent: None,
                 search_order_scanned: None,
                 search_order_operands: None,
+                assembler_scanned: None,
             })
             .unwrap(),
         }),
@@ -1155,6 +1156,7 @@ fn a_shared_result_without_the_wide_text_mark_is_searched() {
         search_order_dependent: None,
         search_order_scanned: None,
         search_order_operands: None,
+        assembler_scanned: None,
     };
     assert!(needs_path_search(&prediction));
     prediction.path_specific = true;
