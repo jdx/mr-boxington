@@ -1606,32 +1606,60 @@ fn configuration_options(contents: &str) -> Vec<String> {
 /// Digest configuration files and the files they include with `@file`.
 fn configuration_digest(files: Vec<PathBuf>) -> Result<String> {
     let mut digests = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut pending = files;
-    pending.reverse();
-    while let Some(file) = pending.pop() {
-        if !seen.insert(file.clone()) {
-            continue;
-        }
-        let contents = std::fs::read(&file).map_err(|error| {
-            CcBypassReason::CompilerIdentityUnavailable(format!(
-                "could not read the Clang configuration file {}: {error}",
-                file.display()
-            ))
-        })?;
-        digests.push(CacheDigest::blake3(&contents));
-        let directory = file.parent().unwrap_or(Path::new(""));
-        let options = configuration_options(&String::from_utf8_lossy(&contents));
+    for file in files {
+        // Clang parses the options of each file it finds apart from the others,
+        // together with those of the files it includes.
+        let mut options = Vec::new();
+        expand_configuration(&file, &mut Vec::new(), &mut digests, &mut options)?;
         CcInvocation::check_configuration(&options)?;
-        for option in options {
-            // Relative to the file that names it, which `<CFGDIR>` stands for.
-            if let Some(name) = option.strip_prefix('@') {
-                pending
-                    .push(directory.join(name.replace("<CFGDIR>", &directory.to_string_lossy())));
-            }
-        }
     }
     Ok(CacheDigest::blake3(&canonical_json(&digests)?).hash)
+}
+
+/// More options than any real configuration holds, which files that include
+/// each other over and over would exceed.
+const MAX_CONFIGURATION_OPTIONS: usize = 64 * 1024;
+
+/// Append the options in `file` to `options`, with those of an included file in
+/// the place of the option that names it, as Clang does before it parses any.
+/// `including` holds the files this one is included from.
+fn expand_configuration(
+    file: &Path,
+    including: &mut Vec<PathBuf>,
+    digests: &mut Vec<CacheDigest>,
+    options: &mut Vec<String>,
+) -> Result<()> {
+    // Clang refuses a file that includes itself.
+    if including.iter().any(|ancestor| ancestor == file) {
+        return Ok(());
+    }
+    let unavailable = |problem: &str| {
+        CcBypassReason::CompilerIdentityUnavailable(format!(
+            "could not read the Clang configuration file {}: {problem}",
+            file.display()
+        ))
+    };
+    let contents = std::fs::read(file).map_err(|error| unavailable(&error.to_string()))?;
+    digests.push(CacheDigest::blake3(&contents));
+    if digests.len() > MAX_CONFIGURATION_OPTIONS {
+        return Err(unavailable("too many included files").into());
+    }
+    let directory = file.parent().unwrap_or(Path::new(""));
+    including.push(file.to_path_buf());
+    for option in configuration_options(&String::from_utf8_lossy(&contents)) {
+        // Relative to the file that names it, which `<CFGDIR>` stands for.
+        if let Some(name) = option.strip_prefix('@') {
+            let included = directory.join(name.replace("<CFGDIR>", &directory.to_string_lossy()));
+            expand_configuration(&included, including, digests, options)?;
+        } else {
+            options.push(option);
+        }
+        if options.len() > MAX_CONFIGURATION_OPTIONS {
+            return Err(unavailable("too many options").into());
+        }
+    }
+    including.pop();
+    Ok(())
 }
 
 /// Ask `cl.exe` for its `_MSC_VER`, `_MSC_FULL_VER` and `_MSC_BUILD` by

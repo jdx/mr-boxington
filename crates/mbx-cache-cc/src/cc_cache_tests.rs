@@ -2941,6 +2941,8 @@ fn configuration_files_obey_the_refusals_of_the_command_line() {
         &["-mcpu=native"],
         &["-DBUILT=__DATE__"],
         &["-D", "DATA=.incbin \"a.bin\""],
+        &["-Xlinker", "-D", "-fplugin=/opt/p.so"],
+        &["--unknown", "-o", "-mcpu=native"],
     ] {
         assert!(check(options).is_err(), "{options:?}");
     }
@@ -2955,7 +2957,7 @@ fn configuration_files_obey_the_refusals_of_the_command_line() {
         &["-isysroot", "/Library/SDKs/MacOSX.sdk", "-L/opt/lib"],
         &["-Wl,-z,relro", "-Xlinker", "--as-needed"],
         &["-include", "/usr/include/fortify.h", "@common.cfg"],
-        &["-D", "-fplugin=a", "-DVALUE=-march=native"],
+        &["-Xlinker", "--coverage", "-DVALUE=-march=native"],
     ] {
         check(options).unwrap_or_else(|error| panic!("{options:?}: {error}"));
     }

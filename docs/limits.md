@@ -732,7 +732,9 @@ mbx leaves these C and C++ calls uncached:
 - Clang configuration files that add a plugin, `-Xclang`, coverage, split debug
   output, a precompiled header, or a native CPU. Other options there are cached,
   and an edit to the file recompiles. mbx does not see a change to a file that
-  an option it does not know names
+  an option it does not know names. A linker option such as `-Wl,-z,relro` there
+  also leaves compiles uncached, because `clang -v`, which mbx identifies the
+  compiler with, then tries to link and fails
 - MSVC compiler PDBs, modules, and other unsupported extra outputs
 - Sources or headers that expand `__DATE__`, `__TIME__`, or `__TIMESTAMP__`,
   because the result depends on when compilation runs. A `-D` or `/D`

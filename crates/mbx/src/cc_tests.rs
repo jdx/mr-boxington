@@ -1199,6 +1199,14 @@ fn a_quoted_native_cpu_in_a_clang_configuration_is_refused() {
     std::fs::write(&main, "-O2 -fplugin=/opt/p.so\n").unwrap();
     assert!(configuration_digest(vec![main.clone()]).is_err());
 
+    // An included file can hold the value of the option before it.
+    let value = directory.path().join("value.cfg");
+    std::fs::write(&main, "-D @value.cfg -O2\n").unwrap();
+    std::fs::write(&value, "BUILT=1").unwrap();
+    assert!(configuration_digest(vec![main.clone()]).is_ok());
+    std::fs::write(&value, "BUILT=__DATE__").unwrap();
+    assert!(configuration_digest(vec![main.clone()]).is_err());
+
     // The file with a space in its name is the one read.
     let nested = directory.path().join("my dir");
     std::fs::create_dir(&nested).unwrap();

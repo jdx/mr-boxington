@@ -1198,12 +1198,21 @@ impl CcInvocation {
     /// The text of the file is part of the key, so a flag this adapter does not
     /// model is let through here, and so are the linker options distributions
     /// put in these files.
+    ///
+    /// Every position is checked as the start of an option, because the value of
+    /// a flag that is not modeled could otherwise pass for one that takes the
+    /// next option as its own value. A value that spells a refused option is
+    /// refused with it, which costs only the caching.
     pub fn check_configuration(options: &[String]) -> Result<(), CcBypassReason> {
         let options = options.iter().map(OsString::from).collect::<Vec<_>>();
         let mut parser = Parser::new(&options);
-        while parser.index < options.len() {
+        let mut start = 0;
+        while start < options.len() {
+            parser.index = start;
             let option = parser.current()?.to_string();
             parser.index += 1;
+            // The linker gets the option after this one, and nothing else does.
+            start += if option == "-Xlinker" { 2 } else { 1 };
             if !option.starts_with('-') || option.starts_with("-Wl,") || option == "-Xlinker" {
                 continue;
             }
