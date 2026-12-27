@@ -103,8 +103,9 @@ fn is_include_directive(before: &[u8], after: &[u8]) -> bool {
         // An escape ends a line or a word of the assembly, as in `nop\n.include`.
         _ if ends_with_escape(before) => true,
         // An assembler takes `.` for part of a name, so this is a longer one,
-        // unless the name is a macro's argument, such as `$0`, which an
-        // assembler for Apple's systems replaces first.
+        // unless the name is a macro's argument, which is replaced first: `$0` by
+        // an assembler for Apple's systems, and `$before` by rustc, as in
+        // `stringify!($before.include "file")`, where it can be a `;`.
         Some(last) if is_name_byte(*last) || *last == b'.' => {
             let name = before.iter().rev().take_while(|byte| is_name_byte(**byte));
             before.iter().rev().nth(name.count()) == Some(&b'$') && operand_follows()
@@ -556,6 +557,7 @@ mod tests {
             "nop;/**/.include \"macros.inc\"",
             ".macro load\n$0.include \"macros.inc\"\n.endmacro",
             ".macro load\n$0$1.include $2\n.endmacro",
+            "stringify!($before.include \"macros.inc\")",
             ".macro load a\n\\a\\().include \"macros.inc\"\n.endm",
             ".text\n.include/**/ /* macros */\"macros.inc\"",
             ".text\n.include /* macros",
@@ -595,6 +597,8 @@ mod tests {
             "c /* cfg */.include;",
             "/* cfg */ c.include;",
             "macro_rules! get { ($c:expr) => { $c.include } }",
+            "macro_rules! get { ($c:expr) => { if $c.include { 1 } else { 0 } } }",
+            "macro_rules! get { ($c:expr) => { $c.include && $c.exclude } }",
             "load().include /* flag */ && x",
             "all[0].include/* a */ /* b */;",
             "self.form\n    .include\n    .any()",
