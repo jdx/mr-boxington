@@ -20,6 +20,7 @@ pub(super) enum SettingsCommands {
     /// whose default mbx computes when it runs has no value, `ls` shows it as
     /// unset, followed by a description of that default. The value of
     /// `remote.token` is not printed; `mbx settings get remote.token` prints it.
+    /// A URL is listed without the user and password it holds.
     Ls(LsArgs),
     /// Print the current value of one setting.
     ///
@@ -112,7 +113,13 @@ fn list(filter: Option<&str>) -> Result<()> {
                     meta.key, meta.key
                 )
             }
-            (Some(value), _) => println!("{} = {}", meta.key, toml_value(value)),
+            (Some(Value::String(text)), _) => {
+                let shown = crate::remote::printable_url_text(text).into_owned();
+                println!("{} = {}", meta.key, toml_value(&Value::String(shown)));
+            }
+            (Some(value), _) => {
+                println!("{} = {}", meta.key, toml_value(value));
+            }
             (None, Some(note)) => println!("{} is unset; default: {note}", meta.key),
             (None, None) => println!("{} is unset", meta.key),
         }

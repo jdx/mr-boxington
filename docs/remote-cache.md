@@ -584,7 +584,9 @@ list `zstd` among its compressors. Failed requests are retried according to
 
 On an S3 remote, HTTP 429 and 503 responses can include a `Retry-After`
 header. mbx waits at least that long before retrying, within the configured
-retry count and any applicable operation deadline.
+retry count and any applicable operation deadline. When the store asks for more
+than 30 seconds before a read is retried, mbx does not retry it and compiles
+locally instead.
 
 If the connectivity probe ends with HTTP 429 or S3 `503 SlowDown`,
 `mbx doctor --json` includes `"reason": "throttled"` on the failed `remote`

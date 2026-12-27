@@ -378,6 +378,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_gives_up_when_asked_for_a_long_wait() {
+        let url: url::Url = "https://bucket.test/object".parse().unwrap();
+        let calls = std::sync::atomic::AtomicU32::new(0);
+
+        let started_at = Instant::now();
+        let result: Result<()> = crate::retry_async("GET", &url, 3, || async {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err(throttled(Some(Duration::from_secs(3600))))
+        })
+        .await;
+
+        assert!(crate::is_remote_throttled(&result.unwrap_err()));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(started_at.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
     async fn without_a_budget_a_long_retry_after_is_capped() {
         let budget = StallBudget::new("uploads");
         budget.throttled(Some(Duration::from_secs(3600)));

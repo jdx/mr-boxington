@@ -14,6 +14,7 @@
 //! not implement them.
 
 use crate::reachability::Reachability;
+use crate::remote_client::{client_builder, is_loopback_http};
 use crate::stall::{LOOKUP_DEADLINE, LookupDeadline, StallBudget};
 use crate::upload_timer::{UploadTimer, diagnostic_chunk};
 use crate::{
@@ -113,6 +114,10 @@ pub(crate) struct OciRemoteCache {
     client: reqwest::Client,
     /// Uploads may take longer to send than the read timeout of `client`.
     upload_client: reqwest::Client,
+    /// `client` and `upload_client` for a host other than this machine, which
+    /// differ from them only when the registry itself is on loopback.
+    outside_client: reqwest::Client,
+    outside_upload_client: reqwest::Client,
     upload_idle_timeout: Duration,
     registry: Url,
     repository: String,
@@ -138,32 +143,53 @@ impl OciRemoteCache {
         url.origin() == self.registry.origin()
     }
 
+    /// The client for a URL the registry named, which may be on another host.
+    fn client_for(&self, url: &Url) -> &reqwest::Client {
+        if is_loopback_http(url) {
+            &self.client
+        } else {
+            &self.outside_client
+        }
+    }
+
+    /// [`Self::client_for`] for an upload.
+    fn upload_client_for(&self, url: &Url) -> &reqwest::Client {
+        if is_loopback_http(url) {
+            &self.upload_client
+        } else {
+            &self.outside_upload_client
+        }
+    }
+
     pub(crate) fn new(config: OciRemoteCacheConfig) -> Result<Self> {
         validate_registry(&config.registry)?;
         validate_repository(&config.repository)?;
         if config.namespace.trim().is_empty() {
             bail!("a remote cache namespace is required when a URL is set");
         }
-        let client = reqwest::Client::builder()
-            .connect_timeout(crate::reachability::connect_timeout(
-                config.connect_timeout,
-                config.read_timeout,
-            ))
-            .read_timeout(config.read_timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        let upload_client = reqwest::Client::builder()
-            .connect_timeout(crate::reachability::connect_timeout(
-                config.connect_timeout,
-                config.read_timeout,
-            ))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
         let registry = config.registry;
+        let clients = |destination: &Url| -> Result<_> {
+            let builder =
+                || client_builder(destination, config.connect_timeout, config.read_timeout);
+            Ok((
+                builder().read_timeout(config.read_timeout).build()?,
+                builder().build()?,
+            ))
+        };
+        let (client, upload_client) = clients(&registry)?;
+        // A loopback registry can still name a token service or blob storage
+        // elsewhere, which may only be reachable through a proxy.
+        let (outside_client, outside_upload_client) = if is_loopback_http(&registry) {
+            clients(&"https://outside.invalid".parse()?)?
+        } else {
+            (client.clone(), upload_client.clone())
+        };
         Ok(Self {
             reachability: Reachability::new(client.clone(), registry.clone()),
             client,
             upload_client,
+            outside_client,
+            outside_upload_client,
             upload_idle_timeout: config.read_timeout,
             registry,
             repository: config.repository,
@@ -809,7 +835,7 @@ impl OciRemoteCache {
             // registry token to that host would leak it.
             response = self
                 .reachability
-                .send(self.client.get(current.clone()))
+                .send(self.client_for(&current).get(current.clone()))
                 .await?;
             self.note_throttle(&response);
         }
@@ -989,7 +1015,11 @@ impl OciRemoteCache {
             // object. The range keeps that probe from downloading the blob.
             response = self
                 .reachability
-                .send(self.client.get(current.clone()).header(RANGE, "bytes=0-0"))
+                .send(
+                    self.client_for(&current)
+                        .get(current.clone())
+                        .header(RANGE, "bytes=0-0"),
+                )
                 .await?;
             self.note_throttle(&response);
         }
@@ -1060,7 +1090,7 @@ impl OciRemoteCache {
         let timer = UploadTimer::new(self.upload_idle_timeout);
         let headers = [(CONTENT_TYPE, "application/octet-stream".to_string())];
         let call = RegistryCall {
-            client: &self.upload_client,
+            client: self.upload_client_for(&upload),
             method: reqwest::Method::PUT,
             url: &upload,
             headers: &headers,
@@ -1265,7 +1295,7 @@ impl OciRemoteCache {
             }
             query.append_pair("scope", &scope);
         }
-        let mut request = self.client.get(token_url.clone());
+        let mut request = self.client_for(&token_url).get(token_url.clone());
         if let Some(token) = &self.token {
             let basic = base64::engine::general_purpose::STANDARD.encode(format!("token:{token}"));
             request = request.header(AUTHORIZATION, format!("Basic {basic}"));
@@ -1562,7 +1592,7 @@ fn validate_blob_redirect(url: &Url) -> Result<()> {
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }

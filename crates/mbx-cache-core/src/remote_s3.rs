@@ -15,6 +15,7 @@
 
 use crate::imds::InstanceRoleCredentials;
 use crate::reachability::Reachability;
+use crate::remote_client::client_builder;
 use crate::sigv4::{PayloadHash, S3Credentials, SigningContext, sign};
 use crate::stall::StallBudget;
 use crate::upload_timer::{UploadTimer, diagnostic_chunk};
@@ -375,28 +376,22 @@ impl S3RemoteCache {
             bail!("an S3 remote cache needs a region");
         }
         validate_s3_compression_level(config.compression_level)?;
+        let base_url = base_url(&config)?;
+        // The endpoint as configured, since a bucket may be part of the host
+        // in `base_url`.
+        let destination = config.endpoint.as_ref().unwrap_or(&base_url);
         // Disable reqwest's transparent zstd decompression so GET responses
         // keep their `Content-Encoding` header and decompression is explicitly
         // bounded against `digest.size`.
-        let client = reqwest::Client::builder()
-            .connect_timeout(crate::reachability::connect_timeout(
-                config.connect_timeout,
-                config.read_timeout,
-            ))
+        let client = client_builder(destination, config.connect_timeout, config.read_timeout)
             .read_timeout(config.read_timeout)
-            .redirect(reqwest::redirect::Policy::none())
             .no_zstd()
             .build()?;
         // Blob uploads are bounded by `UploadTimer` instead of a read timeout.
-        let upload_client = reqwest::Client::builder()
-            .connect_timeout(crate::reachability::connect_timeout(
-                config.connect_timeout,
-                config.read_timeout,
-            ))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_zstd()
-            .build()?;
-        let base_url = base_url(&config)?;
+        let upload_client =
+            client_builder(destination, config.connect_timeout, config.read_timeout)
+                .no_zstd()
+                .build()?;
         Ok(Self {
             reachability: Reachability::new(client.clone(), base_url.clone()),
             client,
