@@ -936,6 +936,15 @@ fn compile_cached(
         .directory
         .take()
         .filter(|unit| state_is_usable(unit));
+    // Fetched state that was given up is not what this compilation starts from.
+    if let Some(fetched) = &mut fetched_state
+        && !learned
+            .directory
+            .as_deref()
+            .is_some_and(incremental::holds_finished_session)
+    {
+        fetched.restored = false;
+    }
     // The machine-wide permit is taken after every chance to hit the cache,
     // and before anything expensive starts. The timer starts afterwards: time
     // spent waiting for the machine is not time this compilation cost.
