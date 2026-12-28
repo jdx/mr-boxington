@@ -219,6 +219,56 @@ fn the_executable_bit_is_part_of_the_name_and_survives_the_copy() {
 
 #[cfg(unix)]
 #[test]
+fn the_shared_copy_is_no_more_accessible_than_the_output() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let set = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("out-dirs");
+    let real = directory.path().join("target/out");
+    write_tree(
+        &real,
+        &[
+            ("private.rs", b"const KEY: u8 = 1;"),
+            ("public.rs", b"const OPEN: u8 = 1;"),
+            ("keys/tool", b"#!/bin/sh"),
+        ],
+    );
+    set(&real, 0o755);
+    set(&real.join("private.rs"), 0o600);
+    set(&real.join("public.rs"), 0o644);
+    set(&real.join("keys"), 0o700);
+    set(&real.join("keys/tool"), 0o750);
+
+    let stable = stabilize(&real, &root).unwrap().unwrap();
+    let expect = |when: &str| {
+        for (path, expected) in [
+            ("", 0o555),
+            ("private.rs", 0o400),
+            ("public.rs", 0o444),
+            ("keys", 0o500),
+            ("keys/tool", 0o550),
+        ] {
+            assert_eq!(mode(&stable.join(path)), expected, "{path} {when}");
+        }
+    };
+    expect("as copied");
+
+    // What an earlier release left behind.
+    set(&stable.join("private.rs"), 0o444);
+    set(&stable.join("keys"), 0o555);
+    set(&stable.join("keys/tool"), 0o555);
+    assert_eq!(
+        stabilize(&real, &root).unwrap().as_deref(),
+        Some(stable.as_path())
+    );
+    expect("once reused");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_tree_with_a_symlink_is_left_alone() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("out-dirs");
@@ -623,8 +673,9 @@ fn retired_sources_are_hidden_and_swept_even_without_limits() {
     let root = directory.path().join("out-dirs");
     let retired = root.join(format!("{}.retired-123-leftover", "a".repeat(64)));
     write_tree(&retired, &[("sub/generated.rs", b"leftover")]);
-    make_directory_read_only(&retired.join("sub")).unwrap();
-    make_directory_read_only(&retired).unwrap();
+    let metadata = std::fs::metadata(&retired).unwrap();
+    make_directory_read_only(&retired.join("sub"), &metadata).unwrap();
+    make_directory_read_only(&retired, &metadata).unwrap();
     let measured = stats(&root).unwrap();
     assert_eq!(measured.remaining_directories, 0);
     assert_eq!(measured.remaining_bytes, 8);
