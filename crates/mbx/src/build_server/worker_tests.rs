@@ -125,6 +125,112 @@ fn the_compiler_can_write_its_outputs_and_cannot_change_a_stored_input() {
     assert_eq!(read(sandbox.locate(&output).unwrap()), b"built\n");
 }
 
+#[test]
+fn the_clients_environment_reaches_the_compiler_and_no_command_line() {
+    if !bubblewrap_works() {
+        eprintln!("skipped: bubblewrap cannot create a sandbox here");
+        return;
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let work = scratch.path().canonicalize().unwrap();
+    let sandbox = sandbox(&[], &work, &[]);
+    let toolchain = Toolchain {
+        server: PathBuf::from("/usr"),
+        client: PathBuf::from("/client/toolchain"),
+        hide_rust_src: false,
+    };
+    let environment = [
+        ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ("DATABASE".to_owned(), "a value\nof two lines".to_owned()),
+        ("EMPTY".to_owned(), String::new()),
+    ];
+    let mut command = sandbox.command(&toolchain, &environment).unwrap();
+    // The outer process's command line, which every local user can read, and
+    // the files the compiler was started with.
+    command.args([
+        "--",
+        "sh",
+        "-c",
+        "printf '%s|%s|' \"$DATABASE\" \"${EMPTY-unset}\"; \
+         for file in /proc/$$/fd/*; do readlink \"$file\"; done; echo done; read -r _",
+    ]);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = child.stdout.take().unwrap();
+    let mut seen = Vec::new();
+    let mut byte = [0];
+    // Up to the last thing the shell prints before it waits.
+    while !seen.ends_with(b"done\n") && output.read(&mut byte).unwrap() == 1 {
+        seen.push(byte[0]);
+    }
+    let command_line = std::fs::read(format!("/proc/{}/cmdline", child.id())).unwrap();
+    drop(child.stdin.take());
+    let mut rest = String::new();
+    output.read_to_string(&mut rest).unwrap();
+    assert!(child.wait().is_ok());
+
+    let seen = String::from_utf8(seen).unwrap() + &rest;
+    let (values, files) = seen.rsplit_once('|').unwrap();
+    assert_eq!(values, "a value\nof two lines|");
+    // The shell's own listing of the directory is closed by the time it
+    // looks, so anything named here was passed to it.
+    assert!(!files.contains("mbx-environment"), "{files}");
+    let command_line = String::from_utf8_lossy(&command_line);
+    assert!(command_line.starts_with("bwrap"), "{command_line}");
+    assert!(!command_line.contains("of two lines"), "{command_line}");
+}
+
+#[test]
+fn a_variable_cannot_add_an_option_to_the_sandbox() {
+    for (name, value) in [("NAME", "x\0--bind\0/\0/"), ("NAME\0x\0--bind\0/\0/", "x")] {
+        let error = pass_environment(
+            &mut Command::new("bwrap"),
+            &[(name.to_owned(), value.to_owned())],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("NUL byte"), "{error}");
+    }
+}
+
+#[test]
+fn a_link_named_through_another_link_is_refused() {
+    let request = |symlinks: &[(&str, &str)]| Execute {
+        working_dir: PathBuf::from("/client/package"),
+        roots: vec![PathBuf::from("/client/package")],
+        symlinks: symlinks
+            .iter()
+            .map(|(path, target)| (PathBuf::from(path), PathBuf::from(target)))
+            .collect(),
+        ..Execute::default()
+    };
+    // Wherever they lead, links beside each other stay in the sandbox.
+    validate(&request(&[
+        ("/client/package/shared", "../elsewhere"),
+        ("/client/package/shared-too", "/etc"),
+    ]))
+    .unwrap();
+    // In either order.
+    for links in [
+        [
+            ("/client/package/out", "/tmp"),
+            ("/client/package/out/deep/planted", "x"),
+        ],
+        [
+            ("/client/package/out/deep/planted", "x"),
+            ("/client/package/out", "/tmp"),
+        ],
+    ] {
+        let error = validate(&request(&links)).unwrap_err();
+        assert!(
+            error.to_string().contains("through another link"),
+            "{error}"
+        );
+    }
+}
+
 fn offer(rustc: &str) -> Offer {
     Offer {
         crate_name: "demo".into(),
