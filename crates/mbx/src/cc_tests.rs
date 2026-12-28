@@ -53,7 +53,7 @@ fn manifest_directories_skip_system_roots_and_include_header_parents() {
         PathBuf::from("/work/pkg/vendor/deep.h"),
         PathBuf::from("/usr/include/stdio.h"),
     ]);
-    let directories = manifest_directories(&invocation, &context, &[], &files);
+    let directories = manifest_directories(&invocation, &context, &files);
     assert!(directories.contains(Path::new("/work/pkg/include")));
     assert!(directories.contains(Path::new("/work/pkg/vendor")));
     assert!(directories.contains(Path::new("/work/pkg")));
@@ -106,10 +106,10 @@ fn search_path_variables_name_directories_to_manifest() {
         PathBuf::from("/work/pkg"),
         PathBuf::from("/work/shared/include"),
     ]);
-    assert_eq!(searchable_directories(&invocation, &context, &[]), expected);
+    assert_eq!(searchable_directories(&invocation, &context), expected);
     let files = BTreeSet::from([PathBuf::from("/work/pkg/src/a.c")]);
     assert_eq!(
-        manifest_directories(&invocation, &context, &[], &files),
+        manifest_directories(&invocation, &context, &files),
         expected
     );
 }

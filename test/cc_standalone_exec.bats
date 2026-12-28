@@ -343,8 +343,11 @@ EOF
   printf '#!/bin/sh\nexec "%s" "--config-user-dir=%s" "$@"\n' \
     "$(command -v clang)" "$config" >"$bin/clang"
   chmod +x "$bin/clang"
-  # One is relative to the directory the compiler runs in.
-  printf -- '-Ifirst\n-isystem %s\n' "$project/second" >"$config/clang.cfg"
+  # One is relative to the directory the compiler runs in, one is outside the
+  # project, and one does not exist.
+  mkdir "$BATS_TEST_TMPDIR/outside"
+  printf -- '-Ifirst\n-isystem %s\n-I%s\n-Imissing\n' \
+    "$project/second" "$BATS_TEST_TMPDIR/outside" >"$config/clang.cfg"
   if [[ "$("$bin/clang" -### -v 2>&1)" != *"Configuration file: $config/clang.cfg"* ]]; then
     skip "this clang does not read a configuration file from --config-user-dir"
   fi

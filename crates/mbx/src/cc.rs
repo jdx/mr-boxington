@@ -85,7 +85,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     let setup = crate::phase_timing::phase("key");
     let working_dir = std::env::current_dir()?;
     let mappings = path_mappings(&working_dir);
-    let (identity, configured) = compiler_identity(compiler, language, arguments)?;
+    let identity = compiler_identity(compiler, language, arguments)?;
     // Prefix maps enter the final parse so they are keyed like caller flags.
     // Named preprocessor output retains its original path spellings instead.
     let preprocessing = CcInvocation::parse_for(arguments, identity.family)?.is_preprocessing();
@@ -354,7 +354,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // Taken before the compiler runs: the manifest that lands in the key is
     // computed afterwards, and comparing the two is what stops a header that
     // appeared mid-compile from being recorded as one the compiler had seen.
-    let searchable = searchable_directories(&invocation, &context, &configured);
+    let searchable = searchable_directories(&invocation, &context);
     let before = crate::phase_timing::measure("include_scan", || manifest_snapshot(&searchable));
     // The machine-wide permit is taken after every chance to hit the cache,
     // and the timer starts afterwards: time spent waiting for the machine is
@@ -436,7 +436,6 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
                         &invocation_digest,
                         duration_ns,
                         &searchable,
-                        &configured,
                         before,
                         flight.as_ref(),
                         remote_claim.as_deref(),
@@ -490,7 +489,6 @@ fn publish(
     invocation_digest: &CacheDigest,
     duration_ns: u64,
     searchable: &BTreeSet<PathBuf>,
-    configured: &[PathBuf],
     before: Result<BTreeMap<PathBuf, CacheDigest>, CcBypassReason>,
     flight: Option<&crate::scheduler::Flight>,
     remote_claim: Option<&str>,
@@ -500,7 +498,7 @@ fn publish(
     let input_snapshots = input_snapshots
         .as_ref()
         .map_err(|error| eyre::eyre!(error.to_string()))?;
-    let discovered = discover(invocation, context, configured, depfile)?;
+    let discovered = discover(invocation, context, depfile)?;
     discovered.verify_not_modified_since_with_snapshots(compilation_started, input_snapshots)?;
     verify_search_path_unchanged(searchable, before)?;
     verify_msvc_include_names(context)?;
@@ -1180,7 +1178,6 @@ const PORTABLE_ENVIRONMENT: &[&str] = &["OUT_DIR"];
 fn discover(
     invocation: &CcInvocation,
     context: &CcActionContext,
-    configured: &[PathBuf],
     depfile: &Path,
 ) -> Result<CcDiscoveredInputs> {
     let dependencies = CcDepfile::read_for(depfile, context.compiler.family)?;
@@ -1195,7 +1192,7 @@ fn discover(
     let discovered = CcDiscoveredInputs::collect(
         &context.working_dir,
         files.clone(),
-        manifest_directories(invocation, context, configured, &files),
+        manifest_directories(invocation, context, &files),
         session::file_digest_cache(),
     )?;
     // After collecting, which refuses anything but a regular file: opening a
@@ -1208,20 +1205,18 @@ fn discover(
 /// compiler runs.
 ///
 /// The include search path and the source's own directory are named on the
-/// command line, by a search-path variable such as `CPATH`, or in a Clang
-/// configuration file (`configured`), so they can be snapshotted up front. A directory reached only through a header that
+/// command line or by a search-path variable such as `CPATH`, so they can be
+/// snapshotted up front. A directory reached only through a header that
 /// includes its neighbour is not known until the dependency list names it,
 /// and is covered by the digests of the files that were actually read.
 fn searchable_directories(
     invocation: &CcInvocation,
     context: &CcActionContext,
-    configured: &[PathBuf],
 ) -> BTreeSet<PathBuf> {
     let working_dir = &context.working_dir;
     invocation
         .include_dirs()
         .iter()
-        .chain(configured)
         .map(|directory| absolute(directory, working_dir))
         .chain(environment_search_directories(
             &context.environment,
@@ -1272,7 +1267,13 @@ fn msvc_include_names(
     environment: &BTreeMap<String, Option<String>>,
     working_dir: &Path,
 ) -> Result<Option<String>> {
-    let directories = msvc_search_directories(environment, working_dir)
+    include_names(msvc_search_directories(environment, working_dir))
+}
+
+/// Digest the names of the headers in `directories`, which are searched in this
+/// order. Nothing when every one belongs to the toolset or an SDK.
+fn include_names(directories: Vec<PathBuf>) -> Result<Option<String>> {
+    let directories = directories
         .into_iter()
         .filter(|directory| !is_system_include_path(directory))
         .collect::<Vec<_>>();
@@ -1281,8 +1282,9 @@ fn msvc_include_names(
     }
     let searched = directories.iter().cloned().collect();
     let names = crate::phase_timing::measure("include_scan", || manifest_snapshot(&searched))?;
-    // In search order and without the paths. The key has the variables as
-    // written, and a relative directory resolves differently in each checkout.
+    // In search order and without the paths. The key has the variables or the
+    // configuration as written, and a relative directory resolves differently
+    // in each checkout.
     // One listed within another has no digest of its own.
     let names = directories
         .iter()
@@ -1320,13 +1322,11 @@ fn verify_msvc_include_names(context: &CcActionContext) -> Result<()> {
 fn manifest_directories(
     invocation: &CcInvocation,
     context: &CcActionContext,
-    configured: &[PathBuf],
     files: &BTreeSet<PathBuf>,
 ) -> BTreeSet<PathBuf> {
     invocation
         .include_dirs()
         .iter()
-        .chain(configured)
         .map(|directory| absolute(directory, &context.working_dir))
         .chain(environment_search_directories(
             &context.environment,
@@ -1433,14 +1433,11 @@ fn session_path(name: &str) -> Option<PathBuf> {
 /// The probe output is memoized through the agent, because a build script may
 /// compile hundreds of translation units and each one would otherwise re-run
 /// the compiler just to ask its version.
-///
-/// Returned with it are the directories a Clang configuration file has the
-/// compiler search for headers.
 fn compiler_identity(
     compiler: &OsStr,
     language: CcLanguage,
     arguments: &[OsString],
-) -> Result<(CcCompilerIdentity, Vec<PathBuf>)> {
+) -> Result<CcCompilerIdentity> {
     let _phase = crate::phase_timing::phase("key");
     let executable = resolve_executable(compiler)?;
     let is_cl = executable
@@ -1467,7 +1464,6 @@ fn compiler_identity(
     } else {
         String::new()
     };
-    let mut include_dirs = Vec::new();
     if matches!(
         family,
         CcCompilerFamily::Clang | CcCompilerFamily::AppleClang
@@ -1481,22 +1477,26 @@ fn compiler_identity(
                 "\nmbx configuration digest: {}",
                 configuration.digest
             ));
-            include_dirs = configuration.include_dirs;
-            // Results stored before these directories were listed in the key
-            // must not answer for ones that are.
-            if !include_dirs.is_empty() {
-                probe.push_str("\nmbx configuration include directories: listed");
+            // Here rather than among the inputs, which would need a mapped
+            // root, and a configuration file can name directories under none.
+            let working_dir = std::env::current_dir()?;
+            let directories = configuration
+                .include_dirs
+                .iter()
+                .map(|directory| absolute(directory, &working_dir))
+                .collect();
+            if let Some(names) = include_names(directories)? {
+                probe.push_str(&format!("\nmbx configuration include names: {names}"));
             }
         }
     }
     let _ = language;
-    let identity = CcCompilerIdentity {
+    Ok(CcCompilerIdentity {
         family,
         version_text: probe,
         target,
         assembler,
-    };
-    Ok((identity, include_dirs))
+    })
 }
 
 /// Digest the configuration files Clang reads for this command line, or
@@ -1630,7 +1630,7 @@ fn verify_compiler_unchanged(
     arguments: &[OsString],
     before: &CcCompilerIdentity,
 ) -> Result<()> {
-    if compiler_identity(compiler, language, arguments)?.0 != *before {
+    if compiler_identity(compiler, language, arguments)? != *before {
         bail!("the compiler or its configuration changed during the compilation");
     }
     Ok(())
