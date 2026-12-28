@@ -266,6 +266,10 @@ impl Drop for RunReservation {
 struct RunRequests {
     binaries: Vec<String>,
     unanswered: std::collections::BTreeSet<PathBuf>,
+    /// Whether an older mbx's shim has asked. Those wait only for a grant to
+    /// exist, so once there is one nothing holds nextest back from starting
+    /// tests while a reservation is replaced.
+    older_shim: bool,
 }
 
 impl RunRequests {
@@ -281,6 +285,7 @@ impl RunRequests {
                 continue;
             }
             if let Ok(binary) = std::fs::read_to_string(&path) {
+                self.older_shim |= name == RUN_FIRST_REQUEST;
                 if !self.binaries.contains(&binary) {
                     self.binaries.push(binary);
                 }
@@ -394,8 +399,12 @@ fn hold_run_reservation(
                 let wanted = sized(&requests);
                 // Tests trust the grant for as long as it can be read, so it
                 // goes before the reservation does. One that cannot be
-                // removed keeps its reservation, small as it is.
-                if wanted.outgrows(&size) && std::fs::remove_file(dir.join(RUN_GRANTED)).is_ok() {
+                // removed keeps its reservation, small as it is. So does a
+                // run whose tests may already have started.
+                if wanted.outgrows(&size)
+                    && !requests.older_shim
+                    && std::fs::remove_file(dir.join(RUN_GRANTED)).is_ok()
+                {
                     break;
                 }
                 // The reservation is large enough, but a guess made before
@@ -1156,6 +1165,42 @@ mod tests {
             let most = std::thread::available_parallelism().map_or(1, |count| count.get());
             assert_eq!(wide, Some((most.min(2) as u64, None, None)));
             assert_eq!(held, most.min(2) as u64, "the smaller lease is gone");
+        });
+    }
+
+    #[test]
+    fn an_older_shim_cannot_make_a_granted_reservation_grow() {
+        let (dir, _alive) = held_run_directory();
+        let run = dir.path();
+        std::fs::write(run.join(RUN_EACH_BINARY), "").unwrap();
+        let pools = tempfile::tempdir().unwrap();
+        let pool = crate::scheduler::Pool::new(
+            pools.path().to_path_buf(),
+            2,
+            0,
+            crate::config::SchedulerPriority::Normal,
+        );
+        for (binary, cores) in [("narrow", 1), ("wide", 2)] {
+            pool.record_test_history(binary, "case", None, Some(cores))
+                .unwrap();
+        }
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| hold_run_reservation(&pool, run, 1, &stop));
+            await_run_reservation(run, "narrow");
+            // It finds the grant and goes on without waiting for an answer.
+            let request = run.join(RUN_FIRST_REQUEST);
+            std::fs::write(run.join("request.8"), "wide").unwrap();
+            std::fs::rename(run.join("request.8"), &request).unwrap();
+            let started = std::time::Instant::now();
+            while request.exists() && started.elapsed().as_secs() < 10 {
+                std::thread::sleep(RUN_POLL);
+            }
+            let answered = !request.exists();
+            let granted = reserved_capacity(run);
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(answered);
+            assert_eq!(granted, Some((1, None, None)));
         });
     }
 
