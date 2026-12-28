@@ -293,7 +293,8 @@ releases its permits. For the weighting and recovery details, see
 A compilation or reservation whose predicted memory is not available right now
 waits up to two minutes for running compilations and reservations to return
 some. A reservation that would still be short after all of them finished skips
-that wait and joins the queue at once.
+that wait: it starts as soon as the CPU and memory budgets have room for it,
+and joins the queue until then.
 
 Live pressure control is on by default (`scheduler.pressure = true`). It
 pauses further admissions, including compilations with no memory history, while

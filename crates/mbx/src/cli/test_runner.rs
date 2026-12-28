@@ -266,10 +266,6 @@ impl Drop for RunReservation {
 struct RunRequests {
     binaries: Vec<String>,
     unanswered: std::collections::BTreeSet<PathBuf>,
-    /// Whether an older mbx's shim has asked. Those wait only for a grant to
-    /// exist, so once there is one nothing holds nextest back from starting
-    /// tests while a reservation is replaced.
-    older_shim: bool,
 }
 
 impl RunRequests {
@@ -285,13 +281,21 @@ impl RunRequests {
                 continue;
             }
             if let Ok(binary) = std::fs::read_to_string(&path) {
-                self.older_shim |= name == RUN_FIRST_REQUEST;
                 if !self.binaries.contains(&binary) {
                     self.binaries.push(binary);
                 }
                 self.unanswered.insert(path);
             }
         }
+    }
+
+    /// Whether a shim is waiting for its answer, which keeps nextest listing
+    /// and so from starting any test. An older mbx's shim waits only until
+    /// there is a grant, so its request says nothing.
+    fn hold_listing(&self) -> bool {
+        self.unanswered
+            .iter()
+            .any(|path| path.file_name() != Some(OsStr::new(RUN_FIRST_REQUEST)))
     }
 
     /// Let every shim read so far go on to list its tests.
@@ -350,7 +354,9 @@ fn hold_run_reservation(
         if let Err(error) = &permit {
             log::debug!("nextest tests will ask for permits one at a time: {error:#}");
         }
-        let mut per_test = size.memory.map(|memory| memory.per_test);
+        // From every request so far: one read since the reservation was sized
+        // can have the run's first measurement.
+        let mut per_test = sized(&requests).memory.map(|memory| memory.per_test);
         let publish = |per_test: Option<u64>| {
             let staged = dir.join(format!("{outcome}.tmp"));
             let answer = format!(
@@ -402,7 +408,7 @@ fn hold_run_reservation(
                 // removed keeps its reservation, small as it is. So does a
                 // run whose tests may already have started.
                 if wanted.outgrows(&size)
-                    && !requests.older_shim
+                    && requests.hold_listing()
                     && std::fs::remove_file(dir.join(RUN_GRANTED)).is_ok()
                 {
                     break;
@@ -1169,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    fn an_older_shim_cannot_make_a_granted_reservation_grow() {
+    fn a_granted_reservation_grows_only_while_a_listing_waits() {
         let (dir, _alive) = held_run_directory();
         let run = dir.path();
         std::fs::write(run.join(RUN_EACH_BINARY), "").unwrap();
@@ -1198,9 +1204,14 @@ mod tests {
             }
             let answered = !request.exists();
             let granted = reserved_capacity(run);
+            // A shim that waits holds nextest back, so now it can grow.
+            await_run_reservation(run, "wide");
+            let grown = reserved_capacity(run);
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             assert!(answered);
             assert_eq!(granted, Some((1, None, None)));
+            let most = std::thread::available_parallelism().map_or(1, |count| count.get());
+            assert_eq!(grown, Some((most.min(2) as u64, None, None)));
         });
     }
 
