@@ -935,6 +935,9 @@ pub(crate) fn run() -> Result<ExitCode> {
             .map(String::len)
             .sum::<usize>()
             > package_files::NAMES_LIMIT
+            // JSON escapes can make names several times longer.
+            || prediction_payload(&prediction)?.len()
+                > mbx_cache_core::MAX_ACTION_PREDICTION_PAYLOAD
         {
             record_bypass("build-script-many-package-files");
             return Ok(());
@@ -1493,7 +1496,8 @@ fn build_action(
     let mut package_files = BTreeMap::new();
     for name in &prediction.package_files {
         let package = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
-        let Some(state) = PackageFileState::read(&package, name, &mappings)? else {
+        // Nor can a file that cannot be read be keyed.
+        let Ok(Some(state)) = PackageFileState::read(&package, name, &mappings) else {
             return Ok(None);
         };
         package_files.insert(name.as_str(), state);

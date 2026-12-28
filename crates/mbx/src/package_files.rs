@@ -151,7 +151,8 @@ impl Listing {
                 if !skipped {
                     pending.push(path);
                 }
-            } else if metadata.is_file() || metadata.is_symlink() {
+            } else {
+                // Special files too: one the script made cannot be keyed.
                 let relative = path.strip_prefix(package).unwrap_or(&path);
                 self.0.insert(relative.to_path_buf(), Stamp::of(&metadata));
             }
@@ -162,20 +163,23 @@ impl Listing {
     /// What a run that started at `before` and ended at `self` changed: files it
     /// created, wrote again or removed, and empty directories it created or
     /// removed. Paths are relative to the package and use `/`. Fails when the
-    /// run left a directory that cannot be listed.
+    /// run may have changed a directory that cannot be listed.
     pub(crate) fn written_since(&self, before: &Self) -> Result<BTreeSet<String>> {
-        // One the script cannot reach into, such as another user's, is no reason
-        // to stop caching it.
-        if let Some((path, _)) = self.0.iter().find(|(path, stamp)| match stamp {
-            Stamp::Unreadable { reachable, .. } => {
-                *reachable || before.0.get(*path) != Some(*stamp)
+        // What happened in a directory that could not be listed, before the run
+        // or after it, is unknown. One the script cannot reach into, such as
+        // another user's, is no reason to stop caching it.
+        for (listing, other) in [(self, before), (before, self)] {
+            if let Some((path, _)) = listing.0.iter().find(|(path, stamp)| match stamp {
+                Stamp::Unreadable { reachable, .. } => {
+                    *reachable || other.0.get(*path) != Some(*stamp)
+                }
+                _ => false,
+            }) {
+                bail!(
+                    "a directory in the package cannot be listed: {}",
+                    path.display()
+                );
             }
-            _ => false,
-        }) {
-            bail!(
-                "a directory in the package cannot be listed: {}",
-                path.display()
-            );
         }
         // A directory with entries is named by them.
         let named = |stamp: &Stamp| !matches!(stamp, Stamp::Directory { empty: false });
@@ -236,7 +240,10 @@ pub(crate) fn with_known(
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum State {
     Missing,
-    Directory,
+    /// The script left it empty, so leftovers in it are a difference.
+    Directory {
+        empty: bool,
+    },
     File {
         digest: CacheDigest,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -251,7 +258,7 @@ impl State {
     /// Read `name`, a path relative to `package`. `None` when it cannot be
     /// keyed: it leaves the package, by a symlink here in place of a directory
     /// say, it is something other than a file, such as a FIFO, or it is a
-    /// symlink whose target is not UTF-8.
+    /// symlink whose target is not UTF-8 or holds a placeholder.
     pub(crate) fn read(
         package: &Path,
         name: &str,
@@ -283,13 +290,19 @@ impl State {
             Err(error) => return Err(error.into()),
         };
         Ok(Some(if metadata.is_dir() {
-            Self::Directory
+            Self::Directory {
+                empty: std::fs::read_dir(path)?.next().is_none(),
+            }
         } else if metadata.is_symlink() {
             let target = std::fs::read_link(path)?;
             // Two targets could read the same once made valid UTF-8.
             let Some(target) = target.to_str() else {
                 return Ok(None);
             };
+            // It would read the same as a path under the root it names.
+            if target.contains("${") {
+                return Ok(None);
+            }
             let target = normalize_output_text_with_aliases(target.as_bytes(), mappings);
             Self::Symlink {
                 target: String::from_utf8_lossy(&target).into_owned(),
@@ -408,6 +421,8 @@ mod tests {
         if std::os::unix::fs::symlink(target, package.path().join("link")).is_ok() {
             names.push("link");
         }
+        std::os::unix::fs::symlink("${workspace}/a", package.path().join("placeholder")).unwrap();
+        names.push("placeholder");
         for name in names {
             assert_eq!(
                 State::read(package.path(), name, &[]).unwrap(),
@@ -463,6 +478,15 @@ mod tests {
                     .written_since(&before)
                     .is_err()
             );
+            // Unlisted before the run, and listed after it.
+            set_mode(0o700);
+            std::fs::remove_file(dist.join("a")).unwrap();
+            assert!(
+                Listing::read(package.path(), &[])
+                    .written_since(&before)
+                    .is_err()
+            );
+            write(package.path(), "dist/a", "one");
             set_mode(0o000);
             let before = Listing::read(package.path(), &[]);
             let after = Listing::read(package.path(), &[]);
@@ -513,6 +537,30 @@ mod tests {
             names(&many),
             BTreeSet::from(["present", "removed"].map(String::from))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_special_file_the_script_made_is_named() {
+        let package = tempfile::tempdir().unwrap();
+        let before = Listing::read(package.path(), &[]);
+        let _socket =
+            std::os::unix::net::UnixListener::bind(package.path().join("socket")).unwrap();
+        let written = Listing::read(package.path(), &[])
+            .written_since(&before)
+            .unwrap();
+        assert_eq!(written, BTreeSet::from(["socket".to_string()]));
+        assert_eq!(State::read(package.path(), "socket", &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_directory_the_script_left_empty_differs_from_one_with_leftovers() {
+        let package = tempfile::tempdir().unwrap();
+        std::fs::create_dir(package.path().join("dist")).unwrap();
+        let read = || State::read(package.path(), "dist", &[]).unwrap();
+        let empty = read();
+        write(package.path(), "dist/leftover", "");
+        assert_ne!(read(), empty);
     }
 
     #[test]

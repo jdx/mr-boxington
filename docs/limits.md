@@ -60,8 +60,13 @@ checkout, so those runs are still shared. mbx does not look in:
 - version-control metadata;
 - another package nested in this one, or anything outside the package.
 
-One case is missed: a script that finds its file up to date and leaves it alone
-is recognized only if mbx saw that same compiled script write the file before.
+Two cases are missed:
+
+- A script that finds its file up to date and leaves it alone is recognized only
+  if mbx saw that same compiled script write the file before.
+- A script that clears a directory and fills it again can leave old files in
+  another checkout, if mbx never saw it remove a file of that name.
+
 A script whose list of written file names exceeds 128 KiB, such as one that
 installs `node_modules`, is not cached (`build-script-many-package-files`).
 
