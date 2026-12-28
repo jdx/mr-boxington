@@ -746,16 +746,16 @@ fn compiler_files(
 /// name may have a specification.
 ///
 /// Rustdoc has no stable `--print sysroot`. A link to one is followed into its
-/// toolchain. A proxy that picks a toolchain when it runs, such as rustup's
+/// toolchain, where a script is not believed: it can run a rustdoc from
+/// anywhere. A proxy that picks a toolchain when it runs, such as rustup's
 /// `~/.cargo/bin/rustdoc`, is the same program as the rustc beside it, which
 /// can be asked. Any other rustc there may belong to another toolchain, even
 /// at the same release. Without an answer the name could be a custom target
 /// whose specification is not keyed, so this is an error.
 fn sysroot_program(rustdoc: &Path, identity: &str) -> Result<PathBuf> {
-    for path in [std::fs::canonicalize(rustdoc)?, rustdoc.to_path_buf()] {
-        if crate::rustc::toolchain_root(&path).is_some() {
-            return Ok(path);
-        }
+    let resolved = std::fs::canonicalize(rustdoc)?;
+    if crate::rustc::toolchain_root(&resolved).is_some() && !is_script(&resolved)? {
+        return Ok(resolved);
     }
     // By content, since a proxy can be a link or a copy.
     let same_program = |other: &Path| -> Result<bool> {
@@ -786,6 +786,15 @@ fn sysroot_program(rustdoc: &Path, identity: &str) -> Result<PathBuf> {
         return Ok(rustc);
     }
     bail!("cannot find rustdoc's sysroot to look for a target specification in")
+}
+
+fn is_script(program: &Path) -> Result<bool> {
+    let batch = program.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+    });
+    let mut start = Vec::new();
+    File::open(program)?.take(2).read_to_end(&mut start)?;
+    Ok(batch || start == b"#!")
 }
 
 /// The digest of the value rustdoc sees for each named variable.
@@ -1626,6 +1635,9 @@ mod tests {
         let linked = files("1.102.0", "mine").unwrap();
         assert!(!linked.is_empty());
         assert_ne!(linked, after);
+        // A script there may run a rustdoc from somewhere else.
+        std::fs::write(other.join("bin/rustdoc"), "#!/bin/sh\n").unwrap();
+        assert!(files("1.102.0", "mine").is_err(), "a wrapper script");
     }
 
     #[test]
