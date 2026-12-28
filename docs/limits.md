@@ -800,9 +800,9 @@ modeled, and the compilation bypasses. For MSVC it also covers the directories
 in `INCLUDE` and `EXTERNAL_INCLUDE` outside the toolset and the Windows SDK.
 
 GCC and Clang look for an include directory that starts with `=`, such as
-`-I=/include`, beneath the sysroot. mbx does not work out which sysroot that is,
-so it compiles such a file every time. Give the directory's full path to have
-the result cached.
+`-I=/include`, beneath the sysroot. Clang does the same for `CPATH`. mbx does
+not work out which sysroot that is, so it compiles such a file every time. Give
+the directory's full path to have the result cached.
 
 The manifest lists the names that could answer an `#include`: headers, sources
 (`#include "generated.c"` is unusual but legal), names without an extension,
