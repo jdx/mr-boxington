@@ -344,7 +344,10 @@ fn hold_run_reservation(
         let total = size.memory.map(|memory| memory.total);
         let permit = reserve_run(pool, size.cpus, total);
         requests.collect(dir);
-        if permit.is_ok() && !stop.load(SeqCst) && sized(&requests).outgrows(&size) {
+        // Once, so that the allowance published is one this lease was checked
+        // against: another run can record a larger peak at any time.
+        let wanted = sized(&requests);
+        if permit.is_ok() && !stop.load(SeqCst) && wanted.outgrows(&size) {
             continue;
         }
         let outcome = match &permit {
@@ -356,7 +359,7 @@ fn hold_run_reservation(
         }
         // From every request so far: one read since the reservation was sized
         // can have the run's first measurement.
-        let mut per_test = sized(&requests).memory.map(|memory| memory.per_test);
+        let mut per_test = wanted.memory.map(|memory| memory.per_test);
         let publish = |per_test: Option<u64>| {
             let staged = dir.join(format!("{outcome}.tmp"));
             let answer = format!(
@@ -416,7 +419,7 @@ fn hold_run_reservation(
                 // The reservation is large enough, but a guess made before
                 // any binary had history can now be a measurement.
                 let measured = wanted.memory.map(|memory| memory.per_test);
-                if measured != per_test && publish(measured) {
+                if measured != per_test && !wanted.outgrows(&size) && publish(measured) {
                     per_test = measured;
                 }
                 requests.answer();
