@@ -5302,7 +5302,7 @@ pub(crate) fn loaded_files(
     // A store path names one immutable directory, so its text is enough.
     if let Some(sysroot) = sysroot
         .map(|sysroot| working_dir.join(sysroot))
-        .filter(|sysroot| !sysroot.starts_with(crate::linker::NIX_STORE))
+        .filter(|sysroot| !named_in_store(sysroot, Path::new(crate::linker::NIX_STORE)))
     {
         files.insert(
             "mbx=sysroot-libraries".into(),
@@ -5310,6 +5310,20 @@ pub(crate) fn loaded_files(
         );
     }
     Ok(files)
+}
+
+/// Whether the text of `path` names one directory in the immutable `store`.
+///
+/// Not if it goes through anything outside, by `..` or a link: a link there
+/// can be pointed at another store path without changing the text.
+fn named_in_store(path: &Path, store: &Path) -> bool {
+    path.starts_with(store)
+        && !path
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+        && std::fs::canonicalize(store)
+            .and_then(|store| Ok(std::fs::canonicalize(path)?.starts_with(store)))
+            .unwrap_or(false)
 }
 
 /// Refuse a compilation during which those files or the compiler changed. The

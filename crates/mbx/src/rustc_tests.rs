@@ -3886,6 +3886,27 @@ fn changing_a_library_in_an_explicit_sysroot_changes_its_digest() {
     assert_ne!(custom, digest(Some("mine")));
 }
 
+#[cfg(unix)]
+#[test]
+fn only_a_path_that_stays_in_the_store_is_known_by_its_text() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let rust = store.join("hash-rust");
+    let mutable = directory.path().join("mutable");
+    std::fs::create_dir_all(&rust).unwrap();
+    std::fs::create_dir_all(&mutable).unwrap();
+    assert!(named_in_store(&rust, &store));
+    assert!(!named_in_store(&mutable, &store));
+    assert!(!named_in_store(&store.join("../mutable"), &store));
+
+    std::os::unix::fs::symlink(&mutable, store.join("leaves")).unwrap();
+    assert!(!named_in_store(&store.join("leaves"), &store));
+    let result = directory.path().join("result");
+    std::os::unix::fs::symlink(&rust, &result).unwrap();
+    assert!(!named_in_store(&result, &store));
+    assert!(!named_in_store(&store.join("../result"), &store));
+}
+
 #[test]
 fn variables_that_add_linker_options_are_found() {
     let set = |wanted: &'static str, value: &'static str| {
