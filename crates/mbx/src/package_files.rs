@@ -28,9 +28,9 @@ pub(crate) const NAMES_LIMIT: usize = 128 * 1024;
 enum Stamp {
     /// A directory's own times change with its entries, which are listed too.
     Directory { empty: bool },
-    /// A directory whose entries could not be listed. Its modification time
-    /// still moves when an entry is created in it.
-    Unreadable { modified: Option<SystemTime> },
+    /// A directory whose entries could not be listed. When it is `reachable`,
+    /// a script that knows a file's name can still write that file.
+    Unreadable { reachable: bool },
     Other {
         len: u64,
         modified: Option<SystemTime>,
@@ -96,12 +96,12 @@ impl Listing {
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(_) => {
                     if let Ok(relative) = directory.strip_prefix(package) {
-                        let modified = std::fs::symlink_metadata(&directory)
-                            .and_then(|metadata| metadata.modified())
-                            .ok();
+                        // Looking anything up in a directory needs permission to
+                        // search it, and so does writing a file there.
+                        let reachable = std::fs::symlink_metadata(directory.join(".")).is_ok();
                         listing
                             .0
-                            .insert(relative.to_path_buf(), Stamp::Unreadable { modified });
+                            .insert(relative.to_path_buf(), Stamp::Unreadable { reachable });
                     }
                     continue;
                 }
@@ -148,10 +148,11 @@ impl Listing {
     /// removed. Paths are relative to the package and use `/`. Fails when the
     /// run left a directory that cannot be listed.
     pub(crate) fn written_since(&self, before: &Self) -> Result<BTreeSet<String>> {
-        // One that was already unreadable and did not change, such as another
-        // user's, is no reason to stop caching the script.
-        if let Some((path, _)) = self.0.iter().find(|(path, stamp)| {
-            matches!(stamp, Stamp::Unreadable { .. }) && before.0.get(*path) != Some(*stamp)
+        // One the script cannot reach into, such as another user's, is no reason
+        // to stop caching it.
+        if let Some((path, _)) = self.0.iter().find(|(path, stamp)| match stamp {
+            Stamp::Unreadable { reachable } => *reachable || before.0.get(*path) != Some(*stamp),
+            _ => false,
         }) {
             bail!(
                 "a directory in the package cannot be listed: {}",
@@ -384,21 +385,34 @@ mod tests {
         assert_eq!(written, BTreeSet::from(["a".to_string()]));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn a_directory_that_cannot_be_listed_must_not_have_changed() {
-        let listing = |modified| {
-            Listing(BTreeMap::from([(
-                "dist".into(),
-                Stamp::Unreadable {
-                    modified: Some(modified),
-                },
-            )]))
+    fn a_directory_that_cannot_be_listed_must_be_out_of_reach() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let package = tempfile::tempdir().unwrap();
+        write(package.path(), "dist/a", "one");
+        let dist = package.path().join("dist");
+        let set_mode = |mode| {
+            std::fs::set_permissions(&dist, std::fs::Permissions::from_mode(mode)).unwrap();
         };
-        let before = listing(SystemTime::UNIX_EPOCH);
-        let after = listing(SystemTime::now());
-        assert!(after.written_since(&Listing::default()).is_err());
-        assert!(after.written_since(&before).is_err());
-        assert!(after.written_since(&after).unwrap().is_empty());
+        set_mode(0o300);
+        // Root can list any directory.
+        if std::fs::read_dir(&dist).is_err() {
+            let before = Listing::read(package.path(), &[]);
+            // A rewrite in place does not move the directory's own times.
+            std::fs::write(dist.join("a"), "two").unwrap();
+            assert!(
+                Listing::read(package.path(), &[])
+                    .written_since(&before)
+                    .is_err()
+            );
+            set_mode(0o000);
+            let before = Listing::read(package.path(), &[]);
+            let after = Listing::read(package.path(), &[]);
+            assert!(after.written_since(&before).unwrap().is_empty());
+            assert!(after.written_since(&Listing::default()).is_err());
+        }
+        set_mode(0o700);
     }
 
     #[test]
