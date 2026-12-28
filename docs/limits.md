@@ -820,11 +820,19 @@ and those listed in `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, and
 are spelled. A directory one of those variables reaches through `..` is not
 modeled, and the compilation bypasses. For MSVC it also covers the directories
 in `INCLUDE` and `EXTERNAL_INCLUDE` outside the toolset and the Windows SDK.
+For Clang it also covers the directories a configuration file names with `-I`,
+`-isystem`, `-iquote`, `-idirafter`, `-cxx-isystem`, `-isystem-after`,
+`--include-directory`, or `--include-directory-after`. It does not cover those
+named there with another option, such as `-F` or `-iwithsysroot`. If a covered
+one starts with `=`, which stands for the sysroot, or cannot be listed, the
+compilation is not cached.
 
 The manifest lists the names that could answer an `#include`: headers, sources
 (`#include "generated.c"` is unusual but legal), names without an extension,
 and precompiled headers, which GCC prefers over the header they were built from
-without anything on the command line saying so.
+without anything on the command line saying so. It does not list a header with
+another extension, or one inside a symlinked subdirectory, so a new one that
+shadows another is not noticed.
 
 Objects, dependency files, and archives are left out, because they cannot
 answer an `#include`. A build writes those into the directory a generated
