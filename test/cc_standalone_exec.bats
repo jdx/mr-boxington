@@ -1190,3 +1190,74 @@ write_value_project() {
   compile_value 0 9 -Ifirst -Ilate
   compile_value 1 9 -Ifirst -Ilate
 }
+
+@test "a compile whose include directories cannot be scanned claims no fleet promise" {
+  command -v python3 >/dev/null || skip "needs python3 for a cache server"
+  write_value_project "$BATS_TEST_TMPDIR/promise" value.h
+  mkdir include
+  echo '#define VALUE 7' >include/value.h
+  # Offers promises, holds nothing, and logs each promise asked for.
+  cat >server.py <<'PY'
+import http.server, json, os
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def answer(self, status, body=b"", kind="application/json"):
+        self.send_response(status)
+        self.send_header("content-type", kind)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def handle_any(self):
+        self.rfile.read(int(self.headers.get("content-length") or 0))
+        if self.path.endswith("/v1/capabilities"):
+            body = {"protocol": {"major": 1}, "features": {"action_promises": True}}
+            self.answer(200, json.dumps(body).encode())
+        elif self.command == "POST" and "/v1/action-promises/" in self.path:
+            with open("claims", "a") as log:
+                log.write(self.path + "\n")
+            self.answer(
+                200,
+                b'{"state":"claimed","claim":"lease"}',
+                "application/vnd.mbx.cache-action-promise.v1+json",
+            )
+        else:
+            self.answer(404)
+
+    do_GET = do_HEAD = do_POST = do_PUT = handle_any
+
+    def log_message(self, *arguments):
+        pass
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open("port.new", "w") as port:
+    port.write(str(server.server_address[1]))
+os.rename("port.new", "port")
+server.serve_forever()
+PY
+  python3 server.py 3>&- &
+  local server=$!
+  local attempt
+  for attempt in {1..100}; do
+    [ -f port ] && break
+    sleep 0.1
+  done
+  export MBX_REMOTE_URL="http://127.0.0.1:$(<port)" MBX_REMOTE_MODE=read-write
+  export MBX_REMOTE_NAMESPACE=test MBX_REMOTE_TRUST_WRITES=true
+
+  # A link that leads to itself cannot be followed.
+  ln -s ring include/ring
+  run compile_value 0 7 -Iinclude
+  local refused="$status" refused_claims=0
+  [ ! -f claims ] || refused_claims="$(wc -l <claims)"
+  rm include/ring
+  run compile_value 0 7 -Iinclude
+  local scanned="$status"
+  kill "$server"
+
+  assert_equal "$refused" 0
+  assert_equal "$refused_claims" 0
+  assert_equal "$scanned" 0
+  assert_file_exist claims
+}

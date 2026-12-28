@@ -412,13 +412,17 @@ fn main() {
             Build 0 0 9
             Build 1 0 9
 
-            # Over the limit nothing is stored, but the compile is not run
-            # around the session.
+            # Over the limit nothing is stored, but the compile still takes a
+            # permit from the scheduler.
+            $decisions = Join-Path $env:MBX_CACHE_DIR 'scheduler\decisions.jsonl'
+            $admitted = { @(Select-String -Path $decisions -Pattern '"event":"admitted"').Count }
+            $before = & $admitted
             foreach ($number in 1..16384) {
                 [IO.File]::Create("$PWD\elsewhere\$number.h").Dispose()
             }
             Build 0 1 9
             Build 0 1 9
+            & $admitted | Should -Be ($before + 2)
         } finally {
             $env:INCLUDE = $include
             Remove-Item Env:MBX_STATS_REPORT

@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const ADAPTER: &str = "cc";
 // Keep the extended prediction payload out of older shims' manifests and
@@ -74,6 +74,11 @@ const fn has_prefix(name: &str, prefix: &str) -> bool {
         None => false,
     }
 }
+
+/// How long the answer about a fleet promise may take before the include
+/// directories are scanned again. Longer than most round trips, so that only an
+/// answer that was waited for costs a second scan.
+const RESCAN_AFTER: Duration = Duration::from_millis(100);
 
 /// Compile one C or C++ translation unit, consulting the cache around it.
 ///
@@ -300,10 +305,21 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     if let Some(flight) = &mut flight {
         flight.finish_restore(false);
     }
+    // Taken before the compiler runs: the manifest that lands in the key is
+    // computed afterwards, and comparing the two is what stops a header that
+    // appeared mid-compile from being recorded as one the compiler had seen.
+    let searchable = searchable_directories(&invocation, &context);
+    let scan = || crate::phase_timing::measure("include_scan", || manifest_snapshot(&searchable));
+    let mut before = match unknown_search {
+        Some(reason) => Err(reason),
+        None => scan(),
+    };
     let mut remote_claim = None;
     // A released flight compiles now rather than wait on a fleet promise; see
-    // the rustc wrapper.
-    if flight.as_ref().is_some_and(|flight| !flight.released()) {
+    // the rustc wrapper. Nor does a compilation without a snapshot ask for one:
+    // it will not be published, and other machines would wait for it.
+    if before.is_ok() && flight.as_ref().is_some_and(|flight| !flight.released()) {
+        let asked = Instant::now();
         match session::request_agent(&[AgentRequest::JoinActionPromise {
             adapter: PREDICTION_ADAPTER.into(),
             invocation: invocation_digest.clone(),
@@ -364,6 +380,11 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
                 "remote flight coordination failed: {error:#}"
             )),
         }
+        // Another machine may have been waited for, and a header generated in
+        // the meantime is one the compiler does see.
+        if asked.elapsed() >= RESCAN_AFTER {
+            before = scan();
+        }
     }
     // Recorded here rather than where the prediction came up empty, because
     // a flight can still turn such a compilation into a real lookup.
@@ -373,14 +394,6 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
 
     let depfile_staging = staging_directory()?;
     let depfile = depfile_staging.path().join("compile.d");
-    // Taken before the compiler runs: the manifest that lands in the key is
-    // computed afterwards, and comparing the two is what stops a header that
-    // appeared mid-compile from being recorded as one the compiler had seen.
-    let searchable = searchable_directories(&invocation, &context);
-    let before = match unknown_search {
-        Some(reason) => Err(reason),
-        None => crate::phase_timing::measure("include_scan", || manifest_snapshot(&searchable)),
-    };
     // The machine-wide permit is taken after every chance to hit the cache,
     // and the timer starts afterwards: time spent waiting for the machine is
     // not time this compilation cost.
