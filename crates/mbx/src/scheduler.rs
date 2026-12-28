@@ -778,6 +778,9 @@ struct AdmissionState {
     /// refused with `kept_free` set so that it can be offered elsewhere first.
     keep_room: bool,
     kept_free: bool,
+    /// Whether this is a reservation, which does not wait at the
+    /// available-memory gate for memory no compilation can return.
+    reservation: bool,
     /// See [`Demand::unmeasured_program`].
     unmeasured_program: Option<String>,
     /// The history as of an attempt to admit that program.
@@ -796,6 +799,7 @@ impl AdmissionState {
             outlook: None,
             keep_room: false,
             kept_free: false,
+            reservation: false,
             unmeasured_program: None,
             current_history: None,
         }
@@ -1513,6 +1517,20 @@ fn holds_short_memory(
             .any(|scope| contains(pool, scope, cgroups, lease.written)),
         _ => true,
     })
+}
+
+/// Whether `needed` bytes would still be missing after every live compilation
+/// returned its memory, so that waiting for them cannot provide it.
+fn beyond_reach(live: &[Lease], available: u64, needed: u64) -> bool {
+    let held = live
+        .iter()
+        .map(|lease| match lease.resources().memory_bytes {
+            // Reserved by cores alone, so what it uses is unknown.
+            0 => lease.weight.saturating_mul(lease.bytes_per_permit),
+            bytes => bytes,
+        })
+        .fold(0, u64::saturating_add);
+    available.saturating_add(held) < needed
 }
 
 /// Whether a process that recorded `cgroups` at a time is charged to a scope.
@@ -2617,6 +2635,9 @@ pub(crate) struct Pool {
     bytes_per_permit: u64,
     events: bool,
     priority: SchedulerPriority,
+    /// The most to guess an unmeasured nextest test uses, inside a run's
+    /// reservation; see `guessing_tests_at`.
+    test_guess: Option<u64>,
     /// Probe for currently available memory, injectable for tests.
     available_memory: fn() -> Option<crate::util::Available>,
     pressure: bool,
@@ -2634,6 +2655,23 @@ pub(crate) struct Pool {
     clock: fn() -> u64,
     /// Source of the counter in lease names, injectable for tests.
     lease_nonce: fn() -> u64,
+}
+
+/// What one nextest run reserves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RunSize {
+    pub(crate) cpus: u64,
+    /// `None` when memory is not scheduled.
+    pub(crate) memory: Option<RunMemory>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RunMemory {
+    pub(crate) total: u64,
+    /// What `total` allows each test, before any cap.
+    pub(crate) per_test: u64,
+    /// Whether any binary in the run has a recorded peak.
+    pub(crate) measured: bool,
 }
 
 /// The pool this process schedules against, or `None` when scheduling is off.
@@ -3148,6 +3186,7 @@ impl Pool {
             bytes_per_permit,
             events: true,
             priority,
+            test_guess: None,
             available_memory: crate::util::memory_available,
             pressure: true,
             pressure_probe: crate::pressure::probe,
@@ -3514,18 +3553,30 @@ impl Pool {
         Ok(weight)
     }
 
-    /// The cores, and memory when it is scheduled, to reserve for a nextest
-    /// run that starts `threads` tests at once from `binary`. Each test is
-    /// sized by the busiest recorded test of the binary, or one core and two
-    /// memory shares when nothing is recorded, as an unmeasured test is
-    /// charged. Cap both axes at this process's local budget, so a container
-    /// cannot reserve host resources that its tests cannot use.
-    pub(crate) fn nextest_run_reservation(&self, binary: &str, threads: u64) -> (u64, Option<u64>) {
-        let path = test_history_path(&self.dir.join(TEST_HISTORY_DIR), binary);
-        let history = lookup_test_history(&path, binary, "");
-        let recorded = (history.header.count > 0).then_some(history.header.maximum);
+    /// What to reserve for a nextest run that starts `threads` tests at once
+    /// from `binaries`, in the order nextest listed them.
+    ///
+    /// Memory allows every thread the largest peak recorded in any of the
+    /// binaries. It is not rounded up to memory shares, which would charge a
+    /// suite of small tests for most of the machine. A binary without history
+    /// counts only when none has any: one with no tests in it is never
+    /// measured. Cores come from the first binary. Cap both axes at this
+    /// process's local budget, so a container cannot reserve host resources
+    /// that its tests cannot use.
+    pub(crate) fn nextest_run_reservation(&self, binaries: &[String], threads: u64) -> RunSize {
+        let recorded: Vec<_> = binaries
+            .iter()
+            .map(|binary| {
+                let path = test_history_path(&self.dir.join(TEST_HISTORY_DIR), binary);
+                let header = lookup_test_history(&path, binary, "").header;
+                (header.count > 0).then_some(header.maximum)
+            })
+            .collect();
         let threads = threads.max(1);
         let cores = recorded
+            .first()
+            .copied()
+            .flatten()
             .and_then(|measurement| measurement.cores)
             .unwrap_or(1)
             .max(1);
@@ -3534,22 +3585,35 @@ impl Pool {
             .min(self.capacity)
             .min(self.domain_capacity)
             .max(1);
+        let peak = recorded
+            .iter()
+            .flatten()
+            .filter_map(|measurement| measurement.peak)
+            .max();
         let memory = (self.bytes_per_permit > 0).then(|| {
-            let shares = recorded
-                .and_then(|measurement| measurement.peak)
-                .map_or(2, |peak| peak.div_ceil(self.bytes_per_permit).max(1));
+            let per_test = peak
+                .unwrap_or_else(|| UNMEASURED_TEST_WEIGHT.saturating_mul(self.bytes_per_permit));
             let ceiling = if self.memory_capacity > 0 {
                 self.memory_capacity
             } else {
                 self.capacity.saturating_mul(self.bytes_per_permit)
             }
             .min(self.domain_memory_capacity);
-            threads
-                .saturating_mul(shares)
-                .saturating_mul(self.bytes_per_permit)
-                .min(ceiling)
+            RunMemory {
+                total: threads.saturating_mul(per_test).min(ceiling),
+                per_test,
+                measured: peak.is_some(),
+            }
         });
-        (cpus, memory)
+        RunSize { cpus, memory }
+    }
+
+    /// Charge a test with no history of its own, or its binary's, at most
+    /// `bytes`: what its run's reservation allowed for each test. The usual
+    /// guess can exceed the whole of a reservation sized from measurements.
+    pub(crate) fn guessing_tests_at(mut self, bytes: Option<u64>) -> Pool {
+        self.test_guess = bytes;
+        self
     }
 
     /// A pool drawn from this process's own reservation of `cpus` cores and
@@ -3633,6 +3697,7 @@ impl Pool {
 
         let started = Instant::now();
         let mut state = AdmissionState::new(if self.events { (self.clock)() } else { 0 });
+        state.reservation = true;
         let mut pacing = Pacing::new();
         let mut stamped: Option<Instant> = None;
         let mut last_notice: Option<Duration> = None;
@@ -3739,8 +3804,9 @@ impl Pool {
                 };
             }
             let known_peak = measurement.and_then(|measurement| measurement.peak);
-            let predicted = known_peak
-                .unwrap_or_else(|| UNMEASURED_TEST_WEIGHT.saturating_mul(self.bytes_per_permit));
+            let guess = UNMEASURED_TEST_WEIGHT.saturating_mul(self.bytes_per_permit);
+            let guess = self.test_guess.map_or(guess, |most| most.min(guess));
+            let predicted = known_peak.unwrap_or(guess);
             let weight = predicted
                 .div_ceil(self.bytes_per_permit)
                 .max(cores)
@@ -3748,7 +3814,7 @@ impl Pool {
             return Plan {
                 resources: Resources {
                     cpu: cores,
-                    memory_bytes: if known_peak.is_some() {
+                    memory_bytes: if known_peak.is_some() || self.test_guess.is_some() {
                         predicted
                     } else {
                         predicted.max(weight.saturating_mul(self.bytes_per_permit))
@@ -4078,6 +4144,7 @@ impl Pool {
         if let Some(needed) = predicted
             && let Some(available) = (self.available_memory)()
             && available.bytes < needed
+            && !(state.reservation && beyond_reach(&live, available.bytes, needed))
             && holds_short_memory(
                 &self.dir,
                 &live,

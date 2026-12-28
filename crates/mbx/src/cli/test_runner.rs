@@ -28,8 +28,12 @@ const RUNNERS: &str = "MBX_TEST_RUNNERS";
 /// The directory a nextest run's shims use to reach the process that holds the
 /// run's reservation. Set only for `cargo nextest run`.
 const RUN_DIR: &str = "MBX_NEXTEST_RUN";
-/// Written by the first listing shim, naming the binary it is listing.
-const RUN_REQUEST: &str = "request";
+/// Prefix of the file each listing shim writes, naming the binary it is
+/// listing. Removed once the run's reservation allows for that binary.
+const RUN_REQUEST: &str = "request-";
+/// How long a run whose binaries so far have no history waits for nextest to
+/// list one that does, before it reserves on a guess.
+const RUN_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
 /// Written once the run holds its reservation: its tests need no permits.
 const RUN_GRANTED: &str = "granted";
 /// Written when the reservation could not be made: tests ask for permits one
@@ -189,8 +193,9 @@ impl TestRunner {
 /// nextest starts a test's `slow-timeout` clock when it starts the runner, and
 /// nothing a runner does pauses it, so a test that waits for a permit can be
 /// timed out before it starts. nextest lists every test binary, untimed,
-/// before it runs any test. The first listing shim therefore asks this
-/// process, which holds the reservation for the rest of the run, and waits.
+/// before it runs any test. Each listing shim therefore asks this process,
+/// which holds the reservation for the rest of the run, and waits until the
+/// reservation is made and is large enough for the binary it lists.
 /// Tests then run inside the reservation without asking for permits of their
 /// own.
 struct RunReservation {
@@ -247,6 +252,40 @@ impl Drop for RunReservation {
     }
 }
 
+/// The binaries a run's listing shims have asked about, in order, and the
+/// requests not answered yet.
+#[derive(Default)]
+struct RunRequests {
+    binaries: Vec<String>,
+    unanswered: std::collections::BTreeSet<PathBuf>,
+}
+
+impl RunRequests {
+    /// Read requests posted since the last call.
+    fn collect(&mut self, dir: &Path) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if !entry.file_name().to_string_lossy().starts_with(RUN_REQUEST)
+                || self.unanswered.contains(&path)
+            {
+                continue;
+            }
+            if let Ok(binary) = std::fs::read_to_string(&path) {
+                if !self.binaries.contains(&binary) {
+                    self.binaries.push(binary);
+                }
+                self.unanswered.insert(path);
+            }
+        }
+    }
+
+    /// Let every shim read so far go on to list its tests.
+    fn answer(&mut self) {
+        self.unanswered
+            .retain(|path| std::fs::remove_file(path).is_err());
+    }
+}
+
 fn hold_run_reservation(
     pool: &crate::scheduler::Pool,
     dir: &Path,
@@ -254,46 +293,72 @@ fn hold_run_reservation(
     stop: &std::sync::atomic::AtomicBool,
 ) {
     use std::sync::atomic::Ordering::SeqCst;
-    let binary = loop {
+    let mut requests = RunRequests::default();
+    let mut asked = None;
+    loop {
         if stop.load(SeqCst) {
             return;
         }
-        if let Ok(binary) = std::fs::read_to_string(dir.join(RUN_REQUEST)) {
-            break binary;
+        requests.collect(dir);
+        if !requests.binaries.is_empty() {
+            // nextest lists several binaries at once, and any one of them may
+            // have no history, or no tests to ever give it one.
+            let asked = asked.get_or_insert_with(std::time::Instant::now);
+            let guessing = pool
+                .nextest_run_reservation(&requests.binaries, threads)
+                .memory
+                .is_some_and(|memory| !memory.measured);
+            if !guessing || asked.elapsed() >= RUN_SETTLE {
+                break;
+            }
         }
         std::thread::sleep(RUN_POLL);
-    };
-    let (weight, memory) = pool.nextest_run_reservation(&binary, threads);
-    let (admitted, wait) = std::sync::mpsc::channel::<()>();
-    let permit = std::thread::scope(|scope| {
-        scope.spawn(move || {
-            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(WAIT_NOTICE)
-            {
-                eprintln!(
-                    "mbx: waiting for machine-wide scheduler capacity before running tests; nextest does not time this wait{}",
-                    held_by(pool)
-                );
-            }
-        });
-        let permit = pool.reserve(Some(weight), memory);
-        drop(admitted);
-        permit
-    });
-    let outcome = match &permit {
-        Ok(_) if !stop.load(SeqCst) => RUN_GRANTED,
-        _ => RUN_DECLINED,
-    };
-    if let Err(error) = &permit {
-        log::debug!("nextest tests will ask for permits one at a time: {error:#}");
     }
-    let staged = dir.join(format!("{outcome}.tmp"));
-    let answer = format!("{} {}", weight, memory.unwrap_or(0));
-    let published = std::fs::write(&staged, answer).is_ok()
-        && std::fs::rename(&staged, dir.join(outcome)).is_ok();
-    // Nobody can be told about a reservation they will not use, so give it
-    // back rather than hold it until the command ends. A shim still waiting
-    // sees the lock go and runs its tests unreserved.
-    if outcome == RUN_GRANTED && published {
+    // Each pass holds one reservation. A binary listed later whose tests need
+    // more memory starts another: the smaller reservation is released first,
+    // so the run never waits for capacity it holds. No test has started then,
+    // because nextest is still listing that binary.
+    loop {
+        let size = pool.nextest_run_reservation(&requests.binaries, threads);
+        let total = size.memory.map(|memory| memory.total);
+        let outgrown = |requests: &RunRequests| {
+            pool.nextest_run_reservation(&requests.binaries, threads)
+                .memory
+                .map(|memory| memory.total)
+                > total
+        };
+        let permit = reserve_run(pool, size.cpus, total);
+        requests.collect(dir);
+        if permit.is_ok() && !stop.load(SeqCst) && outgrown(&requests) {
+            continue;
+        }
+        let outcome = match &permit {
+            Ok(_) if !stop.load(SeqCst) => RUN_GRANTED,
+            _ => {
+                let _ = std::fs::remove_file(dir.join(RUN_GRANTED));
+                RUN_DECLINED
+            }
+        };
+        if let Err(error) = &permit {
+            log::debug!("nextest tests will ask for permits one at a time: {error:#}");
+        }
+        let staged = dir.join(format!("{outcome}.tmp"));
+        let per_test = size.memory.map(|memory| memory.per_test);
+        let answer = format!(
+            "{} {} {}",
+            size.cpus,
+            total.unwrap_or(0),
+            per_test.unwrap_or(0)
+        );
+        let published = std::fs::write(&staged, answer).is_ok()
+            && std::fs::rename(&staged, dir.join(outcome)).is_ok();
+        // Nobody can be told about a reservation they will not use, so give it
+        // back rather than hold it until the command ends. A shim still waiting
+        // sees the lock go and runs its tests unreserved.
+        if outcome != RUN_GRANTED || !published {
+            return;
+        }
+        requests.answer();
         // Only Linux tests follow their own cores, so elsewhere what they
         // hold never falls and the run keeps its reservation. Windows also
         // refuses a write to a lease file another handle has locked.
@@ -306,15 +371,25 @@ fn hold_run_reservation(
                 permit,
                 slice: pool.within_reservation(
                     dir.join("pool"),
-                    weight,
-                    memory.filter(|memory| *memory > 0),
+                    size.cpus,
+                    total.filter(|memory| *memory > 0),
                 ),
                 follower: crate::elastic::Follower::new(granted),
                 tests_started: false,
             });
         let mut sampled = std::time::Instant::now();
-        while !stop.load(SeqCst) {
+        loop {
+            if stop.load(SeqCst) {
+                return;
+            }
             std::thread::sleep(RUN_POLL);
+            requests.collect(dir);
+            if !requests.unanswered.is_empty() {
+                if outgrown(&requests) {
+                    break;
+                }
+                requests.answer();
+            }
             if sampled.elapsed() >= crate::elastic::INTERVAL {
                 sampled = std::time::Instant::now();
                 if following.as_mut().is_some_and(|run| !run.sample()) {
@@ -323,7 +398,29 @@ fn hold_run_reservation(
             }
         }
     }
-    drop(permit);
+}
+
+/// Wait for a run's reservation, saying so when the wait is noticeable.
+fn reserve_run(
+    pool: &crate::scheduler::Pool,
+    cpus: u64,
+    memory: Option<u64>,
+) -> Result<crate::scheduler::Permit> {
+    let (admitted, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(WAIT_NOTICE)
+            {
+                eprintln!(
+                    "mbx: waiting for machine-wide scheduler capacity before running tests; nextest does not time this wait{}",
+                    held_by(pool)
+                );
+            }
+        });
+        let permit = pool.reserve(Some(cpus), memory);
+        drop(admitted);
+        permit
+    })
 }
 
 /// A run's reservation, charged for what its tests hold or wait for.
@@ -370,12 +467,12 @@ impl RunFollower<'_> {
 }
 
 /// Wait, while nextest lists tests and times nothing, until the run's
-/// reservation is made. Returns at once when there is nobody to ask.
+/// reservation is made with room for `binary`'s tests. Returns at once when
+/// there is nobody to ask.
 fn await_run_reservation(dir: &Path, binary: &str) {
-    let staged = dir.join(format!("{RUN_REQUEST}.{}", std::process::id()));
-    if std::fs::write(&staged, binary).is_err()
-        || std::fs::rename(&staged, dir.join(RUN_REQUEST)).is_err()
-    {
+    let staged = dir.join(format!("staged-{}", std::process::id()));
+    let request = dir.join(format!("{RUN_REQUEST}{}", std::process::id()));
+    if std::fs::write(&staged, binary).is_err() || std::fs::rename(&staged, &request).is_err() {
         return;
     }
     // The directory goes with the command's session, and the lock with the
@@ -383,7 +480,7 @@ fn await_run_reservation(dir: &Path, binary: &str) {
     let Ok(mut alive) = fslock::LockFile::open(&dir.join(RUN_ALIVE)) else {
         return;
     };
-    while dir.is_dir() && !dir.join(RUN_GRANTED).exists() && !dir.join(RUN_DECLINED).exists() {
+    while request.exists() && !dir.join(RUN_DECLINED).exists() {
         if alive.try_lock().unwrap_or(true) {
             return;
         }
@@ -391,13 +488,16 @@ fn await_run_reservation(dir: &Path, binary: &str) {
     }
 }
 
-/// The cores and memory the run reserved, once it holds them.
-fn reserved_capacity(dir: &Path) -> Option<(u64, Option<u64>)> {
+/// The cores and memory the run reserved, once it holds them, and the memory
+/// that allows each test.
+fn reserved_capacity(dir: &Path) -> Option<(u64, Option<u64>, Option<u64>)> {
     let answer = std::fs::read_to_string(dir.join(RUN_GRANTED)).ok()?;
     let mut fields = answer.split_whitespace();
     let cores = fields.next()?.parse().ok()?;
     let memory: u64 = fields.next()?.parse().ok()?;
-    Some((cores, (memory > 0).then_some(memory)))
+    let per_test: u64 = fields.next()?.parse().ok()?;
+    let scheduled = |bytes: u64| (bytes > 0).then_some(bytes);
+    Some((cores, scheduled(memory), scheduled(per_test)))
 }
 
 const RUN_POLL: std::time::Duration = std::time::Duration::from_millis(20);
@@ -561,8 +661,10 @@ pub fn dispatch() -> Option<ExitCode> {
             .filter(|_| !lists_tests(&rest) && nextest_phase.as_deref() != Some("list"))
             .and_then(|demand| {
                 let pool = crate::scheduler::pool()?;
-                let permit = if let Some((scope, (cores, memory))) = reserved {
-                    let slice = pool.within_reservation(scope, cores, memory);
+                let permit = if let Some((scope, (cores, memory, per_test))) = reserved {
+                    let slice = pool
+                        .within_reservation(scope, cores, memory)
+                        .guessing_tests_at(per_test);
                     admit_nextest(&slice, demand, "this run's reserved scheduler capacity")
                 } else if nextest_identity.is_some() {
                     admit_nextest(pool, demand, "machine-wide scheduler capacity")
