@@ -2806,12 +2806,7 @@ fn named_target(
     else {
         return NamedTarget::BuiltIn;
     };
-    let under_target_path = target_path.and_then(|paths| {
-        std::env::split_paths(paths)
-            .map(|directory| directory.join(format!("{target}.json")))
-            .find(|path| path.is_file())
-    });
-    if let Some(path) = under_target_path {
+    if let Some(path) = target_path_specification(target, target_path) {
         return NamedTarget::Specification(path);
     }
     let Some(sysroot) = sysroot
@@ -2826,6 +2821,17 @@ fn named_target(
     } else {
         NamedTarget::BuiltIn
     }
+}
+
+/// The specification `RUST_TARGET_PATH` has for a target name. It comes before
+/// one in the sysroot.
+pub(crate) fn target_path_specification(
+    target: &str,
+    target_path: Option<&OsStr>,
+) -> Option<PathBuf> {
+    std::env::split_paths(target_path?)
+        .map(|directory| directory.join(format!("{target}.json")))
+        .find(|path| path.is_file())
 }
 
 /// The sysroot of the compiler the shim was handed. See
@@ -5267,6 +5273,7 @@ fn compiler_files(
         working_dir,
         invocation.target(),
         invocation.sysroot(),
+        std::env::var_os("RUST_TARGET_PATH").as_deref(),
         || Ok(compiler_identity(rustc)?.host),
     )
 }
@@ -5279,17 +5286,13 @@ pub(crate) fn loaded_files(
     working_dir: &Path,
     target: Option<&str>,
     sysroot: Option<&Path>,
+    target_path: Option<&OsStr>,
     host: impl FnOnce() -> Result<String>,
 ) -> Result<BTreeMap<String, Option<String>>> {
     let mut files = BTreeMap::new();
     // Keyed by content alone: rustc records the target's name in what it
     // writes, never where it found the specification.
-    if let NamedTarget::Specification(path) = named_target(
-        program,
-        target,
-        sysroot,
-        std::env::var_os("RUST_TARGET_PATH").as_deref(),
-    ) {
+    if let NamedTarget::Specification(path) = named_target(program, target, sysroot, target_path) {
         let digest = CacheDigest::blake3_file(&path).map_err(|error| BypassReason::InputRead {
             path,
             message: error.to_string(),
