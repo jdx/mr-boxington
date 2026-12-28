@@ -50,9 +50,9 @@ the target directory outside `OUT_DIR` is not cached at all.
 
 A script can also write into its own package, such as a gitignored `dist/` that
 the crate reads with `include_str!`. mbx does not restore those files. It
-records which files the script wrote there and puts their contents into the
-action key, so the run is replayed only where they already hold what the script
-would write. A fresh checkout without them, or one whose copies were made from
+records which files the script wrote or removed there and puts their contents
+and executable bits into the action key, so the run is replayed only where they
+are already as the script would leave them. A fresh checkout without them, or one whose copies were made from
 other inputs, runs the script. Generated files that are committed are in every
 checkout, so those runs are still shared. mbx does not look in:
 

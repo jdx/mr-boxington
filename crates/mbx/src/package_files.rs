@@ -33,7 +33,19 @@ enum Stamp {
         modified: Option<SystemTime>,
         created: Option<SystemTime>,
         inode: u64,
+        executable: bool,
     },
+}
+
+/// Whether anyone may execute the file, the one permission git keeps too.
+fn is_executable(metadata: &Metadata) -> bool {
+    #[cfg(unix)]
+    return std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111 != 0;
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
 }
 
 impl Stamp {
@@ -47,6 +59,7 @@ impl Stamp {
             modified: metadata.modified().ok(),
             created: metadata.created().ok(),
             inode,
+            executable: is_executable(metadata),
         }
     }
 }
@@ -105,17 +118,22 @@ impl Listing {
         listing
     }
 
-    /// What a run that started at `before` and ended at `self` wrote: files it
-    /// created or wrote again, and empty directories it created. Paths are
-    /// relative to the package and use `/`.
+    /// What a run that started at `before` and ended at `self` changed: files it
+    /// created, wrote again or removed, and empty directories it created or
+    /// removed. Paths are relative to the package and use `/`.
     pub(crate) fn written_since(&self, before: &Self) -> Result<BTreeSet<String>> {
-        self.0
+        // A directory with entries is named by them.
+        let named = |stamp: &Stamp| !matches!(stamp, Stamp::Directory { empty: false });
+        let written = self.0.iter().filter(|(path, stamp)| match stamp {
+            Stamp::Directory { empty } => *empty && !before.0.contains_key(*path),
+            Stamp::Other { .. } => before.0.get(*path) != Some(*stamp),
+        });
+        let removed = before
+            .0
             .iter()
-            .filter(|(path, stamp)| match stamp {
-                // A directory with entries is named by them.
-                Stamp::Directory { empty } => *empty && !before.0.contains_key(*path),
-                Stamp::Other { .. } => before.0.get(*path) != Some(*stamp),
-            })
+            .filter(|(path, stamp)| named(stamp) && !self.0.contains_key(*path));
+        written
+            .chain(removed)
             .map(|(path, _)| {
                 let mut name = String::new();
                 for component in path {
@@ -142,8 +160,14 @@ impl Listing {
 pub(crate) enum State {
     Missing,
     Directory,
-    File { digest: CacheDigest },
-    Symlink { target: String },
+    File {
+        digest: CacheDigest,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        executable: bool,
+    },
+    Symlink {
+        target: String,
+    },
 }
 
 impl State {
@@ -169,6 +193,7 @@ impl State {
         } else {
             Self::File {
                 digest: CacheDigest::blake3_file(path)?,
+                executable: is_executable(&metadata),
             }
         })
     }
@@ -206,7 +231,15 @@ mod tests {
         std::fs::create_dir(root.join("empty")).unwrap();
         assert_eq!(
             Listing::read(root, &[]).written_since(&before).unwrap(),
-            BTreeSet::from(["dist/nested/created", "dist/rewritten", "empty"].map(String::from))
+            BTreeSet::from(
+                [
+                    "dist/nested/created",
+                    "dist/removed",
+                    "dist/rewritten",
+                    "empty"
+                ]
+                .map(String::from)
+            )
         );
     }
 
@@ -227,6 +260,26 @@ mod tests {
             .written_since(&before)
             .unwrap();
         assert_eq!(written, BTreeSet::from(["dist/a".to_string()]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_executable_bit_is_part_of_what_a_script_wrote() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let package = tempfile::tempdir().unwrap();
+        let path = package.path().join("helper");
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let before = Listing::read(package.path(), &[]);
+        let plain = State::read(&path, &[]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_ne!(State::read(&path, &[]).unwrap(), plain);
+        assert_eq!(
+            Listing::read(package.path(), &[])
+                .written_since(&before)
+                .unwrap(),
+            BTreeSet::from(["helper".to_string()])
+        );
     }
 
     #[test]

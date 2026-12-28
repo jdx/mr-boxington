@@ -5243,6 +5243,7 @@ fn main() {
     if fs::read(dist.join("a.html")).ok().as_ref() != Some(&page) {
         fs::write(dist.join("a.html"), page).unwrap();
     }
+    let _ = fs::remove_file(dist.join("obsolete.html"));
 }
 "#,
         )
@@ -5306,6 +5307,16 @@ fn main() {
     std::fs::write(second.join("templates/a.html"), "two").unwrap();
     clean(&second);
     assert_eq!(build(&second, "stale.json", "b").1, "two");
+
+    // Once the script has removed a file, a checkout that still has it runs
+    // the script too.
+    let obsolete = "dist/templates/obsolete.html";
+    for (checkout, name) in [(&first, "removed.json"), (&second, "leftover.json")] {
+        std::fs::write(checkout.join(obsolete), "").unwrap();
+        clean(checkout);
+        assert_eq!(build(checkout, name, "c").1, "two");
+        assert!(!checkout.join(obsolete).exists(), "{name}");
+    }
 }
 
 /// A workspace in a subfolder of its repository can have a build script that

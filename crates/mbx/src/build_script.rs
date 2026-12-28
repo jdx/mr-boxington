@@ -167,7 +167,7 @@ struct Prediction {
     /// a directory it filled is gone. Version 6 is version 5 with some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     link_dirs: Vec<String>,
-    /// The files the script wrote into its package, relative to it. Version 7
+    /// The files the script wrote or removed in its package, relative to it. Version 7
     /// names some, and may name link directories too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     package_files: Vec<String>,
@@ -988,11 +988,14 @@ fn list_package() -> Option<Listing> {
     Some(Listing::read(&package, &excluded))
 }
 
-/// Name in `prediction` what the run wrote into its package since `before`.
+/// Name in `prediction` what the run wrote or removed in its package since
+/// `before`.
 ///
-/// A script can leave a file alone that already holds what it would write.
-/// The files `known` from its earlier run are kept while they exist, so such a
-/// run does not vouch for a checkout without them.
+/// A script can leave a file alone that already holds what it would write, or
+/// find one already gone that it would remove. The files `known` from its
+/// earlier run are kept, so such a run does not vouch for a checkout that
+/// differs in them. A generator that puts a hash in each name adds names with
+/// every change, so names of absent files are dropped once there are too many.
 fn name_package_files(
     prediction: &mut Prediction,
     before: Option<&Listing>,
@@ -1003,12 +1006,10 @@ fn name_package_files(
     };
     let package = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
     let mut files = after.written_since(before)?;
-    files.extend(
-        known
-            .iter()
-            .filter(|name| std::fs::symlink_metadata(package.join(name)).is_ok())
-            .cloned(),
-    );
+    files.extend(known.iter().cloned());
+    if files.iter().map(String::len).sum::<usize>() > package_files::NAMES_LIMIT {
+        files.retain(|name| std::fs::symlink_metadata(package.join(name)).is_ok());
+    }
     if !files.is_empty() {
         prediction.package_files = files.into_iter().collect();
         prediction.version = PREDICTION_VERSION;
