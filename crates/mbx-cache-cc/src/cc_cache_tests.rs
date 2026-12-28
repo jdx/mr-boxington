@@ -2984,10 +2984,15 @@ fn include_directories_relative_to_the_sysroot_are_reported() {
     };
     let relative = |options: &[&str]| {
         let found = relative_in(CcCompilerFamily::Gcc, &BTreeMap::new(), options);
-        assert_eq!(
-            found,
-            relative_in(CcCompilerFamily::Clang, &BTreeMap::new(), options)
-        );
+        // Only GCC gives `$SYSROOT` a meaning.
+        let literal = options.iter().any(|option| option.contains("$SYSROOT"));
+        for family in [CcCompilerFamily::Clang, CcCompilerFamily::AppleClang] {
+            assert_eq!(
+                relative_in(family, &BTreeMap::new(), options),
+                found.clone().filter(|_| !literal),
+                "{family:?} {options:?}"
+            );
+        }
         found
     };
 
@@ -3017,5 +3022,11 @@ fn include_directories_relative_to_the_sysroot_are_reported() {
             expected.map(PathBuf::from),
             "{family:?} {name}"
         );
+    }
+    #[cfg(windows)]
+    {
+        let environment = BTreeMap::from([("CPATH".to_string(), listed)]);
+        let found = relative_in(CcCompilerFamily::Msvc, &environment, &["-I=/a"]);
+        assert_eq!(found, None);
     }
 }

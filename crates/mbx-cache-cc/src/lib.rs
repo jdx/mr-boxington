@@ -1325,8 +1325,8 @@ impl CcInvocation {
     /// `-I`, `-isystem`, `-iquote`, and `-idirafter`, but not alike: for
     /// `=dir` Clang inserts a separator and GCC does not, and Clang before 19
     /// does it for `-I` alone. Clang replaces `=` in `CPATH` too, which GCC
-    /// takes literally, and neither does it in the variables for one language. The
-    /// sysroot itself can come from `-isysroot`, `--sysroot`, a Clang
+    /// takes literally, and neither does it in the variables for one language.
+    /// The sysroot itself can come from `-isysroot`, `--sysroot`, a Clang
     /// configuration file, the compiler's own build, or, for Apple targets,
     /// `SDKROOT`, which there wins over `--sysroot`.
     pub fn sysroot_relative_dir(
@@ -1337,15 +1337,24 @@ impl CcInvocation {
         let starts_with = |directory: &Path, prefix: &[u8]| {
             directory.as_os_str().as_encoded_bytes().starts_with(prefix)
         };
-        let named = self
-            .include_dirs
-            .iter()
-            .find(|directory| starts_with(directory, b"=") || starts_with(directory, b"$SYSROOT"));
-        if named.is_some() || family == CcCompilerFamily::Gcc {
-            return named.cloned();
+        let mut named = self.include_dirs.iter();
+        match family {
+            CcCompilerFamily::Gcc => named
+                .find(|directory| {
+                    starts_with(directory, b"=") || starts_with(directory, b"$SYSROOT")
+                })
+                .cloned(),
+            CcCompilerFamily::Clang | CcCompilerFamily::AppleClang => {
+                let listed = environment.get("CPATH").and_then(Option::as_deref);
+                named
+                    .cloned()
+                    .chain(std::env::split_paths(listed.unwrap_or_default()))
+                    .find(|directory| starts_with(directory, b"="))
+            }
+            // Takes every directory literally, and reads no `CPATH`.
+            #[cfg(windows)]
+            CcCompilerFamily::Msvc => None,
         }
-        let listed = environment.get("CPATH").and_then(Option::as_deref)?;
-        std::env::split_paths(listed).find(|directory| starts_with(directory, b"="))
     }
 
     /// Files that must appear among the discovered inputs.

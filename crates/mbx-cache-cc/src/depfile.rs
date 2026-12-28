@@ -1169,10 +1169,25 @@ fn include_names_with(
         message: error.to_string(),
     };
     let mut names = Vec::new();
-    // Names relative to `directory` of the directories listed so far, until a
-    // link needs them. Most trees have none and are spared the resolving.
-    let mut unlinked = Vec::new();
-    let mut listed: Option<BTreeMap<PathBuf, String>> = None;
+    // The directories links led to, by resolved path. Those beneath `directory`
+    // itself need no record: a resolved path has no link in it, so one beneath
+    // the resolved `directory` was listed before any link was followed.
+    let mut listed = BTreeMap::<PathBuf, String>::new();
+    // Resolved for the first link. Most trees have none and are spared that.
+    let mut root = None::<PathBuf>;
+    let elsewhere = |root: &Option<PathBuf>, listed: &BTreeMap<PathBuf, String>, path: &Path| {
+        let beneath = root.as_ref().and_then(|root| path.strip_prefix(root).ok());
+        beneath
+            .map(|beneath| {
+                let beneath = beneath.to_string_lossy();
+                if cfg!(windows) {
+                    beneath.replace('\\', "/")
+                } else {
+                    beneath.into_owned()
+                }
+            })
+            .or_else(|| listed.get(path).cloned())
+    };
     let mut links = BTreeMap::new();
     // The third part is whether a link led there, and so the path is resolved.
     let mut pending = vec![(directory.to_path_buf(), String::new(), false)];
@@ -1202,11 +1217,11 @@ fn include_names_with(
                 }
                 if file_type.is_dir() {
                     let path = entry.path();
-                    if let (true, Some(listed)) = (linked, &mut listed) {
+                    if linked {
                         if crate::is_system_path(&path) {
                             continue;
                         }
-                        if let Some(elsewhere) = listed.get(&path) {
+                        if let Some(elsewhere) = elsewhere(&root, &listed, &path) {
                             names.push(format!("{relative}//{elsewhere}"));
                             continue;
                         }
@@ -1242,31 +1257,20 @@ fn include_names_with(
                 }
                 names.push(relative);
             }
-            if !linked {
-                unlinked.push(prefix);
-            }
         }
         let Some((link, path)) = links.pop_first() else {
             break;
         };
-        let listed = match &mut listed {
-            Some(listed) => listed,
-            None => {
-                let root = std::fs::canonicalize(directory)
-                    .map_err(|error| input_error(directory, error))?;
-                listed.insert(
-                    std::mem::take(&mut unlinked)
-                        .into_iter()
-                        .map(|relative| (root.join(&relative), relative))
-                        .collect(),
-                )
-            }
-        };
+        if root.is_none() {
+            let resolved =
+                std::fs::canonicalize(directory).map_err(|error| input_error(directory, error))?;
+            root = Some(resolved);
+        }
         let resolved = std::fs::canonicalize(&path).map_err(|error| input_error(&path, error))?;
         // System roots are not enumerated, whichever way they are reached.
         if crate::is_system_path(&resolved) {
             names.push(link);
-        } else if let Some(elsewhere) = listed.get(&resolved) {
+        } else if let Some(elsewhere) = elsewhere(&root, &listed, &resolved) {
             names.push(format!("{link}//{elsewhere}"));
         } else {
             listed.insert(resolved.clone(), link.clone());
