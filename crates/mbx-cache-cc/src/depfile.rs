@@ -1140,6 +1140,9 @@ pub fn normalize_include_operand(operand: &str) -> String {
         .join("/")
 }
 
+/// The longest name [`include_names_with`] gives a directory behind links.
+const MAX_LINK_NAME_BYTES: usize = 4096;
+
 /// The sorted names beneath a directory, relative to it.
 ///
 /// A manifest lists only plausible include targets, and those beneath a
@@ -1195,7 +1198,9 @@ fn include_names_with(
         while let Some((current, prefix, linked)) = pending.pop() {
             let entries = match read_dir(&current) {
                 Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                // What a link led to was there a moment ago, so what it holds
+                // is unknown rather than nothing.
+                Err(error) if !linked && error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(input_error(&current, error)),
             };
             for entry in entries {
@@ -1225,6 +1230,7 @@ fn include_names_with(
                             names.push(format!("{relative}//{elsewhere}"));
                             continue;
                         }
+                        check_link_name(&relative)?;
                         listed.insert(path.clone(), relative.clone());
                     }
                     pending.push((path, relative, linked));
@@ -1273,12 +1279,23 @@ fn include_names_with(
         } else if let Some(elsewhere) = elsewhere(&root, &listed, &resolved) {
             names.push(format!("{link}//{elsewhere}"));
         } else {
+            check_link_name(&link)?;
             listed.insert(resolved.clone(), link.clone());
             pending.push((resolved, link, true));
         }
     }
     names.sort();
     Ok(names)
+}
+
+/// Refuse a directory reached through links by a name longer than any path a
+/// system opens. Links that lead on to further links make each name longer than
+/// the last, so the limit on entries alone would not bound the memory they take.
+fn check_link_name(name: &str) -> Result<(), CcBypassReason> {
+    if name.len() > MAX_LINK_NAME_BYTES {
+        return Err(CcBypassReason::TooManyInputs);
+    }
+    Ok(())
 }
 
 /// Whether a symlink leads to a directory. One that leads nowhere does not, but

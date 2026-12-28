@@ -1285,3 +1285,52 @@ fn a_scan_stops_at_the_symlink_that_exceeds_the_budget() {
     ));
     assert_eq!(read.get(), 1);
 }
+
+/// Each link leads on to the next, so each name is longer than the last.
+#[cfg(unix)]
+#[test]
+fn a_chain_of_symlinks_with_long_names_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let name = "n".repeat(200);
+    let count = MAX_LINK_NAME_BYTES / name.len() + 1;
+    for number in 0..=count {
+        std::fs::create_dir(workspace.path().join(format!("d{number}"))).unwrap();
+    }
+    for number in 0..count {
+        let link = workspace.path().join(format!("d{number}/{name}"));
+        symlink(format!("../d{}", number + 1), link).unwrap();
+    }
+    assert!(matches!(
+        listed_names(&workspace.path().join("d0"), &mut 0),
+        Err(CcBypassReason::TooManyInputs)
+    ));
+    // One link fewer stays within the limit.
+    assert!(listed_names(&workspace.path().join("d1"), &mut 0).is_ok());
+}
+
+/// A directory that vanishes once a link to it was followed held something the
+/// scan did not see. One that is not behind a link stays nothing.
+#[cfg(unix)]
+#[test]
+fn a_directory_that_vanishes_behind_a_symlink_is_refused() {
+    let workspace = tempfile::tempdir().unwrap();
+    let include = workspace.path().join("include");
+    let outside = workspace.path().join("outside");
+    std::fs::create_dir_all(include.join("gone")).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let vanish = |path: &Path| {
+        if path.ends_with("gone") || path.ends_with("outside") {
+            std::fs::remove_dir(path).unwrap();
+        }
+        std::fs::read_dir(path)
+    };
+    assert!(include_names_with(&include, &mut 0, &vanish, false).is_ok());
+
+    std::os::unix::fs::symlink(&outside, include.join("link")).unwrap();
+    assert!(matches!(
+        include_names_with(&include, &mut 0, &vanish, false),
+        Err(CcBypassReason::InputRead { .. })
+    ));
+}

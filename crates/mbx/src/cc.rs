@@ -121,10 +121,17 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
         // alias. It is output text, so it must also be part of the action key.
         environment.insert("PWD".into(), std::env::var("PWD").ok());
     }
-    if identity.family.is_msvc()
-        && let Some(names) = msvc_include_names(&environment, &working_dir)?
-    {
-        environment.insert(INCLUDE_NAMES_KEY.into(), Some(names));
+    let mut unknown_names = None;
+    if identity.family.is_msvc() {
+        match msvc_include_names(&environment, &working_dir) {
+            Ok(None) => {}
+            Ok(Some(names)) => {
+                environment.insert(INCLUDE_NAMES_KEY.into(), Some(names));
+            }
+            // Only the cache is refused. Returning the error here would also
+            // run the compiler without a permit.
+            Err(error) => unknown_names = Some(error.downcast::<CcBypassReason>()?),
+        }
     }
     let mut context = CcActionContext {
         compiler: identity,
@@ -154,10 +161,11 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // Nor is one used, wherever it came from, when the headers a search
     // directory holds are unknown: it may predate a header that now shadows
     // one it names. Such a compilation still waits for its permit below.
-    let unknown_directory = invocation
+    let unknown_search = invocation
         .sysroot_relative_dir(context.compiler.family, &context.environment)
-        .map(CcBypassReason::SysrootRelativeDirectory);
-    let found = if unknown_directory.is_some() {
+        .map(CcBypassReason::SysrootRelativeDirectory)
+        .or(unknown_names);
+    let found = if unknown_search.is_some() {
         None
     } else {
         find_prediction(&invocation_digest, &earlier_digest)?
@@ -245,18 +253,17 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // flight left behind is one more chance to restore. Never in verify
     // mode, whose whole point is running the compiler, nor for a result that
     // will not be published, which nobody should wait for.
-    let mut flight = if verify
-        || unknown_directory.is_some()
-        || unknown_include_names(&context.compiler).is_some()
-    {
-        None
-    } else {
-        crate::scheduler::flight(
-            PREDICTION_ADAPTER,
-            &invocation_digest.hash,
-            &compilation_name(&invocation),
-        )
-    };
+    let mut flight =
+        if verify || unknown_search.is_some() || unknown_include_names(&context.compiler).is_some()
+        {
+            None
+        } else {
+            crate::scheduler::flight(
+                PREDICTION_ADAPTER,
+                &invocation_digest.hash,
+                &compilation_name(&invocation),
+            )
+        };
     if let Some(flight) = &mut flight
         // Only when the payload can say something this session's own lookup
         // has not already said: either we waited and it is freshly
@@ -370,7 +377,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // computed afterwards, and comparing the two is what stops a header that
     // appeared mid-compile from being recorded as one the compiler had seen.
     let searchable = searchable_directories(&invocation, &context);
-    let before = match unknown_directory {
+    let before = match unknown_search {
         Some(reason) => Err(reason),
         None => crate::phase_timing::measure("include_scan", || manifest_snapshot(&searchable)),
     };
