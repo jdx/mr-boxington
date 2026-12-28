@@ -90,57 +90,57 @@ impl Listing {
         let mut listing = Self::default();
         let mut pending = vec![package.to_path_buf()];
         while let Some(directory) = pending.pop() {
-            let entries = match std::fs::read_dir(&directory) {
-                Ok(entries) => entries,
-                // Another process can remove an entry while it is being listed.
+            let stamp = match listing.read_directory(package, &directory, excluded, &mut pending) {
+                Ok(empty) => Stamp::Directory { empty },
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(_) => {
-                    if let Ok(relative) = directory.strip_prefix(package) {
-                        // Looking anything up in a directory needs permission to
-                        // search it, and so does writing a file there.
-                        let reachable = std::fs::symlink_metadata(directory.join(".")).is_ok();
-                        listing
-                            .0
-                            .insert(relative.to_path_buf(), Stamp::Unreadable { reachable });
-                    }
-                    continue;
-                }
+                // Looking anything up in a directory needs permission to search
+                // it, and so does writing a file there.
+                Err(_) => Stamp::Unreadable {
+                    reachable: std::fs::symlink_metadata(directory.join(".")).is_ok(),
+                },
             };
-            let mut empty = true;
-            for entry in entries.flatten() {
-                empty = false;
-                let path = entry.path();
-                let (Ok(kind), Ok(relative)) = (entry.file_type(), path.strip_prefix(package))
-                else {
-                    continue;
-                };
-                if kind.is_dir() {
-                    let skipped = [".git", ".hg", ".jj", ".svn"]
-                        .iter()
-                        .any(|name| entry.file_name() == *name)
-                        || excluded.contains(&path)
-                        || path.join("Cargo.toml").is_file()
-                        || path.join("CACHEDIR.TAG").is_file();
-                    if !skipped {
-                        pending.push(path);
-                    }
-                } else if (kind.is_file() || kind.is_symlink())
-                    && let Ok(metadata) = entry.metadata()
-                {
-                    listing
-                        .0
-                        .insert(relative.to_path_buf(), Stamp::of(&metadata));
-                }
-            }
-            if let Ok(relative) = directory.strip_prefix(package)
-                && !relative.as_os_str().is_empty()
-            {
-                listing
-                    .0
-                    .insert(relative.to_path_buf(), Stamp::Directory { empty });
-            }
+            let relative = directory.strip_prefix(package).unwrap_or(&directory);
+            listing.0.insert(relative.to_path_buf(), stamp);
         }
         listing
+    }
+
+    /// List the entries of `directory` itself, leaving the directories among
+    /// them in `pending`, and say whether it has none.
+    fn read_directory(
+        &mut self,
+        package: &Path,
+        directory: &Path,
+        excluded: &[PathBuf],
+        pending: &mut Vec<PathBuf>,
+    ) -> std::io::Result<bool> {
+        let mut empty = true;
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            empty = false;
+            let path = entry.path();
+            // Another process can remove an entry while it is being listed.
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if metadata.is_dir() {
+                let skipped = [".git", ".hg", ".jj", ".svn"]
+                    .iter()
+                    .any(|name| entry.file_name() == *name)
+                    || excluded.contains(&path)
+                    || path.join("Cargo.toml").is_file()
+                    || path.join("CACHEDIR.TAG").is_file();
+                if !skipped {
+                    pending.push(path);
+                }
+            } else if metadata.is_file() || metadata.is_symlink() {
+                let relative = path.strip_prefix(package).unwrap_or(&path);
+                self.0.insert(relative.to_path_buf(), Stamp::of(&metadata));
+            }
+        }
+        Ok(empty)
     }
 
     /// What a run that started at `before` and ended at `self` changed: files it
@@ -211,7 +211,8 @@ pub(crate) enum State {
 impl State {
     /// Read `name`, a path relative to `package`. `None` when it cannot be
     /// keyed: it leaves the package, by a symlink here in place of a directory
-    /// say, or it is something other than a file, such as a FIFO.
+    /// say, it is something other than a file, such as a FIFO, or it is a
+    /// symlink whose target is not UTF-8.
     pub(crate) fn read(
         package: &Path,
         name: &str,
@@ -246,8 +247,11 @@ impl State {
             Self::Directory
         } else if metadata.is_symlink() {
             let target = std::fs::read_link(path)?;
-            let target =
-                normalize_output_text_with_aliases(target.to_string_lossy().as_bytes(), mappings);
+            // Two targets could read the same once made valid UTF-8.
+            let Some(target) = target.to_str() else {
+                return Ok(None);
+            };
+            let target = normalize_output_text_with_aliases(target.as_bytes(), mappings);
             Self::Symlink {
                 target: String::from_utf8_lossy(&target).into_owned(),
             }
@@ -358,7 +362,14 @@ mod tests {
             .status()
             .unwrap();
         assert!(fifo.success());
-        for name in ["dist/a", "../a", "/a", "fifo"] {
+        use std::os::unix::ffi::OsStrExt as _;
+        let target = std::ffi::OsStr::from_bytes(b"x\xff");
+        let mut names = vec!["dist/a", "../a", "/a", "fifo"];
+        // Some file systems take only UTF-8.
+        if std::os::unix::fs::symlink(target, package.path().join("link")).is_ok() {
+            names.push("link");
+        }
+        for name in names {
             assert_eq!(
                 State::read(package.path(), name, &[]).unwrap(),
                 None,
@@ -401,6 +412,13 @@ mod tests {
             let before = Listing::read(package.path(), &[]);
             // A rewrite in place does not move the directory's own times.
             std::fs::write(dist.join("a"), "two").unwrap();
+            assert!(
+                Listing::read(package.path(), &[])
+                    .written_since(&before)
+                    .is_err()
+            );
+            // Names can be listed here, but nothing about them.
+            set_mode(0o600);
             assert!(
                 Listing::read(package.path(), &[])
                     .written_since(&before)
