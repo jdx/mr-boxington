@@ -337,6 +337,104 @@ fn the_cache_directorys_group_gets_no_access_meant_for_another_group() {
     expect("once reused");
 }
 
+/// The group permissions of a file with an access control list are the most
+/// that the users it names can have, not what its group can do.
+#[cfg(target_os = "linux")]
+#[test]
+fn users_named_by_an_access_control_list_get_no_more_than_the_output_gives() {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let set = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // Lets user 1 read, and so does the mask, with `group` for the owning group.
+    let add_list = |path: &Path, name: &std::ffi::CStr, group: u16| {
+        const NO_ID: u32 = u32::MAX;
+        let mut list = 2u32.to_le_bytes().to_vec();
+        for (tag, permissions, id) in [
+            (0x01u16, 7u16, NO_ID), // the owner
+            (0x02, 5, 1),           // a named user
+            (0x04, group, NO_ID),   // the owning group
+            (0x10, 5, NO_ID),       // the mask
+            (0x20, 5, NO_ID),       // everyone else
+        ] {
+            list.extend(tag.to_le_bytes());
+            list.extend(permissions.to_le_bytes());
+            list.extend(id.to_le_bytes());
+        }
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: both strings are NUL-terminated and the length is the list's.
+        let result = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                list.as_ptr().cast(),
+                list.len(),
+                0,
+            )
+        };
+        if result == 0 {
+            return true;
+        }
+        let error = std::io::Error::last_os_error();
+        assert_eq!(error.raw_os_error(), Some(libc::EOPNOTSUPP), "{error}");
+        false
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("out-dirs");
+    let real = directory.path().join("target/out");
+    write_tree(
+        &real,
+        &[
+            ("group.rs", b"const KEY: u8 = 1;"),
+            ("listed.rs", b"const KEY: u8 = 2;"),
+            ("public.rs", b"const OPEN: u8 = 1;"),
+            ("keys/public.rs", b"const KEY: u8 = 3;"),
+        ],
+    );
+    set(&real, 0o755);
+    set(&real.join("group.rs"), 0o640);
+    set(&real.join("public.rs"), 0o644);
+    set(&real.join("keys"), 0o750);
+    set(&real.join("keys/public.rs"), 0o644);
+    std::fs::create_dir(&root).unwrap();
+    if !add_list(&root, c"system.posix_acl_default", 5)
+        // Keeps its own group out, though its mode says that it can read.
+        || !add_list(&real.join("listed.rs"), c"system.posix_acl_access", 0)
+    {
+        // This filesystem has no such lists.
+        return;
+    }
+    set(&real.join("listed.rs"), 0o644);
+
+    let stable = stabilize(&real, &root).unwrap().unwrap();
+    let copy = std::fs::File::open(stable.join("group.rs")).unwrap();
+    assert!(has_access_list(&copy).unwrap(), "the copy inherits a list");
+    let expect = |when: &str| {
+        for (path, expected) in [
+            ("", 0o555),
+            ("group.rs", 0o400),
+            ("listed.rs", 0o400),
+            ("public.rs", 0o444),
+            ("keys", 0o500),
+            ("keys/public.rs", 0o444),
+        ] {
+            assert_eq!(mode(&stable.join(path)), expected, "{path} {when}");
+        }
+    };
+    expect("as copied");
+
+    for (path, loosened) in [("group.rs", 0o440), ("listed.rs", 0o444), ("keys", 0o550)] {
+        set(&stable.join(path), loosened);
+    }
+    assert_eq!(
+        stabilize(&real, &root).unwrap().as_deref(),
+        Some(stable.as_path())
+    );
+    expect("once reused");
+}
+
 #[cfg(unix)]
 #[test]
 fn permissions_are_not_changed_through_a_symlink() {
@@ -363,8 +461,7 @@ fn permissions_are_not_changed_through_a_symlink() {
         &[(PathBuf::from("generated.rs"), false)],
         &[],
     );
-    let source = std::fs::metadata(real.join("generated.rs")).unwrap();
-    assert!(make_read_only(&link, &source).is_err());
+    assert!(make_read_only(&link, &real.join("generated.rs")).is_err());
 
     let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o644);
@@ -779,9 +876,8 @@ fn retired_sources_are_hidden_and_swept_even_without_limits() {
     let root = directory.path().join("out-dirs");
     let retired = root.join(format!("{}.retired-123-leftover", "a".repeat(64)));
     write_tree(&retired, &[("sub/generated.rs", b"leftover")]);
-    let metadata = std::fs::metadata(&retired).unwrap();
-    make_directory_read_only(&retired.join("sub"), &metadata).unwrap();
-    make_directory_read_only(&retired, &metadata).unwrap();
+    make_directory_read_only(&retired.join("sub"), &retired).unwrap();
+    make_directory_read_only(&retired, &retired).unwrap();
     let measured = stats(&root).unwrap();
     assert_eq!(measured.remaining_directories, 0);
     assert_eq!(measured.remaining_bytes, 8);

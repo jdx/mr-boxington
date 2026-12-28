@@ -788,22 +788,19 @@ fn materialize(
             // taking the copy for a changed input and compiling the unit again.
             // Through a read-only handle, since a build script may have made
             // the file read-only and the copy keeps its mode.
-            let metadata = std::fs::metadata(&source)?;
-            crate::materialize::set_modified(&destination, metadata.modified()?)?;
+            let modified = std::fs::metadata(&source)?.modified()?;
+            crate::materialize::set_modified(&destination, modified)?;
             // Read-only: the tree is shared by every checkout whose generated
             // sources match, and a write through one compilation would leave
             // it disagreeing with its own name. A compilation that writes into
             // `OUT_DIR` fails loudly here rather than corrupting the others.
-            make_read_only(&destination, &metadata)?;
+            make_read_only(&destination, &source)?;
         }
         // The directories too, or a file could be unlinked and replaced
         // through its writable parent. Deepest last, so the walk above them
         // could still create them.
         for directory in directories.iter().rev() {
-            make_directory_read_only(
-                &staging.join(directory),
-                &std::fs::metadata(real.join(directory))?,
-            )?;
+            make_directory_read_only(&staging.join(directory), &real.join(directory))?;
         }
         Ok(())
     })();
@@ -843,9 +840,7 @@ fn materialize(
         // entry.
         // A tree that could not be protected is not left standing: the next
         // process would take it for a finished one.
-        Ok(()) => match std::fs::metadata(real)
-            .and_then(|metadata| make_directory_read_only(stable, &metadata))
-        {
+        Ok(()) => match make_directory_read_only(stable, real) {
             Ok(()) => Ok(()),
             Err(error) => {
                 let _ = remove_tree(stable);
@@ -902,12 +897,11 @@ fn withdraw_access(real: &Path, stable: &Path, files: &[(PathBuf, bool)], direct
             // One handle to look and to change, so whatever is at this path
             // can only lose access.
             let entry = open_entry(&shared)?;
-            let metadata = entry.metadata()?;
-            let given = metadata.permissions().mode() & 0o777;
-            let own = std::fs::symlink_metadata(real.join(path))?;
+            let given = entry.metadata()?.permissions().mode() & 0o777;
+            let own = std::fs::File::open(real.join(path))?;
             // Only the owner's bits are kept regardless: this user has to read
             // the tree.
-            let kept = given & (access_for_others(&metadata, &own) | 0o700);
+            let kept = given & (access_for_others(&entry, &own)? | 0o700);
             if kept != given {
                 entry.set_permissions(std::fs::Permissions::from_mode(kept))?;
             }
@@ -939,49 +933,95 @@ fn open_entry(path: &Path) -> std::io::Result<std::fs::File> {
 ///
 /// A copy takes the cache directory's group where that is setgid, and always
 /// on macOS. The source's group permissions are not meant for that group, whose
-/// members may be in either class of the source: they get what both allow.
+/// members may be in either class of the source: they get what both allow. So
+/// do the users that an access control list on the copy names, since its group
+/// permissions are the most that any of them can have.
+///
+/// Those of a source with such a list do not say what its group can do, so its
+/// copy is for this user alone.
 #[cfg(unix)]
-fn access_for_others(copy: &std::fs::Metadata, source: &std::fs::Metadata) -> u32 {
+fn access_for_others(copy: &std::fs::File, source: &std::fs::File) -> std::io::Result<u32> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    let mode = source.permissions().mode() & 0o077;
-    if copy.gid() == source.gid() {
-        return mode;
+    if has_access_list(source)? {
+        return Ok(0);
+    }
+    let metadata = source.metadata()?;
+    let mode = metadata.permissions().mode() & 0o077;
+    if copy.metadata()?.gid() == metadata.gid() && !has_access_list(copy)? {
+        return Ok(mode);
     }
     let both = (mode >> 3) & mode;
-    both << 3 | both
+    Ok(both << 3 | both)
+}
+
+/// Whether a file has a POSIX access control list beyond its mode. Files
+/// inherit one from a directory that has a default list.
+#[cfg(target_os = "linux")]
+fn has_access_list(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: the descriptor is open, the name is NUL-terminated, and a size
+    // of zero asks for the length without writing to the buffer.
+    let length = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            c"system.posix_acl_access".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if length >= 0 {
+        return Ok(length > 0);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        // No list, or a filesystem or kernel without them.
+        Some(libc::ENODATA | libc::EOPNOTSUPP | libc::ENOSYS) => Ok(false),
+        _ => Err(error),
+    }
+}
+
+/// The lists of other systems are separate from the mode, and not looked at.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn has_access_list(_: &std::fs::File) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// Make a copy read-only, for the users who can read what it is a copy of.
 #[cfg(unix)]
-fn make_read_only(path: &Path, source: &std::fs::Metadata) -> std::io::Result<()> {
+fn make_read_only(path: &Path, source: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
+    let source = std::fs::File::open(source)?;
     // The executable bit is part of the tree's name, so the owner's stands for
     // any that the source has.
-    let owner = if is_executable(source) { 0o500 } else { 0o400 };
+    let owner = if is_executable(&source.metadata()?) {
+        0o500
+    } else {
+        0o400
+    };
     let copy = open_entry(path)?;
-    let mode = access_for_others(&copy.metadata()?, source) & 0o055 | owner;
+    let mode = access_for_others(&copy, &source)? & 0o055 | owner;
     copy.set_permissions(std::fs::Permissions::from_mode(mode))
 }
 
 #[cfg(not(unix))]
-fn make_read_only(path: &Path, _source: &std::fs::Metadata) -> std::io::Result<()> {
+fn make_read_only(path: &Path, _source: &Path) -> std::io::Result<()> {
     let mut permissions = std::fs::metadata(path)?.permissions();
     permissions.set_readonly(true);
     std::fs::set_permissions(path, permissions)
 }
 
 #[cfg(unix)]
-fn make_directory_read_only(path: &Path, source: &std::fs::Metadata) -> std::io::Result<()> {
+fn make_directory_read_only(path: &Path, source: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     let copy = open_entry(path)?;
-    let mode = access_for_others(&copy.metadata()?, source) & 0o055 | 0o500;
+    let mode = access_for_others(&copy, &std::fs::File::open(source)?)? & 0o055 | 0o500;
     copy.set_permissions(std::fs::Permissions::from_mode(mode))
 }
 
 /// Windows has no directory permission that stops entries being replaced,
 /// only the file attribute, which the files already carry.
 #[cfg(not(unix))]
-fn make_directory_read_only(_path: &Path, _source: &std::fs::Metadata) -> std::io::Result<()> {
+fn make_directory_read_only(_path: &Path, _source: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
