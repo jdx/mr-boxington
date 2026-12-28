@@ -300,7 +300,7 @@ fn only_spellings_of_one_volume_and_path_are_worth_resolving() {
 
 #[cfg(unix)]
 #[test]
-fn a_parent_manifest_does_not_claim_a_directory_reached_through_a_symlink() {
+fn a_parent_manifest_claims_a_directory_reached_through_a_symlink() {
     use std::os::unix::fs::symlink;
 
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -312,8 +312,16 @@ fn a_parent_manifest_does_not_claim_a_directory_reached_through_a_symlink() {
     let linked = include.join("linked/nested");
 
     assert_eq!(
-        minimal_manifest_directories(BTreeSet::from([include.clone(), linked.clone()])),
-        [include, linked]
+        minimal_manifest_directories(BTreeSet::from([include.clone(), linked])),
+        std::slice::from_ref(&include)
+    );
+
+    // The walk stays out of a system root, so its parent does not cover it.
+    symlink("/usr/include", include.join("system")).expect("directory symlink");
+    let system = include.join("system");
+    assert_eq!(
+        minimal_manifest_directories(BTreeSet::from([include.clone(), system.clone()])),
+        [include, system]
     );
 }
 
@@ -1092,4 +1100,237 @@ fn restoring_directory_mtime_does_not_hide_a_new_header() {
         .set_modified(modified)
         .unwrap();
     assert_ne!(before, include_manifest(root.path(), &mut 0).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_header_added_behind_a_symlinked_directory_changes_the_manifest() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let include = workspace.path().join("include");
+    let nested = workspace.path().join("elsewhere/nested");
+    let further = workspace.path().join("further");
+    std::fs::create_dir_all(&include).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(&further).unwrap();
+    // The name of a link does not say whether an include can go through it.
+    symlink("../elsewhere", include.join("sub-1.2")).unwrap();
+    symlink("../../further", nested.join("more")).unwrap();
+    let manifest = || include_manifest(&include, &mut 0).unwrap();
+
+    let before = manifest();
+    for directory in [workspace.path().join("elsewhere"), nested, further] {
+        let header = directory.join("v.h");
+        std::fs::write(&header, "").unwrap();
+        assert_ne!(before, manifest(), "{}", header.display());
+        std::fs::remove_file(&header).unwrap();
+        // An object there still changes nothing.
+        std::fs::write(directory.join("v.o"), "").unwrap();
+        assert_eq!(before, manifest());
+    }
+}
+
+#[cfg(unix)]
+fn listed_names(directory: &Path, budget: &mut usize) -> Result<Vec<String>, CcBypassReason> {
+    include_names_with(directory, budget, &|path| std::fs::read_dir(path), false)
+}
+
+/// Each directory is listed once, under a spelling that does not depend on the
+/// order of a listing, so links that form cycles end.
+#[cfg(unix)]
+#[test]
+fn symlinked_directories_that_form_cycles_are_listed_once() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let include = workspace.path().join("include");
+    write(&include, "real/a.h", "");
+    write(&workspace.path().join("outside"), "deep/b.h", "");
+    symlink(".", include.join("self")).unwrap();
+    symlink("../real", include.join("real/again")).unwrap();
+    // Leads back to `include` and to a tree another link has listed.
+    symlink("..", include.join("up")).unwrap();
+    symlink("../outside/deep", include.join("deep")).unwrap();
+    // Names no directory, so it stays a file name.
+    symlink("missing", include.join("dangling")).unwrap();
+
+    let mut budget = 0;
+    let names = listed_names(&include, &mut budget).unwrap();
+    assert_eq!(
+        names,
+        [
+            "dangling",
+            "deep/b.h",
+            "real/a.h",
+            "real/again//real",
+            "self//",
+            "up/include//",
+            "up/outside/deep//deep",
+        ]
+    );
+    // The budget runs out exactly where the walk needs one entry more.
+    let spent = budget;
+    let mut budget = MAX_MANIFEST_ENTRIES - spent;
+    listed_names(&include, &mut budget).unwrap();
+    assert_eq!(budget, MAX_MANIFEST_ENTRIES);
+    assert!(matches!(
+        listed_names(&include, &mut (MAX_MANIFEST_ENTRIES - spent + 1)),
+        Err(CcBypassReason::TooManyInputs)
+    ));
+
+    // One that cannot be followed at all might hold anything.
+    symlink("ring", include.join("ring")).unwrap();
+    assert!(matches!(
+        listed_names(&include, &mut 0),
+        Err(CcBypassReason::InputRead { .. })
+    ));
+}
+
+/// A link can lead to a tree of any size, so reading one costs budget even
+/// where nothing in it could answer an include.
+#[cfg(unix)]
+#[test]
+fn everything_behind_a_symlinked_directory_counts_against_the_budget() {
+    let workspace = tempfile::tempdir().unwrap();
+    let include = workspace.path().join("include");
+    let outside = workspace.path().join("outside");
+    std::fs::create_dir_all(&include).unwrap();
+    for name in ["a.o", "empty/b.o", "c.h"] {
+        write(&outside, name, "");
+        write(&include, name, "");
+    }
+
+    let mut budget = 0;
+    assert_eq!(listed_names(&include, &mut budget).unwrap(), ["c.h"]);
+    assert_eq!(budget, 1);
+
+    std::os::unix::fs::symlink(&outside, include.join("link")).unwrap();
+    budget = 0;
+    let names = listed_names(&include, &mut budget).unwrap();
+    assert_eq!(names, ["c.h", "link/c.h"]);
+    // `c.h`, the link, and the three files and one directory it leads to.
+    assert_eq!(budget, 6);
+}
+
+/// The walk can meet a directory through more links than the system follows in
+/// one path, while the compiler gets there through two. How many it follows
+/// differs between systems, so the short way leads to each directory in turn.
+#[cfg(unix)]
+#[test]
+fn a_directory_behind_a_long_chain_of_symlinks_is_listed() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let include = workspace.path().join("include");
+    std::fs::create_dir_all(&include).unwrap();
+    let last = 60;
+    for number in 0..=last {
+        std::fs::create_dir(workspace.path().join(format!("d{number}"))).unwrap();
+    }
+    for number in 0..last {
+        symlink(
+            format!("../d{}", number + 1),
+            workspace.path().join(format!("d{number}/a")),
+        )
+        .unwrap();
+    }
+    symlink("../d0", include.join("a")).unwrap();
+    let directories = BTreeSet::from([include.clone(), include.join("z/a")]);
+    for number in 0..last {
+        symlink(format!("../d{number}"), include.join("z")).unwrap();
+        let before = manifest_snapshot(&directories).unwrap();
+        let header = workspace.path().join(format!("d{}/value.h", number + 1));
+        std::fs::write(&header, "").unwrap();
+        assert_ne!(
+            before,
+            manifest_snapshot(&directories).unwrap(),
+            "{}",
+            header.display()
+        );
+        std::fs::remove_file(header).unwrap();
+        std::fs::remove_file(include.join("z")).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_into_a_system_root_is_not_followed() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempfile::tempdir().unwrap();
+    // Not every machine has it, and a dangling link stays a name as well.
+    symlink("/usr/include", workspace.path().join("system")).unwrap();
+    assert_eq!(listed_names(workspace.path(), &mut 0).unwrap(), ["system"]);
+}
+
+/// Links count as they are found, not once the rest of the tree has been read.
+#[cfg(unix)]
+#[test]
+fn a_scan_stops_at_the_symlink_that_exceeds_the_budget() {
+    let workspace = tempfile::tempdir().unwrap();
+    let include = workspace.path().join("include");
+    write(&include, "sub/a.h", "");
+    std::fs::create_dir(workspace.path().join("outside")).unwrap();
+    std::os::unix::fs::symlink("../outside", include.join("link")).unwrap();
+
+    let read = std::cell::Cell::new(0);
+    let read_dir = |path: &Path| {
+        read.set(read.get() + 1);
+        std::fs::read_dir(path)
+    };
+    assert!(matches!(
+        include_names_with(&include, &mut { MAX_MANIFEST_ENTRIES }, &read_dir, false),
+        Err(CcBypassReason::TooManyInputs)
+    ));
+    assert_eq!(read.get(), 1);
+}
+
+/// Each link leads on to the next, so each name is longer than the last.
+#[cfg(unix)]
+#[test]
+fn a_chain_of_symlinks_with_long_names_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let name = "n".repeat(200);
+    let count = MAX_LINK_NAME_BYTES / name.len() + 1;
+    for number in 0..=count {
+        std::fs::create_dir(workspace.path().join(format!("d{number}"))).unwrap();
+    }
+    for number in 0..count {
+        let link = workspace.path().join(format!("d{number}/{name}"));
+        symlink(format!("../d{}", number + 1), link).unwrap();
+    }
+    assert!(matches!(
+        listed_names(&workspace.path().join("d0"), &mut 0),
+        Err(CcBypassReason::TooManyInputs)
+    ));
+    // One link fewer stays within the limit.
+    assert!(listed_names(&workspace.path().join("d1"), &mut 0).is_ok());
+}
+
+/// A directory that vanishes once a link to it was followed held something the
+/// scan did not see. One that is not behind a link stays nothing.
+#[cfg(unix)]
+#[test]
+fn a_directory_that_vanishes_behind_a_symlink_is_refused() {
+    let workspace = tempfile::tempdir().unwrap();
+    let include = workspace.path().join("include");
+    let outside = workspace.path().join("outside");
+    std::fs::create_dir_all(include.join("gone")).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let vanish = |path: &Path| {
+        if path.ends_with("gone") || path.ends_with("outside") {
+            std::fs::remove_dir(path).unwrap();
+        }
+        std::fs::read_dir(path)
+    };
+    assert!(include_names_with(&include, &mut 0, &vanish, false).is_ok());
+
+    std::os::unix::fs::symlink(&outside, include.join("link")).unwrap();
+    assert!(matches!(
+        include_names_with(&include, &mut 0, &vanish, false),
+        Err(CcBypassReason::InputRead { .. })
+    ));
 }

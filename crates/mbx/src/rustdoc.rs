@@ -91,6 +91,8 @@ struct Action {
     file_mappings: Vec<(String, String)>,
     inputs: BTreeMap<String, CacheDigest>,
     covered: BTreeSet<PathBuf>,
+    /// What rustdoc loads and never reports, from [`compiler_files`].
+    compiler_files: BTreeMap<String, Option<String>>,
 }
 
 struct Invocation {
@@ -241,6 +243,7 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
         let bytes = action.descriptor(&observed, |name| std::env::var_os(name))?;
         // After hashing, so a write between rustdoc's read and ours is seen.
         action.verify_unchanged_since(&observed, started_at)?;
+        action.verify_compiler_files(rustdoc, &invocation)?;
         Ok((observed, bytes))
     });
     let (observed, action_bytes) = match keyed {
@@ -571,8 +574,15 @@ impl Action {
             &mut covered,
         )?;
         collect_argument_inputs(&invocation.arguments, &mappings, &mut inputs)?;
+        let identity = String::from_utf8(identity.stdout)?;
         Ok(Self {
-            rustdoc: String::from_utf8(identity.stdout)?,
+            compiler_files: compiler_files(
+                &rustdoc,
+                &identity,
+                &invocation.arguments,
+                std::env::var_os("RUST_TARGET_PATH").as_deref(),
+            )?,
+            rustdoc: identity,
             arguments,
             file_mappings: file_mappings(&mappings, std::env::var_os("OUT_DIR").map(PathBuf::from)),
             mappings,
@@ -610,7 +620,8 @@ impl Action {
             .cloned()
             .chain(keyed)
             .chain(observed.environment.iter().cloned());
-        let environment = action_environment(names, &self.mappings, &lookup);
+        let mut environment = action_environment(names, &self.mappings, &lookup);
+        environment.extend(self.compiler_files.clone());
         let discovered = observed
             .files
             .iter()
@@ -668,6 +679,122 @@ impl Action {
         }
         Ok(())
     }
+
+    /// Refuse a run during which what [`compiler_files`] keys changed.
+    fn verify_compiler_files(&self, rustdoc: &OsStr, invocation: &Invocation) -> Result<()> {
+        let rustdoc = resolve_executable(rustdoc)?;
+        let after = compiler_files(
+            &rustdoc,
+            &self.rustdoc,
+            &invocation.arguments,
+            std::env::var_os("RUST_TARGET_PATH").as_deref(),
+        )?;
+        if after != self.compiler_files {
+            bail!(
+                "the target specification or a sysroot library changed while rustdoc was running"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Key entries for a custom target specification, and for the libraries of an
+/// explicit `--sysroot`. Rustdoc's dep-info names neither.
+fn compiler_files(
+    rustdoc: &Path,
+    identity: &str,
+    arguments: &[OsString],
+    target_path: Option<&OsStr>,
+) -> Result<BTreeMap<String, Option<String>>> {
+    let target = crate::rustc::flag_value(arguments, "--target");
+    let sysroot = crate::rustc::flag_value(arguments, "--sysroot").map(PathBuf::from);
+    let in_own_sysroot = sysroot.is_none()
+        && target.as_deref().is_some_and(|target| {
+            !target.ends_with(".json")
+                && crate::rustc::target_path_specification(target, target_path).is_none()
+        });
+    let program = if in_own_sysroot {
+        sysroot_program(rustdoc, identity)?
+    } else {
+        rustdoc.to_path_buf()
+    };
+    let mut files = crate::rustc::loaded_files(
+        program.as_os_str(),
+        &std::env::current_dir()?,
+        target.as_deref(),
+        sysroot.as_deref(),
+        target_path,
+        || {
+            identity
+                .lines()
+                .find_map(|line| line.strip_prefix("host: "))
+                .map(str::to_owned)
+                .ok_or_else(|| eyre::eyre!("rustdoc does not say which host it runs on"))
+        },
+    )?;
+    // One given by its path.
+    if let Some(path) = target.filter(|target| target.ends_with(".json")) {
+        files.insert(
+            "mbx=target-specification".into(),
+            Some(CacheDigest::blake3_file(Path::new(&path))?.hash),
+        );
+    }
+    Ok(files)
+}
+
+/// The program that shows which sysroot `rustdoc` uses, where a `--target`
+/// name may have a specification.
+///
+/// Rustdoc has no stable `--print sysroot`. A link to one is followed into its
+/// toolchain, where a script is not believed: it can run a rustdoc from
+/// anywhere. A proxy that picks a toolchain when it runs, such as rustup's
+/// `~/.cargo/bin/rustdoc`, is the same program as the rustc beside it, which
+/// can be asked. Any other rustc there may belong to another toolchain, even
+/// at the same release. Without an answer the name could be a custom target
+/// whose specification is not keyed, so this is an error.
+fn sysroot_program(rustdoc: &Path, identity: &str) -> Result<PathBuf> {
+    let resolved = std::fs::canonicalize(rustdoc)?;
+    if crate::rustc::toolchain_root(&resolved).is_some() && !is_script(&resolved)? {
+        return Ok(resolved);
+    }
+    // By content, since a proxy can be a link or a copy.
+    let same_program = |other: &Path| -> Result<bool> {
+        Ok(rustdoc.metadata()?.len() == other.metadata()?.len()
+            && CacheDigest::blake3_file(rustdoc)? == CacheDigest::blake3_file(other)?)
+    };
+    let release = |identity: &str| {
+        ["release: ", "commit-hash: ", "host: "].map(|field| {
+            identity
+                .lines()
+                .find_map(|line| line.strip_prefix(field))
+                .map(str::to_owned)
+        })
+    };
+    // Keeps an extension or a version suffix.
+    let rustc = rustdoc
+        .file_name()
+        .and_then(OsStr::to_str)
+        .filter(|name| name.contains("rustdoc"))
+        .map(|name| rustdoc.with_file_name(name.replace("rustdoc", "rustc")));
+    if let Some(rustc) = rustc
+        && same_program(&rustc).unwrap_or(false)
+        && let Ok(output) = Command::new(&rustc).arg("-vV").output()
+        && output.status.success()
+        && release(&String::from_utf8_lossy(&output.stdout)) == release(identity)
+        && crate::rustc::compiler_sysroot(rustc.as_os_str()).is_some()
+    {
+        return Ok(rustc);
+    }
+    bail!("cannot find rustdoc's sysroot to look for a target specification in")
+}
+
+fn is_script(program: &Path) -> Result<bool> {
+    let batch = program.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+    });
+    let mut start = Vec::new();
+    File::open(program)?.take(2).read_to_end(&mut start)?;
+    Ok(batch || start == b"#!")
 }
 
 /// The digest of the value rustdoc sees for each named variable.
@@ -1367,6 +1494,7 @@ mod tests {
             package_variables: Vec::new(),
             inputs: BTreeMap::new(),
             covered: BTreeSet::new(),
+            compiler_files: BTreeMap::new(),
         }
     }
 
@@ -1403,6 +1531,113 @@ mod tests {
         assert_eq!(quiet, noisy);
         assert!(!noisy.contains("UNRELATED_VARIABLE"));
         assert!(!noisy.contains("unrelated-value"));
+    }
+
+    /// Rustdoc's dep-info names neither, so documentation made from the old
+    /// ones would otherwise be restored.
+    #[test]
+    fn a_target_specification_and_sysroot_libraries_are_keyed_by_content() {
+        let directory = tempfile::tempdir().unwrap();
+        let identity = "rustdoc 1.102.0\nhost: x86_64-unknown-linux-gnu\n";
+        let files = |arguments: &[&str]| {
+            let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+            compiler_files(Path::new("rustdoc"), identity, &arguments, None)
+        };
+        assert!(files(&["src/lib.rs"]).unwrap().is_empty());
+
+        let specification = directory.path().join("custom.json");
+        let named = specification.to_str().unwrap();
+        assert!(files(&["--target", named]).is_err(), "it does not exist");
+        std::fs::write(&specification, r#"{"os": "none"}"#).unwrap();
+        let before = files(&["--target", named]).unwrap();
+        assert_eq!(before, files(&[&format!("--target={named}")]).unwrap());
+        std::fs::write(&specification, r#"{"os": "hermit"}"#).unwrap();
+        assert_ne!(before, files(&["--target", named]).unwrap());
+
+        let sysroot = directory.path().join("sysroot");
+        let host = sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/lib");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(host.join("libcore.rlib"), "old").unwrap();
+        let arguments = ["--sysroot", sysroot.to_str().unwrap()];
+        let before = files(&arguments).unwrap();
+        assert!(!before.is_empty());
+        std::fs::write(host.join("libcore.rlib"), "newer").unwrap();
+        assert_ne!(before, files(&arguments).unwrap());
+    }
+
+    /// Rustdoc cannot be asked for its sysroot, and a rustup proxy's location
+    /// does not show it.
+    #[cfg(unix)]
+    #[test]
+    fn a_target_specification_is_found_for_a_rustdoc_outside_its_toolchain() {
+        let directory = tempfile::tempdir().unwrap();
+        let sysroot = directory.path().join("sysroot");
+        let specification = sysroot.join("lib/rustlib/mine/target.json");
+        std::fs::create_dir_all(specification.parent().unwrap()).unwrap();
+        std::fs::write(&specification, r#"{"os": "none"}"#).unwrap();
+        let identity = |release: &str| {
+            format!("release: {release}\ncommit-hash: abc\nhost: x86_64-unknown-linux-gnu\n")
+        };
+        let bin = directory.path().join("proxies/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let rustdoc = bin.join("rustdoc");
+        std::fs::write(&rustdoc, "a wrapper").unwrap();
+        let arguments = |target: &str| ["--target", target].map(OsString::from);
+        let files = |release: &str, target: &str| {
+            compiler_files(&rustdoc, &identity(release), &arguments(target), None)
+        };
+        assert!(files("1.102.0", "mine").is_err(), "nothing to ask");
+
+        // `RUST_TARGET_PATH` comes first, and needs no sysroot.
+        let specs = directory.path().join("specs");
+        std::fs::create_dir_all(&specs).unwrap();
+        std::fs::write(specs.join("mine.json"), "{}").unwrap();
+        let on_path = compiler_files(
+            &rustdoc,
+            &identity("1.102.0"),
+            &arguments("mine"),
+            Some(specs.as_os_str()),
+        );
+        assert!(!on_path.unwrap().is_empty());
+
+        // Written by a child process: a test that forks while this one holds
+        // the script open for writing would make running it fail.
+        let status = Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$2" >"$1" && chmod 755 "$1""#, "sh"])
+            .arg(bin.join("rustc"))
+            .arg(format!(
+                "#!/bin/sh\nif [ \"$1\" = -vV ]; then printf '%s' '{}'; else echo '{}'; fi\n",
+                identity("1.102.0"),
+                sysroot.display()
+            ))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(files("1.102.0", "mine").is_err(), "another program's rustc");
+        std::fs::remove_file(&rustdoc).unwrap();
+        std::os::unix::fs::symlink("rustc", &rustdoc).unwrap();
+        assert!(files("1.101.0", "mine").is_err(), "another release");
+        let before = files("1.102.0", "mine").unwrap();
+        assert!(!before.is_empty());
+        assert!(files("1.102.0", "built-in").unwrap().is_empty());
+        std::fs::write(&specification, r#"{"os": "hermit"}"#).unwrap();
+        let after = files("1.102.0", "mine").unwrap();
+        assert_ne!(before, after);
+
+        // A link into a toolchain uses that one, not the rustc beside the link.
+        let other = directory.path().join("other");
+        std::fs::create_dir_all(other.join("bin")).unwrap();
+        std::fs::create_dir_all(other.join("lib/rustlib/mine")).unwrap();
+        std::fs::write(other.join("lib/rustlib/mine/target.json"), "{}").unwrap();
+        std::fs::write(other.join("bin/rustdoc"), "rustdoc").unwrap();
+        std::fs::remove_file(&rustdoc).unwrap();
+        std::os::unix::fs::symlink(other.join("bin/rustdoc"), &rustdoc).unwrap();
+        let linked = files("1.102.0", "mine").unwrap();
+        assert!(!linked.is_empty());
+        assert_ne!(linked, after);
+        // A script there may run a rustdoc from somewhere else.
+        std::fs::write(other.join("bin/rustdoc"), "#!/bin/sh\n").unwrap();
+        assert!(files("1.102.0", "mine").is_err(), "a wrapper script");
     }
 
     #[test]

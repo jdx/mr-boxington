@@ -16,6 +16,10 @@ fn bypass_kinds_are_stable_and_field_independent() {
             "unknown-flag",
         ),
         (CcBypassReason::MissingValue("-o".into()), "missing-value"),
+        (
+            CcBypassReason::SysrootRelativeDirectory("=/include".into()),
+            "sysroot-relative-directory",
+        ),
         (CcBypassReason::CompilerQuery, "compiler-query"),
         (CcBypassReason::NotACompile, "not-a-compile"),
         (
@@ -1620,7 +1624,8 @@ fn predictions_round_trip_through_normalized_names() {
     assert!(
         prediction
             .inputs
-            .contains(&"${workspace}/src/a.c".to_string())
+            .iter()
+            .any(|i| i == "${workspace}/src/a.c")
     );
     assert!(
         prediction
@@ -2960,5 +2965,68 @@ fn configuration_files_obey_the_refusals_of_the_command_line() {
         &["-Xlinker", "--coverage", "-DVALUE=-march=native"],
     ] {
         check(options).unwrap_or_else(|error| panic!("{options:?}: {error}"));
+    }
+}
+
+/// The driver looks for these beneath a sysroot, so their names say nothing
+/// about where a header that shadows another would appear.
+#[test]
+fn include_directories_relative_to_the_sysroot_are_reported() {
+    let relative_in = |family, environment: &BTreeMap<String, Option<String>>, options: &[&str]| {
+        let arguments = options
+            .iter()
+            .chain(&["-c", "src/a.c", "-o", "a.o"])
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        CcInvocation::parse(&arguments)
+            .unwrap()
+            .sysroot_relative_dir(family, environment)
+    };
+    let relative = |options: &[&str]| {
+        let found = relative_in(CcCompilerFamily::Gcc, &BTreeMap::new(), options);
+        // Only GCC gives `$SYSROOT` a meaning.
+        let literal = options.iter().any(|option| option.contains("$SYSROOT"));
+        for family in [CcCompilerFamily::Clang, CcCompilerFamily::AppleClang] {
+            assert_eq!(
+                relative_in(family, &BTreeMap::new(), options),
+                found.clone().filter(|_| !literal),
+                "{family:?} {options:?}"
+            );
+        }
+        found
+    };
+
+    for directory in ["=/include", "=include", "$SYSROOT/include"] {
+        let expected = Some(PathBuf::from(directory));
+        assert_eq!(relative(&[&format!("-I{directory}")]), expected);
+        for flag in ["-I", "-isystem", "-iquote", "-idirafter"] {
+            assert_eq!(relative(&["-Ib", flag, directory]), expected, "{flag}");
+        }
+    }
+    assert_eq!(relative(&["-Ia=b", "-I./=/a", "-isysroot", "/sdk"]), None);
+    // A file is never looked for there.
+    assert_eq!(relative(&["-include", "=/a.h"]), None);
+
+    let listed = std::env::join_paths(["late", "=/a"]).unwrap();
+    let listed = Some(listed.into_string().unwrap());
+    // GCC takes the variable's entries literally.
+    for (family, name, expected) in [
+        (CcCompilerFamily::Clang, "CPATH", Some("=/a")),
+        (CcCompilerFamily::AppleClang, "CPATH", Some("=/a")),
+        (CcCompilerFamily::Gcc, "CPATH", None),
+        (CcCompilerFamily::Clang, "C_INCLUDE_PATH", None),
+    ] {
+        let environment = BTreeMap::from([(name.to_string(), listed.clone())]);
+        assert_eq!(
+            relative_in(family, &environment, &[]),
+            expected.map(PathBuf::from),
+            "{family:?} {name}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let environment = BTreeMap::from([("CPATH".to_string(), listed)]);
+        let found = relative_in(CcCompilerFamily::Msvc, &environment, &["-I=/a"]);
+        assert_eq!(found, None);
     }
 }

@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const ADAPTER: &str = "cc";
 // Keep the extended prediction payload out of older shims' manifests and
@@ -74,6 +74,11 @@ const fn has_prefix(name: &str, prefix: &str) -> bool {
         None => false,
     }
 }
+
+/// How long the answer about a fleet promise may take before the include
+/// directories are scanned again even though no claim came of it. Longer than
+/// most round trips, so that only an answer that was waited for costs that.
+const RESCAN_AFTER: Duration = Duration::from_millis(100);
 
 /// Compile one C or C++ translation unit, consulting the cache around it.
 ///
@@ -121,10 +126,17 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
         // alias. It is output text, so it must also be part of the action key.
         environment.insert("PWD".into(), std::env::var("PWD").ok());
     }
-    if identity.family.is_msvc()
-        && let Some(names) = msvc_include_names(&environment, &working_dir)?
-    {
-        environment.insert(INCLUDE_NAMES_KEY.into(), Some(names));
+    let mut unknown_names = None;
+    if identity.family.is_msvc() {
+        match msvc_include_names(&environment, &working_dir) {
+            Ok(None) => {}
+            Ok(Some(names)) => {
+                environment.insert(INCLUDE_NAMES_KEY.into(), Some(names));
+            }
+            // Only the cache is refused. Returning the error here would also
+            // run the compiler without a permit.
+            Err(error) => unknown_names = Some(error.downcast::<CcBypassReason>()?),
+        }
     }
     let mut context = CcActionContext {
         compiler: identity,
@@ -150,7 +162,19 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // key, so bypassing here would leave the compilation permanently uncached,
     // with the same stale prediction failing the same way on every later build.
     // Falling through compiles and republishes, which replaces it.
-    let found = find_prediction(&invocation_digest, &earlier_digest)?;
+    //
+    // Nor is one used, wherever it came from, when the headers a search
+    // directory holds are unknown: it may predate a header that now shadows
+    // one it names. Such a compilation still waits for its permit below.
+    let unknown_search = invocation
+        .sysroot_relative_dir(context.compiler.family, &context.environment)
+        .map(CcBypassReason::SysrootRelativeDirectory)
+        .or(unknown_names);
+    let found = if unknown_search.is_some() {
+        None
+    } else {
+        find_prediction(&invocation_digest, &earlier_digest)?
+    };
     let usable = found.and_then(|mut prediction| {
         let _phase = crate::phase_timing::phase("key");
         let discovered = prediction
@@ -232,16 +256,19 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // permit: another build compiling this exact invocation right now is
     // waited for rather than duplicated, and the prediction a finished
     // flight left behind is one more chance to restore. Never in verify
-    // mode, whose whole point is running the compiler.
-    let mut flight = if verify {
-        None
-    } else {
-        crate::scheduler::flight(
-            PREDICTION_ADAPTER,
-            &invocation_digest.hash,
-            &compilation_name(&invocation),
-        )
-    };
+    // mode, whose whole point is running the compiler, nor for a result that
+    // will not be published, which nobody should wait for.
+    let mut flight =
+        if verify || unknown_search.is_some() || unknown_include_names(&context.compiler).is_some()
+        {
+            None
+        } else {
+            crate::scheduler::flight(
+                PREDICTION_ADAPTER,
+                &invocation_digest.hash,
+                &compilation_name(&invocation),
+            )
+        };
     if let Some(flight) = &mut flight
         // Only when the payload can say something this session's own lookup
         // has not already said: either we waited and it is freshly
@@ -278,10 +305,21 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     if let Some(flight) = &mut flight {
         flight.finish_restore(false);
     }
+    // Taken before the compiler runs: the manifest that lands in the key is
+    // computed afterwards, and comparing the two is what stops a header that
+    // appeared mid-compile from being recorded as one the compiler had seen.
+    let searchable = searchable_directories(&invocation, &context);
+    let scan = || crate::phase_timing::measure("include_scan", || manifest_snapshot(&searchable));
+    let mut before = match unknown_search {
+        Some(reason) => Err(reason),
+        None => scan(),
+    };
     let mut remote_claim = None;
     // A released flight compiles now rather than wait on a fleet promise; see
-    // the rustc wrapper.
-    if flight.as_ref().is_some_and(|flight| !flight.released()) {
+    // the rustc wrapper. Nor does a compilation without a snapshot ask for one:
+    // it will not be published, and other machines would wait for it.
+    if before.is_ok() && flight.as_ref().is_some_and(|flight| !flight.released()) {
+        let asked = Instant::now();
         match session::request_agent(&[AgentRequest::JoinActionPromise {
             adapter: PREDICTION_ADAPTER.into(),
             invocation: invocation_digest.clone(),
@@ -342,6 +380,12 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
                 "remote flight coordination failed: {error:#}"
             )),
         }
+        // A header generated in the meantime is one the compiler does see.
+        // With the older scan the result would not be published, which a claim
+        // has other machines wait for.
+        if remote_claim.is_some() || asked.elapsed() >= RESCAN_AFTER {
+            before = scan();
+        }
     }
     // Recorded here rather than where the prediction came up empty, because
     // a flight can still turn such a compilation into a real lookup.
@@ -351,11 +395,6 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
 
     let depfile_staging = staging_directory()?;
     let depfile = depfile_staging.path().join("compile.d");
-    // Taken before the compiler runs: the manifest that lands in the key is
-    // computed afterwards, and comparing the two is what stops a header that
-    // appeared mid-compile from being recorded as one the compiler had seen.
-    let searchable = searchable_directories(&invocation, &context);
-    let before = crate::phase_timing::measure("include_scan", || manifest_snapshot(&searchable));
     // The machine-wide permit is taken after every chance to hit the cache,
     // and the timer starts afterwards: time spent waiting for the machine is
     // not time this compilation cost.
@@ -495,6 +534,10 @@ fn publish(
     portable: &Portable,
 ) -> Result<()> {
     let _phase = crate::phase_timing::phase("store");
+    // Nothing read below could make up for a missing snapshot.
+    if let Err(reason) = &before {
+        return Err(reason.clone().into());
+    }
     let input_snapshots = input_snapshots
         .as_ref()
         .map_err(|error| eyre::eyre!(error.to_string()))?;
@@ -1267,7 +1310,13 @@ fn msvc_include_names(
     environment: &BTreeMap<String, Option<String>>,
     working_dir: &Path,
 ) -> Result<Option<String>> {
-    let directories = msvc_search_directories(environment, working_dir)
+    include_names(msvc_search_directories(environment, working_dir))
+}
+
+/// Digest the names of the headers in `directories`, which are searched in this
+/// order. Nothing when every one belongs to the toolset or an SDK.
+fn include_names(directories: Vec<PathBuf>) -> Result<Option<String>> {
+    let directories = directories
         .into_iter()
         .filter(|directory| !is_system_include_path(directory))
         .collect::<Vec<_>>();
@@ -1276,8 +1325,9 @@ fn msvc_include_names(
     }
     let searched = directories.iter().cloned().collect();
     let names = crate::phase_timing::measure("include_scan", || manifest_snapshot(&searched))?;
-    // In search order and without the paths. The key has the variables as
-    // written, and a relative directory resolves differently in each checkout.
+    // In search order and without the paths. The key has the variables or the
+    // configuration as written, and a relative directory resolves differently
+    // in each checkout.
     // One listed within another has no digest of its own.
     let names = directories
         .iter()
@@ -1466,7 +1516,23 @@ fn compiler_identity(
         if let Some(configuration) =
             clang_configuration(&executable, invocation.target_options(), &probe)?
         {
-            probe.push_str(&format!("\nmbx configuration digest: {configuration}"));
+            probe.push_str(&format!(
+                "\nmbx configuration digest: {}",
+                configuration.digest
+            ));
+            // Here rather than among the inputs, which would need a mapped
+            // root, and a configuration file can name directories under none.
+            match configuration_include_names(&configuration.include_dirs) {
+                Ok(None) => {}
+                Ok(Some(names)) => {
+                    probe.push_str(&format!("\nmbx configuration include names: {names}"));
+                }
+                // Only publishing is refused, by `verify_compiler_unchanged`.
+                // An error here would also run the compiler without a permit.
+                Err(error) => {
+                    probe.push_str(&format!("\n{UNKNOWN_INCLUDE_NAMES}{error}"));
+                }
+            }
         }
     }
     let _ = language;
@@ -1476,6 +1542,36 @@ fn compiler_identity(
         target,
         assembler,
     })
+}
+
+/// Starts the line of a compiler's identity that says why the headers in the
+/// directories its configuration files name are not known.
+const UNKNOWN_INCLUDE_NAMES: &str = "mbx configuration include names unknown: ";
+
+/// Why nothing this compiler makes can be published, when that is so.
+fn unknown_include_names(compiler: &CcCompilerIdentity) -> Option<&str> {
+    compiler
+        .version_text
+        .lines()
+        .find_map(|line| line.strip_prefix(UNKNOWN_INCLUDE_NAMES))
+}
+
+/// [`include_names`] for the directories Clang configuration files name.
+fn configuration_include_names(directories: &[PathBuf]) -> Result<Option<String>> {
+    // Which sysroot Clang puts there depends on several options and variables.
+    if let Some(directory) = directories
+        .iter()
+        .find(|directory| directory.as_os_str().as_encoded_bytes().starts_with(b"="))
+    {
+        bail!("{} is relative to the sysroot", directory.display());
+    }
+    let working_dir = std::env::current_dir()?;
+    include_names(
+        directories
+            .iter()
+            .map(|directory| absolute(directory, &working_dir))
+            .collect(),
+    )
 }
 
 /// Digest the configuration files Clang reads for this command line, or
@@ -1494,7 +1590,7 @@ fn clang_configuration(
     executable: &Path,
     selection: &[String],
     description: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<Configuration>> {
     let mut directories = configuration_directories(executable);
     // A wrapper script can choose directories by the working directory, for
     // example with a relative path. Clang itself never does, so what it reports
@@ -1533,7 +1629,7 @@ fn clang_configuration(
         if files.is_empty() {
             return Ok(None);
         }
-        return Ok(Some(configuration_digest(files)?));
+        return Ok(Some(read_configuration(files)?));
     }
     Err(CcBypassReason::CompilerIdentityUnavailable(
         "the compiler keeps changing where it looks for configuration files".into(),
@@ -1602,13 +1698,19 @@ fn configuration_directories_state(directories: &[PathBuf]) -> String {
 }
 
 /// Reject a compilation during which its compiler, or a configuration file the
-/// compiler reads, changed.
+/// compiler reads, changed, or whose configured include directories are unknown.
 fn verify_compiler_unchanged(
     compiler: &OsStr,
     language: CcLanguage,
     arguments: &[OsString],
     before: &CcCompilerIdentity,
 ) -> Result<()> {
+    if let Some(reason) = unknown_include_names(before) {
+        return Err(CcBypassReason::CompilerIdentityUnavailable(format!(
+            "include directory in a configuration file: {reason}"
+        ))
+        .into());
+    }
     if compiler_identity(compiler, language, arguments)? != *before {
         bail!("the compiler or its configuration changed during the compilation");
     }
@@ -1660,17 +1762,31 @@ fn configuration_options(contents: &str) -> Vec<String> {
     options
 }
 
-/// Digest configuration files and the files they include with `@file`.
-fn configuration_digest(files: Vec<PathBuf>) -> Result<String> {
+/// What the configuration files Clang reads amount to.
+#[derive(Debug)]
+struct Configuration {
+    /// Digest of the files and the files they include.
+    digest: String,
+    /// Directories they have Clang search for headers.
+    include_dirs: Vec<PathBuf>,
+}
+
+/// Read configuration files and the files they include with `@file`.
+fn read_configuration(files: Vec<PathBuf>) -> Result<Configuration> {
     let mut digests = Vec::new();
+    let mut include_dirs = Vec::new();
     for file in files {
         // Clang parses the options of each file it finds apart from the others,
         // together with those of the files it includes.
         let mut options = Vec::new();
         expand_configuration(&file, &mut Vec::new(), &mut digests, &mut options)?;
         CcInvocation::check_configuration(&options)?;
+        include_dirs.extend(CcInvocation::configuration_include_dirs(&options));
     }
-    Ok(CacheDigest::blake3(&canonical_json(&digests)?).hash)
+    Ok(Configuration {
+        digest: CacheDigest::blake3(&canonical_json(&digests)?).hash,
+        include_dirs,
+    })
 }
 
 /// More options than any real configuration holds, which files that include
@@ -1704,9 +1820,11 @@ fn expand_configuration(
     let directory = file.parent().unwrap_or(Path::new(""));
     including.push(file.to_path_buf());
     for option in configuration_options(&String::from_utf8_lossy(&contents)) {
-        // Relative to the file that names it, which `<CFGDIR>` stands for.
+        // Which stands for the directory of the file that names it.
+        let option = option.replace("<CFGDIR>", &directory.to_string_lossy());
+        // Relative to the file that names it.
         if let Some(name) = option.strip_prefix('@') {
-            let included = directory.join(name.replace("<CFGDIR>", &directory.to_string_lossy()));
+            let included = directory.join(name);
             expand_configuration(&included, including, digests, options)?;
         } else {
             options.push(option);

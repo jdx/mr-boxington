@@ -48,6 +48,28 @@ missing after the script runs does not prevent later hits. mbx checks only that
 each directory exists, not what it holds. A script whose link paths point into
 the target directory outside `OUT_DIR` is not cached at all.
 
+A script can also write into its own package, such as a gitignored `dist/` that
+the crate reads with `include_str!`. mbx does not restore those files. It
+records which files the script wrote or removed there and puts their contents
+and executable bits into the action key, so the run is replayed only where they
+are already as the script would leave them. A fresh checkout without them, or one whose copies were made from
+other inputs, runs the script. Generated files that are committed are in every
+checkout, so those runs are still shared. mbx does not look in:
+
+- the target directory, and any directory with a `CACHEDIR.TAG`;
+- version-control metadata;
+- another package nested in this one, or anything outside the package.
+
+Two cases are missed:
+
+- A script that finds its file up to date and leaves it alone is recognized only
+  if mbx saw that same compiled script write the file before.
+- A script that clears a directory and fills it again can leave old files in
+  another checkout, if mbx never saw it remove a file of that name.
+
+A script whose list of written file names exceeds 128 KiB, such as one that
+installs `node_modules`, is not cached (`build-script-many-package-files`).
+
 Set `build_script_execution = false` or `MBX_BUILD_SCRIPT_EXECUTION=0` to turn
 off build-script caching while keeping Rust and C/C++ compilation caching.
 
@@ -798,11 +820,26 @@ and those listed in `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, and
 are spelled. A directory one of those variables reaches through `..` is not
 modeled, and the compilation bypasses. For MSVC it also covers the directories
 in `INCLUDE` and `EXTERNAL_INCLUDE` outside the toolset and the Windows SDK.
+For Clang it also covers the directories a configuration file names with `-I`,
+`-isystem`, `-iquote`, `-idirafter`, `-cxx-isystem`, `-isystem-after`,
+`--include-directory`, or `--include-directory-after`. It does not cover those
+named there with another option, such as `-F` or `-iwithsysroot`. If a covered
+one starts with `=`, which stands for the sysroot, or cannot be listed, the
+compilation is not cached.
+
+GCC and Clang look for an include directory that starts with `=`, such as
+`-I=/include`, beneath the sysroot. Clang does the same for `CPATH`. mbx does
+not work out which sysroot that is, so it compiles such a file every time. Give
+the directory's full path to have the result cached.
 
 The manifest lists the names that could answer an `#include`: headers, sources
 (`#include "generated.c"` is unusual but legal), names without an extension,
 and precompiled headers, which GCC prefers over the header they were built from
-without anything on the command line saying so.
+without anything on the command line saying so. It does not list a header with
+another extension, so a new one that shadows another is not noticed. Names
+inside a symlinked subdirectory are listed too, unless it leads into a system
+root. If such a link leads to a tree with more than 16,384 entries of any kind,
+or cannot be followed, the compilation bypasses.
 
 Objects, dependency files, and archives are left out, because they cannot
 answer an `#include`. A build writes those into the directory a generated

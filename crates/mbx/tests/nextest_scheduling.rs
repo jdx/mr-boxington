@@ -606,7 +606,7 @@ fn work() { event("start"); std::thread::sleep(std::time::Duration::from_millis(
             let cores: usize = expected.split_once(' ').unwrap().0.parse().unwrap();
             assert_eq!(
                 fs::read_to_string(&granted).unwrap(),
-                format!("{} 0", cores.min(cpus)),
+                format!("{} 0 0", cores.min(cpus)),
                 "{extra:?}"
             );
         }
@@ -826,6 +826,66 @@ pub fn observe(name: &str, heavy: bool) {
                 .is_some_and(|cpus| cpus.keys().any(|key| key.contains("schedule_identity"))),
             "cargo test did not record suite CPU history: {ledger}"
         );
+    }
+
+    #[test]
+    fn a_measured_run_reserves_memory_for_its_largest_test_on_every_thread() {
+        if !nextest_available() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("fixture");
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::create_dir_all(root.join("src/bin")).unwrap();
+        let cache = temp.path().join("shared-cache");
+        let log = temp.path().join("reserved");
+        project(
+            &root,
+            "measured_run",
+            r#"
+pub fn observe() {
+    let cache = std::path::PathBuf::from(std::env::var_os("MBX_CACHE_DIR").unwrap());
+    let lease = std::fs::read_dir(cache.join("scheduler/leases")).unwrap().next().unwrap().unwrap();
+    std::fs::copy(lease.path(), std::env::var_os("RESERVED_LOG").unwrap()).unwrap();
+}
+#[test] fn small() { observe(); }
+"#,
+        );
+        // Never measured, because it has no tests.
+        fs::write(root.join("src/bin/untested.rs"), "fn main() {}").unwrap();
+        fs::write(
+            root.join("tests/larger.rs"),
+            r#"#[test] fn larger() {
+    let mut data = vec![0u8; 128 * 1024 * 1024];
+    for page in data.iter_mut().step_by(4096) { *page = 1; }
+    std::hint::black_box(&data);
+    measured_run::observe();
+}"#,
+        )
+        .unwrap();
+        prepare_nextest(&root, &cache);
+        const MIB: u64 = 1024 * 1024;
+        let reserved = || -> u64 {
+            let output = nextest(&root, &cache)
+                .env("MBX_SCHEDULER_CPUS", "4")
+                .env("MBX_SCHEDULER_MEMORY", "8GiB")
+                .env("RESERVED_LOG", &log)
+                .args(["run", "--offline", "--test-threads", "4"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", output_text(&output));
+            let lease: Value = serde_json::from_slice(&fs::read(&log).unwrap()).unwrap();
+            lease["memory_bytes"].as_u64().unwrap()
+        };
+        let cold = reserved();
+        let measured = reserved();
+        assert!(
+            (4 * 128 * MIB..4 * 256 * MIB).contains(&measured),
+            "reserved {} MiB, {} MiB before any measurement",
+            measured / MIB,
+            cold / MIB
+        );
+        assert!(measured < cold);
     }
 
     #[derive(Debug)]

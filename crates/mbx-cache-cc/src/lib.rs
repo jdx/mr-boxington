@@ -376,6 +376,9 @@ impl CcBypassReason {
             Self::SearchPathModifiedDuringCompilation(_) => Some(
                 "Generate headers before compilation instead of changing an include directory while the compiler is running.",
             ),
+            Self::SysrootRelativeDirectory(_) => Some(
+                "Name the include directory by its full path instead of relative to the sysroot.",
+            ),
             Self::UnknownFlag(_) | Self::ToolPassthrough(_) => Some(
                 "Upgrade mbx or report the unmodeled compiler option. If you control the build script, removing the option can also make the compilation cacheable.",
             ),
@@ -459,6 +462,10 @@ pub enum CcBypassReason {
     /// ran, so the manifest recorded after it is not what the compilation saw.
     #[error("include search directory changed during the compilation: {0}")]
     SearchPathModifiedDuringCompilation(PathBuf),
+    /// An include directory starts with `=` or `$SYSROOT`, which the driver
+    /// replaces with a sysroot the adapter does not work out.
+    #[error("include directory is relative to the sysroot: {0}")]
+    SysrootRelativeDirectory(PathBuf),
 
     /// The object kept a path the key normalized away.
     ///
@@ -1236,6 +1243,52 @@ impl CcInvocation {
         }
     }
 
+    /// Directories the options in a Clang configuration file have it search for
+    /// headers, in order.
+    ///
+    /// Like [`Self::check_configuration`], this looks at each option by itself,
+    /// so an option it does not know hides no directory named beside it.
+    pub fn configuration_include_dirs(options: &[String]) -> Vec<PathBuf> {
+        // `-iwithprefix` and the like name a directory only together with
+        // another option, and Clang's own headers are elsewhere.
+        const FLAGS: &[&str] = &[
+            "--include-directory-after",
+            "--include-directory",
+            "-cxx-isystem",
+            "-isystem-after",
+            "-isystem",
+            "-iquote",
+            "-idirafter",
+            "-I",
+        ];
+        let mut directories = Vec::new();
+        let mut options = options.iter();
+        while let Some(option) = options.next() {
+            // The linker gets the option after this one.
+            if option == "-Xlinker" {
+                options.next();
+                continue;
+            }
+            let Some(rest) = FLAGS.iter().find_map(|flag| option.strip_prefix(flag)) else {
+                continue;
+            };
+            let directory = if rest.is_empty() {
+                options.next().map(String::as_str)
+            } else if option.starts_with("--") {
+                rest.strip_prefix('=')
+            } else {
+                Some(rest)
+            };
+            // `-I-` is an option of its own, which Clang refuses.
+            directories.extend(
+                directory
+                    .filter(|directory| !directory.is_empty() && *directory != "-")
+                    .map(PathBuf::from),
+            );
+        }
+        directories
+    }
+
     /// Source file this invocation compiles.
     pub fn source(&self) -> &Path {
         &self.source
@@ -1263,6 +1316,45 @@ impl CcInvocation {
     /// Include search directories named on the command line, in order.
     pub fn include_dirs(&self) -> &[PathBuf] {
         &self.include_dirs
+    }
+
+    /// An include directory the driver looks for beneath the sysroot, if any.
+    ///
+    /// Which headers it holds is unknown, so a result cannot be stored or
+    /// restored. GCC and Clang replace a leading `=`, and GCC `$SYSROOT`, in
+    /// `-I`, `-isystem`, `-iquote`, and `-idirafter`, but not alike: for
+    /// `=dir` Clang inserts a separator and GCC does not, and Clang before 19
+    /// does it for `-I` alone. Clang replaces `=` in `CPATH` too, which GCC
+    /// takes literally, and neither does it in the variables for one language.
+    /// The sysroot itself can come from `-isysroot`, `--sysroot`, a Clang
+    /// configuration file, the compiler's own build, or, for Apple targets,
+    /// `SDKROOT`, which there wins over `--sysroot`.
+    pub fn sysroot_relative_dir(
+        &self,
+        family: CcCompilerFamily,
+        environment: &BTreeMap<String, Option<String>>,
+    ) -> Option<PathBuf> {
+        let starts_with = |directory: &Path, prefix: &[u8]| {
+            directory.as_os_str().as_encoded_bytes().starts_with(prefix)
+        };
+        let mut named = self.include_dirs.iter();
+        match family {
+            CcCompilerFamily::Gcc => named
+                .find(|directory| {
+                    starts_with(directory, b"=") || starts_with(directory, b"$SYSROOT")
+                })
+                .cloned(),
+            CcCompilerFamily::Clang | CcCompilerFamily::AppleClang => {
+                let listed = environment.get("CPATH").and_then(Option::as_deref);
+                named
+                    .cloned()
+                    .chain(std::env::split_paths(listed.unwrap_or_default()))
+                    .find(|directory| starts_with(directory, b"="))
+            }
+            // Takes every directory literally, and reads no `CPATH`.
+            #[cfg(windows)]
+            CcCompilerFamily::Msvc => None,
+        }
     }
 
     /// Files that must appear among the discovered inputs.

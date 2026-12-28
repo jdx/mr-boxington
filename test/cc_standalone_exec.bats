@@ -333,6 +333,88 @@ EOF
   assert_output 1
 }
 
+@test "a header added to a directory a Clang configuration file names is noticed" {
+  if ! command -v clang >/dev/null 2>&1; then
+    skip "clang is not available"
+  fi
+  local project="$BATS_TEST_TMPDIR/searched" config="$BATS_TEST_TMPDIR/config"
+  local bin="$BATS_TEST_TMPDIR/bin" report="$BATS_TEST_TMPDIR/report.json"
+  mkdir -p "$project/src" "$project/first" "$project/second" "$config" "$bin"
+  printf '#!/bin/sh\nexec "%s" "--config-user-dir=%s" "$@"\n' \
+    "$(command -v clang)" "$config" >"$bin/clang"
+  chmod +x "$bin/clang"
+  # One is relative to the directory the compiler runs in, one is outside the
+  # project, and one does not exist.
+  mkdir "$BATS_TEST_TMPDIR/outside"
+  printf -- '-Ifirst\n-isystem %s\n-I%s\n-Imissing\n' \
+    "$project/second" "$BATS_TEST_TMPDIR/outside" >"$config/clang.cfg"
+  if [[ "$("$bin/clang" -### -v 2>&1)" != *"Configuration file: $config/clang.cfg"* ]]; then
+    skip "this clang does not read a configuration file from --config-user-dir"
+  fi
+  export PATH="$bin:$PATH"
+  cd "$project"
+  printf '#include "value.h"\nint value(void) { return VALUE; }\n' >src/value.c
+  echo '#define VALUE 1111' >second/value.h
+
+  compile_hits() {
+    rm -f value.o
+    MBX_STATS_REPORT="$report" "$MBX_BIN" exec clang -c src/value.c -o value.o 2>/dev/null || return
+    grep -oE '"hits"[[:space:]]*:[[:space:]]*[0-9]+' "$report" | head -n 1 | grep -oE '[0-9]+$'
+  }
+
+  run compile_hits
+  assert_success
+  assert_output 0
+  run compile_hits
+  assert_success
+  assert_output 1
+
+  # Clang takes this one from now on.
+  echo '#define VALUE 2222' >first/value.h
+  run compile_hits
+  assert_success
+  assert_output 0
+  clang -c src/value.c -o direct.o
+  run cmp value.o direct.o
+  assert_success
+  run compile_hits
+  assert_success
+  assert_output 1
+}
+
+@test "a sysroot directory in a Clang configuration file compiles without the cache" {
+  if ! command -v clang >/dev/null 2>&1; then
+    skip "clang is not available"
+  fi
+  local project="$BATS_TEST_TMPDIR/rooted" config="$BATS_TEST_TMPDIR/config"
+  local bin="$BATS_TEST_TMPDIR/bin"
+  mkdir -p "$project/src" "$project/root/first" "$project/second" "$config" "$bin"
+  printf '#!/bin/sh\nexec "%s" "--config-user-dir=%s" "$@"\n' \
+    "$(command -v clang)" "$config" >"$bin/clang"
+  chmod +x "$bin/clang"
+  printf -- '-isysroot %s\n-I=/first\n-I%s\n' \
+    "$project/root" "$project/second" >"$config/clang.cfg"
+  if [[ "$("$bin/clang" -### -v 2>&1)" != *"Configuration file: $config/clang.cfg"* ]]; then
+    skip "this clang does not read a configuration file from --config-user-dir"
+  fi
+  export PATH="$bin:$PATH"
+  cd "$project"
+  printf '#include "value.h"\nint value(void) { return VALUE; }\n' >src/value.c
+  echo '#define VALUE 1111' >second/value.h
+  "$MBX_BIN" exec clang -c src/value.c -o value.o
+
+  # Clang takes this one from now on.
+  echo '#define VALUE 2222' >root/first/value.h
+  rm value.o
+  run "$MBX_BIN" exec clang -c src/value.c -o value.o
+  assert_success
+  # Not a bypass, which would not take its turn with other builds.
+  assert_output --partial "0 hits, 0 misses, 1 not looked up"
+  clang -c src/value.c -o direct.o
+  run cmp value.o direct.o
+  assert_success
+}
+
 @test "identifying clang leaves a.out alone when its configuration file links" {
   if ! command -v clang >/dev/null 2>&1; then
     skip "clang is not available"
@@ -1038,4 +1120,150 @@ SOURCE
   kill "$writer" 2>/dev/null || true
   assert_success
   assert [ -f pipe.o ]
+}
+
+# Compile src/value.c with the options that follow in $3 and later, link it,
+# and expect $1 cache hits and the program to exit with $2.
+compile_value() {
+  local hits="$1" status_wanted="$2"
+  local report="$BATS_TEST_TMPDIR/report.json"
+  shift 2
+  rm -f value.o value
+  MBX_STATS_REPORT="$report" MBX_BYPASS_LOG="$BATS_TEST_TMPDIR/bypass.log" \
+    "$MBX_BIN" exec cc "$@" -c src/value.c -o value.o
+  run grep -E "\"hits\"[[:space:]]*:[[:space:]]*$hits" "$report"
+  assert_success
+  cc value.o -o value
+  run ./value
+  assert_equal "$status" "$status_wanted"
+}
+
+# A project at $1 whose source includes $2.
+write_value_project() {
+  mkdir -p "$1/src"
+  cd "$1"
+  echo 'version = 4' >Cargo.lock
+  printf '#include "%s"\nint main(void) { return VALUE; }\n' "$2" >src/value.c
+}
+
+@test "a header added to a sysroot-relative include directory is noticed" {
+  # `=/early` is $PWD/root/early to the compiler, not a directory named `=`.
+  write_value_project "$BATS_TEST_TMPDIR/sysroot" value.h
+  mkdir -p root/early late
+  echo '#define VALUE 7' >late/value.h
+
+  local flag wanted
+  for flag in -I -iquote; do
+    rm -f root/early/value.h "$BATS_TEST_TMPDIR/bypass.log"
+    compile_value 0 7 -isysroot "$PWD/root" "$flag" =/early -idirafter late
+    run grep 'cc-sysroot-relative-directory' "$BATS_TEST_TMPDIR/bypass.log"
+    assert_success
+    # Compiled in the session's turn, not run around it.
+    run grep -E '"unconsulted"[[:space:]]*:[[:space:]]*1' "$BATS_TEST_TMPDIR/report.json"
+    assert_success
+    # Not stored, so the same compile runs the compiler again.
+    compile_value 0 7 -isysroot "$PWD/root" "$flag" =/early -idirafter late
+
+    echo '#define VALUE 9' >root/early/value.h
+    # Clang before 19 takes the directory literally after -iquote.
+    cc -isysroot "$PWD/root" "$flag" =/early -idirafter late -c src/value.c -o plain.o
+    cc plain.o -o plain
+    run ./plain
+    wanted="$status"
+    [ "$flag" != -I ] || assert_equal "$wanted" 9
+    compile_value 0 "$wanted" -isysroot "$PWD/root" "$flag" =/early -idirafter late
+  done
+}
+
+@test "a header added inside a symlinked include subdirectory is noticed" {
+  write_value_project "$BATS_TEST_TMPDIR/linked" sub/value.h
+  mkdir -p first late/sub elsewhere
+  ln -s ../elsewhere first/sub
+  # A directory that contains itself does not keep the compile from ending.
+  ln -s . first/loop
+  echo '#define VALUE 7' >late/sub/value.h
+
+  compile_value 0 7 -Ifirst -Ilate
+  compile_value 1 7 -Ifirst -Ilate
+
+  echo '#define VALUE 9' >elsewhere/value.h
+  compile_value 0 9 -Ifirst -Ilate
+  compile_value 1 9 -Ifirst -Ilate
+}
+
+@test "a compile whose include directories cannot be scanned claims no fleet promise" {
+  command -v python3 >/dev/null || skip "needs python3 for a cache server"
+  write_value_project "$BATS_TEST_TMPDIR/promise" value.h
+  mkdir include
+  echo '#define VALUE 7' >include/value.h
+  # Offers promises, holds nothing, and logs each promise asked for.
+  cat >server.py <<'PY'
+import http.server, json, os
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def answer(self, status, body=b"", kind="application/json"):
+        self.send_response(status)
+        self.send_header("content-type", kind)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def handle_any(self):
+        self.rfile.read(int(self.headers.get("content-length") or 0))
+        if self.path.endswith("/v1/capabilities"):
+            body = {"protocol": {"major": 1}, "features": {"action_promises": True}}
+            self.answer(200, json.dumps(body).encode())
+        elif self.command == "POST" and "/v1/action-promises/" in self.path:
+            with open("claims", "a") as log:
+                log.write(self.path + "\n")
+            # Another process generates a header while the answer is awaited.
+            with open("include/generated.h", "w"):
+                pass
+            self.answer(
+                200,
+                b'{"state":"claimed","claim":"lease"}',
+                "application/vnd.mbx.cache-action-promise.v1+json",
+            )
+        else:
+            self.answer(404)
+
+    do_GET = do_HEAD = do_POST = do_PUT = handle_any
+
+    def log_message(self, *arguments):
+        pass
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open("port.new", "w") as port:
+    port.write(str(server.server_address[1]))
+os.rename("port.new", "port")
+server.serve_forever()
+PY
+  python3 server.py 3>&- &
+  local server=$!
+  local attempt
+  for attempt in {1..100}; do
+    [ -f port ] && break
+    sleep 0.1
+  done
+  export MBX_REMOTE_URL="http://127.0.0.1:$(<port)" MBX_REMOTE_MODE=read-write
+  export MBX_REMOTE_NAMESPACE=test MBX_REMOTE_TRUST_WRITES=true
+
+  # A link that leads to itself cannot be followed.
+  ln -s ring include/ring
+  BATS_RUN_ERREXIT=1 run compile_value 0 7 -Iinclude
+  local refused="$status" refused_claims=0
+  [ ! -f claims ] || refused_claims="$(wc -l <claims)"
+  rm include/ring
+  BATS_RUN_ERREXIT=1 run compile_value 0 7 -Iinclude
+  local scanned="$status"
+  kill "$server"
+
+  assert_equal "$refused" 0
+  assert_equal "$refused_claims" 0
+  assert_equal "$scanned" 0
+  assert_file_exist claims
+  # Stored all the same, because the compiler saw that header too.
+  unset MBX_REMOTE_URL
+  compile_value 1 7 -Iinclude
 }

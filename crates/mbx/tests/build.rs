@@ -1471,6 +1471,84 @@ fn rustdoc_pages_restore_and_rebuild_the_shared_index() {
     assert!(changed_page.contains("changed workspace documentation"));
 }
 
+/// Rustdoc takes items from a sysroot's libraries into its pages, and does not
+/// say that it read them.
+#[cfg(unix)]
+#[test]
+fn documentation_is_rendered_again_after_a_library_in_its_sysroot_changes() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let query = |arguments: &[&str]| {
+        let output = Command::new("rustc").args(arguments).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let own = PathBuf::from(query(&["--print", "sysroot"]).trim());
+    let version = query(&["-vV"]);
+    let host = version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .unwrap();
+    let libraries = Path::new("lib/rustlib").join(host).join("lib");
+    let sysroot = directory.path().join("sysroot");
+    std::fs::create_dir_all(sysroot.join(&libraries)).unwrap();
+    for entry in std::fs::read_dir(own.join(&libraries)).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(
+            entry.path(),
+            sysroot.join(&libraries).join(entry.file_name()),
+        )
+        .unwrap();
+    }
+    let write_library = |text: &str| {
+        let source = directory.path().join("extra.rs");
+        std::fs::write(&source, format!("/// {text}\npub struct Thing;\n")).unwrap();
+        let status = Command::new("rustc")
+            .args(["--crate-type", "rlib", "--crate-name", "extra"])
+            .arg("--out-dir")
+            .arg(sysroot.join(&libraries))
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    // A fresh checkout each time, whose page can only come from the cache or
+    // from rustdoc.
+    let page = |name: &str| {
+        let project = directory.path().join(name);
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::create_dir_all(project.join(".cargo")).unwrap();
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"shown\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".cargo/config.toml"),
+            format!("[build]\nrustdocflags = [\"--sysroot\", {sysroot:?}]\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("src/lib.rs"),
+            "extern crate extra;\n#[doc(inline)]\npub use extra::Thing;\n",
+        )
+        .unwrap();
+        let stats = document(&project, store.path(), &reports.path().join(name));
+        let page =
+            std::fs::read_to_string(project.join("target/doc/shown/struct.Thing.html")).unwrap();
+        (count(&stats, "hits"), page)
+    };
+
+    write_library("The old text.");
+    assert!(page("first").1.contains("The old text."));
+    let (hits, restored) = page("second");
+    assert!(restored.contains("The old text."));
+    assert_eq!(hits, 1, "the same sysroot still restores the page");
+    write_library("The new text.");
+    assert!(page("third").1.contains("The new text."));
+}
+
 #[test]
 fn proc_macro_documentation_is_cached_and_listed_in_the_shared_index() {
     let store = tempfile::tempdir().unwrap();
@@ -4804,7 +4882,7 @@ fn write_execution_cached_project(directory: &Path, declares_inputs: bool) {
         format!(
             "use std::{{env, fs, path::PathBuf}};\n\
              fn main() {{\n\
-                 let count = PathBuf::from(\"runs\");\n\
+                 let count = PathBuf::from(\"target/runs\");\n\
                  let runs = fs::read_to_string(&count).ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) + 1;\n\
                  fs::write(count, runs.to_string()).unwrap();\n\
                  let input = fs::read_to_string(\"input.txt\").unwrap();\n\
@@ -4842,8 +4920,8 @@ fn write_exported_build_script_project(directory: &Path) {
         directory.join("build.rs"),
         "use std::fs;\n\
          fn main() {\n\
-             let runs = fs::read_to_string(\"runs\").ok().and_then(|runs| runs.parse::<u32>().ok()).unwrap_or(0) + 1;\n\
-             fs::write(\"runs\", runs.to_string()).unwrap();\n\
+             let runs = fs::read_to_string(\"target/runs\").ok().and_then(|runs| runs.parse::<u32>().ok()).unwrap_or(0) + 1;\n\
+             fs::write(\"target/runs\", runs.to_string()).unwrap();\n\
              println!(\"cargo:rerun-if-changed=input.txt\");\n\
              println!(\"cargo:rustc-cfg=from_build_script\");\n\
          }\n",
@@ -5176,11 +5254,11 @@ fn build_script_execution_and_out_dir_restore_across_checkouts() {
     );
 
     assert_eq!(
-        std::fs::read_to_string(first.path().join("runs")).unwrap(),
+        std::fs::read_to_string(first.path().join("target/runs")).unwrap(),
         "1"
     );
     assert!(
-        !second.path().join("runs").exists(),
+        !second.path().join("target/runs").exists(),
         "the second checkout ran its build script instead of restoring it: {warm}\n{stderr}"
     );
     let build = second.path().join("target/debug/build");
@@ -5209,6 +5287,114 @@ fn build_script_execution_and_out_dir_restore_across_checkouts() {
         "replayed directives retained the publishing checkout: {replayed}"
     );
     assert!(count(&warm, "hits") >= 1, "build script should hit: {warm}");
+}
+
+/// Files a script generates beside its sources are not in the cache. A checkout
+/// without them, or with ones from other inputs, runs the script again.
+#[test]
+fn a_build_script_runs_where_the_files_it_wrote_into_its_package_are_missing_or_stale() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    let project = |directory: &Path| {
+        std::fs::create_dir_all(directory.join("src")).unwrap();
+        std::fs::create_dir(directory.join("templates")).unwrap();
+        std::fs::write(
+            directory.join("Cargo.toml"),
+            "[package]\nname = \"package-files\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        // Like many generators, it leaves a file alone that is up to date.
+        std::fs::write(
+            directory.join("build.rs"),
+            r#"use std::{fs, path::Path};
+
+fn main() {
+    println!("cargo:rerun-if-changed=templates");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=PACKAGE_FILES_MODE");
+    let page = fs::read("templates/a.html").unwrap();
+    let dist = Path::new("dist/templates");
+    fs::create_dir_all(dist).unwrap();
+    if fs::read(dist.join("a.html")).ok().as_ref() != Some(&page) {
+        fs::write(dist.join("a.html"), page).unwrap();
+    }
+    let _ = fs::remove_file(dist.join("obsolete.html"));
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(directory.join("templates/a.html"), "one").unwrap();
+        std::fs::write(
+            directory.join("src/main.rs"),
+            "fn main() { print!(\"{}\", include_str!(\"../dist/templates/a.html\")); }\n",
+        )
+        .unwrap();
+        generate_lockfile(directory);
+    };
+    project(&first);
+    project(&second);
+
+    // The summary, and what the built program embeds.
+    let build = |directory: &Path, name: &str, mode: &str| {
+        let (summary, _) = build_with(
+            directory,
+            store.path(),
+            &reports.path().join(name),
+            &[("MBX_CACHE_LINKS", "0"), ("PACKAGE_FILES_MODE", mode)],
+        );
+        let binary = format!("target/debug/package-files{}", std::env::consts::EXE_SUFFIX);
+        let output = Command::new(directory.join(binary)).output().unwrap();
+        (summary, String::from_utf8(output.stdout).unwrap())
+    };
+    let clean = |directory: &Path| std::fs::remove_dir_all(directory.join("target")).unwrap();
+
+    assert_eq!(build(&first, "first.json", "a").1, "one");
+    assert_eq!(build(&second, "missing.json", "a").1, "one");
+
+    // Present and up to date, so the run is replayed.
+    clean(&second);
+    let written = std::fs::metadata(second.join("dist/templates/a.html"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let (summary, page) = build(&second, "present.json", "a");
+    assert_eq!(page, "one");
+    assert_eq!(count(&summary, "misses"), 0, "{summary}");
+
+    // This run finds its file up to date and writes nothing, which must not
+    // make the run fit for a checkout without the file.
+    assert_eq!(build(&second, "untouched.json", "b").1, "one");
+    assert_eq!(
+        std::fs::metadata(second.join("dist/templates/a.html"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        written
+    );
+    clean(&first);
+    std::fs::remove_dir_all(first.join("dist")).unwrap();
+    assert_eq!(build(&first, "after-untouched.json", "b").1, "one");
+
+    // The first checkout stores a run for the new template. The second still
+    // has the page made from the old one.
+    std::fs::write(first.join("templates/a.html"), "two").unwrap();
+    assert_eq!(build(&first, "edited.json", "b").1, "two");
+    std::fs::write(second.join("templates/a.html"), "two").unwrap();
+    clean(&second);
+    assert_eq!(build(&second, "stale.json", "b").1, "two");
+
+    // Once the script has removed a file, a checkout that still has it runs
+    // the script too.
+    let obsolete = "dist/templates/obsolete.html";
+    for (checkout, name) in [(&first, "removed.json"), (&second, "leftover.json")] {
+        std::fs::write(checkout.join(obsolete), "").unwrap();
+        clean(checkout);
+        assert_eq!(build(checkout, name, "c").1, "two");
+        assert!(!checkout.join(obsolete).exists(), "{name}");
+    }
 }
 
 /// A workspace in a subfolder of its repository can have a build script that
@@ -5250,7 +5436,7 @@ fn a_build_script_naming_a_file_outside_the_workspace_keeps_each_checkouts_file(
             package.join("build.rs"),
             format!(
                 r#"fn main() {{
-    std::fs::write("ran", "").unwrap();
+    std::fs::write("../target/ran", "").unwrap();
     let data = std::fs::canonicalize("../../shared/data.txt").unwrap();
     println!("cargo::rerun-if-changed=../../shared/data.txt");
     {report}
@@ -5292,10 +5478,10 @@ fn a_build_script_naming_a_file_outside_the_workspace_keeps_each_checkouts_file(
             (String::from_utf8(output.stdout).unwrap(), stderr)
         };
         run(&first, "first.json");
-        assert!(package.join("ran").exists());
+        assert!(package.join("../target/ran").exists());
         run(&second, "second.json");
         assert_eq!(
-            second.join("ws/demo/ran").exists(),
+            second.join("ws/target/ran").exists(),
             names != "nothing",
             "only a result that names the path belongs to one checkout: {names}"
         );
@@ -5395,7 +5581,7 @@ fn build_script_restores_a_wide_nested_out_dir() {
             format!(
                 r#"fn main() {{
     println!("cargo:rerun-if-changed=build.rs");
-    std::fs::write("ran", "executed").unwrap();
+    std::fs::write("target/ran", "executed").unwrap();
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     for directory in {DIRECTORIES:?} {{
         let directory = out.join(directory);
@@ -5435,9 +5621,9 @@ fn build_script_restores_a_wide_nested_out_dir() {
         &reports.path().join("second.json"),
         &settings,
     );
-    assert!(first.path().join("ran").exists());
+    assert!(first.path().join("target/ran").exists());
     assert!(
-        !second.path().join("ran").exists(),
+        !second.path().join("target/ran").exists(),
         "build script executed instead of hitting: {warm}\n{stderr}"
     );
 
@@ -5650,8 +5836,10 @@ fn git(arguments: &[&str]) -> String {
 }
 
 fn main() {
-    let runs = std::fs::read_to_string("runs").unwrap_or_default();
-    std::fs::write("runs", format!("{runs}ran\n")).unwrap();
+    // Some checkouts build into a shared target directory elsewhere.
+    std::fs::create_dir_all("target").unwrap();
+    let runs = std::fs::read_to_string("target/runs").unwrap_or_default();
+    std::fs::write("target/runs", format!("{runs}ran\n")).unwrap();
     println!("cargo::rustc-env=COMMIT={}", git(&["rev-parse", "HEAD"]));
     let own = git(&["rev-parse", "--absolute-git-dir"]);
     let common = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]);
@@ -5791,7 +5979,7 @@ fn main() {
         remove_recorded_runs(&target),
         "no recorded build-script run"
     );
-    let runs = std::fs::read_to_string(second.join("runs")).unwrap();
+    let runs = std::fs::read_to_string(second.join("target/runs")).unwrap();
     let (warm, stderr) = build_with(
         &second,
         store.path(),
@@ -5799,7 +5987,7 @@ fn main() {
         &settings,
     );
     assert_eq!(
-        std::fs::read_to_string(second.join("runs")).unwrap(),
+        std::fs::read_to_string(second.join("target/runs")).unwrap(),
         runs,
         "the build script ran again instead of being restored: {warm}\n{stderr}"
     );
@@ -6108,7 +6296,7 @@ fn build_script_output_embedding_a_shared_root_crosses_checkouts() {
     println!("cargo:rerun-if-changed=build.rs");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("root.txt"), std::env::var("{variable}").unwrap()).unwrap();
-    std::fs::write("ran", "executed").unwrap();
+    std::fs::write("target/ran", "executed").unwrap();
 }}
 "#
                 ),
@@ -6133,9 +6321,9 @@ fn build_script_output_embedding_a_shared_root_crosses_checkouts() {
             &reports.path().join(format!("{case}-second.json")),
             &settings(second_home),
         );
-        assert!(first.path().join("ran").exists());
+        assert!(first.path().join("target/ran").exists());
         assert_eq!(
-            !second.path().join("ran").exists(),
+            !second.path().join("target/ran").exists(),
             shared,
             "embedding {variable} with CARGO_HOME={second_home}: {warm}\n{stderr}"
         );
@@ -6177,7 +6365,7 @@ fn build_script_canonical_out_dir_restores_to_the_receiving_checkout() {
     println!("cargo:rerun-if-changed=build.rs");
     let out = std::fs::canonicalize(std::env::var_os("OUT_DIR").unwrap()).unwrap();
     std::fs::write(out.join("dep.txt"), "portable\n").unwrap();
-    std::fs::write("ran", "executed").unwrap();
+    std::fs::write("target/ran", "executed").unwrap();
     println!("cargo:rustc-env=DEP={}", out.join("dep.txt").display());
     eprintln!("generated {}", out.join("dep.txt").display());
 }
@@ -6210,9 +6398,9 @@ fn build_script_canonical_out_dir_restores_to_the_receiving_checkout() {
         &reports.path().join("second.json"),
         &settings,
     );
-    assert!(first.path().join("ran").exists());
+    assert!(first.path().join("target/ran").exists());
     assert!(
-        !second.path().join("ran").exists(),
+        !second.path().join("target/ran").exists(),
         "build script executed instead of hitting: {warm}\n{stderr}"
     );
     assert!(
@@ -6438,12 +6626,12 @@ fn a_restored_build_script_stays_in_every_ci_cache_export() {
         );
         if round == 1 {
             assert_eq!(
-                std::fs::read_to_string(project.path().join("runs")).unwrap(),
+                std::fs::read_to_string(project.path().join("target/runs")).unwrap(),
                 "1"
             );
         } else {
             assert!(
-                !project.path().join("runs").exists(),
+                !project.path().join("target/runs").exists(),
                 "round {round} ran the build script instead of restoring it: {stats}\n{stderr}"
             );
             assert_eq!(
@@ -6530,12 +6718,12 @@ fn a_build_script_with_a_custom_path_restores_across_checkouts() {
         );
 
         assert_eq!(
-            std::fs::read_to_string(first.path().join("runs")).unwrap(),
+            std::fs::read_to_string(first.path().join("target/runs")).unwrap(),
             "1",
             "{label}"
         );
         assert!(
-            !second.path().join("runs").exists(),
+            !second.path().join("target/runs").exists(),
             "{label}: the second checkout ran builder/main.rs instead of restoring it: {warm}\n{stderr}"
         );
     }
@@ -6843,7 +7031,7 @@ fn changed_declared_input_executes_build_script_again() {
         &reports.path().join("second.json"),
     );
     assert_eq!(
-        std::fs::read_to_string(project.path().join("runs")).unwrap(),
+        std::fs::read_to_string(project.path().join("target/runs")).unwrap(),
         "2"
     );
 }
@@ -6875,8 +7063,8 @@ fn a_missing_build_script_watch_reruns_instead_of_replaying_outputs() {
             r#"fn main() {
     println!("cargo:rerun-if-changed=watched/absent");
     let value = std::fs::read_to_string("value").unwrap();
-    let runs = std::fs::read_to_string("runs").unwrap_or_default();
-    std::fs::write("runs", format!("{runs}run\n")).unwrap();
+    let runs = std::fs::read_to_string("target/runs").unwrap_or_default();
+    std::fs::write("target/runs", format!("{runs}run\n")).unwrap();
     println!("cargo:rustc-env=WATCH_VALUE={value}");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("generated.rs"), format!("const GENERATED: &str = {value:?};\n")).unwrap();
@@ -6916,7 +7104,7 @@ fn a_missing_build_script_watch_reruns_instead_of_replaying_outputs() {
                 "a missing watch must refresh both env and generated output: {stderr}"
             );
             assert_eq!(
-                std::fs::read_to_string(project.path().join("runs")).unwrap(),
+                std::fs::read_to_string(project.path().join("target/runs")).unwrap(),
                 "run\n".repeat(index + 1),
                 "the script body must execute despite an existing prediction"
             );
@@ -6943,7 +7131,7 @@ fn changed_declared_environment_executes_build_script_again() {
         &[("EXECUTION_CACHE_MODE", "second")],
     );
     assert_eq!(
-        std::fs::read_to_string(project.path().join("runs")).unwrap(),
+        std::fs::read_to_string(project.path().join("target/runs")).unwrap(),
         "2"
     );
 }
@@ -6974,7 +7162,7 @@ fn build_script_environment_values_are_not_stored_in_the_cache() {
     }
     let ran = checkouts
         .each_ref()
-        .map(|checkout| checkout.path().join("runs").exists());
+        .map(|checkout| checkout.path().join("target/runs").exists());
     assert_eq!(
         ran,
         [true, true, false],
@@ -7093,7 +7281,7 @@ fn a_build_script_that_misses_counts_its_run_as_the_miss() {
     );
 
     assert_eq!(
-        std::fs::read_to_string(project.path().join("runs")).unwrap(),
+        std::fs::read_to_string(project.path().join("target/runs")).unwrap(),
         "2",
         "the changed input should run the build script again"
     );
@@ -7129,7 +7317,7 @@ fn build_script_execution_cache_can_be_turned_off() {
         &disabled,
     );
     assert_eq!(
-        std::fs::read_to_string(second.path().join("runs")).unwrap(),
+        std::fs::read_to_string(second.path().join("target/runs")).unwrap(),
         "1",
         "the opt-out should execute the build script instead of restoring it"
     );
@@ -7159,7 +7347,7 @@ fn installed_build_script_wrapper_is_transparent_outside_an_mbx_session() {
         .unwrap();
     assert!(status.success());
     assert_eq!(
-        std::fs::read_to_string(project.path().join("runs")).unwrap(),
+        std::fs::read_to_string(project.path().join("target/runs")).unwrap(),
         "2"
     );
 }
@@ -13105,7 +13293,7 @@ fn build_script_output_built_with_native_cflags_stays_with_its_processor() {
             r#"fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CFLAGS");
-    std::fs::write("ran", "").unwrap();
+    std::fs::write("target/ran", "").unwrap();
 }
 "#,
         )
@@ -13121,7 +13309,7 @@ fn build_script_output_built_with_native_cflags_stays_with_its_processor() {
                 ("TEST_HOST_CPU", cpu),
             ],
         );
-        project.path().join("ran").exists()
+        project.path().join("target/ran").exists()
     };
 
     let native = "-O2 -march=native";
