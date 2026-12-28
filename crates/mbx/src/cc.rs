@@ -85,7 +85,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     let setup = crate::phase_timing::phase("key");
     let working_dir = std::env::current_dir()?;
     let mappings = path_mappings(&working_dir);
-    let identity = compiler_identity(compiler, language, arguments)?;
+    let (identity, configured) = compiler_identity(compiler, language, arguments)?;
     // Prefix maps enter the final parse so they are keyed like caller flags.
     // Named preprocessor output retains its original path spellings instead.
     let preprocessing = CcInvocation::parse_for(arguments, identity.family)?.is_preprocessing();
@@ -354,7 +354,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // Taken before the compiler runs: the manifest that lands in the key is
     // computed afterwards, and comparing the two is what stops a header that
     // appeared mid-compile from being recorded as one the compiler had seen.
-    let searchable = searchable_directories(&invocation, &context);
+    let searchable = searchable_directories(&invocation, &context, &configured);
     let before = crate::phase_timing::measure("include_scan", || manifest_snapshot(&searchable));
     // The machine-wide permit is taken after every chance to hit the cache,
     // and the timer starts afterwards: time spent waiting for the machine is
@@ -436,6 +436,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
                         &invocation_digest,
                         duration_ns,
                         &searchable,
+                        &configured,
                         before,
                         flight.as_ref(),
                         remote_claim.as_deref(),
@@ -489,6 +490,7 @@ fn publish(
     invocation_digest: &CacheDigest,
     duration_ns: u64,
     searchable: &BTreeSet<PathBuf>,
+    configured: &[PathBuf],
     before: Result<BTreeMap<PathBuf, CacheDigest>, CcBypassReason>,
     flight: Option<&crate::scheduler::Flight>,
     remote_claim: Option<&str>,
@@ -498,7 +500,7 @@ fn publish(
     let input_snapshots = input_snapshots
         .as_ref()
         .map_err(|error| eyre::eyre!(error.to_string()))?;
-    let discovered = discover(invocation, context, depfile)?;
+    let discovered = discover(invocation, context, configured, depfile)?;
     discovered.verify_not_modified_since_with_snapshots(compilation_started, input_snapshots)?;
     verify_search_path_unchanged(searchable, before)?;
     verify_msvc_include_names(context)?;
@@ -1178,6 +1180,7 @@ const PORTABLE_ENVIRONMENT: &[&str] = &["OUT_DIR"];
 fn discover(
     invocation: &CcInvocation,
     context: &CcActionContext,
+    configured: &[PathBuf],
     depfile: &Path,
 ) -> Result<CcDiscoveredInputs> {
     let dependencies = CcDepfile::read_for(depfile, context.compiler.family)?;
@@ -1192,7 +1195,7 @@ fn discover(
     let discovered = CcDiscoveredInputs::collect(
         &context.working_dir,
         files.clone(),
-        manifest_directories(invocation, context, &files),
+        manifest_directories(invocation, context, configured, &files),
         session::file_digest_cache(),
     )?;
     // After collecting, which refuses anything but a regular file: opening a
@@ -1205,18 +1208,20 @@ fn discover(
 /// compiler runs.
 ///
 /// The include search path and the source's own directory are named on the
-/// command line or by a search-path variable such as `CPATH`, so they can be
-/// snapshotted up front. A directory reached only through a header that
+/// command line, by a search-path variable such as `CPATH`, or in a Clang
+/// configuration file (`configured`), so they can be snapshotted up front. A directory reached only through a header that
 /// includes its neighbour is not known until the dependency list names it,
 /// and is covered by the digests of the files that were actually read.
 fn searchable_directories(
     invocation: &CcInvocation,
     context: &CcActionContext,
+    configured: &[PathBuf],
 ) -> BTreeSet<PathBuf> {
     let working_dir = &context.working_dir;
     invocation
         .include_dirs()
         .iter()
+        .chain(configured)
         .map(|directory| absolute(directory, working_dir))
         .chain(environment_search_directories(
             &context.environment,
@@ -1315,11 +1320,13 @@ fn verify_msvc_include_names(context: &CcActionContext) -> Result<()> {
 fn manifest_directories(
     invocation: &CcInvocation,
     context: &CcActionContext,
+    configured: &[PathBuf],
     files: &BTreeSet<PathBuf>,
 ) -> BTreeSet<PathBuf> {
     invocation
         .include_dirs()
         .iter()
+        .chain(configured)
         .map(|directory| absolute(directory, &context.working_dir))
         .chain(environment_search_directories(
             &context.environment,
@@ -1426,11 +1433,14 @@ fn session_path(name: &str) -> Option<PathBuf> {
 /// The probe output is memoized through the agent, because a build script may
 /// compile hundreds of translation units and each one would otherwise re-run
 /// the compiler just to ask its version.
+///
+/// Returned with it are the directories a Clang configuration file has the
+/// compiler search for headers.
 fn compiler_identity(
     compiler: &OsStr,
     language: CcLanguage,
     arguments: &[OsString],
-) -> Result<CcCompilerIdentity> {
+) -> Result<(CcCompilerIdentity, Vec<PathBuf>)> {
     let _phase = crate::phase_timing::phase("key");
     let executable = resolve_executable(compiler)?;
     let is_cl = executable
@@ -1457,6 +1467,7 @@ fn compiler_identity(
     } else {
         String::new()
     };
+    let mut include_dirs = Vec::new();
     if matches!(
         family,
         CcCompilerFamily::Clang | CcCompilerFamily::AppleClang
@@ -1466,16 +1477,26 @@ fn compiler_identity(
         if let Some(configuration) =
             clang_configuration(&executable, invocation.target_options(), &probe)?
         {
-            probe.push_str(&format!("\nmbx configuration digest: {configuration}"));
+            probe.push_str(&format!(
+                "\nmbx configuration digest: {}",
+                configuration.digest
+            ));
+            include_dirs = configuration.include_dirs;
+            // Results stored before these directories were listed in the key
+            // must not answer for ones that are.
+            if !include_dirs.is_empty() {
+                probe.push_str("\nmbx configuration include directories: listed");
+            }
         }
     }
     let _ = language;
-    Ok(CcCompilerIdentity {
+    let identity = CcCompilerIdentity {
         family,
         version_text: probe,
         target,
         assembler,
-    })
+    };
+    Ok((identity, include_dirs))
 }
 
 /// Digest the configuration files Clang reads for this command line, or
@@ -1494,7 +1515,7 @@ fn clang_configuration(
     executable: &Path,
     selection: &[String],
     description: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<Configuration>> {
     let mut directories = configuration_directories(executable);
     // A wrapper script can choose directories by the working directory, for
     // example with a relative path. Clang itself never does, so what it reports
@@ -1533,7 +1554,7 @@ fn clang_configuration(
         if files.is_empty() {
             return Ok(None);
         }
-        return Ok(Some(configuration_digest(files)?));
+        return Ok(Some(read_configuration(files)?));
     }
     Err(CcBypassReason::CompilerIdentityUnavailable(
         "the compiler keeps changing where it looks for configuration files".into(),
@@ -1609,7 +1630,7 @@ fn verify_compiler_unchanged(
     arguments: &[OsString],
     before: &CcCompilerIdentity,
 ) -> Result<()> {
-    if compiler_identity(compiler, language, arguments)? != *before {
+    if compiler_identity(compiler, language, arguments)?.0 != *before {
         bail!("the compiler or its configuration changed during the compilation");
     }
     Ok(())
@@ -1660,17 +1681,31 @@ fn configuration_options(contents: &str) -> Vec<String> {
     options
 }
 
-/// Digest configuration files and the files they include with `@file`.
-fn configuration_digest(files: Vec<PathBuf>) -> Result<String> {
+/// What the configuration files Clang reads amount to.
+#[derive(Debug)]
+struct Configuration {
+    /// Digest of the files and the files they include.
+    digest: String,
+    /// Directories they have Clang search for headers.
+    include_dirs: Vec<PathBuf>,
+}
+
+/// Read configuration files and the files they include with `@file`.
+fn read_configuration(files: Vec<PathBuf>) -> Result<Configuration> {
     let mut digests = Vec::new();
+    let mut include_dirs = Vec::new();
     for file in files {
         // Clang parses the options of each file it finds apart from the others,
         // together with those of the files it includes.
         let mut options = Vec::new();
         expand_configuration(&file, &mut Vec::new(), &mut digests, &mut options)?;
         CcInvocation::check_configuration(&options)?;
+        include_dirs.extend(CcInvocation::configuration_include_dirs(&options));
     }
-    Ok(CacheDigest::blake3(&canonical_json(&digests)?).hash)
+    Ok(Configuration {
+        digest: CacheDigest::blake3(&canonical_json(&digests)?).hash,
+        include_dirs,
+    })
 }
 
 /// More options than any real configuration holds, which files that include
@@ -1704,9 +1739,11 @@ fn expand_configuration(
     let directory = file.parent().unwrap_or(Path::new(""));
     including.push(file.to_path_buf());
     for option in configuration_options(&String::from_utf8_lossy(&contents)) {
-        // Relative to the file that names it, which `<CFGDIR>` stands for.
+        // Which stands for the directory of the file that names it.
+        let option = option.replace("<CFGDIR>", &directory.to_string_lossy());
+        // Relative to the file that names it.
         if let Some(name) = option.strip_prefix('@') {
-            let included = directory.join(name.replace("<CFGDIR>", &directory.to_string_lossy()));
+            let included = directory.join(name);
             expand_configuration(&included, including, digests, options)?;
         } else {
             options.push(option);

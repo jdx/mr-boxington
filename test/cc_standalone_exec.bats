@@ -333,6 +333,52 @@ EOF
   assert_output 1
 }
 
+@test "a header added to a directory a Clang configuration file names is noticed" {
+  if ! command -v clang >/dev/null 2>&1; then
+    skip "clang is not available"
+  fi
+  local project="$BATS_TEST_TMPDIR/searched" config="$BATS_TEST_TMPDIR/config"
+  local bin="$BATS_TEST_TMPDIR/bin" report="$BATS_TEST_TMPDIR/report.json"
+  mkdir -p "$project/src" "$project/first" "$project/second" "$config" "$bin"
+  printf '#!/bin/sh\nexec "%s" "--config-user-dir=%s" "$@"\n' \
+    "$(command -v clang)" "$config" >"$bin/clang"
+  chmod +x "$bin/clang"
+  # One is relative to the directory the compiler runs in.
+  printf -- '-Ifirst\n-isystem %s\n' "$project/second" >"$config/clang.cfg"
+  if [[ "$("$bin/clang" -### -v 2>&1)" != *"Configuration file: $config/clang.cfg"* ]]; then
+    skip "this clang does not read a configuration file from --config-user-dir"
+  fi
+  export PATH="$bin:$PATH"
+  cd "$project"
+  printf '#include "value.h"\nint value(void) { return VALUE; }\n' >src/value.c
+  echo '#define VALUE 1111' >second/value.h
+
+  compile_hits() {
+    rm -f value.o
+    MBX_STATS_REPORT="$report" "$MBX_BIN" exec clang -c src/value.c -o value.o 2>/dev/null || return
+    grep -oE '"hits"[[:space:]]*:[[:space:]]*[0-9]+' "$report" | head -n 1 | grep -oE '[0-9]+$'
+  }
+
+  run compile_hits
+  assert_success
+  assert_output 0
+  run compile_hits
+  assert_success
+  assert_output 1
+
+  # Clang takes this one from now on.
+  echo '#define VALUE 2222' >first/value.h
+  run compile_hits
+  assert_success
+  assert_output 0
+  clang -c src/value.c -o direct.o
+  run cmp value.o direct.o
+  assert_success
+  run compile_hits
+  assert_success
+  assert_output 1
+}
+
 @test "identifying clang leaves a.out alone when its configuration file links" {
   if ! command -v clang >/dev/null 2>&1; then
     skip "clang is not available"
