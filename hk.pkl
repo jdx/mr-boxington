@@ -16,11 +16,21 @@ local linters = new Mapping<String, Step> {
     ["arbitre"] = Builtins.arbitre
 }
 
+// Clippy is too slow to run on every commit. `hk check`, `hk fix`, and CI
+// (`mise run lint`) still run it.
+local fast_linters = new Mapping<String, Step> {
+    for (name, step in linters) {
+        when (name != "cargo-clippy" && name != "cargo-clippy-release") {
+            [name] = step
+        }
+    }
+}
+
 hooks {
     ["pre-commit"] {
         fix = true
         stash = "git"
-        steps = linters
+        steps = fast_linters
     }
     ["fix"] {
         fix = true
