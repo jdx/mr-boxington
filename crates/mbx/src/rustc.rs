@@ -5255,13 +5255,31 @@ fn compiler_files(
     working_dir: &Path,
     invocation: &RustcInvocation,
 ) -> Result<BTreeMap<String, Option<String>>> {
+    loaded_files(
+        rustc,
+        working_dir,
+        invocation.target(),
+        invocation.sysroot(),
+        || Ok(compiler_identity(rustc)?.host),
+    )
+}
+
+/// [`compiler_files`] for a `--target` and `--sysroot` given to `program`,
+/// which is rustc or a rustdoc, and runs on `host`.
+pub(crate) fn loaded_files(
+    program: &OsStr,
+    working_dir: &Path,
+    target: Option<&str>,
+    sysroot: Option<&Path>,
+    host: impl FnOnce() -> Result<String>,
+) -> Result<BTreeMap<String, Option<String>>> {
     let mut files = BTreeMap::new();
     // Keyed by content alone: rustc records the target's name in what it
     // writes, never where it found the specification.
     if let NamedTarget::Specification(path) = named_target(
-        rustc,
-        invocation.target(),
-        invocation.sysroot(),
+        program,
+        target,
+        sysroot,
         std::env::var_os("RUST_TARGET_PATH").as_deref(),
     ) {
         let digest = CacheDigest::blake3_file(&path).map_err(|error| BypassReason::InputRead {
@@ -5271,15 +5289,13 @@ fn compiler_files(
         files.insert("mbx=target-specification".into(), Some(digest.hash));
     }
     // A store path names one immutable directory, so its text is enough.
-    if let Some(sysroot) = invocation
-        .sysroot()
+    if let Some(sysroot) = sysroot
         .map(|sysroot| working_dir.join(sysroot))
         .filter(|sysroot| !sysroot.starts_with(crate::linker::NIX_STORE))
     {
-        let host = compiler_identity(rustc)?.host;
         files.insert(
             "mbx=sysroot-libraries".into(),
-            Some(sysroot_libraries(&sysroot, invocation.target(), &host)?),
+            Some(sysroot_libraries(&sysroot, target, &host()?)?),
         );
     }
     Ok(files)

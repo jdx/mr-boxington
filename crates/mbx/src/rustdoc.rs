@@ -91,6 +91,8 @@ struct Action {
     file_mappings: Vec<(String, String)>,
     inputs: BTreeMap<String, CacheDigest>,
     covered: BTreeSet<PathBuf>,
+    /// What rustdoc loads and never reports, from [`compiler_files`].
+    compiler_files: BTreeMap<String, Option<String>>,
 }
 
 struct Invocation {
@@ -241,6 +243,7 @@ pub(crate) fn document(rustdoc: &OsStr, arguments: &[OsString]) -> Result<ExitCo
         let bytes = action.descriptor(&observed, |name| std::env::var_os(name))?;
         // After hashing, so a write between rustdoc's read and ours is seen.
         action.verify_unchanged_since(&observed, started_at)?;
+        action.verify_compiler_files(rustdoc, &invocation)?;
         Ok((observed, bytes))
     });
     let (observed, action_bytes) = match keyed {
@@ -571,8 +574,10 @@ impl Action {
             &mut covered,
         )?;
         collect_argument_inputs(&invocation.arguments, &mappings, &mut inputs)?;
+        let identity = String::from_utf8(identity.stdout)?;
         Ok(Self {
-            rustdoc: String::from_utf8(identity.stdout)?,
+            compiler_files: compiler_files(&rustdoc, &identity, &invocation.arguments)?,
+            rustdoc: identity,
             arguments,
             file_mappings: file_mappings(&mappings, std::env::var_os("OUT_DIR").map(PathBuf::from)),
             mappings,
@@ -610,7 +615,8 @@ impl Action {
             .cloned()
             .chain(keyed)
             .chain(observed.environment.iter().cloned());
-        let environment = action_environment(names, &self.mappings, &lookup);
+        let mut environment = action_environment(names, &self.mappings, &lookup);
+        environment.extend(self.compiler_files.clone());
         let discovered = observed
             .files
             .iter()
@@ -668,6 +674,49 @@ impl Action {
         }
         Ok(())
     }
+
+    /// Refuse a run during which what [`compiler_files`] keys changed.
+    fn verify_compiler_files(&self, rustdoc: &OsStr, invocation: &Invocation) -> Result<()> {
+        let rustdoc = resolve_executable(rustdoc)?;
+        if compiler_files(&rustdoc, &self.rustdoc, &invocation.arguments)? != self.compiler_files {
+            bail!(
+                "the target specification or a sysroot library changed while rustdoc was running"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Key entries for a custom target specification, and for the libraries of an
+/// explicit `--sysroot`. Rustdoc's dep-info names neither.
+fn compiler_files(
+    rustdoc: &Path,
+    identity: &str,
+    arguments: &[OsString],
+) -> Result<BTreeMap<String, Option<String>>> {
+    let target = crate::rustc::flag_value(arguments, "--target");
+    let sysroot = crate::rustc::flag_value(arguments, "--sysroot").map(PathBuf::from);
+    let mut files = crate::rustc::loaded_files(
+        rustdoc.as_os_str(),
+        &std::env::current_dir()?,
+        target.as_deref(),
+        sysroot.as_deref(),
+        || {
+            identity
+                .lines()
+                .find_map(|line| line.strip_prefix("host: "))
+                .map(str::to_owned)
+                .ok_or_else(|| eyre::eyre!("rustdoc does not say which host it runs on"))
+        },
+    )?;
+    // One given by its path.
+    if let Some(path) = target.filter(|target| target.ends_with(".json")) {
+        files.insert(
+            "mbx=target-specification".into(),
+            Some(CacheDigest::blake3_file(Path::new(&path))?.hash),
+        );
+    }
+    Ok(files)
 }
 
 /// The digest of the value rustdoc sees for each named variable.
@@ -1367,6 +1416,7 @@ mod tests {
             package_variables: Vec::new(),
             inputs: BTreeMap::new(),
             covered: BTreeSet::new(),
+            compiler_files: BTreeMap::new(),
         }
     }
 
@@ -1403,6 +1453,38 @@ mod tests {
         assert_eq!(quiet, noisy);
         assert!(!noisy.contains("UNRELATED_VARIABLE"));
         assert!(!noisy.contains("unrelated-value"));
+    }
+
+    /// Rustdoc's dep-info names neither, so documentation made from the old
+    /// ones would otherwise be restored.
+    #[test]
+    fn a_target_specification_and_sysroot_libraries_are_keyed_by_content() {
+        let directory = tempfile::tempdir().unwrap();
+        let identity = "rustdoc 1.102.0\nhost: x86_64-unknown-linux-gnu\n";
+        let files = |arguments: &[&str]| {
+            let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+            compiler_files(Path::new("rustdoc"), identity, &arguments)
+        };
+        assert!(files(&["src/lib.rs"]).unwrap().is_empty());
+
+        let specification = directory.path().join("custom.json");
+        let named = specification.to_str().unwrap();
+        assert!(files(&["--target", named]).is_err(), "it does not exist");
+        std::fs::write(&specification, r#"{"os": "none"}"#).unwrap();
+        let before = files(&["--target", named]).unwrap();
+        assert_eq!(before, files(&[&format!("--target={named}")]).unwrap());
+        std::fs::write(&specification, r#"{"os": "hermit"}"#).unwrap();
+        assert_ne!(before, files(&["--target", named]).unwrap());
+
+        let sysroot = directory.path().join("sysroot");
+        let host = sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/lib");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(host.join("libcore.rlib"), "old").unwrap();
+        let arguments = ["--sysroot", sysroot.to_str().unwrap()];
+        let before = files(&arguments).unwrap();
+        assert!(!before.is_empty());
+        std::fs::write(host.join("libcore.rlib"), "newer").unwrap();
+        assert_ne!(before, files(&arguments).unwrap());
     }
 
     #[test]
