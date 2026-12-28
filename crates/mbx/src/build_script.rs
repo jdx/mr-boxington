@@ -1495,14 +1495,14 @@ fn build_action(
             (declared.as_str(), Path::new(&resolved).is_dir())
         })
         .collect::<BTreeMap<_, _>>();
-    let package_files = prediction
-        .package_files
-        .iter()
-        .map(|name| {
-            let path = Path::new(&std::env::var("CARGO_MANIFEST_DIR")?).join(name);
-            Ok((name.as_str(), PackageFileState::read(&path, &mappings)?))
-        })
-        .collect::<Result<BTreeMap<_, _>>>()?;
+    let mut package_files = BTreeMap::new();
+    for name in &prediction.package_files {
+        let package = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
+        let Some(state) = PackageFileState::read(&package, name, &mappings)? else {
+            return Ok(None);
+        };
+        package_files.insert(name.as_str(), state);
+    }
     // Before version 4 a prediction only says whether the output embeds a
     // root, so any such result is keyed on the output directory.
     let out_dir_embedded = if prediction.version < 4 {

@@ -15,7 +15,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::Metadata;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 /// The most bytes of file names a prediction holds, which keeps it well below
@@ -28,11 +28,16 @@ pub(crate) const NAMES_LIMIT: usize = 128 * 1024;
 enum Stamp {
     /// A directory's own times change with its entries, which are listed too.
     Directory { empty: bool },
+    /// A directory whose entries could not be listed.
+    Unreadable,
     Other {
         len: u64,
         modified: Option<SystemTime>,
         created: Option<SystemTime>,
         inode: u64,
+        /// The change time, which moves even when the modification time is
+        /// put back. Unix only.
+        changed: Option<(i64, i64)>,
         executable: bool,
     },
 }
@@ -51,14 +56,21 @@ fn is_executable(metadata: &Metadata) -> bool {
 impl Stamp {
     fn of(metadata: &Metadata) -> Self {
         #[cfg(unix)]
-        let inode = std::os::unix::fs::MetadataExt::ino(metadata);
+        let (inode, changed) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (
+                metadata.ino(),
+                Some((metadata.ctime(), metadata.ctime_nsec())),
+            )
+        };
         #[cfg(not(unix))]
-        let inode = 0;
+        let (inode, changed) = (0, None);
         Self::Other {
             len: metadata.len(),
             modified: metadata.modified().ok(),
             created: metadata.created().ok(),
             inode,
+            changed,
             executable: is_executable(metadata),
         }
     }
@@ -77,9 +89,16 @@ impl Listing {
         let mut listing = Self::default();
         let mut pending = vec![package.to_path_buf()];
         while let Some(directory) = pending.pop() {
-            // Another process can remove an entry while it is being listed.
-            let Ok(entries) = std::fs::read_dir(&directory) else {
-                continue;
+            let entries = match std::fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                // Another process can remove an entry while it is being listed.
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(_) => {
+                    if let Ok(relative) = directory.strip_prefix(package) {
+                        listing.0.insert(relative.to_path_buf(), Stamp::Unreadable);
+                    }
+                    continue;
+                }
             };
             let mut empty = true;
             for entry in entries.flatten() {
@@ -120,12 +139,24 @@ impl Listing {
 
     /// What a run that started at `before` and ended at `self` changed: files it
     /// created, wrote again or removed, and empty directories it created or
-    /// removed. Paths are relative to the package and use `/`.
+    /// removed. Paths are relative to the package and use `/`. Fails when the
+    /// run left a directory that cannot be listed.
     pub(crate) fn written_since(&self, before: &Self) -> Result<BTreeSet<String>> {
+        // One that was already unreadable, such as another user's, is no
+        // reason to stop caching the script.
+        if let Some((path, _)) = self.0.iter().find(|(path, stamp)| {
+            **stamp == Stamp::Unreadable && before.0.get(*path) != Some(&Stamp::Unreadable)
+        }) {
+            bail!(
+                "a directory in the package cannot be listed: {}",
+                path.display()
+            );
+        }
         // A directory with entries is named by them.
         let named = |stamp: &Stamp| !matches!(stamp, Stamp::Directory { empty: false });
         let written = self.0.iter().filter(|(path, stamp)| match stamp {
             Stamp::Directory { empty } => *empty && !before.0.contains_key(*path),
+            Stamp::Unreadable => false,
             Stamp::Other { .. } => before.0.get(*path) != Some(*stamp),
         });
         let removed = before
@@ -171,17 +202,40 @@ pub(crate) enum State {
 }
 
 impl State {
-    pub(crate) fn read(path: &Path, mappings: &[PathMapping]) -> Result<Self> {
+    /// Read `name`, a path relative to `package`. `None` when it cannot be
+    /// keyed: it leaves the package, by a symlink here in place of a directory
+    /// say, or it is something other than a file, such as a FIFO.
+    pub(crate) fn read(
+        package: &Path,
+        name: &str,
+        mappings: &[PathMapping],
+    ) -> Result<Option<Self>> {
+        let name = Path::new(name);
+        if !name
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+        {
+            return Ok(None);
+        }
+        for parent in name.ancestors().skip(1) {
+            if !parent.as_os_str().is_empty()
+                && std::fs::symlink_metadata(package.join(parent))
+                    .is_ok_and(|metadata| metadata.is_symlink())
+            {
+                return Ok(None);
+            }
+        }
+        let path = &package.join(name);
         let metadata = match std::fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error)
                 if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
             {
-                return Ok(Self::Missing);
+                return Ok(Some(Self::Missing));
             }
             Err(error) => return Err(error.into()),
         };
-        Ok(if metadata.is_dir() {
+        Ok(Some(if metadata.is_dir() {
             Self::Directory
         } else if metadata.is_symlink() {
             let target = std::fs::read_link(path)?;
@@ -190,12 +244,14 @@ impl State {
             Self::Symlink {
                 target: String::from_utf8_lossy(&target).into_owned(),
             }
-        } else {
+        } else if metadata.is_file() {
             Self::File {
                 digest: CacheDigest::blake3_file(path)?,
                 executable: is_executable(&metadata),
             }
-        })
+        } else {
+            return Ok(None);
+        }))
     }
 }
 
@@ -271,9 +327,10 @@ mod tests {
         std::fs::write(&path, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let before = Listing::read(package.path(), &[]);
-        let plain = State::read(&path, &[]).unwrap();
+        let read = || State::read(package.path(), "helper", &[]).unwrap();
+        let plain = read();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_ne!(State::read(&path, &[]).unwrap(), plain);
+        assert_ne!(read(), plain);
         assert_eq!(
             Listing::read(package.path(), &[])
                 .written_since(&before)
@@ -282,12 +339,58 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_leaves_the_package_or_is_no_file_has_no_state() {
+        let package = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        write(elsewhere.path(), "a", "");
+        std::os::unix::fs::symlink(elsewhere.path(), package.path().join("dist")).unwrap();
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(package.path().join("fifo"))
+            .status()
+            .unwrap();
+        assert!(fifo.success());
+        for name in ["dist/a", "../a", "/a", "fifo"] {
+            assert_eq!(
+                State::read(package.path(), name, &[]).unwrap(),
+                None,
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rewrite_that_puts_the_modification_time_back_is_named() {
+        let package = tempfile::tempdir().unwrap();
+        write(package.path(), "a", "one");
+        let path = package.path().join("a");
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let before = Listing::read(package.path(), &[]);
+        // Longer than a tick of the clock file times come from.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&path, "two").unwrap();
+        crate::materialize::set_modified(&path, modified).unwrap();
+        let written = Listing::read(package.path(), &[])
+            .written_since(&before)
+            .unwrap();
+        assert_eq!(written, BTreeSet::from(["a".to_string()]));
+    }
+
+    #[test]
+    fn a_directory_that_became_unreadable_stops_the_listing() {
+        let unreadable = Listing(BTreeMap::from([("dist".into(), Stamp::Unreadable)]));
+        assert!(unreadable.written_since(&Listing::default()).is_err());
+        assert!(unreadable.written_since(&unreadable).unwrap().is_empty());
+    }
+
     #[test]
     fn a_state_follows_content() {
         let package = tempfile::tempdir().unwrap();
         let path = package.path().join("a");
-        let read = || State::read(&path, &[]).unwrap();
-        assert_eq!(read(), State::Missing);
+        let read = || State::read(package.path(), "a", &[]).unwrap();
+        assert_eq!(read(), Some(State::Missing));
         std::fs::write(&path, "one").unwrap();
         let one = read();
         std::fs::write(&path, "two").unwrap();
@@ -295,8 +398,8 @@ mod tests {
         std::fs::write(&path, "one").unwrap();
         assert_eq!(read(), one);
         assert_eq!(
-            State::read(&path.join("below"), &[]).unwrap(),
-            State::Missing
+            State::read(package.path(), "a/below", &[]).unwrap(),
+            Some(State::Missing)
         );
     }
 }
