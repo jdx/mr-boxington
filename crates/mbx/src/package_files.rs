@@ -28,8 +28,9 @@ pub(crate) const NAMES_LIMIT: usize = 128 * 1024;
 enum Stamp {
     /// A directory's own times change with its entries, which are listed too.
     Directory { empty: bool },
-    /// A directory whose entries could not be listed.
-    Unreadable,
+    /// A directory whose entries could not be listed. Its modification time
+    /// still moves when an entry is created in it.
+    Unreadable { modified: Option<SystemTime> },
     Other {
         len: u64,
         modified: Option<SystemTime>,
@@ -95,7 +96,12 @@ impl Listing {
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(_) => {
                     if let Ok(relative) = directory.strip_prefix(package) {
-                        listing.0.insert(relative.to_path_buf(), Stamp::Unreadable);
+                        let modified = std::fs::symlink_metadata(&directory)
+                            .and_then(|metadata| metadata.modified())
+                            .ok();
+                        listing
+                            .0
+                            .insert(relative.to_path_buf(), Stamp::Unreadable { modified });
                     }
                     continue;
                 }
@@ -142,10 +148,10 @@ impl Listing {
     /// removed. Paths are relative to the package and use `/`. Fails when the
     /// run left a directory that cannot be listed.
     pub(crate) fn written_since(&self, before: &Self) -> Result<BTreeSet<String>> {
-        // One that was already unreadable, such as another user's, is no
-        // reason to stop caching the script.
+        // One that was already unreadable and did not change, such as another
+        // user's, is no reason to stop caching the script.
         if let Some((path, _)) = self.0.iter().find(|(path, stamp)| {
-            **stamp == Stamp::Unreadable && before.0.get(*path) != Some(&Stamp::Unreadable)
+            matches!(stamp, Stamp::Unreadable { .. }) && before.0.get(*path) != Some(*stamp)
         }) {
             bail!(
                 "a directory in the package cannot be listed: {}",
@@ -155,8 +161,8 @@ impl Listing {
         // A directory with entries is named by them.
         let named = |stamp: &Stamp| !matches!(stamp, Stamp::Directory { empty: false });
         let written = self.0.iter().filter(|(path, stamp)| match stamp {
-            Stamp::Directory { empty } => *empty && !before.0.contains_key(*path),
-            Stamp::Unreadable => false,
+            Stamp::Directory { empty } => *empty && before.0.get(*path) != Some(*stamp),
+            Stamp::Unreadable { .. } => false,
             Stamp::Other { .. } => before.0.get(*path) != Some(*stamp),
         });
         let removed = before
@@ -379,10 +385,34 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_that_became_unreadable_stops_the_listing() {
-        let unreadable = Listing(BTreeMap::from([("dist".into(), Stamp::Unreadable)]));
-        assert!(unreadable.written_since(&Listing::default()).is_err());
-        assert!(unreadable.written_since(&unreadable).unwrap().is_empty());
+    fn a_directory_that_cannot_be_listed_must_not_have_changed() {
+        let listing = |modified| {
+            Listing(BTreeMap::from([(
+                "dist".into(),
+                Stamp::Unreadable {
+                    modified: Some(modified),
+                },
+            )]))
+        };
+        let before = listing(SystemTime::UNIX_EPOCH);
+        let after = listing(SystemTime::now());
+        assert!(after.written_since(&Listing::default()).is_err());
+        assert!(after.written_since(&before).is_err());
+        assert!(after.written_since(&after).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_empty_directory_in_place_of_a_file_is_named() {
+        let package = tempfile::tempdir().unwrap();
+        write(package.path(), "dist", "");
+        std::fs::create_dir(package.path().join("unchanged")).unwrap();
+        let before = Listing::read(package.path(), &[]);
+        std::fs::remove_file(package.path().join("dist")).unwrap();
+        std::fs::create_dir(package.path().join("dist")).unwrap();
+        let written = Listing::read(package.path(), &[])
+            .written_since(&before)
+            .unwrap();
+        assert_eq!(written, BTreeSet::from(["dist".to_string()]));
     }
 
     #[test]
