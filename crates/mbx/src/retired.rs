@@ -119,6 +119,18 @@ pub(crate) fn sweep_with(
     outcome
 }
 
+/// Let this user empty a directory, and nobody else see more of it: its files
+/// may be readable by everyone and private only because the directory is.
+#[cfg(unix)]
+fn open_to_owner(directory: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::symlink_metadata(directory)?.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    Ok(())
+}
+
 /// Unlinking needs writable directories on Unix. Windows also requires
 /// clearing the read-only attribute on files before removing them.
 pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
@@ -137,10 +149,7 @@ pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
         let mut pending = vec![path.to_path_buf()];
         while let Some(directory) = pending.pop() {
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755))?;
-            }
+            open_to_owner(&directory)?;
             for entry in std::fs::read_dir(&directory)? {
                 let entry = entry?;
                 let kind = entry.file_type()?;
@@ -208,6 +217,22 @@ mod tests {
 #[cfg(test)]
 mod retirement_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn removal_opens_a_directory_to_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        for (before, after) in [(0o500, 0o700), (0o555, 0o755), (0o550, 0o750)] {
+            let path = directory.path().join(format!("{before:o}"));
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(before)).unwrap();
+            open_to_owner(&path).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, after, "{before:o} became {mode:o}");
+        }
+    }
 
     #[test]
     fn a_recreated_live_tree_can_retire_before_its_previous_deletion() {

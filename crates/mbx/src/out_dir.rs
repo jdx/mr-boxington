@@ -888,6 +888,8 @@ fn create_private_directory(path: &Path) -> std::io::Result<()> {
 /// give, as where an earlier mbx made every copy readable by everyone.
 ///
 /// Best effort: what another user of a shared cache made is theirs to protect.
+/// This applies even while another account compiles against the tree. That
+/// compilation can fail, and its next build uses Cargo's own `OUT_DIR`.
 #[cfg(unix)]
 fn withdraw_access(real: &Path, stable: &Path, files: &[(PathBuf, bool)], directories: &[PathBuf]) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -897,13 +899,17 @@ fn withdraw_access(real: &Path, stable: &Path, files: &[(PathBuf, bool)], direct
     for path in paths {
         let shared = stable.join(path);
         let result = (|| {
-            let given = std::fs::symlink_metadata(&shared)?.permissions().mode() & 0o777;
+            // One handle to look and to change, so whatever is at this path
+            // can only lose access.
+            let entry = open_entry(&shared)?;
+            let metadata = entry.metadata()?;
+            let given = metadata.permissions().mode() & 0o777;
             let own = std::fs::symlink_metadata(real.join(path))?;
             // Only the owner's bits are kept regardless: this user has to read
             // the tree.
-            let kept = given & (own.permissions().mode() | 0o700);
+            let kept = given & (access_for_others(&metadata, &own) | 0o700);
             if kept != given {
-                std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(kept))?;
+                entry.set_permissions(std::fs::Permissions::from_mode(kept))?;
             }
             Ok::<_, std::io::Error>(())
         })();
@@ -916,12 +922,45 @@ fn withdraw_access(real: &Path, stable: &Path, files: &[(PathBuf, bool)], direct
 #[cfg(not(unix))]
 fn withdraw_access(_: &Path, _: &Path, _: &[(PathBuf, bool)], _: &[PathBuf]) {}
 
+/// Open a file or directory of a shared tree to change its permissions. Another
+/// user of a shared cache may be able to replace it, so neither a symlink nor a
+/// pipe is followed or waited for.
+#[cfg(unix)]
+fn open_entry(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// The group and other permissions a copy can have without letting in anyone
+/// its source keeps out.
+///
+/// A copy takes the cache directory's group where that is setgid, and always
+/// on macOS. The source's group permissions are not meant for that group, whose
+/// members may be in either class of the source: they get what both allow.
+#[cfg(unix)]
+fn access_for_others(copy: &std::fs::Metadata, source: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let mode = source.permissions().mode() & 0o077;
+    if copy.gid() == source.gid() {
+        return mode;
+    }
+    let both = (mode >> 3) & mode;
+    both << 3 | both
+}
+
 /// Make a copy read-only, for the users who can read what it is a copy of.
 #[cfg(unix)]
 fn make_read_only(path: &Path, source: &std::fs::Metadata) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    let mode = source.permissions().mode() & 0o555 | 0o400;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    // The executable bit is part of the tree's name, so the owner's stands for
+    // any that the source has.
+    let owner = if is_executable(source) { 0o500 } else { 0o400 };
+    let copy = open_entry(path)?;
+    let mode = access_for_others(&copy.metadata()?, source) & 0o055 | owner;
+    copy.set_permissions(std::fs::Permissions::from_mode(mode))
 }
 
 #[cfg(not(unix))]
@@ -934,8 +973,9 @@ fn make_read_only(path: &Path, _source: &std::fs::Metadata) -> std::io::Result<(
 #[cfg(unix)]
 fn make_directory_read_only(path: &Path, source: &std::fs::Metadata) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    let mode = source.permissions().mode() & 0o555 | 0o500;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    let copy = open_entry(path)?;
+    let mode = access_for_others(&copy.metadata()?, source) & 0o055 | 0o500;
+    copy.set_permissions(std::fs::Permissions::from_mode(mode))
 }
 
 /// Windows has no directory permission that stops entries being replaced,

@@ -189,11 +189,10 @@ fn the_executable_bit_is_part_of_the_name_and_survives_the_copy() {
     let executable = directory.path().join("b/out");
     write_tree(&plain, &[("tool", b"#!/bin/sh\n")]);
     write_tree(&executable, &[("tool", b"#!/bin/sh\n")]);
-    std::fs::set_permissions(
-        executable.join("tool"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    // Set both: the umask decides what a new file gets.
+    for (tree, mode) in [(&plain, 0o644), (&executable, 0o755)] {
+        std::fs::set_permissions(tree.join("tool"), std::fs::Permissions::from_mode(mode)).unwrap();
+    }
 
     let a = stabilize(&plain, &root).unwrap().unwrap();
     let b = stabilize(&executable, &root).unwrap().unwrap();
@@ -265,6 +264,110 @@ fn the_shared_copy_is_no_more_accessible_than_the_output() {
         Some(stable.as_path())
     );
     expect("once reused");
+}
+
+/// A setgid cache directory gives its own group to everything in it. That group
+/// is not the one the build script's output let in.
+#[cfg(unix)]
+#[test]
+fn the_cache_directorys_group_gets_no_access_meant_for_another_group() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, chown};
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let set = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("out-dirs");
+    let real = directory.path().join("target/out");
+    write_tree(
+        &real,
+        &[
+            ("group.rs", b"const KEY: u8 = 1;"),
+            ("public.rs", b"const OPEN: u8 = 1;"),
+            ("tool", b"#!/bin/sh"),
+            ("keys/public.rs", b"const KEY: u8 = 2;"),
+        ],
+    );
+    set(&real, 0o755);
+    set(&real.join("group.rs"), 0o640);
+    set(&real.join("public.rs"), 0o644);
+    // Executable by its group alone, and still executable in the copy.
+    set(&real.join("tool"), 0o650);
+    set(&real.join("keys"), 0o750);
+    set(&real.join("keys/public.rs"), 0o644);
+
+    // Any other group this user is in. Without one there is nothing to test.
+    std::fs::create_dir(&root).unwrap();
+    let own = std::fs::metadata(real.join("group.rs")).unwrap().gid();
+    let groups = std::process::Command::new("id").arg("-G").output().unwrap();
+    let Some(other) = String::from_utf8(groups.stdout)
+        .unwrap()
+        .split_whitespace()
+        .filter_map(|group| group.parse::<u32>().ok())
+        .find(|group| *group != own && chown(&root, None, Some(*group)).is_ok())
+    else {
+        return;
+    };
+    set(&root, 0o2770);
+
+    let stable = stabilize(&real, &root).unwrap().unwrap();
+    let expect = |when: &str| {
+        for (path, expected) in [
+            ("", 0o555),
+            ("group.rs", 0o400),
+            ("public.rs", 0o444),
+            ("tool", 0o500),
+            ("keys", 0o500),
+            ("keys/public.rs", 0o444),
+        ] {
+            let path = stable.join(path);
+            assert_eq!(std::fs::metadata(&path).unwrap().gid(), other);
+            assert_eq!(mode(&path), expected, "{} {when}", path.display());
+        }
+    };
+    expect("as copied");
+
+    for (path, loosened) in [("group.rs", 0o440), ("tool", 0o550), ("keys", 0o550)] {
+        set(&stable.join(path), loosened);
+    }
+    assert_eq!(
+        stabilize(&real, &root).unwrap().as_deref(),
+        Some(stable.as_path())
+    );
+    expect("once reused");
+}
+
+#[cfg(unix)]
+#[test]
+fn permissions_are_not_changed_through_a_symlink() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = tempfile::tempdir().unwrap();
+    let real = directory.path().join("real");
+    let stable = directory.path().join("stable");
+    let outside = directory.path().join("outside");
+    write_tree(&real, &[("generated.rs", b"x")]);
+    std::fs::create_dir(&stable).unwrap();
+    std::fs::write(&outside, b"x").unwrap();
+    std::fs::set_permissions(
+        real.join("generated.rs"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let link = stable.join("generated.rs");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+    withdraw_access(
+        &real,
+        &stable,
+        &[(PathBuf::from("generated.rs"), false)],
+        &[],
+    );
+    let source = std::fs::metadata(real.join("generated.rs")).unwrap();
+    assert!(make_read_only(&link, &source).is_err());
+
+    let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
 }
 
 #[cfg(unix)]
@@ -445,6 +548,9 @@ fn the_shared_copy_cannot_be_altered_through_its_directories() {
     let root = directory.path().join("out-dirs");
     let out = directory.path().join("a/out");
     write_tree(&out, &[("nested/generated.rs", b"x")]);
+    for path in [out.clone(), out.join("nested")] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let stable = stabilize(&out, &root).unwrap().unwrap();
 
     for path in [stable.clone(), stable.join("nested")] {
