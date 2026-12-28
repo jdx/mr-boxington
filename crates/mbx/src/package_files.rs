@@ -192,6 +192,27 @@ impl Listing {
     }
 }
 
+/// The names a run changed together with the ones `known` from earlier runs.
+///
+/// A generator that puts a hash in each name adds names with every change, so
+/// known names of files that are gone from `package` are dropped once there
+/// are too many. What this run changed is always kept, even over the limit.
+pub(crate) fn with_known(
+    written: BTreeSet<String>,
+    known: &[String],
+    package: &Path,
+) -> BTreeSet<String> {
+    let bytes = |names: &BTreeSet<String>| names.iter().map(String::len).sum::<usize>();
+    let mut names = written.clone();
+    names.extend(known.iter().cloned());
+    if bytes(&names) > NAMES_LIMIT {
+        names.retain(|name| {
+            written.contains(name) || std::fs::symlink_metadata(package.join(name)).is_ok()
+        });
+    }
+    names
+}
+
 /// What a path the script wrote holds now, as the run's key names it.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -445,6 +466,25 @@ mod tests {
             .written_since(&before)
             .unwrap();
         assert_eq!(written, BTreeSet::from(["dist".to_string()]));
+    }
+
+    #[test]
+    fn too_many_names_drop_only_absent_files_of_earlier_runs() {
+        let package = tempfile::tempdir().unwrap();
+        write(package.path(), "present", "");
+        let written = BTreeSet::from(["removed".to_string()]);
+        let few = ["present", "absent"].map(String::from);
+        let names = |known: &[String]| with_known(written.clone(), known, package.path());
+        assert_eq!(
+            names(&few),
+            BTreeSet::from(["absent", "present", "removed"].map(String::from))
+        );
+        let mut many = few.to_vec();
+        many.push("x".repeat(NAMES_LIMIT));
+        assert_eq!(
+            names(&many),
+            BTreeSet::from(["present", "removed"].map(String::from))
+        );
     }
 
     #[test]

@@ -994,8 +994,7 @@ fn list_package() -> Option<Listing> {
 /// A script can leave a file alone that already holds what it would write, or
 /// find one already gone that it would remove. The files `known` from its
 /// earlier run are kept, so such a run does not vouch for a checkout that
-/// differs in them. A generator that puts a hash in each name adds names with
-/// every change, so names of absent files are dropped once there are too many.
+/// differs in them.
 fn name_package_files(
     prediction: &mut Prediction,
     before: Option<&Listing>,
@@ -1005,11 +1004,7 @@ fn name_package_files(
         return Ok(());
     };
     let package = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
-    let mut files = after.written_since(before)?;
-    files.extend(known.iter().cloned());
-    if files.iter().map(String::len).sum::<usize>() > package_files::NAMES_LIMIT {
-        files.retain(|name| std::fs::symlink_metadata(package.join(name)).is_ok());
-    }
+    let files = package_files::with_known(after.written_since(before)?, known, &package);
     if !files.is_empty() {
         prediction.package_files = files.into_iter().collect();
         prediction.version = PREDICTION_VERSION;
