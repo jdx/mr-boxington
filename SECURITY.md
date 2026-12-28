@@ -56,9 +56,10 @@ code that you run:
 - **The project you build**, its dependencies, and configuration you chose to
   trust, such as a mise configuration file.
 - **Build servers you configure, and the clients you let use them.** A client
-  needs SSH access to the server. The sandbox on a server separates
-  compilations from each other and from the server's files; it does not make it
-  safe to accept clients you do not trust.
+  needs SSH access to the server. The sandbox on a server hides
+  its home directories, its own builds and the files of other compilations.
+  System directories, including `/etc`, and the Rust toolchain stay readable. It
+  does not make it safe to accept clients you do not trust.
 
 ### Not trusted
 
