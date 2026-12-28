@@ -1243,6 +1243,52 @@ impl CcInvocation {
         }
     }
 
+    /// Directories the options in a Clang configuration file have it search for
+    /// headers, in order.
+    ///
+    /// Like [`Self::check_configuration`], this looks at each option by itself,
+    /// so an option it does not know hides no directory named beside it.
+    pub fn configuration_include_dirs(options: &[String]) -> Vec<PathBuf> {
+        // `-iwithprefix` and the like name a directory only together with
+        // another option, and Clang's own headers are elsewhere.
+        const FLAGS: &[&str] = &[
+            "--include-directory-after",
+            "--include-directory",
+            "-cxx-isystem",
+            "-isystem-after",
+            "-isystem",
+            "-iquote",
+            "-idirafter",
+            "-I",
+        ];
+        let mut directories = Vec::new();
+        let mut options = options.iter();
+        while let Some(option) = options.next() {
+            // The linker gets the option after this one.
+            if option == "-Xlinker" {
+                options.next();
+                continue;
+            }
+            let Some(rest) = FLAGS.iter().find_map(|flag| option.strip_prefix(flag)) else {
+                continue;
+            };
+            let directory = if rest.is_empty() {
+                options.next().map(String::as_str)
+            } else if option.starts_with("--") {
+                rest.strip_prefix('=')
+            } else {
+                Some(rest)
+            };
+            // `-I-` is an option of its own, which Clang refuses.
+            directories.extend(
+                directory
+                    .filter(|directory| !directory.is_empty() && *directory != "-")
+                    .map(PathBuf::from),
+            );
+        }
+        directories
+    }
+
     /// Source file this invocation compiles.
     pub fn source(&self) -> &Path {
         &self.source

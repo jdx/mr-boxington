@@ -243,8 +243,12 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // permit: another build compiling this exact invocation right now is
     // waited for rather than duplicated, and the prediction a finished
     // flight left behind is one more chance to restore. Never in verify
-    // mode, whose whole point is running the compiler.
-    let mut flight = if verify || unknown_directory.is_some() {
+    // mode, whose whole point is running the compiler, nor for a result that
+    // will not be published, which nobody should wait for.
+    let mut flight = if verify
+        || unknown_directory.is_some()
+        || unknown_include_names(&context.compiler).is_some()
+    {
         None
     } else {
         crate::scheduler::flight(
@@ -1285,7 +1289,13 @@ fn msvc_include_names(
     environment: &BTreeMap<String, Option<String>>,
     working_dir: &Path,
 ) -> Result<Option<String>> {
-    let directories = msvc_search_directories(environment, working_dir)
+    include_names(msvc_search_directories(environment, working_dir))
+}
+
+/// Digest the names of the headers in `directories`, which are searched in this
+/// order. Nothing when every one belongs to the toolset or an SDK.
+fn include_names(directories: Vec<PathBuf>) -> Result<Option<String>> {
+    let directories = directories
         .into_iter()
         .filter(|directory| !is_system_include_path(directory))
         .collect::<Vec<_>>();
@@ -1294,8 +1304,9 @@ fn msvc_include_names(
     }
     let searched = directories.iter().cloned().collect();
     let names = crate::phase_timing::measure("include_scan", || manifest_snapshot(&searched))?;
-    // In search order and without the paths. The key has the variables as
-    // written, and a relative directory resolves differently in each checkout.
+    // In search order and without the paths. The key has the variables or the
+    // configuration as written, and a relative directory resolves differently
+    // in each checkout.
     // One listed within another has no digest of its own.
     let names = directories
         .iter()
@@ -1484,7 +1495,23 @@ fn compiler_identity(
         if let Some(configuration) =
             clang_configuration(&executable, invocation.target_options(), &probe)?
         {
-            probe.push_str(&format!("\nmbx configuration digest: {configuration}"));
+            probe.push_str(&format!(
+                "\nmbx configuration digest: {}",
+                configuration.digest
+            ));
+            // Here rather than among the inputs, which would need a mapped
+            // root, and a configuration file can name directories under none.
+            match configuration_include_names(&configuration.include_dirs) {
+                Ok(None) => {}
+                Ok(Some(names)) => {
+                    probe.push_str(&format!("\nmbx configuration include names: {names}"));
+                }
+                // Only publishing is refused, by `verify_compiler_unchanged`.
+                // An error here would also run the compiler without a permit.
+                Err(error) => {
+                    probe.push_str(&format!("\n{UNKNOWN_INCLUDE_NAMES}{error}"));
+                }
+            }
         }
     }
     let _ = language;
@@ -1494,6 +1521,36 @@ fn compiler_identity(
         target,
         assembler,
     })
+}
+
+/// Starts the line of a compiler's identity that says why the headers in the
+/// directories its configuration files name are not known.
+const UNKNOWN_INCLUDE_NAMES: &str = "mbx configuration include names unknown: ";
+
+/// Why nothing this compiler makes can be published, when that is so.
+fn unknown_include_names(compiler: &CcCompilerIdentity) -> Option<&str> {
+    compiler
+        .version_text
+        .lines()
+        .find_map(|line| line.strip_prefix(UNKNOWN_INCLUDE_NAMES))
+}
+
+/// [`include_names`] for the directories Clang configuration files name.
+fn configuration_include_names(directories: &[PathBuf]) -> Result<Option<String>> {
+    // Which sysroot Clang puts there depends on several options and variables.
+    if let Some(directory) = directories
+        .iter()
+        .find(|directory| directory.as_os_str().as_encoded_bytes().starts_with(b"="))
+    {
+        bail!("{} is relative to the sysroot", directory.display());
+    }
+    let working_dir = std::env::current_dir()?;
+    include_names(
+        directories
+            .iter()
+            .map(|directory| absolute(directory, &working_dir))
+            .collect(),
+    )
 }
 
 /// Digest the configuration files Clang reads for this command line, or
@@ -1512,7 +1569,7 @@ fn clang_configuration(
     executable: &Path,
     selection: &[String],
     description: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<Configuration>> {
     let mut directories = configuration_directories(executable);
     // A wrapper script can choose directories by the working directory, for
     // example with a relative path. Clang itself never does, so what it reports
@@ -1551,7 +1608,7 @@ fn clang_configuration(
         if files.is_empty() {
             return Ok(None);
         }
-        return Ok(Some(configuration_digest(files)?));
+        return Ok(Some(read_configuration(files)?));
     }
     Err(CcBypassReason::CompilerIdentityUnavailable(
         "the compiler keeps changing where it looks for configuration files".into(),
@@ -1620,13 +1677,19 @@ fn configuration_directories_state(directories: &[PathBuf]) -> String {
 }
 
 /// Reject a compilation during which its compiler, or a configuration file the
-/// compiler reads, changed.
+/// compiler reads, changed, or whose configured include directories are unknown.
 fn verify_compiler_unchanged(
     compiler: &OsStr,
     language: CcLanguage,
     arguments: &[OsString],
     before: &CcCompilerIdentity,
 ) -> Result<()> {
+    if let Some(reason) = unknown_include_names(before) {
+        return Err(CcBypassReason::CompilerIdentityUnavailable(format!(
+            "include directory in a configuration file: {reason}"
+        ))
+        .into());
+    }
     if compiler_identity(compiler, language, arguments)? != *before {
         bail!("the compiler or its configuration changed during the compilation");
     }
@@ -1678,17 +1741,31 @@ fn configuration_options(contents: &str) -> Vec<String> {
     options
 }
 
-/// Digest configuration files and the files they include with `@file`.
-fn configuration_digest(files: Vec<PathBuf>) -> Result<String> {
+/// What the configuration files Clang reads amount to.
+#[derive(Debug)]
+struct Configuration {
+    /// Digest of the files and the files they include.
+    digest: String,
+    /// Directories they have Clang search for headers.
+    include_dirs: Vec<PathBuf>,
+}
+
+/// Read configuration files and the files they include with `@file`.
+fn read_configuration(files: Vec<PathBuf>) -> Result<Configuration> {
     let mut digests = Vec::new();
+    let mut include_dirs = Vec::new();
     for file in files {
         // Clang parses the options of each file it finds apart from the others,
         // together with those of the files it includes.
         let mut options = Vec::new();
         expand_configuration(&file, &mut Vec::new(), &mut digests, &mut options)?;
         CcInvocation::check_configuration(&options)?;
+        include_dirs.extend(CcInvocation::configuration_include_dirs(&options));
     }
-    Ok(CacheDigest::blake3(&canonical_json(&digests)?).hash)
+    Ok(Configuration {
+        digest: CacheDigest::blake3(&canonical_json(&digests)?).hash,
+        include_dirs,
+    })
 }
 
 /// More options than any real configuration holds, which files that include
@@ -1722,9 +1799,11 @@ fn expand_configuration(
     let directory = file.parent().unwrap_or(Path::new(""));
     including.push(file.to_path_buf());
     for option in configuration_options(&String::from_utf8_lossy(&contents)) {
-        // Relative to the file that names it, which `<CFGDIR>` stands for.
+        // Which stands for the directory of the file that names it.
+        let option = option.replace("<CFGDIR>", &directory.to_string_lossy());
+        // Relative to the file that names it.
         if let Some(name) = option.strip_prefix('@') {
-            let included = directory.join(name.replace("<CFGDIR>", &directory.to_string_lossy()));
+            let included = directory.join(name);
             expand_configuration(&included, including, digests, options)?;
         } else {
             options.push(option);

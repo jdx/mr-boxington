@@ -820,6 +820,12 @@ and those listed in `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, and
 are spelled. A directory one of those variables reaches through `..` is not
 modeled, and the compilation bypasses. For MSVC it also covers the directories
 in `INCLUDE` and `EXTERNAL_INCLUDE` outside the toolset and the Windows SDK.
+For Clang it also covers the directories a configuration file names with `-I`,
+`-isystem`, `-iquote`, `-idirafter`, `-cxx-isystem`, `-isystem-after`,
+`--include-directory`, or `--include-directory-after`. It does not cover those
+named there with another option, such as `-F` or `-iwithsysroot`. If a covered
+one starts with `=`, which stands for the sysroot, or cannot be listed, the
+compilation is not cached.
 
 GCC and Clang look for an include directory that starts with `=`, such as
 `-I=/include`, beneath the sysroot. Clang does the same for `CPATH`. mbx does
@@ -829,10 +835,11 @@ the directory's full path to have the result cached.
 The manifest lists the names that could answer an `#include`: headers, sources
 (`#include "generated.c"` is unusual but legal), names without an extension,
 and precompiled headers, which GCC prefers over the header they were built from
-without anything on the command line saying so. Names inside a symlinked
-subdirectory are listed too, unless it leads into a system root. If such a link
-leads to a tree with more than 16,384 entries of any kind, or cannot be followed,
-the compilation bypasses.
+without anything on the command line saying so. It does not list a header with
+another extension, so a new one that shadows another is not noticed. Names
+inside a symlinked subdirectory are listed too, unless it leads into a system
+root. If such a link leads to a tree with more than 16,384 entries of any kind,
+or cannot be followed, the compilation bypasses.
 
 Objects, dependency files, and archives are left out, because they cannot
 answer an `#include`. A build writes those into the directory a generated

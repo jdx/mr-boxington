@@ -1059,7 +1059,7 @@ fn editing_a_clang_configuration_file_changes_its_digest() {
     std::fs::write(&main, "# see @missing.cfg\n-DVALUE=1 @\"common.cfg\"\n").unwrap();
     // A cycle ends.
     std::fs::write(&common, "-O1\n@<CFGDIR>/clang.cfg\n").unwrap();
-    let digest = || configuration_digest(vec![main.clone()]);
+    let digest = || read_configuration(vec![main.clone()]).map(|read| read.digest);
 
     let before = digest().unwrap();
     assert_eq!(before, digest().unwrap());
@@ -1216,44 +1216,89 @@ fn a_quoted_native_cpu_in_a_clang_configuration_is_refused() {
     let directory = tempfile::tempdir().unwrap();
     let main = directory.path().join("clang.cfg");
     std::fs::write(&main, "-march=na\"tive\"\n").unwrap();
-    assert!(configuration_digest(vec![main.clone()]).is_err());
+    assert!(read_configuration(vec![main.clone()]).is_err());
 
     for option in ["-mcpu=native", "-mtune=native", "-O2 '-march=native'"] {
         std::fs::write(&main, option).unwrap();
-        assert!(
-            configuration_digest(vec![main.clone()]).is_err(),
-            "{option}"
-        );
+        assert!(read_configuration(vec![main.clone()]).is_err(), "{option}");
     }
 
     // Here the same text is only the value of a macro.
     for value in ["target_cpu=native", "-march=native", "'-O2 -march=native'"] {
         for define in ["-D", "-D "] {
             std::fs::write(&main, format!("{define}VALUE={value}\n")).unwrap();
-            assert!(configuration_digest(vec![main.clone()]).is_ok(), "{value}");
+            assert!(read_configuration(vec![main.clone()]).is_ok(), "{value}");
         }
     }
 
     // A changed plugin would not change the text of the file.
     std::fs::write(&main, "-O2 -fplugin=/opt/p.so\n").unwrap();
-    assert!(configuration_digest(vec![main.clone()]).is_err());
+    assert!(read_configuration(vec![main.clone()]).is_err());
 
     // An included file can hold the value of the option before it.
     let value = directory.path().join("value.cfg");
     std::fs::write(&main, "-D @value.cfg -O2\n").unwrap();
     std::fs::write(&value, "BUILT=1").unwrap();
-    assert!(configuration_digest(vec![main.clone()]).is_ok());
+    assert!(read_configuration(vec![main.clone()]).is_ok());
     std::fs::write(&value, "BUILT=__DATE__").unwrap();
-    assert!(configuration_digest(vec![main.clone()]).is_err());
+    assert!(read_configuration(vec![main.clone()]).is_err());
 
     // The file with a space in its name is the one read.
     let nested = directory.path().join("my dir");
     std::fs::create_dir(&nested).unwrap();
     std::fs::write(&main, "@\"my dir/x.cfg\"\n").unwrap();
     std::fs::write(nested.join("x.cfg"), "-O1").unwrap();
-    let before = configuration_digest(vec![main.clone()]).unwrap();
+    let before = read_configuration(vec![main.clone()]).unwrap().digest;
     std::fs::write(nested.join("x.cfg"), "-O2").unwrap();
-    assert_ne!(before, configuration_digest(vec![main]).unwrap());
+    assert_ne!(before, read_configuration(vec![main]).unwrap().digest);
+}
+
+/// Clang searches these as if the command line named them, so a header that
+/// appears in one has to change the key.
+#[test]
+fn directories_a_clang_configuration_file_adds_are_searched() {
+    let directory = tempfile::tempdir().unwrap();
+    let main = directory.path().join("clang.cfg");
+    let nested = directory.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(
+        &main,
+        "-Iplain -I spaced\n-isystem system -isystemjoined\n-iquote quoted -idirafter after\n\
+         --include-directory=long --include-directory apart\n-Xlinker -Ilinker -funknown-option\n\
+         @nested/more.cfg -DNAME=-Imacro\n",
+    )
+    .unwrap();
+    std::fs::write(nested.join("more.cfg"), "-I<CFGDIR>/include\n").unwrap();
+
+    let read = read_configuration(vec![main]).unwrap();
+
+    let expected = [
+        "plain", "spaced", "system", "joined", "quoted", "after", "long", "apart",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .chain([nested.join("include")])
+    .collect::<Vec<_>>();
+    assert_eq!(read.include_dirs, expected);
+}
+
+#[test]
+fn configured_include_directories_that_cannot_be_listed_are_unknown() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let listed = directory.path().join("listed");
+    std::fs::create_dir(&listed).unwrap();
+
+    assert!(configuration_include_names(&[]).unwrap().is_none());
+    assert!(
+        configuration_include_names(std::slice::from_ref(&listed))
+            .unwrap()
+            .is_some()
+    );
+    for unknown in [file, PathBuf::from("=/usr/include")] {
+        assert!(configuration_include_names(&[listed.clone(), unknown]).is_err());
+    }
 }
 
 /// A driver whose `-v` prints and exits as given and leaves a file named `ran`,
