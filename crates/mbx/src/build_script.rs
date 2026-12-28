@@ -3485,7 +3485,7 @@ fn restore_symlink(_: &str, _: &Path) -> Result<()> {
     bail!("cached OUT_DIR symlinks are unsupported on this platform")
 }
 
-// filetime deprecates these for std::fs::set_times, which needs Rust 1.99; the MSRV is 1.91.
+// filetime deprecates these for std::fs::set_times, which needs Rust 1.99; the MSRV is 1.95.
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {

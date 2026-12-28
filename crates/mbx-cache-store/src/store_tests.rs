@@ -1,4 +1,4 @@
-// filetime deprecates these for std::fs::set_times, which needs Rust 1.99; the MSRV is 1.91.
+// filetime deprecates these for std::fs::set_times, which needs Rust 1.99; the MSRV is 1.95.
 #![allow(deprecated)]
 
 use super::*;

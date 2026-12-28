@@ -34,6 +34,12 @@ jobs:
       - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
+      # The Namespace Linux image's own Rust can lag behind the workspace's
+      # `rust-version`, so build with the current stable release instead.
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
       - name: Install Rust lint components and test target
         run: |
           rustup component add rustfmt clippy
@@ -96,6 +102,10 @@ jobs:
       - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: rust
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
       - name: Install Rust test target
         run: rustup target add wasm32-unknown-unknown
       - name: Run build and tests
@@ -156,6 +166,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
+      - name: Install stable Rust
+        if: runner.os == 'Linux'
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
       - run: rustup target add wasm32-unknown-unknown ${{ matrix.target }}
       - name: Bootstrap mbx
         shell: bash
@@ -213,7 +228,7 @@ jobs:
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
     timeout-minutes: 15
     env:
-      RUSTUP_TOOLCHAIN: "1.91"
+      RUSTUP_TOOLCHAIN: "1.95"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -270,6 +285,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
       - name: Install nightly
         run: rustup toolchain install nightly --profile minimal
       - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0

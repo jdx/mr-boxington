@@ -46,7 +46,7 @@ cargo install mbx --locked
 mbx --version
 ```
 
-Building mbx from crates.io needs Rust 1.91 or newer as the active toolchain.
+Building mbx from crates.io needs Rust 1.95 or newer as the active toolchain.
 In a project that pins an older toolchain, run the install from another
 directory, or select a newer toolchain with rustup:
 `cargo +stable install mbx --locked`. mise and the release archives install a
@@ -215,7 +215,7 @@ Release binaries cover:
 - macOS on Apple Silicon
 - Windows x86-64 and ARM64
 
-Other platforms with Rust 1.91 or newer can build from source with
+Other platforms with Rust 1.95 or newer can build from source with
 `cargo install mbx --locked`. mbx wraps whichever Cargo and rustc are active,
 including rustup-managed toolchains. `mbx doctor` reports the pair it found.
 

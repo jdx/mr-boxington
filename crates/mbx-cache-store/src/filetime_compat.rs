@@ -16,7 +16,7 @@ use std::time::SystemTime;
 /// directory, without needing write permission on its contents.
 ///
 /// `fs::set_times` would do this in one call, but it is stable only since Rust
-/// 1.99 and the workspace supports 1.91.
+/// 1.99 and the workspace supports 1.95.
 fn open_for_times(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
