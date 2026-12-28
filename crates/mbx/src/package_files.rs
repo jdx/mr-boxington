@@ -27,7 +27,12 @@ pub(crate) const NAMES_LIMIT: usize = 128 * 1024;
 #[derive(Debug, PartialEq, Eq)]
 enum Stamp {
     /// A directory's own times change with its entries, which are listed too.
-    Directory { empty: bool },
+    /// An empty one has none to list, so its change time says whether the
+    /// script cleared it or made it again.
+    Directory {
+        empty: bool,
+        changed: Option<(i64, i64)>,
+    },
     /// A directory whose entries could not be listed. When it is `reachable`,
     /// a script that knows a file's name can still write that file. One that
     /// owns the directory can make it reachable for a moment, which moves the
@@ -60,6 +65,10 @@ fn change_time(metadata: &Metadata) -> Option<(i64, i64)> {
         let _ = metadata;
         None
     }
+}
+
+fn directory_change_time(directory: &Path) -> Option<(i64, i64)> {
+    change_time(&std::fs::symlink_metadata(directory).ok()?)
 }
 
 /// Whether anyone may execute the file, the one permission git keeps too.
@@ -104,15 +113,16 @@ impl Listing {
         let mut pending = vec![package.to_path_buf()];
         while let Some(directory) = pending.pop() {
             let stamp = match listing.read_directory(package, &directory, excluded, &mut pending) {
-                Ok(empty) => Stamp::Directory { empty },
+                Ok(empty) => Stamp::Directory {
+                    empty,
+                    changed: empty.then(|| directory_change_time(&directory)).flatten(),
+                },
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 // Looking anything up in a directory needs permission to search
                 // it, and so does writing a file there.
                 Err(_) => Stamp::Unreadable {
                     reachable: std::fs::symlink_metadata(directory.join(".")).is_ok(),
-                    changed: std::fs::symlink_metadata(&directory)
-                        .ok()
-                        .and_then(|metadata| change_time(&metadata)),
+                    changed: directory_change_time(&directory),
                 },
             };
             let relative = directory.strip_prefix(package).unwrap_or(&directory);
@@ -182,9 +192,9 @@ impl Listing {
             }
         }
         // A directory with entries is named by them.
-        let named = |stamp: &Stamp| !matches!(stamp, Stamp::Directory { empty: false });
+        let named = |stamp: &Stamp| !matches!(stamp, Stamp::Directory { empty: false, .. });
         let written = self.0.iter().filter(|(path, stamp)| match stamp {
-            Stamp::Directory { empty } => *empty && before.0.get(*path) != Some(*stamp),
+            Stamp::Directory { empty, .. } => *empty && before.0.get(*path) != Some(*stamp),
             Stamp::Unreadable { .. } => false,
             Stamp::Other { .. } => before.0.get(*path) != Some(*stamp),
         });
@@ -229,7 +239,11 @@ pub(crate) fn with_known(
     names.extend(known.iter().cloned());
     if bytes(&names) > NAMES_LIMIT {
         names.retain(|name| {
-            written.contains(name) || std::fs::symlink_metadata(package.join(name)).is_ok()
+            // Another error does not say that the file is gone.
+            written.contains(name)
+                || !std::fs::symlink_metadata(package.join(name)).is_err_and(|error| {
+                    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+                })
         });
     }
     names
@@ -291,7 +305,7 @@ impl State {
         };
         Ok(Some(if metadata.is_dir() {
             Self::Directory {
-                empty: std::fs::read_dir(path)?.next().is_none(),
+                empty: std::fs::read_dir(path)?.next().transpose()?.is_none(),
             }
         } else if metadata.is_symlink() {
             let target = std::fs::read_link(path)?;
@@ -303,7 +317,12 @@ impl State {
             if target.contains("${") {
                 return Ok(None);
             }
-            let target = normalize_output_text_with_aliases(target.as_bytes(), mappings);
+            // A relative target names no root, whatever text it holds.
+            let target = if Path::new(target).is_absolute() {
+                normalize_output_text_with_aliases(target.as_bytes(), mappings)
+            } else {
+                target.as_bytes().to_vec()
+            };
             Self::Symlink {
                 target: String::from_utf8_lossy(&target).into_owned(),
             }
@@ -532,7 +551,7 @@ mod tests {
             BTreeSet::from(["absent", "present", "removed"].map(String::from))
         );
         let mut many = few.to_vec();
-        many.push("x".repeat(NAMES_LIMIT));
+        many.extend((0..NAMES_LIMIT / 100).map(|index| format!("{index:0>101}")));
         assert_eq!(
             names(&many),
             BTreeSet::from(["present", "removed"].map(String::from))
@@ -561,6 +580,43 @@ mod tests {
         let empty = read();
         write(package.path(), "dist/leftover", "");
         assert_ne!(read(), empty);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_directory_made_again_is_named() {
+        let package = tempfile::tempdir().unwrap();
+        let dist = package.path().join("dist");
+        std::fs::create_dir(&dist).unwrap();
+        let before = Listing::read(package.path(), &[]);
+        // Longer than a tick of the clock file times come from.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::remove_dir(&dist).unwrap();
+        std::fs::create_dir(&dist).unwrap();
+        let written = Listing::read(package.path(), &[])
+            .written_since(&before)
+            .unwrap();
+        assert_eq!(written, BTreeSet::from(["dist".to_string()]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_an_absolute_symlink_target_names_a_root() {
+        let package = tempfile::tempdir().unwrap();
+        let mappings = [PathMapping::new("/checkout", "workspace")];
+        let target = |target: &str| {
+            let link = package.path().join("link");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(target, link).unwrap();
+            State::read(package.path(), "link", &mappings).unwrap()
+        };
+        let symlink = |target: &str| {
+            Some(State::Symlink {
+                target: target.into(),
+            })
+        };
+        assert_eq!(target("/checkout/a"), symlink("${workspace}/a"));
+        assert_eq!(target("x/checkout/a"), symlink("x/checkout/a"));
     }
 
     #[test]
