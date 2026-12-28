@@ -1217,6 +1217,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.command == "POST" and "/v1/action-promises/" in self.path:
             with open("claims", "a") as log:
                 log.write(self.path + "\n")
+            # Another process generates a header while the answer is awaited.
+            with open("include/generated.h", "w"):
+                pass
             self.answer(
                 200,
                 b'{"state":"claimed","claim":"lease"}',
@@ -1248,11 +1251,11 @@ PY
 
   # A link that leads to itself cannot be followed.
   ln -s ring include/ring
-  run compile_value 0 7 -Iinclude
+  BATS_RUN_ERREXIT=1 run compile_value 0 7 -Iinclude
   local refused="$status" refused_claims=0
   [ ! -f claims ] || refused_claims="$(wc -l <claims)"
   rm include/ring
-  run compile_value 0 7 -Iinclude
+  BATS_RUN_ERREXIT=1 run compile_value 0 7 -Iinclude
   local scanned="$status"
   kill "$server"
 
@@ -1260,4 +1263,7 @@ PY
   assert_equal "$refused_claims" 0
   assert_equal "$scanned" 0
   assert_file_exist claims
+  # Stored all the same, because the compiler saw that header too.
+  unset MBX_REMOTE_URL
+  compile_value 1 7 -Iinclude
 }

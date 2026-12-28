@@ -76,8 +76,8 @@ const fn has_prefix(name: &str, prefix: &str) -> bool {
 }
 
 /// How long the answer about a fleet promise may take before the include
-/// directories are scanned again. Longer than most round trips, so that only an
-/// answer that was waited for costs a second scan.
+/// directories are scanned again even though no claim came of it. Longer than
+/// most round trips, so that only an answer that was waited for costs that.
 const RESCAN_AFTER: Duration = Duration::from_millis(100);
 
 /// Compile one C or C++ translation unit, consulting the cache around it.
@@ -380,9 +380,10 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
                 "remote flight coordination failed: {error:#}"
             )),
         }
-        // Another machine may have been waited for, and a header generated in
-        // the meantime is one the compiler does see.
-        if asked.elapsed() >= RESCAN_AFTER {
+        // A header generated in the meantime is one the compiler does see.
+        // With the older scan the result would not be published, which a claim
+        // has other machines wait for.
+        if remote_claim.is_some() || asked.elapsed() >= RESCAN_AFTER {
             before = scan();
         }
     }
