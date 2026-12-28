@@ -550,6 +550,16 @@ removed from, or renamed within a searched directory during compilation. File
 count and total bytes are bounded. Installation paths remain part of the key, so
 different installations do not share artifacts just because their files match.
 
+Nine build-system metadata files written by CMake, Make, and Ninja (`.ninja_deps`,
+`.ninja_log`, `CMakeCache.txt`, `DartConfiguration.tcl`, `Makefile`, `build.ninja`,
+`rules.ninja`, `compile_commands.json`, and `install_manifest.txt`) are skipped
+in searched directories because most of them embed the build directory path. mbx
+matches them by both filename and first-line signature (or, for
+`install_manifest.txt`, a first line that is the absolute path of an existing
+file) so real archives with those names remain hashed. A custom linker script
+that happens to share both the exact filename and matching first line is also
+skipped, so edits to it do not change the key.
+
 A workspace crate that bypasses for one of these reasons, such as a dependent of
 a `-sys` crate that found a system library through pkg-config, still gets
 [learned incremental reuse](/incremental#learned-incremental-reuse): its first

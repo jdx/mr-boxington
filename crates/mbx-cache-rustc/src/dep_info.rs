@@ -153,7 +153,8 @@ pub struct DiscoveredInputs {
     native_walk: NativeWalk,
 }
 
-/// The directories and traversed symlink aliases a native search scan depended on.
+/// The directories, traversed symlink aliases, and skipped files a native
+/// search scan depended on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct NativeWalk {
     /// Symlink paths traversed when resolving native file symlinks.
@@ -162,12 +163,15 @@ pub(super) struct NativeWalk {
     /// An entry renamed into or removed from one changes its modification time,
     /// which nothing about the entries found afterwards need show.
     directories: BTreeSet<PathBuf>,
+    /// Regular files excluded from the key based on their contents at scan time.
+    skipped: BTreeSet<PathBuf>,
 }
 
 impl NativeWalk {
     pub(super) fn extend(&mut self, other: Self) {
         self.aliases.extend(other.aliases);
         self.directories.extend(other.directories);
+        self.skipped.extend(other.skipped);
     }
 
     fn verify_not_modified_since(&self, started_at: SystemTime) -> Result<(), BypassReason> {
@@ -178,6 +182,7 @@ impl NativeWalk {
         let directories = self
             .directories
             .iter()
+            .chain(&self.skipped)
             .map(|path| (path, std::fs::metadata(path)));
         for (path, metadata) in aliases.chain(directories) {
             let modified = metadata
@@ -902,6 +907,10 @@ pub(super) fn collect_native_directory(
         if file_type.is_dir() || is_linker_irrelevant_file(&path) {
             continue;
         }
+        if file_type.is_file() && is_cmake_build_file(&path) {
+            walk.skipped.insert(path);
+            continue;
+        }
         if file_type.is_file() || file_type.is_symlink() {
             // Homebrew and conda/pixi expose versionless/versioned shared
             // libraries as symlinks. Hash their referents under each searched
@@ -1277,6 +1286,47 @@ fn is_linker_irrelevant_file(path: &Path) -> bool {
         })
 }
 
+/// Build-system metadata files that CMake, Make, and Ninja place alongside
+/// libraries in a build directory. Most embed the build directory path, which
+/// prevents cross-checkout reuse when a build script emits
+/// `cargo:rustc-link-search=native=<build-dir>`. Match both exact filename and
+/// first-line signature so real libraries or archives with these names stay
+/// hashed. A linker script sharing both the filename and `#` header line would
+/// also be skipped.
+fn is_cmake_build_file(path: &Path) -> bool {
+    use std::io::{BufRead, BufReader, Read};
+
+    const MAX_FIRST_LINE_BYTES: u64 = 4096;
+
+    let read_first_line = || -> Option<String> {
+        let file = std::fs::File::open(path).ok()?;
+        let mut line = String::new();
+        BufReader::new(file.take(MAX_FIRST_LINE_BYTES))
+            .read_line(&mut line)
+            .ok()?;
+        Some(line)
+    };
+    let starts_with = |prefix: &str| read_first_line().is_some_and(|line| line.starts_with(prefix));
+
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some(".ninja_deps") => starts_with("# ninjadeps"),
+        Some(".ninja_log") => starts_with("# ninja log v"),
+        Some("CMakeCache.txt") => starts_with("# This is the CMakeCache file."),
+        Some("DartConfiguration.tcl") => starts_with("# This file is configured by CMake"),
+        Some("Makefile" | "build.ninja" | "rules.ninja") => {
+            starts_with("# CMAKE generated file: DO NOT EDIT!")
+        }
+        Some("compile_commands.json") => starts_with("["),
+        // `install_manifest.txt` has no header; each line is the absolute path
+        // of an installed file.
+        Some("install_manifest.txt") => read_first_line().is_some_and(|line| {
+            let installed = Path::new(line.trim_end());
+            installed.is_absolute() && installed.is_file()
+        }),
+        _ => false,
+    }
+}
+
 fn render_argument(argument: &Argument) -> Result<OsString, BypassReason> {
     let rendered = match argument {
         Argument::Plain(value) => value.clone(),
@@ -1623,6 +1673,148 @@ mod tests {
         assert_eq!(
             paths.into_iter().collect::<Vec<_>>(),
             vec![native.join("libz.a")]
+        );
+    }
+
+    #[test]
+    fn native_directory_skips_cmake_build_metadata_by_name_and_header() {
+        let directory = tempfile::tempdir().unwrap();
+        let native = directory.path().join("build");
+        std::fs::create_dir_all(&native).unwrap();
+        let installed = directory.path().join("installed.h");
+        std::fs::write(&installed, b"").unwrap();
+        let manifest_line = format!("{}\n", installed.display());
+
+        let metadata_files = [
+            (".ninja_deps", "# ninjadeps\n\u{4}"),
+            (".ninja_log", "# ninja log v5\n1\t2\t0\tlibz.a\t9f\n"),
+            (
+                "CMakeCache.txt",
+                "# This is the CMakeCache file.\n# For build in directory: /checkout/a\n",
+            ),
+            (
+                "DartConfiguration.tcl",
+                "# This file is configured by CMake automatically as DartConfiguration.tcl\n",
+            ),
+            (
+                "Makefile",
+                "# CMAKE generated file: DO NOT EDIT!\nCMAKE_BINARY_DIR = /checkout/a\n",
+            ),
+            (
+                "build.ninja",
+                "# CMAKE generated file: DO NOT EDIT!\n# Generated by Ninja\n",
+            ),
+            (
+                "rules.ninja",
+                "# CMAKE generated file: DO NOT EDIT!\n# Generated by Ninja\n",
+            ),
+            (
+                "compile_commands.json",
+                "[\n{\"directory\": \"/checkout/a\"}\n]\n",
+            ),
+            ("install_manifest.txt", manifest_line.as_str()),
+        ];
+        for (name, content) in metadata_files {
+            std::fs::write(native.join(name), content).unwrap();
+        }
+        std::fs::write(native.join("libz.a"), b"!<arch>\n").unwrap();
+
+        let roots = native_input_roots(directory.path(), &[]);
+        let mut paths = BTreeSet::new();
+        let mut native_bytes = 0;
+        let mut counted = BTreeSet::new();
+        let walk = collect_native_directory(
+            &native,
+            &roots,
+            &mut paths,
+            &mut native_bytes,
+            &mut counted,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            paths.into_iter().collect::<Vec<_>>(),
+            vec![native.join("libz.a")]
+        );
+        assert_eq!(walk.skipped.len(), metadata_files.len());
+    }
+
+    #[test]
+    fn native_directory_keeps_files_named_like_cmake_metadata_without_matching_header() {
+        let directory = tempfile::tempdir().unwrap();
+        let native = directory.path().join("build");
+        std::fs::create_dir_all(&native).unwrap();
+
+        let non_metadata = [
+            (".ninja_deps", b"!<arch>\n".as_slice()),
+            (".ninja_log", b"!<arch>\n".as_slice()),
+            ("CMakeCache.txt", b"!<arch>\n".as_slice()),
+            ("DartConfiguration.tcl", b"!<arch>\n".as_slice()),
+            ("Makefile", b"!<arch>\n".as_slice()),
+            ("build.ninja", b"!<arch>\n".as_slice()),
+            ("rules.ninja", b"!<arch>\n".as_slice()),
+            ("compile_commands.json", b"!<arch>\n".as_slice()),
+            ("install_manifest.txt", b"relative/path.h\n".as_slice()),
+        ];
+        for (name, content) in non_metadata {
+            std::fs::write(native.join(name), content).unwrap();
+        }
+
+        let roots = native_input_roots(directory.path(), &[]);
+        let mut paths = BTreeSet::new();
+        let mut native_bytes = 0;
+        let mut counted = BTreeSet::new();
+        let walk = collect_native_directory(
+            &native,
+            &roots,
+            &mut paths,
+            &mut native_bytes,
+            &mut counted,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+
+        assert_eq!(paths.len(), non_metadata.len());
+        assert!(walk.skipped.is_empty());
+    }
+
+    #[test]
+    fn native_directory_detects_modification_of_skipped_cmake_file_during_compilation() {
+        let directory = tempfile::tempdir().unwrap();
+        let native = directory.path().join("build");
+        std::fs::create_dir_all(&native).unwrap();
+        let makefile = native.join("Makefile");
+        std::fs::write(&makefile, "# CMAKE generated file: DO NOT EDIT!\n").unwrap();
+
+        let roots = native_input_roots(directory.path(), &[]);
+        let mut paths = BTreeSet::new();
+        let mut native_bytes = 0;
+        let mut counted = BTreeSet::new();
+        let walk = collect_native_directory(
+            &native,
+            &roots,
+            &mut paths,
+            &mut native_bytes,
+            &mut counted,
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(paths.is_empty());
+        assert!(walk.skipped.contains(&makefile));
+
+        let dir_modified = std::fs::metadata(&native).unwrap().modified().unwrap();
+        let started_at = dir_modified + std::time::Duration::from_secs(1);
+        let after_start = started_at + std::time::Duration::from_secs(1);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&makefile)
+            .unwrap()
+            .set_modified(after_start)
+            .unwrap();
+        assert_eq!(
+            walk.verify_not_modified_since(started_at),
+            Err(BypassReason::InputModifiedDuringCompilation(makefile))
         );
     }
 
