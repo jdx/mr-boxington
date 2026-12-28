@@ -1479,14 +1479,16 @@ fn compiler_identity(
             ));
             // Here rather than among the inputs, which would need a mapped
             // root, and a configuration file can name directories under none.
-            let working_dir = std::env::current_dir()?;
-            let directories = configuration
-                .include_dirs
-                .iter()
-                .map(|directory| absolute(directory, &working_dir))
-                .collect();
-            if let Some(names) = include_names(directories)? {
-                probe.push_str(&format!("\nmbx configuration include names: {names}"));
+            match configuration_include_names(&configuration.include_dirs) {
+                Ok(None) => {}
+                Ok(Some(names)) => {
+                    probe.push_str(&format!("\nmbx configuration include names: {names}"));
+                }
+                // Only publishing is refused, by `verify_compiler_unchanged`.
+                // An error here would also run the compiler without a permit.
+                Err(error) => {
+                    probe.push_str(&format!("\n{UNKNOWN_INCLUDE_NAMES}{error}"));
+                }
             }
         }
     }
@@ -1497,6 +1499,28 @@ fn compiler_identity(
         target,
         assembler,
     })
+}
+
+/// Starts the line of a compiler's identity that says why the headers in the
+/// directories its configuration files name are not known.
+const UNKNOWN_INCLUDE_NAMES: &str = "mbx configuration include names unknown: ";
+
+/// [`include_names`] for the directories Clang configuration files name.
+fn configuration_include_names(directories: &[PathBuf]) -> Result<Option<String>> {
+    // Which sysroot Clang puts there depends on several options and variables.
+    if let Some(directory) = directories
+        .iter()
+        .find(|directory| directory.as_os_str().as_encoded_bytes().starts_with(b"="))
+    {
+        bail!("{} is relative to the sysroot", directory.display());
+    }
+    let working_dir = std::env::current_dir()?;
+    include_names(
+        directories
+            .iter()
+            .map(|directory| absolute(directory, &working_dir))
+            .collect(),
+    )
 }
 
 /// Digest the configuration files Clang reads for this command line, or
@@ -1623,13 +1647,23 @@ fn configuration_directories_state(directories: &[PathBuf]) -> String {
 }
 
 /// Reject a compilation during which its compiler, or a configuration file the
-/// compiler reads, changed.
+/// compiler reads, changed, or whose configured include directories are unknown.
 fn verify_compiler_unchanged(
     compiler: &OsStr,
     language: CcLanguage,
     arguments: &[OsString],
     before: &CcCompilerIdentity,
 ) -> Result<()> {
+    if let Some(reason) = before
+        .version_text
+        .lines()
+        .find_map(|line| line.strip_prefix(UNKNOWN_INCLUDE_NAMES))
+    {
+        return Err(CcBypassReason::CompilerIdentityUnavailable(format!(
+            "include directory in a configuration file: {reason}"
+        ))
+        .into());
+    }
     if compiler_identity(compiler, language, arguments)? != *before {
         bail!("the compiler or its configuration changed during the compilation");
     }

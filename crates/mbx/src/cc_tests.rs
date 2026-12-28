@@ -1282,6 +1282,25 @@ fn directories_a_clang_configuration_file_adds_are_searched() {
     assert_eq!(read.include_dirs, expected);
 }
 
+#[test]
+fn configured_include_directories_that_cannot_be_listed_are_unknown() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let listed = directory.path().join("listed");
+    std::fs::create_dir(&listed).unwrap();
+
+    assert!(configuration_include_names(&[]).unwrap().is_none());
+    assert!(
+        configuration_include_names(std::slice::from_ref(&listed))
+            .unwrap()
+            .is_some()
+    );
+    for unknown in [file, PathBuf::from("=/usr/include")] {
+        assert!(configuration_include_names(&[listed.clone(), unknown]).is_err());
+    }
+}
+
 /// A driver whose `-v` prints and exits as given and leaves a file named `ran`,
 /// and whose dry run succeeds.
 #[cfg(unix)]

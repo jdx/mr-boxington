@@ -382,6 +382,39 @@ EOF
   assert_output 1
 }
 
+@test "a sysroot directory in a Clang configuration file compiles without the cache" {
+  if ! command -v clang >/dev/null 2>&1; then
+    skip "clang is not available"
+  fi
+  local project="$BATS_TEST_TMPDIR/rooted" config="$BATS_TEST_TMPDIR/config"
+  local bin="$BATS_TEST_TMPDIR/bin"
+  mkdir -p "$project/src" "$project/root/first" "$project/second" "$config" "$bin"
+  printf '#!/bin/sh\nexec "%s" "--config-user-dir=%s" "$@"\n' \
+    "$(command -v clang)" "$config" >"$bin/clang"
+  chmod +x "$bin/clang"
+  printf -- '-isysroot %s\n-I=/first\n-I%s\n' \
+    "$project/root" "$project/second" >"$config/clang.cfg"
+  if [[ "$("$bin/clang" -### -v 2>&1)" != *"Configuration file: $config/clang.cfg"* ]]; then
+    skip "this clang does not read a configuration file from --config-user-dir"
+  fi
+  export PATH="$bin:$PATH"
+  cd "$project"
+  printf '#include "value.h"\nint value(void) { return VALUE; }\n' >src/value.c
+  echo '#define VALUE 1111' >second/value.h
+  "$MBX_BIN" exec clang -c src/value.c -o value.o
+
+  # Clang takes this one from now on.
+  echo '#define VALUE 2222' >root/first/value.h
+  rm value.o
+  run "$MBX_BIN" exec clang -c src/value.c -o value.o
+  assert_success
+  # Not a bypass, which would not take its turn with other builds.
+  assert_output --partial "0 hits, 0 misses, 1 not looked up"
+  clang -c src/value.c -o direct.o
+  run cmp value.o direct.o
+  assert_success
+}
+
 @test "identifying clang leaves a.out alone when its configuration file links" {
   if ! command -v clang >/dev/null 2>&1; then
     skip "clang is not available"
