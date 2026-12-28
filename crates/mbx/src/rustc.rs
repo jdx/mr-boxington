@@ -2806,12 +2806,7 @@ fn named_target(
     else {
         return NamedTarget::BuiltIn;
     };
-    let under_target_path = target_path.and_then(|paths| {
-        std::env::split_paths(paths)
-            .map(|directory| directory.join(format!("{target}.json")))
-            .find(|path| path.is_file())
-    });
-    if let Some(path) = under_target_path {
+    if let Some(path) = target_path_specification(target, target_path) {
         return NamedTarget::Specification(path);
     }
     let Some(sysroot) = sysroot
@@ -2828,6 +2823,17 @@ fn named_target(
     }
 }
 
+/// The specification `RUST_TARGET_PATH` has for a target name. It comes before
+/// one in the sysroot.
+pub(crate) fn target_path_specification(
+    target: &str,
+    target_path: Option<&OsStr>,
+) -> Option<PathBuf> {
+    std::env::split_paths(target_path?)
+        .map(|directory| directory.join(format!("{target}.json")))
+        .find(|path| path.is_file())
+}
+
 /// The sysroot of the compiler the shim was handed. See
 /// [`custom_target_may_resolve`] for the order.
 ///
@@ -2837,8 +2843,7 @@ fn named_target(
 /// `rustc` first on `PATH`, so the usual build never gets here.
 pub(crate) fn compiler_sysroot(rustc: &OsStr) -> Option<PathBuf> {
     if let Ok(executable) = resolve_executable(rustc)
-        && let Some(root) = executable.parent().and_then(Path::parent)
-        && root.join("lib/rustlib").is_dir()
+        && let Some(root) = toolchain_root(&executable)
     {
         return Some(root.to_path_buf());
     }
@@ -2857,6 +2862,14 @@ pub(crate) fn compiler_sysroot(rustc: &OsStr) -> Option<PathBuf> {
         .map(|output| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()));
     let _ = ANSWER.set((rustc.to_os_string(), sysroot.clone()));
     sysroot
+}
+
+/// The sysroot of a tool that sits in a toolchain's own `bin`.
+pub(crate) fn toolchain_root(executable: &Path) -> Option<&Path> {
+    executable
+        .parent()
+        .and_then(Path::parent)
+        .filter(|root| root.join("lib/rustlib").is_dir())
 }
 
 /// The value of `--flag=VALUE` or `--flag VALUE`, whichever comes first.
@@ -5255,15 +5268,31 @@ fn compiler_files(
     working_dir: &Path,
     invocation: &RustcInvocation,
 ) -> Result<BTreeMap<String, Option<String>>> {
-    let mut files = BTreeMap::new();
-    // Keyed by content alone: rustc records the target's name in what it
-    // writes, never where it found the specification.
-    if let NamedTarget::Specification(path) = named_target(
+    loaded_files(
         rustc,
+        working_dir,
         invocation.target(),
         invocation.sysroot(),
         std::env::var_os("RUST_TARGET_PATH").as_deref(),
-    ) {
+        || Ok(compiler_identity(rustc)?.host),
+    )
+}
+
+/// [`compiler_files`] for a `--target` and `--sysroot` given to rustc or to a
+/// rustdoc that runs on `host`. `program` is the one whose sysroot is searched
+/// when there is no `--sysroot`.
+pub(crate) fn loaded_files(
+    program: &OsStr,
+    working_dir: &Path,
+    target: Option<&str>,
+    sysroot: Option<&Path>,
+    target_path: Option<&OsStr>,
+    host: impl FnOnce() -> Result<String>,
+) -> Result<BTreeMap<String, Option<String>>> {
+    let mut files = BTreeMap::new();
+    // Keyed by content alone: rustc records the target's name in what it
+    // writes, never where it found the specification.
+    if let NamedTarget::Specification(path) = named_target(program, target, sysroot, target_path) {
         let digest = CacheDigest::blake3_file(&path).map_err(|error| BypassReason::InputRead {
             path,
             message: error.to_string(),
@@ -5271,18 +5300,28 @@ fn compiler_files(
         files.insert("mbx=target-specification".into(), Some(digest.hash));
     }
     // A store path names one immutable directory, so its text is enough.
-    if let Some(sysroot) = invocation
-        .sysroot()
+    if let Some(sysroot) = sysroot
         .map(|sysroot| working_dir.join(sysroot))
-        .filter(|sysroot| !sysroot.starts_with(crate::linker::NIX_STORE))
+        .filter(|sysroot| !named_in_store(sysroot, Path::new(crate::linker::NIX_STORE)))
     {
-        let host = compiler_identity(rustc)?.host;
         files.insert(
             "mbx=sysroot-libraries".into(),
-            Some(sysroot_libraries(&sysroot, invocation.target(), &host)?),
+            Some(sysroot_libraries(&sysroot, target, &host()?)?),
         );
     }
     Ok(files)
+}
+
+/// Whether the text of `path` names one directory in the immutable `store`.
+///
+/// Not if there is a `..` or a link on the way: one that leaves the store can
+/// be pointed elsewhere without changing the text.
+fn named_in_store(path: &Path, store: &Path) -> bool {
+    path.strip_prefix(store).is_ok_and(|inside| {
+        std::fs::canonicalize(store)
+            .and_then(|store| Ok(std::fs::canonicalize(path)? == store.join(inside)))
+            .unwrap_or(false)
+    })
 }
 
 /// Refuse a compilation during which those files or the compiler changed. The

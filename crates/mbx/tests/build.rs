@@ -1471,6 +1471,84 @@ fn rustdoc_pages_restore_and_rebuild_the_shared_index() {
     assert!(changed_page.contains("changed workspace documentation"));
 }
 
+/// Rustdoc takes items from a sysroot's libraries into its pages, and does not
+/// say that it read them.
+#[cfg(unix)]
+#[test]
+fn documentation_is_rendered_again_after_a_library_in_its_sysroot_changes() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let query = |arguments: &[&str]| {
+        let output = Command::new("rustc").args(arguments).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let own = PathBuf::from(query(&["--print", "sysroot"]).trim());
+    let version = query(&["-vV"]);
+    let host = version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .unwrap();
+    let libraries = Path::new("lib/rustlib").join(host).join("lib");
+    let sysroot = directory.path().join("sysroot");
+    std::fs::create_dir_all(sysroot.join(&libraries)).unwrap();
+    for entry in std::fs::read_dir(own.join(&libraries)).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(
+            entry.path(),
+            sysroot.join(&libraries).join(entry.file_name()),
+        )
+        .unwrap();
+    }
+    let write_library = |text: &str| {
+        let source = directory.path().join("extra.rs");
+        std::fs::write(&source, format!("/// {text}\npub struct Thing;\n")).unwrap();
+        let status = Command::new("rustc")
+            .args(["--crate-type", "rlib", "--crate-name", "extra"])
+            .arg("--out-dir")
+            .arg(sysroot.join(&libraries))
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    // A fresh checkout each time, whose page can only come from the cache or
+    // from rustdoc.
+    let page = |name: &str| {
+        let project = directory.path().join(name);
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::create_dir_all(project.join(".cargo")).unwrap();
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"shown\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".cargo/config.toml"),
+            format!("[build]\nrustdocflags = [\"--sysroot\", {sysroot:?}]\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("src/lib.rs"),
+            "extern crate extra;\n#[doc(inline)]\npub use extra::Thing;\n",
+        )
+        .unwrap();
+        let stats = document(&project, store.path(), &reports.path().join(name));
+        let page =
+            std::fs::read_to_string(project.join("target/doc/shown/struct.Thing.html")).unwrap();
+        (count(&stats, "hits"), page)
+    };
+
+    write_library("The old text.");
+    assert!(page("first").1.contains("The old text."));
+    let (hits, restored) = page("second");
+    assert!(restored.contains("The old text."));
+    assert_eq!(hits, 1, "the same sysroot still restores the page");
+    write_library("The new text.");
+    assert!(page("third").1.contains("The new text."));
+}
+
 #[test]
 fn proc_macro_documentation_is_cached_and_listed_in_the_shared_index() {
     let store = tempfile::tempdir().unwrap();
