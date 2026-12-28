@@ -185,9 +185,11 @@ fn the_clients_environment_reaches_the_compiler_and_no_command_line() {
 
 #[test]
 fn a_command_started_again_passes_the_environment_again() {
-    // Stands in for bubblewrap: prints what it reads from the descriptor.
-    let mut command = Command::new("sh");
-    command.args(["-c", "cat <&\"$2\"", "sh"]);
+    // Stands in for bubblewrap: prints what it reads from the descriptor. Not
+    // `sh`, since dash takes no descriptor above 9 here, and not a path under
+    // `/proc/self/fd`, which would open the file anew at its start.
+    let mut command = Command::new("bash");
+    command.args(["-c", "cat <&\"$2\"", "bash"]);
     pass_environment(&mut command, &[("NAME".to_owned(), "value".to_owned())]).unwrap();
     for _ in 0..2 {
         assert_eq!(command.output().unwrap().stdout, b"--setenv\0NAME\0value\0");
