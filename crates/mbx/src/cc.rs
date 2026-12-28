@@ -155,7 +155,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // directory holds are unknown: it may predate a header that now shadows
     // one it names. Such a compilation still waits for its permit below.
     let unknown_directory = invocation
-        .sysroot_relative_dir(&context.environment)
+        .sysroot_relative_dir(context.compiler.family, &context.environment)
         .map(CcBypassReason::SysrootRelativeDirectory);
     let found = if unknown_directory.is_some() {
         None

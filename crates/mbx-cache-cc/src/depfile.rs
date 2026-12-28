@@ -1152,6 +1152,12 @@ pub fn normalize_include_operand(operand: &str) -> String {
 /// spellings gets the listing does not depend on the order the filesystem
 /// returns entries in: what is beneath `directory` without a link comes first,
 /// then the links in the order of their names.
+///
+/// What a link leads to is read through its resolved path. The compiler can
+/// reach it by a shorter spelling than this walk does, so the number of links
+/// on the way here must not decide whether it can be opened. That is also the
+/// path checked against the system roots. Everything found there counts against
+/// the budget, listed or not, because a link can lead to a tree of any size.
 fn include_names_with(
     directory: &Path,
     budget: &mut usize,
@@ -1167,11 +1173,11 @@ fn include_names_with(
     // link needs them. Most trees have none and are spared the resolving.
     let mut unlinked = Vec::new();
     let mut listed: Option<BTreeMap<PathBuf, String>> = None;
-    let mut links = BTreeSet::new();
-    // The third part is the resolved path of a directory reached by a link.
-    let mut pending = vec![(directory.to_path_buf(), String::new(), None::<PathBuf>)];
+    let mut links = BTreeMap::new();
+    // The third part is whether a link led there, and so the path is resolved.
+    let mut pending = vec![(directory.to_path_buf(), String::new(), false)];
     loop {
-        while let Some((current, prefix, resolved)) = pending.pop() {
+        while let Some((current, prefix, linked)) = pending.pop() {
             let entries = match read_dir(&current) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1191,30 +1197,32 @@ fn include_names_with(
                 let file_type = entry
                     .file_type()
                     .map_err(|error| input_error(&entry.path(), error))?;
+                if linked {
+                    charge(budget)?;
+                }
                 if file_type.is_dir() {
-                    let resolved = resolved.as_ref().map(|resolved| resolved.join(name));
-                    if let (Some(resolved), Some(listed)) = (&resolved, &mut listed) {
-                        if crate::is_system_path(resolved) {
+                    let path = entry.path();
+                    if let (true, Some(listed)) = (linked, &mut listed) {
+                        if crate::is_system_path(&path) {
                             continue;
                         }
-                        if let Some(elsewhere) = listed.get(resolved) {
-                            charge(budget)?;
+                        if let Some(elsewhere) = listed.get(&path) {
                             names.push(format!("{relative}//{elsewhere}"));
                             continue;
                         }
-                        listed.insert(resolved.clone(), relative.clone());
+                        listed.insert(path.clone(), relative.clone());
                     }
-                    pending.push((entry.path(), relative, resolved));
+                    pending.push((path, relative, linked));
                     continue;
                 }
-                if file_type.is_symlink() && entry.path().is_dir() {
+                if file_type.is_symlink() && leads_to_directory(&entry.path())? {
                     if strict {
                         return Err(CcBypassReason::InputRead {
                             path: entry.path(),
                             message: "symlinked directory".into(),
                         });
                     }
-                    links.insert(relative);
+                    links.insert(relative, entry.path());
                     continue;
                 }
                 if !strict && !is_includable(name) {
@@ -1225,17 +1233,19 @@ fn include_names_with(
                 } else {
                     relative
                 };
-                charge(budget)?;
+                if !linked {
+                    charge(budget)?;
+                }
                 names.push(relative);
             }
-            if resolved.is_none() {
+            if !linked {
                 unlinked.push(prefix);
             }
         }
-        let Some(link) = links.pop_first() else {
+        let Some((link, path)) = links.pop_first() else {
             break;
         };
-        // Every link is charged, so links alone cannot make a walk long.
+        // Links alone cannot make a walk long either.
         charge(budget)?;
         let listed = match &mut listed {
             Some(listed) => listed,
@@ -1250,7 +1260,6 @@ fn include_names_with(
                 )
             }
         };
-        let path = directory.join(&link);
         let resolved = std::fs::canonicalize(&path).map_err(|error| input_error(&path, error))?;
         // System roots are not enumerated, whichever way they are reached.
         if crate::is_system_path(&resolved) {
@@ -1259,11 +1268,31 @@ fn include_names_with(
             names.push(format!("{link}//{elsewhere}"));
         } else {
             listed.insert(resolved.clone(), link.clone());
-            pending.push((path, link, Some(resolved)));
+            pending.push((resolved, link, true));
         }
     }
     names.sort();
     Ok(names)
+}
+
+/// Whether a symlink leads to a directory. One that leads nowhere does not, but
+/// one that cannot be followed may hold headers this walk would leave out.
+fn leads_to_directory(link: &Path) -> Result<bool, CcBypassReason> {
+    match std::fs::metadata(link) {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(CcBypassReason::InputRead {
+            path: link.to_path_buf(),
+            message: error.to_string(),
+        }),
+    }
 }
 
 /// Count one more entry against the manifest budget.

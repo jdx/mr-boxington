@@ -1154,7 +1154,6 @@ fn symlinked_directories_that_form_cycles_are_listed_once() {
     symlink("../outside/deep", include.join("deep")).unwrap();
     // Names no directory, so it stays a file name.
     symlink("missing", include.join("dangling")).unwrap();
-    symlink("ring", include.join("ring")).unwrap();
 
     let mut budget = 0;
     let names = listed_names(&include, &mut budget).unwrap();
@@ -1165,19 +1164,93 @@ fn symlinked_directories_that_form_cycles_are_listed_once() {
             "deep/b.h",
             "real/a.h",
             "real/again//real",
-            "ring",
             "self//",
             "up/include//",
             "up/outside/deep//deep",
         ]
     );
-    // One for each name, and one for following `deep` and `up`.
-    assert_eq!(budget, names.len() + 2);
-
+    // The budget runs out exactly where the walk needs one entry more.
+    let spent = budget;
+    let mut budget = MAX_MANIFEST_ENTRIES - spent;
+    listed_names(&include, &mut budget).unwrap();
+    assert_eq!(budget, MAX_MANIFEST_ENTRIES);
     assert!(matches!(
-        listed_names(&include, &mut (MAX_MANIFEST_ENTRIES - names.len() - 1)),
+        listed_names(&include, &mut (MAX_MANIFEST_ENTRIES - spent + 1)),
         Err(CcBypassReason::TooManyInputs)
     ));
+
+    // One that cannot be followed at all might hold anything.
+    symlink("ring", include.join("ring")).unwrap();
+    assert!(matches!(
+        listed_names(&include, &mut 0),
+        Err(CcBypassReason::InputRead { .. })
+    ));
+}
+
+/// A link can lead to a tree of any size, so reading one costs budget even
+/// where nothing in it could answer an include.
+#[cfg(unix)]
+#[test]
+fn everything_behind_a_symlinked_directory_counts_against_the_budget() {
+    let workspace = tempfile::tempdir().unwrap();
+    let include = workspace.path().join("include");
+    let outside = workspace.path().join("outside");
+    std::fs::create_dir_all(&include).unwrap();
+    for name in ["a.o", "empty/b.o", "c.h"] {
+        write(&outside, name, "");
+        write(&include, name, "");
+    }
+
+    let mut budget = 0;
+    assert_eq!(listed_names(&include, &mut budget).unwrap(), ["c.h"]);
+    assert_eq!(budget, 1);
+
+    std::os::unix::fs::symlink(&outside, include.join("link")).unwrap();
+    budget = 0;
+    let names = listed_names(&include, &mut budget).unwrap();
+    assert_eq!(names, ["c.h", "link/c.h"]);
+    // `c.h`, the link, and the three files and one directory it leads to.
+    assert_eq!(budget, 6);
+}
+
+/// The walk can meet a directory through more links than the system follows in
+/// one path, while the compiler gets there through two. How many it follows
+/// differs between systems, so the short way leads to each directory in turn.
+#[cfg(unix)]
+#[test]
+fn a_directory_behind_a_long_chain_of_symlinks_is_listed() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let include = workspace.path().join("include");
+    std::fs::create_dir_all(&include).unwrap();
+    let last = 60;
+    for number in 0..=last {
+        std::fs::create_dir(workspace.path().join(format!("d{number}"))).unwrap();
+    }
+    for number in 0..last {
+        symlink(
+            format!("../d{}", number + 1),
+            workspace.path().join(format!("d{number}/a")),
+        )
+        .unwrap();
+    }
+    symlink("../d0", include.join("a")).unwrap();
+    let directories = BTreeSet::from([include.clone(), include.join("z/a")]);
+    for number in 0..last {
+        symlink(format!("../d{number}"), include.join("z")).unwrap();
+        let before = manifest_snapshot(&directories).unwrap();
+        let header = workspace.path().join(format!("d{}/value.h", number + 1));
+        std::fs::write(&header, "").unwrap();
+        assert_ne!(
+            before,
+            manifest_snapshot(&directories).unwrap(),
+            "{}",
+            header.display()
+        );
+        std::fs::remove_file(header).unwrap();
+        std::fs::remove_file(include.join("z")).unwrap();
+    }
 }
 
 #[cfg(unix)]

@@ -1070,7 +1070,7 @@ write_value_project() {
   mkdir -p root/early late
   echo '#define VALUE 7' >late/value.h
 
-  local flag
+  local flag wanted
   for flag in -I -iquote; do
     rm -f root/early/value.h "$BATS_TEST_TMPDIR/bypass.log"
     compile_value 0 7 -isysroot "$PWD/root" "$flag" =/early -idirafter late
@@ -1083,7 +1083,13 @@ write_value_project() {
     compile_value 0 7 -isysroot "$PWD/root" "$flag" =/early -idirafter late
 
     echo '#define VALUE 9' >root/early/value.h
-    compile_value 0 9 -isysroot "$PWD/root" "$flag" =/early -idirafter late
+    # Clang before 19 takes the directory literally after -iquote.
+    cc -isysroot "$PWD/root" "$flag" =/early -idirafter late -c src/value.c -o plain.o
+    cc plain.o -o plain
+    run ./plain
+    wanted="$status"
+    [ "$flag" != -I ] || assert_equal "$wanted" 9
+    compile_value 0 "$wanted" -isysroot "$PWD/root" "$flag" =/early -idirafter late
   done
 }
 

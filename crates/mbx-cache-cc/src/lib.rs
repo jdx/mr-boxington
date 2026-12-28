@@ -1277,27 +1277,29 @@ impl CcInvocation {
     /// Which headers it holds is unknown, so a result cannot be stored or
     /// restored. GCC and Clang replace a leading `=`, and GCC `$SYSROOT`, in
     /// `-I`, `-isystem`, `-iquote`, and `-idirafter`, but not alike: for
-    /// `=dir` Clang inserts a separator and GCC does not. Clang does it in
-    /// `CPATH` too, and neither does it in the variables for one language. The
+    /// `=dir` Clang inserts a separator and GCC does not, and Clang before 19
+    /// does it for `-I` alone. Clang replaces `=` in `CPATH` too, which GCC
+    /// takes literally, and neither does it in the variables for one language. The
     /// sysroot itself can come from `-isysroot`, `--sysroot`, a Clang
     /// configuration file, the compiler's own build, or, for Apple targets,
     /// `SDKROOT`, which there wins over `--sysroot`.
     pub fn sysroot_relative_dir(
         &self,
+        family: CcCompilerFamily,
         environment: &BTreeMap<String, Option<String>>,
     ) -> Option<PathBuf> {
-        let listed = environment
-            .get("CPATH")
-            .and_then(Option::as_deref)
-            .unwrap_or_default();
-        self.include_dirs
+        let starts_with = |directory: &Path, prefix: &[u8]| {
+            directory.as_os_str().as_encoded_bytes().starts_with(prefix)
+        };
+        let named = self
+            .include_dirs
             .iter()
-            .cloned()
-            .chain(std::env::split_paths(listed))
-            .find(|directory| {
-                let directory = directory.as_os_str().as_encoded_bytes();
-                directory.starts_with(b"=") || directory.starts_with(b"$SYSROOT")
-            })
+            .find(|directory| starts_with(directory, b"=") || starts_with(directory, b"$SYSROOT"));
+        if named.is_some() || family == CcCompilerFamily::Gcc {
+            return named.cloned();
+        }
+        let listed = environment.get("CPATH").and_then(Option::as_deref)?;
+        std::env::split_paths(listed).find(|directory| starts_with(directory, b"="))
     }
 
     /// Files that must appear among the discovered inputs.

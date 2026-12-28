@@ -830,7 +830,9 @@ The manifest lists the names that could answer an `#include`: headers, sources
 (`#include "generated.c"` is unusual but legal), names without an extension,
 and precompiled headers, which GCC prefers over the header they were built from
 without anything on the command line saying so. Names inside a symlinked
-subdirectory are listed too, unless it leads into a system root.
+subdirectory are listed too, unless it leads into a system root. If such a link
+leads to a tree with more than 16,384 entries of any kind, or cannot be followed,
+the compilation bypasses.
 
 Objects, dependency files, and archives are left out, because they cannot
 answer an `#include`. A build writes those into the directory a generated
