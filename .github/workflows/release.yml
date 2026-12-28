@@ -465,7 +465,8 @@ jobs:
             bin/mbx completion "$shell" > mbx.$shell
             test -s mbx.$shell
             grep -Fq '__complete_word__' mbx.$shell
-            grep -Fq -- 'doctor' <<<"$(bin/mbx __complete_word__ --shell "$shell" --line 'mbx do')"
+            completions="$(bin/mbx __complete_word__ --shell "$shell" --line 'mbx do')"
+            grep -Fq -- 'doctor' <<<"$completions"
           done
           bash -n mbx.bash
           zsh -n mbx.zsh
