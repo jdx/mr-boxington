@@ -1263,3 +1263,25 @@ fn a_symlink_into_a_system_root_is_not_followed() {
     symlink("/usr/include", workspace.path().join("system")).unwrap();
     assert_eq!(listed_names(workspace.path(), &mut 0).unwrap(), ["system"]);
 }
+
+/// Links count as they are found, not once the rest of the tree has been read.
+#[cfg(unix)]
+#[test]
+fn a_scan_stops_at_the_symlink_that_exceeds_the_budget() {
+    let workspace = tempfile::tempdir().unwrap();
+    let include = workspace.path().join("include");
+    write(&include, "sub/a.h", "");
+    std::fs::create_dir(workspace.path().join("outside")).unwrap();
+    std::os::unix::fs::symlink("../outside", include.join("link")).unwrap();
+
+    let read = std::cell::Cell::new(0);
+    let read_dir = |path: &Path| {
+        read.set(read.get() + 1);
+        std::fs::read_dir(path)
+    };
+    assert!(matches!(
+        include_names_with(&include, &mut { MAX_MANIFEST_ENTRIES }, &read_dir, false),
+        Err(CcBypassReason::TooManyInputs)
+    ));
+    assert_eq!(read.get(), 1);
+}

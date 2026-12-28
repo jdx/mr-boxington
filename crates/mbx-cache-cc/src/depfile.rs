@@ -1222,6 +1222,10 @@ fn include_names_with(
                             message: "symlinked directory".into(),
                         });
                     }
+                    // Now, so that links alone cannot make a walk long either.
+                    if !linked {
+                        charge(budget)?;
+                    }
                     links.insert(relative, entry.path());
                     continue;
                 }
@@ -1245,8 +1249,6 @@ fn include_names_with(
         let Some((link, path)) = links.pop_first() else {
             break;
         };
-        // Links alone cannot make a walk long either.
-        charge(budget)?;
         let listed = match &mut listed {
             Some(listed) => listed,
             None => {
