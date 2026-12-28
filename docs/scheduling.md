@@ -290,6 +290,12 @@ Cache hits do not need compiler permits. If a process dies, the kernel
 releases its permits. For the weighting and recovery details, see
 [Machine-wide scheduling](/how-it-works#machine-wide-scheduling).
 
+A compilation or reservation whose predicted memory is not available right now
+waits up to two minutes for running compilations and reservations to return
+some. A reservation that would still be short after all of them finished skips
+that wait: it starts as soon as the CPU and memory budgets have room for it,
+and joins the queue until then.
+
 Live pressure control is on by default (`scheduler.pressure = true`). It
 pauses further admissions, including compilations with no memory history, while
 available memory is low or memory stalls show sustained pressure. The signals
@@ -509,10 +515,21 @@ together.
 `cargo nextest run` waits for capacity once, before its first test. nextest
 lists every test binary before it runs any test and does not time the listing,
 so mbx holds the run's cores there: the number of tests nextest runs at once
-times the cores a test in the run's first binary has used, never more than the
-pool. The tests then draw from that reservation, not from the machine, so a
-busy host never counts toward `slow-timeout` or `terminate-after`. If the pool
-is busy, mbx says on stderr that the run is waiting and names what holds the
+times the most cores recorded for any test in the binaries it lists, never more
+than the pool. The tests then draw from that reservation, not from the machine, so a
+busy host never counts toward `slow-timeout` or `terminate-after`.
+
+With memory scheduling on, the run also reserves that many times the largest
+peak recorded for any test in the binaries nextest lists. Sixteen threads of
+tests that peak at 100 MiB reserve 1.6 GiB. If none of the binaries has
+history, each thread reserves two memory shares, up to the whole memory budget.
+In a run where some do, a test without history is charged at most that largest
+peak.
+
+If nextest lists a binary that needs more cores or memory after the reservation
+is made, mbx releases it and reserves the larger amount before any test starts.
+
+If the pool is busy, mbx says on stderr that the run is waiting and names what holds the
 pool.
 
 mbx reads that number where nextest does: `--test-threads` or `-j`, then

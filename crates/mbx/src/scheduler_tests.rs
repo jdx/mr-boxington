@@ -6714,21 +6714,158 @@ fn nextest_reserves_only_what_its_container_can_use() {
     let pool = host_pool_with_container_budget(dir.path(), "a");
     let memory = pool.domain_memory_capacity;
     for threads in [4, 64] {
-        assert_eq!(
-            pool.nextest_run_reservation("cold", threads),
-            (4, Some(memory))
-        );
+        let size = pool.nextest_run_reservation(&["cold".into()], threads);
+        assert_eq!(size.cpus, 4);
+        assert_eq!(size.memory.unwrap().total, memory);
     }
     pool.record_test_history("measured", "case", Some(2 * GIB), Some(2))
         .unwrap();
-    assert_eq!(
-        pool.nextest_run_reservation("measured", 4),
-        (4, Some(memory))
-    );
+    let size = pool.nextest_run_reservation(&["measured".into()], 4);
+    assert_eq!(size.cpus, 4);
+    assert_eq!(size.memory.unwrap().total, memory.min(8 * GIB));
 
     let mut cpu_only = pool_at(dir.path(), 32, 0);
     cpu_only.domain_capacity = 4;
-    assert_eq!(cpu_only.nextest_run_reservation("cold", 64), (4, None));
+    assert_eq!(
+        cpu_only.nextest_run_reservation(&["cold".into()], 64),
+        RunSize {
+            cpus: 4,
+            memory: None
+        }
+    );
+}
+
+#[test]
+fn nextest_reserves_the_measured_peak_for_each_thread() {
+    const MIB: u64 = 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 16, 2 * GIB);
+    for (binary, peak) in [("small", 50 * MIB), ("larger", 300 * MIB)] {
+        pool.record_test_history(binary, "case", Some(peak), Some(1))
+            .unwrap();
+    }
+    let memory = |binaries: &[&str]| {
+        let binaries: Vec<_> = binaries.iter().map(|name| name.to_string()).collect();
+        let size = pool.nextest_run_reservation(&binaries, 16);
+        assert_eq!(size.cpus, 16);
+        size.memory.unwrap()
+    };
+    assert_eq!(memory(&["small"]).total, 16 * 50 * MIB);
+    // Every binary in the run counts, in whichever order they are listed.
+    assert_eq!(memory(&["small", "larger"]).total, 16 * 300 * MIB);
+    assert_eq!(memory(&["larger", "small"]).total, 16 * 300 * MIB);
+    // One without tests never has history, so it decides only on its own.
+    assert_eq!(memory(&["empty", "small"]).total, 16 * 50 * MIB);
+    let cold = memory(&["empty"]);
+    assert_eq!((cold.total, cold.measured), (32 * GIB, false));
+}
+
+#[test]
+fn nextest_reserves_the_same_cores_in_whichever_order_binaries_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 16, 0);
+    pool.record_test_history("wide", "case", None, Some(4))
+        .unwrap();
+    let size = |binaries: &[&str]| {
+        let binaries: Vec<_> = binaries.iter().map(|name| name.to_string()).collect();
+        pool.nextest_run_reservation(&binaries, 2)
+    };
+    assert_eq!(size(&["wide", "cold"]).cpus, 8);
+    assert_eq!(size(&["cold", "wide"]).cpus, 8);
+    assert!(size(&["cold", "wide"]).outgrows(&size(&["cold"])));
+    assert!(!size(&["cold"]).outgrows(&size(&["wide"])));
+}
+
+#[test]
+fn an_unmeasured_test_fits_beside_the_others_in_a_measured_run() {
+    const MIB: u64 = 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 16, 2 * GIB);
+    let demand = Demand::nextest("new", "case");
+    let slice = || pool.within_reservation(dir.path().join("run"), 16, Some(800 * MIB));
+    assert_eq!(
+        slice().demand_vector(&demand).resources.memory_bytes,
+        4 * GIB
+    );
+    let sized = slice().guessing_tests_at(Some(50 * MIB));
+    assert_eq!(
+        sized.demand_vector(&demand).resources.memory_bytes,
+        50 * MIB
+    );
+    // A test's own history still wins.
+    pool.record_test_history("new", "case", Some(300 * MIB), Some(1))
+        .unwrap();
+    assert_eq!(
+        sized.demand_vector(&demand).resources.memory_bytes,
+        300 * MIB
+    );
+}
+
+#[test]
+fn a_reservation_does_not_wait_for_memory_no_compilation_can_return() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(dir.path(), 16, 2 * GIB);
+    pool.available_memory = || Some(crate::util::Available::host(15 * GIB));
+    let _compiling = pool.try_admit(2, None).unwrap().unwrap();
+    let attempt = |gib: u64, reservation: bool| {
+        let mut state = AdmissionState::new(0);
+        state.reservation = reservation;
+        let permit = pool
+            .try_admit_state(
+                record_resources(Some(1), Some(gib * GIB), 1, 2 * GIB),
+                1,
+                Some(gib * GIB),
+                &mut state,
+                None,
+            )
+            .unwrap();
+        (permit.is_some(), state.last_gate, state.queued.is_some())
+    };
+    // The compilation holds 4 GiB: with that back, 18 GiB is there.
+    assert_eq!(attempt(18, true), (false, Some("available-memory"), false));
+    // 30 GiB never is, so take a place in the queue at once.
+    assert_eq!(attempt(30, true), (false, None, true));
+    // Compilations keep waiting.
+    assert_eq!(attempt(30, false), (false, Some("available-memory"), false));
+}
+
+#[test]
+fn a_reservation_counts_only_memory_its_short_cgroup_can_get_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(dir.path(), 16, 2 * GIB);
+    // Both the host and this container are short of what is asked for.
+    pool.available_memory = || {
+        Some(crate::util::Available {
+            bytes: 4 * GIB,
+            limits: vec![
+                crate::util::Limit {
+                    cgroup: None,
+                    bytes: 9 * GIB,
+                },
+                crate::util::Limit {
+                    cgroup: Some("a".into()),
+                    bytes: 4 * GIB,
+                },
+            ],
+        })
+    };
+    pool.memory_cgroups = cgroups(&["b"]);
+    let _elsewhere = pool.try_admit(8, None).unwrap().unwrap();
+    pool.memory_cgroups = cgroups(&["a"]);
+    let _here = pool.try_admit(1, None).unwrap().unwrap();
+    let gate = |gib: u64| {
+        let mut state = AdmissionState::new(0);
+        state.reservation = true;
+        let resources = record_resources(Some(1), Some(gib * GIB), 1, 2 * GIB);
+        let _permit = pool
+            .try_admit_state(resources, 1, Some(gib * GIB), &mut state, None)
+            .unwrap();
+        state.last_gate
+    };
+    // The compilation in this container returns 2 GiB, enough for 6 GiB. The
+    // 16 GiB held in the other container never comes back to this one.
+    assert_eq!(gate(6), Some("available-memory"));
+    assert_eq!(gate(10), None);
 }
 
 #[test]
