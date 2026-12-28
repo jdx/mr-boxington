@@ -232,8 +232,9 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // permit: another build compiling this exact invocation right now is
     // waited for rather than duplicated, and the prediction a finished
     // flight left behind is one more chance to restore. Never in verify
-    // mode, whose whole point is running the compiler.
-    let mut flight = if verify {
+    // mode, whose whole point is running the compiler, nor for a result that
+    // will not be published, which nobody should wait for.
+    let mut flight = if verify || unknown_include_names(&context.compiler).is_some() {
         None
     } else {
         crate::scheduler::flight(
@@ -1505,6 +1506,14 @@ fn compiler_identity(
 /// directories its configuration files name are not known.
 const UNKNOWN_INCLUDE_NAMES: &str = "mbx configuration include names unknown: ";
 
+/// Why nothing this compiler makes can be published, when that is so.
+fn unknown_include_names(compiler: &CcCompilerIdentity) -> Option<&str> {
+    compiler
+        .version_text
+        .lines()
+        .find_map(|line| line.strip_prefix(UNKNOWN_INCLUDE_NAMES))
+}
+
 /// [`include_names`] for the directories Clang configuration files name.
 fn configuration_include_names(directories: &[PathBuf]) -> Result<Option<String>> {
     // Which sysroot Clang puts there depends on several options and variables.
@@ -1654,11 +1663,7 @@ fn verify_compiler_unchanged(
     arguments: &[OsString],
     before: &CcCompilerIdentity,
 ) -> Result<()> {
-    if let Some(reason) = before
-        .version_text
-        .lines()
-        .find_map(|line| line.strip_prefix(UNKNOWN_INCLUDE_NAMES))
-    {
+    if let Some(reason) = unknown_include_names(before) {
         return Err(CcBypassReason::CompilerIdentityUnavailable(format!(
             "include directory in a configuration file: {reason}"
         ))
