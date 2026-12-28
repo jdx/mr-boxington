@@ -7,6 +7,7 @@ use crate::materialize::{
     replay_bytes, staging_directory, validate_file_mode, with_resolved_root_aliases,
     written_spellings,
 };
+use crate::package_files::{self, Listing, State as PackageFileState};
 use crate::session;
 use eyre::{Context as _, Result, bail};
 use mbx_cache_core::{
@@ -27,11 +28,12 @@ use std::time::{Instant, SystemTime};
 
 pub(crate) const ADAPTER: &str = "build-script";
 
-/// The newest build-script prediction version this client writes: 6 for an
-/// output that names link directories outside `OUT_DIR`, and 5 for any other.
+/// The newest build-script prediction version this client writes: 7 for a run
+/// that wrote files into its package, 6 for one whose output names link
+/// directories outside `OUT_DIR`, and 5 for any other.
 /// A change that a released reader would refuse also needs a new
 /// [`mbx_cache_core::TASK_MANIFEST_GENERATION`].
-pub(crate) const PREDICTION_VERSION: u8 = 6;
+pub(crate) const PREDICTION_VERSION: u8 = 7;
 
 /// The build-script action descriptor schema this client writes.
 ///
@@ -45,12 +47,13 @@ pub(crate) const PREDICTION_VERSION: u8 = 6;
 /// schema newer than the one it knows.
 pub(crate) const ACTION_SCHEMA_VERSION: u8 = 6;
 
-/// Which search for embedded paths approved a result. It is in the action key
-/// as well as the invocation key: an older mbx sharing the cache would
-/// otherwise store its unchecked result under the same action key, over one
-/// that was checked. This is not the schema version, which a cache server
+/// Which checks approved a result: the search for embedded paths and, from 5,
+/// the one for files written into the package. It is in the action key as well
+/// as the invocation key: an older mbx sharing the cache would otherwise store
+/// its unchecked result under the same action key, over one that was checked.
+/// This is not the schema version, which a cache server
 /// refuses when it is newer than the one it knows.
-const PORTABILITY_VERSION: u8 = 4;
+const PORTABILITY_VERSION: u8 = 5;
 
 #[derive(Debug, Serialize)]
 struct Invocation<'a> {
@@ -104,6 +107,11 @@ struct Action<'a> {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     link_dirs: &'a BTreeMap<&'a str, bool>,
     out_dir: Option<&'a str>,
+    /// What each file the script wrote into its package holds. A run whose
+    /// files are missing or stale here has another key, so the script runs.
+    /// Absent from the key of a run that wrote none.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    package_files: &'a BTreeMap<&'a str, PackageFileState>,
     /// [`PORTABILITY_VERSION`].
     portability: u8,
     /// Where the package and its workspace sit in their checkout, from
@@ -159,6 +167,10 @@ struct Prediction {
     /// a directory it filled is gone. Version 6 is version 5 with some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     link_dirs: Vec<String>,
+    /// The files the script wrote into its package, relative to it. Version 7
+    /// names some, and may name link directories too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    package_files: Vec<String>,
     portable_out_dir: bool,
     version: u8,
 }
@@ -828,14 +840,15 @@ pub(crate) fn run() -> Result<ExitCode> {
     // Whether the run below follows a lookup. The agent counted that lookup,
     // so the run is its miss; without one the run was never consulted.
     let mut looked_up = false;
-    if let Some(prediction) = find_prediction(&invocation)?
-        && !prediction_predates_commit_check(&prediction, &head)
-        && let Some((action_bytes, action)) = build_action(&binary_action, &prediction, &head)?
+    let predicted = find_prediction(&invocation)?;
+    if let Some(prediction) = &predicted
+        && !prediction_predates_commit_check(prediction, &head)
+        && let Some((action_bytes, action)) = build_action(&binary_action, prediction, &head)?
     {
         looked_up = true;
         // A result that fails to restore is a miss like any other: running the
         // script republishes it, where bypassing would leave it broken.
-        match restore(&action, &action_bytes, &prediction) {
+        match restore(&action, &action_bytes, prediction) {
             Ok(Some(restored)) => {
                 if let Some(out_dir) = std::env::var_os("OUT_DIR") {
                     record_restored_archive_dates(Path::new(&out_dir));
@@ -847,7 +860,7 @@ pub(crate) fn run() -> Result<ExitCode> {
                 // so the next CI job can look it up too. Recording is only
                 // bookkeeping after its output reached Cargo: a failure must
                 // not run an already-restored script a second time.
-                if let Err(error) = record_prediction(invocation, action, &prediction) {
+                if let Err(error) = record_prediction(invocation, action, prediction) {
                     session::report_shim_warning(&format!(
                         "restored build-script prediction was not recorded: {error:#}"
                     ));
@@ -872,6 +885,7 @@ pub(crate) fn run() -> Result<ExitCode> {
     // Whatever the last run recorded no longer holds once this one starts: a
     // script that dies half way must not leave a record that vouches for it.
     let earlier_rewritten = begin_archive_dates();
+    let package_before = list_package();
     let mut command = Command::new(&real);
     command.args(session::build_script_arguments());
     command.env_remove(session::BUILD_SCRIPT_SHIM_PATH_ENV);
@@ -907,11 +921,24 @@ pub(crate) fn run() -> Result<ExitCode> {
             record_bypass("build-script-head-moved");
             return Ok(());
         }
-        let Some(prediction) = parse_prediction(&output.stdout, &output.stderr, commit.as_deref())?
+        let Some(mut prediction) =
+            parse_prediction(&output.stdout, &output.stderr, commit.as_deref())?
         else {
             record_bypass("build-script-always-rerun");
             return Ok(());
         };
+        let known = predicted.as_ref().map_or(&[][..], |old| &old.package_files);
+        name_package_files(&mut prediction, package_before.as_ref(), known)?;
+        if prediction
+            .package_files
+            .iter()
+            .map(String::len)
+            .sum::<usize>()
+            > package_files::NAMES_LIMIT
+        {
+            record_bypass("build-script-many-package-files");
+            return Ok(());
+        }
         let Some((action_bytes, action)) = build_action(&binary_action, &prediction, &head)? else {
             record_bypass("build-script-always-rerun");
             return Ok(());
@@ -939,6 +966,54 @@ pub(crate) fn run() -> Result<ExitCode> {
         session::report_unstored("build-script result", &error);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The package this script runs for, as its files stand now.
+fn list_package() -> Option<Listing> {
+    let package = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
+    // The target directory, mbx's store and Cargo's home can all sit in the
+    // package, and other processes write there while the script runs.
+    let mut excluded = vec![package.join("target"), std::env::temp_dir()];
+    excluded.extend(
+        [session::TARGET_DIR_ENV, session::GC_CACHE_DIR_ENV]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from),
+    );
+    excluded.extend(cargo_home(|name| std::env::var_os(name).map(PathBuf::from)));
+    if let Some(out_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from) {
+        excluded.extend(crate::cargo_layout::out_dir_profile(&out_dir).map(Path::to_path_buf));
+        excluded.push(out_dir);
+    }
+    Some(Listing::read(&package, &excluded))
+}
+
+/// Name in `prediction` what the run wrote into its package since `before`.
+///
+/// A script can leave a file alone that already holds what it would write.
+/// The files `known` from its earlier run are kept while they exist, so such a
+/// run does not vouch for a checkout without them.
+fn name_package_files(
+    prediction: &mut Prediction,
+    before: Option<&Listing>,
+    known: &[String],
+) -> Result<()> {
+    let (Some(before), Some(after)) = (before, list_package()) else {
+        return Ok(());
+    };
+    let package = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
+    let mut files = after.written_since(before)?;
+    files.extend(
+        known
+            .iter()
+            .filter(|name| std::fs::symlink_metadata(package.join(name)).is_ok())
+            .cloned(),
+    );
+    if !files.is_empty() {
+        prediction.package_files = files.into_iter().collect();
+        prediction.version = PREDICTION_VERSION;
+    }
+    Ok(())
 }
 
 fn record_bypass(kind: &str) {
@@ -1008,7 +1083,7 @@ fn decode_prediction(payload: &str) -> Result<Prediction> {
         // Version 4 names the embedded roots, and is portable exactly when
         // it names none. Version 5 also says whether the key names the
         // checked-out commit.
-        4..=6 => {
+        4..=7 => {
             has_default_package
                 && prediction.portable_out_dir == prediction.embedded_roots.is_empty()
                 && prediction.embedded_roots.iter().all(|name| {
@@ -1020,7 +1095,8 @@ fn decode_prediction(payload: &str) -> Result<Prediction> {
     };
     if !supported_version
         || (prediction.head && prediction.version < 5)
-        || (prediction.version == 6) == prediction.link_dirs.is_empty()
+        || (prediction.version < 7 && (prediction.version == 6) == prediction.link_dirs.is_empty())
+        || (prediction.version == 7) == prediction.package_files.is_empty()
         || (prediction.default_package
             && (prediction.inputs != ["${build_script_manifest_dir}"]
                 || !prediction.environment.is_empty()))
@@ -1335,11 +1411,7 @@ fn parse_prediction_with_mappings(
     let link_dirs = external_link_dirs(text, mappings)
         .into_iter()
         .collect::<Vec<_>>();
-    let version = if link_dirs.is_empty() {
-        5
-    } else {
-        PREDICTION_VERSION
-    };
+    let version = if link_dirs.is_empty() { 5 } else { 6 };
     Ok(Some(Prediction {
         default_package,
         inputs: inputs.into_iter().collect(),
@@ -1348,6 +1420,7 @@ fn parse_prediction_with_mappings(
         portable_out_dir: embedded_roots.is_empty(),
         embedded_roots,
         link_dirs,
+        package_files: Vec::new(),
         version,
     }))
 }
@@ -1421,6 +1494,14 @@ fn build_action(
             (declared.as_str(), Path::new(&resolved).is_dir())
         })
         .collect::<BTreeMap<_, _>>();
+    let package_files = prediction
+        .package_files
+        .iter()
+        .map(|name| {
+            let path = Path::new(&std::env::var("CARGO_MANIFEST_DIR")?).join(name);
+            Ok((name.as_str(), PackageFileState::read(&path, &mappings)?))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
     // Before version 4 a prediction only says whether the output embeds a
     // root, so any such result is keyed on the output directory.
     let out_dir_embedded = if prediction.version < 4 {
@@ -1492,6 +1573,7 @@ fn build_action(
         kind: ADAPTER,
         link_dirs: &link_dirs,
         out_dir: out_dir.as_deref(),
+        package_files: &package_files,
         portability: PORTABILITY_VERSION,
         positions: &positions,
         profile: &profile,
@@ -3514,6 +3596,9 @@ mod tests {
     /// payload, bump `mbx_cache_core::TASK_MANIFEST_GENERATION` and update
     /// this list; clients then publish to the new generation and still read
     /// every older one.
+    ///
+    /// Build-script version 7 needed no new generation: it arrived with
+    /// [`PORTABILITY_VERSION`] 5, which older readers do not look up.
     #[test]
     fn prediction_payload_versions_belong_to_the_current_manifest_generation() {
         assert_eq!(
@@ -3523,7 +3608,7 @@ mod tests {
                 mbx_cache_cc::PREDICTION_VERSION,
                 PREDICTION_VERSION,
             ),
-            (2, 6, 2, 6),
+            (2, 6, 2, 7),
             "(manifest generation, rustc, cc, build-script)"
         );
     }
@@ -3935,6 +4020,7 @@ mod tests {
                     head: false,
                     inputs: vec![directory.path().join(name).to_string_lossy().into_owned()],
                     link_dirs: Vec::new(),
+                    package_files: Vec::new(),
                     portable_out_dir: true,
                     version: 3,
                 },
@@ -4273,6 +4359,7 @@ mod tests {
             head: false,
             inputs: Vec::new(),
             link_dirs: Vec::new(),
+            package_files: Vec::new(),
             portable_out_dir: true,
             version: 5,
         };

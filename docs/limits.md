@@ -48,6 +48,23 @@ missing after the script runs does not prevent later hits. mbx checks only that
 each directory exists, not what it holds. A script whose link paths point into
 the target directory outside `OUT_DIR` is not cached at all.
 
+A script can also write into its own package, such as a gitignored `dist/` that
+the crate reads with `include_str!`. mbx does not restore those files. It
+records which files the script wrote there and puts their contents into the
+action key, so the run is replayed only where they already hold what the script
+would write. A fresh checkout without them, or one whose copies were made from
+other inputs, runs the script. Generated files that are committed are in every
+checkout, so those runs are still shared. mbx does not look in:
+
+- the target directory, and any directory with a `CACHEDIR.TAG`;
+- version-control metadata;
+- another package nested in this one, or anything outside the package.
+
+One case is missed: a script that finds its file up to date and leaves it alone
+is recognized only if mbx saw that same compiled script write the file before.
+A script whose list of written file names exceeds 128 KiB, such as one that
+installs `node_modules`, is not cached (`build-script-many-package-files`).
+
 Set `build_script_execution = false` or `MBX_BUILD_SCRIPT_EXECUTION=0` to turn
 off build-script caching while keeping Rust and C/C++ compilation caching.
 
