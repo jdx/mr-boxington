@@ -6814,6 +6814,45 @@ fn a_reservation_does_not_wait_for_memory_no_compilation_can_return() {
 }
 
 #[test]
+fn a_reservation_counts_only_memory_its_short_cgroup_can_get_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pool = pool_at(dir.path(), 16, 2 * GIB);
+    // Both the host and this container are short of what is asked for.
+    pool.available_memory = || {
+        Some(crate::util::Available {
+            bytes: 4 * GIB,
+            limits: vec![
+                crate::util::Limit {
+                    cgroup: None,
+                    bytes: 9 * GIB,
+                },
+                crate::util::Limit {
+                    cgroup: Some("a".into()),
+                    bytes: 4 * GIB,
+                },
+            ],
+        })
+    };
+    pool.memory_cgroups = cgroups(&["b"]);
+    let _elsewhere = pool.try_admit(8, None).unwrap().unwrap();
+    pool.memory_cgroups = cgroups(&["a"]);
+    let _here = pool.try_admit(1, None).unwrap().unwrap();
+    let gate = |gib: u64| {
+        let mut state = AdmissionState::new(0);
+        state.reservation = true;
+        let resources = record_resources(Some(1), Some(gib * GIB), 1, 2 * GIB);
+        let _permit = pool
+            .try_admit_state(resources, 1, Some(gib * GIB), &mut state, None)
+            .unwrap();
+        state.last_gate
+    };
+    // The compilation in this container returns 2 GiB, enough for 6 GiB. The
+    // 16 GiB held in the other container never comes back to this one.
+    assert_eq!(gate(6), Some("available-memory"));
+    assert_eq!(gate(10), None);
+}
+
+#[test]
 fn a_reserved_slice_keeps_its_containers_limits() {
     let dir = tempfile::tempdir().unwrap();
     let pool = host_pool_with_container_budget(dir.path(), "a");

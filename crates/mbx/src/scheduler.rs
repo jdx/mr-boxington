@@ -1511,26 +1511,48 @@ fn holds_short_memory(
     short: Option<&[String]>,
     contains: CgroupContains,
 ) -> bool {
-    live.iter().any(|lease| match (short, &lease.cgroups) {
+    live.iter()
+        .any(|lease| uses_short_memory(pool, lease, short, contains))
+}
+
+/// Whether `lease`'s finishing would return memory that `short` says is short.
+fn uses_short_memory(
+    pool: &Path,
+    lease: &Lease,
+    short: Option<&[String]>,
+    contains: CgroupContains,
+) -> bool {
+    match (short, &lease.cgroups) {
         (Some(scopes), Some(cgroups)) => scopes
             .iter()
             .any(|scope| contains(pool, scope, cgroups, lease.written)),
         _ => true,
-    })
+    }
 }
 
-/// Whether `needed` bytes would still be missing after every live compilation
-/// returned its memory, so that waiting for them cannot provide it.
-fn beyond_reach(live: &[Lease], available: u64, needed: u64) -> bool {
-    let held = live
-        .iter()
-        .map(|lease| match lease.resources().memory_bytes {
-            // Reserved by cores alone, so what it uses is unknown.
-            0 => lease.weight.saturating_mul(lease.bytes_per_permit),
-            bytes => bytes,
-        })
-        .fold(0, u64::saturating_add);
-    available.saturating_add(held) < needed
+/// Whether some limit would still leave less than `needed` bytes after every
+/// compilation it covers returned its memory, so that waiting cannot help.
+/// Each limit is judged on its own: a compilation outside a cgroup returns
+/// nothing to it.
+fn beyond_reach(
+    pool: &Path,
+    live: &[Lease],
+    available: &crate::util::Available,
+    needed: u64,
+    contains: CgroupContains,
+) -> bool {
+    available.limits.iter().any(|limit| {
+        let scope = limit.cgroup.as_ref().map(std::slice::from_ref);
+        live.iter()
+            .filter(|lease| uses_short_memory(pool, lease, scope, contains))
+            .map(|lease| match lease.resources().memory_bytes {
+                // Reserved by cores alone, so what it uses is unknown.
+                0 => lease.weight.saturating_mul(lease.bytes_per_permit),
+                bytes => bytes,
+            })
+            .fold(limit.bytes, u64::saturating_add)
+            < needed
+    })
 }
 
 /// Whether a process that recorded `cgroups` at a time is charged to a scope.
@@ -4144,13 +4166,14 @@ impl Pool {
         if let Some(needed) = predicted
             && let Some(available) = (self.available_memory)()
             && available.bytes < needed
-            && !(state.reservation && beyond_reach(&live, available.bytes, needed))
             && holds_short_memory(
                 &self.dir,
                 &live,
                 available.short_of(needed).as_deref(),
                 self.cgroup_contains,
             )
+            && !(state.reservation
+                && beyond_reach(&self.dir, &live, &available, needed, self.cgroup_contains))
         {
             self.gated(state, "available-memory", events, || request.clone());
             return Ok(None);
