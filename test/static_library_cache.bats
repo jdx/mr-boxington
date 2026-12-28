@@ -142,6 +142,68 @@ build_into() {
   assert_output 7
 }
 
+# Inject Rust snippet `$1` into hello-sys/build.rs just before cargo:rustc-link-lib.
+inject_build_script_code() {
+  CODE="$1" awk '/cargo:rustc-link-lib/ { print ENVIRON["CODE"] } { print }' \
+    "$PROJECT/hello-sys/build.rs" >"$BATS_TEST_TMPDIR/build.rs"
+  mv "$BATS_TEST_TMPDIR/build.rs" "$PROJECT/hello-sys/build.rs"
+}
+
+@test "a library built by CMake restores beside build metadata naming another directory" {
+  inject_build_script_code '
+    let write = |file: &str, header: &str| {
+        std::fs::write(out.join(file), format!("{header}{}\n", out.display())).unwrap()
+    };
+    write("CMakeCache.txt", "# This is the CMakeCache file.\n# For build in directory: ");
+    write("Makefile", "# CMAKE generated file: DO NOT EDIT!\nCMAKE_BINARY_DIR = ");
+    std::fs::write(out.join("install_manifest.txt"), format!("{}\n", archive.display())).unwrap();'
+  local first_target="$BATS_TEST_TMPDIR/first-target"
+  local second_target="$BATS_TEST_TMPDIR/second-target"
+
+  build_into "$first_target"
+  build_into "$second_target"
+  # The metadata files embed the target directory, so the build script reruns,
+  # while the library and app restore from cache.
+  run grep -E '"misses"[[:space:]]*:[[:space:]]*1,' "$second_target.json"
+  assert_success
+  run "$second_target/debug/app"
+  assert_output 7
+}
+
+relink_renamed_archive() {
+  local first_target="$BATS_TEST_TMPDIR/first-target"
+  local second_target="$BATS_TEST_TMPDIR/second-target"
+
+  build_into "$first_target"
+  run "$first_target/debug/app"
+  assert_output 7
+  write_hello_c 8
+  build_into "$second_target"
+  run "$second_target/debug/app"
+  assert_output 8
+}
+
+@test "an archive named Makefile in a CMake directory is still keyed via +verbatim" {
+  [[ "$(uname -s)" == Linux ]] || skip "GNU-style +verbatim lookup"
+  inject_build_script_code '
+    std::fs::write(out.join("CMakeCache.txt"), "# This is the CMakeCache file.\n").unwrap();
+    std::fs::remove_file(&object).unwrap();
+    std::fs::rename(&archive, out.join("Makefile")).unwrap();'
+  sed -i.bak 's/static=hello/static:-bundle,+verbatim=Makefile/' "$PROJECT/hello-sys/build.rs"
+  relink_renamed_archive
+}
+
+@test "an archive named Makefile in a CMake directory is still keyed via a linker script" {
+  [[ "$(uname -s)" == Linux ]] || skip "GNU ld linker scripts"
+  inject_build_script_code '
+    std::fs::write(out.join("CMakeCache.txt"), "# This is the CMakeCache file.\n").unwrap();
+    std::fs::remove_file(&object).unwrap();
+    std::fs::rename(&archive, out.join("Makefile")).unwrap();
+    std::fs::write(&archive, "INPUT(Makefile)\n").unwrap();'
+  sed -i.bak 's/static=hello/static:-bundle=hello/' "$PROJECT/hello-sys/build.rs"
+  relink_renamed_archive
+}
+
 @test "a rebuilt static archive gives the library a new key instead of a stale restore" {
   local first_target="$BATS_TEST_TMPDIR/first-target"
   local second_target="$BATS_TEST_TMPDIR/second-target"
