@@ -184,6 +184,17 @@ fn the_clients_environment_reaches_the_compiler_and_no_command_line() {
 }
 
 #[test]
+fn a_command_started_again_passes_the_environment_again() {
+    // Stands in for bubblewrap: prints what it reads from the descriptor.
+    let mut command = Command::new("sh");
+    command.args(["-c", "cat <&\"$2\"", "sh"]);
+    pass_environment(&mut command, &[("NAME".to_owned(), "value".to_owned())]).unwrap();
+    for _ in 0..2 {
+        assert_eq!(command.output().unwrap().stdout, b"--setenv\0NAME\0value\0");
+    }
+}
+
+#[test]
 fn a_variable_cannot_add_an_option_to_the_sandbox() {
     for (name, value) in [("NAME", "x\0--bind\0/\0/"), ("NAME\0x\0--bind\0/\0/", "x")] {
         let error = pass_environment(

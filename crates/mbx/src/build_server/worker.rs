@@ -799,14 +799,16 @@ fn pass_environment(command: &mut Command, environment: &[(String, String)]) -> 
     // it.
     let mut file = unsafe { std::fs::File::from_raw_fd(descriptor) };
     file.write_all(&arguments)?;
-    file.rewind()?;
     command.arg("--args").arg(descriptor.to_string());
-    // SAFETY: `fcntl` is async-signal-safe and takes no pointers here. The
+    // Rewound for each start, since bubblewrap reads through this same offset.
+    // SAFETY: both calls are async-signal-safe and take no pointers here. The
     // closure owns the file, so the descriptor is open for as long as the
     // command can be started.
     unsafe {
         command.pre_exec(move || {
-            if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+            if libc::lseek(file.as_raw_fd(), 0, libc::SEEK_SET) < 0
+                || libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) < 0
+            {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
