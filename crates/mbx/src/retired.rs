@@ -28,14 +28,9 @@ impl RetiredTree {
         if let Ok(metadata) = std::fs::symlink_metadata(live)
             && metadata.is_dir()
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            let permissions = metadata.permissions();
-            std::fs::set_permissions(
-                live,
-                std::fs::Permissions::from_mode(permissions.mode() | 0o700),
-            )?;
+            let (directory, permissions) = open_to_owner(live)?;
             if let Err(error) = std::fs::rename(live, live.with_file_name(&retired)) {
-                let _ = std::fs::set_permissions(live, permissions);
+                let _ = directory.set_permissions(permissions);
                 return if error.kind() == io::ErrorKind::NotFound {
                     Ok(None)
                 } else {
@@ -121,14 +116,24 @@ pub(crate) fn sweep_with(
 
 /// Let this user empty a directory, and nobody else see more of it: its files
 /// may be readable by everyone and private only because the directory is.
+/// Returns the directory and the permissions that it had.
+///
+/// Another user of a shared cache may be able to replace the directory. One
+/// handle to look and to change means that whatever is at this path can only
+/// gain its owner's access.
 #[cfg(unix)]
-fn open_to_owner(directory: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mode = std::fs::symlink_metadata(directory)?.permissions().mode();
+fn open_to_owner(path: &Path) -> io::Result<(std::fs::File, std::fs::Permissions)> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let permissions = directory.metadata()?.permissions();
+    let mode = permissions.mode();
     if mode & 0o700 != 0o700 {
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode | 0o700))?;
+        directory.set_permissions(std::fs::Permissions::from_mode(mode | 0o700))?;
     }
-    Ok(())
+    Ok((directory, permissions))
 }
 
 /// Unlinking needs writable directories on Unix. Windows also requires
@@ -232,6 +237,16 @@ mod retirement_tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, after, "{before:o} became {mode:o}");
         }
+
+        // Nor does it open what a symlink put in the directory's place names.
+        let outside = directory.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(open_to_owner(&link).is_err());
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o500);
     }
 
     #[test]
