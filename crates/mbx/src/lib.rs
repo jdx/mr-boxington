@@ -90,6 +90,7 @@ mod managed_linker;
 mod materialize;
 mod object_cleanup;
 mod out_dir;
+mod package_files;
 mod pressure;
 mod proc_macro_identity;
 mod remove_by;
