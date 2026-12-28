@@ -29,8 +29,13 @@ enum Stamp {
     /// A directory's own times change with its entries, which are listed too.
     Directory { empty: bool },
     /// A directory whose entries could not be listed. When it is `reachable`,
-    /// a script that knows a file's name can still write that file.
-    Unreadable { reachable: bool },
+    /// a script that knows a file's name can still write that file. One that
+    /// owns the directory can make it reachable for a moment, which moves the
+    /// change time.
+    Unreadable {
+        reachable: bool,
+        changed: Option<(i64, i64)>,
+    },
     Other {
         len: u64,
         modified: Option<SystemTime>,
@@ -41,6 +46,20 @@ enum Stamp {
         changed: Option<(i64, i64)>,
         executable: bool,
     },
+}
+
+/// The inode change time, which no program can set. Unix only.
+fn change_time(metadata: &Metadata) -> Option<(i64, i64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((metadata.ctime(), metadata.ctime_nsec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
 }
 
 /// Whether anyone may execute the file, the one permission git keeps too.
@@ -57,21 +76,15 @@ fn is_executable(metadata: &Metadata) -> bool {
 impl Stamp {
     fn of(metadata: &Metadata) -> Self {
         #[cfg(unix)]
-        let (inode, changed) = {
-            use std::os::unix::fs::MetadataExt as _;
-            (
-                metadata.ino(),
-                Some((metadata.ctime(), metadata.ctime_nsec())),
-            )
-        };
+        let inode = std::os::unix::fs::MetadataExt::ino(metadata);
         #[cfg(not(unix))]
-        let (inode, changed) = (0, None);
+        let inode = 0;
         Self::Other {
             len: metadata.len(),
             modified: metadata.modified().ok(),
             created: metadata.created().ok(),
             inode,
-            changed,
+            changed: change_time(metadata),
             executable: is_executable(metadata),
         }
     }
@@ -97,6 +110,9 @@ impl Listing {
                 // it, and so does writing a file there.
                 Err(_) => Stamp::Unreadable {
                     reachable: std::fs::symlink_metadata(directory.join(".")).is_ok(),
+                    changed: std::fs::symlink_metadata(&directory)
+                        .ok()
+                        .and_then(|metadata| change_time(&metadata)),
                 },
             };
             let relative = directory.strip_prefix(package).unwrap_or(&directory);
@@ -151,7 +167,9 @@ impl Listing {
         // One the script cannot reach into, such as another user's, is no reason
         // to stop caching it.
         if let Some((path, _)) = self.0.iter().find(|(path, stamp)| match stamp {
-            Stamp::Unreadable { reachable } => *reachable || before.0.get(*path) != Some(*stamp),
+            Stamp::Unreadable { reachable, .. } => {
+                *reachable || before.0.get(*path) != Some(*stamp)
+            }
             _ => false,
         }) {
             bail!(
@@ -450,6 +468,16 @@ mod tests {
             let after = Listing::read(package.path(), &[]);
             assert!(after.written_since(&before).unwrap().is_empty());
             assert!(after.written_since(&Listing::default()).is_err());
+            // Longer than a tick of the clock file times come from.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            set_mode(0o300);
+            std::fs::write(dist.join("a"), "three").unwrap();
+            set_mode(0o000);
+            assert!(
+                Listing::read(package.path(), &[])
+                    .written_since(&after)
+                    .is_err()
+            );
         }
         set_mode(0o700);
     }
