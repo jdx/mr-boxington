@@ -696,8 +696,16 @@ fn compiler_files(
 ) -> Result<BTreeMap<String, Option<String>>> {
     let target = crate::rustc::flag_value(arguments, "--target");
     let sysroot = crate::rustc::flag_value(arguments, "--sysroot").map(PathBuf::from);
+    let named = target
+        .as_deref()
+        .is_some_and(|target| !target.ends_with(".json"));
+    let program = if named && sysroot.is_none() {
+        sysroot_program(rustdoc, identity)?
+    } else {
+        rustdoc.to_path_buf()
+    };
     let mut files = crate::rustc::loaded_files(
-        rustdoc.as_os_str(),
+        program.as_os_str(),
         &std::env::current_dir()?,
         target.as_deref(),
         sysroot.as_deref(),
@@ -717,6 +725,42 @@ fn compiler_files(
         );
     }
     Ok(files)
+}
+
+/// The program that shows which sysroot `rustdoc` uses, where a `--target`
+/// name may have a specification.
+///
+/// Rustdoc has no stable `--print sysroot`. One outside its toolchain, such as
+/// the rustup proxy at `~/.cargo/bin/rustdoc`, is answered for by the rustc
+/// beside it when both are the same release. Without an answer the name could
+/// be a custom target whose specification is not keyed, so this is an error.
+fn sysroot_program(rustdoc: &Path, identity: &str) -> Result<PathBuf> {
+    if crate::rustc::toolchain_root(rustdoc).is_some() {
+        return Ok(rustdoc.to_path_buf());
+    }
+    let release = |identity: &str| {
+        ["release: ", "commit-hash: ", "host: "].map(|field| {
+            identity
+                .lines()
+                .find_map(|line| line.strip_prefix(field))
+                .map(str::to_owned)
+        })
+    };
+    // Keeps an extension or a version suffix.
+    let rustc = rustdoc
+        .file_name()
+        .and_then(OsStr::to_str)
+        .filter(|name| name.contains("rustdoc"))
+        .map(|name| rustdoc.with_file_name(name.replace("rustdoc", "rustc")));
+    if let Some(rustc) = rustc
+        && let Ok(output) = Command::new(&rustc).arg("-vV").output()
+        && output.status.success()
+        && release(&String::from_utf8_lossy(&output.stdout)) == release(identity)
+        && crate::rustc::compiler_sysroot(rustc.as_os_str()).is_some()
+    {
+        return Ok(rustc);
+    }
+    bail!("cannot find rustdoc's sysroot to look for a target specification in")
 }
 
 /// The digest of the value rustdoc sees for each named variable.
@@ -1485,6 +1529,49 @@ mod tests {
         assert!(!before.is_empty());
         std::fs::write(host.join("libcore.rlib"), "newer").unwrap();
         assert_ne!(before, files(&arguments).unwrap());
+    }
+
+    /// Rustdoc cannot be asked for its sysroot, and a rustup proxy's location
+    /// does not show it.
+    #[cfg(unix)]
+    #[test]
+    fn a_target_specification_is_found_for_a_rustdoc_outside_its_toolchain() {
+        let directory = tempfile::tempdir().unwrap();
+        let sysroot = directory.path().join("sysroot");
+        let specification = sysroot.join("lib/rustlib/mine/target.json");
+        std::fs::create_dir_all(specification.parent().unwrap()).unwrap();
+        std::fs::write(&specification, r#"{"os": "none"}"#).unwrap();
+        let identity = |release: &str| {
+            format!("release: {release}\ncommit-hash: abc\nhost: x86_64-unknown-linux-gnu\n")
+        };
+        let bin = directory.path().join("proxies/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let rustdoc = bin.join("rustdoc");
+        let files = |release: &str, target: &str| {
+            let arguments = ["--target", target].map(OsString::from);
+            compiler_files(&rustdoc, &identity(release), &arguments)
+        };
+        assert!(files("1.102.0", "mine").is_err(), "nothing to ask");
+
+        // Written by a child process: a test that forks while this one holds
+        // the script open for writing would make running it fail.
+        let status = Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$2" >"$1" && chmod 755 "$1""#, "sh"])
+            .arg(bin.join("rustc"))
+            .arg(format!(
+                "#!/bin/sh\nif [ \"$1\" = -vV ]; then printf '%s' '{}'; else echo '{}'; fi\n",
+                identity("1.102.0"),
+                sysroot.display()
+            ))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(files("1.101.0", "mine").is_err(), "another release");
+        let before = files("1.102.0", "mine").unwrap();
+        assert!(!before.is_empty());
+        assert!(files("1.102.0", "built-in").unwrap().is_empty());
+        std::fs::write(&specification, r#"{"os": "hermit"}"#).unwrap();
+        assert_ne!(before, files("1.102.0", "mine").unwrap());
     }
 
     #[test]

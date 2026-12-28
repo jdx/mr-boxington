@@ -2837,8 +2837,7 @@ fn named_target(
 /// `rustc` first on `PATH`, so the usual build never gets here.
 pub(crate) fn compiler_sysroot(rustc: &OsStr) -> Option<PathBuf> {
     if let Ok(executable) = resolve_executable(rustc)
-        && let Some(root) = executable.parent().and_then(Path::parent)
-        && root.join("lib/rustlib").is_dir()
+        && let Some(root) = toolchain_root(&executable)
     {
         return Some(root.to_path_buf());
     }
@@ -2857,6 +2856,14 @@ pub(crate) fn compiler_sysroot(rustc: &OsStr) -> Option<PathBuf> {
         .map(|output| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()));
     let _ = ANSWER.set((rustc.to_os_string(), sysroot.clone()));
     sysroot
+}
+
+/// The sysroot of a tool that sits in a toolchain's own `bin`.
+pub(crate) fn toolchain_root(executable: &Path) -> Option<&Path> {
+    executable
+        .parent()
+        .and_then(Path::parent)
+        .filter(|root| root.join("lib/rustlib").is_dir())
 }
 
 /// The value of `--flag=VALUE` or `--flag VALUE`, whichever comes first.
@@ -5264,8 +5271,9 @@ fn compiler_files(
     )
 }
 
-/// [`compiler_files`] for a `--target` and `--sysroot` given to `program`,
-/// which is rustc or a rustdoc, and runs on `host`.
+/// [`compiler_files`] for a `--target` and `--sysroot` given to rustc or to a
+/// rustdoc that runs on `host`. `program` is the one whose sysroot is searched
+/// when there is no `--sysroot`.
 pub(crate) fn loaded_files(
     program: &OsStr,
     working_dir: &Path,
