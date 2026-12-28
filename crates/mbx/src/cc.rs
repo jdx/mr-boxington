@@ -150,7 +150,18 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // key, so bypassing here would leave the compilation permanently uncached,
     // with the same stale prediction failing the same way on every later build.
     // Falling through compiles and republishes, which replaces it.
-    let found = find_prediction(&invocation_digest, &earlier_digest)?;
+    //
+    // Nor is one used, wherever it came from, when the headers a search
+    // directory holds are unknown: it may predate a header that now shadows
+    // one it names. Such a compilation still waits for its permit below.
+    let unknown_directory = invocation
+        .sysroot_relative_dir(&context.environment)
+        .map(CcBypassReason::SysrootRelativeDirectory);
+    let found = if unknown_directory.is_some() {
+        None
+    } else {
+        find_prediction(&invocation_digest, &earlier_digest)?
+    };
     let usable = found.and_then(|mut prediction| {
         let _phase = crate::phase_timing::phase("key");
         let discovered = prediction
@@ -233,7 +244,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // waited for rather than duplicated, and the prediction a finished
     // flight left behind is one more chance to restore. Never in verify
     // mode, whose whole point is running the compiler.
-    let mut flight = if verify {
+    let mut flight = if verify || unknown_directory.is_some() {
         None
     } else {
         crate::scheduler::flight(
@@ -355,7 +366,10 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     // computed afterwards, and comparing the two is what stops a header that
     // appeared mid-compile from being recorded as one the compiler had seen.
     let searchable = searchable_directories(&invocation, &context);
-    let before = crate::phase_timing::measure("include_scan", || manifest_snapshot(&searchable));
+    let before = match unknown_directory {
+        Some(reason) => Err(reason),
+        None => crate::phase_timing::measure("include_scan", || manifest_snapshot(&searchable)),
+    };
     // The machine-wide permit is taken after every chance to hit the cache,
     // and the timer starts afterwards: time spent waiting for the machine is
     // not time this compilation cost.
@@ -495,6 +509,10 @@ fn publish(
     portable: &Portable,
 ) -> Result<()> {
     let _phase = crate::phase_timing::phase("store");
+    // Nothing read below could make up for a missing snapshot.
+    if let Err(reason) = &before {
+        return Err(reason.clone().into());
+    }
     let input_snapshots = input_snapshots
         .as_ref()
         .map_err(|error| eyre::eyre!(error.to_string()))?;

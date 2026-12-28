@@ -300,7 +300,7 @@ fn only_spellings_of_one_volume_and_path_are_worth_resolving() {
 
 #[cfg(unix)]
 #[test]
-fn a_parent_manifest_does_not_claim_a_directory_reached_through_a_symlink() {
+fn a_parent_manifest_claims_a_directory_reached_through_a_symlink() {
     use std::os::unix::fs::symlink;
 
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -312,8 +312,16 @@ fn a_parent_manifest_does_not_claim_a_directory_reached_through_a_symlink() {
     let linked = include.join("linked/nested");
 
     assert_eq!(
-        minimal_manifest_directories(BTreeSet::from([include.clone(), linked.clone()])),
-        [include, linked]
+        minimal_manifest_directories(BTreeSet::from([include.clone(), linked])),
+        std::slice::from_ref(&include)
+    );
+
+    // The walk stays out of a system root, so its parent does not cover it.
+    symlink("/usr/include", include.join("system")).expect("directory symlink");
+    let system = include.join("system");
+    assert_eq!(
+        minimal_manifest_directories(BTreeSet::from([include.clone(), system.clone()])),
+        [include, system]
     );
 }
 
@@ -1092,4 +1100,93 @@ fn restoring_directory_mtime_does_not_hide_a_new_header() {
         .set_modified(modified)
         .unwrap();
     assert_ne!(before, include_manifest(root.path(), &mut 0).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_header_added_behind_a_symlinked_directory_changes_the_manifest() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let include = workspace.path().join("include");
+    let nested = workspace.path().join("elsewhere/nested");
+    let further = workspace.path().join("further");
+    std::fs::create_dir_all(&include).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(&further).unwrap();
+    // The name of a link does not say whether an include can go through it.
+    symlink("../elsewhere", include.join("sub-1.2")).unwrap();
+    symlink("../../further", nested.join("more")).unwrap();
+    let manifest = || include_manifest(&include, &mut 0).unwrap();
+
+    let before = manifest();
+    for directory in [workspace.path().join("elsewhere"), nested, further] {
+        let header = directory.join("v.h");
+        std::fs::write(&header, "").unwrap();
+        assert_ne!(before, manifest(), "{}", header.display());
+        std::fs::remove_file(&header).unwrap();
+        // An object there still changes nothing.
+        std::fs::write(directory.join("v.o"), "").unwrap();
+        assert_eq!(before, manifest());
+    }
+}
+
+#[cfg(unix)]
+fn listed_names(directory: &Path, budget: &mut usize) -> Result<Vec<String>, CcBypassReason> {
+    include_names_with(directory, budget, &|path| std::fs::read_dir(path), false)
+}
+
+/// Each directory is listed once, under a spelling that does not depend on the
+/// order of a listing, so links that form cycles end.
+#[cfg(unix)]
+#[test]
+fn symlinked_directories_that_form_cycles_are_listed_once() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let include = workspace.path().join("include");
+    write(&include, "real/a.h", "");
+    write(&workspace.path().join("outside"), "deep/b.h", "");
+    symlink(".", include.join("self")).unwrap();
+    symlink("../real", include.join("real/again")).unwrap();
+    // Leads back to `include` and to a tree another link has listed.
+    symlink("..", include.join("up")).unwrap();
+    symlink("../outside/deep", include.join("deep")).unwrap();
+    // Names no directory, so it stays a file name.
+    symlink("missing", include.join("dangling")).unwrap();
+    symlink("ring", include.join("ring")).unwrap();
+
+    let mut budget = 0;
+    let names = listed_names(&include, &mut budget).unwrap();
+    assert_eq!(
+        names,
+        [
+            "dangling",
+            "deep/b.h",
+            "real/a.h",
+            "real/again//real",
+            "ring",
+            "self//",
+            "up/include//",
+            "up/outside/deep//deep",
+        ]
+    );
+    // One for each name, and one for following `deep` and `up`.
+    assert_eq!(budget, names.len() + 2);
+
+    assert!(matches!(
+        listed_names(&include, &mut (MAX_MANIFEST_ENTRIES - names.len() - 1)),
+        Err(CcBypassReason::TooManyInputs)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_into_a_system_root_is_not_followed() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempfile::tempdir().unwrap();
+    // Not every machine has it, and a dangling link stays a name as well.
+    symlink("/usr/include", workspace.path().join("system")).unwrap();
+    assert_eq!(listed_names(workspace.path(), &mut 0).unwrap(), ["system"]);
 }

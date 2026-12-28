@@ -3348,6 +3348,7 @@ fn expected_cc_bypass(reason: Option<&mbx_cache_cc::CcBypassReason>) -> bool {
                 | UnportableOutput(_)
                 | PathSpecificStorageDisabled
                 | SearchPathModifiedDuringCompilation(_)
+                | SysrootRelativeDirectory(_)
                 | LocalCpuTarget(_)
                 | UnsupportedCompilerDriver(_)
                 | UnsupportedEnvironment(_)

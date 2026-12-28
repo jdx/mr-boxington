@@ -735,9 +735,8 @@ fn manifest_directory_identity(directory: &Path) -> Option<PathBuf> {
 /// Whether walking `ancestor` recursively is guaranteed to visit `descendant`.
 ///
 /// Component-aware normalization rejects a lexical prefix that escapes through
-/// `..`. Directory symlinks need an explicit check because `read_dir` follows
-/// the directory it starts at but the recursive walk deliberately does not
-/// follow symlink entries beneath it.
+/// `..`. The walk follows symlinked directories, but does not enter a system
+/// root through one (see [`include_names_with`]).
 fn manifest_covers(ancestor: &Path, descendant: &Path) -> bool {
     let Ok(relative) = descendant.strip_prefix(ancestor) else {
         return false;
@@ -746,12 +745,20 @@ fn manifest_covers(ancestor: &Path, descendant: &Path) -> bool {
         return true;
     }
     let mut current = ancestor.to_path_buf();
+    let mut linked = false;
     for component in relative.components() {
         current.push(component);
         let Ok(metadata) = std::fs::symlink_metadata(&current) else {
             return false;
         };
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        linked |= metadata.file_type().is_symlink();
+        if linked {
+            let entered = std::fs::canonicalize(&current)
+                .is_ok_and(|resolved| resolved.is_dir() && !crate::is_system_path(&resolved));
+            if !entered {
+                return false;
+            }
+        } else if !metadata.is_dir() {
             return false;
         }
     }
@@ -1135,75 +1142,137 @@ pub fn normalize_include_operand(operand: &str) -> String {
 
 /// The sorted names beneath a directory, relative to it.
 ///
-/// A manifest lists only plausible include targets. The search-order check
-/// lists every file, folds letter case, and refuses a symlinked directory, whose
-/// contents this walk does not enter.
+/// A manifest lists only plausible include targets, and those beneath a
+/// symlinked directory too. The search-order check lists every file, folds
+/// letter case, and refuses a symlinked directory.
+///
+/// Each directory is listed once, however many symlinks lead to it, so links
+/// that form a cycle end. A link to a directory listed elsewhere is recorded as
+/// `link//elsewhere`, which no file name can be mistaken for. Which of two
+/// spellings gets the listing does not depend on the order the filesystem
+/// returns entries in: what is beneath `directory` without a link comes first,
+/// then the links in the order of their names.
 fn include_names_with(
     directory: &Path,
     budget: &mut usize,
     read_dir: &impl Fn(&Path) -> std::io::Result<std::fs::ReadDir>,
     strict: bool,
 ) -> Result<Vec<String>, CcBypassReason> {
+    let input_error = |path: &Path, error: std::io::Error| CcBypassReason::InputRead {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    };
     let mut names = Vec::new();
-    let mut pending = vec![(directory.to_path_buf(), String::new())];
-    while let Some((current, prefix)) = pending.pop() {
-        let entries = match read_dir(&current) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(CcBypassReason::InputRead {
-                    path: current,
-                    message: error.to_string(),
-                });
+    // Names relative to `directory` of the directories listed so far, until a
+    // link needs them. Most trees have none and are spared the resolving.
+    let mut unlinked = Vec::new();
+    let mut listed: Option<BTreeMap<PathBuf, String>> = None;
+    let mut links = BTreeSet::new();
+    // The third part is the resolved path of a directory reached by a link.
+    let mut pending = vec![(directory.to_path_buf(), String::new(), None::<PathBuf>)];
+    loop {
+        while let Some((current, prefix, resolved)) = pending.pop() {
+            let entries = match read_dir(&current) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(input_error(&current, error)),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|error| input_error(&current, error))?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    return Err(CcBypassReason::NonUtf8Path(entry.path()));
+                };
+                let relative = if prefix.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                let file_type = entry
+                    .file_type()
+                    .map_err(|error| input_error(&entry.path(), error))?;
+                if file_type.is_dir() {
+                    let resolved = resolved.as_ref().map(|resolved| resolved.join(name));
+                    if let (Some(resolved), Some(listed)) = (&resolved, &mut listed) {
+                        if crate::is_system_path(resolved) {
+                            continue;
+                        }
+                        if let Some(elsewhere) = listed.get(resolved) {
+                            charge(budget)?;
+                            names.push(format!("{relative}//{elsewhere}"));
+                            continue;
+                        }
+                        listed.insert(resolved.clone(), relative.clone());
+                    }
+                    pending.push((entry.path(), relative, resolved));
+                    continue;
+                }
+                if file_type.is_symlink() && entry.path().is_dir() {
+                    if strict {
+                        return Err(CcBypassReason::InputRead {
+                            path: entry.path(),
+                            message: "symlinked directory".into(),
+                        });
+                    }
+                    links.insert(relative);
+                    continue;
+                }
+                if !strict && !is_includable(name) {
+                    continue;
+                }
+                let relative = if strict {
+                    relative.to_lowercase()
+                } else {
+                    relative
+                };
+                charge(budget)?;
+                names.push(relative);
+            }
+            if resolved.is_none() {
+                unlinked.push(prefix);
+            }
+        }
+        let Some(link) = links.pop_first() else {
+            break;
+        };
+        // Every link is charged, so links alone cannot make a walk long.
+        charge(budget)?;
+        let listed = match &mut listed {
+            Some(listed) => listed,
+            None => {
+                let root = std::fs::canonicalize(directory)
+                    .map_err(|error| input_error(directory, error))?;
+                listed.insert(
+                    std::mem::take(&mut unlinked)
+                        .into_iter()
+                        .map(|relative| (root.join(&relative), relative))
+                        .collect(),
+                )
             }
         };
-        for entry in entries {
-            let entry = entry.map_err(|error| CcBypassReason::InputRead {
-                path: current.clone(),
-                message: error.to_string(),
-            })?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                return Err(CcBypassReason::NonUtf8Path(entry.path()));
-            };
-            let relative = if prefix.is_empty() {
-                name.to_string()
-            } else {
-                format!("{prefix}/{name}")
-            };
-            let file_type = entry
-                .file_type()
-                .map_err(|error| CcBypassReason::InputRead {
-                    path: entry.path(),
-                    message: error.to_string(),
-                })?;
-            if file_type.is_dir() {
-                pending.push((entry.path(), relative));
-                continue;
-            }
-            if strict && file_type.is_symlink() && entry.path().is_dir() {
-                return Err(CcBypassReason::InputRead {
-                    path: entry.path(),
-                    message: "symlinked directory".into(),
-                });
-            }
-            if !strict && !is_includable(name) {
-                continue;
-            }
-            let relative = if strict {
-                relative.to_lowercase()
-            } else {
-                relative
-            };
-            *budget += 1;
-            if *budget > MAX_MANIFEST_ENTRIES {
-                return Err(CcBypassReason::TooManyInputs);
-            }
-            names.push(relative);
+        let path = directory.join(&link);
+        let resolved = std::fs::canonicalize(&path).map_err(|error| input_error(&path, error))?;
+        // System roots are not enumerated, whichever way they are reached.
+        if crate::is_system_path(&resolved) {
+            names.push(link);
+        } else if let Some(elsewhere) = listed.get(&resolved) {
+            names.push(format!("{link}//{elsewhere}"));
+        } else {
+            listed.insert(resolved.clone(), link.clone());
+            pending.push((path, link, Some(resolved)));
         }
     }
     names.sort();
     Ok(names)
+}
+
+/// Count one more entry against the manifest budget.
+fn charge(budget: &mut usize) -> Result<(), CcBypassReason> {
+    *budget += 1;
+    if *budget > MAX_MANIFEST_ENTRIES {
+        return Err(CcBypassReason::TooManyInputs);
+    }
+    Ok(())
 }
 
 /// Search a file for a directive that reads another file, and digest the bytes

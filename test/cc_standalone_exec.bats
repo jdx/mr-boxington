@@ -1039,3 +1039,66 @@ SOURCE
   assert_success
   assert [ -f pipe.o ]
 }
+
+# Compile src/value.c with the options that follow in $3 and later, link it,
+# and expect $1 cache hits and the program to exit with $2.
+compile_value() {
+  local hits="$1" status_wanted="$2"
+  local report="$BATS_TEST_TMPDIR/report.json"
+  shift 2
+  rm -f value.o value
+  MBX_STATS_REPORT="$report" MBX_BYPASS_LOG="$BATS_TEST_TMPDIR/bypass.log" \
+    "$MBX_BIN" exec cc "$@" -c src/value.c -o value.o
+  run grep -E "\"hits\"[[:space:]]*:[[:space:]]*$hits" "$report"
+  assert_success
+  cc value.o -o value
+  run ./value
+  assert_equal "$status" "$status_wanted"
+}
+
+# A project at $1 whose source includes $2.
+write_value_project() {
+  mkdir -p "$1/src"
+  cd "$1"
+  echo 'version = 4' >Cargo.lock
+  printf '#include "%s"\nint main(void) { return VALUE; }\n' "$2" >src/value.c
+}
+
+@test "a header added to a sysroot-relative include directory is noticed" {
+  # `=/early` is $PWD/root/early to the compiler, not a directory named `=`.
+  write_value_project "$BATS_TEST_TMPDIR/sysroot" value.h
+  mkdir -p root/early late
+  echo '#define VALUE 7' >late/value.h
+
+  local flag
+  for flag in -I -iquote; do
+    rm -f root/early/value.h "$BATS_TEST_TMPDIR/bypass.log"
+    compile_value 0 7 -isysroot "$PWD/root" "$flag" =/early -idirafter late
+    run grep 'cc-sysroot-relative-directory' "$BATS_TEST_TMPDIR/bypass.log"
+    assert_success
+    # Compiled in the session's turn, not run around it.
+    run grep -E '"unconsulted"[[:space:]]*:[[:space:]]*1' "$BATS_TEST_TMPDIR/report.json"
+    assert_success
+    # Not stored, so the same compile runs the compiler again.
+    compile_value 0 7 -isysroot "$PWD/root" "$flag" =/early -idirafter late
+
+    echo '#define VALUE 9' >root/early/value.h
+    compile_value 0 9 -isysroot "$PWD/root" "$flag" =/early -idirafter late
+  done
+}
+
+@test "a header added inside a symlinked include subdirectory is noticed" {
+  write_value_project "$BATS_TEST_TMPDIR/linked" sub/value.h
+  mkdir -p first late/sub elsewhere
+  ln -s ../elsewhere first/sub
+  # A directory that contains itself does not keep the compile from ending.
+  ln -s . first/loop
+  echo '#define VALUE 7' >late/sub/value.h
+
+  compile_value 0 7 -Ifirst -Ilate
+  compile_value 1 7 -Ifirst -Ilate
+
+  echo '#define VALUE 9' >elsewhere/value.h
+  compile_value 0 9 -Ifirst -Ilate
+  compile_value 1 9 -Ifirst -Ilate
+}

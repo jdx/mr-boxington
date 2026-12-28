@@ -376,6 +376,9 @@ impl CcBypassReason {
             Self::SearchPathModifiedDuringCompilation(_) => Some(
                 "Generate headers before compilation instead of changing an include directory while the compiler is running.",
             ),
+            Self::SysrootRelativeDirectory(_) => Some(
+                "Name the include directory by its full path instead of relative to the sysroot.",
+            ),
             Self::UnknownFlag(_) | Self::ToolPassthrough(_) => Some(
                 "Upgrade mbx or report the unmodeled compiler option. If you control the build script, removing the option can also make the compilation cacheable.",
             ),
@@ -459,6 +462,10 @@ pub enum CcBypassReason {
     /// ran, so the manifest recorded after it is not what the compilation saw.
     #[error("include search directory changed during the compilation: {0}")]
     SearchPathModifiedDuringCompilation(PathBuf),
+    /// An include directory starts with `=` or `$SYSROOT`, which the driver
+    /// replaces with a sysroot the adapter does not work out.
+    #[error("include directory is relative to the sysroot: {0}")]
+    SysrootRelativeDirectory(PathBuf),
 
     /// The object kept a path the key normalized away.
     ///
@@ -1263,6 +1270,34 @@ impl CcInvocation {
     /// Include search directories named on the command line, in order.
     pub fn include_dirs(&self) -> &[PathBuf] {
         &self.include_dirs
+    }
+
+    /// An include directory the driver looks for beneath the sysroot, if any.
+    ///
+    /// Which headers it holds is unknown, so a result cannot be stored or
+    /// restored. GCC and Clang replace a leading `=`, and GCC `$SYSROOT`, in
+    /// `-I`, `-isystem`, `-iquote`, and `-idirafter`, but not alike: for
+    /// `=dir` Clang inserts a separator and GCC does not. Clang does it in
+    /// `CPATH` too, and neither does it in the variables for one language. The
+    /// sysroot itself can come from `-isysroot`, `--sysroot`, a Clang
+    /// configuration file, the compiler's own build, or, for Apple targets,
+    /// `SDKROOT`, which there wins over `--sysroot`.
+    pub fn sysroot_relative_dir(
+        &self,
+        environment: &BTreeMap<String, Option<String>>,
+    ) -> Option<PathBuf> {
+        let listed = environment
+            .get("CPATH")
+            .and_then(Option::as_deref)
+            .unwrap_or_default();
+        self.include_dirs
+            .iter()
+            .cloned()
+            .chain(std::env::split_paths(listed))
+            .find(|directory| {
+                let directory = directory.as_os_str().as_encoded_bytes();
+                directory.starts_with(b"=") || directory.starts_with(b"$SYSROOT")
+            })
     }
 
     /// Files that must appear among the discovered inputs.
