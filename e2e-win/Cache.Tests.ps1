@@ -384,4 +384,48 @@ fn main() {
         $warm | Should -Match 'mbx\[cache\]: (?:object cache: )?1 hits'
         Test-Path hello.obj | Should -BeTrue
     }
+
+    It 'notices a header behind a junction in INCLUDE and compiles in turn when there are too many' {
+        New-Item -ItemType Directory -Path src, first, late\sub, elsewhere | Out-Null
+        New-Item -ItemType Junction -Path first\sub -Target (Join-Path $PWD 'elsewhere') | Out-Null
+        "#include <sub/value.h>`nint main(void) { return VALUE; }" | Set-Content -Encoding ascii src\value.c
+        '#define VALUE 7' | Set-Content -Encoding ascii late\sub\value.h
+        $include = $env:INCLUDE
+        $report = Join-Path $PWD 'report.json'
+        $env:INCLUDE = "$PWD\first;$PWD\late;$include"
+        $env:MBX_STATS_REPORT = $report
+        function Build([int]$Hits, [int]$Unconsulted, [int]$Value) {
+            Remove-Item value.obj, value.exe -ErrorAction Ignore
+            $output = & mbx exec cl.exe /nologo /Z7 /Brepro /Fovalue.obj /c src\value.c 2>&1 | Out-String
+            $LASTEXITCODE | Should -Be 0 -Because $output
+            $text = Get-Content -Raw $report
+            $text | Should -Match "`"hits`"\s*:\s*$Hits\b" -Because $output
+            $text | Should -Match "`"unconsulted`"\s*:\s*$Unconsulted\b" -Because $output
+            & link.exe /nologo /OUT:value.exe value.obj | Out-Null
+            & .\value.exe
+            $LASTEXITCODE | Should -Be $Value
+        }
+        try {
+            Build 0 1 7
+            Build 1 0 7
+            '#define VALUE 9' | Set-Content -Encoding ascii elsewhere\value.h
+            Build 0 0 9
+            Build 1 0 9
+
+            # Over the limit nothing is stored, but the compile still takes a
+            # permit from the scheduler.
+            $decisions = Join-Path $env:MBX_CACHE_DIR 'scheduler\decisions.jsonl'
+            $admitted = { @(Select-String -Path $decisions -Pattern '"event":"admitted"').Count }
+            $before = & $admitted
+            foreach ($number in 1..16384) {
+                [IO.File]::Create("$PWD\elsewhere\$number.h").Dispose()
+            }
+            Build 0 1 9
+            Build 0 1 9
+            & $admitted | Should -Be ($before + 2)
+        } finally {
+            $env:INCLUDE = $include
+            Remove-Item Env:MBX_STATS_REPORT
+        }
+    }
 }

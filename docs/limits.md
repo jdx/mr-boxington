@@ -827,12 +827,19 @@ named there with another option, such as `-F` or `-iwithsysroot`. If a covered
 one starts with `=`, which stands for the sysroot, or cannot be listed, the
 compilation is not cached.
 
+GCC and Clang look for an include directory that starts with `=`, such as
+`-I=/include`, beneath the sysroot. Clang does the same for `CPATH`. mbx does
+not work out which sysroot that is, so it compiles such a file every time. Give
+the directory's full path to have the result cached.
+
 The manifest lists the names that could answer an `#include`: headers, sources
 (`#include "generated.c"` is unusual but legal), names without an extension,
 and precompiled headers, which GCC prefers over the header they were built from
 without anything on the command line saying so. It does not list a header with
-another extension, or one inside a symlinked subdirectory, so a new one that
-shadows another is not noticed.
+another extension, so a new one that shadows another is not noticed. Names
+inside a symlinked subdirectory are listed too, unless it leads into a system
+root. If such a link leads to a tree with more than 16,384 entries of any kind,
+or cannot be followed, the compilation bypasses.
 
 Objects, dependency files, and archives are left out, because they cannot
 answer an `#include`. A build writes those into the directory a generated
