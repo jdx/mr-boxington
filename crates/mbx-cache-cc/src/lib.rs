@@ -141,6 +141,7 @@ const SUPPORTED_F_FLAGS: &[&str] = &[
     "exceptions",
     "fast-math",
     "finite-math-only",
+    "fp-contract",
     "function-sections",
     "lto",
     "math-errno",

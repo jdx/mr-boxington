@@ -3030,3 +3030,39 @@ fn include_directories_relative_to_the_sysroot_are_reported() {
         assert_eq!(found, None);
     }
 }
+
+#[test]
+fn fp_contract_flag_is_admitted_and_distinguishes_modes_in_key() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("src.c");
+    std::fs::write(
+        &source,
+        "double fma_test(double a, double b, double c) { return a * b + c; }\n",
+    )
+    .unwrap();
+    let digest = CacheDigest::blake3_file(&source).unwrap();
+    let modes = [
+        None,
+        Some("off"),
+        Some("on"),
+        Some("fast"),
+        Some("fast-honor-pragmas"),
+    ];
+    let mut keys = BTreeSet::new();
+    for mode in modes {
+        let mut arguments = argv(&["-c", "src.c", "-o", "out.o"]);
+        if let Some(mode) = mode {
+            arguments.push(format!("-ffp-contract={mode}").into());
+        }
+        let invocation = CcInvocation::parse(&arguments)
+            .unwrap_or_else(|err| panic!("mode {mode:?} should be admitted: {err}"));
+        let mut context = context(root.path(), &root.path().join("target"));
+        context.inputs.push(CcActionInput {
+            path: source.clone(),
+            digest: digest.clone(),
+        });
+        let key = invocation.action(context).unwrap().digest.hash;
+        assert!(keys.insert(key), "duplicate cache key for mode {mode:?}");
+    }
+    assert_eq!(keys.len(), modes.len());
+}
