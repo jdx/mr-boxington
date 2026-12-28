@@ -80,10 +80,10 @@ fn layout_within(bytes: &[u8], length: usize) -> Option<Layout> {
         }
         match u32_at(bytes, offset)? {
             LC_SYMTAB if size >= 24 => symtab = Some(offset),
-            LC_SEGMENT_64 if size >= 72 => {
-                if bytes[offset + 8..offset + 24].starts_with(b"__LINKEDIT\0") {
-                    linkedit = Some(offset);
-                }
+            LC_SEGMENT_64
+                if size >= 72 && bytes[offset + 8..offset + 24].starts_with(b"__LINKEDIT\0") =>
+            {
+                linkedit = Some(offset);
             }
             LC_CODE_SIGNATURE if size >= 16 => {
                 signature = Some((offset..next, u32_at(bytes, offset + 8)? as usize));

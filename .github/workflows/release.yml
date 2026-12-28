@@ -142,6 +142,13 @@ jobs:
           git show "$WORKFLOW_SHA:.github/macos/entitlements.plist" > "$automation_dir/entitlements.plist"
           chmod +x "$automation_dir"/*.bash
 
+      # The Namespace Linux image's own Rust can lag behind the workspace's
+      # `rust-version`, so build with the current stable release instead.
+      - name: Install stable Rust
+        if: runner.os == 'Linux'
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
       - name: Install Rust target
         shell: bash
         env:
@@ -458,7 +465,8 @@ jobs:
             bin/mbx completion "$shell" > mbx.$shell
             test -s mbx.$shell
             grep -Fq '__complete_word__' mbx.$shell
-            bin/mbx __complete_word__ --shell "$shell" --line 'mbx do' | grep -Fq -- 'doctor'
+            completions="$(bin/mbx __complete_word__ --shell "$shell" --line 'mbx do')"
+            grep -Fq -- 'doctor' <<<"$completions"
           done
           bash -n mbx.bash
           zsh -n mbx.zsh

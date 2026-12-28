@@ -160,9 +160,9 @@ node = "24"
 python = "3"
 # Native scheduler integration tests exercise cargo-nextest's test runner.
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.140"
-# Rust is deliberately absent: the toolchain floats to whatever the
-# runner image ships, so a new stable is caught by CI rather than by a
-# user. The benchmark workflows pin their own, because a measurement is
+# Rust is deliberately absent: the toolchain floats to the current stable
+# release, or whatever the runner image ships, so a new stable is caught by
+# CI rather than by a user. The benchmark workflows pin their own, because a measurement is
 # only comparable against the compiler that produced the baseline.
 usage = { version = "latest", minimum_release_age = "0s" }
 # `bats --jobs` shards test files across processes and needs GNU parallel or rush.

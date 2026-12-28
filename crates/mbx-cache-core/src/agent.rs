@@ -371,17 +371,9 @@ fn parse_action_diagnostic(
 }
 
 fn atomic_saturating_add(target: &AtomicU64, value: u64) {
-    // `fetch_update` is deprecated from Rust 1.99, and its replacement
-    // `try_update` is newer than the MSRV, so spell out the same loop.
-    let mut current = target.load(Ordering::Relaxed);
-    while let Err(actual) = target.compare_exchange_weak(
-        current,
-        current.saturating_add(value),
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    ) {
-        current = actual;
-    }
+    target.update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        current.saturating_add(value)
+    });
 }
 
 fn queue_prefetch_digest(

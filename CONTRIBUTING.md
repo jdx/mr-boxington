@@ -28,9 +28,11 @@ mise run build
 ```
 
 mise provides the repository's tools. Rust is not among them: the toolchain is
-whichever one rustup makes current, and any stable release from 1.91, the
-workspace's `rust-version`, builds it. CI builds on whatever Rust its runner
-image ships, so a new stable shows up there first.
+whichever one rustup makes current, and any stable release from 1.95, the
+workspace's `rust-version`, builds it. In CI, the Linux build, test, and lint
+jobs install the current stable release, so a new stable shows up there first.
+`compatibility` checks 1.95, `fuzz` and the fixtures in `nightly` use nightly,
+and the macOS and Windows jobs use their runner image's Rust.
 
 The submodules provide Bats and its assertion helpers. The WebAssembly target
 is required by the end-to-end tests. `mise run build` first builds a bootstrap

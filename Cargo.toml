@@ -15,7 +15,7 @@ members = [
 # What each crate's version promises differs, so each carries its own. See the
 # version tiers in release-plz.toml.
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/jdx/mr-boxington"
 # Every crate ships the workspace README, so a crates.io page describes the
