@@ -443,7 +443,11 @@ pub(crate) fn stabilize(real: &Path, root: &Path) -> Result<Option<PathBuf>> {
             Ok(_) => {
                 // Never repair in place: another compiler may hold a lease on
                 // this exact path. A damaged tree stays for collection.
-                Ok(validate_tree(&stable, real, &manifest).unwrap_or(false))
+                let valid = validate_tree(&stable, real, &manifest).unwrap_or(false);
+                if valid {
+                    withdraw_access(real, &stable, &files, &directories);
+                }
+                Ok(valid)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 materialize(real, root, &stable, &manifest, &files, &directories)?;
@@ -768,12 +772,12 @@ fn materialize(
         .unwrap_or_default();
     let staging = root.join(format!("{STAGING_PREFIX}{name}-{}", std::process::id()));
     let _ = remove_tree(&staging);
-    std::fs::create_dir(&staging)?;
+    create_private_directory(&staging)?;
     let copied = (|| -> Result<()> {
         for directory in directories {
             std::fs::create_dir_all(staging.join(directory))?;
         }
-        for (file, executable) in files {
+        for (file, _) in files {
             let source = real.join(file);
             let destination = staging.join(file);
             mbx_cache_core::clone_or_copy(&source, &destination)
@@ -790,13 +794,13 @@ fn materialize(
             // sources match, and a write through one compilation would leave
             // it disagreeing with its own name. A compilation that writes into
             // `OUT_DIR` fails loudly here rather than corrupting the others.
-            make_read_only(&destination, *executable)?;
+            make_read_only(&destination, &source)?;
         }
         // The directories too, or a file could be unlinked and replaced
         // through its writable parent. Deepest last, so the walk above them
         // could still create them.
         for directory in directories.iter().rev() {
-            make_directory_read_only(&staging.join(directory))?;
+            make_directory_read_only(&staging.join(directory), &real.join(directory))?;
         }
         Ok(())
     })();
@@ -836,7 +840,7 @@ fn materialize(
         // entry.
         // A tree that could not be protected is not left standing: the next
         // process would take it for a finished one.
-        Ok(()) => match make_directory_read_only(stable) {
+        Ok(()) => match make_directory_read_only(stable, real) {
             Ok(()) => Ok(()),
             Err(error) => {
                 let _ = remove_tree(stable);
@@ -865,30 +869,159 @@ fn is_executable(_: &std::fs::Metadata) -> bool {
     false
 }
 
+/// A directory only this user can enter, until its contents have the
+/// permissions they are to keep.
+fn create_private_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
+/// Take away access to a shared tree that this checkout's own output does not
+/// give, as where an earlier mbx made every copy readable by everyone.
+///
+/// Best effort: what another user of a shared cache made is theirs to protect.
+/// This applies even while another account compiles against the tree. That
+/// compilation can fail, and its next build uses Cargo's own `OUT_DIR`.
 #[cfg(unix)]
-fn make_read_only(path: &Path, executable: bool) -> std::io::Result<()> {
+fn withdraw_access(real: &Path, stable: &Path, files: &[(PathBuf, bool)], directories: &[PathBuf]) {
     use std::os::unix::fs::PermissionsExt as _;
-    let mode = if executable { 0o555 } else { 0o444 };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    let paths = std::iter::once(Path::new(""))
+        .chain(directories.iter().map(PathBuf::as_path))
+        .chain(files.iter().map(|(path, _)| path.as_path()));
+    for path in paths {
+        let shared = stable.join(path);
+        let result = (|| {
+            // One handle to look and to change, so whatever is at this path
+            // can only lose access.
+            let entry = open_entry(&shared)?;
+            let given = entry.metadata()?.permissions().mode() & 0o777;
+            let own = std::fs::File::open(real.join(path))?;
+            // Only the owner's bits are kept regardless: this user has to read
+            // the tree.
+            let kept = given & (access_for_others(&entry, &own)? | 0o700);
+            if kept != given {
+                entry.set_permissions(std::fs::Permissions::from_mode(kept))?;
+            }
+            Ok::<_, std::io::Error>(())
+        })();
+        if let Err(error) = result {
+            log::debug!("{} keeps its permissions: {error}", shared.display());
+        }
+    }
 }
 
 #[cfg(not(unix))]
-fn make_read_only(path: &Path, _executable: bool) -> std::io::Result<()> {
+fn withdraw_access(_: &Path, _: &Path, _: &[(PathBuf, bool)], _: &[PathBuf]) {}
+
+/// Open a file or directory of a shared tree to change its permissions. Another
+/// user of a shared cache may be able to replace it, so neither a symlink nor a
+/// pipe is followed or waited for.
+#[cfg(unix)]
+fn open_entry(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// The group and other permissions a copy can have without letting in anyone
+/// its source keeps out.
+///
+/// A copy takes the cache directory's group where that is setgid, and always
+/// on macOS. The source's group permissions are not meant for that group, whose
+/// members may be in either class of the source: they get what both allow. So
+/// do the users that an access control list on the copy names, since its group
+/// permissions are the most that any of them can have.
+///
+/// Those of a source with such a list do not say what its group can do, so its
+/// copy is for this user alone.
+#[cfg(unix)]
+fn access_for_others(copy: &std::fs::File, source: &std::fs::File) -> std::io::Result<u32> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    if has_access_list(source)? {
+        return Ok(0);
+    }
+    let metadata = source.metadata()?;
+    let mode = metadata.permissions().mode() & 0o077;
+    if copy.metadata()?.gid() == metadata.gid() && !has_access_list(copy)? {
+        return Ok(mode);
+    }
+    let both = (mode >> 3) & mode;
+    Ok(both << 3 | both)
+}
+
+/// Whether a file has a POSIX access control list beyond its mode. Files
+/// inherit one from a directory that has a default list.
+#[cfg(target_os = "linux")]
+fn has_access_list(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: the descriptor is open, the name is NUL-terminated, and a size
+    // of zero asks for the length without writing to the buffer.
+    let length = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            c"system.posix_acl_access".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if length >= 0 {
+        return Ok(length > 0);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        // No list, or a filesystem or kernel without them.
+        Some(libc::ENODATA | libc::EOPNOTSUPP | libc::ENOSYS) => Ok(false),
+        _ => Err(error),
+    }
+}
+
+/// The lists of other systems are separate from the mode, and not looked at.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn has_access_list(_: &std::fs::File) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// Make a copy read-only, for the users who can read what it is a copy of.
+#[cfg(unix)]
+fn make_read_only(path: &Path, source: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let source = std::fs::File::open(source)?;
+    // The executable bit is part of the tree's name, so the owner's stands for
+    // any that the source has.
+    let owner = if is_executable(&source.metadata()?) {
+        0o500
+    } else {
+        0o400
+    };
+    let copy = open_entry(path)?;
+    let mode = access_for_others(&copy, &source)? & 0o055 | owner;
+    copy.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn make_read_only(path: &Path, _source: &Path) -> std::io::Result<()> {
     let mut permissions = std::fs::metadata(path)?.permissions();
     permissions.set_readonly(true);
     std::fs::set_permissions(path, permissions)
 }
 
 #[cfg(unix)]
-fn make_directory_read_only(path: &Path) -> std::io::Result<()> {
+fn make_directory_read_only(path: &Path, source: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555))
+    let copy = open_entry(path)?;
+    let mode = access_for_others(&copy, &std::fs::File::open(source)?)? & 0o055 | 0o500;
+    copy.set_permissions(std::fs::Permissions::from_mode(mode))
 }
 
 /// Windows has no directory permission that stops entries being replaced,
 /// only the file attribute, which the files already carry.
 #[cfg(not(unix))]
-fn make_directory_read_only(_path: &Path) -> std::io::Result<()> {
+fn make_directory_read_only(_path: &Path, _source: &Path) -> std::io::Result<()> {
     Ok(())
 }
 

@@ -28,14 +28,9 @@ impl RetiredTree {
         if let Ok(metadata) = std::fs::symlink_metadata(live)
             && metadata.is_dir()
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            let permissions = metadata.permissions();
-            std::fs::set_permissions(
-                live,
-                std::fs::Permissions::from_mode(permissions.mode() | 0o700),
-            )?;
+            let (directory, permissions) = open_to_owner(live)?;
             if let Err(error) = std::fs::rename(live, live.with_file_name(&retired)) {
-                let _ = std::fs::set_permissions(live, permissions);
+                let _ = directory.set_permissions(permissions);
                 return if error.kind() == io::ErrorKind::NotFound {
                     Ok(None)
                 } else {
@@ -119,6 +114,28 @@ pub(crate) fn sweep_with(
     outcome
 }
 
+/// Let this user empty a directory, and nobody else see more of it: its files
+/// may be readable by everyone and private only because the directory is.
+/// Returns the directory and the permissions that it had.
+///
+/// Another user of a shared cache may be able to replace the directory. One
+/// handle to look and to change means that whatever is at this path can only
+/// gain its owner's access.
+#[cfg(unix)]
+fn open_to_owner(path: &Path) -> io::Result<(std::fs::File, std::fs::Permissions)> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let permissions = directory.metadata()?.permissions();
+    let mode = permissions.mode();
+    if mode & 0o700 != 0o700 {
+        directory.set_permissions(std::fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    Ok((directory, permissions))
+}
+
 /// Unlinking needs writable directories on Unix. Windows also requires
 /// clearing the read-only attribute on files before removing them.
 pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
@@ -137,10 +154,7 @@ pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
         let mut pending = vec![path.to_path_buf()];
         while let Some(directory) = pending.pop() {
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755))?;
-            }
+            open_to_owner(&directory)?;
             for entry in std::fs::read_dir(&directory)? {
                 let entry = entry?;
                 let kind = entry.file_type()?;
@@ -208,6 +222,32 @@ mod tests {
 #[cfg(test)]
 mod retirement_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn removal_opens_a_directory_to_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        for (before, after) in [(0o500, 0o700), (0o555, 0o755), (0o550, 0o750)] {
+            let path = directory.path().join(format!("{before:o}"));
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(before)).unwrap();
+            open_to_owner(&path).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, after, "{before:o} became {mode:o}");
+        }
+
+        // Nor does it open what a symlink put in the directory's place names.
+        let outside = directory.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(open_to_owner(&link).is_err());
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o500);
+    }
 
     #[test]
     fn a_recreated_live_tree_can_retire_before_its_previous_deletion() {

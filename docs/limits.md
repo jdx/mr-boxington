@@ -884,6 +884,15 @@ Copies created by older mbx versions are fully checked against the build script'
 output on first use. Matching trees receive an identity record without changing
 their contents or paths, preserving sharing after an upgrade.
 
+On Unix, a copy is read-only, and its permissions let in nobody whom those of
+the build script's output keep out. If a generated file is private to you, other accounts
+that share your cache directory cannot read the copy, so their builds use their
+own `OUT_DIR` for that crate. The same applies to a file that only your group
+can read when the cache directory belongs to a different group, or on Linux when
+new files there inherit an access control list (ACL). On Linux, a generated file
+that has an ACL itself is copied for you alone. mbx does not check macOS ACLs: a
+user whom your cache directory's inheritable ACL lets in can read the copies.
+
 The literal `OUT_DIR` value remains part of the key. Code that stores the path
 or derives a value from it sees the same value in both checkouts.
 
