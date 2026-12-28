@@ -3905,6 +3905,8 @@ fn only_a_path_that_stays_in_the_store_is_known_by_its_text() {
     std::os::unix::fs::symlink(&rust, &result).unwrap();
     assert!(!named_in_store(&result, &store));
     assert!(!named_in_store(&store.join("../result"), &store));
+    std::os::unix::fs::symlink(&result, store.join("alias")).unwrap();
+    assert!(!named_in_store(&store.join("alias"), &store));
 }
 
 #[test]

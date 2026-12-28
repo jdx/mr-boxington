@@ -5314,16 +5314,14 @@ pub(crate) fn loaded_files(
 
 /// Whether the text of `path` names one directory in the immutable `store`.
 ///
-/// Not if it goes through anything outside, by `..` or a link: a link there
-/// can be pointed at another store path without changing the text.
+/// Not if there is a `..` or a link on the way: one that leaves the store can
+/// be pointed elsewhere without changing the text.
 fn named_in_store(path: &Path, store: &Path) -> bool {
-    path.starts_with(store)
-        && !path
-            .components()
-            .any(|component| component == std::path::Component::ParentDir)
-        && std::fs::canonicalize(store)
-            .and_then(|store| Ok(std::fs::canonicalize(path)?.starts_with(store)))
+    path.strip_prefix(store).is_ok_and(|inside| {
+        std::fs::canonicalize(store)
+            .and_then(|store| Ok(std::fs::canonicalize(path)? == store.join(inside)))
             .unwrap_or(false)
+    })
 }
 
 /// Refuse a compilation during which those files or the compiler changed. The
