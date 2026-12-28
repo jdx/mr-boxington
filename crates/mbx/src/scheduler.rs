@@ -1531,7 +1531,8 @@ fn uses_short_memory(
 }
 
 /// Whether some limit would still leave less than `needed` bytes after every
-/// compilation it covers returned its memory, so that waiting cannot help.
+/// lease it covers returned its memory, so that waiting cannot help.
+/// Reservations count: one that ends returns its memory too.
 /// Each limit is judged on its own: a compilation outside a cgroup returns
 /// nothing to it.
 fn beyond_reach(
@@ -2679,6 +2680,14 @@ pub(crate) struct Pool {
     lease_nonce: fn() -> u64,
 }
 
+impl RunSize {
+    /// Whether a reservation of `held` is too small for this run.
+    pub(crate) fn outgrows(&self, held: &RunSize) -> bool {
+        let total = |size: &RunSize| size.memory.map(|memory| memory.total);
+        self.cpus > held.cpus || total(self) > total(held)
+    }
+}
+
 /// What one nextest run reserves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RunSize {
@@ -3178,7 +3187,7 @@ impl Pool {
         }
     }
 
-    fn new(
+    pub(crate) fn new(
         dir: PathBuf,
         capacity: u64,
         bytes_per_permit: u64,
@@ -3576,15 +3585,15 @@ impl Pool {
     }
 
     /// What to reserve for a nextest run that starts `threads` tests at once
-    /// from `binaries`, in the order nextest listed them.
+    /// from `binaries`, whose order does not matter.
     ///
     /// Memory allows every thread the largest peak recorded in any of the
     /// binaries. It is not rounded up to memory shares, which would charge a
     /// suite of small tests for most of the machine. A binary without history
     /// counts only when none has any: one with no tests in it is never
-    /// measured. Cores come from the first binary. Cap both axes at this
-    /// process's local budget, so a container cannot reserve host resources
-    /// that its tests cannot use.
+    /// measured. Cores likewise allow every thread the most recorded in any
+    /// binary. Cap both axes at this process's local budget, so a container
+    /// cannot reserve host resources that its tests cannot use.
     pub(crate) fn nextest_run_reservation(&self, binaries: &[String], threads: u64) -> RunSize {
         let recorded: Vec<_> = binaries
             .iter()
@@ -3596,10 +3605,10 @@ impl Pool {
             .collect();
         let threads = threads.max(1);
         let cores = recorded
-            .first()
-            .copied()
+            .iter()
             .flatten()
-            .and_then(|measurement| measurement.cores)
+            .filter_map(|measurement| measurement.cores)
+            .max()
             .unwrap_or(1)
             .max(1);
         let cpus = threads
@@ -4682,7 +4691,7 @@ impl Pool {
 
     /// Raise a nextest test's memory or CPU history without changing suite
     /// records in the shared ledger.
-    fn record_test_history(
+    pub(crate) fn record_test_history(
         &self,
         binary: &str,
         test: &str,

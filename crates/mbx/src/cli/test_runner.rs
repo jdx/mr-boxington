@@ -31,6 +31,13 @@ const RUN_DIR: &str = "MBX_NEXTEST_RUN";
 /// Prefix of the file each listing shim writes, naming the binary it is
 /// listing. Removed once the run's reservation allows for that binary.
 const RUN_REQUEST: &str = "request-";
+/// The one request file an mbx before [`RUN_EACH_BINARY`] writes and reads.
+/// Replacing mbx during a run leaves its shims and its holder on different
+/// versions.
+const RUN_FIRST_REQUEST: &str = "request";
+/// Present when the holder answers a request for each binary. Without it, the
+/// holder is an older mbx that makes one reservation for the first.
+const RUN_EACH_BINARY: &str = "each-binary";
 /// How long a run whose binaries so far have no history waits for nextest to
 /// list one that does, before it reserves on a guess.
 const RUN_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
@@ -221,6 +228,7 @@ impl RunReservation {
         let pool = crate::scheduler::reservation_pool(config, config.scheduler.priority)?;
         let dir = session.join("nextest-run");
         std::fs::create_dir_all(&dir).ok()?;
+        std::fs::write(dir.join(RUN_EACH_BINARY), "").ok()?;
         let cpus = std::thread::available_parallelism().map_or(1, |count| count.get() as u64);
         let threads = super::nextest_width::test_threads(
             arguments,
@@ -265,7 +273,9 @@ impl RunRequests {
     fn collect(&mut self, dir: &Path) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
-            if !entry.file_name().to_string_lossy().starts_with(RUN_REQUEST)
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !(name.starts_with(RUN_REQUEST) || name == RUN_FIRST_REQUEST)
                 || self.unanswered.contains(&path)
             {
                 continue;
@@ -315,43 +325,39 @@ fn hold_run_reservation(
         std::thread::sleep(RUN_POLL);
     }
     // Each pass holds one reservation. A binary listed later whose tests need
-    // more memory starts another: the smaller reservation is released first,
+    // more starts another: the smaller reservation is released first,
     // so the run never waits for capacity it holds. No test has started then,
     // because nextest is still listing that binary.
     loop {
-        let size = pool.nextest_run_reservation(&requests.binaries, threads);
+        let sized =
+            |requests: &RunRequests| pool.nextest_run_reservation(&requests.binaries, threads);
+        let size = sized(&requests);
         let total = size.memory.map(|memory| memory.total);
-        let outgrown = |requests: &RunRequests| {
-            pool.nextest_run_reservation(&requests.binaries, threads)
-                .memory
-                .map(|memory| memory.total)
-                > total
-        };
         let permit = reserve_run(pool, size.cpus, total);
         requests.collect(dir);
-        if permit.is_ok() && !stop.load(SeqCst) && outgrown(&requests) {
+        if permit.is_ok() && !stop.load(SeqCst) && sized(&requests).outgrows(&size) {
             continue;
         }
         let outcome = match &permit {
             Ok(_) if !stop.load(SeqCst) => RUN_GRANTED,
-            _ => {
-                let _ = std::fs::remove_file(dir.join(RUN_GRANTED));
-                RUN_DECLINED
-            }
+            _ => RUN_DECLINED,
         };
         if let Err(error) = &permit {
             log::debug!("nextest tests will ask for permits one at a time: {error:#}");
         }
-        let staged = dir.join(format!("{outcome}.tmp"));
-        let per_test = size.memory.map(|memory| memory.per_test);
-        let answer = format!(
-            "{} {} {}",
-            size.cpus,
-            total.unwrap_or(0),
-            per_test.unwrap_or(0)
-        );
-        let published = std::fs::write(&staged, answer).is_ok()
-            && std::fs::rename(&staged, dir.join(outcome)).is_ok();
+        let mut per_test = size.memory.map(|memory| memory.per_test);
+        let publish = |per_test: Option<u64>| {
+            let staged = dir.join(format!("{outcome}.tmp"));
+            let answer = format!(
+                "{} {} {}",
+                size.cpus,
+                total.unwrap_or(0),
+                per_test.unwrap_or(0)
+            );
+            std::fs::write(&staged, answer).is_ok()
+                && std::fs::rename(&staged, dir.join(outcome)).is_ok()
+        };
+        let published = publish(per_test);
         // Nobody can be told about a reservation they will not use, so give it
         // back rather than hold it until the command ends. A shim still waiting
         // sees the lock go and runs its tests unreserved.
@@ -385,8 +391,18 @@ fn hold_run_reservation(
             std::thread::sleep(RUN_POLL);
             requests.collect(dir);
             if !requests.unanswered.is_empty() {
-                if outgrown(&requests) {
+                let wanted = sized(&requests);
+                // Tests trust the grant for as long as it can be read, so it
+                // goes before the reservation does. One that cannot be
+                // removed keeps its reservation, small as it is.
+                if wanted.outgrows(&size) && std::fs::remove_file(dir.join(RUN_GRANTED)).is_ok() {
                     break;
+                }
+                // The reservation is large enough, but a guess made before
+                // any binary had history can now be a measurement.
+                let measured = wanted.memory.map(|memory| memory.per_test);
+                if measured != per_test && publish(measured) {
+                    per_test = measured;
                 }
                 requests.answer();
             }
@@ -471,7 +487,12 @@ impl RunFollower<'_> {
 /// there is nobody to ask.
 fn await_run_reservation(dir: &Path, binary: &str) {
     let staged = dir.join(format!("staged-{}", std::process::id()));
-    let request = dir.join(format!("{RUN_REQUEST}{}", std::process::id()));
+    let each = dir.join(RUN_EACH_BINARY).exists();
+    let request = if each {
+        dir.join(format!("{RUN_REQUEST}{}", std::process::id()))
+    } else {
+        dir.join(RUN_FIRST_REQUEST)
+    };
     if std::fs::write(&staged, binary).is_err() || std::fs::rename(&staged, &request).is_err() {
         return;
     }
@@ -480,7 +501,14 @@ fn await_run_reservation(dir: &Path, binary: &str) {
     let Ok(mut alive) = fslock::LockFile::open(&dir.join(RUN_ALIVE)) else {
         return;
     };
-    while request.exists() && !dir.join(RUN_DECLINED).exists() {
+    let answered = || {
+        if each {
+            !request.exists()
+        } else {
+            dir.join(RUN_GRANTED).exists()
+        }
+    };
+    while dir.is_dir() && !answered() && !dir.join(RUN_DECLINED).exists() {
         if alive.try_lock().unwrap_or(true) {
             return;
         }
@@ -495,7 +523,8 @@ fn reserved_capacity(dir: &Path) -> Option<(u64, Option<u64>, Option<u64>)> {
     let mut fields = answer.split_whitespace();
     let cores = fields.next()?.parse().ok()?;
     let memory: u64 = fields.next()?.parse().ok()?;
-    let per_test: u64 = fields.next()?.parse().ok()?;
+    // An mbx that made one reservation for the first binary does not say.
+    let per_test: u64 = fields.next().map_or(Some(0), |field| field.parse().ok())?;
     let scheduled = |bytes: u64| (bytes > 0).then_some(bytes);
     Some((cores, scheduled(memory), scheduled(per_test)))
 }
@@ -1047,6 +1076,87 @@ mod tests {
             ]),
             "app [test] (8 cores), 2 reservations (4 cores), serde (3 at once, 3 cores), a reservation (1 core), 2 more"
         );
+    }
+
+    /// A run directory with a live holder that is not this thread.
+    fn held_run_directory() -> (tempfile::TempDir, fslock::LockFile) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut alive = fslock::LockFile::open(&dir.path().join(RUN_ALIVE)).unwrap();
+        alive.lock().unwrap();
+        (dir, alive)
+    }
+
+    #[test]
+    fn a_listing_shim_understands_a_holder_from_before_an_upgrade() {
+        let (dir, _alive) = held_run_directory();
+        std::thread::scope(|scope| {
+            let shim = scope.spawn(|| await_run_reservation(dir.path(), "app"));
+            let request = dir.path().join(RUN_FIRST_REQUEST);
+            let started = std::time::Instant::now();
+            while !request.exists() && started.elapsed().as_secs() < 10 {
+                std::thread::sleep(RUN_POLL);
+            }
+            assert_eq!(std::fs::read_to_string(&request).unwrap(), "app");
+            // It answers with the grant alone and leaves the request there.
+            std::fs::write(dir.path().join(RUN_GRANTED), "4 1024").unwrap();
+            shim.join().unwrap();
+        });
+        assert_eq!(reserved_capacity(dir.path()), Some((4, Some(1024), None)));
+    }
+
+    #[test]
+    fn a_holder_reads_requests_from_before_and_after_an_upgrade() {
+        let (dir, _alive) = held_run_directory();
+        for (name, binary) in [
+            ("request", "old"),
+            ("request-7", "new"),
+            // An older shim stages its request under this name.
+            ("request.8", "partial"),
+        ] {
+            std::fs::write(dir.path().join(name), binary).unwrap();
+        }
+        let mut requests = RunRequests::default();
+        requests.collect(dir.path());
+        requests.binaries.sort();
+        assert_eq!(requests.binaries, ["new", "old"]);
+        requests.answer();
+        assert!(requests.unanswered.is_empty());
+        assert!(!dir.path().join("request-7").exists());
+    }
+
+    #[test]
+    fn a_larger_binary_grows_the_reservation_before_its_listing_goes_on() {
+        let (dir, _alive) = held_run_directory();
+        let run = dir.path();
+        std::fs::write(run.join(RUN_EACH_BINARY), "").unwrap();
+        let pools = tempfile::tempdir().unwrap();
+        let pool = crate::scheduler::Pool::new(
+            pools.path().to_path_buf(),
+            2,
+            0,
+            crate::config::SchedulerPriority::Normal,
+        );
+        for (binary, cores) in [("narrow", 1), ("wide", 2)] {
+            pool.record_test_history(binary, "case", None, Some(cores))
+                .unwrap();
+        }
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| hold_run_reservation(&pool, run, 1, &stop));
+            await_run_reservation(run, "narrow");
+            let narrow = reserved_capacity(run);
+            await_run_reservation(run, "wide");
+            let wide = reserved_capacity(run);
+            let held: u64 = pool.holders().unwrap().iter().map(|held| held.cpu).sum();
+            // Before any assertion, which would otherwise leave the scope
+            // waiting for the holder.
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(narrow, Some((1, None, None)));
+            // A one-core machine has no more to give.
+            let most = std::thread::available_parallelism().map_or(1, |count| count.get());
+            assert_eq!(wide, Some((most.min(2) as u64, None, None)));
+            assert_eq!(held, most.min(2) as u64, "the smaller lease is gone");
+        });
     }
 
     #[test]

@@ -6761,6 +6761,22 @@ fn nextest_reserves_the_measured_peak_for_each_thread() {
 }
 
 #[test]
+fn nextest_reserves_the_same_cores_in_whichever_order_binaries_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool_at(dir.path(), 16, 0);
+    pool.record_test_history("wide", "case", None, Some(4))
+        .unwrap();
+    let size = |binaries: &[&str]| {
+        let binaries: Vec<_> = binaries.iter().map(|name| name.to_string()).collect();
+        pool.nextest_run_reservation(&binaries, 2)
+    };
+    assert_eq!(size(&["wide", "cold"]).cpus, 8);
+    assert_eq!(size(&["cold", "wide"]).cpus, 8);
+    assert!(size(&["cold", "wide"]).outgrows(&size(&["cold"])));
+    assert!(!size(&["cold"]).outgrows(&size(&["wide"])));
+}
+
+#[test]
 fn an_unmeasured_test_fits_beside_the_others_in_a_measured_run() {
     const MIB: u64 = 1024 * 1024;
     let dir = tempfile::tempdir().unwrap();
