@@ -1,4 +1,6 @@
-use crate::config::{check_global_file, config_file_path, resolve_settings, settings_registry};
+use crate::config::{
+    check_global_file, config_error_header, config_file_path, resolve_settings, settings_registry,
+};
 use eyre::{Context, Result, bail, eyre};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -349,9 +351,13 @@ fn read(path: &Path) -> Result<DocumentMut> {
             return Err(error).wrap_err_with(|| format!("failed to read {}", path.display()));
         }
     };
-    contents
-        .parse()
-        .wrap_err_with(|| format!("failed to parse {}", path.display()))
+    contents.parse().map_err(|error: toml_edit::TomlError| {
+        eyre!(
+            "failed to parse {}: {}",
+            path.display(),
+            config_error_header(&error.to_string())
+        )
+    })
 }
 
 /// The table holding `key`, the key's last segment, and whether that table is

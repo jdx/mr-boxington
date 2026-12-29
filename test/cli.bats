@@ -238,6 +238,22 @@ global_config_file() {
   assert_output ""
 }
 
+@test "global TOML errors locate the mistake without printing the token" {
+  local config
+  config="$(global_config_file)"
+  mkdir -p "$(dirname "$config")"
+  printf '[remote]\ntoken = dummySecret123\n' >"$config"
+
+  for command in "build" "doctor" "doctor --json" "settings ls" "settings set savings off"; do
+    read -r -a args <<<"$command"
+    run "$MBX_BIN" "${args[@]}"
+    assert_failure
+    assert_output --partial "config.toml"
+    assert_output --partial "line 2, column 9"
+    refute_output --partial "dummySecret123"
+  done
+}
+
 @test "settings set leaves the file alone when the value does not load" {
   config="$(global_config_file)"
 
