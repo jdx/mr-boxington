@@ -66,6 +66,7 @@ fn an_environment_that_needs_this_machine_keeps_the_command() {
     assert!(!stays("test", &[("INSTA_UPDATE", "no")]));
     assert!(stays("check", &[("RUSTC", "/opt/rustc")]));
     assert!(stays("check", &[("CARGO_BUILD_RUSTC", "/opt/rustc")]));
+    assert!(stays("check", &[("RUSTC_WRAPPER", "sccache")]));
     assert!(!stays("check", &[("RUSTC", "")]));
     let runner = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER";
     assert!(stays("test", &[(runner, "/opt/launch")]));

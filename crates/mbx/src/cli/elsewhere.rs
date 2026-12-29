@@ -244,7 +244,15 @@ fn needs_this_machine(
         }
         // Cargo has two names for each.
         let program = name.strip_prefix("CARGO_BUILD_").unwrap_or(name);
-        if ["RUSTC", "RUSTDOC", "RUSTC_WORKSPACE_WRAPPER"].contains(&program) && !value.is_empty() {
+        if [
+            "RUSTC",
+            "RUSTDOC",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+        ]
+        .contains(&program)
+            && !value.is_empty()
+        {
             return Some(format!("{name} names a program of this machine"));
         }
         if name.starts_with("CARGO_TARGET_")
@@ -690,6 +698,7 @@ impl ElsewhereSettings {
     }
 }
 
-#[cfg(test)]
+// Nothing leaves a Windows machine.
+#[cfg(all(test, unix))]
 #[path = "elsewhere_tests.rs"]
 mod tests;

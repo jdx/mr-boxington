@@ -40,7 +40,7 @@ A command is handed over when all of this is true:
   here. So does a command with an option such as `--fix`, `--no-run`,
   `--message-format`, or `--target-dir`, one with a target directory or a
   compiler chosen in the environment or in Cargo's configuration, one with a
-  linker or a test runner chosen in the environment, one with an
+  linker, a compiler wrapper, or a test runner chosen in the environment, one with an
   absolute path in its arguments, and one that is told to update snapshots (`INSTA_UPDATE`,
   `UPDATE_EXPECT`, `TRYBUILD`, and similar variables).
 - The project's `origin` remote matches `elsewhere.projects`. The other machine
