@@ -165,7 +165,7 @@ pub(super) fn offer(
         }
     };
     let limit = limit_cpus(settings.local_cpus);
-    say(&format!("{why}; running it here on {limit} CPUs"));
+    say(&format!("{why}; running it here {limit}"));
     Ok(Outcome::Here(Some(history)))
 }
 
@@ -462,9 +462,9 @@ fn load() -> Option<f64> {
     None
 }
 
-/// Keep this process, and what it starts, to some of the CPUs. Returns how
-/// many.
-fn limit_cpus(wanted: u64) -> u64 {
+/// Keep this process, and what it starts, to some of the CPUs. Returns what
+/// that came to, in words.
+fn limit_cpus(wanted: u64) -> String {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: an all-zero set is a valid, empty one, the sizes are those of
@@ -485,12 +485,13 @@ fn limit_cpus(wanted: u64) -> u64 {
                     libc::CPU_SET(all[(start + index) % all.len()], &mut chosen);
                 }
                 if libc::sched_setaffinity(0, size, &chosen) == 0 {
-                    return count as u64;
+                    return format!("on {count} CPUs");
                 }
             }
         }
     }
-    // Where there is no such limit, tell those that ask.
+    // Where there is no such limit, tell those that ask. The caller's own
+    // settings and options come first.
     let available = std::thread::available_parallelism().map_or(1, |cpus| cpus.get() as u64);
     let count = wanted.clamp(1, available);
     for name in [
@@ -503,7 +504,7 @@ fn limit_cpus(wanted: u64) -> u64 {
             unsafe { std::env::set_var(name, count.to_string()) };
         }
     }
-    count
+    format!("with {count} jobs by default")
 }
 
 enum Ended {
@@ -651,6 +652,16 @@ pub(super) fn receive(args: &ReceivedArgs) -> Result<ExitCode> {
         unsafe { std::env::set_var(name, value) };
     }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    // The other machine only looked at its own settings, and would not know
+    // which compiler this is.
+    let chosen = ["RUSTC", "CARGO_BUILD_RUSTC"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+        || super::cargo::build_rustc_configured(&std::env::current_dir()?, &args.arguments);
+    if chosen {
+        say("this machine's environment or Cargo configuration chooses its own compiler");
+        return Ok(ExitCode::from(NOT_STARTED as u8));
+    }
     let ours = compiler(&cargo, &args.arguments);
     if ours.as_deref() != Some(args.rustc.as_str()) {
         let ours = ours.unwrap_or_else(|| "no rustc that works".into());

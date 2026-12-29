@@ -113,10 +113,12 @@ fn cargo_with_settings_bypass_log_and_roots(
         return cargo_on_this_machine(config, settings, arguments, bypass_log, roots);
     }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    // A caller with a log wants to know what happened to each compilation,
-    // which only a build on this machine can say.
-    let expanded = bypass_log
-        .is_none()
+    // Somebody who names a file for a report wants to know about the
+    // compilations, which only a build on this machine can say.
+    let report = bypass_log.is_some()
+        || config.stats_report.is_some()
+        || std::env::var_os(crate::session::BYPASS_LOG_ENV).is_some_and(|path| !path.is_empty());
+    let expanded = (!report)
         .then(|| super::cargo_invocation::expanded_arguments(&cargo, arguments))
         .flatten()
         .filter(|expanded| super::elsewhere::kind(expanded).is_some());

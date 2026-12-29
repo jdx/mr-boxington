@@ -171,8 +171,13 @@ fn a_command_that_never_started_runs_here_on_fewer_cpus() {
     assert_eq!(code, Some(0), "{text}");
     assert_eq!(world.runs(), ["app"], "{text}");
     assert!(text.contains("no route to oak"), "{text}");
+    let limit = if cfg!(target_os = "linux") {
+        "on 1 CPUs"
+    } else {
+        "with 1 jobs by default"
+    };
     assert!(
-        text.contains("did not start it; running it here on 1 CPUs"),
+        text.contains(&format!("did not start it; running it here {limit}")),
         "{text}"
     );
     #[cfg(target_os = "linux")]
@@ -214,6 +219,17 @@ fn another_compiler_there_keeps_the_command_here() {
         text.contains("this machine has rustc 1.2.3 (old) oak"),
         "{text}"
     );
+
+    // One that is chosen there is not the one on the `PATH`.
+    std::fs::remove_file(world.path("away-bin/rustc")).unwrap();
+    world.script(
+        "runner",
+        &RUNNER.replace("env -i", "env -i CARGO_BUILD_RUSTC=/opt/rustc"),
+    );
+    let (code, text) = run(&mut world.mbx(&TEST_COMMAND));
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("chooses its own compiler"), "{text}");
+    assert_eq!(world.runs(), ["app", "app"], "{text}");
 }
 
 #[test]
@@ -285,6 +301,9 @@ fn nothing_leaves_without_a_reason() {
         ("MBX_ELSEWHERE_PROJECTS", "example.com/other/*"),
         ("MBX_ELSEWHERE_MIN_LOAD", "1000000"),
         ("MBX_ELSEWHERE_MAX_JOBS", "0"),
+        // The file would not come back.
+        ("MBX_BYPASS_LOG", "bypass.log"),
+        ("MBX_STATS_REPORT", "stats.json"),
         // The commands before this one took less.
         ("MBX_ELSEWHERE_MIN_DURATION", "1h"),
     ] {

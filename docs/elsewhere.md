@@ -44,6 +44,7 @@ A command is handed over when all of this is true:
   - a target directory or a compiler chosen in the environment or in Cargo's
     configuration;
   - a linker, a compiler wrapper, or a test runner chosen in the environment;
+  - a file for mbx's own report, such as `MBX_BYPASS_LOG` or `stats_report`;
   - a variable that makes tests update snapshots, such as `INSTA_UPDATE`,
     `UPDATE_EXPECT`, or `TRYBUILD`.
 - The project's `origin` remote matches `elsewhere.projects`. The other machine
@@ -72,7 +73,9 @@ mbx[elsewhere]: `run-on-oak` did not start it; running it here on 8 CPUs
 ```
 
 On Linux the command and everything it starts are held to that many CPUs.
-Elsewhere mbx sets the job and test thread counts instead.
+macOS has no such limit, so there mbx only sets the default number of jobs and
+test threads. Your own settings and options, such as `CARGO_BUILD_JOBS` or `-j`,
+come before those.
 
 If the runner fails later, for example because the connection breaks, the
 command may have run already. mbx does not run it a second time. It reports that
@@ -83,7 +86,8 @@ there is no result, and ends with the runner's exit code.
 - **mbx on the runner's `PATH`,** in a version that has this feature. mbx puts
   the runner in front of [`mbx run-received`](/cli/run-received).
 - **The same Rust compiler:** the same version, commit, and host. mbx compares
-  them before Cargo starts, and runs the command here if they differ.
+  them before Cargo starts, and runs the command here if they differ or if the
+  other machine's Cargo configuration names a compiler of its own.
 - **The system libraries and tools that the project needs.** mbx does not
   compare these. If one is missing, the build fails there with its own message.
 
@@ -109,7 +113,9 @@ arguments. A runner has to:
 1. copy the checkout as it is now, uncommitted changes included. A file that
    changed must look newer to Cargo than anything built there before, or the
    check passes without compiling it;
-2. run the command in the same directory of that copy;
+2. run the command in the same directory of that copy, and leave the copy alone
+   until the command ends. Two commands from one checkout can be away at the same
+   time, so the second one waits or gets another copy;
 3. pass on its output and exit code;
 4. end with **exit code 75** if the command was not started, and only then. An
    unreachable machine is one reason, and too long a queue can be another;
