@@ -5810,6 +5810,109 @@ async fn a_task_manifest_omits_predictions_that_were_not_published() {
     assert_eq!(local.predictions.len(), 2);
 }
 
+/// A compile that finds its key already published keeps the remote's result and
+/// uploads nothing, so only the lookup says the remote holds it. A result whose
+/// blobs the remote has lost is not one a reader could restore.
+#[tokio::test]
+async fn a_task_manifest_names_actions_the_remote_served_intact() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = mockito::Server::new_async().await;
+    let task = "5".repeat(64);
+    let lost_blob = CacheDigest::blake3(b"metadata the remote lost");
+    let served = RemoteActionResult {
+        action: CacheDigest::blake3(b"served action"),
+        metadata: None,
+        output_root: None,
+        version: 1,
+    };
+    let broken = RemoteActionResult {
+        action: CacheDigest::blake3(b"broken action"),
+        metadata: Some(lost_blob.clone()),
+        output_root: None,
+        version: 1,
+    };
+    let unknown = CacheDigest::blake3(b"action the remote never had");
+    for result in [&served, &broken] {
+        server
+            .mock("GET", action_path(&result.action).as_str())
+            .with_status(200)
+            .with_body(canonical_json(result).unwrap())
+            .create_async()
+            .await;
+    }
+    for path in [action_path(&unknown), blob_path(&lost_blob)] {
+        server
+            .mock("GET", path.as_str())
+            .with_status(404)
+            .create_async()
+            .await;
+    }
+    let predictions: Vec<ActionPrediction> = [&served.action, &broken.action, &unknown]
+        .into_iter()
+        .enumerate()
+        .map(|(index, action)| ActionPrediction {
+            invocation: CacheDigest::blake3(format!("invocation {index}").as_bytes()),
+            action: action.clone(),
+            adapter: "rustc".into(),
+            payload: "{}".into(),
+        })
+        .collect();
+    let (_, selector) = CacheAgent::task_manifest_selector(&task).unwrap();
+    server
+        .mock("GET", action_manifest_path(&selector).as_str())
+        .with_status(404)
+        .create_async()
+        .await;
+    let manifest = server
+        .mock("PUT", action_manifest_path(&selector).as_str())
+        .match_body(
+            canonical_json(&TaskActionManifest {
+                version: TASK_ACTION_MANIFEST_VERSION,
+                task: task.clone(),
+                predictions: vec![predictions[0].clone()],
+            })
+            .unwrap(),
+        )
+        .with_status(201)
+        .expect(1)
+        .create_async()
+        .await;
+    let agent = remote_agent(
+        &server,
+        directory.path().join("cache"),
+        RemoteCacheMode::ReadWrite,
+    );
+
+    let run = agent.begin_task(&task).await.unwrap();
+    for prediction in &predictions {
+        agent
+            .respond(AgentRequest::FindActionResult {
+                action: prediction.action.clone(),
+            })
+            .await;
+    }
+    agent
+        .respond(AgentRequest::FindBlobs {
+            digests: vec![lost_blob],
+        })
+        .await;
+    assert_eq!(agent.stats().remote_absent_blobs, 1);
+    for prediction in &predictions {
+        assert!(matches!(
+            agent
+                .respond(AgentRequest::RecordActionPrediction {
+                    task: run.clone(),
+                    prediction: prediction.clone(),
+                })
+                .await,
+            AgentResponse::ActionPredictionRecorded
+        ));
+    }
+    agent.commit_task(&run).await.unwrap();
+
+    manifest.assert_async().await;
+}
+
 #[tokio::test]
 async fn a_blob_that_fails_to_upload_withholds_its_action_result() {
     let directory = tempfile::tempdir().unwrap();

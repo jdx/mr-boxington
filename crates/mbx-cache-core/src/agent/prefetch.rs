@@ -397,10 +397,7 @@ impl CacheAgent {
                 if self.actions.find(&result.action)?.is_some() {
                     continue;
                 }
-                self.pending_remote_actions
-                    .lock()
-                    .unwrap()
-                    .insert(result.action.clone(), result.clone());
+                self.remember_remote_action(&result);
                 resolved.push(PrefetchedAction { adapter, result });
             }
         }
@@ -473,10 +470,7 @@ impl CacheAgent {
                 let Some(result) = result else {
                     return Ok(None);
                 };
-                self.pending_remote_actions
-                    .lock()
-                    .unwrap()
-                    .insert(action.clone(), result.clone());
+                self.remember_remote_action(&result);
                 result
             }
         };

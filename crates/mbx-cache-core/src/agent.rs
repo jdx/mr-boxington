@@ -453,6 +453,10 @@ pub struct CacheAgent {
     /// Blobs the remote cache was asked for and no longer holds.
     absent_remote_blobs: Arc<Mutex<BTreeSet<CacheDigest>>>,
     pending_remote_actions: Arc<Mutex<BTreeMap<CacheDigest, RemoteActionResult>>>,
+    /// Every result the remote cache served this session. Unlike
+    /// `pending_remote_actions` an entry outlives its first use: it is the
+    /// proof that a task manifest may name an action nothing here uploaded.
+    served_remote_actions: Arc<Mutex<BTreeMap<CacheDigest, RemoteActionResult>>>,
     /// Results this session wrote to the local store and has not had a hit
     /// on yet. A record written just now looks recently used, but the objects
     /// it shares with older results may not have been, so the first hit on
@@ -866,14 +870,15 @@ fn remote_publication_precedence(
     (required, fallbacks)
 }
 
-/// Combine baseline provenance with this queue's observed upload outcomes.
-/// A held action is proven only when it is absent from the failed set.
+/// Combine baseline provenance with what this session saw of the remote: the
+/// actions its queue uploaded and the ones the remote served. An action whose
+/// upload failed is unpublished either way.
 fn unpublished_task_actions(
     mut unproven: BTreeSet<CacheDigest>,
-    held: &BTreeSet<CacheDigest>,
+    proven: &BTreeSet<CacheDigest>,
     failed: BTreeSet<CacheDigest>,
 ) -> BTreeSet<CacheDigest> {
-    unproven.retain(|action| !held.contains(action));
+    unproven.retain(|action| !proven.contains(action));
     unproven.extend(failed);
     unproven
 }
@@ -1128,6 +1133,7 @@ impl CacheAgent {
             budget_refused_blobs: Arc::new(Mutex::new(BTreeSet::new())),
             absent_remote_blobs: Arc::default(),
             pending_remote_actions: Arc::new(Mutex::new(BTreeMap::new())),
+            served_remote_actions: Arc::default(),
             stored_results: Arc::new(Mutex::new(BTreeSet::new())),
             first_uses: Arc::default(),
             remote_transfers,
@@ -1326,6 +1332,45 @@ impl CacheAgent {
         true
     }
 
+    /// Keep a result the remote cache served, for the lookups and the task
+    /// manifest that come after it.
+    fn remember_remote_action(&self, result: &RemoteActionResult) {
+        self.pending_remote_actions
+            .lock()
+            .unwrap()
+            .insert(result.action.clone(), result.clone());
+        self.served_remote_actions
+            .lock()
+            .unwrap()
+            .insert(result.action.clone(), result.clone());
+    }
+
+    /// Which of `actions` the remote cache served a result for this session,
+    /// leaving out a result that names a blob the remote no longer holds.
+    fn remotely_served_actions(&self, actions: &[CacheDigest]) -> BTreeSet<CacheDigest> {
+        let absent = self.absent_remote_blobs.lock().unwrap().clone();
+        let served: Vec<RemoteActionResult> = {
+            let served = self.served_remote_actions.lock().unwrap();
+            actions
+                .iter()
+                .filter_map(|action| served.get(action).cloned())
+                .collect()
+        };
+        served
+            .into_iter()
+            .filter(|result| absent.is_empty() || !self.names_any(result, &absent))
+            .map(|result| result.action)
+            .collect()
+    }
+
+    /// Whether `result` names any of `blobs`.
+    fn names_any(&self, result: &RemoteActionResult, blobs: &BTreeSet<CacheDigest>) -> bool {
+        self.actions
+            .named_objects(result)
+            .iter()
+            .any(|digest| blobs.contains(digest))
+    }
+
     /// The earlier records for `result`'s action that name a blob the remote
     /// no longer holds, any of which publishing `result` has to overwrite.
     ///
@@ -1351,12 +1396,7 @@ impl CacheAgent {
             .into_iter()
             .flatten()
             .filter(|earlier| earlier != result)
-            .filter(|earlier| {
-                self.actions
-                    .named_objects(earlier)
-                    .iter()
-                    .any(|digest| absent.contains(digest))
-            })
+            .filter(|earlier| self.names_any(earlier, &absent))
             .collect()
     }
 
@@ -1973,17 +2013,22 @@ impl CacheAgent {
             // reach the remote cache before the results a reader would then go
             // looking for -- nor name a result that never got there at all.
             let mut manifest = manifest;
-            let (held, failed) = if let Some(uploads) = &self.uploads {
+            let (proven, failed) = if let Some(uploads) = &self.uploads {
                 let actions: Vec<CacheDigest> = manifest
                     .predictions
                     .iter()
                     .map(|prediction| prediction.action.clone())
                     .collect();
-                uploads.wait_for_action_outcomes(&actions).await
+                let (mut proven, failed) = uploads.wait_for_action_outcomes(&actions).await;
+                // A compile that finds a result already published for its key
+                // keeps that one and uploads nothing, so no upload vouches for
+                // it. The remote having served it does.
+                proven.extend(self.remotely_served_actions(&actions));
+                (proven, failed)
             } else {
                 (BTreeSet::new(), BTreeSet::new())
             };
-            let proven_uploads = held.difference(&failed).cloned().collect();
+            let proven_uploads = proven.difference(&failed).cloned().collect();
             let (withhold_candidates, replaced, unpublished) =
                 if let Some(remote_predictions) = &state.remote_predictions {
                     let unproven_predictions =
@@ -1991,15 +2036,16 @@ impl CacheAgent {
                     let unproven = unproven_predictions.values().cloned().collect();
                     let candidates = unproven_predictions.keys().cloned().collect();
                     let replaced = replaced_task_predictions(remote_predictions, &candidates);
-                    // A successful upload by this queue proves an otherwise
-                    // local-only value is now safe to advertise.
-                    let unpublished = unpublished_task_actions(unproven, &held, failed.clone());
+                    // A successful upload by this queue, or a result the
+                    // remote served, proves an otherwise local-only value is
+                    // now safe to advertise.
+                    let unpublished = unpublished_task_actions(unproven, &proven, failed.clone());
                     (candidates, replaced, unpublished)
                 } else {
                     // Unknown provenance must not turn an inherited baseline
                     // into thousands of false negatives. Still withhold values
-                    // this run actually changed unless its own upload proves
-                    // them publishable.
+                    // this run actually changed unless its own upload or a
+                    // result the remote served proves them publishable.
                     let candidates: BTreeSet<_> = state
                         .changed_predictions
                         .keys()
@@ -2017,7 +2063,7 @@ impl CacheAgent {
                         .filter(|prediction| candidates.contains(&prediction.invocation))
                         .map(|prediction| prediction.action.clone())
                         .collect();
-                    let unpublished = unpublished_task_actions(unproven, &held, failed.clone());
+                    let unpublished = unpublished_task_actions(unproven, &proven, failed.clone());
                     (candidates, Vec::new(), unpublished)
                 };
             let prediction_count = manifest.predictions.len();
@@ -3162,10 +3208,7 @@ impl CacheAgent {
         let _permit = self.remote_transfers.acquire().await?;
         match self.get_remote_action_result(remote, action).await {
             Ok(Some(result)) => {
-                self.pending_remote_actions
-                    .lock()
-                    .unwrap()
-                    .insert(action.clone(), result.clone());
+                self.remember_remote_action(&result);
                 Ok(AgentResponse::ActionResult {
                     result: Some(result),
                 })
