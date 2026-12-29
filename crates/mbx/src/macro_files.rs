@@ -19,7 +19,7 @@
 use crate::package_files::Listing;
 use crate::session;
 use jdx_err::{Result, bail};
-use mbx_cache_core::{CacheDigest, canonical_json};
+use mbx_cache_core::{CacheDigest, FileIdentity, canonical_json};
 use mbx_cache_rustc::{ActionInput, BypassReason, RustcInvocation};
 use proc_macro2::{TokenStream, TokenTree};
 use serde::Serialize;
@@ -292,7 +292,8 @@ fn exports_any(directory: &Path, names: &BTreeSet<String>) -> bool {
 /// since that one is not searched.
 fn source_exports(source: &str, names: &BTreeSet<String>) -> bool {
     let candidate = names.iter().any(|name| source.contains(name.as_str()))
-        || OUTSIDE.iter().any(|text| source.contains(text));
+        || source.contains("include")
+        || source.contains("path");
     // A source that cannot be read as tokens counts as an export.
     candidate
         && source
@@ -300,8 +301,22 @@ fn source_exports(source: &str, names: &BTreeSet<String>) -> bool {
             .map_or(true, |tokens| tokens_export(tokens, names, false))
 }
 
-/// What the path of a source outside the crate's directory is written with.
-const OUTSIDE: &[&str] = &["..", "CARGO_MANIFEST_DIR"];
+/// Whether the path given to `include!` or `#[path]` can lead out of the
+/// directories that are searched, or to a file that is not read there. `OUT_DIR`
+/// is one of those directories. An absolute path, another variable and a macro's
+/// own parameter can name any file.
+fn leads_outside(path: &str) -> bool {
+    if path.contains("..") || !path.contains(".rs\"") {
+        return true;
+    }
+    if path.contains("\"OUT_DIR\"") {
+        return false;
+    }
+    let literal = path.split('"').nth(1).unwrap_or_default().as_bytes();
+    path.contains("env")
+        || path.contains('$')
+        || matches!(literal, [b'/' | b'\\', ..] | [_, b':', ..])
+}
 
 /// `argument` says that the tokens were given to a macro, which can export a
 /// crate or an item it is handed: any mention there counts except a call.
@@ -310,10 +325,9 @@ fn tokens_export(tokens: TokenStream, names: &BTreeSet<String>, argument: bool) 
     let ident = |at: usize, text: &str| matches!(tokens.get(at), Some(TokenTree::Ident(found)) if found == text);
     let punct = |at: usize, text: char| matches!(tokens.get(at), Some(TokenTree::Punct(found)) if found.as_char() == text);
     let outside = |at: usize| {
-        tokens.get(at).is_some_and(|token| {
-            let text = token.to_string();
-            OUTSIDE.iter().any(|part| text.contains(part))
-        })
+        tokens
+            .get(at)
+            .is_some_and(|token| leads_outside(&token.to_string()))
     };
     (0..tokens.len()).any(|at| {
         match &tokens[at] {
@@ -333,7 +347,12 @@ fn tokens_export(tokens: TokenStream, names: &BTreeSet<String>, argument: bool) 
             }
             _ => {}
         }
-        if ident(at, "include") && punct(at + 1, '!') || ident(at, "path") && punct(at + 1, '=') {
+        // The attribute, and not an assignment to a variable of that name.
+        let attribute = ident(at, "path")
+            && punct(at + 1, '=')
+            && matches!(tokens.get(at + 2), Some(TokenTree::Literal(_)))
+            && (at + 3 == tokens.len() || punct(at + 3, ','));
+        if ident(at, "include") && punct(at + 1, '!') || attribute {
             return outside(at + 2);
         }
         if !ident(at, "use") && !ident(at, "extern") {
@@ -397,6 +416,9 @@ struct Entry {
 struct PackageDigest {
     digest: CacheDigest,
     listings: Vec<Listing>,
+    /// Of the files that were read. These follow links and hold the change
+    /// time on Windows too, which a listing has only on Unix.
+    files: Vec<Option<FileIdentity>>,
 }
 
 /// Digest the names and contents of a package's files, leaving out nested
@@ -447,6 +469,11 @@ fn package_digest(
         }
         listings.push(listing);
     }
+    // Before the contents, so that a write during the reads shows later.
+    let files = contents
+        .values()
+        .map(|path| FileIdentity::describe(path, &std::fs::metadata(path).ok()?))
+        .collect();
     let digests = crate::build_script::compilation_file_digests(
         contents.values().cloned().collect(),
         session::file_digest_cache(),
@@ -459,6 +486,7 @@ fn package_digest(
     Ok(PackageDigest {
         digest: CacheDigest::blake3(&canonical_json(&entries)?),
         listings,
+        files,
     })
 }
 
@@ -488,6 +516,13 @@ mod tests {
             "macro_rules! m { ($vis:vis) => { $vis use reader_macros::label; } }",
             "#[path = \"../exports.rs\"]\nmod exports;\npub use exports::*;",
             "include!(\"../exports.rs\");",
+            "#[path = \"/tmp/exports.rs\"]\nmod exports;",
+            "#[path = r\"C:\\src\\exports.rs\"]\nmod exports;",
+            "include!(concat!(\"/tmp\", \"/exports.rs\"));",
+            "include!(env!(\"EXPORTS\"));",
+            "include!(\"exports.inc\");",
+            "#[cfg_attr(unix, path = \"/tmp/exports.rs\")]\nmod exports;",
+            "macro_rules! m { ($file:expr) => { include!($file); } }",
             "macro_rules! m { ($r:ident) => { pub use $r::label; } }\nm!(reader_macros);",
             "mod inner { m! { a, [reader_macros::label] } }",
             "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/exports.rs\"));",
@@ -503,6 +538,9 @@ mod tests {
             "pub use other::x;\nuse reader_macros::label;",
             "// pub use reader_macros::label;",
             "fn f() { println!(\"{}\", reader_macros::label!(\"a\")) }",
+            "#[path = \"unix/label.rs\"]\nmod label;",
+            "fn f() { let path = \"/tmp\"; let path = path; }",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/label.rs\"));",
             "pub const DIRECTORY: &str = env!(\"CARGO_MANIFEST_DIR\");\nfn f() { g(0..1) }",
         ] {
             assert!(!exports(source), "{source}");
@@ -611,7 +649,11 @@ mod tests {
             std::env::consts::DLL_EXTENSION
         ));
         std::fs::write(&library, b"CARGO_MANIFEST_DIR").unwrap();
-        std::fs::write(path("src/lib.rs"), "include!(\"generated\");").unwrap();
+        std::fs::write(
+            path("src/lib.rs"),
+            "include!(concat!(env!(\"OUT_DIR\"), \"/exports.rs\"));",
+        )
+        .unwrap();
         std::fs::write(path("generated/exports.rs"), "").unwrap();
         let arguments = [
             "--crate-name",
@@ -662,11 +704,33 @@ mod tests {
                 .unwrap();
         };
         let read = || package_digest(package.path(), None, &[]).unwrap();
-        write("one", 1_000);
+        // The last puts the modification time back as well.
+        for restored in [1_002, 1_000] {
+            write("one", 1_000);
+            let before = read();
+            assert_eq!(read(), before);
+            // Longer than a tick of the clock that change times come from.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            write("two", 1_001);
+            write("one", restored);
+            let after = read();
+            assert_eq!(after.digest, before.digest);
+            assert_ne!(after, before, "{restored}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_written_again_is_noticed() {
+        let package = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let file = elsewhere.path().join("en.txt");
+        std::fs::write(&file, "one").unwrap();
+        std::os::unix::fs::symlink(&file, package.path().join("en.txt")).unwrap();
+        let read = || package_digest(package.path(), None, &[]).unwrap();
         let before = read();
-        assert_eq!(read(), before);
-        write("two", 1_001);
-        write("one", 1_002);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&file, "one").unwrap();
         let after = read();
         assert_eq!(after.digest, before.digest);
         assert_ne!(after, before);
