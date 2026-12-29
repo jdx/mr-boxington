@@ -303,10 +303,13 @@ fn names_program(name: &str) -> bool {
 /// A Cargo configuration file outside the checkout that can change a build:
 /// its flags, its compiler, or how tests run. It stays on its machine, while
 /// one in the checkout goes along with the project. A worktree inside another
-/// checkout also gets that one's file, which says nothing new if it is the same.
+/// checkout also gets that one's file, which says nothing new if it is the same:
+/// Cargo then only repeats the flags in it.
 /// A file in the checkout counts too if it includes others.
 fn personal_configuration(directory: &Path) -> Option<PathBuf> {
-    const HARMLESS: [&str; 13] = [
+    // Not `source` and `registries`: without them, the other machine may not
+    // find a dependency.
+    const HARMLESS: [&str; 11] = [
         "alias",
         "cache",
         "cargo-new",
@@ -316,9 +319,7 @@ fn personal_configuration(directory: &Path) -> Option<PathBuf> {
         "http",
         "install",
         "net",
-        "registries",
         "registry",
-        "source",
         "term",
     ];
     let harmless = |config: &toml::Table| {

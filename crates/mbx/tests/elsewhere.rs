@@ -271,6 +271,8 @@ fn personal_cargo_configuration_keeps_the_command_here() {
     for (config, goes) in [
         ("[target.'cfg(all())']\nrunner = 'env'\n", false),
         ("[build]\nrustflags = ['--cfg=mine']\n", false),
+        ("[source.vendor]\ndirectory = '/opt/vendor'\n", false),
+        ("[registries.acme]\nindex = 'https://example.com'\n", false),
         ("[build]\njobs = 2\n[term]\nquiet = false\n", true),
     ] {
         let _ = std::fs::remove_file(world.path("started"));
