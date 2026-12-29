@@ -182,7 +182,11 @@ real run keeps.
 `gc.incremental_max_size` bounds private state across all checkouts. It
 defaults to 5% of the cache disk, between 10 GiB and 100 GiB.
 `gc.incremental_max_age` defaults to 30 days. Collection removes expired units
-first, then remaining units least recently used first until the budget is met.
+first. If the cache is still over budget, mbx evicts units from deleted
+checkouts before those from other checkouts, least recently used first within
+each group. A missing path on an unavailable drive counts as live. Under
+budget, deleting a checkout alone does not discard its units, so recreating
+it at the same path can reuse them.
 Shared hard-linked files count once across the whole sweep and in
 `mbx cache stats`. A collection credits a file's bytes as freed only when it
 removes the file's last link, whether it removes a whole unit or a session:

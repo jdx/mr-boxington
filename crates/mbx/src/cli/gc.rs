@@ -53,8 +53,9 @@ pub(super) struct GcArgs {
     ///
     /// Defaults to `gc.max_size`. Managed targets, learned incremental state,
     /// and generated source trees are still collected to their own budgets.
-    /// Incremental units expire individually and are evicted least recently
-    /// used first; held rustc session locks protect them. In a checkout a
+    /// Incremental units expire individually. Over budget, mbx evicts units
+    /// from deleted checkouts first, least recently used first within each
+    /// group. Held rustc session locks protect units. In a checkout a
     /// build is using, only finished rustc sessions are removed, and units
     /// used in the last hour are kept unless they have expired, outgrown half
     /// the incremental budget, or the disk is short of `gc.min_free_size`.
