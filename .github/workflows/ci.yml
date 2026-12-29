@@ -114,6 +114,27 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: mise run test
 
+  # The GNU release binaries are linked against an old glibc (see Cross.toml),
+  # which has fewer functions than the one the jobs above use. A debug build is
+  # enough to notice a missing one before a release does.
+  linux-old-glibc:
+    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add x86_64-unknown-linux-gnu
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: cross
+      - name: Build against the release's glibc
+        run: cross build --locked --package mbx --target x86_64-unknown-linux-gnu
+
   test:
     strategy:
       fail-fast: false
@@ -316,6 +337,7 @@ jobs:
       - lint
       - lint-windows
       - linux
+      - linux-old-glibc
       - nightly
       - test
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
@@ -330,6 +352,7 @@ jobs:
           needs.lint.result != 'success' ||
           needs.lint-windows.result != 'success' ||
           needs.linux.result != 'success' ||
+          needs.linux-old-glibc.result != 'success' ||
           needs.compatibility.result != 'success' ||
           needs.nightly.result != 'success' ||
           needs.test.result != 'success'
