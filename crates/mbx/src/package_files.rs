@@ -23,8 +23,16 @@ use std::time::SystemTime;
 /// that writes more, such as one that installs `node_modules`, is not stored.
 pub(crate) const NAMES_LIMIT: usize = 128 * 1024;
 
+/// Whether an entry is version-control metadata. In a linked worktree or a
+/// submodule `.git` is a file.
+fn is_version_control(name: &std::ffi::OsStr) -> bool {
+    [".git", ".hg", ".jj", ".svn"]
+        .iter()
+        .any(|known| name == *known)
+}
+
 /// What one path in the package looked like, without reading it.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Stamp {
     /// A directory's own times change with its entries, which are listed too.
     /// An empty one has none to list, so its change time says whether the
@@ -100,7 +108,7 @@ impl Stamp {
 }
 
 /// The files, symlinks and directories of a package.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Listing(BTreeMap<PathBuf, Stamp>);
 
 impl Listing {
@@ -131,11 +139,32 @@ impl Listing {
         listing
     }
 
-    /// Everything listed that is not a directory, relative to the package.
+    /// A directory whose entries are unknown although a program that knows
+    /// their names can open them.
+    pub(crate) fn unlisted(&self) -> Option<&Path> {
+        self.0
+            .iter()
+            .find(|(_, stamp)| {
+                matches!(
+                    stamp,
+                    Stamp::Unreadable {
+                        reachable: true,
+                        ..
+                    }
+                )
+            })
+            .map(|(path, _)| path.as_path())
+    }
+
+    /// Everything listed that is neither a directory nor version-control
+    /// metadata, relative to the package.
     pub(crate) fn files(&self) -> impl Iterator<Item = &Path> {
         self.0
             .iter()
-            .filter(|(_, stamp)| matches!(stamp, Stamp::Other { .. }))
+            .filter(|(path, stamp)| {
+                matches!(stamp, Stamp::Other { .. })
+                    && !path.file_name().is_some_and(is_version_control)
+            })
             .map(|(path, _)| path.as_path())
     }
 
@@ -160,9 +189,7 @@ impl Listing {
                 Err(error) => return Err(error),
             };
             if metadata.is_dir() {
-                let skipped = [".git", ".hg", ".jj", ".svn"]
-                    .iter()
-                    .any(|name| entry.file_name() == *name)
+                let skipped = is_version_control(&entry.file_name())
                     || excluded.contains(&path)
                     || path.join("Cargo.toml").is_file()
                     || path.join("CACHEDIR.TAG").is_file();

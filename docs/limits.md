@@ -271,8 +271,8 @@ that read only `Cargo.toml`, such as `num_enum`'s, count too.
 
 These reads are not covered:
 
-- files outside the package, unless the package holds a link to a directory
-  elsewhere in the workspace;
+- files outside the package. A link in the package to a directory elsewhere in
+  the workspace is followed, unless that directory contains the package;
 - a macro that finds its files some other way, such as by a path relative to the
   working directory;
 - a later build in the same checkout. Cargo decides whether to run rustc again,

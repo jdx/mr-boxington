@@ -18,9 +18,10 @@
 
 use crate::package_files::Listing;
 use crate::session;
-use jdx_err::Result;
+use jdx_err::{Result, bail};
 use mbx_cache_core::{CacheDigest, canonical_json};
-use mbx_cache_rustc::{ActionInput, BypassReason, RustcInvocation, RustcOutputs};
+use mbx_cache_rustc::{ActionInput, BypassReason, RustcInvocation};
+use proc_macro2::{TokenStream, TokenTree};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -42,32 +43,79 @@ const INPUT: &str = ".mbx-package-files";
 /// Leave the markers that later compilations and exports look for.
 ///
 /// This runs before the compiler, because Cargo starts a dependent as soon as
-/// the metadata is written. A marker that cannot be written is not an error:
-/// the build works without it.
-pub(crate) fn mark(
-    invocation: &RustcInvocation,
-    arguments: &[OsString],
-    outputs: &RustcOutputs,
-    working_dir: &Path,
-) {
-    let readers = reading_externs(invocation, working_dir);
-    let source = working_dir.join(invocation.source());
-    let exports = !readers.is_empty()
-        && source
-            .parent()
-            .is_some_and(|directory| exports_any(directory, &readers));
-    if let Some(library) = outputs.files.iter().find(|path| {
-        path.extension()
-            .is_some_and(|extension| extension == "rlib" || extension == "rmeta")
-    }) {
-        set_marker(&library.with_extension(EXPORTS), exports);
+/// the metadata is written, and for every invocation, because Cargo's state
+/// for a crate mbx does not cache is exported all the same. A marker that
+/// cannot be written is a warning: the build itself works without it.
+pub(crate) fn mark(arguments: &[OsString], working_dir: &Path) {
+    let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
+    mark_with(arguments, working_dir, out_dir.as_deref());
+}
+
+fn mark_with(arguments: &[OsString], working_dir: &Path, out_dir: Option<&Path>) {
+    let Some(outputs) = crate::rustc::flag_value(arguments, "--out-dir") else {
+        return;
+    };
+    let outputs = working_dir.join(outputs);
+    let readers = reading_externs(extern_arguments(arguments), working_dir);
+    if let Some(name) = session::crate_name_argument(arguments) {
+        let suffix = crate::unit_graph::codegen_options(arguments)
+            .filter_map(|option| option.split_once('='))
+            .filter(|(name, _)| {
+                crate::unit_graph::codegen_option_name(name).as_ref() == "extra-filename"
+            })
+            .last()
+            .map_or("", |(_, value)| value);
+        let exports = !readers.is_empty()
+            && source_directory(arguments, working_dir)
+                .iter()
+                .map(PathBuf::as_path)
+                // Generated sources can hold the export as well.
+                .chain(out_dir)
+                .any(|directory| exports_any(directory, &readers));
+        // As a dependent finds it from the `.rlib` or `.rmeta` it is given.
+        set_marker(
+            &outputs.join(format!("lib{name}{suffix}.{EXPORTS}")),
+            exports,
+        );
     }
     if let (Some(unit), _) = crate::unit_graph::rustc_unit(arguments, None) {
         set_marker(
-            &outputs.directory.join(format!("mbx-{unit}.{READS}")),
+            &outputs.join(format!("mbx-{unit}.{READS}")),
             !readers.is_empty(),
         );
     }
+}
+
+/// The `--extern name=path` arguments of an invocation that is not parsed yet.
+fn extern_arguments(arguments: &[OsString]) -> impl Iterator<Item = (&str, &Path)> {
+    let mut arguments = arguments.iter().filter_map(|argument| argument.to_str());
+    std::iter::from_fn(move || {
+        loop {
+            let value = match arguments.next()? {
+                "--extern" => arguments.next()?,
+                argument => match argument.strip_prefix("--extern=") {
+                    Some(value) => value,
+                    None => continue,
+                },
+            };
+            if let Some((name, path)) = value.split_once('=') {
+                // Options such as `priv,noprelude` come before the name.
+                let name = name.rsplit(':').next().unwrap_or(name);
+                return Some((name, Path::new(path)));
+            }
+        }
+    })
+}
+
+/// The directory of the crate's root source file.
+fn source_directory(arguments: &[OsString], working_dir: &Path) -> Option<PathBuf> {
+    let source = arguments.iter().map(Path::new).find(|argument| {
+        argument
+            .extension()
+            .is_some_and(|extension| extension == "rs")
+            && !argument.to_string_lossy().starts_with('-')
+    })?;
+    Some(working_dir.join(source).parent()?.to_path_buf())
 }
 
 fn set_marker(path: &Path, present: bool) {
@@ -80,7 +128,10 @@ fn set_marker(path: &Path, present: bool) {
         }
     };
     if let Err(error) = result {
-        session::report_shim_debug(&format!("could not record macro file reads: {error:#}"));
+        // Without it another checkout's result can be restored, so say so.
+        session::report_shim_warning(&format!(
+            "a crate that uses this one may be restored with another checkout's files: {error:#}"
+        ));
     }
 }
 
@@ -106,7 +157,7 @@ pub(crate) fn package_input(
     let package = APPLIES.get_or_init(|| {
         let package = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
         (!crate::sqlx::is_published(&package)
-            && !reading_externs(invocation, working_dir).is_empty())
+            && !reading_externs(invocation.externs(), working_dir).is_empty())
         .then_some(package)
     });
     let Some(package) = package else {
@@ -118,15 +169,15 @@ pub(crate) fn package_input(
         message: format!("{error:#}"),
     };
     let excluded = excluded(package).map_err(unreadable)?;
-    let digest = package_digest(package, workspace.as_deref(), &excluded).map_err(unreadable)?;
-    // The last of the keys is built after rustc has run. When a file changed in
-    // between, the macro may have read either version, so the result goes under
-    // a key no other compilation has. The outputs stay: most such files, a
-    // README for one, have nothing to do with the macro.
-    static FIRST: OnceLock<CacheDigest> = OnceLock::new();
-    let first = FIRST.get_or_init(|| digest.clone());
-    let digest = if *first == digest {
-        digest
+    let found = package_digest(package, workspace.as_deref(), &excluded).map_err(unreadable)?;
+    // The last of the keys is built after rustc has run. When a file was
+    // written in between, even with what it held before, the macro may have
+    // read something else, so the result goes under a key no other compilation
+    // has. The outputs stay: most such files, a README for one, have nothing
+    // to do with the macro.
+    static FIRST: OnceLock<PackageDigest> = OnceLock::new();
+    let digest = if *FIRST.get_or_init(|| found.clone()) == found {
+        found.digest
     } else {
         let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
         CacheDigest::blake3(format!("changed {} {now}", std::process::id()).as_bytes())
@@ -139,9 +190,11 @@ pub(crate) fn package_input(
 
 /// The names of the dependencies through which this crate can call a macro
 /// that finds its package.
-fn reading_externs(invocation: &RustcInvocation, working_dir: &Path) -> BTreeSet<String> {
-    invocation
-        .externs()
+fn reading_externs<'a>(
+    externs: impl Iterator<Item = (&'a str, &'a Path)>,
+    working_dir: &Path,
+) -> BTreeSet<String> {
+    externs
         .filter(|(_, path)| {
             let path = working_dir.join(path);
             if path
@@ -224,45 +277,74 @@ fn exports_any(directory: &Path, names: &BTreeSet<String>) -> bool {
 }
 
 /// Whether `source` has a `pub use` or `pub extern crate` item that mentions
-/// one of `names`, or gives one another name it could be exported under.
-///
-/// The text is not parsed, so a comment can match. That only costs sharing.
+/// one of `names`, or gives one another name it could be exported under. A
+/// source that loads one from outside the crate's directory counts as well,
+/// since that one is not searched.
 fn source_exports(source: &str, names: &BTreeSet<String>) -> bool {
-    let words = |text: &str| -> Vec<String> {
-        text.split(|c: char| !c.is_alphanumeric() && c != '_')
-            .filter(|word| !word.is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
-    ["use", "extern"].into_iter().any(|keyword| {
-        source.match_indices(keyword).any(|(at, _)| {
-            let before = &source[..at];
-            let item = &source[at + keyword.len()..];
-            if before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
-                || !item.starts_with(char::is_whitespace)
-            {
-                return false;
-            }
-            let item = words(item.split(';').next().unwrap_or(item));
-            if !item.iter().any(|word| names.contains(word)) {
-                return false;
-            }
-            let before = before.trim_end();
-            // `pub(crate)` and the like also count.
-            let visible = before.strip_suffix(')').map_or(before, |inner| {
-                inner
-                    .rsplit_once('(')
-                    .map_or(before, |(outside, _)| outside.trim_end())
-            });
-            let public = visible
-                .strip_suffix("pub")
-                .is_some_and(|rest| !rest.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
-            let renamed = item
-                .windows(2)
-                .any(|pair| (names.contains(&pair[0]) || pair[0] == "self") && pair[1] == "as");
-            public || renamed
+    let candidate = names.iter().any(|name| source.contains(name.as_str()))
+        || OUTSIDE.iter().any(|text| source.contains(text));
+    // A source that cannot be read as tokens counts as an export.
+    candidate
+        && source
+            .parse::<TokenStream>()
+            .map_or(true, |tokens| tokens_export(tokens, names))
+}
+
+/// What the path of a source outside the crate's directory is written with.
+const OUTSIDE: &[&str] = &["..", "CARGO_MANIFEST_DIR"];
+
+fn tokens_export(tokens: TokenStream, names: &BTreeSet<String>) -> bool {
+    let tokens = tokens.into_iter().collect::<Vec<_>>();
+    let ident = |at: usize, text: &str| matches!(tokens.get(at), Some(TokenTree::Ident(found)) if found == text);
+    let punct = |at: usize, text: char| matches!(tokens.get(at), Some(TokenTree::Punct(found)) if found.as_char() == text);
+    let outside = |at: usize| {
+        tokens.get(at).is_some_and(|token| {
+            let text = token.to_string();
+            OUTSIDE.iter().any(|part| text.contains(part))
         })
+    };
+    (0..tokens.len()).any(|at| {
+        if let TokenTree::Group(group) = &tokens[at] {
+            return tokens_export(group.stream(), names);
+        }
+        if ident(at, "include") && punct(at + 1, '!') || ident(at, "path") && punct(at + 1, '=') {
+            return outside(at + 2);
+        }
+        if !ident(at, "use") && !ident(at, "extern") {
+            return false;
+        }
+        let mut item = Vec::new();
+        let end = (at..tokens.len())
+            .find(|at| punct(*at, ';'))
+            .unwrap_or(tokens.len());
+        idents(tokens[at + 1..end].iter().cloned(), &mut item);
+        if !item.iter().any(|word| names.contains(word)) {
+            return false;
+        }
+        // `pub`, `pub(crate)`, or the `$vis` of a macro.
+        let public = at > 0
+            && (ident(at - 1, "pub")
+                || at > 1
+                    && (ident(at - 2, "pub") && matches!(tokens[at - 1], TokenTree::Group(_))
+                        || punct(at - 2, '$')));
+        public
+            || item
+                .windows(2)
+                .any(|pair| (names.contains(&pair[0]) || pair[0] == "self") && pair[1] == "as")
     })
+}
+
+/// The identifiers among `tokens`, those inside groups included.
+fn idents(tokens: impl IntoIterator<Item = TokenTree>, found: &mut Vec<String>) {
+    for token in tokens {
+        match token {
+            TokenTree::Ident(ident) => {
+                found.push(ident.to_string().trim_start_matches("r#").to_owned());
+            }
+            TokenTree::Group(group) => idents(group.stream(), found),
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
 }
 
 /// Directories that hold what builds and tools write, not what a macro reads.
@@ -284,13 +366,21 @@ struct Entry {
     link: Option<String>,
 }
 
+/// A package's files, and how they looked when they were read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PackageDigest {
+    digest: CacheDigest,
+    listings: Vec<Listing>,
+}
+
 /// Digest the names and contents of a package's files, leaving out nested
 /// packages, version-control metadata and tagged cache directories.
 fn package_digest(
     package: &Path,
     workspace: Option<&Path>,
     excluded: &[PathBuf],
-) -> Result<CacheDigest> {
+) -> Result<PackageDigest> {
+    let mut listings = Vec::new();
     let mut entries = BTreeMap::<String, Entry>::new();
     let mut contents = BTreeMap::<String, PathBuf>::new();
     let real_package = std::fs::canonicalize(package)?;
@@ -298,7 +388,12 @@ fn package_digest(
     let mut visited = BTreeSet::new();
     let mut pending = vec![(String::new(), package.to_path_buf())];
     while let Some((prefix, root)) = pending.pop() {
-        for relative in Listing::read(&root, excluded).files() {
+        let listing = Listing::read(&root, excluded);
+        // A macro that knows a file's name can still read it.
+        if let Some(directory) = listing.unlisted() {
+            bail!("{} cannot be listed", root.join(directory).display());
+        }
+        for relative in listing.files() {
             let path = root.join(relative);
             let name = format!("{prefix}{}", relative.to_string_lossy().replace('\\', "/"));
             let mut entry = Entry::default();
@@ -324,6 +419,7 @@ fn package_digest(
             }
             entries.insert(name, entry);
         }
+        listings.push(listing);
     }
     let digests = crate::build_script::compilation_file_digests(
         contents.values().cloned().collect(),
@@ -334,7 +430,10 @@ fn package_digest(
             entry.digest = digests.get(path).cloned();
         }
     }
-    Ok(CacheDigest::blake3(&canonical_json(&entries)?))
+    Ok(PackageDigest {
+        digest: CacheDigest::blake3(&canonical_json(&entries)?),
+        listings,
+    })
 }
 
 #[cfg(test)]
@@ -358,6 +457,12 @@ mod tests {
             "extern crate reader_macros as inner;",
             "use reader_macros as inner;",
             "use reader_macros::{self as inner};",
+            "pub use{reader_macros::label};",
+            "pub /* a */ use/* b */reader_macros::label;",
+            "macro_rules! m { ($vis:vis) => { $vis use reader_macros::label; } }",
+            "#[path = \"../exports.rs\"]\nmod exports;\npub use exports::*;",
+            "include!(\"../exports.rs\");",
+            "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/exports.rs\"));",
         ] {
             assert!(exports(source), "{source}");
         }
@@ -368,6 +473,8 @@ mod tests {
             "pub use reader_macros_two::label;",
             "pub fn label() -> &'static str { reader_macros::label!() }",
             "pub use other::x;\nuse reader_macros::label;",
+            "// pub use reader_macros::label;",
+            "pub const DIRECTORY: &str = env!(\"CARGO_MANIFEST_DIR\");\nfn f() { g(0..1) }",
         ] {
             assert!(!exports(source), "{source}");
         }
@@ -412,6 +519,7 @@ mod tests {
                 &[package.join("target"), package.join("node_modules")],
             )
             .unwrap()
+            .digest
         };
         write("locales/en.txt", "one");
         let first = digest();
@@ -419,7 +527,9 @@ mod tests {
         // Not the package's own files.
         write("target/debug/app", "x");
         write("node_modules/a/index.js", "x");
-        write(".git/HEAD", "x");
+        // A linked worktree has a file here, which names the checkout.
+        write(".git", "gitdir: /elsewhere/.git/worktrees/app");
+        write("vendored/.git/HEAD", "x");
         write("nested/Cargo.toml", "x");
         write("nested/src/lib.rs", "x");
         write("cache/CACHEDIR.TAG", "x");
@@ -430,6 +540,95 @@ mod tests {
         assert_ne!(added, first);
         write("locales/en.txt", "ONE");
         assert_ne!(digest(), added);
+    }
+
+    /// Whatever keeps mbx from caching the library, its dependents and an
+    /// export have to learn what its macros read.
+    #[test]
+    fn a_library_is_marked_from_its_arguments() {
+        let root = tempfile::tempdir().unwrap();
+        let path = |name: &str| root.path().join(name);
+        for directory in ["src", "generated", "deps"] {
+            std::fs::create_dir(path(directory)).unwrap();
+        }
+        let library = path("deps").join(format!(
+            "libreader_macros-0123456789abcdef.{}",
+            std::env::consts::DLL_EXTENSION
+        ));
+        std::fs::write(&library, b"CARGO_MANIFEST_DIR").unwrap();
+        std::fs::write(path("src/lib.rs"), "include!(\"generated\");").unwrap();
+        std::fs::write(path("generated/exports.rs"), "").unwrap();
+        let arguments = [
+            "--crate-name",
+            "reader",
+            "src/lib.rs",
+            "-Cextra-filename=-fedcba9876543210",
+            "--out-dir=deps",
+            "--extern",
+            &format!("priv:reader_macros={}", library.display()),
+        ]
+        .map(OsString::from);
+        let exports = path("deps/libreader-fedcba9876543210.mbx-macros");
+        let reads = path("deps/mbx-fedcba9876543210.mbx-package-files");
+        let mark = || mark_with(&arguments, root.path(), Some(&path("generated")));
+        mark();
+        assert!(!exports.exists());
+        assert_eq!(marked_unit(&reads), Some("fedcba9876543210"));
+        assert!(reads.exists());
+        for source in ["generated/exports.rs", "src/lib.rs"] {
+            let before = std::fs::read(path(source)).unwrap();
+            std::fs::write(path(source), "pub use reader_macros::label;").unwrap();
+            mark();
+            assert!(exports.exists(), "{source}");
+            std::fs::write(path(source), before).unwrap();
+            mark();
+            assert!(!exports.exists(), "{source}");
+        }
+    }
+
+    /// The macro may have read what the file held in between.
+    #[test]
+    fn a_file_written_again_is_noticed_though_its_contents_match() {
+        let package = tempfile::tempdir().unwrap();
+        let file = package.path().join("en.txt");
+        let write = |contents: &str, seconds: u64| {
+            std::fs::write(&file, contents).unwrap();
+            let time = UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        let read = || package_digest(package.path(), None, &[]).unwrap();
+        write("one", 1_000);
+        let before = read();
+        assert_eq!(read(), before);
+        write("two", 1_001);
+        write("one", 1_002);
+        let after = read();
+        assert_eq!(after.digest, before.digest);
+        assert_ne!(after, before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_be_listed_has_no_digest() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let package = tempfile::tempdir().unwrap();
+        let locales = package.path().join("locales");
+        std::fs::create_dir(&locales).unwrap();
+        std::fs::write(locales.join("en.txt"), "one").unwrap();
+        let allow = |mode| {
+            std::fs::set_permissions(&locales, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o311);
+        // The superuser can list it regardless.
+        let refused = std::fs::read_dir(&locales).is_err();
+        let digest = package_digest(package.path(), None, &[]);
+        allow(0o755);
+        assert_eq!(digest.is_err(), refused);
     }
 
     #[cfg(unix)]
@@ -448,7 +647,11 @@ mod tests {
         symlink("..", package.join("above")).unwrap();
         symlink("missing", package.join("dangling")).unwrap();
         symlink(outside.path(), package.join("outside")).unwrap();
-        let digest = || package_digest(&package, Some(workspace.path()), &[]).unwrap();
+        let digest = || {
+            package_digest(&package, Some(workspace.path()), &[])
+                .unwrap()
+                .digest
+        };
         let first = digest();
         std::fs::write(outside.path().join("file"), "x").unwrap();
         assert_eq!(digest(), first);

@@ -13669,6 +13669,14 @@ fn a_crate_is_not_restored_where_files_its_macro_reads_differ() {
 /// that Cargo does not check.
 #[test]
 fn exported_scheduler_state_leaves_out_crates_whose_macros_read_files() {
+    // Without link caching mbx bypasses the program, and Cargo's state for it
+    // is exported all the same.
+    for links in ["1", "0"] {
+        export_leaves_out_crates_whose_macros_read_files(links);
+    }
+}
+
+fn export_leaves_out_crates_whose_macros_read_files(links: &str) {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
     write_file_reading_macro_workspace(root);
@@ -13677,7 +13685,7 @@ fn exported_scheduler_state_leaves_out_crates_whose_macros_read_files() {
     let scratch = tempfile::tempdir().unwrap();
     let bundle = scratch.path().join("bundle");
     let report = scratch.path().join("report.json");
-    let settings = [("MBX_TARGET_VIEWS", "0")];
+    let settings = [("MBX_TARGET_VIEWS", "0"), ("MBX_CACHE_LINKS", links)];
     build_with(root, store.path(), &report, &settings);
     for (command, store) in [("export", store.path()), ("import", imported.path())] {
         if command == "import" {
@@ -13710,6 +13718,8 @@ fn exported_scheduler_state_leaves_out_crates_whose_macros_read_files() {
         String::from_utf8(output.stdout).unwrap().trim(),
         "en=two ko=two"
     );
-    // Cargo still takes every other crate as built.
-    assert_eq!(compiled(&stats), 1, "{stats}");
+    if links == "1" {
+        // Cargo still takes every other crate as built.
+        assert_eq!(compiled(&stats), 1, "{stats}");
+    }
 }

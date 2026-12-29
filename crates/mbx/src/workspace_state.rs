@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
 /// Bundles under the first version's name do not say whether they hold code for
-/// one processor or crates checked against a live database, so they restore no
-/// scheduler state.
-pub(crate) const ATTACHMENT: &str = "cargo-workspace-state-v2";
+/// one processor or crates checked against a live database, and those under the
+/// second's hold crates whose macros read files Cargo does not check, so they
+/// restore no scheduler state.
+pub(crate) const ATTACHMENT: &str = "cargo-workspace-state-v3";
 const VERSION: u8 = 1;
 
 #[derive(Debug, Serialize, Deserialize)]
