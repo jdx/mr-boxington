@@ -90,6 +90,18 @@ pub(super) fn offer(
         log::debug!("not handing over cargo {kind}: Cargo's configuration names a compiler");
         return Ok(Outcome::Here(None));
     }
+    // The other machine may not have it, and would not miss it.
+    let wrappers = super::launch::configured_wrappers(
+        &super::cargo::invocation_dir(&working_dir, arguments),
+        arguments,
+        &Default::default(),
+    );
+    if !wrappers.is_some_and(|wrappers| wrappers.rustc.is_none() && wrappers.workspace.is_none()) {
+        log::debug!(
+            "not handing over cargo {kind}: Cargo's configuration names a compiler wrapper"
+        );
+        return Ok(Outcome::Here(None));
+    }
     if let Some(reason) =
         needs_this_machine(arguments, &environment, &working_dir, &roots.workspace_root)
     {
@@ -147,6 +159,13 @@ pub(super) fn offer(
     let why = match wait_for(command, Whom::Program) {
         Err(error) => format!("`{runner}` could not be started: {error}"),
         Ok(Ended::Interrupted(code)) => return Ok(Outcome::Ran(code)),
+        Ok(Ended::Unknown(error)) => {
+            say(&format!(
+                "how `{runner}` ended is unknown ({error}), so this cargo {kind} has no result. \
+                 It may have run, so it was not run again"
+            ));
+            return Ok(Outcome::Ran(ExitCode::FAILURE));
+        }
         Ok(Ended::By(status)) if status.code() == Some(NOT_STARTED) => {
             format!("`{runner}` did not start it")
         }
@@ -164,7 +183,16 @@ pub(super) fn offer(
             return Ok(Outcome::Ran(exit_code(status)));
         }
     };
-    let limit = limit_cpus(settings.local_cpus);
+    // Its profile may ask for fewer, which the variable would override.
+    let nextest = |cpus| {
+        super::nextest_width::test_threads(
+            arguments,
+            &super::nextest_width::Environment::current(),
+            &roots.workspace_root,
+            cpus,
+        )
+    };
+    let limit = limit_cpus(settings.local_cpus, nextest);
     say(&format!("{why}; running it here {limit}"));
     Ok(Outcome::Here(Some(history)))
 }
@@ -464,7 +492,7 @@ fn load() -> Option<f64> {
 
 /// Keep this process, and what it starts, to some of the CPUs. Returns what
 /// that came to, in words.
-fn limit_cpus(wanted: u64) -> String {
+fn limit_cpus(wanted: u64, nextest: impl Fn(u64) -> u64) -> String {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: an all-zero set is a valid, empty one, the sizes are those of
@@ -494,10 +522,10 @@ fn limit_cpus(wanted: u64) -> String {
     // settings and options come first.
     let available = std::thread::available_parallelism().map_or(1, |cpus| cpus.get() as u64);
     let count = wanted.clamp(1, available);
-    for name in [
-        "CARGO_BUILD_JOBS",
-        "RUST_TEST_THREADS",
-        "NEXTEST_TEST_THREADS",
+    for (name, count) in [
+        ("CARGO_BUILD_JOBS", count),
+        ("RUST_TEST_THREADS", count),
+        ("NEXTEST_TEST_THREADS", nextest(available).min(count)),
     ] {
         if std::env::var_os(name).is_none() {
             // SAFETY: no other thread of this process has started yet.
@@ -509,6 +537,9 @@ fn limit_cpus(wanted: u64) -> String {
 
 enum Ended {
     By(ExitStatus),
+    /// It started, so it must not run here either.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Unknown(std::io::Error),
     /// Somebody stopped it, so it must not run here either.
     #[cfg_attr(not(unix), allow(dead_code))]
     Interrupted(ExitCode),
@@ -599,7 +630,7 @@ fn wait_for(mut command: Command, whom: Whom) -> std::io::Result<Ended> {
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
     }
-    let status = command.spawn().and_then(|mut child| {
+    let status = command.spawn().map(|mut child| {
         let id = child.id() as i32;
         let target = if whom == Whom::Tree { -id } else { id };
         TARGET.store(target, Ordering::SeqCst);
@@ -620,11 +651,13 @@ fn wait_for(mut command: Command, whom: Whom) -> std::io::Result<Ended> {
     let received = RECEIVED.load(Ordering::SeqCst);
     match status {
         // The command may handle the signal and end as it likes.
-        Ok(status) if received != 0 && status.code() != Some(NOT_STARTED) => {
+        Ok(Ok(status)) if received != 0 && status.code() != Some(NOT_STARTED) => {
             Ok(Ended::Interrupted(exit_code(status)))
         }
         _ if received != 0 => Ok(Ended::Interrupted(ExitCode::from(128 + received as u8))),
-        status => status.map(Ended::By),
+        Ok(Ok(status)) => Ok(Ended::By(status)),
+        Ok(Err(error)) => Ok(Ended::Unknown(error)),
+        Err(error) => Err(error),
     }
 }
 
@@ -688,6 +721,7 @@ pub(super) fn receive(args: &ReceivedArgs) -> Result<ExitCode> {
     let status = match wait_for(command, whom).wrap_err("failed to run mbx")? {
         Ended::By(status) => status,
         Ended::Interrupted(code) => return Ok(code),
+        Ended::Unknown(error) => return Err(error).wrap_err("failed to wait for mbx"),
     };
     if let Some(code) = status.code()
         && RUNNER_CODES.contains(&code)

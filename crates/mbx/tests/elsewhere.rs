@@ -249,6 +249,10 @@ fn a_chosen_compiler_or_target_directory_keeps_the_command_here() {
     let (code, text) = run(&mut world.mbx(&["check"]));
     assert_eq!(code, Some(0), "{text}");
     assert!(!world.runner_started(), "{text}");
+    world.write("app/.cargo/config.toml", "build.rustc-wrapper = 'env'\n");
+    let (code, text) = run(&mut world.mbx(&["check"]));
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!world.runner_started(), "{text}");
     std::fs::remove_file(world.path("app/.cargo/config.toml")).unwrap();
     let (_, text) = run(world.mbx(&["check"]).env("CARGO_BUILD_RUSTC", not_text));
     assert!(!world.runner_started(), "{text}");

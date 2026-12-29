@@ -10,10 +10,10 @@ if it had run here.
 
 mbx does not reach the other machine itself. You name a **runner**: a program
 that runs the command it is given on another machine, in a copy of the current
-checkout. This is off until you configure it:
+checkout. This is off until you configure it in your
+[configuration file](/configuration):
 
 ```toml
-# ~/.config/mbx/config.toml
 [elsewhere]
 command = ["run-on-oak"]            # your runner, and its first arguments
 projects = ["github.com/acme/*"]    # whose commands may go
@@ -41,9 +41,9 @@ A command is handed over when all of this is true:
 - Nothing about it needs this machine. A command stays here if it has:
   - an option such as `--fix`, `--no-run`, `--message-format`, or
     `--target-dir`, or an absolute path in its arguments;
-  - a target directory or a compiler chosen in the environment or in Cargo's
-    configuration;
-  - a linker, a compiler wrapper, or a test runner chosen in the environment;
+  - a target directory, a compiler, or a compiler wrapper chosen in the
+    environment or in Cargo's configuration;
+  - a linker or a test runner chosen in the environment;
   - a file for mbx's own report, such as `MBX_BYPASS_LOG` or `stats_report`;
   - a variable that makes tests update snapshots, such as `INSTA_UPDATE`,
     `UPDATE_EXPECT`, or `TRYBUILD`.
@@ -75,7 +75,7 @@ mbx[elsewhere]: `run-on-oak` did not start it; running it here on 8 CPUs
 On Linux the command and everything it starts are held to that many CPUs.
 macOS has no such limit, so there mbx only sets the default number of jobs and
 test threads. Your own settings and options, such as `CARGO_BUILD_JOBS` or `-j`,
-come before those.
+come before those, and a nextest profile with fewer threads keeps them.
 
 If the runner fails later, for example because the connection breaks, the
 command may have run already. mbx does not run it a second time. It reports that

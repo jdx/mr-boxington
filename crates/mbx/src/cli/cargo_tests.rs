@@ -1294,6 +1294,15 @@ fn a_compiler_named_in_cargo_configuration_is_left_to_cargo() {
         directory.path(),
         &arguments(&["build"])
     ));
+    std::fs::write(
+        directory.path().join(".cargo/compiler.toml"),
+        "[build]\njobs = 2\n",
+    )
+    .unwrap();
+    assert!(!build_rustc_configured(
+        directory.path(),
+        &arguments(&["build"])
+    ));
 }
 
 #[test]

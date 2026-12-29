@@ -1761,14 +1761,16 @@ pub(super) fn selected_compiler(cargo: &std::ffi::OsStr, arguments: &[String]) -
 /// `--config` value, in a file a `--config` names, or in a configuration file.
 /// Other settings, `build.rustc-wrapper` included, do not choose a compiler.
 pub(super) fn build_rustc_configured(working_dir: &Path, arguments: &[String]) -> bool {
-    // An `include` can pull in a file that sets it, so count one as setting it.
-    let sets_rustc = |table: &toml::Table| {
-        table.contains_key("include")
-            || table
-                .get("build")
-                .and_then(toml::Value::as_table)
-                .is_some_and(|build| build.contains_key("rustc"))
-    };
+    fn names_rustc(config: &toml::Value) -> bool {
+        config
+            .get("build")
+            .is_some_and(|build| build.get("rustc").is_some())
+    }
+    // The loader below does not follow an `include`, and Cargo does. One that
+    // cannot be read counts as naming a compiler.
+    let includes_rustc =
+        |path: &Path| !super::launch::includes_are_supported(path, |config| !names_rustc(config));
+    let directory = invocation_dir(working_dir, arguments);
     let mut remaining = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(argument) = remaining.next() {
         let value = match argument.strip_prefix("--config=") {
@@ -1780,27 +1782,23 @@ pub(super) fn build_rustc_configured(working_dir: &Path, arguments: &[String]) -
             None => continue,
         };
         // Cargo reads a value with `=` as TOML and anything else as a file.
-        let table = if value.contains('=') {
-            value.parse::<toml::Table>().ok()
+        let named = if value.contains('=') {
+            value
+                .parse::<toml::Table>()
+                .is_ok_and(|table| table.contains_key("include") || names_rustc(&table.into()))
         } else {
             // Relative to where Cargo runs, which `-C` moves.
-            std::fs::read_to_string(invocation_dir(working_dir, arguments).join(value))
+            let path = directory.join(value);
+            std::fs::read_to_string(&path)
                 .ok()
-                .and_then(|text| text.parse::<toml::Table>().ok())
+                .and_then(|text| toml::from_str(&text).ok())
+                .is_some_and(|config| names_rustc(&config) || includes_rustc(&path))
         };
-        if table.as_ref().is_some_and(sets_rustc) {
+        if named {
             return true;
         }
     }
-    let directory = invocation_dir(working_dir, arguments);
-    // The loader below does not follow an `include`, and Cargo does.
-    let includes = cargo_config2::Walk::new(&directory).any(|path| {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| text.parse::<toml::Table>().ok())
-            .is_some_and(|table| table.contains_key("include"))
-    });
-    if includes {
+    if cargo_config2::Walk::new(&directory).any(|path| includes_rustc(&path)) {
         return true;
     }
     match cargo_config2::Config::load_with_cwd(directory) {
