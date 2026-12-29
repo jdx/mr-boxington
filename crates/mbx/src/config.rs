@@ -1767,7 +1767,7 @@ impl Config {
         if let Some(file) = file {
             layers = layers.then(file);
         }
-        let resolved = usage_config::resolve(RawConfig::SETTINGS_REGISTRY, layers)?;
+        let resolved = resolve_layers(layers)?;
         let mut removed_incremental_cap = false;
         let warnings = resolved
             .warnings
@@ -2559,7 +2559,7 @@ fn with_repair_hints(
     if let Some(file) = file {
         layers = layers.then(file);
     }
-    let Ok(resolved) = usage_config::resolve(RawConfig::SETTINGS_REGISTRY, layers) else {
+    let Ok(resolved) = resolve_layers(layers) else {
         return error;
     };
     let warnings = resolved
@@ -2631,6 +2631,21 @@ pub(crate) fn resolve_file_settings() -> Result<usage_config::Resolved> {
     resolve_settings_from(None)
 }
 
+// Both TOML parsers put the location on the first line and quote the
+// offending source below it. That excerpt can contain remote.token.
+pub(crate) fn config_error_header(message: &str) -> &str {
+    message.lines().next().unwrap_or_default()
+}
+
+fn resolve_layers(layers: Layers<'_>) -> Result<usage_config::Resolved> {
+    // The file layer has already formatted the parser error as a string.
+    usage_config::resolve(settings_registry(), layers).map_err(
+        |usage_config::LayerError::Unreadable { source, why }| {
+            eyre::eyre!("could not read {source}: {}", config_error_header(&why))
+        },
+    )
+}
+
 fn resolve_settings_from(env: Option<&EnvLayer>) -> Result<usage_config::Resolved> {
     let mut layers = Layers::new();
     if let Some(env) = env {
@@ -2640,7 +2655,7 @@ fn resolve_settings_from(env: Option<&EnvLayer>) -> Result<usage_config::Resolve
     if let Some(file) = &file {
         layers = layers.then(file);
     }
-    Ok(usage_config::resolve(settings_registry(), layers)?)
+    resolve_layers(layers)
 }
 
 /// Check that `contents` would be a valid global configuration file at `path`,
