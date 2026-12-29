@@ -13669,14 +13669,29 @@ fn a_crate_is_not_restored_where_files_its_macro_reads_differ() {
 /// that Cargo does not check.
 #[test]
 fn exported_scheduler_state_leaves_out_crates_whose_macros_read_files() {
-    // Without link caching mbx bypasses the program, and Cargo's state for it
-    // is exported all the same.
-    for links in ["1", "0"] {
-        export_leaves_out_crates_whose_macros_read_files(links);
+    let stats = export_leaves_out_crates_whose_macros_read_files(&[]);
+    // Cargo still takes every other crate as built.
+    assert_eq!(compiled(&stats), 1, "{stats}");
+    // mbx does not cache the program here, and Cargo's state for it is
+    // exported all the same.
+    export_leaves_out_crates_whose_macros_read_files(&[("MBX_CACHE_LINKS", "0")]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let wrapper = directory.path().join("wrapper");
+        std::fs::write(&wrapper, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wrapper = wrapper.to_str().unwrap();
+        for name in ["RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"] {
+            export_leaves_out_crates_whose_macros_read_files(&[(name, wrapper)]);
+        }
     }
 }
 
-fn export_leaves_out_crates_whose_macros_read_files(links: &str) {
+fn export_leaves_out_crates_whose_macros_read_files(
+    settings: &[(&str, &str)],
+) -> serde_json::Value {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
     write_file_reading_macro_workspace(root);
@@ -13685,7 +13700,11 @@ fn export_leaves_out_crates_whose_macros_read_files(links: &str) {
     let scratch = tempfile::tempdir().unwrap();
     let bundle = scratch.path().join("bundle");
     let report = scratch.path().join("report.json");
-    let settings = [("MBX_TARGET_VIEWS", "0"), ("MBX_CACHE_LINKS", links)];
+    let settings = [&[("MBX_TARGET_VIEWS", "0")], settings].concat();
+    // mbx exports only after a build it took part in, which one that runs
+    // wholly through another wrapper is not.
+    let arguments = ["build", "--offline", "-p", "plain"];
+    cargo_with(root, store.path(), &report, &arguments, &settings[..1]);
     build_with(root, store.path(), &report, &settings);
     for (command, store) in [("export", store.path()), ("import", imported.path())] {
         if command == "import" {
@@ -13696,7 +13715,7 @@ fn export_leaves_out_crates_whose_macros_read_files(links: &str) {
             .current_dir(root)
             .args(["cache", command])
             .arg(&bundle)
-            .envs(settings)
+            .envs(settings.iter().copied())
             .env("MBX_CACHE_DIR", store)
             .env_remove("CARGO_TARGET_DIR")
             .output()
@@ -13718,8 +13737,5 @@ fn export_leaves_out_crates_whose_macros_read_files(links: &str) {
         String::from_utf8(output.stdout).unwrap().trim(),
         "en=two ko=two"
     );
-    if links == "1" {
-        // Cargo still takes every other crate as built.
-        assert_eq!(compiled(&stats), 1, "{stats}");
-    }
+    stats
 }

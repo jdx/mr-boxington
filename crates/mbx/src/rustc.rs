@@ -317,8 +317,6 @@ fn compile_cached(
     // refuse is left as is, since parsing fails on it below anyway.
     let expanded = RustcInvocation::expand_arguments(arguments);
     let scanned = expanded.as_deref().unwrap_or(arguments);
-    // Before anything below can bypass.
-    crate::macro_files::mark(scanned, &working_dir);
     // A platform without native-link action caching still needs to observe a
     // build-script executable so execution caching can key it by its exact
     // bytes. Parsing it is safe: the linked output itself is not published.

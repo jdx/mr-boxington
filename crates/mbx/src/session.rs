@@ -2220,6 +2220,10 @@ pub fn run_rustc_shim() -> ExitCode {
     let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
     let (unit_id, dependencies) = crate::unit_graph::rustc_unit(&described, out_dir.as_deref());
     crate::phase_timing::identify(unit_id, dependencies);
+    // Here rather than in the cache attempt, which another wrapper can rule out.
+    if let Ok(working_dir) = std::env::current_dir() {
+        crate::macro_files::mark(&described, &working_dir);
+    }
     let mut bypassed = None;
     if std::env::var_os(PREVIOUS_RUSTC_WRAPPER_ENV).is_none()
         && (!is_workspace_wrapper || cacheable_workspace_wrapper)

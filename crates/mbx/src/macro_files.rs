@@ -35,6 +35,8 @@ const PACKAGE_VARIABLE: &[u8] = b"CARGO_MANIFEST_DIR";
 const NAMED_READERS: &[&str] = &["include_dir_macros"];
 /// Beside a library: whether crates that name it can call such a macro.
 const EXPORTS: &str = "mbx-macros";
+/// Beside a macro's library: the kept answer of [`library_finds_package`].
+const SCANNED: &str = "mbx-macro-scan";
 /// Beside a crate's outputs: its key covers its package's files.
 const READS: &str = "mbx-package-files";
 /// What the key calls the package's files. No file has this name.
@@ -73,9 +75,8 @@ fn mark_with(arguments: &[OsString], working_dir: &Path, out_dir: Option<&Path>)
                     .flatten()
                     .any(|directory| exports_any(directory, &readers))
             });
-        // As a dependent finds it from the `.rlib` or `.rmeta` it is given.
         set_marker(
-            &outputs.join(format!("lib{name}{suffix}.{EXPORTS}")),
+            &export_marker(&outputs.join(format!("lib{name}{suffix}.rlib"))),
             exports,
         );
     }
@@ -119,6 +120,14 @@ fn source_directory(arguments: &[OsString], working_dir: &Path) -> Option<PathBu
             && !argument.to_string_lossy().starts_with('-')
     })?;
     Some(working_dir.join(source).parent()?.to_path_buf())
+}
+
+/// Where the export marker of a library is, whichever of its files a
+/// dependent is given. A Windows DLL has no `lib` prefix.
+fn export_marker(library: &Path) -> PathBuf {
+    let stem = library.file_stem().unwrap_or_default().to_string_lossy();
+    let stem = stem.strip_prefix("lib").unwrap_or(&stem);
+    library.with_file_name(format!("lib{stem}.{EXPORTS}"))
 }
 
 fn set_marker(path: &Path, present: bool) {
@@ -200,14 +209,12 @@ fn reading_externs<'a>(
     externs
         .filter(|(_, path)| {
             let path = working_dir.join(path);
-            if path
-                .extension()
-                .is_some_and(|extension| extension == std::env::consts::DLL_EXTENSION)
-            {
-                library_finds_package(&path)
-            } else {
-                path.with_extension(EXPORTS).is_file()
-            }
+            // A `dylib` can export a macro too, without holding its code.
+            export_marker(&path).is_file()
+                || path
+                    .extension()
+                    .is_some_and(|extension| extension == std::env::consts::DLL_EXTENSION)
+                    && library_finds_package(&path)
         })
         .map(|(name, _)| name.to_owned())
         .collect()
@@ -231,7 +238,7 @@ fn library_finds_package(library: &Path) -> bool {
         Some(format!("{} {}", metadata.len(), modified.as_nanos()))
     };
     let before = stamp();
-    let answer = library.with_extension(EXPORTS);
+    let answer = library.with_extension(SCANNED);
     if let Some(before) = &before
         && let Ok(kept) = std::fs::read_to_string(&answer)
         && let Some((of, finds)) = kept.rsplit_once(' ')
@@ -290,13 +297,15 @@ fn source_exports(source: &str, names: &BTreeSet<String>) -> bool {
     candidate
         && source
             .parse::<TokenStream>()
-            .map_or(true, |tokens| tokens_export(tokens, names))
+            .map_or(true, |tokens| tokens_export(tokens, names, false))
 }
 
 /// What the path of a source outside the crate's directory is written with.
 const OUTSIDE: &[&str] = &["..", "CARGO_MANIFEST_DIR"];
 
-fn tokens_export(tokens: TokenStream, names: &BTreeSet<String>) -> bool {
+/// `argument` says that the tokens were given to a macro, which can export a
+/// crate or an item it is handed: any mention there counts except a call.
+fn tokens_export(tokens: TokenStream, names: &BTreeSet<String>, argument: bool) -> bool {
     let tokens = tokens.into_iter().collect::<Vec<_>>();
     let ident = |at: usize, text: &str| matches!(tokens.get(at), Some(TokenTree::Ident(found)) if found == text);
     let punct = |at: usize, text: char| matches!(tokens.get(at), Some(TokenTree::Punct(found)) if found.as_char() == text);
@@ -307,8 +316,22 @@ fn tokens_export(tokens: TokenStream, names: &BTreeSet<String>) -> bool {
         })
     };
     (0..tokens.len()).any(|at| {
-        if let TokenTree::Group(group) = &tokens[at] {
-            return tokens_export(group.stream(), names);
+        match &tokens[at] {
+            TokenTree::Group(group) => {
+                let given =
+                    at > 1 && punct(at - 1, '!') && matches!(&tokens[at - 2], TokenTree::Ident(_));
+                return tokens_export(group.stream(), names, argument || given);
+            }
+            TokenTree::Ident(name) if argument && names.contains(&name.to_string()) => {
+                let mut end = at + 1;
+                while punct(end, ':') && punct(end + 1, ':') {
+                    end += 3;
+                }
+                if !punct(end, '!') {
+                    return true;
+                }
+            }
+            _ => {}
         }
         if ident(at, "include") && punct(at + 1, '!') || ident(at, "path") && punct(at + 1, '=') {
             return outside(at + 2);
@@ -465,6 +488,8 @@ mod tests {
             "macro_rules! m { ($vis:vis) => { $vis use reader_macros::label; } }",
             "#[path = \"../exports.rs\"]\nmod exports;\npub use exports::*;",
             "include!(\"../exports.rs\");",
+            "macro_rules! m { ($r:ident) => { pub use $r::label; } }\nm!(reader_macros);",
+            "mod inner { m! { a, [reader_macros::label] } }",
             "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/exports.rs\"));",
         ] {
             assert!(exports(source), "{source}");
@@ -477,6 +502,7 @@ mod tests {
             "pub fn label() -> &'static str { reader_macros::label!() }",
             "pub use other::x;\nuse reader_macros::label;",
             "// pub use reader_macros::label;",
+            "fn f() { println!(\"{}\", reader_macros::label!(\"a\")) }",
             "pub const DIRECTORY: &str = env!(\"CARGO_MANIFEST_DIR\");\nfn f() { g(0..1) }",
         ] {
             assert!(!exports(source), "{source}");
@@ -504,6 +530,32 @@ mod tests {
         ));
         std::fs::write(&named, b"").unwrap();
         assert!(library_finds_package(&named));
+    }
+
+    /// The macro's code is in another library, so scanning finds nothing.
+    #[test]
+    fn a_dynamic_library_is_recognized_by_its_marker() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join(format!(
+            "{}facade-0123456789abcdef.{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_EXTENSION
+        ));
+        std::fs::write(&library, b"").unwrap();
+        let readers = || {
+            reading_externs(
+                std::iter::once(("facade", library.as_path())),
+                directory.path(),
+            )
+        };
+        assert!(readers().is_empty());
+        // The scan's own record is not a marker.
+        assert!(readers().is_empty());
+        let marker = directory
+            .path()
+            .join("libfacade-0123456789abcdef.mbx-macros");
+        std::fs::write(marker, b"").unwrap();
+        assert_eq!(readers(), BTreeSet::from(["facade".to_owned()]));
     }
 
     #[test]
