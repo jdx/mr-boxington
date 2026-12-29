@@ -52,7 +52,9 @@ A command is handed over when all of this is true:
 - The project's `origin` remote matches `elsewhere.projects`. The other machine
   runs the project's build scripts and tests, so list only code you trust there.
 - The load average of the last minute is at least `elsewhere.min_load` for each
-  CPU. The default is 1.0, which is a load of 32 on a machine with 32 CPUs.
+  CPU. The default is 0.5, which is a load of 16 on a machine with 32 CPUs. By
+  the time every CPU is busy, the commands that made it so have already started
+  here.
 - It is not known to be quick. mbx remembers how long each of the four kinds
   last took here in each workspace, and keeps those under
   `elsewhere.min_duration` (20 seconds).

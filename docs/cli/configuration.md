@@ -216,12 +216,12 @@ mbx remembers how long `test`, `nextest run`, `clippy`, and `check` last took he
 ### `elsewhere.min_load`
 
 - **Type:** `float`
-- **Default:** `1.0`
+- **Default:** `0.5`
 - **Set with:** `MBX_ELSEWHERE_MIN_LOAD`
 
 Load for each CPU from which on commands are handed over.
 
-Compared with the average of the last minute. With 1.0, a machine with 32 CPUs hands over from a load of 32. 0 always hands over.
+Compared with the average of the last minute. With 0.5, a machine with 32 CPUs hands over from a load of 16. 0 always hands over.
 
 ### `elsewhere.projects`
 

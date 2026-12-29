@@ -630,9 +630,9 @@ struct RawElsewhere {
     projects: Option<Vec<String>>,
     /// Load for each CPU from which on commands are handed over.
     ///
-    /// Compared with the average of the last minute. With 1.0, a machine with
-    /// 32 CPUs hands over from a load of 32. 0 always hands over.
-    #[usage(env = "MBX_ELSEWHERE_MIN_LOAD", default = 1.0)]
+    /// Compared with the average of the last minute. With 0.5, a machine with
+    /// 32 CPUs hands over from a load of 16. 0 always hands over.
+    #[usage(env = "MBX_ELSEWHERE_MIN_LOAD", default = 0.5)]
     min_load: f64,
     /// Keep a command here if it last took less than this, such as `20s`.
     ///
