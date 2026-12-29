@@ -1,4 +1,4 @@
-use eyre::{Context, Result, bail};
+use jdx_err::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -306,7 +306,7 @@ pub(super) fn dispatch() -> Result<()> {
             .get(3)
             .and_then(|s| s.to_str())
             .filter(|s| token(s))
-            .ok_or_else(|| eyre::eyre!("invalid generation"))?;
+            .ok_or_else(|| jdx_err::err!("invalid generation"))?;
         watchdog(state, group, generation)
     } else {
         bail!("unknown control role")
@@ -532,7 +532,7 @@ fn control(
     use super::policy::Change;
     let pool = state
         .parent()
-        .ok_or_else(|| eyre::eyre!("missing scheduler pool"))?;
+        .ok_or_else(|| jdx_err::err!("missing scheduler pool"))?;
     let now = crate::pressure::now_ms();
     let mut registrar = fslock::LockFile::open(&pool.join("pool.lock"))?;
     // Never block the control heartbeat behind an admission process.

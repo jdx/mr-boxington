@@ -1,6 +1,6 @@
 #[cfg(windows)]
-use eyre::Context;
-use eyre::Result;
+use jdx_err::Context;
+use jdx_err::Result;
 use log::debug;
 use mbx_cache_core::CacheAgent;
 use std::path::Path;
@@ -36,7 +36,7 @@ struct ListenerBindError {
 #[derive(Debug)]
 struct TransportUnavailable {
     socket: ListenerBindError,
-    fifo: eyre::Report,
+    fifo: jdx_err::Report,
 }
 
 #[cfg(unix)]
@@ -109,7 +109,7 @@ pub(crate) fn socket_bind_unavailable(error: &std::io::Error) -> bool {
 /// Whether session startup failed because this environment cannot bind the
 /// local listener the compiler shims need.
 #[cfg(unix)]
-pub(crate) fn listener_unavailable(error: &eyre::Report) -> bool {
+pub(crate) fn listener_unavailable(error: &jdx_err::Report) -> bool {
     error.chain().any(|cause| {
         cause
             .downcast_ref::<ListenerBindError>()
@@ -119,7 +119,7 @@ pub(crate) fn listener_unavailable(error: &eyre::Report) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn listener_unavailable(_error: &eyre::Report) -> bool {
+pub(crate) fn listener_unavailable(_error: &jdx_err::Report) -> bool {
     false
 }
 
@@ -164,7 +164,7 @@ pub(super) async fn spawn_server(
                 accepted = listener.accept() => {
                     let (stream, _) = match accepted {
                         Ok(accepted) => accepted,
-                        Err(error) => break Err(eyre::Report::from(error)),
+                        Err(error) => break Err(jdx_err::Report::from(error)),
                     };
                     let agent = agent.clone();
                     let task = Arc::clone(&task);
@@ -213,7 +213,7 @@ fn spawn_fifo_server(
                 _ = poll.tick() => {
                     let entries = match std::fs::read_dir(&directory) {
                         Ok(entries) => entries,
-                        Err(error) => break Err(eyre::Report::from(error)),
+                        Err(error) => break Err(jdx_err::Report::from(error)),
                     };
                     for entry in entries.filter_map(std::result::Result::ok) {
                         let path = entry.path();
@@ -243,7 +243,7 @@ fn spawn_fifo_server(
                                         if let Err(error) = agent.handle_connection(stream).await {
                                             debug!("cache agent FIFO connection failed: {error}");
                                         }
-                                        Ok::<(), eyre::Report>(())
+                                        Ok::<(), jdx_err::Report>(())
                                     })
                                 })();
                                 let _ = finished_tx.send(result);
@@ -259,10 +259,10 @@ fn spawn_fifo_server(
                             }
                         };
                         connections.spawn(async move {
-                            let result = finished_rx.await.map_err(eyre::Report::from)?;
+                            let result = finished_rx.await.map_err(jdx_err::Report::from)?;
                             thread
                                 .join()
-                                .map_err(|_| eyre::eyre!("cache agent FIFO thread panicked"))?;
+                                .map_err(|_| jdx_err::err!("cache agent FIFO thread panicked"))?;
                             result
                         });
                     }
@@ -324,7 +324,7 @@ fn accept_fifo_client(directory: &Path) -> Result<(std::fs::File, std::fs::File)
     let deadline = std::time::Instant::now() + FIFO_CONNECT_DEADLINE;
     while !directory.join(FIFO_READY).exists() {
         if std::time::Instant::now() >= deadline {
-            eyre::bail!("timed out waiting for a FIFO cache client");
+            jdx_err::bail!("timed out waiting for a FIFO cache client");
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
@@ -452,7 +452,7 @@ mod tests {
             std::io::ErrorKind::PermissionDenied,
             std::io::ErrorKind::Unsupported,
         ] {
-            let error = eyre::Report::from(ListenerBindError {
+            let error = jdx_err::Report::from(ListenerBindError {
                 path: "/tmp/cache-agent.sock".into(),
                 source: std::io::Error::from(kind),
             });
@@ -495,7 +495,7 @@ mod tests {
 
     #[test]
     fn an_address_collision_remains_a_startup_error() {
-        let error = eyre::Report::from(ListenerBindError {
+        let error = jdx_err::Report::from(ListenerBindError {
             path: "/tmp/cache-agent.sock".into(),
             source: std::io::Error::from(std::io::ErrorKind::AddrInUse),
         });
@@ -619,7 +619,7 @@ pub(super) async fn spawn_server(
             tokio::select! {
                 connected = pipe.connect() => {
                     if let Err(error) = connected {
-                        break Err(eyre::Report::from(error));
+                        break Err(jdx_err::Report::from(error));
                     }
                     match create_named_pipe(&server_endpoint, false) {
                         Ok(prepared) => next_server = Some(prepared),

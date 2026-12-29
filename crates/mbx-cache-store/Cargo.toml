@@ -9,7 +9,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
-eyre = "0.6"
+jdx-err = "0.1"
 fslock = "0.2"
 log = "0.4"
 mbx-cache-core = { path = "../mbx-cache-core", version = "0.27.0", default-features = false }

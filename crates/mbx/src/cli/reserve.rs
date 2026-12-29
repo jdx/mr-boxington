@@ -3,7 +3,7 @@
 use super::cargo::exit_code;
 use crate::config::{Config, SchedulerPriority};
 use bytesize::ByteSize;
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use std::process::{Command, ExitCode};
 
 #[derive(usage_rs::Args)]
@@ -45,10 +45,10 @@ pub(super) fn run(config: &Config, args: ReserveArgs) -> Result<ExitCode> {
 
 fn run_direct(config: &Config, args: ReserveArgs) -> Result<ExitCode> {
     let Some((program, arguments)) = args.command.split_first() else {
-        eyre::bail!("reserve needs a command to run")
+        jdx_err::bail!("reserve needs a command to run")
     };
     let Some(pool) = crate::scheduler::reservation_pool(config, args.priority) else {
-        eyre::bail!("reserve needs scheduler.enabled")
+        jdx_err::bail!("reserve needs scheduler.enabled")
     };
     let (permit, admission) =
         pool.reserve_observed(args.cpus, args.memory.map(|memory| memory.as_u64()))?;
@@ -68,13 +68,13 @@ fn run_direct(config: &Config, args: ReserveArgs) -> Result<ExitCode> {
     // itself before exec and refuses to start the command.
     guard.refuse_start_if_signalled(&mut command);
     let status = match command.spawn() {
-        Ok(mut child) => child.wait().map_err(eyre::Report::from),
+        Ok(mut child) => child.wait().map_err(jdx_err::Report::from),
         Err(error) => match guard.pending() {
             Some(signal) if error.kind() == std::io::ErrorKind::Interrupted => {
                 drop(permit);
                 guard.end_by(signal);
             }
-            _ => Err(eyre::Report::from(error)),
+            _ => Err(jdx_err::Report::from(error)),
         },
     }
     .wrap_err_with(|| format!("failed to run {program}"));

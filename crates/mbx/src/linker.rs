@@ -12,7 +12,7 @@
 //! link resolves against.
 
 use crate::session;
-use eyre::{Context, Result, bail};
+use jdx_err::{Context, Result, bail};
 use mbx_cache_core::{AgentRequest, AgentResponse, CacheDigest, PinnedFile, canonical_json};
 use mbx_cache_rustc::LinkerIdentity;
 use std::collections::{BTreeMap, BTreeSet};
@@ -382,7 +382,7 @@ impl DriverPrefix {
             };
             let path = directory.join(known);
             let pin = PinnedFile::describe(path.clone())
-                .ok_or_else(|| eyre::eyre!("failed to describe the linker {}", path.display()))?;
+                .ok_or_else(|| jdx_err::err!("failed to describe the linker {}", path.display()))?;
             linkers.insert(*known, pin);
         }
         Ok(Self {
@@ -948,7 +948,7 @@ fn probe(
     let identity = LinkerIdentity {
         driver: driver
             .to_str()
-            .ok_or_else(|| eyre::eyre!("the linker driver path is not valid UTF-8"))?
+            .ok_or_else(|| jdx_err::err!("the linker driver path is not valid UTF-8"))?
             .to_owned(),
         driver_version: run(driver, &["--version"])?,
         linker_version,
@@ -989,7 +989,7 @@ fn bundled_rust_lld(
     let host = report
         .lines()
         .find_map(|line| line.strip_prefix("host: "))
-        .ok_or_else(|| eyre::eyre!("rustc did not report its host"))?
+        .ok_or_else(|| jdx_err::err!("rustc did not report its host"))?
         .trim()
         .to_owned();
     let Some(file_name) = linker.file_name() else {
@@ -1115,14 +1115,14 @@ fn probe_windows(linker: &Path) -> Result<LinkerIdentity> {
                 .wrap_err("failed to find `cl.exe` for the MSVC toolchain identity")?;
             let report = run_allowing_status(&cl, &["/Bv"])?;
             msvc_toolset_identity(&report)
-                .ok_or_else(|| eyre::eyre!("{} did not report its compiler passes", cl.display()))
+                .ok_or_else(|| jdx_err::err!("{} did not report its compiler passes", cl.display()))
         },
         windows_sdk_identity,
     )?;
     Ok(LinkerIdentity {
         driver: linker
             .to_str()
-            .ok_or_else(|| eyre::eyre!("the linker path is not valid UTF-8"))?
+            .ok_or_else(|| jdx_err::err!("the linker path is not valid UTF-8"))?
             .to_owned(),
         driver_version,
         linker_version,
@@ -1602,7 +1602,7 @@ fn resolve_driver_link(
         .then(|| parse_link_command(&report))
         .flatten()
         .ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "the linker driver {} did not say which linker it runs",
                 driver.display()
             )
@@ -1911,7 +1911,7 @@ fn locate_printed(printed: &Path, search: Option<&SearchDirs>) -> Result<Located
     }
     let name = printed
         .file_name()
-        .ok_or_else(|| eyre::eyre!("the linker driver named no linker"))?;
+        .ok_or_else(|| jdx_err::err!("the linker driver named no linker"))?;
     Located::program(name, printed, search)
         .wrap_err_with(|| format!("failed to find the linker `{}`", printed.display()))
 }
@@ -2114,7 +2114,7 @@ fn sdk_identity_for(root: Option<String>) -> Result<Option<String>> {
         store_sdk_identity(Path::new(root), Path::new(NIX_STORE))
     };
     describe().or_else(from_store).map(Some).ok_or_else(|| {
-        eyre::eyre!("the macOS SDK could not be identified, so its links cannot be either")
+        jdx_err::err!("the macOS SDK could not be identified, so its links cannot be either")
     })
 }
 

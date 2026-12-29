@@ -1,6 +1,6 @@
 use super::cargo::{CARGO_TARGET_DIR_ENV, cargo_roots, exit_code};
 use crate::config::Config;
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -92,7 +92,7 @@ pub fn run_cargo_shim() -> Result<ExitCode> {
         return Ok(code);
     }
     let shim_dir = super::setup_install_dir()
-        .ok_or_else(|| eyre::eyre!("the platform data directory could not be located"))?;
+        .ok_or_else(|| jdx_err::err!("the platform data directory could not be located"))?;
     let configured_shim = shim_dir.join(if cfg!(windows) { "cargo.exe" } else { "cargo" });
     let configured_cargo = std::env::var_os("CARGO");
     // What blaze is given as its Cargo, so that the builds it hands to Cargo
@@ -168,7 +168,7 @@ pub fn run_cargo_shim() -> Result<ExitCode> {
             FailedProbe::Passthrough => return run_real_cargo(&real_cargo, &arguments),
             FailedProbe::Reject(retry_reason) => {
                 let reason = probe_failure_reason(reason, retry_reason);
-                eyre::bail!(
+                jdx_err::bail!(
                     "could not verify Cargo build storage: metadata probing failed; run cargo metadata --no-deps --format-version 1 with the same manifest and configuration options to diagnose it: {reason}"
                 )
             }
@@ -315,7 +315,7 @@ impl CargoProbe {
     pub(super) fn finish<T>(self, result: Result<T>) -> Result<T> {
         match result {
             Err(error) => Err(read_loop_note_at(&self.note)
-                .map_or(error, |note| eyre::Report::new(ProbeLoop(note)))),
+                .map_or(error, |note| jdx_err::Report::new(ProbeLoop(note)))),
             result => result,
         }
     }
@@ -385,13 +385,13 @@ fn charge_loop_retry_at(note: &Path, activate: bool) -> Result<()> {
             file.read_exact(&mut bytes)?;
             u64::from_le_bytes(bytes)
         }
-        _ => eyre::bail!("invalid Cargo recursion guard state"),
+        _ => jdx_err::bail!("invalid Cargo recursion guard state"),
     };
     let active = activate || state & (1 << 63) != 0;
     let count = (state & !(1 << 63)) as usize;
     if count >= MAX_CARGO_LOOP_RETRIES {
         let diagnosis = read_loop_note_at(note).unwrap_or_default();
-        eyre::bail!(
+        jdx_err::bail!(
             "mbx re-entered its Cargo shim too many times: stopped after {count} retries in a failed invocation tree. {diagnosis}"
         );
     }
@@ -449,7 +449,7 @@ fn next_cargo_selection(
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>()
             .join(" -> ");
-        eyre::bail!(
+        jdx_err::bail!(
             "mbx re-entered its Cargo shim {depth} times: the Cargo it selected from {source} ({}) runs mbx again. Selected so far: {chain}. Set CARGO in the outer wrapper to the real Cargo, or remove the wrapper that runs mbx from PATH",
             Path::new(real_cargo).display()
         );
@@ -620,16 +620,16 @@ pub(super) enum FailedProbe {
     /// Hand the invocation to Cargo as it was typed.
     Passthrough,
     /// Refuse it, carrying the expanded probe's failure if it was retried.
-    Reject(Option<eyre::Report>),
+    Reject(Option<jdx_err::Report>),
 }
 
 pub(super) fn probe_failure_reason(
-    original: eyre::Report,
-    retry: Option<eyre::Report>,
-) -> eyre::Report {
+    original: jdx_err::Report,
+    retry: Option<jdx_err::Report>,
+) -> jdx_err::Report {
     match retry {
         Some(retry) if original.is::<ProbeLoop>() => {
-            eyre::eyre!("{original:#}\nExpanded alias metadata also failed: {retry:#}")
+            jdx_err::err!("{original:#}\nExpanded alias metadata also failed: {retry:#}")
         }
         Some(retry) => retry,
         None => original,
@@ -1082,7 +1082,7 @@ fn missing_real_cargo(excluded: &Path, rustup: Option<&Path>) -> Result<OsString
     let checked = rustup.map_or_else(String::new, |candidate| {
         format!(" or at {}", candidate.display())
     });
-    eyre::bail!(
+    jdx_err::bail!(
         "could not find the real Cargo on PATH{checked} after excluding {}. Add the directory holding Cargo to PATH, or set CARGO to its absolute path",
         excluded.display()
     )

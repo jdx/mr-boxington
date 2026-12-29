@@ -12,7 +12,7 @@
 //! compile-fail suites, mbx's own integration tests -- would hold permits
 //! while its compilers waited for more, and two of them could hold the whole
 //! pool between them and wait on each other forever.
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -624,10 +624,10 @@ pub fn dispatch() -> Option<ExitCode> {
     let result = (|| -> Result<ExitCode> {
         let triple = arguments
             .next()
-            .ok_or_else(|| eyre::eyre!("missing target triple"))?;
+            .ok_or_else(|| jdx_err::err!("missing target triple"))?;
         let executable = arguments
             .next()
-            .ok_or_else(|| eyre::eyre!("Cargo supplied no test binary"))?;
+            .ok_or_else(|| jdx_err::err!("Cargo supplied no test binary"))?;
         let rest: Vec<OsString> = arguments.collect();
         let mut overlay = inherited_overlay();
         let runner = overlay.runners.remove(&*triple.to_string_lossy()).flatten();

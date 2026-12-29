@@ -34,44 +34,43 @@ fn main() -> ExitCode {
         return mbx::session::run_cc_shim(language);
     }
 
+    let renderer = jdx_err::Renderer::new();
+
     match mbx::cli::launch::recover_cli() {
         Ok(Some(code)) => return code,
         Ok(None) => {}
         Err(error) => {
-            eprintln!("mbx[error]: failed to recover build environment: {error:#}");
-            return ExitCode::FAILURE;
+            return renderer
+                .handle_exit(Err(error.wrap_err("failed to recover build environment")));
         }
     }
     mbx::cli::launch::remember_caller();
     let cargo_shim = mbx::cli::is_cargo_shim();
 
     // Top-level help and version terminate during argument parsing. Avoid
-    // constructing the logger for those read-only paths: it cannot emit
-    // anything before the parser exits, so the setup is unnecessary work.
+    // constructing the logger or panic hook for those read-only paths: they
+    // exit during argument parsing, so the setup is unnecessary work.
     if cargo_shim
         || !matches!(
             std::env::args_os().nth(1).as_deref(),
             Some(arg) if arg == "--help" || arg == "-h" || arg == "--version" || arg == "-V"
         )
     {
+        jdx_err::PanicHook::new()
+            .app("mbx", env!("CARGO_PKG_VERSION"))
+            .issues_url("https://github.com/jdx/mr-boxington/issues")
+            .install();
         mbx::logging::init();
     }
 
-    if cargo_shim {
-        return match mbx::cli::run_cargo_shim() {
-            Ok(code) => code,
-            Err(error) => {
-                eprintln!("mbx[error]: {error:#}");
-                ExitCode::FAILURE
-            }
-        };
-    }
+    let result = if cargo_shim {
+        mbx::cli::run_cargo_shim()
+    } else {
+        mbx::cli::run()
+    };
 
-    match mbx::cli::run() {
+    match result {
         Ok(code) => code,
-        Err(error) => {
-            eprintln!("mbx[error]: {error:#}");
-            ExitCode::FAILURE
-        }
+        Err(error) => renderer.handle_exit(Err(error)),
     }
 }

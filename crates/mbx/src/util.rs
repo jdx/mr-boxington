@@ -1,4 +1,4 @@
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use mbx_cache_core::FileSnapshot;
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -311,7 +311,7 @@ fn write_atomic_with(
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| eyre::eyre!("path has no parent: {}", path.display()))?;
+        .ok_or_else(|| jdx_err::err!("path has no parent: {}", path.display()))?;
     std::fs::create_dir_all(parent)
         .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
     let mut temporary = builder.prefix(".mbx-").tempfile_in(parent)?;
@@ -336,7 +336,7 @@ pub fn write_advisory(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| eyre::eyre!("path has no parent: {}", path.display()))?;
+        .ok_or_else(|| jdx_err::err!("path has no parent: {}", path.display()))?;
     std::fs::create_dir_all(parent)
         .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
     let mut temporary = mbx_cache_core::shared_tempfile_builder()

@@ -762,7 +762,7 @@ impl FakeStore {
 
 /// Lets a test hand a store over and still look at it afterwards.
 impl<S: ManifestStore> ManifestStore for &S {
-    async fn get(&self, key: &CacheDigest) -> eyre::Result<Option<RemoteActionManifest>> {
+    async fn get(&self, key: &CacheDigest) -> jdx_err::Result<Option<RemoteActionManifest>> {
         (**self).get(key).await
     }
 
@@ -771,19 +771,19 @@ impl<S: ManifestStore> ManifestStore for &S {
         key: &CacheDigest,
         bytes: &[u8],
         etag: Option<&str>,
-    ) -> eyre::Result<ManifestPutOutcome> {
+    ) -> jdx_err::Result<ManifestPutOutcome> {
         (**self).put(key, bytes, etag).await
     }
 
-    async fn put_unconditionally(&self, key: &CacheDigest, bytes: &[u8]) -> eyre::Result<()> {
+    async fn put_unconditionally(&self, key: &CacheDigest, bytes: &[u8]) -> jdx_err::Result<()> {
         (**self).put_unconditionally(key, bytes).await
     }
 }
 
 impl ManifestStore for FakeStore {
-    async fn get(&self, _key: &CacheDigest) -> eyre::Result<Option<RemoteActionManifest>> {
+    async fn get(&self, _key: &CacheDigest) -> jdx_err::Result<Option<RemoteActionManifest>> {
         if self.fail || self.unreadable {
-            eyre::bail!("refused");
+            jdx_err::bail!("refused");
         }
         Ok(self
             .current
@@ -798,9 +798,9 @@ impl ManifestStore for FakeStore {
         _key: &CacheDigest,
         bytes: &[u8],
         etag: Option<&str>,
-    ) -> eyre::Result<ManifestPutOutcome> {
+    ) -> jdx_err::Result<ManifestPutOutcome> {
         if self.fail {
-            eyre::bail!("refused");
+            jdx_err::bail!("refused");
         }
         self.puts.lock().unwrap().push(etag.map(str::to_string));
         tokio::time::sleep(self.delay).await;
@@ -823,7 +823,7 @@ impl ManifestStore for FakeStore {
         Ok(ManifestPutOutcome::Stored)
     }
 
-    async fn put_unconditionally(&self, _key: &CacheDigest, bytes: &[u8]) -> eyre::Result<()> {
+    async fn put_unconditionally(&self, _key: &CacheDigest, bytes: &[u8]) -> jdx_err::Result<()> {
         self.replace(bytes.to_vec());
         Ok(())
     }

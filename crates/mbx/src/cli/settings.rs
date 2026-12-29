@@ -1,7 +1,7 @@
 use crate::config::{
     check_global_file, config_error_header, config_file_path, resolve_settings, settings_registry,
 };
-use eyre::{Context, Result, bail, eyre};
+use jdx_err::{Context, Result, bail, err};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use toml_edit::{DocumentMut, Item, TableLike};
@@ -302,7 +302,7 @@ fn parse(meta: &PropMeta, raw: &str) -> Result<Value> {
         None => Value::String(raw.to_owned()),
     };
     let value = meta.ty.coerce(text).map_err(|error| {
-        eyre!(
+        err!(
             "invalid {}: expected {}, found `{}`",
             meta.key,
             error.expected,
@@ -340,7 +340,7 @@ fn toml_value(value: &Value) -> toml_edit::Value {
 
 fn file_path() -> Result<PathBuf> {
     config_file_path()
-        .ok_or_else(|| eyre!("the platform configuration directory could not be located"))
+        .ok_or_else(|| err!("the platform configuration directory could not be located"))
 }
 
 fn read(path: &Path) -> Result<DocumentMut> {
@@ -352,7 +352,7 @@ fn read(path: &Path) -> Result<DocumentMut> {
         }
     };
     contents.parse().map_err(|error: toml_edit::TomlError| {
-        eyre!(
+        err!(
             "failed to parse {}: {}",
             path.display(),
             config_error_header(&error.to_string())
@@ -390,7 +390,7 @@ fn parent_table<'a>(
         inline = item.is_inline_table();
         table = item
             .as_table_like_mut()
-            .ok_or_else(|| eyre!("{group} in {} is not a table", path.display()))?;
+            .ok_or_else(|| err!("{group} in {} is not a table", path.display()))?;
     }
     Ok(Some((table, name, inline)))
 }

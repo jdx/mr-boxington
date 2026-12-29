@@ -1,7 +1,7 @@
 //! Installation and connectivity diagnostics.
 
 use crate::config::Config;
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};

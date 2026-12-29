@@ -7,7 +7,7 @@
 //! adapter and everything here is driven by a plain file list.
 
 use crate::session::{self, STAGING_ENV};
-use eyre::{Result, WrapErr as _, bail};
+use jdx_err::{Result, WrapErr as _, bail};
 use mbx_cache_core::{
     ActionDiagnostic, AgentRequest, AgentResponse, CacheDigest, CacheFileNode, RestoreStats,
     canonical_json,
@@ -971,7 +971,7 @@ fn replace_with_writable_copy(path: &Path) -> Result<()> {
     let modified = std::fs::metadata(path)?.modified()?;
     let parent = path
         .parent()
-        .ok_or_else(|| eyre::eyre!("output has no parent"))?;
+        .ok_or_else(|| jdx_err::err!("output has no parent"))?;
     let temporary = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
     // Takes the source's mode along, executable bit included.
     std::fs::copy(path, &temporary)?;

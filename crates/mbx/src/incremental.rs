@@ -1,7 +1,7 @@
 //! Persistent per-checkout state for learned incremental compilation.
 
 use crate::retired::{self, RetiredTree};
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use mbx_cache_core::CacheDigest;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -138,7 +138,7 @@ fn discard_pre_copy_state(root: &Path) -> Result<()> {
                         entry
                             .file_name()
                             .into_string()
-                            .map_err(|_| eyre::eyre!("incremental checkout name is not UTF-8"))?,
+                            .map_err(|_| jdx_err::err!("incremental checkout name is not UTF-8"))?,
                     );
                 }
             }
@@ -169,7 +169,7 @@ fn discard_pre_copy_state(root: &Path) -> Result<()> {
                 || key == LOCKS_DIR
                 || retired::is_retired_name(key.as_ref())
             {
-                eyre::bail!("invalid incremental checkout key {key:?}");
+                jdx_err::bail!("invalid incremental checkout key {key:?}");
             }
             let locks = lock_dir(root, &key);
             if probe_leases(&locks, true)? {
@@ -1597,7 +1597,7 @@ fn remove_sessions(unit: &Path, why: Emptied) -> Result<()> {
             if !std::fs::symlink_metadata(&session.directory)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
             {
-                eyre::bail!("{} could not be removed", session.directory.display());
+                jdx_err::bail!("{} could not be removed", session.directory.display());
             }
             // Now, not after the loop: a later session may fail to go.
             mark();
@@ -1813,7 +1813,7 @@ fn acquire_lease(root: &Path, key: &str) -> Result<ActiveLease> {
         .open(&path)?;
     let mut lock = fslock::LockFile::open(&path)?;
     if !lock.try_lock()? {
-        eyre::bail!("the incremental lease {} is already held", path.display());
+        jdx_err::bail!("the incremental lease {} is already held", path.display());
     }
     drop(registrar);
     Ok(ActiveLease {

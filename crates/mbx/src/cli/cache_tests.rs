@@ -82,7 +82,7 @@ fn interactive_removal_continues_after_a_workspace_fails() {
     let exit = cache_remove_selected_with(&[first.clone(), second.clone()], |workspace| {
         attempted.push(workspace.to_owned());
         if workspace == first {
-            eyre::bail!("target is busy");
+            jdx_err::bail!("target is busy");
         }
         Ok(())
     });

@@ -3,7 +3,7 @@ use super::exec::discover_project_root;
 use crate::config::Config;
 use crate::{store, target, workspace_state};
 use bytesize::ByteSize;
-use eyre::Result;
+use jdx_err::Result;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -221,7 +221,7 @@ pub(super) fn cache_import(config: &Config, archive: &Path) -> Result<()> {
                 &roots.workspace_root,
             )?
             .ok_or_else(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "another command is using the target directory for {}; retry when it finishes",
                     roots.workspace_root.display()
                 )
@@ -326,7 +326,7 @@ pub(super) fn cache_stats(config: &Config, json: bool) -> Result<()> {
     let incremental = crate::incremental::stats(&config.cache_dir.join("incremental"))?;
     let generated_root = config.cache_dir.join(crate::out_dir::ROOT);
     let generated = crate::out_dir::stats(&generated_root).ok_or_else(|| {
-        eyre::eyre!(
+        jdx_err::err!(
             "generated source trees under {} could not be listed",
             generated_root.display()
         )
@@ -335,7 +335,7 @@ pub(super) fn cache_stats(config: &Config, json: bool) -> Result<()> {
     let build_server_state = crate::build_server::inputs::state_dir(&config.cache_dir);
     let build_server =
         crate::build_server::inputs::stats(&build_server_state).ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "build-server inputs under {} could not be listed",
                 build_server_state.display()
             )
@@ -676,7 +676,7 @@ pub(super) fn cache_remove(config: &Config, workspace: &Path) -> Result<()> {
 
 fn cache_remove_interactive(config: &Config) -> Result<ExitCode> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        eyre::bail!(
+        jdx_err::bail!(
             "--interactive requires a terminal; use `mbx cache remove <WORKSPACE>` instead"
         );
     }

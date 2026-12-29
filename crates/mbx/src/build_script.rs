@@ -9,7 +9,7 @@ use crate::materialize::{
 };
 use crate::package_files::{self, Listing, State as PackageFileState};
 use crate::session;
-use eyre::{Context as _, Result, bail};
+use jdx_err::{Context as _, Result, bail};
 use mbx_cache_core::{
     ActionPrediction, AgentRequest, AgentResponse, CacheDigest, CacheDirectory, CacheDirectoryNode,
     CacheFileNode, CacheSymlinkNode, FileDigestCache, FileDigestResolution, FileDigestScope,
@@ -820,9 +820,9 @@ pub(crate) fn run_real() -> ExitCode {
 
 pub(crate) fn run() -> Result<ExitCode> {
     let invoked = session::build_script_invocation_path()
-        .ok_or_else(|| eyre::eyre!("build-script shim has no argv0"))?;
+        .ok_or_else(|| jdx_err::err!("build-script shim has no argv0"))?;
     let real = session::find_build_script_real_path(&invoked)
-        .ok_or_else(|| eyre::eyre!("preserved build script is missing"))?;
+        .ok_or_else(|| jdx_err::err!("preserved build script is missing"))?;
     let action_path = build_script_action_path(&real);
     let action_bytes = std::fs::read(&action_path)?;
     let binary_action: CacheDigest = serde_json::from_slice(&action_bytes)?;
@@ -1160,9 +1160,9 @@ fn record_prediction(
 fn prediction_payload(prediction: &Prediction) -> Result<String> {
     let mut payload = serde_json::to_value(prediction)?;
     if prediction.version == 1 {
-        let object = payload
-            .as_object_mut()
-            .ok_or_else(|| eyre::eyre!("build-script prediction did not serialize to an object"))?;
+        let object = payload.as_object_mut().ok_or_else(|| {
+            jdx_err::err!("build-script prediction did not serialize to an object")
+        })?;
         object.remove("default_package");
     }
     Ok(String::from_utf8(canonical_json(&payload)?)?)
@@ -1475,7 +1475,7 @@ fn build_action(
                 .map(|value| {
                     value
                         .into_string()
-                        .map_err(|_| eyre::eyre!("environment input is not UTF-8: {name}"))
+                        .map_err(|_| jdx_err::err!("environment input is not UTF-8: {name}"))
                 })
                 .transpose()?
                 .map(|value| environment_digest(&value, &mappings));
@@ -1656,7 +1656,7 @@ impl CompilationInputs {
     ) -> Result<Self> {
         let unit = out_dir
             .parent()
-            .ok_or_else(|| eyre::eyre!("OUT_DIR has no parent"))?;
+            .ok_or_else(|| jdx_err::err!("OUT_DIR has no parent"))?;
         // Cargo 1.100 moved the recorded output from `output` to `run/stdout`.
         let output = if unit.join("run").is_dir() {
             unit.join("run/stdout")
@@ -1770,7 +1770,7 @@ impl CompilationInputs {
                 .map(|value| {
                     value
                         .into_string()
-                        .map_err(|_| eyre::eyre!("environment input is not UTF-8: {name}"))
+                        .map_err(|_| jdx_err::err!("environment input is not UTF-8: {name}"))
                 })
                 .transpose()?
                 // Cargo's `OUT_DIR` names the checkout; the placeholder lets
@@ -2116,7 +2116,7 @@ pub(crate) fn compilation_file_digests(
             let digest = observed
                 .resolution
                 .into_digest()
-                .ok_or_else(|| eyre::eyre!("content digest resolution returned no digest"))?;
+                .ok_or_else(|| jdx_err::err!("content digest resolution returned no digest"))?;
             if let Some(file) = observed.cache_identity
                 && file.len == digest.size
             {
@@ -2129,7 +2129,7 @@ pub(crate) fn compilation_file_digests(
         } else {
             digest_file(FileDigestScope::Content, &path)?
                 .into_digest()
-                .ok_or_else(|| eyre::eyre!("content digest resolution returned no digest"))?
+                .ok_or_else(|| jdx_err::err!("content digest resolution returned no digest"))?
         };
         files.insert(path, digest);
     }
@@ -3098,7 +3098,7 @@ fn names_unmapped_path(stream: &[u8], mappings: &[PathMapping], paths: &[String]
 
 fn publish(action: &CacheDigest, action_bytes: &[u8], stdout: &[u8], stderr: &[u8]) -> Result<()> {
     let out_dir = PathBuf::from(
-        std::env::var_os("OUT_DIR").ok_or_else(|| eyre::eyre!("build script has no OUT_DIR"))?,
+        std::env::var_os("OUT_DIR").ok_or_else(|| jdx_err::err!("build script has no OUT_DIR"))?,
     );
     let staging = staging_directory()?;
     let mut blobs = Vec::new();
@@ -3174,7 +3174,7 @@ fn store_directory(
         let name = entry
             .file_name()
             .into_string()
-            .map_err(|_| eyre::eyre!("OUT_DIR entry name is not UTF-8"))?;
+            .map_err(|_| jdx_err::err!("OUT_DIR entry name is not UTF-8"))?;
         let path = entry.path();
         let metadata = std::fs::symlink_metadata(&path)?;
         if metadata.file_type().is_symlink() {
@@ -3253,10 +3253,10 @@ fn restore(
     }
     let metadata_digest = result
         .metadata
-        .ok_or_else(|| eyre::eyre!("cached build-script result has no metadata"))?;
+        .ok_or_else(|| jdx_err::err!("cached build-script result has no metadata"))?;
     let root = result
         .output_root
-        .ok_or_else(|| eyre::eyre!("cached build-script result has no output tree"))?;
+        .ok_or_else(|| jdx_err::err!("cached build-script result has no output tree"))?;
     let roots = find_blobs(&[action.clone(), metadata_digest.clone()])?;
     if read_verified_blob(&roots[0], action, "build-script action")? != action_bytes {
         bail!("cached build-script action descriptor differs");
@@ -3270,7 +3270,7 @@ fn restore(
     let stdout = read_verified_blob(&streams[0], &metadata.stdout, "build-script stdout")?;
     let stderr = read_verified_blob(&streams[1], &metadata.stderr, "build-script stderr")?;
     let out_dir = PathBuf::from(
-        std::env::var_os("OUT_DIR").ok_or_else(|| eyre::eyre!("build script has no OUT_DIR"))?,
+        std::env::var_os("OUT_DIR").ok_or_else(|| jdx_err::err!("build script has no OUT_DIR"))?,
     );
     let mappings = build_script_mappings();
     let stdout = denormalize_output_text(&stdout, &mappings);
@@ -3289,7 +3289,7 @@ fn restore(
     let stderr = denormalize_output_text(&stderr, &mappings);
     let parent = out_dir
         .parent()
-        .ok_or_else(|| eyre::eyre!("OUT_DIR has no parent"))?;
+        .ok_or_else(|| jdx_err::err!("OUT_DIR has no parent"))?;
     std::fs::create_dir_all(parent)?;
     let staged = tempfile::tempdir_in(parent)?;
     let started = Instant::now();

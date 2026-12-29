@@ -1,6 +1,6 @@
 use super::VERSION;
 use crate::config::Config;
-use eyre::{Context, Result, bail};
+use jdx_err::{Context, Result, bail};
 use mbx_cache_core::{AGENT_PROTOCOL_VERSION, AgentRequest, AgentResponse, CacheAgent};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -275,7 +275,7 @@ fn connect_fifo(server: &Path) -> Result<FifoClientStream> {
     while !directory.join(super::server::FIFO_ACCEPTED).exists() {
         if std::time::Instant::now() >= deadline {
             cleanup_fifo_client(&directory);
-            eyre::bail!("timed out waiting for the FIFO cache session");
+            jdx_err::bail!("timed out waiting for the FIFO cache session");
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }

@@ -24,7 +24,7 @@ use crate::{
     retry_async, retry_async_throttled, retry_async_within,
 };
 use base64::Engine as _;
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use log::warn;
 use reqwest::StatusCode;
 use reqwest::header::{
@@ -272,7 +272,7 @@ impl OciRemoteCache {
     fn registry_url(&self, path: &str) -> Result<Url> {
         self.registry
             .join(path)
-            .map_err(|error| eyre!("invalid registry URL for {path}: {error}"))
+            .map_err(|error| err!("invalid registry URL for {path}: {error}"))
     }
 
     fn repo_url(&self, suffix: &str) -> Result<Url> {
@@ -348,7 +348,7 @@ impl OciRemoteCache {
             .read_with_budget(self.fetch_object(ObjectKind::Blob, digest))
             .await?
             .ok_or_else(|| {
-                eyre!("remote cache blob {} is absent", digest.hash).wrap_err(RemoteBlobAbsent)
+                err!("remote cache blob {} is absent", digest.hash).wrap_err(RemoteBlobAbsent)
             })?;
         if !digest.matches_bytes(&bytes)? {
             bail!("remote cache blob failed digest verification");
@@ -376,7 +376,7 @@ impl OciRemoteCache {
         let download = retry_async("GET", &url, self.retries, || async {
             let Some(manifest) = self.fetch_manifest(ObjectKind::Blob, digest).await? else {
                 return Err(
-                    eyre!("failed to read {url}: 404 Not Found").wrap_err(crate::RemoteBlobAbsent)
+                    err!("failed to read {url}: 404 Not Found").wrap_err(crate::RemoteBlobAbsent)
                 );
             };
             self.write_layer_file(&manifest, digest, staging_dir).await
@@ -386,7 +386,7 @@ impl OciRemoteCache {
         let result = tokio::time::timeout(download_timeout, download)
             .await
             .map_err(|_| {
-                eyre!(
+                err!(
                     "remote cache blob download for {url} exceeded its {download_timeout:?} budget across all attempts"
                 )
             })
@@ -669,7 +669,7 @@ impl OciRemoteCache {
             move || {
                 let intact = digest.matches_file(&path)?;
                 let layer = sha256_file(&path)?;
-                Ok::<_, eyre::Report>((intact, layer))
+                Ok::<_, jdx_err::Report>((intact, layer))
             }
         })
         .await??;
@@ -743,7 +743,7 @@ impl OciRemoteCache {
             match self.fetch_layer(&manifest, limit).await? {
                 Some(bytes) => Ok(Some(bytes)),
                 None if matches!(kind, ObjectKind::Blob) => {
-                    Err(eyre!("remote cache blob {} is absent", digest.hash)
+                    Err(err!("remote cache blob {} is absent", digest.hash)
                         .wrap_err(RemoteBlobAbsent))
                 }
                 None => Ok(None),
@@ -841,7 +841,7 @@ impl OciRemoteCache {
                 .headers()
                 .get(LOCATION)
                 .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| eyre!("OCI blob redirect from {url} has no Location"))?;
+                .ok_or_else(|| err!("OCI blob redirect from {url} has no Location"))?;
             current = current.join(location)?;
             validate_blob_redirect(&current)?;
             // The storage URL is authorized by the redirect itself. Sending the
@@ -871,7 +871,7 @@ impl OciRemoteCache {
         let layer = manifest
             .layers
             .first()
-            .ok_or_else(|| eyre!("OCI cache manifest has no layer"))?;
+            .ok_or_else(|| err!("OCI cache manifest has no layer"))?;
         let Some((mut response, _)) = self.open_layer(layer, max_bytes).await? else {
             return Ok(None);
         };
@@ -904,13 +904,13 @@ impl OciRemoteCache {
         let layer = manifest
             .layers
             .first()
-            .ok_or_else(|| eyre!("OCI cache manifest has no layer"))?;
+            .ok_or_else(|| err!("OCI cache manifest has no layer"))?;
         if layer.size != digest.size {
             bail!("OCI blob size does not match its digest");
         }
         let Some((mut response, _)) = self.open_layer(layer, digest.size).await? else {
             return Err(
-                eyre!("remote cache blob {} is absent", digest.hash).wrap_err(RemoteBlobAbsent)
+                err!("remote cache blob {} is absent", digest.hash).wrap_err(RemoteBlobAbsent)
             );
         };
         std::fs::create_dir_all(staging_dir)?;
@@ -1020,7 +1020,7 @@ impl OciRemoteCache {
                 .headers()
                 .get(LOCATION)
                 .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| eyre!("OCI blob redirect from {url} has no Location"))?;
+                .ok_or_else(|| err!("OCI blob redirect from {url} has no Location"))?;
             current = current.join(location)?;
             validate_blob_redirect(&current)?;
             // Storage hosts authorize the redirect itself. A ranged GET is used
@@ -1071,7 +1071,7 @@ impl OciRemoteCache {
         )
         .await
         .map_err(|_| {
-            eyre::Report::new(TransientRequest::Other(
+            jdx_err::Report::new(TransientRequest::Other(
                 "the upload start stopped making progress",
             ))
             .wrap_err(format!(
@@ -1088,7 +1088,7 @@ impl OciRemoteCache {
             .headers()
             .get(LOCATION)
             .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| eyre!("OCI blob upload from {start} returned no Location"))?;
+            .ok_or_else(|| err!("OCI blob upload from {start} returned no Location"))?;
         let mut upload = start.join(location)?;
         upload.query_pairs_mut().append_pair("digest", digest);
         validate_blob_redirect(&upload)?;
@@ -1249,7 +1249,7 @@ impl OciRemoteCache {
             RegistryBody::Path(path) => {
                 let timer = call
                     .timer
-                    .ok_or_else(|| eyre!("a file upload needs an upload timer"))?;
+                    .ok_or_else(|| err!("a file upload needs an upload timer"))?;
                 let file = tokio::fs::File::open(path).await?;
                 request = request.body(timer.stream(tokio_util::io::ReaderStream::new(file)));
             }
@@ -1291,9 +1291,7 @@ impl OciRemoteCache {
             .headers()
             .get(WWW_AUTHENTICATE)
             .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| {
-                eyre!("the OCI registry asked for authentication without a challenge")
-            })?;
+            .ok_or_else(|| err!("the OCI registry asked for authentication without a challenge"))?;
         let challenge = BearerChallenge::parse(challenge)?;
         validate_token_realm(&self.registry, &challenge.realm)?;
         // The registry root often challenges with a placeholder repository.
@@ -1326,7 +1324,7 @@ impl OciRemoteCache {
             .token
             .or(issued.access_token)
             .filter(|token| !token.is_empty())
-            .ok_or_else(|| eyre!("the OCI registry token response contained no token"))?;
+            .ok_or_else(|| err!("the OCI registry token response contained no token"))?;
         *self.bearer.lock().unwrap() = Some(Bearer { token });
         Ok(())
     }
@@ -1461,7 +1459,7 @@ impl BearerChallenge {
             .strip_prefix("Bearer ")
             .or_else(|| header.strip_prefix("bearer "))
             .ok_or_else(|| {
-                eyre!("the OCI registry authentication challenge is not a bearer challenge")
+                err!("the OCI registry authentication challenge is not a bearer challenge")
             })?;
         let mut realm = None;
         let mut service = None;
@@ -1475,7 +1473,7 @@ impl BearerChallenge {
             }
         }
         let realm =
-            realm.ok_or_else(|| eyre!("the OCI registry authentication challenge has no realm"))?;
+            realm.ok_or_else(|| err!("the OCI registry authentication challenge has no realm"))?;
         Ok(Self {
             realm: realm.parse()?,
             service,
@@ -1546,13 +1544,13 @@ fn manifest_etag(headers: &reqwest::header::HeaderMap) -> Result<String> {
         .get("docker-content-digest")
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty() && value.len() <= crate::MAX_ETAG_BYTES)
-        .ok_or_else(|| eyre!("OCI manifest response is missing an ETag"))?;
+        .ok_or_else(|| err!("OCI manifest response is missing an ETag"))?;
     Ok(digest.to_string())
 }
 
 fn validate_token_realm(registry: &Url, realm: &Url) -> Result<()> {
     validate_registry(realm).map_err(|_| {
-        eyre!("the OCI registry authentication challenge named a realm that is not HTTPS")
+        err!("the OCI registry authentication challenge named a realm that is not HTTPS")
     })?;
     let registry_is_loopback = registry.host_str().is_some_and(is_loopback_host);
     if realm.scheme() == "http" && !registry_is_loopback {
@@ -1664,16 +1662,16 @@ impl FailedRequest {
         matches!(self.status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
     }
 
-    fn report(&self, verb: &str, url: &Url) -> eyre::Report {
+    fn report(&self, verb: &str, url: &Url) -> jdx_err::Report {
         let detail = format!("failed to {verb} {url}: {}", self.status);
         if self.is_retryable() {
-            return eyre::Report::new(TransientRequest::Registry {
+            return jdx_err::Report::new(TransientRequest::Registry {
                 throttled: self.status == StatusCode::TOO_MANY_REQUESTS,
                 retry_after: self.retry_after,
             })
             .wrap_err(detail);
         }
-        eyre!(detail)
+        err!(detail)
     }
 }
 
@@ -1714,7 +1712,7 @@ pub fn parse_oci_url(url: &Url) -> Result<(Url, String)> {
     let host = url
         .host_str()
         .filter(|host| !host.is_empty())
-        .ok_or_else(|| eyre!("an oci:// remote cache URL must name a registry"))?;
+        .ok_or_else(|| err!("an oci:// remote cache URL must name a registry"))?;
     let repository = url.path().trim_matches('/').to_string();
     validate_repository(&repository)?;
     let loopback = url.host_str().is_some_and(is_loopback_host);

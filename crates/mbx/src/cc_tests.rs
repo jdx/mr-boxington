@@ -865,7 +865,7 @@ fn a_failed_exchange_for_both_records_still_finds_this_releases() {
         |requests| {
             asked.borrow_mut().push(requests.len());
             if requests.len() == 2 {
-                eyre::bail!("the earlier task could not be loaded");
+                jdx_err::bail!("the earlier task could not be loaded");
             }
             Ok(vec![recorded(PREDICTION_ADAPTER, "current.c")])
         },
@@ -906,7 +906,7 @@ fn a_failed_exchange_for_both_records_still_finds_this_releases() {
 
     // An exchange that keeps failing is still an error, as it was.
     assert!(
-        find_prediction_with(|_| eyre::bail!("no agent"), None, &invocation, &earlier).is_err()
+        find_prediction_with(|_| jdx_err::bail!("no agent"), None, &invocation, &earlier).is_err()
     );
 }
 

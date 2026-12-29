@@ -51,7 +51,7 @@ mod decisions;
 mod memory;
 
 use crate::config::{Config, SchedulerPriority};
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use log::debug;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -598,10 +598,10 @@ impl Permit {
     pub(crate) fn charge_cpu(&self, cpu: u64) -> Result<()> {
         let granted = self
             .granted_cpu
-            .ok_or_else(|| eyre::eyre!("only an admitted permit can be charged"))?;
+            .ok_or_else(|| jdx_err::err!("only an admitted permit can be charged"))?;
         let cpu = cpu.min(granted.max(1));
         let (charge, staged) = charge_paths(&self.path)
-            .ok_or_else(|| eyre::eyre!("{} is not in a pool", self.path.display()))?;
+            .ok_or_else(|| jdx_err::err!("{} is not in a pool", self.path.display()))?;
         if cpu == granted.max(1) {
             // No charge is the full grant.
             return match std::fs::remove_file(&charge) {
@@ -2226,7 +2226,7 @@ impl Flight {
             attempt: Some(self.attempt.clone()),
         };
         let written = serde_json::to_vec(&record)
-            .map_err(eyre::Report::from)
+            .map_err(jdx_err::Report::from)
             .and_then(|bytes| crate::util::write_advisory(&record_path(&self.path), &bytes));
         if let Err(error) = written {
             debug!("a flight prediction was not left behind: {error:#}");
@@ -2498,7 +2498,7 @@ fn flight_at_inner(
                     "stopped waiting after {:.1} minutes for another build compiling {label} with the same arguments; this build is compiling it itself",
                     elapsed.as_secs_f64() / 60.0
                 ));
-                eyre::bail!("flight {adapter}-{invocation} wait limit reached");
+                jdx_err::bail!("flight {adapter}-{invocation} wait limit reached");
             }
             if lock.try_lock()? {
                 break;
@@ -3598,14 +3598,14 @@ impl Pool {
         let cpu_weight = cpus.unwrap_or(0);
         let memory_weight = match memory_bytes {
             Some(_) if self.bytes_per_permit == 0 => {
-                eyre::bail!("--memory needs scheduler.memory to be configured")
+                jdx_err::bail!("--memory needs scheduler.memory to be configured")
             }
             Some(memory) => memory.div_ceil(self.bytes_per_permit),
             None => 0,
         };
         let weight = cpu_weight.max(memory_weight);
         if weight == 0 {
-            eyre::bail!("reserve needs --cpus, --memory, or both")
+            jdx_err::bail!("reserve needs --cpus, --memory, or both")
         }
         Ok(weight)
     }
@@ -4096,7 +4096,7 @@ impl Pool {
         // error sends a compiler ahead unscheduled, and a deferred attempt
         // must not get past its gate that way.
         let waiting = std::fs::create_dir_all(&waiters)
-            .map_err(eyre::Report::from)
+            .map_err(jdx_err::Report::from)
             .and_then(|()| Queue::list(&waiters, ticket, whole_queue, Some(self), events));
         let mut request = self.waiting_record(resources, weight, demand, first_arrival_ms, ticket);
         // A waiter in another container cannot use this container's spare
@@ -4300,7 +4300,7 @@ impl Pool {
                 let ticket = waiting
                     .newest
                     .checked_add(1)
-                    .ok_or_else(|| eyre::eyre!("scheduler queue exhausted"))?;
+                    .ok_or_else(|| jdx_err::err!("scheduler queue exhausted"))?;
                 let record = Waiting { ticket, ..request };
                 let serialized_record = serde_json::to_vec(&record)?;
                 state.queued = Some(QueueEntry {
@@ -4486,7 +4486,7 @@ impl Pool {
                     drop(file);
                     let mut lock = fslock::LockFile::open(&path)?;
                     if !lock.try_lock()? {
-                        eyre::bail!("a freshly created lease was already locked");
+                        jdx_err::bail!("a freshly created lease was already locked");
                     }
                     return Ok(Permit {
                         lock: Some(lock),
@@ -6081,7 +6081,7 @@ fn probe_waiter(
             let _ = std::fs::remove_file(path);
             #[cfg(test)]
             if FAIL_AFTER_RECLAIM.with(std::cell::Cell::get) {
-                eyre::bail!("a waiter scan failed after reclaiming a wait");
+                jdx_err::bail!("a waiter scan failed after reclaiming a wait");
             }
             return Ok(None);
         }
@@ -6335,7 +6335,7 @@ impl Queue {
                 Some(record) => {
                     // The order requests are read in comes from their names,
                     // and the rules need it to be the order of their tickets.
-                    eyre::ensure!(
+                    jdx_err::ensure!(
                         record.ticket == slot.ticket,
                         "queue record {} holds ticket {}",
                         path.display(),

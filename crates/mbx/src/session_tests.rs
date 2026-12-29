@@ -794,7 +794,7 @@ async fn concurrent_sessions_can_install_shared_cc_shims() {
                 .map(|(shim, _)| shim.clone())
                 .unwrap();
             session.finish().await?;
-            Ok::<_, eyre::Report>(shim)
+            Ok::<_, jdx_err::Report>(shim)
         });
     }
 

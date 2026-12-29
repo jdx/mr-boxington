@@ -11,7 +11,7 @@ use super::{
 };
 use crate::config::Config;
 use crate::scheduler::{Admission, Demand};
-use eyre::{Result, WrapErr, bail, ensure, eyre};
+use jdx_err::{Result, WrapErr, bail, ensure, err};
 use mbx_cache_core::CacheDigest;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -148,7 +148,7 @@ pub(crate) fn serve(config: &Config, input_budget: Option<u64>) -> Result<ExitCo
         } else {
             return error;
         };
-        eyre!(
+        err!(
             "the client {stopped} nothing for {} seconds",
             CLIENT_QUIET_FOR.as_secs()
         )
@@ -845,7 +845,7 @@ impl Sandbox<'_> {
                     .ok()
                     .map(|rest| self.root(index).join(rest))
             })
-            .ok_or_else(|| eyre!("{} is outside the request's directories", path.display()))
+            .ok_or_else(|| err!("{} is outside the request's directories", path.display()))
     }
 
     fn is_writable(&self, path: &Path) -> bool {
@@ -1181,7 +1181,7 @@ fn link_or_copy(source: &Path, destination: &Path) -> bool {
 fn copy_whole(source: &Path, destination: &Path) -> Result<()> {
     let directory = destination
         .parent()
-        .ok_or_else(|| eyre!("path has no parent"))?;
+        .ok_or_else(|| err!("path has no parent"))?;
     let temporary = tempfile::NamedTempFile::new_in(directory)?;
     std::fs::copy(source, temporary.path())?;
     temporary.persist(destination)?;
@@ -1305,7 +1305,7 @@ fn touch(path: &Path) {
 }
 
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    let directory = path.parent().ok_or_else(|| eyre!("path has no parent"))?;
+    let directory = path.parent().ok_or_else(|| err!("path has no parent"))?;
     std::fs::create_dir_all(directory)?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     temporary.write_all(bytes)?;

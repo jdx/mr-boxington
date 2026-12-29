@@ -19,7 +19,7 @@ mod ui;
 
 use crate::config::Config;
 use app::{App, Tab};
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use ratatui::crossterm::{
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -60,7 +60,7 @@ pub fn run(config: &Config, once: bool, cheeky: bool) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if !io::stdout().is_terminal() {
-        eyre::bail!(
+        jdx_err::bail!(
             "mbx tui needs a terminal; use `mbx tui --once` for a snapshot that can be redirected"
         );
     }

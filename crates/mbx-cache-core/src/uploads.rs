@@ -622,7 +622,7 @@ impl Inner {
     /// the uploads it was for are then recorded as not sent, so without this
     /// the request that found the outage would be counted nowhere. One that
     /// was refused unsent is not a request, and is left to those uploads.
-    fn note_outage_found_by(&self, error: &eyre::Report) {
+    fn note_outage_found_by(&self, error: &jdx_err::Report) {
         if failed_as_unreachable(error) {
             self.sink.record_request_failure();
         }
@@ -630,7 +630,7 @@ impl Inner {
 
     /// Whether `error` is an upload failing because publishing stopped while
     /// it was under way, in which case it is counted as not published.
-    fn stopped_by(&self, error: &eyre::Report) -> bool {
+    fn stopped_by(&self, error: &jdx_err::Report) -> bool {
         if was_unsent_after_a_failed_request(error) {
             // Asking what the server accepts ahead of this upload is what
             // showed the outage. That request was sent, and the upload was
@@ -819,7 +819,7 @@ fn ticket_channel() -> (tokio::sync::oneshot::Sender<UploadOutcome>, UploadTicke
 }
 
 /// Whether a failed upload failed because its local source had been collected.
-fn missing_source(error: &eyre::Report) -> bool {
+fn missing_source(error: &jdx_err::Report) -> bool {
     error.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()

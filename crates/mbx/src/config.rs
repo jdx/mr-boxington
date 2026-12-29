@@ -5,7 +5,7 @@
 
 use crate::util::parse_duration;
 use bytesize::ByteSize;
-use eyre::{Context, Result, bail};
+use jdx_err::{Context, Result, bail};
 pub(crate) use mbx_cache_cargo::config_file_path;
 use mbx_cache_core::{
     DEFAULT_S3_COMPRESSION_LEVEL, MAX_S3_COMPRESSION_LEVEL, MIN_S3_COMPRESSION_LEVEL,
@@ -1426,13 +1426,15 @@ impl SchedulerPriority {
 }
 
 impl std::str::FromStr for SchedulerPriority {
-    type Err = eyre::Report;
+    type Err = jdx_err::Report;
 
     fn from_str(value: &str) -> Result<Self> {
         match value {
             "normal" => Ok(Self::Normal),
             "low" => Ok(Self::Low),
-            other => Err(eyre::eyre!("priority must be normal or low, not {other:?}")),
+            other => Err(jdx_err::err!(
+                "priority must be normal or low, not {other:?}"
+            )),
         }
     }
 }
@@ -1692,7 +1694,7 @@ impl SummaryStyle {
 }
 
 impl std::str::FromStr for SummaryStyle {
-    type Err = eyre::Report;
+    type Err = jdx_err::Report;
 
     fn from_str(value: &str) -> Result<Self> {
         match value {
@@ -1701,7 +1703,7 @@ impl std::str::FromStr for SummaryStyle {
             "short" => Ok(Self::Short),
             "ci" => Ok(Self::Ci),
             "full" => Ok(Self::Full),
-            other => Err(eyre::eyre!(
+            other => Err(jdx_err::err!(
                 "summary must be auto, off, short, ci, or full, not {other:?}"
             )),
         }
@@ -1723,14 +1725,14 @@ pub(crate) enum SavingsStyle {
 }
 
 impl std::str::FromStr for SavingsStyle {
-    type Err = eyre::Report;
+    type Err = jdx_err::Report;
 
     fn from_str(value: &str) -> Result<Self> {
         match value {
             "quips" => Ok(Self::Quips),
             "plain" => Ok(Self::Plain),
             "off" => Ok(Self::Off),
-            other => Err(eyre::eyre!(
+            other => Err(jdx_err::err!(
                 "savings must be quips, plain, or off, not {other:?}"
             )),
         }
@@ -1902,7 +1904,7 @@ impl Config {
         measure_cpus: impl Fn() -> u64,
     ) -> Result<(Self, CliSettings)> {
         let cache_dir = raw.cache_dir.or_else(default_cache_dir).ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "could not determine a cache directory; set MBX_CACHE_DIR or `mbx settings set cache_dir <path>`"
             )
         })?;
@@ -1916,7 +1918,7 @@ impl Config {
                         Component::CurDir => (),
                         Component::ParentDir if relative.pop() => (),
                         _ => {
-                            return Err(eyre::eyre!(
+                            return Err(jdx_err::err!(
                                 "relative paths must stay beneath cache_dir; \
                                  use an absolute path for a directory outside the cache"
                             )
@@ -1925,7 +1927,7 @@ impl Config {
                     }
                 }
                 if relative.as_os_str().is_empty() {
-                    return Err(eyre::eyre!(
+                    return Err(jdx_err::err!(
                         "relative paths must name a directory beneath cache_dir"
                     )
                     .wrap_err(Invalid("shims_dir")));
@@ -2067,7 +2069,7 @@ impl Config {
             .ok()
             .filter(|level| validate_s3_compression_level(*level).is_ok())
             .ok_or_else(|| {
-                eyre::eyre!("expected {MIN_S3_COMPRESSION_LEVEL}–{MAX_S3_COMPRESSION_LEVEL}")
+                jdx_err::err!("expected {MIN_S3_COMPRESSION_LEVEL}–{MAX_S3_COMPRESSION_LEVEL}")
                     .wrap_err(Invalid("remote.s3_compression_level"))
             })?;
         let http = HttpSettings {
@@ -2098,12 +2100,13 @@ impl Config {
                 .ok()
                 .filter(|cpus| *cpus > 0)
                 .ok_or_else(|| {
-                    eyre::eyre!("must be a positive count").wrap_err(Invalid("scheduler.cpus"))
+                    jdx_err::err!("must be a positive count").wrap_err(Invalid("scheduler.cpus"))
                 })?,
             None => measure_cpus().max(1),
         };
         let scheduler_reserve_cpus = u64::try_from(raw.scheduler.reserve_cpus).map_err(|_| {
-            eyre::eyre!("must be a non-negative count").wrap_err(Invalid("scheduler.reserve_cpus"))
+            jdx_err::err!("must be a non-negative count")
+                .wrap_err(Invalid("scheduler.reserve_cpus"))
         })?;
         let scheduler_memory = match raw.scheduler.memory.as_deref() {
             Some(value) => parse_optional_byte_size(value).wrap_err(Invalid("scheduler.memory"))?,
@@ -2202,7 +2205,7 @@ impl Config {
                 .ok()
                 .filter(|rate| *rate <= 100)
                 .ok_or_else(|| {
-                    eyre::eyre!("expected 0–100").wrap_err(Invalid("verify_sample_rate"))
+                    jdx_err::err!("expected 0–100").wrap_err(Invalid("verify_sample_rate"))
                 })?,
             incremental: raw.incremental,
             eager_incremental: raw.eager_incremental,
@@ -2302,12 +2305,12 @@ impl Config {
                 }
                 let table = value
                     .as_table()
-                    .ok_or_else(|| eyre::eyre!("{}.linker must be a table", path.display()))?;
+                    .ok_or_else(|| jdx_err::err!("{}.linker must be a table", path.display()))?;
                 for (linker_key, value) in table.iter() {
                     match linker_key {
                         "default" => {
                             let selection = value.as_str().ok_or_else(|| {
-                                eyre::eyre!("{}.linker.default must be a string", path.display())
+                                jdx_err::err!("{}.linker.default must be a string", path.display())
                             })?;
                             crate::managed_linker::validate_workspace_selector(selection)
                                 .wrap_err_with(|| {
@@ -2355,7 +2358,7 @@ impl Config {
             if key == "scheduler" {
                 let table = value
                     .as_table()
-                    .ok_or_else(|| eyre::eyre!("{}.scheduler must be a table", path.display()))?;
+                    .ok_or_else(|| jdx_err::err!("{}.scheduler must be a table", path.display()))?;
                 for (scheduler_key, value) in table.iter() {
                     let setting = format!("scheduler.{scheduler_key}");
                     match scheduler_key {
@@ -2371,7 +2374,7 @@ impl Config {
                         }
                         "memory" if !environment_contains("MBX_SCHEDULER_MEMORY") => {
                             let memory = value.as_str().ok_or_else(|| {
-                                eyre::eyre!("{}.{} must be a string", path.display(), setting)
+                                jdx_err::err!("{}.{} must be a string", path.display(), setting)
                             })?;
                             self.scheduler.memory_bytes = parse_optional_byte_size(memory)
                                 .wrap_err_with(|| {
@@ -2381,7 +2384,7 @@ impl Config {
                         }
                         "priority" if !environment_contains("MBX_SCHEDULER_PRIORITY") => {
                             let priority = value.as_str().ok_or_else(|| {
-                                eyre::eyre!("{}.{} must be a string", path.display(), setting)
+                                jdx_err::err!("{}.{} must be a string", path.display(), setting)
                             })?;
                             self.scheduler.priority = priority.parse().wrap_err_with(|| {
                                 format!("invalid {}.{setting}", path.display())
@@ -2422,7 +2425,7 @@ impl Config {
             }
             let value = value
                 .as_bool()
-                .ok_or_else(|| eyre::eyre!("{}.{} must be a boolean", path.display(), key))?;
+                .ok_or_else(|| jdx_err::err!("{}.{} must be a boolean", path.display(), key))?;
             match key {
                 "incremental" if !environment_contains("MBX_INCREMENTAL") => {
                     self.incremental = value;
@@ -2508,7 +2511,7 @@ impl Config {
 fn workspace_bool(path: &Path, setting: &str, value: &toml_edit::Item) -> Result<bool> {
     value
         .as_bool()
-        .ok_or_else(|| eyre::eyre!("{}.{} must be a boolean", path.display(), setting))
+        .ok_or_else(|| jdx_err::err!("{}.{} must be a boolean", path.display(), setting))
 }
 
 fn workspace_linker_profiles(
@@ -2517,11 +2520,11 @@ fn workspace_linker_profiles(
 ) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
     let profiles = value
         .as_table()
-        .ok_or_else(|| eyre::eyre!("{}.linker.profiles must be a table", path.display()))?;
+        .ok_or_else(|| jdx_err::err!("{}.linker.profiles must be a table", path.display()))?;
     let mut resolved = BTreeMap::new();
     for (profile, targets) in profiles {
         let targets = targets.as_table().ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "{}.linker.profiles.{profile} must be a table of target selectors",
                 path.display()
             )
@@ -2529,7 +2532,7 @@ fn workspace_linker_profiles(
         let mut selections = BTreeMap::new();
         for (target, selection) in targets {
             let selection = selection.as_str().ok_or_else(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "{}.linker.profiles.{profile}.{target} must be a string",
                     path.display()
                 )
@@ -2563,7 +2566,7 @@ fn workspace_count(
         } else {
             "positive"
         };
-        eyre::eyre!(
+        jdx_err::err!(
             "{}.{} must be a {requirement} count",
             path.display(),
             setting
@@ -2581,7 +2584,7 @@ fn parse_byte_size(value: &str) -> Result<u64> {
         .trim()
         .parse::<ByteSize>()
         .map(|size| size.as_u64())
-        .map_err(|error| eyre::eyre!(error))
+        .map_err(|error| jdx_err::err!(error))
 }
 
 /// The spelling that turns a limit off outright.
@@ -2602,7 +2605,7 @@ fn is_no_limit(value: &str) -> bool {
 /// settings accept it and `bytesize` would otherwise blame a float.
 fn parse_store_budget(value: &str) -> Result<u64> {
     if is_no_limit(value) {
-        eyre::bail!("the action store budget cannot be disabled; set a size such as 20GiB");
+        jdx_err::bail!("the action store budget cannot be disabled; set a size such as 20GiB");
     }
     parse_byte_size(value)
 }
@@ -2633,7 +2636,7 @@ fn checkout_patterns(entries: Option<&[String]>, home: Option<PathBuf>) -> Resul
             let path = match entry.strip_prefix('~') {
                 Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
                     let Some(home) = home.clone() else {
-                        eyre::bail!("{entry:?} starts with ~, but there is no home directory");
+                        jdx_err::bail!("{entry:?} starts with ~, but there is no home directory");
                     };
                     std::fs::canonicalize(&home)
                         .unwrap_or(home)
@@ -2695,10 +2698,10 @@ fn is_retired_setting(warning: &usage_config::Warning) -> bool {
 /// Resolved a second time rather than threaded through, because only a
 /// failing load pays for it and the resolution itself has no side effects.
 fn with_repair_hints(
-    error: eyre::Report,
+    error: jdx_err::Report,
     env: &EnvLayer,
     file: Option<&FileLayer>,
-) -> eyre::Report {
+) -> jdx_err::Report {
     let mut layers = Layers::new().then(env);
     if let Some(file) = file {
         layers = layers.then(file);
@@ -2738,7 +2741,7 @@ fn with_repair_hints(
     if hints.is_empty() {
         return error;
     }
-    eyre::eyre!("{error:#}\n{}", hints.join("\n"))
+    jdx_err::err!("{error:#}\n{}", hints.join("\n"))
 }
 
 /// How to change a value that came from `origin`, for the setting `key`.
@@ -2785,7 +2788,7 @@ fn resolve_layers(layers: Layers<'_>) -> Result<usage_config::Resolved> {
     // The file layer has already formatted the parser error as a string.
     usage_config::resolve(settings_registry(), layers).map_err(
         |usage_config::LayerError::Unreadable { source, why }| {
-            eyre::eyre!("could not read {source}: {}", config_error_header(&why))
+            jdx_err::err!("could not read {source}: {}", config_error_header(&why))
         },
     )
 }

@@ -1,5 +1,5 @@
 use crate::config::{Config, SavingsStyle};
-use eyre::Result;
+use jdx_err::Result;
 use std::process::ExitCode;
 
 #[derive(usage_rs::Args)]

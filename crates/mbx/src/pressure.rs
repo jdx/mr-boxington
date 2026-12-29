@@ -391,7 +391,7 @@ impl State {
 ///
 /// Every process sampling into `path` must read the same memory domain; see
 /// `domain`.
-pub(crate) fn sample(path: &Path, now: u64, probe: fn() -> Reading) -> eyre::Result<State> {
+pub(crate) fn sample(path: &Path, now: u64, probe: fn() -> Reading) -> jdx_err::Result<State> {
     let mut state: State = std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -423,7 +423,7 @@ pub(crate) fn sample(path: &Path, now: u64, probe: fn() -> Reading) -> eyre::Res
     saved.map(|()| state)
 }
 
-pub(crate) fn save(path: &Path, state: &State) -> eyre::Result<()> {
+pub(crate) fn save(path: &Path, state: &State) -> jdx_err::Result<()> {
     crate::util::write_advisory(path, &serde_json::to_vec(state)?)
 }
 

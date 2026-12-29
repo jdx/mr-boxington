@@ -2,7 +2,7 @@
 
 use crate::{savings, store, target};
 use bytesize::ByteSize;
-use eyre::Result;
+use jdx_err::Result;
 use serde::Serialize;
 use std::path::Path;
 
@@ -157,9 +157,9 @@ pub(crate) fn collect(store: &Path, target_root: &Path, cache_dir: &Path) -> Res
         )
     });
     let stats = stats?;
-    let targets = targets.map_err(|_| eyre::eyre!("sizing target directories panicked"))??;
+    let targets = targets.map_err(|_| jdx_err::err!("sizing target directories panicked"))??;
     let live_cache_bytes =
-        sharing.map_err(|_| eyre::eyre!("sizing the cache store panicked"))??;
+        sharing.map_err(|_| jdx_err::err!("sizing the cache store panicked"))??;
     Ok(Report {
         scheduler: None,
         version: 1,
