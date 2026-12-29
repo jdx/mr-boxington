@@ -1346,7 +1346,9 @@ impl CacheAgent {
     }
 
     /// Which of `actions` the remote cache served a result for this session,
-    /// leaving out a result that names a blob the remote no longer holds.
+    /// leaving out a result that names a blob the remote no longer holds. Once
+    /// any blob is known to be gone, a result not fully read here is left out
+    /// too, because what it names cannot be checked.
     fn remotely_served_actions(&self, actions: &[CacheDigest]) -> BTreeSet<CacheDigest> {
         let absent = self.absent_remote_blobs.lock().unwrap().clone();
         let served: Vec<RemoteActionResult> = {
@@ -1358,17 +1360,15 @@ impl CacheAgent {
         };
         served
             .into_iter()
-            .filter(|result| absent.is_empty() || !self.names_any(result, &absent))
+            .filter(|result| {
+                absent.is_empty()
+                    || self
+                        .actions
+                        .all_named_objects(result)
+                        .is_some_and(|named| named.iter().all(|digest| !absent.contains(digest)))
+            })
             .map(|result| result.action)
             .collect()
-    }
-
-    /// Whether `result` names any of `blobs`.
-    fn names_any(&self, result: &RemoteActionResult, blobs: &BTreeSet<CacheDigest>) -> bool {
-        self.actions
-            .named_objects(result)
-            .iter()
-            .any(|digest| blobs.contains(digest))
     }
 
     /// The earlier records for `result`'s action that name a blob the remote
@@ -1396,7 +1396,12 @@ impl CacheAgent {
             .into_iter()
             .flatten()
             .filter(|earlier| earlier != result)
-            .filter(|earlier| self.names_any(earlier, &absent))
+            .filter(|earlier| {
+                self.actions
+                    .named_objects(earlier)
+                    .iter()
+                    .any(|digest| absent.contains(digest))
+            })
             .collect()
     }
 

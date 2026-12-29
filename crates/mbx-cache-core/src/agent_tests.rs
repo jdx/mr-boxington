@@ -5837,8 +5837,14 @@ async fn a_task_manifest_names_actions_the_remote_served_intact() {
         output_root: None,
         version: 1,
     };
+    // Its directory was never fetched, so it may name the lost blob too.
+    let unread = RemoteActionResult {
+        action: CacheDigest::blake3(b"unread action"),
+        output_root: Some(CacheDigest::blake3(b"directory not held here")),
+        ..served.clone()
+    };
     let unknown = CacheDigest::blake3(b"action the remote never had");
-    for result in [&served, &restored, &broken] {
+    for result in [&served, &restored, &broken, &unread] {
         server
             .mock("GET", action_path(&result.action).as_str())
             .with_status(200)
@@ -5853,17 +5859,22 @@ async fn a_task_manifest_names_actions_the_remote_served_intact() {
             .create_async()
             .await;
     }
-    let predictions: Vec<ActionPrediction> =
-        [&served.action, &restored.action, &broken.action, &unknown]
-            .into_iter()
-            .enumerate()
-            .map(|(index, action)| ActionPrediction {
-                invocation: CacheDigest::blake3(format!("invocation {index}").as_bytes()),
-                action: action.clone(),
-                adapter: "rustc".into(),
-                payload: "{}".into(),
-            })
-            .collect();
+    let predictions: Vec<ActionPrediction> = [
+        &served.action,
+        &restored.action,
+        &broken.action,
+        &unread.action,
+        &unknown,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, action)| ActionPrediction {
+        invocation: CacheDigest::blake3(format!("invocation {index}").as_bytes()),
+        action: action.clone(),
+        adapter: "rustc".into(),
+        payload: "{}".into(),
+    })
+    .collect();
     let (_, selector) = CacheAgent::task_manifest_selector(&task).unwrap();
     server
         .mock("GET", action_manifest_path(&selector).as_str())
