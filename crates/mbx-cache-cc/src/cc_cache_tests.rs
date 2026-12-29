@@ -424,6 +424,41 @@ fn no_input_assembler_options_stay_admitted_key_material() {
 }
 
 #[test]
+fn openh264_cc_rs_flags_stay_admitted_key_material() {
+    // cc-rs passes the space inside a single argument, even on Linux.
+    let flag = "-undefined dynamic_lookup";
+    let arguments = argv(&[
+        "-O0",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-fPIC",
+        "-g",
+        "-gdwarf-4",
+        "-fno-omit-frame-pointer",
+        "-Wall",
+        "-Wextra",
+        "-fno-strict-aliasing",
+        "-fno-common",
+        flag,
+        "-fstack-protector-all",
+        "-o",
+        "a.o",
+        "-c",
+        "a.cpp",
+    ]);
+    let invocation = CcInvocation::parse(&arguments).unwrap();
+    assert!(invocation.arguments.contains(&Argument::Plain(flag.into())));
+
+    for other in ["-undefined", "-undefined other", "-fembed-bitcode"] {
+        let args = argv(&[other, "-c", "-o", "a.o", "a.cpp"]);
+        assert_eq!(
+            CcInvocation::parse(&args).unwrap_err().kind(),
+            "unknown-flag"
+        );
+    }
+}
+
+#[test]
 fn plain_warning_flags_stay_admitted_key_material() {
     let arguments = argv(&["-Wall", "-Werror", "-Wno-unused", "-c", "-o", "a.o", "a.c"]);
     let invocation = CcInvocation::parse(&arguments).expect("warnings should be admitted");
