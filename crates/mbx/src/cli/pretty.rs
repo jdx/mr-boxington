@@ -9,7 +9,7 @@ mod tests;
 mod upstream;
 mod view;
 
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use mbx_cache_core::AgentStats;
 use model::Model;
 pub(super) use model::strip_ansi;
@@ -140,7 +140,7 @@ fn run_inner(
     let (cols, rows) = terminal::size()?;
     let pair = NativePtySystem::default()
         .openpty(pty_size(cols, rows))
-        .map_err(|e| eyre::eyre!(e))?;
+        .map_err(|e| jdx_err::err!(e))?;
     let mut command = CommandBuilder::new(cargo);
     if cfg!(windows) {
         seed_process_environment(&mut command, std::env::vars_os());
@@ -157,13 +157,16 @@ fn run_inner(
         command.env(key, value);
     }
     command.cwd(std::env::current_dir()?);
-    let mut reader = pair.master.try_clone_reader().map_err(|e| eyre::eyre!(e))?;
-    let mut input = pair.master.take_writer().map_err(|e| eyre::eyre!(e))?;
+    let mut reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|e| jdx_err::err!(e))?;
+    let mut input = pair.master.take_writer().map_err(|e| jdx_err::err!(e))?;
     let mut screen = Screen::new()?;
     let mut child = pair
         .slave
         .spawn_command(command)
-        .map_err(|e| eyre::eyre!(e))?;
+        .map_err(|e| jdx_err::err!(e))?;
     *started = true;
     drop(pair.slave);
     let (send, receive) = mpsc::sync_channel(32);
@@ -199,7 +202,7 @@ fn run_inner(
         let mut exit_seen = false;
         let mut last_output = Instant::now();
         loop {
-            if !exit_seen && child.try_wait().map_err(|e| eyre::eyre!(e))?.is_some() {
+            if !exit_seen && child.try_wait().map_err(|e| jdx_err::err!(e))?.is_some() {
                 exit_seen = true;
                 last_output = Instant::now();
             }
@@ -227,8 +230,8 @@ fn run_inner(
             forward_input(&mut input)?;
             if let Ok((cols, rows)) = terminal::size() {
                 let size = pty_size(cols, rows);
-                if pair.master.get_size().map_err(|e| eyre::eyre!(e))? != size {
-                    pair.master.resize(size).map_err(|e| eyre::eyre!(e))?;
+                if pair.master.get_size().map_err(|e| jdx_err::err!(e))? != size {
+                    pair.master.resize(size).map_err(|e| jdx_err::err!(e))?;
                     screen.clear()?;
                 }
             }
@@ -256,7 +259,7 @@ fn run_inner(
             decoder.feed(&held, &mut model, &mut screen, mode, &mut proxy, &stats)?;
         }
         decoder.finish(&mut screen)?;
-        child.wait().map_err(|e| eyre::eyre!(e))
+        child.wait().map_err(|e| jdx_err::err!(e))
     })();
     if result.is_err() {
         let _ = child.kill();

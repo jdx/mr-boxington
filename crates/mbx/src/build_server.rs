@@ -634,7 +634,7 @@ pub(crate) fn with_heartbeat<W: Write + Send, T>(
 pub(crate) fn serve(
     config: &crate::config::Config,
     input_budget: Option<u64>,
-) -> eyre::Result<std::process::ExitCode> {
+) -> jdx_err::Result<std::process::ExitCode> {
     #[cfg(target_os = "linux")]
     {
         worker::serve(config, input_budget)
@@ -642,7 +642,7 @@ pub(crate) fn serve(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (config, input_budget);
-        eyre::bail!("a build server must run Linux")
+        jdx_err::bail!("a build server must run Linux")
     }
 }
 

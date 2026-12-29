@@ -23,7 +23,7 @@
 //! resolves the host name again, so a resolver that recovers ends the outage
 //! like a server that restarts.
 
-use eyre::Result;
+use jdx_err::Result;
 use log::warn;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -67,14 +67,14 @@ pub(crate) struct RemoteUnreachable {
     /// showed the remote to be unreachable, or the earlier attempt of an
     /// operation whose retry was refused. `None` for an operation that was
     /// not attempted at all because the outage was already known.
-    cause: Option<eyre::Report>,
+    cause: Option<jdx_err::Report>,
 }
 
 impl RemoteUnreachable {
     /// The error of an operation that was attempted, failed with `earlier`,
     /// and was not tried again because the remote had become unreachable by
     /// then. It stays an operation that was sent and failed.
-    pub(crate) fn after_failed_attempt(earlier: eyre::Report) -> eyre::Report {
+    pub(crate) fn after_failed_attempt(earlier: jdx_err::Report) -> jdx_err::Report {
         Self {
             cause: Some(earlier),
         }
@@ -101,7 +101,7 @@ impl std::error::Error for RemoteUnreachable {
 ///
 /// The outage is reported once when it is detected, so callers use this to
 /// leave the requests it costs out of their own warnings.
-pub fn is_remote_unreachable(error: &eyre::Report) -> bool {
+pub fn is_remote_unreachable(error: &jdx_err::Report) -> bool {
     unreachable_in(error).is_some()
 }
 
@@ -111,11 +111,11 @@ pub fn is_remote_unreachable(error: &eyre::Report) -> bool {
 /// False for an operation that was sent and failed: the one whose own failed
 /// connection showed the outage, and one that failed before the outage was
 /// known and found it on its way to retry.
-pub fn was_skipped_as_unreachable(error: &eyre::Report) -> bool {
+pub fn was_skipped_as_unreachable(error: &jdx_err::Report) -> bool {
     unreachable_in(error).is_some_and(|unreachable| unreachable.cause.is_none())
 }
 
-fn unreachable_in(error: &eyre::Report) -> Option<&RemoteUnreachable> {
+fn unreachable_in(error: &jdx_err::Report) -> Option<&RemoteUnreachable> {
     error
         .chain()
         .find_map(|source| source.downcast_ref::<RemoteUnreachable>())
@@ -131,7 +131,7 @@ fn unreachable_in(error: &eyre::Report) -> Option<&RemoteUnreachable> {
 /// would leave the request that found the outage counted nowhere.
 #[derive(Debug)]
 struct UnsentAfterRequest {
-    request: eyre::Report,
+    request: jdx_err::Report,
 }
 
 impl std::fmt::Display for UnsentAfterRequest {
@@ -148,13 +148,13 @@ impl std::error::Error for UnsentAfterRequest {
 
 /// The error of an operation that is not sent because `request`, made ahead
 /// of it, was sent and showed the remote to be unreachable.
-pub(crate) fn unsent_after(request: eyre::Report) -> eyre::Report {
+pub(crate) fn unsent_after(request: jdx_err::Report) -> jdx_err::Report {
     UnsentAfterRequest { request }.into()
 }
 
 /// Whether `error` is one [`unsent_after`] made: an operation that was not
 /// sent, behind a request that was sent and failed.
-pub(crate) fn was_unsent_after_a_failed_request(error: &eyre::Report) -> bool {
+pub(crate) fn was_unsent_after_a_failed_request(error: &jdx_err::Report) -> bool {
     error
         .chain()
         .any(|source| source.is::<UnsentAfterRequest>())
@@ -162,7 +162,7 @@ pub(crate) fn was_unsent_after_a_failed_request(error: &eyre::Report) -> bool {
 
 /// Whether the request behind `error` was sent and failed with the remote
 /// unreachable, as opposed to being refused because it already was.
-pub(crate) fn failed_as_unreachable(error: &eyre::Report) -> bool {
+pub(crate) fn failed_as_unreachable(error: &jdx_err::Report) -> bool {
     is_remote_unreachable(error) && !was_skipped_as_unreachable(error)
 }
 

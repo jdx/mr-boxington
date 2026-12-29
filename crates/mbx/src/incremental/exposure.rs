@@ -10,7 +10,7 @@
 //! Only the unit's own dep-info is consulted. A value that arrives through a
 //! dependency's constant is that dependency's to show or not.
 
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use memchr::memmem::Finder;
 use std::collections::BTreeMap;
 use std::io::Read;

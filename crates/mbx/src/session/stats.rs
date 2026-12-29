@@ -2,7 +2,7 @@ use super::note;
 use crate::config::{Config, SummaryStyle};
 use crate::util::{format_duration, write_atomic};
 use bytesize::ByteSize;
-use eyre::Result;
+use jdx_err::Result;
 use log::warn;
 use mbx_cache_core::AgentStats;
 use serde::Serialize;

@@ -3,7 +3,7 @@ use crate::config::{CliSettings, Config, RetentionSettings, SummaryStyle};
 use crate::session::{self, CacheSession};
 use crate::{policy, target};
 use bytesize::ByteSize;
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use mbx_cache_core::AgentStats;
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -204,7 +204,7 @@ fn cargo_with_settings_bypass_log_and_roots(
                     }
                     super::shim::FailedProbe::Reject(retry_reason) => {
                         let reason = super::shim::probe_failure_reason(reason, retry_reason);
-                        eyre::bail!(
+                        jdx_err::bail!(
                             "could not verify Cargo build storage: metadata probing failed; run cargo metadata --no-deps --format-version 1 with the same manifest and configuration options to diagnose it: {reason}"
                         )
                     }
@@ -1562,7 +1562,7 @@ pub(super) enum AdoptionFailure {
 /// Classify by what this build did rather than by what is at `target` now,
 /// because a concurrent adoption leaves the path briefly empty between its
 /// move and its link.
-pub(super) fn adoption_failure(error: &eyre::Report, roots: &Roots) -> AdoptionFailure {
+pub(super) fn adoption_failure(error: &jdx_err::Report, roots: &Roots) -> AdoptionFailure {
     if error.downcast_ref::<target::StrandedAdoption>().is_some() {
         AdoptionFailure::Stranded
     } else if std::fs::symlink_metadata(&roots.target_dir)
@@ -2013,7 +2013,7 @@ pub(super) fn cargo_roots_reported(
     let working_dir = std::env::current_dir()?;
     if mbx_cache_cargo::is_remote_install(arguments) {
         return remote_install_roots(arguments, &working_dir, target_dir_env)
-            .ok_or_else(|| eyre::eyre!("could not resolve remote install storage"));
+            .ok_or_else(|| jdx_err::err!("could not resolve remote install storage"));
     }
     let probe = super::shim::CargoProbe::new()?;
     probe.finish(
@@ -2075,7 +2075,7 @@ fn remote_install_scratch(
     // whatever project the caller stands in, since only the expansion shows it
     // is an install.
     *roots = remote_install_roots(expanded, working_dir, target_dir_env)
-        .ok_or_else(|| eyre::eyre!("the mbx cache directory could not be located"))?;
+        .ok_or_else(|| jdx_err::err!("the mbx cache directory could not be located"))?;
     if mbx_cache_cargo::remote_install_target_dir(expanded, working_dir, target_dir_env).is_some() {
         return Ok(None);
     }

@@ -25,8 +25,8 @@ use crate::{
     RemoteBlobAbsent, RemoteBlobPack, TransientRequest, parse_strong_etag, quoted_etag,
     read_bounded_json, retry_async, retry_async_within,
 };
-use eyre::{Result, bail, eyre};
 use futures_util::StreamExt;
+use jdx_err::{Result, bail, err};
 use log::{debug, warn};
 use mbx_cache_protocol::DigestAlgorithm;
 use reqwest::StatusCode;
@@ -778,7 +778,7 @@ impl S3RemoteCache {
         let result = tokio::time::timeout(download_timeout, download)
             .await
             .map_err(|_| {
-                eyre!(
+                err!(
                     "remote cache blob download for {url} exceeded its {download_timeout:?} budget across all attempts"
                 )
             })
@@ -810,7 +810,7 @@ impl S3RemoteCache {
     ///
     /// AWS answers an unsigned request it will not serve with a `403`, but some
     /// other stores do not take unsigned requests at all and say `400` or `401`.
-    fn refusal(&self, failure: &FailedRequest, verb: &str, url: &Url) -> eyre::Report {
+    fn refusal(&self, failure: &FailedRequest, verb: &str, url: &Url) -> jdx_err::Report {
         let report = failure.report(verb, url);
         if self.credentials.is_anonymous()
             && matches!(
@@ -1775,7 +1775,7 @@ fn response_encoding(headers: &HeaderMap) -> Result<ResponseEncoding> {
     for value in headers.get_all(CONTENT_ENCODING) {
         let raw = value
             .to_str()
-            .map_err(|_| eyre!("remote cache blob has non-ASCII Content-Encoding header"))?;
+            .map_err(|_| err!("remote cache blob has non-ASCII Content-Encoding header"))?;
         for token in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
             if token.eq_ignore_ascii_case("identity") {
                 continue;
@@ -1864,8 +1864,8 @@ fn positioned_unsigned_file_body(
 }
 
 /// A concurrent conditional write, which S3 asks callers to retry.
-fn conditional_request_conflict(url: &Url) -> eyre::Report {
-    eyre::Report::new(TransientRequest::Conflict).wrap_err(format!(
+fn conditional_request_conflict(url: &Url) -> jdx_err::Report {
+    jdx_err::Report::new(TransientRequest::Conflict).wrap_err(format!(
         "a concurrent conditional write to {url} conflicted"
     ))
 }
@@ -1957,7 +1957,7 @@ impl FailedRequest {
         matches!(self.status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
     }
 
-    fn report(&self, verb: &str, url: &Url) -> eyre::Report {
+    fn report(&self, verb: &str, url: &Url) -> jdx_err::Report {
         let detail = match &self.code {
             Some(code) => format!("failed to {verb} {url}: {} ({code})", self.status),
             None => format!("failed to {verb} {url}: {}", self.status),
@@ -1967,7 +1967,7 @@ impl FailedRequest {
             // `is_transient` a `reqwest::Error` carrying the status. Nothing
             // here produces one, so a retryable status has to say so itself,
             // or a `503` under load would fail a build that asked for retries.
-            return eyre::Report::new(TransientRequest::S3 {
+            return jdx_err::Report::new(TransientRequest::S3 {
                 throttled: self.status == StatusCode::TOO_MANY_REQUESTS
                     || (self.status == StatusCode::SERVICE_UNAVAILABLE
                         && self.code.as_deref() == Some("SlowDown")),
@@ -1975,7 +1975,7 @@ impl FailedRequest {
             })
             .wrap_err(detail);
         }
-        eyre!(detail)
+        err!(detail)
     }
 }
 
@@ -2082,7 +2082,7 @@ fn base_url(config: &S3RemoteCacheConfig) -> Result<Url> {
     } else {
         let host = url
             .host_str()
-            .ok_or_else(|| eyre!("an S3 endpoint must have a host"))?;
+            .ok_or_else(|| err!("an S3 endpoint must have a host"))?;
         url.set_host(Some(&format!("{bucket}.{host}")))?;
         // An endpoint may carry a path, and moving the bucket into the host is
         // no reason to drop it: a gateway at /s3 still wants to be asked at /s3.

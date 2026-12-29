@@ -4,7 +4,7 @@ use super::{
     PATH_SHIM_NAMES, REAL_CC_ENV, REAL_CXX_ENV, RUSTC_SHIM_STEM, RUSTDOC_SHIM_STEM, is_same_binary,
     legacy_cc_shim_name,
 };
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use log::{debug, warn};
 use mbx_cache_cc::CcLanguage;
 use mbx_cache_core::CacheDigest;
@@ -1022,12 +1022,12 @@ fn is_complete_pe_executable(path: &Path) -> bool {
 
 #[cfg(not(any(unix, windows)))]
 pub(super) fn link_shared_path_shim(_executable: &Path, _destination: &Path) -> Result<()> {
-    eyre::bail!("PATH shims are not supported on this platform")
+    jdx_err::bail!("PATH shims are not supported on this platform")
 }
 
 #[cfg(not(any(unix, windows)))]
 pub(super) fn link_path_shim(_executable: &Path, _destination: &Path) -> Result<()> {
-    eyre::bail!("PATH shims are not supported on this platform")
+    jdx_err::bail!("PATH shims are not supported on this platform")
 }
 
 /// Find the real compiler `name` refers to, never a shim.
@@ -1189,7 +1189,7 @@ impl ShimLease {
         ));
         let mut lock = fslock::LockFile::open(&path)?;
         if !lock.try_lock()? {
-            eyre::bail!("the shim lease {} is already held", path.display());
+            jdx_err::bail!("the shim lease {} is already held", path.display());
         }
         Ok(Self {
             path,
@@ -1678,7 +1678,7 @@ mod tests {
             let shims =
                 install_path_shims_with(&shims_dir, &executable, resolve, |_, destination| {
                     if destination.file_name().and_then(|n| n.to_str()) == Some(first) {
-                        eyre::bail!("simulated disk-full symlink update failure")
+                        jdx_err::bail!("simulated disk-full symlink update failure")
                     }
                     std::fs::write(destination, b"mbx")?;
                     Ok(())
@@ -1699,7 +1699,7 @@ mod tests {
             let shims =
                 install_path_shims_with(&shims_dir, &executable, resolve, |_, destination| {
                     if destination.file_name().and_then(|n| n.to_str()) == Some(first) {
-                        eyre::bail!("simulated update failure")
+                        jdx_err::bail!("simulated update failure")
                     }
                     std::fs::write(destination, b"mbx")?;
                     Ok(())
@@ -1716,7 +1716,7 @@ mod tests {
             let shims =
                 install_path_shims_with(&shims_dir, &executable, resolve, |_, destination| {
                     if destination.file_name().and_then(|n| n.to_str()) == Some(first) {
-                        eyre::bail!("simulated update failure")
+                        jdx_err::bail!("simulated update failure")
                     }
                     std::fs::write(destination, b"mbx")?;
                     Ok(())
@@ -1731,7 +1731,7 @@ mod tests {
         std::fs::write(shims_dir.join(first), b"partial").unwrap();
         let shims = install_path_shims_with(&shims_dir, &executable, resolve, |_, destination| {
             if destination.file_name().and_then(|n| n.to_str()) == Some(first) {
-                eyre::bail!("simulated copy failure")
+                jdx_err::bail!("simulated copy failure")
             }
             std::fs::write(destination, b"mbx")?;
             Ok(())
@@ -1747,7 +1747,7 @@ mod tests {
         std::fs::create_dir_all(shims_dir.join(first)).unwrap();
         let shims = install_path_shims_with(&shims_dir, &executable, resolve, |_, destination| {
             if destination.file_name().and_then(|n| n.to_str()) == Some(first) {
-                eyre::bail!("simulated locked partial file")
+                jdx_err::bail!("simulated locked partial file")
             }
             std::fs::write(destination, b"mbx")?;
             Ok(())

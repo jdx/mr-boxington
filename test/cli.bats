@@ -279,7 +279,8 @@ global_config_file() {
   for selector in __invalid__ mold mold@latest; do
     run "$MBX_BIN" settings set linker.default "$selector"
     assert_failure
-    assert_output --partial "was not changed: invalid linker.default"
+    assert_output --partial "was not changed"
+    assert_output --partial "invalid linker.default"
   done
   run cat "$config"
   assert_output 'savings = "plain"'

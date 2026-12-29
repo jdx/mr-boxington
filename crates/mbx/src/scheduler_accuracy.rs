@@ -224,7 +224,7 @@ fn append(dir: &Path, mut observation: Observation) -> Result<()> {
     }
     let mut line = serde_json::to_vec(&observation)?;
     line.push(b'\n');
-    eyre::ensure!(line.len() < 1024, "observation exceeds line size limit");
+    jdx_err::ensure!(line.len() < 1024, "observation exceeds line size limit");
     append_line(dir, FILE, PREVIOUS, LOCK, &line)
 }
 
@@ -258,7 +258,7 @@ fn write_line(file: &mut impl Write, line: &[u8]) -> Result<()> {
         // Do not retry the record. This newline is a separate append, so a
         // concurrent writer's line can still land before it and be lost.
         let _ = file.write(b"\n");
-        eyre::bail!("short scheduler event write");
+        jdx_err::bail!("short scheduler event write");
     }
     Ok(())
 }

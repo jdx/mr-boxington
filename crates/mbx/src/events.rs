@@ -20,7 +20,7 @@
 //! and then ignored -- a build is never worth failing over its own telemetry.
 
 use crate::util::random_string;
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use mbx_cache_core::ActionDiagnostic;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -329,7 +329,7 @@ impl EventWriter {
         // try_lock, not lock: the id contains this process's pid, so a taken
         // lock is somebody else's bug, not something to wait behind.
         if !lock.try_lock()? {
-            eyre::bail!("another process holds {}", self.paths.lock.display());
+            jdx_err::bail!("another process holds {}", self.paths.lock.display());
         }
         let file = File::options()
             .create(true)

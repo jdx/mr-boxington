@@ -1,5 +1,5 @@
 use crate::config::config_file_path;
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::io;
@@ -8,7 +8,7 @@ use std::process::{Command, ExitCode, ExitStatus};
 
 pub(super) fn run() -> Result<ExitCode> {
     let path = config_file_path()
-        .ok_or_else(|| eyre::eyre!("could not resolve the global configuration path"))?;
+        .ok_or_else(|| jdx_err::err!("could not resolve the global configuration path"))?;
     let visual = editor_variable("VISUAL")?;
     let editor = editor_variable("EDITOR")?;
     run_with(&path, visual.as_deref(), editor.as_deref(), launch_editor)
@@ -52,7 +52,7 @@ fn editor_variable(name: &str) -> Result<Option<String>> {
         Ok(value) => Ok(Some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => {
-            eyre::bail!("{name} is not valid Unicode")
+            jdx_err::bail!("{name} is not valid Unicode")
         }
     }
 }
@@ -91,7 +91,7 @@ where
     let status = launch(OsStr::new(&program), &arguments)
         .wrap_err_with(|| format!("failed to launch editor `{program}` for {}", path.display()))?;
     if !status.success() {
-        eyre::bail!("editor `{program}` exited unsuccessfully: {status}");
+        jdx_err::bail!("editor `{program}` exited unsuccessfully: {status}");
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -115,7 +115,7 @@ fn split_editor_command(editor: &str) -> Result<(String, Vec<OsString>)> {
     let program = parts
         .next()
         .filter(|program| !program.is_empty())
-        .ok_or_else(|| eyre::eyre!("editor command is empty"))?;
+        .ok_or_else(|| jdx_err::err!("editor command is empty"))?;
     Ok((program, parts.map(Into::into).collect()))
 }
 
@@ -139,7 +139,7 @@ fn split_words(input: &str, windows: bool) -> Result<Vec<String>> {
                     word.push('\\');
                     word.push(next);
                 }
-                None => eyre::bail!("unterminated double quote"),
+                None => jdx_err::bail!("unterminated double quote"),
             },
             (Some(_), _) => word.push(c),
             (None, '"') => {
@@ -156,7 +156,7 @@ fn split_words(input: &str, windows: bool) -> Result<Vec<String>> {
                     word.push(next);
                     started = true;
                 }
-                None => eyre::bail!("trailing backslash"),
+                None => jdx_err::bail!("trailing backslash"),
             },
             (None, c) if c.is_whitespace() => {
                 if started {
@@ -171,7 +171,7 @@ fn split_words(input: &str, windows: bool) -> Result<Vec<String>> {
         }
     }
     if quote.is_some() {
-        eyre::bail!("unterminated quote");
+        jdx_err::bail!("unterminated quote");
     }
     if started {
         words.push(word);

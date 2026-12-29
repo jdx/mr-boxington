@@ -1,7 +1,7 @@
 //! Stable verification selection shared by compiler adapters and input hashing.
 use std::cell::Cell;
 
-use eyre::Result;
+use jdx_err::Result;
 use mbx_cache_core::CacheDigest;
 
 pub(super) const SAMPLE_RATE_ENV: &str = "MBX_VERIFY_SAMPLE_RATE";

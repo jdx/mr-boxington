@@ -23,7 +23,7 @@ fn dns_errors_are_not_transient() {
 
     impl std::error::Error for DnsError {}
 
-    let error = eyre::Report::new(DnsError);
+    let error = jdx_err::Report::new(DnsError);
     assert!(is_dns_error(error.as_ref()));
     assert!(!is_transient(&error));
 }

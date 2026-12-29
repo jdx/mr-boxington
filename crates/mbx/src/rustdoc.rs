@@ -5,7 +5,7 @@ use crate::materialize::{
 };
 use crate::session;
 use crate::util::duration_ns;
-use eyre::{Context as _, Result, bail};
+use jdx_err::{Context as _, Result, bail};
 use mbx_cache_core::{
     ActionPrediction, AgentRequest, AgentResponse, CacheDigest, CacheDirectory, CacheFileNode,
     RemoteActionResult, RustcMetadata, canonical_json,
@@ -363,7 +363,7 @@ impl Invocation {
             .map(|arg| {
                 arg.to_str()
                     .map(str::to_owned)
-                    .ok_or_else(|| eyre::eyre!("rustdoc argument is not UTF-8"))
+                    .ok_or_else(|| jdx_err::err!("rustdoc argument is not UTF-8"))
             })
             .collect::<Result<Vec<_>>>()?;
         if arguments_utf8.iter().any(|arg| {
@@ -382,14 +382,14 @@ impl Invocation {
             bail!("rustdoc invocation owns its execution or merge mode");
         }
         let output = output_directory(arguments)
-            .ok_or_else(|| eyre::eyre!("rustdoc has no output directory"))?;
+            .ok_or_else(|| jdx_err::err!("rustdoc has no output directory"))?;
         let output = std::path::absolute(output)?;
         let crate_name = std::env::var("CARGO_CRATE_NAME")
             .or_else(|_| std::env::var("CARGO_PKG_NAME"))
             .wrap_err("rustdoc invocation has no Cargo crate name")?;
         let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
             .map(PathBuf::from)
-            .ok_or_else(|| eyre::eyre!("rustdoc invocation has no Cargo manifest directory"))?;
+            .ok_or_else(|| jdx_err::err!("rustdoc invocation has no Cargo manifest directory"))?;
         Ok(Self {
             crate_name,
             output,
@@ -438,7 +438,7 @@ fn write_response_file(directory: &Path, arguments: &[OsString]) -> Result<OsStr
     for argument in arguments {
         let argument = argument
             .to_str()
-            .ok_or_else(|| eyre::eyre!("rustdoc argument is not UTF-8"))?;
+            .ok_or_else(|| jdx_err::err!("rustdoc argument is not UTF-8"))?;
         // Reading splits on newlines, and drops a `\r` before one.
         if argument.contains('\n') || argument.ends_with('\r') {
             bail!("rustdoc argument with a line ending cannot go in a response file");
@@ -475,7 +475,7 @@ fn output_directory(arguments: &[OsString]) -> Option<PathBuf> {
 fn parts_root(output: &Path) -> Result<PathBuf> {
     Ok(output
         .parent()
-        .ok_or_else(|| eyre::eyre!("rustdoc output has no parent"))?
+        .ok_or_else(|| jdx_err::err!("rustdoc output has no parent"))?
         .join(".mbx-rustdoc-parts"))
 }
 
@@ -729,7 +729,7 @@ fn compiler_files(
                 .lines()
                 .find_map(|line| line.strip_prefix("host: "))
                 .map(str::to_owned)
-                .ok_or_else(|| eyre::eyre!("rustdoc does not say which host it runs on"))
+                .ok_or_else(|| jdx_err::err!("rustdoc does not say which host it runs on"))
         },
     )?;
     // One given by its path.
@@ -861,7 +861,7 @@ fn portable_file(file: &Path, mappings: &[(String, String)]) -> Result<String> {
     let utf8 = |path: &Path| {
         path.to_str()
             .map(str::to_owned)
-            .ok_or_else(|| eyre::eyre!("rustdoc input path is not UTF-8"))
+            .ok_or_else(|| jdx_err::err!("rustdoc input path is not UTF-8"))
     };
     for (root, key) in mappings {
         if let Ok(rest) = file.strip_prefix(root) {
@@ -990,7 +990,7 @@ fn collect_argument_inputs(
             let value = arguments
                 .get(index)
                 .and_then(|value| value.to_str())
-                .ok_or_else(|| eyre::eyre!("rustdoc --extern has no UTF-8 value"))?;
+                .ok_or_else(|| jdx_err::err!("rustdoc --extern has no UTF-8 value"))?;
             extern_artifact(value)?
         } else if let Some(value) = text.strip_prefix("--extern=") {
             extern_artifact(value)?
@@ -1000,7 +1000,7 @@ fn collect_argument_inputs(
                 arguments
                     .get(index)
                     .and_then(|value| value.to_str())
-                    .ok_or_else(|| eyre::eyre!("rustdoc path flag has no UTF-8 value"))?,
+                    .ok_or_else(|| jdx_err::err!("rustdoc path flag has no UTF-8 value"))?,
             )
         } else {
             PATH_FLAGS
@@ -1049,10 +1049,10 @@ fn restore(action: &CacheDigest, action_bytes: &[u8]) -> Result<Option<CachedDoc
     }
     let metadata = result
         .metadata
-        .ok_or_else(|| eyre::eyre!("rustdoc metadata is missing"))?;
+        .ok_or_else(|| jdx_err::err!("rustdoc metadata is missing"))?;
     let directory = result
         .output_root
-        .ok_or_else(|| eyre::eyre!("rustdoc output is missing"))?;
+        .ok_or_else(|| jdx_err::err!("rustdoc output is missing"))?;
     let roots = find_blobs(&[action.clone(), metadata.clone(), directory.clone()])?;
     if read_verified_blob(&roots[0], action, "rustdoc action")? != action_bytes {
         bail!("cached rustdoc action descriptor does not match");
@@ -1294,7 +1294,7 @@ fn check_archive(archive: &Path) -> Result<()> {
             .stream_position()?
             .checked_add(entry.size)
             .filter(|end| *end <= length)
-            .ok_or_else(|| eyre::eyre!("cached rustdoc archive is truncated"))?;
+            .ok_or_else(|| jdx_err::err!("cached rustdoc archive is truncated"))?;
         input.seek(std::io::SeekFrom::Start(end))?;
         files.insert((entry.root, entry.path));
     }

@@ -649,17 +649,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "eyre"
-version = "0.6.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c08309dbcc659c5549a24ddb9b27027640641b282ef5768267c7e675558986a3"
-dependencies = [
- "autocfg",
- "indenter",
- "once_cell",
-]
-
-[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1144,12 +1133,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "indenter"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "964de6e86d545b246d84badc0fef527924ace5134f30641c203ef52ba83f58d5"
-
-[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1216,6 +1199,26 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "jdx-err"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdf6150648e230cd41f5b18062c9043c4d2ac3eb7e773f83d448a268665c3459"
+dependencies = [
+ "jdx-err-derive",
+]
+
+[[package]]
+name = "jdx-err-derive"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "851098d7d4fc8736059811aef005f0e56b53b0f37686621cdfe6fc3d30e5d271"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "jiff"
@@ -1437,12 +1440,12 @@ dependencies = [
  "dirs",
  "dotenvy",
  "env_logger",
- "eyre",
  "filetime",
  "find-msvc-tools",
  "flate2",
  "fslock",
  "hex",
+ "jdx-err",
  "jiff",
  "libc",
  "log",
@@ -1515,11 +1518,11 @@ dependencies = [
  "base64",
  "blake3",
  "bytes",
- "eyre",
  "fslock",
  "futures-util",
  "hex",
  "httpdate",
+ "jdx-err",
  "libc",
  "log",
  "mbx-cache-protocol",
@@ -1546,8 +1549,8 @@ name = "mbx-cache-protocol"
 version = "0.5.25"
 dependencies = [
  "blake3",
- "eyre",
  "hex",
+ "jdx-err",
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
@@ -1571,9 +1574,9 @@ dependencies = [
 name = "mbx-cache-store"
 version = "0.3.8"
 dependencies = [
- "eyre",
  "filetime",
  "fslock",
+ "jdx-err",
  "libc",
  "log",
  "mbx-cache-core",

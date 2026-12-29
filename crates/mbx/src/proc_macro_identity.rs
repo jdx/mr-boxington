@@ -18,7 +18,7 @@
 //! toolchain has them. So the identity also names the metadata rustc embeds in
 //! the library, which holds the crate hash and nothing the linker adds.
 
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use mbx_cache_core::{CacheDigest, canonical_json};
 use mbx_cache_rustc::{ActionInput, RustcOutputs};
 use object::{Object, ObjectSection};
@@ -93,10 +93,10 @@ fn metadata_digest(library: &[u8]) -> Result<CacheDigest> {
     let file = object::File::parse(library)?;
     let section = file
         .section_by_name(METADATA_SECTION)
-        .ok_or_else(|| eyre::eyre!("the library has no {METADATA_SECTION} section"))?;
+        .ok_or_else(|| jdx_err::err!("the library has no {METADATA_SECTION} section"))?;
     let metadata = section.data()?;
     if metadata.is_empty() {
-        eyre::bail!("the library's {METADATA_SECTION} section is empty");
+        jdx_err::bail!("the library's {METADATA_SECTION} section is empty");
     }
     Ok(CacheDigest::blake3(metadata))
 }

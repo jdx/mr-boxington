@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::config::RetentionSettings;
 #[cfg(test)]
 use crate::util::workspace_root;
-use eyre::Result;
+use jdx_err::Result;
 #[cfg(test)]
 use std::path::Path;
 #[cfg(test)]
@@ -302,7 +302,7 @@ pub fn run() -> Result<ExitCode> {
     if let Some(toolchain) = toolchain
         && let Some(command) = compiles_nothing(&cli.command)
     {
-        eyre::bail!(
+        jdx_err::bail!(
             "+{toolchain} names a toolchain to compile with, and `mbx {command}` compiles nothing"
         );
     }
@@ -324,7 +324,7 @@ pub fn run() -> Result<ExitCode> {
     }
     if let Commands::Completion { shell } = &cli.command {
         let shell = usage_rs::complete::Shell::from_name(shell)
-            .ok_or_else(|| eyre::eyre!("unsupported shell: {shell}"))?;
+            .ok_or_else(|| jdx_err::err!("unsupported shell: {shell}"))?;
         print!("{}", Cli::completion_script(shell));
         return Ok(ExitCode::SUCCESS);
     }
@@ -359,7 +359,7 @@ pub fn run() -> Result<ExitCode> {
         Commands::Gc(args) if args.automatic => {
             if args.json || args.dry_run || args.max_size.is_some() || args.rustc_version.is_some()
             {
-                eyre::bail!("--automatic runs the configured sweep and takes no other option");
+                jdx_err::bail!("--automatic runs the configured sweep and takes no other option");
             }
             gc::run_automatic(&config, &settings.retention).map(|()| ExitCode::SUCCESS)
         }
@@ -412,7 +412,7 @@ fn original_exec_arguments(arguments: &[std::ffi::OsString]) -> Result<Vec<Strin
         .iter()
         .position(|argument| argument == std::ffi::OsStr::new("exec"))
     else {
-        eyre::bail!("could not recover exec arguments");
+        jdx_err::bail!("could not recover exec arguments");
     };
     let mut rest = &arguments[index + 1..];
     while let Some(first) = rest.first().and_then(|argument| argument.to_str()) {
@@ -442,7 +442,7 @@ fn original_reserve_arguments(arguments: &[std::ffi::OsString]) -> Result<Vec<St
         .iter()
         .position(|argument| argument == std::ffi::OsStr::new("reserve"))
     else {
-        eyre::bail!("could not recover reserve arguments");
+        jdx_err::bail!("could not recover reserve arguments");
     };
     let mut rest = &arguments[index + 1..];
     while let Some(first) = rest.first().and_then(|argument| argument.to_str()) {
@@ -468,7 +468,7 @@ fn original_prefetch_arguments(arguments: &[std::ffi::OsString]) -> Result<Vec<S
         .iter()
         .position(|argument| argument == std::ffi::OsStr::new("prefetch"))
     else {
-        eyre::bail!("could not recover prefetch arguments");
+        jdx_err::bail!("could not recover prefetch arguments");
     };
     strings(&arguments[index + 1..])
 }
@@ -480,7 +480,7 @@ fn strings(arguments: &[std::ffi::OsString]) -> Result<Vec<String>> {
             argument
                 .to_str()
                 .map(str::to_owned)
-                .ok_or_else(|| eyre::eyre!("Cargo arguments must be valid UTF-8"))
+                .ok_or_else(|| jdx_err::err!("Cargo arguments must be valid UTF-8"))
         })
         .collect()
 }

@@ -40,7 +40,7 @@ pub(crate) fn prepare(command: &mut Command, eligible: bool) -> Option<Action> {
             .or(settings.cgroup_root);
         match root
             .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| eyre::eyre!("scheduler.cgroup_root is not configured"))
+            .ok_or_else(|| jdx_err::err!("scheduler.cgroup_root is not configured"))
             .and_then(|root| linux::prepare(command, &pool.dir, &root))
         {
             Ok(action) => return Some(action),

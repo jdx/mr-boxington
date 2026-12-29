@@ -1,7 +1,7 @@
 //! Portable Cargo scheduler state carried beside an exported action closure.
 
 use crate::config::Config;
-use eyre::{Context as _, Result, bail};
+use jdx_err::{Context as _, Result, bail};
 use mbx_cache_core::{CacheDigest, LocalCas};
 use mbx_cache_store::{ExportAdditions, WorkspaceTarget};
 use serde::{Deserialize, Serialize};
@@ -257,7 +257,7 @@ pub(crate) fn restore_with(
     let cas = LocalCas::new(store);
     let bundle_path = cas
         .find(attachment)?
-        .ok_or_else(|| eyre::eyre!("workspace-state attachment is missing"))?;
+        .ok_or_else(|| jdx_err::err!("workspace-state attachment is missing"))?;
     let bundle: Bundle = serde_json::from_slice(&std::fs::read(bundle_path)?)?;
     if bundle.version != VERSION || bundle.workspaces.is_empty() {
         bail!("unsupported or invalid Cargo workspace-state attachment");
@@ -298,7 +298,7 @@ pub(crate) fn restore_with(
     }
     let parent = destination
         .parent()
-        .ok_or_else(|| eyre::eyre!("target directory has no parent"))?;
+        .ok_or_else(|| jdx_err::err!("target directory has no parent"))?;
     std::fs::create_dir_all(parent)?;
     let staging = tempfile::Builder::new()
         .prefix(".mbx-workspace-state-")
@@ -357,7 +357,7 @@ fn record_restored_use(cas: &LocalCas, attachment: &CacheDigest, state: &Workspa
 fn unpack_inline(cas: &LocalCas, digest: &CacheDigest, destination: &Path) -> Result<()> {
     let path = cas
         .find(digest)?
-        .ok_or_else(|| eyre::eyre!("workspace-state inline archive is missing"))?;
+        .ok_or_else(|| jdx_err::err!("workspace-state inline archive is missing"))?;
     let mut archive = tar::Archive::new(File::open(path)?);
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -699,7 +699,7 @@ fn set_file_metadata(path: &Path, mode: u32, secs: u64, nanos: u32) -> Result<()
     }
     let modified = UNIX_EPOCH
         .checked_add(std::time::Duration::new(secs, nanos))
-        .ok_or_else(|| eyre::eyre!("workspace state contains an out-of-range timestamp"))?;
+        .ok_or_else(|| jdx_err::err!("workspace state contains an out-of-range timestamp"))?;
     #[cfg(unix)]
     File::options()
         .read(true)

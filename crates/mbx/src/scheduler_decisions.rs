@@ -454,7 +454,7 @@ fn encode(mut event: Event) -> Result<Vec<u8>> {
         accuracy::compact_to(&mut event.domain, 24)?;
         let mut line = serde_json::to_vec(&event)?;
         line.push(b'\n');
-        eyre::ensure!(
+        jdx_err::ensure!(
             line.len() <= limit,
             "scheduler decision metadata exceeds line bound"
         );

@@ -11,7 +11,7 @@
 //! Only thin little-endian 64-bit Mach-O is read, which is what rustc links on
 //! Apple targets. Anything else has no debug map as far as this is concerned.
 
-use eyre::{Context as _, Result, bail};
+use jdx_err::{Context as _, Result, bail};
 use std::io::Read as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -353,7 +353,7 @@ impl LinkerSignature {
     ) -> Result<()> {
         let page = usize::try_from(self.page_size)?;
         let at = be_u32_at(bytes, code_limit + 16)
-            .ok_or_else(|| eyre::eyre!("signature has no CodeDirectory"))?;
+            .ok_or_else(|| jdx_err::err!("signature has no CodeDirectory"))?;
         let slots = code_limit + at as usize + self.header.len();
         let dirty = changed
             .flat_map(|range| range.start / page..=(range.end - 1) / page)
@@ -364,7 +364,7 @@ impl LinkerSignature {
             let hash: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes[start..end]).into();
             bytes
                 .get_mut(slots + index * 32..slots + index * 32 + 32)
-                .ok_or_else(|| eyre::eyre!("signature has no hash for page {index}"))?
+                .ok_or_else(|| jdx_err::err!("signature has no hash for page {index}"))?
                 .copy_from_slice(&hash);
         }
         Ok(())

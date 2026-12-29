@@ -4,7 +4,7 @@
 use crate::config::{Config, MinFree, SweepTriggers};
 use crate::events::{ActionDetail, ActionOutcome, EventWriter};
 use crate::util::duration_ns;
-use eyre::Result;
+use jdx_err::Result;
 use log::{debug, warn};
 use mbx_cache_cc::CcLanguage;
 #[cfg(test)]
@@ -1039,7 +1039,7 @@ impl CacheSession {
         let served = match server {
             Some(server) => server
                 .await
-                .map_err(eyre::Report::from)
+                .map_err(jdx_err::Report::from)
                 .and_then(|served| served),
             None => Ok(()),
         };
@@ -1622,7 +1622,7 @@ pub fn run_rustdoc_shim() -> ExitCode {
     }
 }
 
-pub(crate) fn record_rustdoc_bypass(_error: &eyre::Report) {
+pub(crate) fn record_rustdoc_bypass(_error: &jdx_err::Report) {
     let _ = request_agent(&[AgentRequest::RecordBypass {
         kind: "rustdoc".into(),
     }]);
@@ -2027,7 +2027,7 @@ fn real_compiler_with(
     if let Some(name) = invoked
         && is_targeted_cc_shim_name(name)
     {
-        eyre::bail!(
+        jdx_err::bail!(
             "no compiler is pinned for targeted shim {name}; reconfigure or re-run the build under mbx"
         );
     }
@@ -2080,7 +2080,7 @@ fn compiler_on_path(name: &str) -> Result<OsString> {
         }
         return Ok(candidate.into_os_string());
     }
-    eyre::bail!("no {name} was found on PATH")
+    jdx_err::bail!("no {name} was found on PATH")
 }
 
 /// The compiler an exec session pinned for this shim name, if any.
@@ -2508,7 +2508,7 @@ fn record_workspace_wrapper_bypass(wrapper: &OsStr) {
     } else {
         ""
     };
-    let error = eyre::eyre!(
+    let error = jdx_err::err!(
         "workspace crate compiled by {}{owner}, which mbx does not cache",
         stem.unwrap_or("the workspace wrapper")
     );
@@ -3169,7 +3169,7 @@ pub(crate) fn incremental_budget() -> Option<u64> {
 /// those of a unit the cache could have keyed, so private incremental state
 /// serves it as well as any other workspace crate; only its result stays out
 /// of the store.
-fn bypassed_only_for_its_link(error: &eyre::Report) -> bool {
+fn bypassed_only_for_its_link(error: &jdx_err::Report) -> bool {
     use mbx_cache_rustc::BypassReason::*;
     matches!(
         error.downcast_ref::<mbx_cache_rustc::BypassReason>(),
@@ -3183,7 +3183,7 @@ fn bypassed_only_for_its_link(error: &eyre::Report) -> bool {
     )
 }
 
-fn record_bypass(error: &eyre::Report) {
+fn record_bypass(error: &jdx_err::Report) {
     let reason = error.downcast_ref::<mbx_cache_rustc::BypassReason>();
     let kind = reason.map_or("other", mbx_cache_rustc::BypassReason::kind);
     append_bypass_log(
@@ -3208,7 +3208,7 @@ fn record_bypass(error: &eyre::Report) {
 ///
 /// Kinds are prefixed so that a reason the two adapters share by name, such as
 /// an unmodeled flag, does not merge into one statistic covering both.
-fn record_cc_bypass(error: &eyre::Report) {
+fn record_cc_bypass(error: &jdx_err::Report) {
     let reason = error.downcast_ref::<mbx_cache_cc::CcBypassReason>();
     let kind = reason.map_or_else(
         || "cc-other".to_string(),
@@ -3242,13 +3242,13 @@ pub(crate) fn with_store_reserve(agent: CacheAgent, config: &Config) -> CacheAge
 /// Whether `error` is the store declining an object to keep its free-space
 /// reserve. The agent already warned about that once for the whole build, so
 /// a shim says no more than a debug line about the result it cost.
-pub(crate) fn is_space_refusal(error: &eyre::Report) -> bool {
+pub(crate) fn is_space_refusal(error: &jdx_err::Report) -> bool {
     format!("{error:#}").contains(mbx_cache_core::STORE_SPACE_REFUSED_MESSAGE)
 }
 
 /// Report a result that was not stored: a warning, unless the store skipped
 /// it to keep its free-space reserve.
-pub(crate) fn report_unstored(what: &str, error: &eyre::Report) {
+pub(crate) fn report_unstored(what: &str, error: &jdx_err::Report) {
     let message = format!("{what} was not stored: {error:#}");
     if is_space_refusal(error) {
         report_shim_debug(&message);
@@ -3261,14 +3261,14 @@ pub(crate) fn report_unstored(what: &str, error: &eyre::Report) {
 /// `mbx explain` lists it like any bypass. The compilation already has an
 /// outcome, so no second one is counted.
 pub(crate) fn report_never_stored(unit: &str, reason: &mbx_cache_rustc::BypassReason) {
-    let error = eyre::eyre!("{reason}");
+    let error = jdx_err::err!("{reason}");
     append_bypass_log(Some(unit), reason.kind(), &error, reason.remediation());
     report_shim_debug(&format!("result was not stored: {reason}"));
 }
 
 /// A compiler succeeded but its result could not be cached. Do not count a
 /// second outcome: this invocation already recorded its compilation outcome.
-pub(crate) fn report_cc_publication_failure(unit: &str, error: &eyre::Report) {
+pub(crate) fn report_cc_publication_failure(unit: &str, error: &jdx_err::Report) {
     let reason = error.downcast_ref::<mbx_cache_cc::CcBypassReason>();
     let kind = reason.map_or_else(
         || "cc-other".to_string(),
@@ -3572,7 +3572,7 @@ pub(crate) fn action_diagnostic_request(
 fn append_bypass_log(
     unit: Option<&str>,
     kind: &str,
-    error: &eyre::Report,
+    error: &jdx_err::Report,
     remediation: Option<&str>,
 ) {
     let Some(path) = std::env::var_os(BYPASS_LOG_ENV).filter(|path| !path.is_empty()) else {

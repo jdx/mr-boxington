@@ -7,7 +7,7 @@
 //! The cache server, an S3 bucket, and an OCI registry share this.
 
 use crate::{is_registry_throttled, is_transient, is_write_conflict};
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use log::warn;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -317,8 +317,8 @@ mod tests {
     use super::*;
     use crate::TransientRequest;
 
-    fn throttled(retry_after: Option<Duration>) -> eyre::Report {
-        eyre::Report::new(TransientRequest::Registry {
+    fn throttled(retry_after: Option<Duration>) -> jdx_err::Report {
+        jdx_err::Report::new(TransientRequest::Registry {
             throttled: true,
             retry_after,
         })
@@ -414,7 +414,7 @@ mod tests {
                 .scope(LookupDeadline::new(Duration::from_secs(60)), async {
                     crate::retry_async_throttled("GET", &url, 3, || async {
                         calls.fetch_add(1, Ordering::Relaxed);
-                        Err(eyre::Report::new(TransientRequest::Registry {
+                        Err(jdx_err::Report::new(TransientRequest::Registry {
                             throttled,
                             retry_after: Some(Duration::from_secs(3600)),
                         }))

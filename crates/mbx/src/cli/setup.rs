@@ -1,4 +1,4 @@
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use std::ffi::OsStr;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -96,7 +96,7 @@ impl SetupArgs {
     pub(super) fn action(&self) -> Result<SetupAction> {
         let selected = self.status as u8 + self.uninstall as u8;
         if selected > 1 {
-            eyre::bail!("--status and --uninstall are mutually exclusive");
+            jdx_err::bail!("--status and --uninstall are mutually exclusive");
         }
         Ok(if self.status {
             SetupAction::Status
@@ -109,10 +109,10 @@ impl SetupArgs {
 
     pub(super) fn validate(&self) -> Result<()> {
         if self.global && self.local {
-            eyre::bail!("--global and --local are mutually exclusive");
+            jdx_err::bail!("--global and --local are mutually exclusive");
         }
         if self.yes && (self.global || self.local) {
-            eyre::bail!("--yes cannot be combined with --global or --local");
+            jdx_err::bail!("--yes cannot be combined with --global or --local");
         }
         Ok(())
     }
@@ -141,7 +141,7 @@ pub(super) fn run(args: &SetupArgs, action: SetupAction) -> Result<ExitCode> {
     args.validate()?;
     let executable = std::env::current_exe().wrap_err("failed to locate the mbx executable")?;
     let install_dir = setup_install_dir()
-        .ok_or_else(|| eyre::eyre!("the platform data directory could not be located"))?;
+        .ok_or_else(|| jdx_err::err!("the platform data directory could not be located"))?;
     let scope = setup_scope(args, action)?;
     let rust_analyzer_config = rust_analyzer_config_path()?;
     let project_config = project_rust_analyzer_config_path(&scope)?;
@@ -172,7 +172,7 @@ pub(super) fn setup_at(executable: &Path, install_dir: &Path) -> Result<()> {
         &MiseScope::None,
         SetupAction::Install,
     )?;
-    eyre::ensure!(status == ExitCode::SUCCESS, "mbx setup failed: {status:?}");
+    jdx_err::ensure!(status == ExitCode::SUCCESS, "mbx setup failed: {status:?}");
     Ok(())
 }
 
@@ -403,7 +403,7 @@ fn rust_analyzer_config_path() -> Result<PathBuf> {
                 .join("rust-analyzer")
                 .join(RUST_ANALYZER_CONFIG_FILE)
         })
-        .ok_or_else(|| eyre::eyre!("the platform configuration directory could not be located"))
+        .ok_or_else(|| jdx_err::err!("the platform configuration directory could not be located"))
 }
 
 /// The project file earlier releases wrote for a project-scoped activation.
@@ -435,7 +435,7 @@ pub(super) fn project_rust_analyzer_config_path_from(
                 Ok(Some(config))
             } else {
                 let directory = path.parent().ok_or_else(|| {
-                    eyre::eyre!("mise configuration path has no parent: {}", path.display())
+                    jdx_err::err!("mise configuration path has no parent: {}", path.display())
                 })?;
                 Ok(Some(
                     crate::util::workspace_root(directory).join(RUST_ANALYZER_CONFIG_FILE),
@@ -812,7 +812,7 @@ fn update_mise_wrapper(scope: &MiseScope, action: SetupAction) -> Result<bool> {
         .status()
         .wrap_err("failed to run `mise reshim`")?;
     if !status.success() {
-        eyre::bail!("mise could not refresh command wrappers");
+        jdx_err::bail!("mise could not refresh command wrappers");
     }
     Ok(true)
 }
@@ -859,7 +859,7 @@ fn mise_scope_config_path(scope: &MiseScope) -> Result<PathBuf> {
                 return Ok(PathBuf::from(path).join("mise/config.toml"));
             }
             let home = dirs::home_dir()
-                .ok_or_else(|| eyre::eyre!("the home directory could not be located"))?;
+                .ok_or_else(|| jdx_err::err!("the home directory could not be located"))?;
             Ok(home.join(".config/mise/config.toml"))
         }
         MiseScope::Local => {
@@ -871,7 +871,7 @@ fn mise_scope_config_path(scope: &MiseScope) -> Result<PathBuf> {
                 .unwrap_or_else(|| "mise.toml".into());
             Ok(cwd.join(filename))
         }
-        MiseScope::None => eyre::bail!("mise activation has no selected config"),
+        MiseScope::None => jdx_err::bail!("mise activation has no selected config"),
     }
 }
 

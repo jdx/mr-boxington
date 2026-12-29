@@ -1,5 +1,5 @@
 //! Cargo owns executable selection; mbx owns the lifetime of its build context.
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -712,7 +712,7 @@ impl Launch {
         }
         let config = load_cargo_config()?;
         let targets = requested_targets(&config, arguments)?;
-        eyre::ensure!(targets.len() == 1, "cargo run requires exactly one target");
+        jdx_err::ensure!(targets.len() == 1, "cargo run requires exactly one target");
         let target = &targets[0];
         let runner = config.runner(target)?;
         let runner_key = runner_key(target);
@@ -772,7 +772,7 @@ impl Launch {
         let mut args = captured.arguments.into_iter();
         let executable = args
             .next()
-            .ok_or_else(|| eyre::eyre!("Cargo supplied no executable"))?;
+            .ok_or_else(|| jdx_err::err!("Cargo supplied no executable"))?;
         let mut command = if let Some(runner) = &self.runner {
             let mut command = Command::new(&runner.path);
             command.args(&runner.args).arg(executable);
@@ -847,7 +847,7 @@ pub fn dispatch() -> Option<ExitCode> {
     }
     let result = (|| -> Result<()> {
         let path = std::env::var_os(CAPTURE)
-            .ok_or_else(|| eyre::eyre!("missing Cargo launch destination"))?;
+            .ok_or_else(|| jdx_err::err!("missing Cargo launch destination"))?;
         let captured = Captured {
             arguments: std::env::args_os().skip(1).collect(),
             environment: application_environment()?.into_iter().collect(),

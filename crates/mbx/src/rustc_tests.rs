@@ -1377,13 +1377,13 @@ fn only_compiler_input_mutations_invalidate_local_outputs() {
     };
     let snapshot = FileSnapshot::from(identity);
     let snapshots = Ok(BTreeMap::from([(path.clone(), snapshot)]));
-    let changed =
-        eyre::Report::new(BypassReason::InputChanged(path.clone())).wrap_err("publication failed");
-    let overlapping = eyre::Report::new(BypassReason::InputModifiedDuringCompilation(path));
+    let changed = jdx_err::Report::new(BypassReason::InputChanged(path.clone()))
+        .wrap_err("publication failed");
+    let overlapping = jdx_err::Report::new(BypassReason::InputModifiedDuringCompilation(path));
 
     assert!(compiler_input_was_modified(&changed, &snapshots));
     assert!(compiler_input_was_modified(
-        &eyre::Report::new(BypassReason::BuildScriptInputsChanged(
+        &jdx_err::Report::new(BypassReason::BuildScriptInputsChanged(
             "target/debug/build/fixture/output".into()
         )),
         &snapshots
@@ -1394,14 +1394,14 @@ fn only_compiler_input_mutations_invalidate_local_outputs() {
         !cfg!(windows)
     );
     assert!(!compiler_input_was_modified(
-        &eyre::eyre!("the cache is unavailable"),
+        &jdx_err::err!("the cache is unavailable"),
         &snapshots
     ));
 }
 
 #[test]
 fn timestamp_only_input_overlap_does_not_invalidate_local_outputs() {
-    let overlapping = eyre::Report::new(BypassReason::InputModifiedDuringCompilation(
+    let overlapping = jdx_err::Report::new(BypassReason::InputModifiedDuringCompilation(
         "src/module.rs".into(),
     ));
 
@@ -2227,7 +2227,7 @@ fn only_a_vanished_compiler_input_is_a_quiet_prediction_miss() {
     let present = directory.path().join("present.rs");
     std::fs::write(&present, "").unwrap();
     let input_read = |path: &Path| {
-        eyre::Report::new(BypassReason::InputRead {
+        jdx_err::Report::new(BypassReason::InputRead {
             path: path.to_path_buf(),
             message: "unreadable".into(),
         })
@@ -2237,7 +2237,7 @@ fn only_a_vanished_compiler_input_is_a_quiet_prediction_miss() {
         &directory.path().join("deleted.rs")
     )));
     assert!(!is_missing_compiler_input(&input_read(&present)));
-    assert!(!is_missing_compiler_input(&eyre::eyre!(
+    assert!(!is_missing_compiler_input(&jdx_err::err!(
         "the cache is unavailable"
     )));
 }

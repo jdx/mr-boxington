@@ -50,7 +50,7 @@ use super::{
     nested_entries, session_lock_name, use_stamp_path, write_stamp,
 };
 use crate::retired;
-use eyre::{Context, Result, bail, eyre};
+use jdx_err::{Context, Result, bail, err};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -344,7 +344,7 @@ fn pack_unit_within(
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| valid_unit_name(name))
-        .ok_or_else(|| eyre!("{} is not a unit directory", unit_dir.display()))?;
+        .ok_or_else(|| err!("{} is not a unit directory", unit_dir.display()))?;
     if unit_dir.parent().and_then(Path::file_name) != Some(UNITS_DIR.as_ref()) {
         bail!("{} is not a unit directory", unit_dir.display());
     }
@@ -449,11 +449,11 @@ fn unpack_unit_within(
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| valid_unit_name(name))
-        .ok_or_else(|| eyre!("{} is not a unit directory", unit_dir.display()))?;
+        .ok_or_else(|| err!("{} is not a unit directory", unit_dir.display()))?;
     let units_dir = unit_dir
         .parent()
         .filter(|parent| parent.file_name() == Some(UNITS_DIR.as_ref()))
-        .ok_or_else(|| eyre!("{} is not a unit directory", unit_dir.display()))?;
+        .ok_or_else(|| err!("{} is not a unit directory", unit_dir.display()))?;
     let file = std::fs::File::open(packed)
         .wrap_err_with(|| format!("could not open {}", packed.display()))?;
     let decoder = zstd::stream::read::Decoder::new(file)
@@ -676,15 +676,15 @@ fn append_file<W: std::io::Write>(
     Ok(())
 }
 
-fn not_an_archive(archive: &Path, error: &dyn std::fmt::Display) -> eyre::Report {
-    eyre!(
+fn not_an_archive(archive: &Path, error: &dyn std::fmt::Display) -> jdx_err::Report {
+    err!(
         "{} is not packed mbx incremental state ({error})",
         archive.display()
     )
 }
 
-fn damaged(archive: &Path, error: &dyn std::fmt::Display) -> eyre::Report {
-    eyre!(
+fn damaged(archive: &Path, error: &dyn std::fmt::Display) -> jdx_err::Report {
+    err!(
         "{} is damaged or truncated ({error}); nothing was unpacked from it",
         archive.display()
     )
@@ -951,7 +951,7 @@ impl Import {
             );
         }
         let shape = parse_shape(&entry.path_bytes(), kind.is_dir()).map_err(|reason| {
-            eyre!(
+            err!(
                 "{} holds {path:?}, which is not incremental state: {reason}; nothing was unpacked",
                 self.archive.display()
             )
@@ -1109,7 +1109,7 @@ impl Import {
         }
         let published = unit.staged
             && self.publish(name, unit).map_err(|error| {
-                eyre!(
+                err!(
                     "could not restore unit {name} from {}: {error:#}",
                     self.archive.display()
                 )

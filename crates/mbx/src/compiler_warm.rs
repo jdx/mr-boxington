@@ -758,18 +758,18 @@ fn merge_maps(ours: &PageMap, theirs: &PageMap) -> PageMap {
 
 /// The two manifest calls, a seam so fetch and store are testable.
 trait ManifestStore {
-    async fn get(&self, key: &CacheDigest) -> eyre::Result<Option<RemoteActionManifest>>;
+    async fn get(&self, key: &CacheDigest) -> jdx_err::Result<Option<RemoteActionManifest>>;
     async fn put(
         &self,
         key: &CacheDigest,
         bytes: &[u8],
         etag: Option<&str>,
-    ) -> eyre::Result<ManifestPutOutcome>;
-    async fn put_unconditionally(&self, key: &CacheDigest, bytes: &[u8]) -> eyre::Result<()>;
+    ) -> jdx_err::Result<ManifestPutOutcome>;
+    async fn put_unconditionally(&self, key: &CacheDigest, bytes: &[u8]) -> jdx_err::Result<()>;
 }
 
 impl ManifestStore for RemoteCacheClient {
-    async fn get(&self, key: &CacheDigest) -> eyre::Result<Option<RemoteActionManifest>> {
+    async fn get(&self, key: &CacheDigest) -> jdx_err::Result<Option<RemoteActionManifest>> {
         self.get_action_manifest(key).await
     }
 
@@ -778,11 +778,11 @@ impl ManifestStore for RemoteCacheClient {
         key: &CacheDigest,
         bytes: &[u8],
         etag: Option<&str>,
-    ) -> eyre::Result<ManifestPutOutcome> {
+    ) -> jdx_err::Result<ManifestPutOutcome> {
         self.put_action_manifest(key, bytes, etag).await
     }
 
-    async fn put_unconditionally(&self, key: &CacheDigest, bytes: &[u8]) -> eyre::Result<()> {
+    async fn put_unconditionally(&self, key: &CacheDigest, bytes: &[u8]) -> jdx_err::Result<()> {
         self.put_action_manifest_unconditionally(key, || async { Ok(bytes.to_vec()) })
             .await
     }

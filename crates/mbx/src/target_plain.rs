@@ -353,7 +353,7 @@ pub(crate) fn note(root: &Path, target_dir: &Path, workspace_root: &Path, preced
             .map_or(0, |since| since.as_secs()),
     };
     let written = serde_json::to_vec_pretty(&record)
-        .map_err(eyre::Report::from)
+        .map_err(jdx_err::Report::from)
         .and_then(|bytes| crate::util::write_advisory(&path, &bytes));
     if let Err(error) = written {
         log::debug!("the target directory was not recorded for cleanup: {error:#}");

@@ -1,7 +1,7 @@
 //! Append-only cache progress for pipes and agents using a terminal.
 use crate::session;
 use crate::util::{format_clock, format_duration};
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use mbx_cache_core::AgentStats;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;

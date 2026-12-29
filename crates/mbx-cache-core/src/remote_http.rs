@@ -23,8 +23,8 @@ use crate::{
     read_json_idle, read_json_within, retry_async,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use eyre::{Result, bail, eyre};
 use futures_util::TryStreamExt as _;
+use jdx_err::{Result, bail, err};
 use log::warn;
 use reqwest::StatusCode;
 use reqwest::header::{
@@ -115,10 +115,10 @@ fn optional_u64_header(headers: &HeaderMap, name: &str) -> Result<Option<u64>> {
     };
     let value = value
         .to_str()
-        .map_err(|_| eyre!("remote cache blob pack {name} header is not valid UTF-8"))?;
+        .map_err(|_| err!("remote cache blob pack {name} header is not valid UTF-8"))?;
     let value = value
         .parse::<u64>()
-        .map_err(|_| eyre!("remote cache blob pack {name} header is not an unsigned integer"))?;
+        .map_err(|_| err!("remote cache blob pack {name} header is not an unsigned integer"))?;
     Ok(Some(value))
 }
 
@@ -543,7 +543,7 @@ impl HttpRemoteCache {
                 .ok()
                 .filter(|limit| *limit > 0)
                 .ok_or_else(|| {
-                    eyre!("remote cache blob packs require a positive max_batch_items limit")
+                    err!("remote cache blob packs require a positive max_batch_items limit")
                 })?;
             if capabilities.limits.max_pack_bytes == 0 {
                 bail!("remote cache blob packs require a positive max_pack_bytes limit");
@@ -567,7 +567,7 @@ impl HttpRemoteCache {
                 .ok()
                 .filter(|limit| *limit > 0)
                 .ok_or_else(|| {
-                    eyre!("remote cache action batches require a positive max_batch_items limit")
+                    err!("remote cache action batches require a positive max_batch_items limit")
                 })?;
             Some(max_items.min(MAX_ACTION_BATCH_ITEMS))
         } else {
@@ -769,7 +769,7 @@ impl HttpRemoteCache {
         let result = tokio::time::timeout(download_timeout, download)
             .await
             .map_err(|_| {
-                eyre!(
+                err!(
                     "remote cache blob pack download for {url} exceeded its {download_timeout:?} budget across all attempts"
                 )
             })
@@ -1069,7 +1069,7 @@ impl HttpRemoteCache {
         let result = tokio::time::timeout(download_timeout, download)
             .await
             .map_err(|_| {
-                eyre!(
+                err!(
                     "remote cache blob download for {url} exceeded its {download_timeout:?} budget across all attempts"
                 )
             })
@@ -1112,7 +1112,7 @@ impl HttpRemoteCache {
             upload.digest.validate()?;
             payload_bytes = payload_bytes
                 .checked_add(upload.digest.size)
-                .ok_or_else(|| eyre!("remote cache blob pack payload overflowed"))?;
+                .ok_or_else(|| err!("remote cache blob pack payload overflowed"))?;
         }
         if payload_bytes > limits.max_bytes {
             bail!(
@@ -1302,7 +1302,7 @@ async fn error_for_status_with_body_within(
     }
     let suffix = if truncated { " (truncated)" } else { "" };
     let message = format!("{status_error}: remote cache server response: {detail}{suffix}");
-    Err(eyre::Report::new(status_error).wrap_err(message))
+    Err(jdx_err::Report::new(status_error).wrap_err(message))
 }
 
 pub(crate) fn blob_pack_chunk<'a>(
@@ -1558,10 +1558,10 @@ where
         framed_bytes = framed_bytes
             .checked_add(BLOB_PACK_HEADER_BYTES)
             .and_then(|bytes| bytes.checked_add(digest.size))
-            .ok_or_else(|| eyre!("remote cache blob pack is too large"))?;
+            .ok_or_else(|| err!("remote cache blob pack is too large"))?;
         payload_bytes = payload_bytes
             .checked_add(digest.size)
-            .ok_or_else(|| eyre!("remote cache blob pack payload is too large"))?;
+            .ok_or_else(|| err!("remote cache blob pack payload is too large"))?;
 
         let path = directory.path().join(blobs.len().to_string());
         let mut output = tokio::fs::File::create(&path).await?;
@@ -1739,13 +1739,13 @@ impl RemoteCacheCredential {
             Self::Static(value) => Ok(Some(value.clone())),
             Self::File(path) => {
                 let token = tokio::fs::read_to_string(path).await.map_err(|err| {
-                    eyre!(
+                    err!(
                         "failed to read remote cache token file {}: {err}",
                         path.display()
                     )
                 })?;
                 authorization_header(Some(&token))?
-                    .ok_or_else(|| eyre!("remote cache token file {} is empty", path.display()))
+                    .ok_or_else(|| err!("remote cache token file {} is empty", path.display()))
                     .map(Some)
             }
             Self::GithubActions(credential) => credential.authorization().await.map(Some),
@@ -1756,20 +1756,20 @@ impl RemoteCacheCredential {
 impl GithubActionsOidcCredential {
     fn from_env(audience: &str, config: &RemoteCacheConfig) -> Result<Self> {
         let request_url = std::env::var("ACTIONS_ID_TOKEN_REQUEST_URL").map_err(|_| {
-            eyre!(
+            err!(
                 "remote cache OIDC audience requires GitHub Actions OIDC; \
                  grant `id-token: write` or set MBX_REMOTE_TOKEN"
             )
         })?;
         let request_token = std::env::var("ACTIONS_ID_TOKEN_REQUEST_TOKEN").map_err(|_| {
-            eyre!(
+            err!(
                 "remote cache OIDC audience requires GitHub Actions OIDC; \
                  ACTIONS_ID_TOKEN_REQUEST_TOKEN is missing"
             )
         })?;
         let request_url: Url = request_url
             .parse()
-            .map_err(|err| eyre!("invalid GitHub Actions OIDC request URL: {err}"))?;
+            .map_err(|err| err!("invalid GitHub Actions OIDC request URL: {err}"))?;
         // Its own client: a loopback cache server is reached without the
         // proxy this may need.
         let client = client_builder(&request_url, config.connect_timeout, config.read_timeout)
@@ -1803,7 +1803,7 @@ impl GithubActionsOidcCredential {
             .extend_pairs(query)
             .append_pair("audience", audience);
         let request_token = authorization_header(Some(request_token))?
-            .ok_or_else(|| eyre!("GitHub Actions OIDC request token is empty"))?;
+            .ok_or_else(|| err!("GitHub Actions OIDC request token is empty"))?;
         Ok(Self {
             audience: audience.to_string(),
             request_url,
@@ -1837,7 +1837,7 @@ impl GithubActionsOidcCredential {
             })
             .await
             .map_err(|err| {
-                eyre!(
+                err!(
                     "failed to acquire GitHub Actions OIDC token for audience {:?}: {err}",
                     self.audience
                 )
@@ -1847,7 +1847,7 @@ impl GithubActionsOidcCredential {
             bail!("GitHub Actions OIDC token expires too soon");
         }
         let authorization = authorization_header(Some(&response.value))?
-            .ok_or_else(|| eyre!("GitHub Actions returned an empty OIDC token"))?;
+            .ok_or_else(|| err!("GitHub Actions returned an empty OIDC token"))?;
         *cached = Some(CachedOidcToken {
             authorization: authorization.clone(),
             expires_at,
@@ -1860,19 +1860,19 @@ fn jwt_expiry(token: &str) -> Result<u64> {
     let payload = token
         .split('.')
         .nth(1)
-        .ok_or_else(|| eyre!("GitHub Actions returned a malformed OIDC token"))?;
+        .ok_or_else(|| err!("GitHub Actions returned a malformed OIDC token"))?;
     let payload = URL_SAFE_NO_PAD
         .decode(payload)
-        .map_err(|_| eyre!("GitHub Actions returned a malformed OIDC token"))?;
+        .map_err(|_| err!("GitHub Actions returned a malformed OIDC token"))?;
     let claims: JwtExpiry = serde_json::from_slice(&payload)
-        .map_err(|_| eyre!("GitHub Actions OIDC token is missing a valid expiry"))?;
+        .map_err(|_| err!("GitHub Actions OIDC token is missing a valid expiry"))?;
     Ok(claims.exp)
 }
 
 fn unix_timestamp() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|err| eyre!("system clock is before the Unix epoch: {err}"))?
+        .map_err(|err| err!("system clock is before the Unix epoch: {err}"))?
         .as_secs())
 }
 

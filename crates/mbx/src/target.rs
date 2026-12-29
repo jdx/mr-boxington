@@ -44,7 +44,7 @@
 
 use crate::config::Config;
 use crate::disk_usage::{Ledger, Removal};
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use mbx_cache_core::CacheDigest;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -802,13 +802,13 @@ fn migrate_existing_with(
     if !std::fs::symlink_metadata(target_dir)
         .is_ok_and(|metadata| is_real_dir(target_dir, &metadata))
     {
-        eyre::bail!(
+        jdx_err::bail!(
             "{} is no longer a real target directory, so it was not migrated",
             target_dir.display()
         );
     }
     if !can_remove_existing(config, workspace_root, target_dir, requested) {
-        eyre::bail!("{} is not eligible for migration", target_dir.display());
+        jdx_err::bail!("{} is not eligible for migration", target_dir.display());
     }
 
     let backup_root = tempfile::Builder::new()
@@ -905,16 +905,16 @@ fn adopt_existing_with(
     if !std::fs::symlink_metadata(target_dir)
         .is_ok_and(|metadata| is_real_dir(target_dir, &metadata))
     {
-        eyre::bail!(
+        jdx_err::bail!(
             "{} is no longer a real target directory, so it was not adopted",
             target_dir.display()
         );
     }
     if !can_remove_existing(config, workspace_root, target_dir, requested) {
-        eyre::bail!("{} is not eligible for adoption", target_dir.display());
+        jdx_err::bail!("{} is not eligible for adoption", target_dir.display());
     }
     if !can_move_existing(config, workspace_root, target_dir) {
-        eyre::bail!(
+        jdx_err::bail!(
             "{} is not on the same filesystem as the managed target root {}, so it was not adopted",
             target_dir.display(),
             config.target.root.display()
@@ -930,7 +930,7 @@ fn adopt_existing_with(
     // locks are let go before the rename, and a collection that started then
     // would remove by a path that has come to lead into the view.
     let Ok(_plain_lease) = crate::target_plain::lease_alone(&config.target.root, target_dir) else {
-        eyre::bail!(
+        jdx_err::bail!(
             "another command is using {}, so it was not adopted",
             target_dir.display()
         );
@@ -938,7 +938,7 @@ fn adopt_existing_with(
     // A build writing here would keep writing at this path after the rename,
     // with nothing at it any more.
     let Some(build_locks) = cargo_locks(target_dir)? else {
-        eyre::bail!(
+        jdx_err::bail!(
             "Cargo is using {}, so it was not adopted",
             target_dir.display()
         );
@@ -974,7 +974,7 @@ fn adopt_existing_with(
     // again unless something else took it.
     let restore = (|| -> Result<()> {
         match std::fs::symlink_metadata(target_dir) {
-            Ok(_) => eyre::bail!(
+            Ok(_) => jdx_err::bail!(
                 "{} was occupied while restoring the old target directory",
                 target_dir.display()
             ),
@@ -1028,7 +1028,7 @@ fn restore_backup(target_dir: &Path, managed: &Path, backup: &Path) -> Result<()
         {
             remove_link(target_dir).wrap_err("could not remove the failed managed link")?;
         }
-        Ok(_) => eyre::bail!(
+        Ok(_) => jdx_err::bail!(
             "{} was occupied while restoring the old target directory",
             target_dir.display()
         ),
@@ -1263,7 +1263,7 @@ fn ignore_managed_link(workspace_root: &Path, target_dir: &Path) -> Result<()> {
         .output()
         .wrap_err("could not locate the Git repository")?;
     if !paths.status.success() {
-        eyre::bail!("the workspace is not in a Git repository");
+        jdx_err::bail!("the workspace is not in a Git repository");
     }
     let paths = String::from_utf8(paths.stdout).wrap_err("Git returned non-UTF-8 paths")?;
     let mut paths = paths
@@ -1272,12 +1272,12 @@ fn ignore_managed_link(workspace_root: &Path, target_dir: &Path) -> Result<()> {
     let prefix = PathBuf::from(
         paths
             .next()
-            .ok_or_else(|| eyre::eyre!("Git did not report the workspace prefix"))?,
+            .ok_or_else(|| jdx_err::err!("Git did not report the workspace prefix"))?,
     );
     let exclude = PathBuf::from(
         paths
             .next()
-            .ok_or_else(|| eyre::eyre!("Git did not report its exclude file"))?,
+            .ok_or_else(|| jdx_err::err!("Git did not report its exclude file"))?,
     );
     // Git may resolve a symlinked spelling of the worktree (notably `/var` to
     // `/private/var` on macOS). Its own prefix is stable across that boundary;
@@ -1363,7 +1363,7 @@ fn negation_may_match_target(rule: &str) -> bool {
 fn gitignore_path(path: &Path) -> Result<String> {
     let path = path.to_string_lossy().replace('\\', "/");
     if path.contains(['\n', '\r']) {
-        eyre::bail!("the target path contains a newline");
+        jdx_err::bail!("the target path contains a newline");
     }
     let mut escaped = String::with_capacity(path.len());
     for character in path.chars() {
@@ -1422,14 +1422,14 @@ fn lock_replaced_view(
     }
     let cargo = if existing.exists() {
         let Some(cargo) = cargo_locks(&existing)? else {
-            eyre::bail!("Cargo is using {}", existing.display());
+            jdx_err::bail!("Cargo is using {}", existing.display());
         };
         cargo
     } else {
         Vec::new()
     };
     let Some(reservation) = try_reserve_view(&existing) else {
-        eyre::bail!("a command is using {}", existing.display());
+        jdx_err::bail!("a command is using {}", existing.display());
     };
     Ok(ReplacedViewLocks {
         _cargo: cargo,
@@ -1531,14 +1531,14 @@ fn link_view_with(
             Some(existing)
         }
         Ok(existing) => {
-            eyre::bail!(
+            jdx_err::bail!(
                 "{} already links to {}, so it was left alone",
                 target_dir.display(),
                 existing.display()
             );
         }
         Err(_) if target_dir.exists() => {
-            eyre::bail!(
+            jdx_err::bail!(
                 "{} is a real directory holding build outputs, so it was left alone; remove it to use a managed target directory",
                 target_dir.display()
             );
@@ -1556,7 +1556,7 @@ fn link_view_with(
         if let Some(previous) = replaced
             && let Err(restore_error) = symlink_dir(&previous, target_dir)
         {
-            eyre::bail!(
+            jdx_err::bail!(
                 "could not link {} to a managed target directory: {error}; its previous managed link could not be restored: {restore_error}",
                 target_dir.display()
             );

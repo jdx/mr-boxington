@@ -6,7 +6,7 @@ use crate::build_server::inputs as build_server;
 use crate::config::{Config, RetentionSettings, SweepTriggers};
 use crate::{store, target};
 use bytesize::ByteSize;
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;

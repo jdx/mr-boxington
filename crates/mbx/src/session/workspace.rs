@@ -18,7 +18,7 @@ pub(crate) fn record_members(
     let Some(members) = members else {
         return;
     };
-    let recorded = (|| -> eyre::Result<()> {
+    let recorded = (|| -> jdx_err::Result<()> {
         let path = session.join("workspace-members.json");
         // Only this session's shims read the private snapshot. Atomic publication
         // matters, but it never needs to survive a power loss.

@@ -21,7 +21,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 
 /// Where the links are, under an incremental root's lock directory.
 pub(crate) const DIRECTORY: &str = "externs";
@@ -108,7 +108,7 @@ pub(crate) fn link(
 ) -> Result<Option<StableExterns>> {
     let parent = directory
         .parent()
-        .ok_or_else(|| eyre::eyre!("no directory to link dependencies into"))?;
+        .ok_or_else(|| jdx_err::err!("no directory to link dependencies into"))?;
     create_private(parent)?;
     sweep(parent);
     let mut lock = fslock::LockFile::open(&directory.with_extension("lock"))?;
@@ -267,7 +267,7 @@ impl Links<'_> {
     fn file(&mut self, source: &Path) -> Result<PathBuf> {
         let name = source
             .file_name()
-            .ok_or_else(|| eyre::eyre!("a dependency has no file name"))?;
+            .ok_or_else(|| jdx_err::err!("a dependency has no file name"))?;
         let link = self.directory.join(name);
         match self.sources.get(name) {
             Some(linked) if linked == source => {}

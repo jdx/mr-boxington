@@ -1,8 +1,8 @@
 //! Profile-aware linker selection and verified GitHub release installation.
 
 use crate::config::{HttpSettings, LinkerSettings};
-use eyre::{Context, Result, bail};
 use flate2::read::GzDecoder;
+use jdx_err::{Context, Result, bail};
 use reqwest::blocking::Client;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
 use serde::Deserialize;
@@ -386,7 +386,7 @@ fn install(
         .into_iter()
         .find(|asset| asset.name == asset_name)
         .ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "{} {version} has no release asset `{asset_name}`",
                 provider.name()
             )
@@ -395,7 +395,7 @@ fn install(
         .digest
         .as_deref()
         .and_then(|digest| digest.strip_prefix("sha256:"))
-        .ok_or_else(|| eyre::eyre!("GitHub reported no SHA-256 digest for `{asset_name}`"))?;
+        .ok_or_else(|| jdx_err::err!("GitHub reported no SHA-256 digest for `{asset_name}`"))?;
 
     crate::session::note(&format!(
         "mbx[linker]: downloading {} {version} for {}",
@@ -497,7 +497,7 @@ fn rust_lld(target: Option<&str>, cache_dir: &Path, cargo_arguments: &[String]) 
     }
     let sysroot = String::from_utf8(output.stdout)?;
     let host = host_target(cargo_arguments)
-        .ok_or_else(|| eyre::eyre!("rustc did not report its host target"))?;
+        .ok_or_else(|| jdx_err::err!("rustc did not report its host target"))?;
     let path = PathBuf::from(sysroot.trim())
         .join("lib/rustlib")
         .join(&host)
@@ -614,7 +614,7 @@ fn normalize_cargo_target(target: &str, cargo_arguments: &[String]) -> Result<St
         return String::from_utf8(output.stdout)?
             .lines()
             .find_map(|line| line.strip_prefix("host: ").map(str::to_owned))
-            .ok_or_else(|| eyre::eyre!("Cargo did not report its host target"));
+            .ok_or_else(|| jdx_err::err!("Cargo did not report its host target"));
     }
     let target = target.trim();
     if target.ends_with(".json") {
@@ -622,7 +622,7 @@ fn normalize_cargo_target(target: &str, cargo_arguments: &[String]) -> Result<St
             .wrap_err_with(|| format!("failed to canonicalize Cargo target `{target}`"))?
             .into_os_string()
             .into_string()
-            .map_err(|_| eyre::eyre!("Cargo target path is not valid Unicode"));
+            .map_err(|_| jdx_err::err!("Cargo target path is not valid Unicode"));
     }
     Ok(target.to_owned())
 }

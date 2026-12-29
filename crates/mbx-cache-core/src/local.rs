@@ -1,5 +1,5 @@
 use crate::{CacheDigest, RemoteActionResult, canonical_json};
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -56,7 +56,7 @@ impl SpaceReserve {
         if available.saturating_sub(size) >= self.bytes {
             return Ok(());
         }
-        Err(eyre::Report::new(StoreSpaceRefused {
+        Err(jdx_err::Report::new(StoreSpaceRefused {
             directory: store.to_path_buf(),
             available,
             size,
@@ -340,7 +340,7 @@ impl LocalCas {
             Ok(()) => Ok(destination),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => self
                 .find(digest)?
-                .ok_or_else(|| eyre::eyre!("concurrent CAS write did not publish a valid blob")),
+                .ok_or_else(|| jdx_err::err!("concurrent CAS write did not publish a valid blob")),
             Err(_) => self.store_file_inner(digest, source, false),
         }
     }
@@ -490,7 +490,7 @@ impl LocalCas {
             // and gets its mode back when `sealed` drops.
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => self
                 .find(digest)?
-                .ok_or_else(|| eyre::eyre!("concurrent CAS write did not publish a valid blob")),
+                .ok_or_else(|| jdx_err::err!("concurrent CAS write did not publish a valid blob")),
             Err(error) => Err(error.error.into()),
         }
     }
@@ -526,7 +526,7 @@ impl LocalCas {
             Ok(_) => Ok(destination),
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => self
                 .find(digest)?
-                .ok_or_else(|| eyre::eyre!("concurrent CAS write did not publish a valid blob")),
+                .ok_or_else(|| jdx_err::err!("concurrent CAS write did not publish a valid blob")),
             Err(error) => Err(error.error.into()),
         }
     }
