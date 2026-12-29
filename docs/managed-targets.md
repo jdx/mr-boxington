@@ -680,8 +680,9 @@ finish: a compilation that misses the cache checks the disk when it is done
 and starts collection in the background. Collection frees the shortfall from
 private state and shared cache data regardless of the budgets:
 
-1. Learned incremental state and generated source trees, least recently used
-   first. Units of checkouts that builds are using lose their finished rustc
+1. Learned incremental state and generated source trees. Incremental units
+   from deleted checkouts go first, with the least recently used units
+   first within each group. Units of checkouts that builds are using lose their finished rustc
    sessions, including those used in the last hour.
 2. Managed target directories, least recently used first, with
    `target.evict_first` checkouts ahead of the rest and `target.keep` checkouts

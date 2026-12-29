@@ -365,7 +365,8 @@ pub(crate) enum Disk {
     },
 }
 
-/// Collect expired units, then units in least-recently-used order.
+/// Collect expired units, then prefer deleted checkouts under size pressure.
+/// Within each group, collect least recently used units first.
 /// Deleted checkouts remain recorded until their last unit is collected.
 ///
 /// A unit of a live checkout keeps its directory: only its finished rustc
@@ -486,13 +487,26 @@ fn collect_with_retire_and_unlink(
     let mut trimming = HashMap::new();
     let expired =
         |unit: &Unit| max_age.is_some_and(|age| now.saturating_sub(unit.last_used) > age.as_secs());
-    let mut units = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| entry.record.is_some())
-        .flat_map(|(index, entry)| entry.units.iter().map(move |unit| (index, unit)))
-        .collect::<Vec<_>>();
-    units.sort_by_key(|(_, unit)| (!expired(unit), unit.last_used, &unit.directory));
+    let over_budget = max_bytes.is_some_and(|limit| inodes.bytes > limit);
+    let mut units = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(record) = &entry.record else {
+            continue;
+        };
+        // Probe once per checkout, never from inside the sort comparator.
+        let deleted = over_budget && !entry.units.is_empty() && !record.checkout_is_live(root);
+        for unit in &entry.units {
+            let group = if expired(unit) {
+                0
+            } else if deleted {
+                1
+            } else {
+                2
+            };
+            units.push((index, unit, group));
+        }
+    }
+    units.sort_by_key(|&(_, unit, group)| (group, unit.last_used, &unit.directory));
     let mut size_only = match disk {
         Disk::Short {
             size_limit: Some(limit),
@@ -512,7 +526,7 @@ fn collect_with_retire_and_unlink(
     };
     let satisfied =
         |unit: &Unit, bytes: u64| !expired(unit) && max_bytes.is_none_or(|budget| bytes <= budget);
-    for (index, unit) in units {
+    for (index, unit, _) in units {
         if satisfied(unit, inodes.bytes) {
             break;
         }
@@ -3528,31 +3542,50 @@ mod tests {
     }
 
     #[test]
-    fn deleted_checkout_units_follow_the_same_lru_order_as_live_units() {
+    fn size_pressure_prefers_deleted_checkouts_in_lru_order() {
         let cache = tempfile::tempdir().unwrap();
         let live = tempfile::tempdir().unwrap();
         let gone = tempfile::tempdir().unwrap();
         let live_state = touch(cache.path(), live.path()).unwrap();
         let oldest = unit(&live_state.directory, "unit", 0);
         let gone_state = touch(cache.path(), gone.path()).unwrap();
-        let donor = unit(&gone_state.directory, "unit", 100);
-        drop(live_state.lease);
-        drop(gone_state.lease);
+        let older = unit(&gone_state.directory, "older", 100);
+        let newer = unit(&gone_state.directory, "newer", 200);
+        drop(live_state);
+        drop(gone_state);
         gone.close().unwrap();
+
+        // A missing path on an unavailable volume still belongs in the live group.
+        let offline = tempfile::tempdir().unwrap();
+        let state = touch(cache.path(), offline.path()).unwrap();
+        let unavailable = unit(&state.directory, "offline", 50);
+        let path = state.directory.join(RECORD_FILE);
+        let mut record = read_record(&path).unwrap();
+        record.volume = Some("unmounted".into());
+        std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+        drop(state);
+        offline.close().unwrap();
+
         let before = stats(cache.path()).unwrap();
-        let outcome = collect(
-            cache.path(),
-            Some(before.bytes - 32),
-            None,
-            false,
-            true,
-            Some(before.bytes - 32),
-        )
-        .unwrap();
+        let prune = |limit, dry_run| {
+            collect(cache.path(), Some(limit), None, dry_run, true, Some(limit)).unwrap()
+        };
+        assert_eq!(prune(before.bytes, false).removed_units, 0);
+        let preview = prune(before.bytes - 32, true);
+        assert!(older.exists());
+        let outcome = prune(before.bytes - 32, false);
+        assert_eq!(preview.removed_units, outcome.removed_units);
         assert_eq!(outcome.removed_units, 1);
-        assert_eq!(outcome.removed_directories, 0);
-        assert!(!oldest.exists());
-        assert!(donor.exists());
+        assert!(!older.exists());
+        assert!(newer.exists());
+        assert!(oldest.exists());
+        assert!(unavailable.exists());
+
+        let outcome = prune(before.bytes - 64, false);
+        assert_eq!(outcome.removed_directories, 1);
+        assert!(!newer.exists());
+        assert!(oldest.exists());
+        assert!(unavailable.exists());
     }
 
     #[test]

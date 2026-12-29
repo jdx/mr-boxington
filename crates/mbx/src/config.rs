@@ -910,8 +910,10 @@ struct RawGc {
     /// Shared budget for learned incremental state and generated source trees,
     /// or `"none"`.
     ///
-    /// Over budget, mbx collects inactive incremental units least recently
-    /// used first, using rustc session directory modification times.
+    /// Over budget, mbx collects inactive incremental units from deleted
+    /// checkouts first, then from other checkouts. Within each group, the
+    /// least recently used units go first, based on rustc session directory
+    /// modification times.
     /// Generated source trees are collected first, capped at their current
     /// size or 10% of this shared budget, whichever is smaller. Incremental
     /// units get the remaining budget.
