@@ -123,10 +123,19 @@ fn source_directory(arguments: &[OsString], working_dir: &Path) -> Option<PathBu
 }
 
 /// Where the export marker of a library is, whichever of its files a
-/// dependent is given. A Windows DLL has no `lib` prefix.
+/// dependent is given. A Windows DLL has no `lib` prefix, so one that starts
+/// with it is of a crate whose own name does.
 fn export_marker(library: &Path) -> PathBuf {
     let stem = library.file_stem().unwrap_or_default().to_string_lossy();
-    let stem = stem.strip_prefix("lib").unwrap_or(&stem);
+    let prefix = if library
+        .extension()
+        .is_some_and(|extension| extension == std::env::consts::DLL_EXTENSION)
+    {
+        std::env::consts::DLL_PREFIX
+    } else {
+        "lib"
+    };
+    let stem = stem.strip_prefix(prefix).unwrap_or(&stem);
     library.with_file_name(format!("lib{stem}.{EXPORTS}"))
 }
 
@@ -334,9 +343,12 @@ fn tokens_export(tokens: TokenStream, names: &BTreeSet<String>, argument: bool) 
             TokenTree::Group(group) => {
                 let given =
                     at > 1 && punct(at - 1, '!') && matches!(&tokens[at - 2], TokenTree::Ident(_));
-                return tokens_export(group.stream(), names, argument || given);
+                let attribute = at > 0
+                    && (punct(at - 1, '#') || at > 1 && punct(at - 1, '!') && punct(at - 2, '#'));
+                return tokens_export(group.stream(), names, argument || given)
+                    || attribute && attribute_exports(group.stream(), names);
             }
-            TokenTree::Ident(name) if argument && names.contains(&name.to_string()) => {
+            TokenTree::Ident(name) if argument && names.contains(&plain(name)) => {
                 let mut end = at + 1;
                 while punct(end, ':') && punct(end + 1, ':') {
                     end += 3;
@@ -379,12 +391,35 @@ fn tokens_export(tokens: TokenStream, names: &BTreeSet<String>, argument: bool) 
     })
 }
 
+/// Whether an attribute gives its macro one of `names`. Naming a macro as the
+/// attribute, or in a `derive`, only calls it.
+fn attribute_exports(attribute: TokenStream, names: &BTreeSet<String>) -> bool {
+    let mut macro_name = None;
+    attribute.into_iter().any(|token| match token {
+        TokenTree::Ident(name) => {
+            macro_name = Some(plain(&name));
+            false
+        }
+        TokenTree::Group(group) => match macro_name.as_deref() {
+            Some("derive") => false,
+            Some("cfg_attr") => attribute_exports(group.stream(), names),
+            _ => tokens_export(group.stream(), names, true),
+        },
+        _ => false,
+    })
+}
+
+/// An identifier as `--extern` has it, without the mark of a raw one.
+fn plain(ident: &proc_macro2::Ident) -> String {
+    ident.to_string().trim_start_matches("r#").to_owned()
+}
+
 /// The identifiers among `tokens`, those inside groups included.
 fn idents(tokens: impl IntoIterator<Item = TokenTree>, found: &mut Vec<String>) {
     for token in tokens {
         match token {
             TokenTree::Ident(ident) => {
-                found.push(ident.to_string().trim_start_matches("r#").to_owned());
+                found.push(plain(&ident));
             }
             TokenTree::Group(group) => idents(group.stream(), found),
             TokenTree::Punct(_) | TokenTree::Literal(_) => {}
@@ -525,6 +560,9 @@ mod tests {
             "macro_rules! m { ($file:expr) => { include!($file); } }",
             "macro_rules! m { ($r:ident) => { pub use $r::label; } }\nm!(reader_macros);",
             "mod inner { m! { a, [reader_macros::label] } }",
+            "m!(r#reader_macros);",
+            "#[reexport(reader_macros::label)]\nmod labels {}",
+            "#[cfg_attr(unix, tools::reexport(reader_macros))]\nmod labels {}",
             "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/exports.rs\"));",
         ] {
             assert!(exports(source), "{source}");
@@ -539,6 +577,9 @@ mod tests {
             "// pub use reader_macros::label;",
             "fn f() { println!(\"{}\", reader_macros::label!(\"a\")) }",
             "#[path = \"unix/label.rs\"]\nmod label;",
+            "#[reader_macros::label(\"a\")]\nfn f() {}",
+            "#[derive(Debug, reader_macros::Label)]\nstruct A;",
+            "#[cfg_attr(unix, derive(reader_macros::Label))]\nstruct A;",
             "fn f() { let path = \"/tmp\"; let path = path; }",
             "include!(concat!(env!(\"OUT_DIR\"), \"/label.rs\"));",
             "pub const DIRECTORY: &str = env!(\"CARGO_MANIFEST_DIR\");\nfn f() { g(0..1) }",
@@ -574,26 +615,28 @@ mod tests {
     #[test]
     fn a_dynamic_library_is_recognized_by_its_marker() {
         let directory = tempfile::tempdir().unwrap();
-        let library = directory.path().join(format!(
-            "{}facade-0123456789abcdef.{}",
-            std::env::consts::DLL_PREFIX,
-            std::env::consts::DLL_EXTENSION
-        ));
-        std::fs::write(&library, b"").unwrap();
-        let readers = || {
-            reading_externs(
-                std::iter::once(("facade", library.as_path())),
-                directory.path(),
-            )
-        };
-        assert!(readers().is_empty());
-        // The scan's own record is not a marker.
-        assert!(readers().is_empty());
-        let marker = directory
-            .path()
-            .join("libfacade-0123456789abcdef.mbx-macros");
-        std::fs::write(marker, b"").unwrap();
-        assert_eq!(readers(), BTreeSet::from(["facade".to_owned()]));
+        // Windows gives its libraries no prefix to tell the second name by.
+        for name in ["facade", "libfacade"] {
+            let file = |prefix: &str, extension: &str| {
+                directory
+                    .path()
+                    .join(format!("{prefix}{name}-0123456789abcdef.{extension}"))
+            };
+            let library = file(
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_EXTENSION,
+            );
+            std::fs::write(&library, b"").unwrap();
+            let readers =
+                || reading_externs(std::iter::once((name, library.as_path())), directory.path());
+            assert!(readers().is_empty());
+            // The scan's own record is not a marker.
+            assert!(readers().is_empty());
+            let marker = file("lib", EXPORTS);
+            assert_eq!(export_marker(&file("lib", "rlib")), marker);
+            std::fs::write(marker, b"").unwrap();
+            assert_eq!(readers(), BTreeSet::from([name.to_owned()]));
+        }
     }
 
     #[test]
