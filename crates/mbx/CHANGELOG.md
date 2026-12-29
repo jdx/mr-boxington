@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.1](https://github.com/jdx/mr-boxington/compare/v2.7.0...v2.7.1) - 2026-12-29
+
+### Fixed
+
+- *(build-server)* build again for systems with an older glibc ([#1444](https://github.com/jdx/mr-boxington/pull/1444))
+
 ## [2.7.0](https://github.com/jdx/mr-boxington/compare/v2.6.1...v2.7.0) - 2026-12-29
 
 ### Added
