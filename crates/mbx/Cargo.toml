@@ -54,8 +54,8 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync",
 toml = "1.1"
 toml_edit = "0.25"
 url = "2"
-usage-rs = { version = "7.0", features = ["config", "completions"] }
-usage-config = { version = "7", features = ["toml"] }
+usage-rs = { version = "8", features = ["config", "completions"] }
+usage-config = { version = "8", features = ["toml"] }
 which = "8"
 zstd = { version = "0.14", features = ["zstdmt"] }
 
