@@ -66,12 +66,13 @@ fn mark_with(arguments: &[OsString], working_dir: &Path, out_dir: Option<&Path>)
             .last()
             .map_or("", |(_, value)| value);
         let exports = !readers.is_empty()
-            && source_directory(arguments, working_dir)
-                .iter()
-                .map(PathBuf::as_path)
+            && source_directory(arguments, working_dir).is_none_or(|sources| {
                 // Generated sources can hold the export as well.
-                .chain(out_dir)
-                .any(|directory| exports_any(directory, &readers));
+                [Some(sources.as_path()), out_dir]
+                    .into_iter()
+                    .flatten()
+                    .any(|directory| exports_any(directory, &readers))
+            });
         // As a dependent finds it from the `.rlib` or `.rmeta` it is given.
         set_marker(
             &outputs.join(format!("lib{name}{suffix}.{EXPORTS}")),
@@ -107,7 +108,9 @@ fn extern_arguments(arguments: &[OsString]) -> impl Iterator<Item = (&str, &Path
     })
 }
 
-/// The directory of the crate's root source file.
+/// The directory of the crate's root source file, or `None` when no argument
+/// has the extension of one. Cargo accepts a root by any name, and that crate
+/// then counts as exporting what it can call.
 fn source_directory(arguments: &[OsString], working_dir: &Path) -> Option<PathBuf> {
     let source = arguments.iter().map(Path::new).find(|argument| {
         argument
@@ -584,6 +587,11 @@ mod tests {
             mark();
             assert!(!exports.exists(), "{source}");
         }
+
+        let mut unnamed = arguments.clone();
+        unnamed[2] = "src/lib".into();
+        mark_with(&unnamed, root.path(), None);
+        assert!(exports.exists());
     }
 
     /// The macro may have read what the file held in between.
