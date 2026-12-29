@@ -306,6 +306,9 @@ const SUPPORTED_BARE_FLAGS: &[&str] = &[
     "-pedantic-errors",
     "-pipe",
     "-pthread",
+    // openh264-sys2 passes this as one argument. GCC accepts it as
+    // -u with an attached symbol, which has no effect on a compile-only job.
+    "-undefined dynamic_lookup",
     "-w",
 ];
 
