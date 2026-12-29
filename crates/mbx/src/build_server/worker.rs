@@ -789,15 +789,23 @@ fn pass_environment(command: &mut Command, environment: &[(String, String)]) -> 
     if arguments.is_empty() {
         return Ok(());
     }
+    // Not `libc::memfd_create`: glibc has that only since 2.27, and the release
+    // binaries are linked against an older one.
     // SAFETY: the name is a NUL-terminated string that lives for the call.
-    let descriptor = unsafe { libc::memfd_create(c"mbx-environment".as_ptr(), libc::MFD_CLOEXEC) };
+    let descriptor = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            c"mbx-environment".as_ptr(),
+            libc::MFD_CLOEXEC,
+        )
+    };
     if descriptor < 0 {
         return Err(std::io::Error::last_os_error())
             .wrap_err("failed to create a file for the compiler's environment");
     }
     // SAFETY: the kernel just returned this descriptor and nothing else owns
     // it.
-    let mut file = unsafe { std::fs::File::from_raw_fd(descriptor) };
+    let mut file = unsafe { std::fs::File::from_raw_fd(descriptor as std::os::fd::RawFd) };
     file.write_all(&arguments)?;
     command.arg("--args").arg(descriptor.to_string());
     // Rewound for each start, since bubblewrap reads through this same offset.
