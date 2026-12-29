@@ -882,6 +882,17 @@ impl RustcInvocation {
         })
     }
 
+    /// The name and artifact of each dependency given with a path, as spelled.
+    pub fn externs(&self) -> impl Iterator<Item = (&str, &Path)> {
+        self.arguments.iter().filter_map(|argument| match argument {
+            Argument::Extern {
+                name,
+                path: Some(path),
+            } => Some((name.rsplit(':').next().unwrap_or(name), path.as_path())),
+            _ => None,
+        })
+    }
+
     /// Return the explicitly selected compilation target, if any.
     pub fn target(&self) -> Option<&str> {
         self.target.as_deref()

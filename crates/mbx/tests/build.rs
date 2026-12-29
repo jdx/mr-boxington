@@ -13542,3 +13542,174 @@ fn exported_scheduler_state_is_not_restored_on_another_processor() {
     assert_eq!(restored("-Ctarget-cpu=native"), [true, false]);
     assert_eq!(restored("-Copt-level=1"), [true, true]);
 }
+
+/// A crate `app` whose text comes from `app/locales`, read by a proc macro that
+/// `app` reaches through the library `i18n`, and a crate `plain` beside it that
+/// uses a macro reading nothing.
+fn write_file_reading_macro_workspace(root: &Path) {
+    let write = |path: &str, contents: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    };
+    let package = |name: &str, rest: &str| {
+        write(
+            &format!("{name}/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{rest}"
+            ),
+        );
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\", \"i18n\", \"plain\", \"quiet\", \"reader\"]\nresolver = \"2\"\n",
+    );
+    package("reader", "\n[lib]\nproc-macro = true\n");
+    write(
+        "reader/src/lib.rs",
+        r#"use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn label(_: TokenStream) -> TokenStream {
+    let package = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let locales = package.join("locales");
+    let en = std::fs::read_to_string(locales.join("en.txt")).unwrap();
+    let ko = std::fs::read_to_string(locales.join("ko.txt")).unwrap_or_else(|_| en.clone());
+    format!("{:?}", format!("en={} ko={}", en.trim(), ko.trim())).parse().unwrap()
+}
+"#,
+    );
+    package("quiet", "\n[lib]\nproc-macro = true\n");
+    write(
+        "quiet/src/lib.rs",
+        "#[proc_macro]\npub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \"42\".parse().unwrap()\n}\n",
+    );
+    package(
+        "i18n",
+        "\n[dependencies]\nreader = { path = \"../reader\" }\n",
+    );
+    write("i18n/src/lib.rs", "pub use reader::label;\n");
+    package("app", "\n[dependencies]\ni18n = { path = \"../i18n\" }\n");
+    write(
+        "app/src/main.rs",
+        "fn main() {\n    println!(\"{}\", i18n::label!());\n}\n",
+    );
+    write("app/locales/en.txt", "one\n");
+    package(
+        "plain",
+        "\n[dependencies]\nquiet = { path = \"../quiet\" }\n",
+    );
+    write(
+        "plain/src/lib.rs",
+        "pub const ANSWER: u8 = quiet::answer!();\n",
+    );
+    generate_lockfile(root);
+}
+
+/// Neither Cargo nor rustc knows which files a macro opened, so a crate must
+/// not be restored in a checkout where those files differ.
+#[test]
+fn a_crate_is_not_restored_where_files_its_macro_reads_differ() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let checkout = |name: &str, files: &[(&str, &str)]| {
+        let root = directory.join(name);
+        write_file_reading_macro_workspace(&root);
+        for (path, contents) in files {
+            std::fs::write(root.join(path), contents).unwrap();
+        }
+        root
+    };
+    let first = checkout("first", &[]);
+    let same = checkout("same", &[]);
+    let edited = checkout("edited", &[("app/locales/en.txt", "two\n")]);
+    let added = checkout("added", &[("app/locales/ko.txt", "three\n")]);
+    // `plain` uses no macro that reads files, so its package may differ.
+    let unrelated = checkout("unrelated", &[("plain/README.md", "text\n")]);
+    std::thread::scope(|scope| {
+        for profile in ["debug", "release"] {
+            let (first, same, edited, added, unrelated) =
+                (&first, &same, &edited, &added, &unrelated);
+            scope.spawn(move || {
+                let store = directory.join(format!("store-{profile}"));
+                let run = |root: &Path| {
+                    let mut arguments = vec!["build", "--offline"];
+                    if profile == "release" {
+                        arguments.push("--release");
+                    }
+                    let target = root.join(format!("target-{profile}"));
+                    let (stats, _) = cargo_with(
+                        root,
+                        &store,
+                        &directory.join(format!("{profile}.json")),
+                        &arguments,
+                        &[
+                            ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+                            ("MBX_TARGET_VIEWS", "0"),
+                        ],
+                    );
+                    let program = target
+                        .join(profile)
+                        .join(format!("app{}", std::env::consts::EXE_SUFFIX));
+                    let output = Command::new(program).output().unwrap();
+                    let text = String::from_utf8(output.stdout).unwrap();
+                    (text.trim().to_owned(), compiled(&stats))
+                };
+                assert_eq!(run(first).0, "en=one ko=one");
+                assert_eq!(run(same), ("en=one ko=one".into(), 0));
+                assert_eq!(run(edited), ("en=two ko=two".into(), 1));
+                assert_eq!(run(added), ("en=one ko=three".into(), 1));
+                assert_eq!(run(unrelated), ("en=one ko=one".into(), 0));
+            });
+        }
+    });
+}
+
+/// Restored scheduler state must not vouch for a crate whose macro read files
+/// that Cargo does not check.
+#[test]
+fn exported_scheduler_state_leaves_out_crates_whose_macros_read_files() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    write_file_reading_macro_workspace(root);
+    let store = tempfile::tempdir().unwrap();
+    let imported = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let bundle = scratch.path().join("bundle");
+    let report = scratch.path().join("report.json");
+    let settings = [("MBX_TARGET_VIEWS", "0")];
+    build_with(root, store.path(), &report, &settings);
+    for (command, store) in [("export", store.path()), ("import", imported.path())] {
+        if command == "import" {
+            std::fs::remove_dir_all(root.join("target")).unwrap();
+            std::fs::create_dir(root.join("target")).unwrap();
+        }
+        let output = mbx_command()
+            .current_dir(root)
+            .args(["cache", command])
+            .arg(&bundle)
+            .envs(settings)
+            .env("MBX_CACHE_DIR", store)
+            .env_remove("CARGO_TARGET_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(root.join("target/debug").exists());
+    std::fs::write(root.join("app/locales/en.txt"), "two\n").unwrap();
+    let (stats, _) = build_with(root, imported.path(), &report, &settings);
+    let program = root
+        .join("target/debug")
+        .join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    let output = Command::new(program).output().unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "en=two ko=two"
+    );
+    // Cargo still takes every other crate as built.
+    assert_eq!(compiled(&stats), 1, "{stats}");
+}

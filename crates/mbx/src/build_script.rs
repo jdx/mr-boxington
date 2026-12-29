@@ -2285,7 +2285,7 @@ fn package_input_state(path: &Path, mappings: &[PathMapping]) -> Result<InputSta
 }
 
 /// What Cargo's package-wide default input leaves out of `package`.
-fn default_package_exclusions(package: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn default_package_exclusions(package: &Path) -> Result<Vec<PathBuf>> {
     let mut excluded = vec![package.join(".git"), package.join("target")];
     if let Some(target) = std::env::var_os(session::TARGET_DIR_ENV) {
         let target = std::path::absolute(target)?;

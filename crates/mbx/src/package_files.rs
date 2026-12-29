@@ -131,6 +131,14 @@ impl Listing {
         listing
     }
 
+    /// Everything listed that is not a directory, relative to the package.
+    pub(crate) fn files(&self) -> impl Iterator<Item = &Path> {
+        self.0
+            .iter()
+            .filter(|(_, stamp)| matches!(stamp, Stamp::Other { .. }))
+            .map(|(path, _)| path.as_path())
+    }
+
     /// List the entries of `directory` itself, leaving the directories among
     /// them in `pending`, and say whether it has none.
     fn read_directory(

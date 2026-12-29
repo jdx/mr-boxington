@@ -433,6 +433,7 @@ fn compile_cached(
     if let Some(root) = incremental_root() {
         forget_private_artifacts(&root, &outputs);
     }
+    crate::macro_files::mark(&invocation, &arguments, &outputs, &working_dir);
     unrecorded_inputs(rustc, &working_dir, &invocation)?;
     let compiler_files = compiler_files(rustc, &working_dir, &invocation)?;
     let _verification = session::verification::select(|| {
@@ -5244,6 +5245,9 @@ fn unrecorded_inputs(
             .insert(crate::sqlx::KEY.into(), Some(data.selection));
         unrecorded.inputs = data.inputs;
     }
+    unrecorded
+        .inputs
+        .extend(crate::macro_files::package_input(invocation, working_dir)?);
     unrecorded
         .environment
         .extend(compiler_files(rustc, working_dir, invocation)?);

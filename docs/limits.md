@@ -239,13 +239,57 @@ renames its `sqlx` dependency and names it back with `extern crate db as sqlx`
 is not recognized, and can restore a result for an older schema.
 
 A registry or git dependency that uses `sqlx` is cached either way unless its
-sources call a query macro by name or import one under another name. Adding a
-file for `sqlx::migrate!` does not change the key unless a build script declares
-`cargo:rerun-if-changed=migrations`, which SQLx recommends for plain Cargo too.
+sources call a query macro by name or import one under another name. A
+workspace crate that uses `sqlx` is also keyed on
+[its package's files](#files-that-proc-macros-read), which covers a `migrations`
+directory inside the package. For one elsewhere, declare it in a build script
+with `cargo:rerun-if-changed`, which SQLx recommends for plain Cargo too.
 
 An [exported cache](/github-action#closure-bundles-for-action-transports) leaves
 out Cargo's scheduler state for crates that depend on `sqlx`. The next build
 restores or compiles them under the rules above.
+
+## Files that proc macros read
+
+A proc macro can open files while it expands, such as the translations
+`rust-i18n` loads or the templates `askama` compiles. Stable Rust has no way for
+it to report them, so neither Cargo nor rustc knows they are inputs.
+
+mbx recognizes a macro that can look for files in the package using it: its
+compiled library names `CARGO_MANIFEST_DIR`, the variable Cargo gives that
+package's directory in. A workspace or path crate that depends on one, directly
+or through a library that exports it with `pub use`, is keyed on every file in
+its package. Editing, adding or removing any of them in one checkout keeps the
+crate from being restored from another. Crates that use only other macros, such
+as the derives of `serde` and `thiserror`, keep their keys.
+
+The key leaves out `target`, `node_modules`, version-control metadata,
+directories tagged with `CACHEDIR.TAG`, and other packages nested in this one.
+Because mbx cannot tell which files the macro opens, an unrelated change such as
+a README edit also makes the crate compile again in another checkout. Macros
+that read only `Cargo.toml`, such as `num_enum`'s, count too.
+
+These reads are not covered:
+
+- files outside the package, unless the package holds a link to a directory
+  elsewhere in the workspace;
+- a macro that finds its files some other way, such as by a path relative to the
+  working directory;
+- a later build in the same checkout. Cargo decides whether to run rustc again,
+  and it does not know about the files either.
+
+Declare the files in a build script to cover all three:
+
+```rust
+// build.rs
+fn main() {
+    println!("cargo:rerun-if-changed=locales");
+}
+```
+
+An [exported cache](/github-action#closure-bundles-for-action-transports) leaves
+out Cargo's scheduler state for these crates. The next build restores or
+compiles them under the rules above.
 
 ## Cached results can contain environment values
 

@@ -559,7 +559,8 @@ struct Recorded {
     /// The fingerprint directories of crates that depend on `sqlx`. Their
     /// macros may have asked a database that has changed since, so they are
     /// left out: Cargo then compiles those crates again, through the cache.
-    /// So are those whose fingerprint cannot be parsed.
+    /// So are those whose fingerprint cannot be parsed, and those whose macros
+    /// can read files of the package that Cargo does not know about.
     left_out: BTreeSet<PathBuf>,
     /// Every fingerprint read, to tell whether a build has changed one since.
     contents: BTreeMap<PathBuf, CacheDigest>,
@@ -567,14 +568,19 @@ struct Recorded {
 
 fn scan_fingerprints(target_dir: &Path) -> Result<Recorded> {
     let mut recorded = Recorded::default();
-    for path in tree_entries(target_dir)? {
+    let entries = tree_entries(target_dir)?;
+    let reading = entries
+        .iter()
+        .filter_map(|path| crate::macro_files::marked_unit(path))
+        .collect::<BTreeSet<_>>();
+    for path in &entries {
         if path
             .extension()
             .is_some_and(|extension| extension == "json")
-            && let Some(unit) = fingerprint_directory(&path)
+            && let Some(unit) = fingerprint_directory(path)
             && path.is_file()
         {
-            let text = std::fs::read_to_string(&path)
+            let text = std::fs::read_to_string(path)
                 .wrap_err_with(|| format!("could not read {}", path.display()))?;
             recorded
                 .contents
@@ -589,7 +595,10 @@ fn scan_fingerprints(target_dir: &Path) -> Result<Recorded> {
                     .iter()
                     .any(|value| crate::host_cpu::selects_native(value));
             // A dependency is recorded by the name the crate knows it under.
-            if !readable || strings.iter().any(|name| name == "sqlx") {
+            if !readable
+                || strings.iter().any(|name| name == "sqlx")
+                || fingerprint_unit(unit).is_some_and(|hash| reading.contains(hash))
+            {
                 recorded.left_out.insert(unit.to_path_buf());
             }
         }
@@ -610,6 +619,15 @@ fn fingerprint_directory(path: &Path) -> Option<&Path> {
         _ => false,
     };
     known.then_some(unit)
+}
+
+/// The hash Cargo names the unit of a fingerprint directory with.
+fn fingerprint_unit(directory: &Path) -> Option<&str> {
+    let name = directory.file_name()?.to_str()?;
+    if name == "fingerprint" {
+        return directory.parent()?.file_name()?.to_str();
+    }
+    name.rsplit_once('-').map(|(_, hash)| hash)
 }
 
 fn collect_strings(json: serde_json::Value, strings: &mut Vec<String>) {
