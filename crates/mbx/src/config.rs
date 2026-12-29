@@ -2158,19 +2158,20 @@ impl Config {
             min_load: Some(raw.elsewhere.min_load)
                 .filter(|load| *load >= 0.0)
                 .ok_or_else(|| {
-                    eyre::eyre!("must not be negative").wrap_err(Invalid("elsewhere.min_load"))
+                    jdx_err::err!("must not be negative").wrap_err(Invalid("elsewhere.min_load"))
                 })?,
             min_duration: parse_duration(&raw.elsewhere.min_duration)
                 .wrap_err(Invalid("elsewhere.min_duration"))?,
             max_jobs: u64::try_from(raw.elsewhere.max_jobs).map_err(|_| {
-                eyre::eyre!("must be a non-negative count").wrap_err(Invalid("elsewhere.max_jobs"))
+                jdx_err::err!("must be a non-negative count")
+                    .wrap_err(Invalid("elsewhere.max_jobs"))
             })?,
             local_cpus: match raw.elsewhere.local_cpus {
                 Some(cpus) => u64::try_from(cpus)
                     .ok()
                     .filter(|cpus| *cpus > 0)
                     .ok_or_else(|| {
-                        eyre::eyre!("must be a positive count")
+                        jdx_err::err!("must be a positive count")
                             .wrap_err(Invalid("elsewhere.local_cpus"))
                     })?,
                 None => (crate::util::machine_cpus() / 4).max(1),
@@ -2338,7 +2339,7 @@ impl Config {
             if key == "elsewhere" {
                 let table = value
                     .as_table()
-                    .ok_or_else(|| eyre::eyre!("{}.elsewhere must be a table", path.display()))?;
+                    .ok_or_else(|| jdx_err::err!("{}.elsewhere must be a table", path.display()))?;
                 for (elsewhere_key, value) in table.iter() {
                     match elsewhere_key {
                         "enabled" if environment_contains("MBX_ELSEWHERE") => {}

@@ -492,7 +492,7 @@ fn original_reserve_arguments(arguments: &[std::ffi::OsString]) -> Result<Vec<St
 /// take a later one, which Cargo needs, as well.
 fn original_received_arguments(arguments: &[std::ffi::OsString]) -> Result<Vec<String>> {
     let Some(index) = arguments.iter().position(|argument| argument == "--") else {
-        eyre::bail!("run-received needs -- before the Cargo command's arguments");
+        jdx_err::bail!("run-received needs -- before the Cargo command's arguments");
     };
     strings(&arguments[index + 1..])
 }

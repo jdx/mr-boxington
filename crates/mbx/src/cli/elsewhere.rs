@@ -15,7 +15,7 @@
 
 use super::cargo::{Roots, exit_code};
 use crate::config::{Config, ElsewhereSettings};
-use eyre::{Result, WrapErr as _};
+use jdx_err::{Context as _, Result};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
@@ -639,7 +639,7 @@ pub(super) fn receive(args: &ReceivedArgs) -> Result<ExitCode> {
     // First, because `RUSTUP_TOOLCHAIN` is among them.
     for variable in &args.env {
         let Some((name, value)) = variable.split_once('=') else {
-            eyre::bail!("--env needs NAME=VALUE");
+            jdx_err::bail!("--env needs NAME=VALUE");
         };
         // SAFETY: no other thread of this process has started yet.
         unsafe { std::env::set_var(name, value) };
