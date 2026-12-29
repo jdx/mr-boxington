@@ -86,6 +86,7 @@ mod incremental;
 #[cfg(windows)]
 mod job_usage;
 mod linker;
+mod macro_files;
 mod managed_linker;
 mod materialize;
 mod object_cleanup;

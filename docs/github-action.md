@@ -536,7 +536,8 @@ and are reflinked or copied into that layout rather than stored twice. Import
 leaves a non-empty target directory untouched. State built with
 [flags for the native processor](/limits#native-code-stays-with-its-processor)
 is restored only on the same processor, and
-[crates that depend on `sqlx`](/limits#sqlx-query-macros) are left out of it.
+[crates that depend on `sqlx`](/limits#sqlx-query-macros) or on
+[macros that read files](/limits#files-that-proc-macros-read) are left out of it.
 Bundles exported by earlier mbx releases restore their cached results but no
 scheduler state.
 

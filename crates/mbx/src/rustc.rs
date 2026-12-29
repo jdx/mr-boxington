@@ -5245,6 +5245,9 @@ fn unrecorded_inputs(
         unrecorded.inputs = data.inputs;
     }
     unrecorded
+        .inputs
+        .extend(crate::macro_files::package_input(invocation, working_dir)?);
+    unrecorded
         .environment
         .extend(compiler_files(rustc, working_dir, invocation)?);
     if cfg!(target_os = "linux")

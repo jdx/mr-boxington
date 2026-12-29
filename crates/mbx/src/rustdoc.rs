@@ -2082,7 +2082,9 @@ mod tests {
         let second = lock_shared_output(&arguments).unwrap();
         assert!(finalize.try_lock().is_err());
         drop((first, second));
-        finalize.try_lock().unwrap();
+        // Waits, because a child that another test forks holds a copy of the
+        // released locks until it execs.
+        finalize.lock().unwrap();
     }
 
     #[test]
@@ -2096,7 +2098,8 @@ mod tests {
         let run = lock_shared_output(&[response_file]).unwrap();
         assert!(finalize.try_lock().is_err());
         drop(run);
-        finalize.try_lock().unwrap();
+        // Waits for the same reason as above.
+        finalize.lock().unwrap();
     }
 
     #[test]
