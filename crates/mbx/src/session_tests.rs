@@ -284,6 +284,7 @@ fn test_config(cache_dir: &Path) -> Config {
         share_out_dir: false,
         restore_hardlink: true,
         build_servers: Vec::new(),
+        elsewhere: Default::default(),
         store_hardlink: None,
         share_workspace_root: false,
         build_script_execution: false,

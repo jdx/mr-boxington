@@ -46,6 +46,7 @@
 - [`mbx exec [--project-root <DIR>] <COMMAND>…`](/cli/exec.md)
 - [`mbx reserve [FLAGS] <COMMAND>…`](/cli/reserve.md)
 - [`mbx build-server`](/cli/build-server.md)
+- [`mbx run-received <--rustc <VERSION>> [--env <NAME=VALUE>] <-- ARGUMENT>…`](/cli/run-received.md)
 
 ## Configuration
 

@@ -96,10 +96,60 @@ pub(super) fn passthrough_leases(
     (view_lease, plain_lease)
 }
 
-/// Run Cargo with managed target placement and a cache session, reusing
+/// Run a Cargo command elsewhere if [`super::elsewhere`] says so, and otherwise
+/// here.
+///
+/// Here means with managed target placement and a cache session, reusing
 /// previously resolved roots when supplied. Scope placement to this invocation
 /// so tests and build scripts do not inherit an mbx-selected target directory.
 fn cargo_with_settings_bypass_log_and_roots(
+    config: &Config,
+    settings: &CliSettings,
+    arguments: &[String],
+    bypass_log: Option<&Path>,
+    roots: Option<Roots>,
+) -> Result<ExitCode> {
+    if !config.elsewhere.configured() {
+        return cargo_on_this_machine(config, settings, arguments, bypass_log, roots);
+    }
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    // Somebody who names a file for a report wants to know about the
+    // compilations, which only a build on this machine can say.
+    let report = bypass_log.is_some()
+        || config.stats_report.is_some()
+        || std::env::var_os(crate::session::BYPASS_LOG_ENV).is_some_and(|path| !path.is_empty());
+    let expanded = (!report)
+        .then(|| super::cargo_invocation::expanded_arguments(&cargo, arguments))
+        .flatten()
+        .filter(|expanded| super::elsewhere::kind(expanded).is_some());
+    let roots = match &expanded {
+        // An alias can name another manifest, and with it another project.
+        Some(expanded) if roots.is_none() || expanded != arguments => cargo_roots(
+            &cargo,
+            expanded,
+            std::env::var_os(CARGO_TARGET_DIR_ENV).as_deref(),
+        ),
+        _ => roots,
+    };
+    let mut history = None;
+    if let (Some(expanded), Some(roots)) = (&expanded, &roots) {
+        let mut config = config.clone();
+        config.apply_workspace_policy(&roots.workspace_root)?;
+        match super::elsewhere::offer(&config, &cargo, expanded, roots)? {
+            super::elsewhere::Outcome::Ran(code) => return Ok(code),
+            super::elsewhere::Outcome::Here(here) => history = here,
+        }
+    }
+    // The decision was about this command. One that runs inside of it, in a
+    // test for example, is part of it.
+    // SAFETY: no other thread of this process has started yet.
+    unsafe { std::env::set_var(super::elsewhere::SWITCH_ENV, "0") };
+    super::elsewhere::timed(history, || {
+        cargo_on_this_machine(config, settings, arguments, bypass_log, roots)
+    })
+}
+
+fn cargo_on_this_machine(
     config: &Config,
     settings: &CliSettings,
     arguments: &[String],
@@ -1696,7 +1746,7 @@ pub(super) fn configured_build_targets_with(
 /// [`compiler_for_cargo`] for this invocation, which also leaves the choice to
 /// a `+toolchain` argument and to a compiler Cargo's configuration names
 /// (`build.rustc`): the injected RUSTC would override either.
-fn selected_compiler(cargo: &std::ffi::OsStr, arguments: &[String]) -> Option<PathBuf> {
+pub(super) fn selected_compiler(cargo: &std::ffi::OsStr, arguments: &[String]) -> Option<PathBuf> {
     if mbx_cache_cargo::cargo_arguments(arguments)
         .iter()
         .any(|argument| argument.starts_with('+'))
@@ -1711,14 +1761,16 @@ fn selected_compiler(cargo: &std::ffi::OsStr, arguments: &[String]) -> Option<Pa
 /// `--config` value, in a file a `--config` names, or in a configuration file.
 /// Other settings, `build.rustc-wrapper` included, do not choose a compiler.
 pub(super) fn build_rustc_configured(working_dir: &Path, arguments: &[String]) -> bool {
-    // An `include` can pull in a file that sets it, so count one as setting it.
-    let sets_rustc = |table: &toml::Table| {
-        table.contains_key("include")
-            || table
-                .get("build")
-                .and_then(toml::Value::as_table)
-                .is_some_and(|build| build.contains_key("rustc"))
-    };
+    fn names_rustc(config: &toml::Value) -> bool {
+        config
+            .get("build")
+            .is_some_and(|build| build.get("rustc").is_some())
+    }
+    // The loader below does not follow an `include`, and Cargo does. One that
+    // cannot be read counts as naming a compiler.
+    let includes_rustc =
+        |path: &Path| !super::launch::includes_are_supported(path, |config| !names_rustc(config));
+    let directory = invocation_dir(working_dir, arguments);
     let mut remaining = mbx_cache_cargo::cargo_arguments(arguments).iter();
     while let Some(argument) = remaining.next() {
         let value = match argument.strip_prefix("--config=") {
@@ -1730,19 +1782,26 @@ pub(super) fn build_rustc_configured(working_dir: &Path, arguments: &[String]) -
             None => continue,
         };
         // Cargo reads a value with `=` as TOML and anything else as a file.
-        let table = if value.contains('=') {
-            value.parse::<toml::Table>().ok()
+        let named = if value.contains('=') {
+            value
+                .parse::<toml::Table>()
+                .is_ok_and(|table| table.contains_key("include") || names_rustc(&table.into()))
         } else {
             // Relative to where Cargo runs, which `-C` moves.
-            std::fs::read_to_string(invocation_dir(working_dir, arguments).join(value))
+            let path = directory.join(value);
+            std::fs::read_to_string(&path)
                 .ok()
-                .and_then(|text| text.parse::<toml::Table>().ok())
+                .and_then(|text| toml::from_str(&text).ok())
+                .is_some_and(|config| names_rustc(&config) || includes_rustc(&path))
         };
-        if table.as_ref().is_some_and(sets_rustc) {
+        if named {
             return true;
         }
     }
-    match cargo_config2::Config::load_with_cwd(invocation_dir(working_dir, arguments)) {
+    if cargo_config2::Walk::new(&directory).any(|path| includes_rustc(&path)) {
+        return true;
+    }
+    match cargo_config2::Config::load_with_cwd(directory) {
         Ok(config) => config.build.rustc.is_some(),
         // Cargo will not run with configuration it cannot read either.
         Err(_) => true,

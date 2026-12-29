@@ -118,7 +118,8 @@ pub fn recover_cli() -> Result<Option<ExitCode>> {
 }
 
 fn preserve_cargo_guard(command: &mut Command) {
-    for name in super::shim::CARGO_GUARD_ENV {
+    let guards = super::shim::CARGO_GUARD_ENV.into_iter();
+    for name in guards.chain([super::elsewhere::SWITCH_ENV]) {
         match std::env::var_os(name) {
             Some(value) => command.env(name, value),
             None => command.env_remove(name),
@@ -403,14 +404,25 @@ fn config_root(cwd: &Path, arguments: &[String], cargo_home: Option<&Path>) -> P
 }
 
 fn config_hierarchy_is_supported(cwd: &Path, cargo_home: Option<PathBuf>) -> bool {
-    cargo_config2::Walk::with_cargo_home(cwd, cargo_home)
-        .all(|path| config_file_is_supported(path.as_ref(), 0))
+    cargo_config2::Walk::with_cargo_home(cwd, cargo_home).all(|path| {
+        includes_are_supported(path.as_ref(), |config| {
+            config_wrapper_keys(config) == (false, false)
+        })
+    })
 }
 
 /// Cargo also reads the files a configuration `include`s, which the wrapper
-/// resolver does not. They are supported when they can be read and leave both
-/// wrapper keys alone, so an include of unrelated settings keeps the session.
-fn config_file_is_supported(path: &Path, depth: usize) -> bool {
+/// resolver does not. They are supported when they can be read and `allowed`
+/// accepts each, so an include of unrelated settings changes nothing.
+pub(super) fn includes_are_supported(path: &Path, allowed: fn(&toml::Value) -> bool) -> bool {
+    included_file_is_supported(path, 0, allowed)
+}
+
+fn included_file_is_supported(
+    path: &Path,
+    depth: usize,
+    allowed: fn(&toml::Value) -> bool,
+) -> bool {
     const MAX_INCLUDE_DEPTH: usize = 16;
     let Ok(source) = std::fs::read_to_string(path) else {
         return false;
@@ -418,7 +430,7 @@ fn config_file_is_supported(path: &Path, depth: usize) -> bool {
     let Ok(config) = toml::from_str::<toml::Value>(&source) else {
         return false;
     };
-    if depth > 0 && config_wrapper_keys(&config) != (false, false) {
+    if depth > 0 && !allowed(&config) {
         return false;
     }
     let Some(include) = config.get("include") else {
@@ -451,7 +463,7 @@ fn config_file_is_supported(path: &Path, depth: usize) -> bool {
         if optional && !included.exists() {
             return true;
         }
-        config_file_is_supported(&included, depth + 1)
+        included_file_is_supported(&included, depth + 1, allowed)
     })
 }
 

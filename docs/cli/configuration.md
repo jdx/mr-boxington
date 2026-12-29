@@ -156,6 +156,83 @@ Keep private workspace incremental state from the first compilation.
 
 It applies in CI too, and it overrides `incremental` and learned incremental reuse. Workspace crates then compile with that state instead of restoring or publishing shared results, and crates that link them stay private as well. It follows the same LTO and optimization limits as `learned_incremental`. The first build can be slower. Ignored for compilations selected for verification by `MBX_VERIFY` or `verify_sample_rate`. This may also be set in workspace `.mbx.toml`; the environment variable wins.
 
+### `elsewhere.command`
+
+- **Type:** `option<list<string>>`
+- **Optional:** true
+- **Set with:** `MBX_ELSEWHERE_COMMAND`
+
+Program that runs a command on another machine, and its first arguments.
+
+While this machine is busy, mbx starts it with a Cargo command after these words. It has to run that command in a copy of the current checkout and pass its output and exit code through. It ends with exit code 75 if the command was never started, and only then. See [Running commands elsewhere](/elsewhere).
+
+### `elsewhere.enabled`
+
+- **Type:** `bool`
+- **Default:** `true`
+- **Set with:** `MBX_ELSEWHERE`
+
+Allow handing whole Cargo commands to another machine.
+
+Nothing is handed over without `elsewhere.command` and `elsewhere.projects`. `MBX_ELSEWHERE=0` keeps one command here. This may also be set in workspace `.mbx.toml`; the environment variable wins.
+
+### `elsewhere.env`
+
+- **Type:** `option<list<string>>`
+- **Optional:** true
+- **Set with:** `MBX_ELSEWHERE_ENV`
+
+Names of further environment variables to send along.
+
+Known options of Cargo, rustc, and test runners, such as `RUSTFLAGS`, are always sent. The values are visible in the runner's command line.
+
+### `elsewhere.local_cpus`
+
+- **Type:** `option<int>`
+- **Optional:** true
+- **Default:** a quarter of the machine's logical CPUs
+- **Set with:** `MBX_ELSEWHERE_LOCAL_CPUS`
+
+CPUs for a command that could not be started elsewhere and runs here.
+
+### `elsewhere.max_jobs`
+
+- **Type:** `int`
+- **Default:** `2`
+- **Set with:** `MBX_ELSEWHERE_MAX_JOBS`
+
+Commands that may be away at the same time. More of them run here.
+
+### `elsewhere.min_duration`
+
+- **Type:** `string`
+- **Default:** `20s`
+- **Set with:** `MBX_ELSEWHERE_MIN_DURATION`
+
+Keep a command here if it last took less than this, such as `20s`.
+
+mbx remembers how long `test`, `nextest run`, `clippy`, and `check` last took here in each workspace.
+
+### `elsewhere.min_load`
+
+- **Type:** `float`
+- **Default:** `0.5`
+- **Set with:** `MBX_ELSEWHERE_MIN_LOAD`
+
+Load for each CPU from which on commands are handed over.
+
+Compared with the average of the last minute. With 0.5, a machine with 32 CPUs hands over from a load of 16. 0 always hands over.
+
+### `elsewhere.projects`
+
+- **Type:** `option<list<string>>`
+- **Optional:** true
+- **Set with:** `MBX_ELSEWHERE_PROJECTS`
+
+Projects whose commands may run elsewhere, such as `github.com/acme/*`.
+
+Each is compared with the URL of the repository's `origin` remote, written as `host/owner/name`. `*` stands for anything. The other machine runs the project's build scripts and tests.
+
 ### `events`
 
 - **Type:** `bool`

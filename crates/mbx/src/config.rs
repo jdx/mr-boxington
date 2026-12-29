@@ -597,7 +597,64 @@ pub(crate) struct RawConfig {
     #[usage(flatten)]
     scheduler: RawScheduler,
     #[usage(flatten)]
+    elsewhere: RawElsewhere,
+    #[usage(flatten)]
     linker: RawLinker,
+}
+
+#[derive(Debug, usage_rs::Config)]
+#[usage(prefix = "elsewhere")]
+struct RawElsewhere {
+    /// Allow handing whole Cargo commands to another machine.
+    ///
+    /// Nothing is handed over without `elsewhere.command` and
+    /// `elsewhere.projects`. `MBX_ELSEWHERE=0` keeps one command here. This may
+    /// also be set in workspace `.mbx.toml`; the environment variable wins.
+    #[usage(env = "MBX_ELSEWHERE", default = true)]
+    enabled: bool,
+    /// Program that runs a command on another machine, and its first arguments.
+    ///
+    /// While this machine is busy, mbx starts it with a Cargo command after
+    /// these words. It has to run that command in a copy of the current
+    /// checkout and pass its output and exit code through. It ends with exit
+    /// code 75 if the command was never started, and only then. See
+    /// [Running commands elsewhere](/elsewhere).
+    #[usage(env = "MBX_ELSEWHERE_COMMAND", parse = "list_by_comma")]
+    command: Option<Vec<String>>,
+    /// Projects whose commands may run elsewhere, such as `github.com/acme/*`.
+    ///
+    /// Each is compared with the URL of the repository's `origin` remote,
+    /// written as `host/owner/name`. `*` stands for anything. The other machine
+    /// runs the project's build scripts and tests.
+    #[usage(env = "MBX_ELSEWHERE_PROJECTS", parse = "list_by_comma")]
+    projects: Option<Vec<String>>,
+    /// Load for each CPU from which on commands are handed over.
+    ///
+    /// Compared with the average of the last minute. With 0.5, a machine with
+    /// 32 CPUs hands over from a load of 16. 0 always hands over.
+    #[usage(env = "MBX_ELSEWHERE_MIN_LOAD", default = 0.5)]
+    min_load: f64,
+    /// Keep a command here if it last took less than this, such as `20s`.
+    ///
+    /// mbx remembers how long `test`, `nextest run`, `clippy`, and `check` last
+    /// took here in each workspace.
+    #[usage(env = "MBX_ELSEWHERE_MIN_DURATION", default = "20s")]
+    min_duration: String,
+    /// Commands that may be away at the same time. More of them run here.
+    #[usage(env = "MBX_ELSEWHERE_MAX_JOBS", default = 2)]
+    max_jobs: i64,
+    /// CPUs for a command that could not be started elsewhere and runs here.
+    #[usage(
+        env = "MBX_ELSEWHERE_LOCAL_CPUS",
+        default_note = "a quarter of the machine's logical CPUs"
+    )]
+    local_cpus: Option<i64>,
+    /// Names of further environment variables to send along.
+    ///
+    /// Known options of Cargo, rustc, and test runners, such as `RUSTFLAGS`,
+    /// are always sent. The values are visible in the runner's command line.
+    #[usage(env = "MBX_ELSEWHERE_ENV", parse = "list_by_comma")]
+    env: Option<Vec<String>>,
 }
 
 #[derive(Debug, usage_rs::Config)]
@@ -1131,6 +1188,8 @@ pub struct Config {
     /// SSH destinations of the machines that take compilations this one would
     /// have to queue, in the order they are asked.
     pub build_servers: Vec<String>,
+    /// Handing whole Cargo commands to another machine.
+    pub elsewhere: ElsewhereSettings,
     /// Store fresh compiler outputs by hard link where the filesystem cannot
     /// clone them. `None` follows CI detection; see
     /// [`Config::store_hardlink_enabled`].
@@ -1236,6 +1295,7 @@ impl Config {
             share_out_dir: false,
             restore_hardlink: true,
             build_servers: Vec::new(),
+            elsewhere: Default::default(),
             store_hardlink: None,
             share_workspace_root: false,
             build_script_execution: false,
@@ -1260,6 +1320,28 @@ impl Config {
             linker: Default::default(),
         }
     }
+}
+
+/// When whole Cargo commands run on another machine, and how they get there.
+/// The default hands over nothing.
+#[derive(Debug, Clone, Default)]
+pub struct ElsewhereSettings {
+    /// Whether commands may leave this machine.
+    pub enabled: bool,
+    /// The runner and its first arguments.
+    pub command: Vec<String>,
+    /// Patterns for `host/owner/name` of the projects that may go.
+    pub projects: Vec<String>,
+    /// Load for each CPU from which on commands go.
+    pub min_load: f64,
+    /// A command that last took less stays.
+    pub min_duration: Duration,
+    /// Commands that may be away at the same time.
+    pub max_jobs: u64,
+    /// CPUs for a command that has to run here after all.
+    pub local_cpus: u64,
+    /// Further environment variables to send.
+    pub env: Vec<String>,
 }
 
 /// How real compilations draw from the machine-wide permit pool.
@@ -2056,6 +2138,46 @@ impl Config {
             suspend: raw.scheduler.suspend,
             cgroup_root: raw.scheduler.cgroup_root,
         };
+        let list = |values: Option<Vec<String>>| {
+            values
+                .unwrap_or_default()
+                .into_iter()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let elsewhere = ElsewhereSettings {
+            enabled: raw.elsewhere.enabled,
+            // An empty argument can have a meaning, but a program needs a name.
+            command: raw
+                .elsewhere
+                .command
+                .filter(|command| command.first().is_some_and(|name| !name.trim().is_empty()))
+                .unwrap_or_default(),
+            projects: list(raw.elsewhere.projects),
+            min_load: Some(raw.elsewhere.min_load)
+                .filter(|load| *load >= 0.0)
+                .ok_or_else(|| {
+                    jdx_err::err!("must not be negative").wrap_err(Invalid("elsewhere.min_load"))
+                })?,
+            min_duration: parse_duration(&raw.elsewhere.min_duration)
+                .wrap_err(Invalid("elsewhere.min_duration"))?,
+            max_jobs: u64::try_from(raw.elsewhere.max_jobs).map_err(|_| {
+                jdx_err::err!("must be a non-negative count")
+                    .wrap_err(Invalid("elsewhere.max_jobs"))
+            })?,
+            local_cpus: match raw.elsewhere.local_cpus {
+                Some(cpus) => u64::try_from(cpus)
+                    .ok()
+                    .filter(|cpus| *cpus > 0)
+                    .ok_or_else(|| {
+                        jdx_err::err!("must be a positive count")
+                            .wrap_err(Invalid("elsewhere.local_cpus"))
+                    })?,
+                None => (crate::util::machine_cpus() / 4).max(1),
+            },
+            env: list(raw.elsewhere.env),
+        };
         // Checked here rather than when a build picks its linker, so
         // `mbx settings set` refuses a selector no build could use.
         crate::managed_linker::validate_selector(&raw.linker.default)
@@ -2073,6 +2195,7 @@ impl Config {
             gc,
             target,
             scheduler,
+            elsewhere,
             linker: LinkerSettings {
                 default: raw.linker.default,
                 profiles: linker_profiles,
@@ -2207,6 +2330,26 @@ impl Config {
                         }
                         _ => bail!(
                             "{} contains unsupported workspace setting \"linker.{linker_key}\"; only linker.default and linker.profiles are allowed",
+                            path.display()
+                        ),
+                    }
+                }
+                continue;
+            }
+            if key == "elsewhere" {
+                let table = value
+                    .as_table()
+                    .ok_or_else(|| jdx_err::err!("{}.elsewhere must be a table", path.display()))?;
+                for (elsewhere_key, value) in table.iter() {
+                    match elsewhere_key {
+                        "enabled" if environment_contains("MBX_ELSEWHERE") => {}
+                        "enabled" => {
+                            self.elsewhere.enabled =
+                                workspace_bool(&path, "elsewhere.enabled", value)?;
+                        }
+                        // A checkout must not choose a program for mbx to run.
+                        _ => bail!(
+                            "{} contains unsupported workspace setting \"elsewhere.{elsewhere_key}\"; only elsewhere.enabled is allowed",
                             path.display()
                         ),
                     }
