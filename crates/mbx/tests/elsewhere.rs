@@ -97,6 +97,8 @@ impl World {
         }
         support::isolate_host(&mut command);
         command
+            // Cargo's configuration on this machine may keep a command here.
+            .env("CARGO_HOME", self.path("cargo-home"))
             .current_dir(self.path("app"))
             .args(arguments)
             .env("MBX_CACHE_DIR", self.path("cache"))
@@ -287,6 +289,13 @@ fn personal_cargo_configuration_keeps_the_command_here() {
         assert_eq!(code, Some(0), "{text}");
         assert_eq!(world.runner_started(), goes, "{own}: {text}");
     }
+    let _ = std::fs::remove_file(world.path("started"));
+    world.write("app/.cargo/config.toml", "include = ['../../mine.toml']\n");
+    world.write("mine.toml", "[env]\nMINE = 'yes'\n");
+    let (code, text) = run(&mut world.mbx(&["check"]));
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!world.runner_started(), "{text}");
+    std::fs::remove_file(world.path("app/.cargo/config.toml")).unwrap();
     // Only the other machine has it.
     std::fs::remove_file(world.path(".cargo/config.toml")).unwrap();
     world.script(

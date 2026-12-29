@@ -47,6 +47,7 @@ A command is handed over when all of this is true:
   - Cargo configuration outside the checkout, such as `~/.cargo/config.toml`,
     with settings that can change a build. The file of a main checkout around
     this worktree is fine if it says the same as the worktree's own;
+  - Cargo configuration in the checkout that uses `include`;
   - a file for mbx's own report, such as `MBX_BYPASS_LOG` or `stats_report`;
   - a variable that makes tests update snapshots, such as `INSTA_UPDATE`,
     `UPDATE_EXPECT`, or `TRYBUILD`.

@@ -105,7 +105,7 @@ pub(super) fn offer(
     let directory = super::cargo::invocation_dir(&working_dir, arguments);
     if let Some(path) = personal_configuration(&directory) {
         log::debug!(
-            "not handing over cargo {kind}: {} may change the build and does not go along",
+            "not handing over cargo {kind}: {} may change the build from outside the checkout",
             path.display()
         );
         return Ok(Outcome::Here(None));
@@ -304,6 +304,7 @@ fn names_program(name: &str) -> bool {
 /// its flags, its compiler, or how tests run. It stays on its machine, while
 /// one in the checkout goes along with the project. A worktree inside another
 /// checkout also gets that one's file, which says nothing new if it is the same.
+/// A file in the checkout counts too if it includes others.
 fn personal_configuration(directory: &Path) -> Option<PathBuf> {
     const HARMLESS: [&str; 13] = [
         "alias",
@@ -333,6 +334,13 @@ fn personal_configuration(directory: &Path) -> Option<PathBuf> {
     let read = |path: &PathBuf| std::fs::read_to_string(path).ok()?.parse().ok();
     let (ours, others): (Vec<_>, Vec<_>) =
         cargo_config2::Walk::new(directory).partition(|path| path.starts_with(checkout));
+    // An included file can be anywhere, so it may stay behind.
+    let including = |path: &&PathBuf| {
+        read(path).is_some_and(|config: toml::Table| config.contains_key("include"))
+    };
+    if let Some(path) = ours.iter().find(including) {
+        return Some(path.clone());
+    }
     let ours: Vec<toml::Table> = ours.iter().filter_map(read).collect();
     others.into_iter().find(|path| {
         !read(path).is_some_and(|config: toml::Table| ours.contains(&config) || harmless(&config))
