@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.26](https://github.com/jdx/mr-boxington/compare/mbx-cache-protocol-v0.5.25...mbx-cache-protocol-v0.5.26) - 2026-12-29
+
+### Other
+
+- migrate from eyre to jdx-err ([#1439](https://github.com/jdx/mr-boxington/pull/1439))
+
 ## [0.5.25](https://github.com/jdx/mr-boxington/compare/mbx-cache-protocol-v0.5.24...mbx-cache-protocol-v0.5.25) - 2026-12-20
 
 ### Other

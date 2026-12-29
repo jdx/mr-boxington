@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.27.0...mbx-cache-cc-v0.27.1) - 2026-12-29
+
+### Added
+
+- *(cc)* cache C and C++ compiles with -ffp-contract ([#1428](https://github.com/jdx/mr-boxington/pull/1428))
+
+### Fixed
+
+- *(cc)* cache OpenH264 compilations with the dynamic lookup flag ([#1433](https://github.com/jdx/mr-boxington/pull/1433))
+- *(cache)* recompile C and C++ when a new header shadows one through a symlink or the sysroot ([#1426](https://github.com/jdx/mr-boxington/pull/1426))
+- *(cc)* notice a header added to a directory a Clang configuration file names ([#1423](https://github.com/jdx/mr-boxington/pull/1423))
+
 ## [0.27.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-cc-v0.26.1...mbx-cache-cc-v0.27.0) - 2026-12-27
 
 ### Fixed

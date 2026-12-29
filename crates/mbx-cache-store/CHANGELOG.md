@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.9](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.8...mbx-cache-store-v0.3.9) - 2026-12-29
+
+### Other
+
+- migrate from eyre to jdx-err ([#1439](https://github.com/jdx/mr-boxington/pull/1439))
+- require Rust 1.95 to build from source ([#1418](https://github.com/jdx/mr-boxington/pull/1418))
+
 ## [0.3.8](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.7...mbx-cache-store-v0.3.8) - 2026-12-27
 
 ### Fixed
