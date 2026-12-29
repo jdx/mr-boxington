@@ -1223,6 +1223,17 @@ struct WaitSnapshot {
     active: usize,
     charged: Resources,
     budget: Resources,
+    available: Option<u64>,
+    recovering: bool,
+}
+
+fn wait_request(cores: u64, bytes: u64) -> String {
+    let unit = if cores == 1 { "core" } else { "cores" };
+    format!("{cores} {unit} and {}", wait_memory(bytes))
+}
+
+fn wait_memory(bytes: u64) -> String {
+    bytesize::ByteSize::b(bytes).display().iec().to_string()
 }
 
 impl WaitSnapshot {
@@ -1233,12 +1244,28 @@ impl WaitSnapshot {
             ),
             None => format!(
                 "not queued; waiting for {}",
-                gate.unwrap_or("scheduler admission")
+                match gate {
+                    Some("pressure") if self.recovering => "memory pressure recovery",
+                    Some("pressure") => "memory pressure to ease",
+                    _ => gate.unwrap_or("scheduler admission"),
+                }
             ),
         };
+        let memory = if self.budget.memory_bytes == 0 {
+            "no pool memory limit".into()
+        } else {
+            format!(
+                "{} of {} pool memory",
+                wait_memory(self.charged.memory_bytes),
+                wait_memory(self.budget.memory_bytes)
+            )
+        };
+        let available = self.available.map_or_else(String::new, |bytes| {
+            format!("; {} available at last sample", wait_memory(bytes))
+        });
         format!(
-            "{queue}; {} active permits, charged {} of {} pool cores and {} memory bytes",
-            self.active, self.charged.cpu, self.budget.cpu, self.charged.memory_bytes
+            "{queue}; {} active permits, charged {} of {} pool cores, {memory}{available}",
+            self.active, self.charged.cpu, self.budget.cpu
         )
     }
 }
@@ -3514,7 +3541,7 @@ impl Pool {
                     |snapshot| snapshot.message(self.priority.as_str(), state.last_gate),
                 );
                 crate::session::report_shim_progress(&format!(
-                    "{} ({}) for compiler capacity for {}; requesting {} cores and {} memory bytes; {status}",
+                    "{} ({}) for compiler capacity for {}; requesting {}; {status}",
                     if last_notice.is_none() {
                         "waiting"
                     } else {
@@ -3522,8 +3549,7 @@ impl Pool {
                     },
                     wait_time(elapsed),
                     demand.name,
-                    resources.cpu,
-                    resources.memory_bytes,
+                    wait_request(resources.cpu, resources.memory_bytes),
                 ));
                 last_notice = Some(elapsed);
             }
@@ -3758,15 +3784,14 @@ impl Pool {
                     |snapshot| snapshot.message(self.priority.as_str(), state.last_gate),
                 );
                 crate::session::report_shim_progress(&format!(
-                    "{} ({}) for a resource reservation; requesting {} cores and {} memory bytes; {status}",
+                    "{} ({}) for a resource reservation; requesting {}; {status}",
                     if last_notice.is_none() {
                         "waiting"
                     } else {
                         "still waiting"
                     },
                     wait_time(elapsed),
-                    cpus.unwrap_or(0),
-                    memory_bytes.unwrap_or(0),
+                    wait_request(cpus.unwrap_or(0), memory_bytes.unwrap_or(0)),
                 ));
                 last_notice = Some(elapsed);
             }
@@ -4053,6 +4078,8 @@ impl Pool {
                 active: live.len(),
                 charged: scope_used(live.iter()),
                 budget: self.effective_budget(),
+                available: None,
+                recovering: false,
             });
         }
         let now = (self.clock)();
@@ -4155,6 +4182,10 @@ impl Pool {
                 self.cgroup_contains,
             )
         {
+            if let Some(snapshot) = state.feedback.as_mut().filter(|_| state.feedback_due) {
+                snapshot.available = pressure.available_bytes();
+                snapshot.recovering = pressure.recovering();
+            }
             self.gated(state, "pressure", events, || request.clone());
             return Ok(None);
         }
@@ -4184,6 +4215,9 @@ impl Pool {
             && !(state.reservation
                 && beyond_reach(&self.dir, &live, &available, needed, self.cgroup_contains))
         {
+            if let Some(snapshot) = state.feedback.as_mut().filter(|_| state.feedback_due) {
+                snapshot.available = Some(available.bytes);
+            }
             self.gated(state, "available-memory", events, || request.clone());
             return Ok(None);
         }
