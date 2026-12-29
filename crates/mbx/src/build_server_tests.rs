@@ -825,7 +825,7 @@ impl Transport {
             .join("hints/192.0.2.1-connecting-0.stalled")
     }
 
-    fn share(&self) -> eyre::Result<client::Shared> {
+    fn share(&self) -> jdx_err::Result<client::Shared> {
         // Run by `sh`, not as a program: a file just written can be refused
         // as busy while another test's child still holds it open.
         client::shared_connection(

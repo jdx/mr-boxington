@@ -19,7 +19,7 @@
 //! concurrent update costs at most one summary note.
 
 use super::validate_task_identity;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

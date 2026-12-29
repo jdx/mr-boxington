@@ -2,7 +2,7 @@ use super::cargo::{SurviveInterrupt, absolute, account_session, inherited_enviro
 use crate::config::{CliSettings, Config};
 use crate::session::{self, CacheSession};
 use crate::util::is_checkout_root;
-use eyre::Result;
+use jdx_err::Result;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ pub(super) struct ExecArgs {
 
 pub(super) fn run(config: &Config, settings: &CliSettings, args: &ExecArgs) -> Result<ExitCode> {
     let Some((program, arguments)) = args.command.split_first() else {
-        eyre::bail!("exec needs a command to run");
+        jdx_err::bail!("exec needs a command to run");
     };
     let program: OsString = program.into();
     let working_dir = std::env::current_dir()?;

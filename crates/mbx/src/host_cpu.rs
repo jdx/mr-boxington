@@ -12,7 +12,7 @@
 
 use crate::materialize::resolve_executable;
 use crate::session;
-use eyre::{Context, Result, bail};
+use jdx_err::{Context, Result, bail};
 use mbx_cache_core::{AgentRequest, AgentResponse};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -151,7 +151,7 @@ fn probe(mut command: Command, executable: &Path) -> Result<String> {
         );
     }
     parse(&String::from_utf8_lossy(&output.stdout))
-        .ok_or_else(|| eyre::eyre!("rustc did not name the host processor"))
+        .ok_or_else(|| jdx_err::err!("rustc did not name the host processor"))
 }
 
 /// Read the processor and features from a function's LLVM attributes.

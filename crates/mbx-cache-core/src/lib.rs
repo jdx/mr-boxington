@@ -24,11 +24,11 @@
 //! let bytes = canonical_json(&Key { compiler: "rustc", source })?;
 //! let action = CacheDigest::blake3(&bytes);
 //! assert_eq!(action.algorithm, "blake3");
-//! # Ok::<(), eyre::Report>(())
+//! # Ok::<(), jdx_err::Report>(())
 //! ```
 #![deny(missing_docs)]
 
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use log::warn;
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
@@ -819,7 +819,7 @@ async fn read_json_idle(
     while let Some(chunk) = tokio::time::timeout(idle, response.chunk())
         .await
         .map_err(|_| {
-            eyre::Report::new(TransientRequest::Other("the response stopped arriving"))
+            jdx_err::Report::new(TransientRequest::Other("the response stopped arriving"))
                 .wrap_err(format!("remote cache {what} sent nothing for {idle:?}"))
         })??
     {
@@ -841,7 +841,7 @@ async fn read_json_idle(
 fn parse_strong_etag(value: Option<&HeaderValue>) -> Result<String> {
     let value = value
         .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| eyre!("remote action manifest response is missing an ETag"))?;
+        .ok_or_else(|| err!("remote action manifest response is missing an ETag"))?;
     if value.starts_with("W/") {
         // If-Match rejects a weak validator, so an update could not tell that it
         // was overwriting a manifest someone else had published.
@@ -851,7 +851,7 @@ fn parse_strong_etag(value: Option<&HeaderValue>) -> Result<String> {
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
         .filter(|value| is_entity_tag(value))
-        .ok_or_else(|| eyre!("remote action manifest response has an invalid ETag"))?;
+        .ok_or_else(|| err!("remote action manifest response has an invalid ETag"))?;
     Ok(etag.to_owned())
 }
 
@@ -936,7 +936,7 @@ impl std::fmt::Display for RemoteBlobAbsent {
 /// Whether a remote request failed because the server rate limited it.
 ///
 /// S3 throttling is reported as HTTP 429 or HTTP 503 with the `SlowDown` code.
-pub fn is_remote_throttled(error: &eyre::Report) -> bool {
+pub fn is_remote_throttled(error: &jdx_err::Report) -> bool {
     matches!(
         error.downcast_ref::<TransientRequest>(),
         Some(
@@ -970,7 +970,7 @@ pub fn is_remote_throttled(error: &eyre::Report) -> bool {
 /// Whether an OCI registry answered 429. Only registries pause every request
 /// on it; S3 keeps its per-request retry accounting.
 /// Whether the error came from an OCI registry, not S3 or the cache server.
-pub(crate) fn is_registry_error(error: &eyre::Report) -> bool {
+pub(crate) fn is_registry_error(error: &jdx_err::Report) -> bool {
     error.chain().any(|source| {
         matches!(
             source.downcast_ref::<TransientRequest>(),
@@ -979,7 +979,7 @@ pub(crate) fn is_registry_error(error: &eyre::Report) -> bool {
     })
 }
 
-pub(crate) fn is_registry_throttled(error: &eyre::Report) -> bool {
+pub(crate) fn is_registry_throttled(error: &jdx_err::Report) -> bool {
     error.chain().any(|source| {
         matches!(
             source.downcast_ref::<TransientRequest>(),
@@ -1006,7 +1006,7 @@ impl std::error::Error for TransientRequest {}
 /// How long the remote asked to be left alone before a failed request is
 /// tried again, from a `Retry-After` header on a throttled or unavailable S3
 /// response.
-pub(crate) fn requested_retry_wait(error: &eyre::Report) -> Option<Duration> {
+pub(crate) fn requested_retry_wait(error: &jdx_err::Report) -> Option<Duration> {
     match error.downcast_ref::<TransientRequest>() {
         Some(
             TransientRequest::S3 {
@@ -1025,13 +1025,13 @@ pub(crate) fn requested_retry_wait(error: &eyre::Report) -> Option<Duration> {
 /// Whether a remote write failed because a concurrent conditional write to the
 /// same key won the race. It is retried like any transient failure, but says
 /// nothing about the remote's health.
-pub(crate) fn is_write_conflict(error: &eyre::Report) -> bool {
+pub(crate) fn is_write_conflict(error: &jdx_err::Report) -> bool {
     error
         .chain()
         .any(|source| matches!(source.downcast_ref(), Some(TransientRequest::Conflict)))
 }
 
-pub(crate) fn is_transient(error: &eyre::Report) -> bool {
+pub(crate) fn is_transient(error: &jdx_err::Report) -> bool {
     // The connection failure underneath is transient, but the remote has been
     // found unreachable, and another attempt would only be refused.
     if is_remote_unreachable(error) {

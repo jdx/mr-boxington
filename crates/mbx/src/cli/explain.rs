@@ -1,6 +1,6 @@
 use super::with_toolchain;
 use crate::config::{CliSettings, Config};
-use eyre::Result;
+use jdx_err::Result;
 use std::process::ExitCode;
 
 #[derive(usage_rs::Args)]
@@ -47,7 +47,7 @@ impl ExplainArgs {
     pub(super) fn arguments(self) -> Result<Vec<String>> {
         let command = self
             .cargo_command
-            .ok_or_else(|| eyre::eyre!("a Cargo command is required unless `--last` is used"))?;
+            .ok_or_else(|| jdx_err::err!("a Cargo command is required unless `--last` is used"))?;
         Ok(std::iter::once(command).chain(self.cargo_args).collect())
     }
 }
@@ -60,10 +60,10 @@ pub(super) fn run(
 ) -> Result<ExitCode> {
     if args.is_last() {
         if args.cargo_command.is_some() || !args.cargo_args.is_empty() {
-            eyre::bail!("`--last` replays a recorded build and does not accept a Cargo command");
+            jdx_err::bail!("`--last` replays a recorded build and does not accept a Cargo command");
         }
         if let Some(toolchain) = toolchain {
-            eyre::bail!("+{toolchain} cannot select a toolchain for `mbx explain --last`");
+            jdx_err::bail!("+{toolchain} cannot select a toolchain for `mbx explain --last`");
         }
         return crate::explain::last(config, args.build.as_deref(), args.against.as_deref());
     }

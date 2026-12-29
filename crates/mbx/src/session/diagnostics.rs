@@ -34,7 +34,7 @@ pub(crate) fn report_shim_warning(message: &str) {
 
 /// Report why a cached result was not used: a warning, unless it was only
 /// that a blob it names is gone, which the session summary counts once.
-pub(crate) fn report_restore_failure(what: &str, error: &eyre::Report) {
+pub(crate) fn report_restore_failure(what: &str, error: &jdx_err::Report) {
     let message = format!("{what}: {error:#}");
     if error
         .downcast_ref::<crate::materialize::MissingBlob>()

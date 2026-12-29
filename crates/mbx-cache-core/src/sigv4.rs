@@ -6,7 +6,7 @@
 //! the headers that authenticate it, which is what makes it testable against
 //! published vectors.
 
-use eyre::Result;
+use jdx_err::Result;
 use reqwest::header::{HeaderName, HeaderValue};
 use sha2::{Digest as _, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -120,7 +120,7 @@ pub(crate) fn sign(
 ) -> Result<Vec<(HeaderName, HeaderValue)>> {
     let host = url
         .host_str()
-        .ok_or_else(|| eyre::eyre!("an S3 endpoint must have a host"))?;
+        .ok_or_else(|| jdx_err::err!("an S3 endpoint must have a host"))?;
     let host = match url.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
@@ -281,7 +281,7 @@ fn uri_encode(value: &str) -> String {
 fn format_timestamp(timestamp: SystemTime) -> Result<(String, String)> {
     let seconds = timestamp
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| eyre::eyre!("system clock is before the Unix epoch"))?
+        .map_err(|_| jdx_err::err!("system clock is before the Unix epoch"))?
         .as_secs();
     let days = (seconds / 86_400) as i64;
     let time_of_day = seconds % 86_400;

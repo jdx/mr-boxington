@@ -90,7 +90,7 @@ impl Digest {
     }
 
     /// Hash a file with BLAKE3 while counting bytes in the same pass.
-    pub fn blake3_file(path: &Path) -> eyre::Result<Self> {
+    pub fn blake3_file(path: &Path) -> jdx_err::Result<Self> {
         let (hash, size) = hash_file(path, DigestAlgorithm::Blake3)?;
         Ok(Self {
             algorithm: DigestAlgorithm::Blake3.into(),
@@ -100,7 +100,7 @@ impl Digest {
     }
 
     /// Validate the algorithm and lowercase hexadecimal representation.
-    pub fn validate(&self) -> eyre::Result<()> {
+    pub fn validate(&self) -> jdx_err::Result<()> {
         self.algorithm_kind()?;
         if self.hash.len() != 64
             || !self
@@ -108,13 +108,13 @@ impl Digest {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
-            eyre::bail!("invalid remote cache digest");
+            jdx_err::bail!("invalid remote cache digest");
         }
         Ok(())
     }
 
     /// Return whether `bytes` have this digest and declared length.
-    pub fn matches_bytes(&self, bytes: &[u8]) -> eyre::Result<bool> {
+    pub fn matches_bytes(&self, bytes: &[u8]) -> jdx_err::Result<bool> {
         self.validate()?;
         if self.size != bytes.len() as u64 {
             return Ok(false);
@@ -131,7 +131,7 @@ impl Digest {
     }
 
     /// Stream a file and return whether it has this digest and length.
-    pub fn matches_file(&self, path: &Path) -> eyre::Result<bool> {
+    pub fn matches_file(&self, path: &Path) -> jdx_err::Result<bool> {
         self.validate()?;
         let (hash, size) = hash_file(path, self.algorithm_kind()?)?;
         Ok(self.size == size && self.hash == hash)
@@ -143,7 +143,7 @@ impl Digest {
     }
 
     /// Parse the algorithm tag into its closed version-one enum.
-    pub fn algorithm_kind(&self) -> eyre::Result<DigestAlgorithm> {
+    pub fn algorithm_kind(&self) -> jdx_err::Result<DigestAlgorithm> {
         Ok(self.algorithm.parse()?)
     }
 }
@@ -204,7 +204,7 @@ impl fmt::Display for ParseDigestAlgorithmError {
 
 impl std::error::Error for ParseDigestAlgorithmError {}
 
-fn hash_file(path: &Path, algorithm: DigestAlgorithm) -> eyre::Result<(String, u64)> {
+fn hash_file(path: &Path, algorithm: DigestAlgorithm) -> jdx_err::Result<(String, u64)> {
     let mut file = File::open(path)?;
     let mut buffer = [0; 64 * 1024];
     let mut size = 0;
@@ -408,9 +408,9 @@ pub struct ActionPromiseCompletion {
 
 impl ActionPromiseJoin {
     /// Whether the join names a valid action adapter.
-    pub fn validate(&self) -> eyre::Result<()> {
+    pub fn validate(&self) -> jdx_err::Result<()> {
         if !valid_adapter_name(&self.adapter) {
-            eyre::bail!("invalid action promise adapter name");
+            jdx_err::bail!("invalid action promise adapter name");
         }
         Ok(())
     }
@@ -418,12 +418,12 @@ impl ActionPromiseJoin {
 
 impl ActionPromiseState {
     /// Check the bounds and prediction invariants of a server response.
-    pub fn validate(&self) -> eyre::Result<()> {
+    pub fn validate(&self) -> jdx_err::Result<()> {
         match self {
             Self::Claimed { claim }
                 if claim.is_empty() || claim.len() > MAX_ACTION_PROMISE_CLAIM_BYTES =>
             {
-                eyre::bail!("invalid action promise claim token")
+                jdx_err::bail!("invalid action promise claim token")
             }
             Self::Complete { prediction } => prediction.validate(),
             _ => Ok(()),
@@ -433,9 +433,9 @@ impl ActionPromiseState {
 
 impl ActionPromiseCompletion {
     /// Check the claim-token bound and completed prediction.
-    pub fn validate(&self) -> eyre::Result<()> {
+    pub fn validate(&self) -> jdx_err::Result<()> {
         if self.claim.is_empty() || self.claim.len() > MAX_ACTION_PROMISE_CLAIM_BYTES {
-            eyre::bail!("invalid action promise claim token");
+            jdx_err::bail!("invalid action promise claim token");
         }
         self.prediction.validate()
     }
@@ -480,9 +480,9 @@ impl TaskActionManifest {
     }
 
     /// Canonical selector bytes and digest for a task identity.
-    pub fn selector(task: &str) -> eyre::Result<(Vec<u8>, Digest)> {
+    pub fn selector(task: &str) -> jdx_err::Result<(Vec<u8>, Digest)> {
         if !valid_task_identity(task) {
-            eyre::bail!("invalid task action manifest identity");
+            jdx_err::bail!("invalid task action manifest identity");
         }
         let selector = canonical_json(&TaskActionManifestSelector {
             kind: "task_action_manifest",
@@ -501,9 +501,9 @@ impl ActionPrediction {
     /// a build stopped predicting, and "invalid" on its own tells them nothing
     /// about which of these constraints to go looking at. The message stands on
     /// its own because the agent sends callers `Display`, not the error chain.
-    pub fn validate(&self) -> eyre::Result<()> {
+    pub fn validate(&self) -> jdx_err::Result<()> {
         match self.constraint_violation() {
-            Some(reason) => eyre::bail!("invalid action prediction: {reason}"),
+            Some(reason) => jdx_err::bail!("invalid action prediction: {reason}"),
             None => Ok(()),
         }
     }

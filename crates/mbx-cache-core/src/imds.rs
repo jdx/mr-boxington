@@ -7,7 +7,7 @@
 //! without anything exporting them first.
 
 use crate::sigv4::S3Credentials;
-use eyre::{Context as _, Result, bail, eyre};
+use jdx_err::{Context as _, Result, bail, err};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -119,7 +119,7 @@ impl InstanceRoleCredentials {
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
-            .ok_or_else(|| eyre!("the instance has no IAM role attached"))?;
+            .ok_or_else(|| err!("the instance has no IAM role attached"))?;
         let document = self
             .get(
                 &token,
@@ -191,17 +191,17 @@ impl InstanceRoleCredentials {
             let (error, transient) = match request.send().await {
                 Ok(response) if response.status().is_success() => match response.text().await {
                     Ok(body) => return Ok(body),
-                    Err(error) => (eyre::Report::new(error), true),
+                    Err(error) => (jdx_err::Report::new(error), true),
                 },
                 Ok(response) => {
                     let status = response.status();
                     let transient =
                         status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
-                    (eyre!("the metadata service answered {status}"), transient)
+                    (err!("the metadata service answered {status}"), transient)
                 }
                 Err(error) => {
                     let transient = !error.is_connect();
-                    (eyre::Report::new(error), transient)
+                    (jdx_err::Report::new(error), transient)
                 }
             };
             if !transient || attempt == ATTEMPTS {
@@ -230,7 +230,7 @@ struct RoleDocument {
 fn parse_role_document(document: &str) -> Result<TemporaryCredentials> {
     // The body is never included in an error: it carries the secret.
     let document: RoleDocument = serde_json::from_str(document).map_err(|_| {
-        eyre!("the metadata service returned a credentials document mbx cannot read")
+        err!("the metadata service returned a credentials document mbx cannot read")
     })?;
     if let Some(code) = document.code.as_deref().filter(|code| *code != "Success") {
         bail!("the metadata service reported {code} for the instance role");
@@ -257,7 +257,7 @@ fn parse_role_document(document: &str) -> Result<TemporaryCredentials> {
 /// A fractional second is accepted and dropped. A numeric UTC offset is not,
 /// since the service always answers in UTC.
 fn parse_timestamp(text: &str) -> Result<SystemTime> {
-    let invalid = || eyre!("the instance role's expiration is not a UTC timestamp");
+    let invalid = || err!("the instance role's expiration is not a UTC timestamp");
     let text = text.trim().strip_suffix('Z').ok_or_else(invalid)?;
     let (date, time) = text.split_once('T').ok_or_else(invalid)?;
     let time = time.split_once('.').map_or(time, |(whole, _)| whole);

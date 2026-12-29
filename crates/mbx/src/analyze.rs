@@ -26,7 +26,7 @@ use crate::explain::{
 };
 use crate::util::format_duration;
 use critical_path::CriticalPath;
-use eyre::Result;
+use jdx_err::Result;
 use mbx_cache_core::ActionDiagnostic;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

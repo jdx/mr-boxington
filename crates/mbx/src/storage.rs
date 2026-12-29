@@ -1,7 +1,7 @@
 //! Validate build-storage placement before starting a cache session.
 
 use crate::config::Config;
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -45,7 +45,7 @@ fn require_local_with(
             path.display()
         )
     })? {
-        eyre::bail!(
+        jdx_err::bail!(
             "{role} {} is on NFS, which is unsupported for build storage. Set {setting} to a local filesystem. Remote caches remain supported.",
             path.display()
         );

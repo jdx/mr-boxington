@@ -5,8 +5,8 @@ use crate::{
     RemoteCacheClient, RemoteCacheMode, RustcMetadata, TaskActionManifest, blob_pack_chunk,
     canonical_json, is_remote_unreachable, was_skipped_as_unreachable,
 };
-use eyre::{Context, Result, bail};
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream};
+use jdx_err::{Context, Result, bail};
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1255,7 +1255,7 @@ impl CacheAgent {
         loop {
             let next = current
                 .checked_add(bytes)
-                .ok_or_else(|| eyre::eyre!("remote cache download budget overflowed"))?;
+                .ok_or_else(|| jdx_err::err!("remote cache download budget overflowed"))?;
             if next > ceiling {
                 return Err(DownloadBudgetExceeded {
                     requested: bytes,
@@ -1314,7 +1314,7 @@ impl CacheAgent {
     /// Whether `error` says the remote cache does not hold `digest`, in which
     /// case it is remembered for the summary and the caller warns of nothing:
     /// what needed the blob is a miss.
-    fn noted_as_absent(&self, digest: &CacheDigest, error: &eyre::Report) -> bool {
+    fn noted_as_absent(&self, digest: &CacheDigest, error: &jdx_err::Report) -> bool {
         if error.downcast_ref::<crate::RemoteBlobAbsent>().is_none() {
             return false;
         }
@@ -1832,7 +1832,7 @@ impl CacheAgent {
             let mut runs = self.task_actions.lock().unwrap();
             let state = runs
                 .get(run)
-                .ok_or_else(|| eyre::eyre!("task action manifest baseline was not loaded"))?;
+                .ok_or_else(|| jdx_err::err!("task action manifest baseline was not loaded"))?;
             if !state.baseline_loaded {
                 bail!("task action manifest baseline was not loaded");
             }
@@ -2862,7 +2862,7 @@ impl CacheAgent {
                 pins,
             } => self.store_executable_identity(executable, environment, stdout, pins),
             AgentRequest::Hello { .. } => {
-                Err(eyre::eyre!("hello is only valid as the first request"))
+                Err(jdx_err::err!("hello is only valid as the first request"))
             }
         };
         result.unwrap_or_else(|error| AgentResponse::Error {
@@ -2992,7 +2992,7 @@ impl CacheAgent {
     /// Warn the first time this session's store refuses an object to keep
     /// its free-space reserve. Later refusals say nothing: the first one
     /// already told the user every result after it may go unstored.
-    fn report_space_refusal(&self, error: &eyre::Report) {
+    fn report_space_refusal(&self, error: &jdx_err::Report) {
         let Some(refused) = error.downcast_ref::<crate::StoreSpaceRefused>() else {
             return;
         };
@@ -3324,7 +3324,7 @@ impl CacheAgent {
     ///
     /// Returns whether the failure is still to be reported, which one caused
     /// by the remote being unreachable is not.
-    fn note_remote_failure(&self, error: &eyre::Report) -> bool {
+    fn note_remote_failure(&self, error: &jdx_err::Report) -> bool {
         if self.reported_as_unreachable(error) {
             return false;
         }
@@ -3342,7 +3342,7 @@ impl CacheAgent {
     /// it was never attempted because the outage was already known, and as a
     /// failure if it was sent and failed, as the one that showed the outage
     /// was.
-    fn reported_as_unreachable(&self, error: &eyre::Report) -> bool {
+    fn reported_as_unreachable(&self, error: &jdx_err::Report) -> bool {
         if !is_remote_unreachable(error) {
             return false;
         }
@@ -3385,7 +3385,7 @@ impl CacheAgent {
                     .unwrap()
                     .remove(action)
                     .ok_or_else(|| {
-                        eyre::eyre!("cannot record a hit for a missing action result")
+                        jdx_err::err!("cannot record a hit for a missing action result")
                     })?;
                 self.actions.store(&result)?;
                 (result, true, true)
@@ -4155,7 +4155,7 @@ impl CacheAgent {
         let mut reader = BufReader::new(reader);
         let hello = read_request(&mut reader)
             .await?
-            .ok_or_else(|| eyre::eyre!("connection closed before the agent handshake"))?;
+            .ok_or_else(|| jdx_err::err!("connection closed before the agent handshake"))?;
         let request: AgentRequest = serde_json::from_str(&hello)?;
         match request {
             AgentRequest::Hello {

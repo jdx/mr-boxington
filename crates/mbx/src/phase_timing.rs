@@ -165,7 +165,7 @@ fn span(name: &str, start_ns: u64, duration_ns: u64) -> WrapperSpan {
 }
 
 /// Convert a saved session stream to Chrome Trace JSON, accepted by Perfetto.
-pub(crate) fn export(path: &std::path::Path) -> eyre::Result<serde_json::Value> {
+pub(crate) fn export(path: &std::path::Path) -> jdx_err::Result<serde_json::Value> {
     use std::io::BufRead;
     let file = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut events = Vec::new();

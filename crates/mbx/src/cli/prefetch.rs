@@ -2,7 +2,7 @@ use super::cargo::resolve_roots;
 use crate::config::Config;
 use crate::session::CacheSession;
 use bytesize::ByteSize;
-use eyre::Result;
+use jdx_err::Result;
 use std::process::ExitCode;
 
 #[derive(usage_rs::Args)]
@@ -53,10 +53,10 @@ pub(super) fn run(
 
 pub(super) fn validate_prefetch_config(config: &Config) -> Result<()> {
     if config.remote.url.is_none() {
-        eyre::bail!("remote prefetch requires remote.url or MBX_REMOTE_URL");
+        jdx_err::bail!("remote prefetch requires remote.url or MBX_REMOTE_URL");
     }
     if !config.remote.mode.reads() {
-        eyre::bail!("remote prefetch requires a read-capable remote.mode");
+        jdx_err::bail!("remote prefetch requires a read-capable remote.mode");
     }
     Ok(())
 }

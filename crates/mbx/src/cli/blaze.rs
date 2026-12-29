@@ -12,7 +12,7 @@
 //! Cargo the shim selected travels beside it, so that the build that comes
 //! back runs the same Cargo a build that never left would have.
 
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};

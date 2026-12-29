@@ -6,7 +6,7 @@ use crate::materialize::{
     resolve_executable, stage_verified_cached_output, staging_directory, validate_file_mode,
 };
 use crate::{incremental, session, util::workspace_root};
-use eyre::{Context, Result, bail};
+use jdx_err::{Context, Result, bail};
 use mbx_cache_core::{
     ActionDiagnostic, ActionPrediction, AgentRequest, AgentResponse, COMPILATION_RECORDED,
     COMPILATION_UNCONSULTED, CacheDigest, CacheDirectory, CacheFileNode, CompilationRecord,
@@ -346,7 +346,7 @@ fn compile_cached(
             .as_deref()
             .map(|out_dir| {
                 let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
-                    .ok_or_else(|| eyre::eyre!("OUT_DIR has no CARGO_MANIFEST_DIR"))?;
+                    .ok_or_else(|| jdx_err::err!("OUT_DIR has no CARGO_MANIFEST_DIR"))?;
                 crate::build_script::CompilationInputs::for_package(
                     Path::new(out_dir),
                     Path::new(&manifest_dir),
@@ -1081,7 +1081,7 @@ fn compile_cached(
         let root = incremental_root();
         let marked = root
             .as_deref()
-            .ok_or_else(|| eyre::eyre!("no private artifact directory is available"))
+            .ok_or_else(|| jdx_err::err!("no private artifact directory is available"))
             .and_then(|root| record_private_artifacts(root, &outputs, invocation.crate_name()));
         if let Err(error) = marked {
             if let Some(root) = root.as_deref() {
@@ -1751,7 +1751,7 @@ fn compile_cached(
                 (|| {
                     let input_snapshots = input_snapshots
                         .as_ref()
-                        .map_err(|error| eyre::eyre!(error.to_string()))?;
+                        .map_err(|error| jdx_err::err!(error.to_string()))?;
                     discovered.verify_not_modified_since_with_snapshots(
                         compilation_started,
                         input_snapshots,
@@ -1764,7 +1764,7 @@ fn compile_cached(
                 (|| {
                     let input_snapshots = input_snapshots
                         .as_ref()
-                        .map_err(|error| eyre::eyre!(error.to_string()))?;
+                        .map_err(|error| jdx_err::err!(error.to_string()))?;
                     let (candidates, discovered) =
                         match action_from_dep_info(&compilation, &outputs.dep_info) {
                             Ok(keyed) => keyed,
@@ -2439,7 +2439,7 @@ fn forward_stream_deferring(
 /// trusted. A timestamp-only overlap remains a conservative cache bypass: it
 /// is not reliable enough across skewed filesystem clocks to fail the build.
 fn compiler_input_was_modified(
-    error: &eyre::Report,
+    error: &jdx_err::Report,
     input_snapshots: &std::io::Result<BTreeMap<PathBuf, FileSnapshot>>,
 ) -> bool {
     match error.downcast_ref::<BypassReason>() {
@@ -2457,7 +2457,7 @@ fn compiler_input_was_modified(
 fn discard_modified_compiler_result(
     outputs: &RustcOutputs,
     input_snapshots: &std::io::Result<BTreeMap<PathBuf, FileSnapshot>>,
-    error: &eyre::Report,
+    error: &jdx_err::Report,
 ) -> bool {
     if !compiler_input_was_modified(error, input_snapshots) {
         return false;
@@ -2467,7 +2467,7 @@ fn discard_modified_compiler_result(
 }
 
 /// Remove a successful compiler result and say why.
-fn discard_compiler_result(outputs: &RustcOutputs, error: &eyre::Report) {
+fn discard_compiler_result(outputs: &RustcOutputs, error: &jdx_err::Report) {
     if let Err(discard_error) = discard_compiler_outputs(outputs) {
         session::report_shim_warning(&format!(
             "some invalid compiler outputs could not be removed: {discard_error:#}"
@@ -2523,7 +2523,7 @@ fn validate_inputs(
 ) -> Result<()> {
     let input_snapshots = input_snapshots
         .as_ref()
-        .map_err(|error| eyre::eyre!(error.to_string()))?;
+        .map_err(|error| jdx_err::err!(error.to_string()))?;
     let dep_info = RustcDepInfo::read(&outputs.dep_info)?;
     let discovered = invocation.discover_inputs_with_mappings(
         &dep_info,
@@ -2728,7 +2728,7 @@ fn compile_execution_only_build_script(
             let output_name = executable
                 .file_name()
                 .and_then(OsStr::to_str)
-                .ok_or_else(|| eyre::eyre!("build-script output name is not UTF-8"))?;
+                .ok_or_else(|| jdx_err::err!("build-script output name is not UTF-8"))?;
             let binary = match modeled {
                 Ok(action) => action,
                 Err(_) => {
@@ -4051,7 +4051,7 @@ fn plan_learned_reuse(
 /// that cannot be read, such as a dangling symlink rustc never touched. Source
 /// discovery then runs without the directory, so a real read failure of a
 /// source file still surfaces from it.
-fn is_unshareable_search_path(error: &eyre::Report) -> bool {
+fn is_unshareable_search_path(error: &jdx_err::Report) -> bool {
     matches!(
         error.downcast_ref::<BypassReason>(),
         Some(BypassReason::UnsupportedSearchPath(_) | BypassReason::InputRead { .. })
@@ -4104,7 +4104,7 @@ fn churn_fingerprint(
 }
 
 /// Whether the error is a compiler input that no longer exists on disk.
-fn is_missing_compiler_input(error: &eyre::Report) -> bool {
+fn is_missing_compiler_input(error: &jdx_err::Report) -> bool {
     matches!(
         error.downcast_ref::<BypassReason>(),
         Some(BypassReason::InputRead { path, .. })
@@ -4161,7 +4161,7 @@ fn plan_learned_without_action_key(
         return LearnedPlan::default();
     }
     let discovered = RustcDepInfo::read(&outputs.dep_info)
-        .map_err(eyre::Report::from)
+        .map_err(jdx_err::Report::from)
         .and_then(|dep_info| {
             // A changed environment is an edit, which the churn fingerprint
             // reads for itself; it is no reason to stop watching the crate.
@@ -4215,7 +4215,7 @@ fn eager_incremental_plan(compilation: &Compilation<'_>, private_inputs: bool) -
     }
     let planned = (|| {
         let unit = incremental_unit_identity(compilation)?;
-        Ok::<_, eyre::Report>(
+        Ok::<_, jdx_err::Report>(
             LearnedPlan {
                 hot: true,
                 ..LearnedPlan::default()
@@ -4724,7 +4724,7 @@ fn save_dep_info(compilation: &Compilation<'_>, outputs: &RustcOutputs) {
     }
     state.dep_info = Some(dep_info);
     if let Err(error) = serde_json::to_vec(&state)
-        .map_err(eyre::Report::from)
+        .map_err(jdx_err::Report::from)
         .and_then(|bytes| crate::util::write_advisory(&path, &bytes))
     {
         session::report_shim_warning(&format!("dep-info was not kept for this crate: {error:#}"));
@@ -5207,7 +5207,7 @@ fn compiled_action(
 ) -> Result<CacheDigest> {
     let snapshots = snapshots
         .as_ref()
-        .map_err(|error| eyre::eyre!(error.to_string()))?;
+        .map_err(|error| jdx_err::err!(error.to_string()))?;
     let (candidates, discovered) = action_from_dep_info(compilation, dep_info)?;
     verify_compiler_files(compilation)?;
     discovered.verify_not_modified_since_with_snapshots(started, snapshots)?;
@@ -5784,7 +5784,7 @@ fn parse_host_link(specification: &[u8]) -> Result<HostLink> {
         serde_json::from_slice(specification).wrap_err("invalid target specification")?;
     let flavor = specification["linker-flavor"]
         .as_str()
-        .ok_or_else(|| eyre::eyre!("the target specification names no linker flavor"))?;
+        .ok_or_else(|| jdx_err::err!("the target specification names no linker flavor"))?;
     // The others are the same for every link of this rustc, whose identity is
     // in the key, and do not change which linker runs.
     let machine = specification["pre-link-args"]["gnu-cc"]
@@ -6102,7 +6102,7 @@ fn record_prediction_value(
 /// Name the crate whose prediction was lost. Without it the warning says only
 /// that one compilation out of thousands failed to record, which is not enough
 /// to reproduce or to tell whether the same crate fails on every build.
-fn warn_prediction_not_recorded(crate_name: &str, error: &eyre::Report) {
+fn warn_prediction_not_recorded(crate_name: &str, error: &jdx_err::Report) {
     session::report_shim_warning(&format!(
         "action prediction for {crate_name} was not recorded: {error:#}"
     ));
@@ -6224,7 +6224,7 @@ fn verify_environment(environment: &BTreeMap<String, Option<String>>) -> Result<
         let actual = std::env::var_os(name)
             .map(|value| {
                 value.into_string().map_err(|_| {
-                    eyre::eyre!("compiler environment input is not valid UTF-8: {name}")
+                    jdx_err::err!("compiler environment input is not valid UTF-8: {name}")
                 })
             })
             .transpose()?;
@@ -6264,10 +6264,10 @@ fn restore_result(
     }
     let metadata_digest = result
         .metadata
-        .ok_or_else(|| eyre::eyre!("cached rustc action result has no metadata"))?;
+        .ok_or_else(|| jdx_err::err!("cached rustc action result has no metadata"))?;
     let output_root_digest = result
         .output_root
-        .ok_or_else(|| eyre::eyre!("cached rustc action result has no output root"))?;
+        .ok_or_else(|| jdx_err::err!("cached rustc action result has no output root"))?;
     let roots = find_blobs(&[
         action.digest.clone(),
         metadata_digest.clone(),
@@ -6705,7 +6705,7 @@ fn fetch_state_record(path: &Path, digest: &CacheDigest) -> Result<Option<PathBu
 /// neither store holds is an error.
 fn require_state_record(path: &Path, digest: &CacheDigest) -> Result<PathBuf> {
     fetch_state_record(path, digest)?
-        .ok_or_else(|| eyre::eyre!("cached action is missing its incremental state record"))
+        .ok_or_else(|| jdx_err::err!("cached action is missing its incremental state record"))
 }
 
 /// The files a cached output tree restores, each with its destination.
@@ -6791,7 +6791,7 @@ fn validated_outputs_with_dwarf(
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .ok_or_else(|| eyre::eyre!("expected rustc output name is not UTF-8"))?;
+                .ok_or_else(|| jdx_err::err!("expected rustc output name is not UTF-8"))?;
             if path.parent() != Some(outputs.directory.as_path()) {
                 bail!("expected rustc output escapes its output directory");
             }
@@ -6813,7 +6813,7 @@ fn validated_outputs_with_dwarf(
                 .then(|| (outputs.directory.join(&node.name), false))
             })
             .or_else(|| debug_object(outputs, &node.name).map(|path| (path, false)))
-            .ok_or_else(|| eyre::eyre!("cached rustc output is unexpected: {}", node.name))?;
+            .ok_or_else(|| jdx_err::err!("cached rustc output is unexpected: {}", node.name))?;
         validate_file_mode(&node, executable)?;
         files.push((node, destination));
     }
@@ -7083,7 +7083,7 @@ fn identity_field<'a>(verbose: &'a str, field: &str) -> Result<&'a str> {
         .lines()
         .find_map(|line| line.strip_prefix(&format!("{field}: ")))
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| eyre::eyre!("rustc identity is missing {field}"))
+        .ok_or_else(|| jdx_err::err!("rustc identity is missing {field}"))
 }
 
 /// Environment inputs eligible for remapping.
@@ -8039,7 +8039,7 @@ fn publish_result<'a>(
             name: path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .ok_or_else(|| eyre::eyre!("rustc output name is not UTF-8"))?
+                .ok_or_else(|| jdx_err::err!("rustc output name is not UTF-8"))?
                 .to_string(),
         });
     }
@@ -8275,7 +8275,7 @@ struct AttachedState {
 fn state_workspace_root() -> Result<PathBuf> {
     let root = std::env::var_os(session::WORKSPACE_ROOT_ENV)
         .map(PathBuf::from)
-        .ok_or_else(|| eyre::eyre!("no workspace root is known"))?;
+        .ok_or_else(|| jdx_err::err!("no workspace root is known"))?;
     Ok(std::fs::canonicalize(&root).unwrap_or(root))
 }
 
@@ -8601,9 +8601,9 @@ fn existing_restorable_result(
     if let (Some(digest), Some(path)) = (&state_directory, blobs.last()) {
         require_state_record(path, digest)?;
     }
-    let sources = blobs
-        .get(2..2 + files.len())
-        .ok_or_else(|| eyre::eyre!("cache agent returned too few blobs for the existing result"))?;
+    let sources = blobs.get(2..2 + files.len()).ok_or_else(|| {
+        jdx_err::err!("cache agent returned too few blobs for the existing result")
+    })?;
     let files = files
         .into_iter()
         .zip(sources)
@@ -8743,7 +8743,7 @@ fn replace_with_stored_outputs(
     let mut failure = None;
     for (temporary, node, destination) in staged {
         if let Err(error) = temporary.persist(destination) {
-            failure = Some(eyre::eyre!(
+            failure = Some(jdx_err::err!(
                 "failed to place {}: {}",
                 destination.display(),
                 error.error

@@ -449,7 +449,7 @@ impl CacheAgent {
         let remote = self
             .remote
             .as_ref()
-            .ok_or_else(|| eyre::eyre!("remote cache is not configured"))?;
+            .ok_or_else(|| jdx_err::err!("remote cache is not configured"))?;
         let result = {
             let lock = self.action_lock(&action);
             let _guard = lock.lock().await;
@@ -535,7 +535,7 @@ impl CacheAgent {
             {
                 match verified
                     .get(metadata_digest)
-                    .ok_or_else(|| eyre::eyre!("remote rustc action metadata is missing"))
+                    .ok_or_else(|| jdx_err::err!("remote rustc action metadata is missing"))
                     .and_then(|path| Self::parse_rustc_metadata(path))
                 {
                     Ok(metadata) => {
@@ -571,7 +571,7 @@ impl CacheAgent {
                 }
                 match verified
                     .get(&digest)
-                    .ok_or_else(|| eyre::eyre!("remote action output directory is missing"))
+                    .ok_or_else(|| jdx_err::err!("remote action output directory is missing"))
                     .and_then(|path| Self::parse_cache_directory(path))
                 {
                     Ok(directory) => {
@@ -922,7 +922,7 @@ impl CacheAgent {
         let agent = self.clone();
         let (path, stored, cas_duration_ns) = tokio::task::spawn_blocking(move || {
             if let Some(path) = agent.find_verified_blob(&digest)? {
-                return Ok::<_, eyre::Report>((path, false, 0));
+                return Ok::<_, jdx_err::Report>((path, false, 0));
             }
             let cas_started = Instant::now();
             let path = agent.cas.adopt_verified_file(&digest, &source)?;
@@ -962,7 +962,7 @@ impl CacheAgent {
     pub(super) fn load_cache_directory(&self, digest: &CacheDigest) -> Result<CacheDirectory> {
         let path = self
             .find_verified_blob(digest)?
-            .ok_or_else(|| eyre::eyre!("remote action output directory is missing"))?;
+            .ok_or_else(|| jdx_err::err!("remote action output directory is missing"))?;
         Self::parse_cache_directory(&path)
     }
 
@@ -973,7 +973,7 @@ impl CacheAgent {
         directories: &BTreeMap<CacheDigest, CacheDirectory>,
     ) -> Result<()> {
         let missing = |what: &'static str, digest: &CacheDigest| {
-            eyre::Report::new(PrefetchObjectMissing {
+            jdx_err::Report::new(PrefetchObjectMissing {
                 what,
                 digest: digest.clone(),
             })

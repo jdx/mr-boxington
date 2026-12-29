@@ -1474,7 +1474,7 @@ async fn a_failed_manifest_refresh_is_not_retried_again() {
     let error = store
         .put_action_manifest_unconditionally(&key, || async {
             attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Err(eyre::Report::new(TransientRequest::Other(
+            Err(jdx_err::Report::new(TransientRequest::Other(
                 "refresh timed out",
             )))
         })

@@ -18,7 +18,7 @@ use super::{
     pin_names_a_compiler, record_cc_bypass, reserve_stderr_for_compiler, run_transparent_cc,
     session_socket,
 };
-use eyre::Result;
+use jdx_err::Result;
 use mbx_cache_cc::CcLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};

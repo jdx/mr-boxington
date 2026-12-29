@@ -22,7 +22,7 @@ demand = "2"
 env_logger = "0.11"
 dirs = "7"
 dotenvy = "0.15"
-eyre = "0.6"
+jdx-err = { version = "0.1", features = ["cli"] }
 fslock = "0.2"
 find-msvc-tools = "0.1"
 flate2 = "1"

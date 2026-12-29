@@ -4,7 +4,7 @@ use crate::{
     ActionPrediction, CacheDigest, DigestAlgorithm, MAX_ACTION_PREDICTION_PAYLOAD,
     TaskActionManifest, canonical_json,
 };
-use eyre::{Context, Result, bail};
+use jdx_err::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
@@ -95,7 +95,8 @@ const DIGEST_ALG_SHA256: u8 = 1;
 
 fn decode_hex_32(hex_str: &str) -> Result<[u8; 32]> {
     let mut out = [0u8; 32];
-    hex::decode_to_slice(hex_str, &mut out).map_err(|_| eyre::eyre!("invalid 32-byte hex hash"))?;
+    hex::decode_to_slice(hex_str, &mut out)
+        .map_err(|_| jdx_err::err!("invalid 32-byte hex hash"))?;
     Ok(out)
 }
 
@@ -130,7 +131,7 @@ pub fn encode_task_manifest_bin(manifest: &TaskActionManifest) -> Result<Vec<u8>
         .predictions
         .len()
         .try_into()
-        .map_err(|_| eyre::eyre!("task action manifest prediction count overflow"))?;
+        .map_err(|_| jdx_err::err!("task action manifest prediction count overflow"))?;
     let total_bytes = TASK_MANIFEST_BIN_HEADER_BYTES
         + manifest
             .predictions
@@ -151,18 +152,17 @@ pub fn encode_task_manifest_bin(manifest: &TaskActionManifest) -> Result<Vec<u8>
     for prediction in &manifest.predictions {
         encode_digest_bin(&mut buf, &prediction.invocation)?;
         encode_digest_bin(&mut buf, &prediction.action)?;
-        let adapter_len: u16 = prediction
-            .adapter
-            .len()
-            .try_into()
-            .map_err(|_| eyre::eyre!("prediction adapter name exceeds binary length limit"))?;
+        let adapter_len: u16 =
+            prediction.adapter.len().try_into().map_err(|_| {
+                jdx_err::err!("prediction adapter name exceeds binary length limit")
+            })?;
         buf.extend_from_slice(&adapter_len.to_le_bytes());
         buf.extend_from_slice(prediction.adapter.as_bytes());
         let payload_len: u32 = prediction
             .payload
             .len()
             .try_into()
-            .map_err(|_| eyre::eyre!("prediction payload exceeds binary length limit"))?;
+            .map_err(|_| jdx_err::err!("prediction payload exceeds binary length limit"))?;
         buf.extend_from_slice(&payload_len.to_le_bytes());
         buf.extend_from_slice(prediction.payload.as_bytes());
     }
@@ -207,10 +207,10 @@ pub fn decode_task_manifest_bin(task: &str, bytes: &[u8]) -> Result<TaskActionMa
     let take = |cursor: &mut usize, len: usize| -> Result<&[u8]> {
         let end = cursor
             .checked_add(len)
-            .ok_or_else(|| eyre::eyre!("binary task action manifest offset overflow"))?;
+            .ok_or_else(|| jdx_err::err!("binary task action manifest offset overflow"))?;
         let slice = body
             .get(*cursor..end)
-            .ok_or_else(|| eyre::eyre!("truncated binary task action manifest"))?;
+            .ok_or_else(|| jdx_err::err!("truncated binary task action manifest"))?;
         *cursor = end;
         Ok(slice)
     };
@@ -243,7 +243,7 @@ pub fn decode_task_manifest_bin(task: &str, bytes: &[u8]) -> Result<TaskActionMa
         let adapter_len = u16::from_le_bytes(take(&mut cursor, 2)?.try_into().unwrap()) as usize;
         let adapter_bytes = take(&mut cursor, adapter_len)?;
         let adapter = std::str::from_utf8(adapter_bytes)
-            .map_err(|_| eyre::eyre!("invalid UTF-8 adapter in binary task action manifest"))?;
+            .map_err(|_| jdx_err::err!("invalid UTF-8 adapter in binary task action manifest"))?;
         if adapter.is_empty()
             || !adapter
                 .bytes()
@@ -257,7 +257,7 @@ pub fn decode_task_manifest_bin(task: &str, bytes: &[u8]) -> Result<TaskActionMa
         }
         let payload_bytes = take(&mut cursor, payload_len)?;
         let payload = std::str::from_utf8(payload_bytes)
-            .map_err(|_| eyre::eyre!("invalid UTF-8 payload in binary task action manifest"))?;
+            .map_err(|_| jdx_err::err!("invalid UTF-8 payload in binary task action manifest"))?;
         predictions.push(ActionPrediction {
             invocation,
             action,

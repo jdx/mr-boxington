@@ -7,7 +7,7 @@ use super::{
     never_waiting, read_message, read_payload, read_payload_into, server_slug, servers_from,
     target_of, with_heartbeat, write_message, write_message_from,
 };
-use eyre::{Result, WrapErr, bail, ensure, eyre};
+use jdx_err::{Result, WrapErr, bail, ensure, err};
 use mbx_cache_core::{
     CacheDigest, FileDigestResolution, FileDigestScope, FileIdentity, RecordedFileDigest,
     digest_file,
@@ -735,7 +735,7 @@ pub(crate) struct Failure {
     /// Cargo has been told this unit's metadata exists, and must not be told
     /// a second time.
     pub(crate) announced: bool,
-    pub(crate) error: eyre::Report,
+    pub(crate) error: jdx_err::Report,
 }
 
 /// A server holding capacity for one compilation.
@@ -772,7 +772,7 @@ impl Accepted {
             .exchange(request, capture, &mut announced, &mut record)
             .map_err(|error| {
                 if self.connection.watch.expired() {
-                    eyre!(
+                    err!(
                         "the server said nothing for {} seconds",
                         QUIET_FOR.as_secs()
                     )
@@ -836,7 +836,7 @@ impl Accepted {
         for digest in digests {
             let path = by_digest
                 .get(digest.hash.as_str())
-                .ok_or_else(|| eyre!("the server asked for an input that was not offered"))?;
+                .ok_or_else(|| err!("the server asked for an input that was not offered"))?;
             let mut file = open_planned_input(path, &plan.execute.roots)?;
             ensure!(
                 file.metadata()?.len() == digest.size,
@@ -881,7 +881,7 @@ impl Accepted {
         let (finished, stdout) = diagnostics
             .finished
             .take()
-            .ok_or_else(|| eyre!("the connection closed before the compiler finished"))?;
+            .ok_or_else(|| err!("the connection closed before the compiler finished"))?;
         record.server_receive_ms = finished.receive_ns / 1_000_000;
         record.server_prepare_ms = finished.prepare_ns / 1_000_000;
         record.compile_ms = finished.compile_ns / 1_000_000;
@@ -1054,7 +1054,7 @@ fn receive_output(
 ) -> Result<()> {
     let directory = path
         .parent()
-        .ok_or_else(|| eyre!("output has no directory"))?;
+        .ok_or_else(|| err!("output has no directory"))?;
     std::fs::create_dir_all(directory)?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     let mut hashing = Hashing {
@@ -1115,7 +1115,7 @@ fn plan(request: &Request<'_>, offer: &Offer) -> Result<Plan> {
     let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .ok_or_else(|| eyre!("Cargo did not say where the package is"))?;
+        .ok_or_else(|| err!("Cargo did not say where the package is"))?;
     let (source_root, workspace) = compilation_sources(&manifest_dir)?;
     let out_dir = std::env::var_os("OUT_DIR")
         .map(PathBuf::from)
@@ -1390,7 +1390,7 @@ fn compilation_sources(manifest_dir: &Path) -> Result<(PathBuf, bool)> {
         return Ok((source_root(manifest_dir), false));
     }
     let root = workspace_containing(manifest_dir)
-        .ok_or_else(|| eyre!("the package is neither downloaded nor in the workspace"))?;
+        .ok_or_else(|| err!("the package is neither downloaded nor in the workspace"))?;
     Ok((root, true))
 }
 

@@ -17,7 +17,7 @@
 use crate::config::SavingsStyle;
 use crate::util::{format_clock, format_duration, write_advisory};
 use bytesize::ByteSize;
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

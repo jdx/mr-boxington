@@ -18,7 +18,7 @@ use crate::materialize::{
     staging_directory, validate_file_mode,
 };
 use crate::session;
-use eyre::{Context, Result, bail};
+use jdx_err::{Context, Result, bail};
 use mbx_cache_cc::{
     BYPASS_ENVIRONMENT, CcAction, CcActionContext, CcBypassReason, CcCompilerFamily,
     CcCompilerIdentity, CcDepfile, CcDiscoveredInputs, CcInputPrediction, CcInvocation, CcLanguage,
@@ -540,7 +540,7 @@ fn publish(
     }
     let input_snapshots = input_snapshots
         .as_ref()
-        .map_err(|error| eyre::eyre!(error.to_string()))?;
+        .map_err(|error| jdx_err::err!(error.to_string()))?;
     let discovered = discover(invocation, context, depfile)?;
     discovered.verify_not_modified_since_with_snapshots(compilation_started, input_snapshots)?;
     verify_search_path_unchanged(searchable, before)?;
@@ -2247,10 +2247,10 @@ fn restore_result(
     }
     let metadata_digest = result
         .metadata
-        .ok_or_else(|| eyre::eyre!("cached cc action result has no metadata"))?;
+        .ok_or_else(|| jdx_err::err!("cached cc action result has no metadata"))?;
     let output_root_digest = result
         .output_root
-        .ok_or_else(|| eyre::eyre!("cached cc action result has no output root"))?;
+        .ok_or_else(|| jdx_err::err!("cached cc action result has no output root"))?;
     let roots = find_blobs(&[
         action.digest.clone(),
         metadata_digest.clone(),
@@ -2289,7 +2289,7 @@ fn restore_result(
     let materialization_started = Instant::now();
     let parent = destination
         .parent()
-        .ok_or_else(|| eyre::eyre!("cc output has no parent directory"))?;
+        .ok_or_else(|| jdx_err::err!("cc output has no parent directory"))?;
     std::fs::create_dir_all(parent)?;
     let staging = tempfile::tempdir_in(parent)?;
     let mut restore = RestoreStats {
@@ -2384,9 +2384,9 @@ fn validated_object(directory: CacheDirectory, invocation: &CcInvocation) -> Res
         .output()
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| eyre::eyre!("cc output name is not UTF-8"))?;
+        .ok_or_else(|| jdx_err::err!("cc output name is not UTF-8"))?;
     let [node] = <[CacheFileNode; 1]>::try_from(directory.files)
-        .map_err(|_| eyre::eyre!("cached cc output set does not match the invocation"))?;
+        .map_err(|_| jdx_err::err!("cached cc output set does not match the invocation"))?;
     if node.name != name {
         bail!("cached cc output is unexpected: {}", node.name);
     }
@@ -2445,7 +2445,7 @@ fn publish_result(
         name: object
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| eyre::eyre!("cc output name is not UTF-8"))?
+            .ok_or_else(|| jdx_err::err!("cc output name is not UTF-8"))?
             .to_string(),
     }];
 

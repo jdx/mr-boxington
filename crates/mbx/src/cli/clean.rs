@@ -4,7 +4,7 @@ use super::exec::discover_project_root;
 use crate::config::Config;
 use crate::target;
 use bytesize::ByteSize;
-use eyre::Result;
+use jdx_err::Result;
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -47,7 +47,7 @@ pub(super) fn run(config: &Config, args: &CleanArgs) -> Result<ExitCode> {
     let report = clean_workspace(&config, &workspace);
     print_report(&report);
     if !report.errors.is_empty() {
-        eyre::bail!("{}", report.errors.join("\n"));
+        jdx_err::bail!("{}", report.errors.join("\n"));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -119,14 +119,14 @@ fn workspaces_under(config: &Config, root: &Path) -> Result<Vec<PathBuf>> {
 
 fn normalize_under_root(root: &Path) -> Result<PathBuf> {
     if !root.is_absolute() {
-        eyre::bail!("--under requires an absolute path: {}", root.display());
+        jdx_err::bail!("--under requires an absolute path: {}", root.display());
     }
     let root = normalize_absolute_path(root);
     if !root
         .components()
         .any(|component| matches!(component, Component::Normal(_)))
     {
-        eyre::bail!("--under cannot be a filesystem root");
+        jdx_err::bail!("--under cannot be a filesystem root");
     }
     Ok(root)
 }

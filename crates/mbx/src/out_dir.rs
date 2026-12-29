@@ -25,7 +25,7 @@
 //! which is sound.
 
 use crate::retired::{self, RetiredTree};
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use mbx_cache_core::CacheDigest;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -663,7 +663,7 @@ fn lease(root: &Path, digest: &str) -> Result<()> {
         .open(&path)?;
     let mut lock = mbx_cache_core::open_shared_lock(&path)?;
     if !lock.try_lock()? {
-        eyre::bail!("the OUT_DIR lease {} is already held", path.display());
+        jdx_err::bail!("the OUT_DIR lease {} is already held", path.display());
     }
     held.insert(leases, Lease { path, lock });
     Ok(())
@@ -823,7 +823,7 @@ fn materialize(
     );
     if !matches!(described, Ok(true)) || copied_manifest != manifest {
         let _ = remove_tree(&staging);
-        eyre::bail!("the build-script output changed while it was being copied");
+        jdx_err::bail!("the build-script output changed while it was being copied");
     }
     // Publish the identity atomically before exposing the tree. Readers use
     // the publication lock; a crash here leaves an unused sidecar, never a

@@ -595,7 +595,7 @@ fn a_failed_adoption_warns_only_when_this_build_moved_or_kept_the_outputs() {
         build_dir: None,
         target_dir_requested: false,
     };
-    let refused = || eyre::eyre!("refused");
+    let refused = || jdx_err::err!("refused");
 
     // Another build has moved the directory and not yet linked it.
     assert_eq!(

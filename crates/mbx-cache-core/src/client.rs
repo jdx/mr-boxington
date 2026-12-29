@@ -1,7 +1,7 @@
 //! Blocking client for the local cache-agent protocol.
 
 use crate::{AGENT_PROTOCOL_VERSION, AgentRequest, AgentResponse};
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use std::io::{BufRead, BufReader, Read, Write};
 
 /// A synchronous client over an already-connected local agent stream.

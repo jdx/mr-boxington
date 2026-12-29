@@ -17,7 +17,7 @@ mod filetime_compat;
 mod locked;
 mod volume;
 
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 pub use locked::CC_PREDICTION_ADAPTER_PREFIX;
 use locked::LockedPackages;
 use mbx_cache_core::{
@@ -228,7 +228,7 @@ pub fn record_build_receipt(
     predictions: Vec<ActionPrediction>,
 ) -> Result<()> {
     if !is_task_identity(run) || !is_task_identity(identity) {
-        eyre::bail!("invalid build receipt identity");
+        jdx_err::bail!("invalid build receipt identity");
     }
     if !(TaskActionManifest {
         version: 1,
@@ -237,7 +237,7 @@ pub fn record_build_receipt(
     })
     .validate()
     {
-        eyre::bail!("invalid build receipt prediction");
+        jdx_err::bail!("invalid build receipt prediction");
     }
     if let Some(group) = group {
         validate_export_group(group)?;
@@ -483,7 +483,7 @@ fn read_build_receipt(path: &Path) -> Option<BuildReceipt> {
 
 fn validate_export_group(group: &str) -> Result<()> {
     if group.is_empty() || group.len() > 256 || group.chars().any(char::is_control) {
-        eyre::bail!("invalid build export group");
+        jdx_err::bail!("invalid build export group");
     }
     Ok(())
 }
@@ -505,13 +505,13 @@ pub enum ExportForm {
 }
 
 impl std::str::FromStr for ExportForm {
-    type Err = eyre::Report;
+    type Err = jdx_err::Report;
 
     fn from_str(text: &str) -> Result<Self> {
         match text {
             "tar" => Ok(Self::Tar),
             "directory" => Ok(Self::Directory),
-            other => eyre::bail!("unknown export format {other:?}; expected tar or directory"),
+            other => jdx_err::bail!("unknown export format {other:?}; expected tar or directory"),
         }
     }
 }
@@ -525,7 +525,7 @@ pub fn export_checkout(
     let receipt = read_build_receipt(&latest_receipt_path(store, workspace_root))
         .filter(|receipt| receipt.workspace_root == workspace_root)
         .ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "no completed mbx build is recorded for {}",
                 workspace_root.display()
             )
@@ -591,7 +591,7 @@ pub fn export_checkout_with(
     let receipt = read_build_receipt(&latest_receipt_path(store, workspace_root))
         .filter(|receipt| receipt.workspace_root == workspace_root)
         .ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "no completed mbx build is recorded for {}",
                 workspace_root.display()
             )
@@ -610,7 +610,7 @@ pub fn export_checkout_as(
     let receipt = read_build_receipt(&latest_receipt_path(store, workspace_root))
         .filter(|receipt| receipt.workspace_root == workspace_root)
         .ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "no completed mbx build is recorded for {}",
                 workspace_root.display()
             )
@@ -652,7 +652,7 @@ pub fn export_group_as(
         .filter(|(_, receipt)| receipt.group.as_deref() == Some(group))
         .collect::<Vec<_>>();
     if receipts.is_empty() {
-        eyre::bail!("no completed mbx builds are recorded for export group {group:?}");
+        jdx_err::bail!("no completed mbx builds are recorded for export group {group:?}");
     }
     let outcome = export_receipts(
         store,
@@ -756,7 +756,7 @@ fn export_receipts(
         })
         .collect::<Vec<_>>();
     if tasks.iter().any(|task| !task.validate()) {
-        eyre::bail!("combined export predictions exceed task manifest limits");
+        jdx_err::bail!("combined export predictions exceed task manifest limits");
     }
     validate_export_additions(&additions)?;
     let mut closure = strict_closure(store, &actions)?;
@@ -843,7 +843,7 @@ fn require_replaceable(found: &Path, destination: &Path) -> Result<()> {
         Err(error) => return Err(error).wrap_err_with(context),
     };
     if !metadata.is_dir() {
-        eyre::bail!(
+        jdx_err::bail!(
             "{} exists and is not a directory; remove it or export somewhere else",
             destination.display()
         );
@@ -857,7 +857,7 @@ fn require_replaceable(found: &Path, destination: &Path) -> Result<()> {
             if kind.is_dir() && is_bundle_directory(path.strip_prefix(found)?) {
                 pending.push(path);
             } else if !(kind.is_file() && is_bundle_file(found, &path)) {
-                eyre::bail!(
+                jdx_err::bail!(
                     "{} holds {}, which is not part of a cache bundle; \
                      empty the directory or export somewhere else",
                     destination.display(),
@@ -1062,7 +1062,7 @@ pub fn import_archive_with_attachments(store: &Path, archive: &Path) -> Result<I
             .iter()
             .any(|digest| digest.algorithm != "blake3" || digest.validate().is_err())
     {
-        eyre::bail!("unsupported or invalid cache export manifest");
+        jdx_err::bail!("unsupported or invalid cache export manifest");
     }
     let mut closure =
         strict_closure(root, &actions).wrap_err("cache export is incomplete or corrupt")?;
@@ -1100,7 +1100,7 @@ pub fn import_archive_with_attachments(store: &Path, archive: &Path) -> Result<I
         let relative = path.strip_prefix(root)?;
         let source = root.join(relative);
         let digest = addressed_digest(root, &source, false)
-            .ok_or_else(|| eyre::eyre!("invalid cache object path {}", relative.display()))?;
+            .ok_or_else(|| jdx_err::err!("invalid cache object path {}", relative.display()))?;
         // `strict_closure` verified every path in `objects` against its
         // content-addressed name. Preserve that proof and move the owned
         // staging file instead of hashing or copying the bytes again.
@@ -1167,7 +1167,7 @@ fn validate_export_additions(additions: &ExportAdditions) -> Result<()> {
             .iter()
             .any(|digest| digest.algorithm != "blake3" || digest.validate().is_err())
     {
-        eyre::bail!("invalid cache export attachment");
+        jdx_err::bail!("invalid cache export attachment");
     }
     Ok(())
 }
@@ -1202,7 +1202,7 @@ fn strict_closure(store: &Path, actions: &BTreeSet<CacheDigest>) -> Result<Closu
     for action in actions {
         let result = action_cache
             .find(action)?
-            .ok_or_else(|| eyre::eyre!("action result is missing for {}", action.hash))?;
+            .ok_or_else(|| jdx_err::err!("action result is missing for {}", action.hash))?;
         closure.results.insert(action_cache.path_for(action)?);
         extend_result_closure(&cas, &mut closure, &mut directories, &result, true)?;
     }
@@ -1285,7 +1285,7 @@ fn verify_pending(pending: &mut [PendingObject]) -> Result<()> {
     let next = AtomicUsize::new(0);
     // Report the lowest failing path rather than whichever worker happened to
     // lose the race, so a corrupt closure names the same object every run.
-    let failure: Mutex<Option<(PathBuf, eyre::Report)>> = Mutex::new(None);
+    let failure: Mutex<Option<(PathBuf, jdx_err::Report)>> = Mutex::new(None);
     let pending: &[PendingObject] = pending;
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -1297,7 +1297,7 @@ fn verify_pending(pending: &mut [PendingObject]) -> Result<()> {
                     };
                     let error = match entry.digest.matches_file(&entry.path) {
                         Ok(true) => continue,
-                        Ok(false) => eyre::eyre!(
+                        Ok(false) => jdx_err::err!(
                             "local CAS blob failed digest verification: {}",
                             entry.path.display()
                         ),
@@ -1367,14 +1367,14 @@ fn require_object(cas: &LocalCas, closure: &mut Closure, digest: &CacheDigest) -
     let metadata = match std::fs::metadata(&expected) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            eyre::bail!("cache object is missing for {}", digest.hash)
+            jdx_err::bail!("cache object is missing for {}", digest.hash)
         }
         Err(error) => {
             return Err(error).wrap_err_with(|| format!("failed to read {}", expected.display()));
         }
     };
     if metadata.len() != digest.size {
-        eyre::bail!(
+        jdx_err::bail!(
             "local CAS blob failed digest verification: {}",
             expected.display()
         );
@@ -1399,7 +1399,7 @@ fn require_parsed_object(
 ) -> Result<PathBuf> {
     let path = cas
         .find(digest)?
-        .ok_or_else(|| eyre::eyre!("cache object is missing for {}", digest.hash))?;
+        .ok_or_else(|| jdx_err::err!("cache object is missing for {}", digest.hash))?;
     closure.objects.insert(path.clone());
     Ok(path)
 }
@@ -1633,12 +1633,12 @@ fn unpack_archive(archive: &Path, staging: &Path) -> Result<()> {
         let mut entry = entry?;
         let entry_type = entry.header().entry_type();
         if !entry_type.is_file() && !entry_type.is_gnu_sparse() {
-            eyre::bail!("cache export contains a non-file entry");
+            jdx_err::bail!("cache export contains a non-file entry");
         }
         let path = entry.path()?.into_owned();
         validate_archive_path(&path)?;
         if !seen.insert(path.clone()) {
-            eyre::bail!("cache export contains duplicate entry {}", path.display());
+            jdx_err::bail!("cache export contains duplicate entry {}", path.display());
         }
         let destination = staging.join(&path);
         std::fs::create_dir_all(destination.parent().expect("entry has a parent"))?;
@@ -1671,7 +1671,7 @@ fn validate_directory_bundle(root: &Path) -> Result<()> {
                 continue;
             }
             if !metadata.is_file() {
-                eyre::bail!("cache export contains a non-file entry");
+                jdx_err::bail!("cache export contains a non-file entry");
             }
             validate_archive_path(path.strip_prefix(root)?)?;
             reject_linked_file(&metadata, &path)?;
@@ -1691,7 +1691,7 @@ fn reject_linked_file(metadata: &std::fs::Metadata, path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt as _;
 
     if metadata.nlink() > 1 {
-        eyre::bail!("cache export contains a hard link at {}", path.display());
+        jdx_err::bail!("cache export contains a hard link at {}", path.display());
     }
     Ok(())
 }
@@ -1713,7 +1713,7 @@ fn validate_archive_path(path: &Path) -> Result<()> {
             .components()
             .any(|component| !matches!(component, Component::Normal(_)))
     {
-        eyre::bail!("cache export contains unsafe path {}", path.display());
+        jdx_err::bail!("cache export contains unsafe path {}", path.display());
     }
     // Compare components rather than a spelling. A tar entry always writes its
     // path with forward slashes, but a directory bundle is walked with the
@@ -1731,7 +1731,7 @@ fn validate_archive_path(path: &Path) -> Result<()> {
         [] => false,
     };
     if !expected {
-        eyre::bail!("cache export contains unexpected path {}", path.display());
+        jdx_err::bail!("cache export contains unexpected path {}", path.display());
     }
     Ok(())
 }
@@ -4316,7 +4316,7 @@ fn write_advisory(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| eyre::eyre!("path has no parent: {}", path.display()))?;
+        .ok_or_else(|| jdx_err::err!("path has no parent: {}", path.display()))?;
     std::fs::create_dir_all(parent)
         .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
     let mut temporary = mbx_cache_core::shared_tempfile_builder()
@@ -4335,7 +4335,7 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| eyre::eyre!("path has no parent: {}", path.display()))?;
+        .ok_or_else(|| jdx_err::err!("path has no parent: {}", path.display()))?;
     std::fs::create_dir_all(parent)
         .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
     let mut temporary = mbx_cache_core::shared_tempfile_builder()

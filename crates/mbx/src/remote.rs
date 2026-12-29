@@ -6,7 +6,7 @@
 //! cannot disagree about what a given configuration means.
 
 use crate::config::Config;
-use eyre::{Context as _, Result, bail};
+use jdx_err::{Context as _, Result, bail};
 use mbx_cache_core::{
     DEFAULT_S3_COMPRESSION_LEVEL, InstanceRoleCredentials, OciRemoteCacheConfig, RemoteCacheClient,
     RemoteCacheConfig, S3Compression, S3ConditionalWrites, S3Credentials, S3RemoteCacheConfig,
@@ -464,7 +464,7 @@ fn namespace(config: &Config) -> Result<String> {
         .map(str::trim)
         .filter(|namespace| !namespace.is_empty())
         .map(str::to_string)
-        .ok_or_else(|| eyre::eyre!("a remote cache namespace is required when a URL is set"))
+        .ok_or_else(|| jdx_err::err!("a remote cache namespace is required when a URL is set"))
 }
 
 /// The registry that takes a GitHub token.
@@ -600,7 +600,7 @@ fn s3_client(
     let bucket = url
         .host_str()
         .filter(|host| !host.is_empty())
-        .ok_or_else(|| eyre::eyre!("an s3:// remote cache URL must name a bucket"))?
+        .ok_or_else(|| jdx_err::err!("an s3:// remote cache URL must name a bucket"))?
         .to_string();
     let endpoint = config
         .remote

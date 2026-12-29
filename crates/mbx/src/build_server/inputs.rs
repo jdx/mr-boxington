@@ -18,7 +18,7 @@
 //! its own to every input it uses (see the worker's `InputStore`), so evicting
 //! one while a compilation uses it removes only the store's name for it.
 
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};

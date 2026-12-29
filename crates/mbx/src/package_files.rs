@@ -8,7 +8,7 @@
 //! hold what the script would write.
 
 use crate::materialize::normalize_output_text_with_aliases;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use mbx_cache_core::CacheDigest;
 use mbx_cache_rustc::PathMapping;
 use serde::Serialize;

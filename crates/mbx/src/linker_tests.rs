@@ -1574,8 +1574,8 @@ fn lld_link_without_visual_studio_falls_back_when_kernel32_is_hashed() {
         true,
         "LLD 20.1.0",
         true,
-        || Err(eyre::eyre!("cl.exe not found")),
-        || Err(eyre::eyre!("SDK vars unset")),
+        || Err(jdx_err::err!("cl.exe not found")),
+        || Err(jdx_err::err!("SDK vars unset")),
     )
     .expect("lld-link without Visual Studio should succeed when kernel32.lib is hashed");
     assert_eq!(driver, "LLD 20.1.0");
@@ -1588,8 +1588,8 @@ fn lld_link_without_visual_studio_fails_when_kernel32_is_missing() {
         true,
         "LLD 20.1.0",
         false,
-        || Err(eyre::eyre!("cl.exe not found")),
-        || Err(eyre::eyre!("SDK vars unset")),
+        || Err(jdx_err::err!("cl.exe not found")),
+        || Err(jdx_err::err!("SDK vars unset")),
     );
     assert!(
         err.is_err(),
@@ -1603,7 +1603,7 @@ fn msvc_link_exe_still_requires_cl_and_sdk_identity() {
         false,
         "Microsoft (R) Incremental Linker",
         true,
-        || Err(eyre::eyre!("cl.exe not found")),
+        || Err(jdx_err::err!("cl.exe not found")),
         || Ok("VCToolsVersion=14.39; WindowsSDKVersion=10.0".into()),
     );
     assert!(
@@ -1616,7 +1616,7 @@ fn msvc_link_exe_still_requires_cl_and_sdk_identity() {
         "Microsoft (R) Incremental Linker",
         true,
         || Ok("Microsoft (R) C/C++ Optimizing Compiler".into()),
-        || Err(eyre::eyre!("SDK vars unset")),
+        || Err(jdx_err::err!("SDK vars unset")),
     );
     assert!(
         missing_sdk.is_err(),

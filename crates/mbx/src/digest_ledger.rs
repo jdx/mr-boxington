@@ -14,7 +14,7 @@
 //! never a dependency, and every failure in this module degrades to an empty
 //! one.
 
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use mbx_cache_core::{
     CacheDigest, FileDigestScope, FileIdentity, FileObjectIdentity, RecordedFileDigest,
 };
@@ -528,7 +528,7 @@ fn encode_path(path: &Path, out: &mut Vec<u8>) -> Result<()> {
             .len()
             .checked_mul(2)
             .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| eyre::eyre!("ledger path exceeds u32 byte length"))?;
+            .ok_or_else(|| jdx_err::err!("ledger path exceeds u32 byte length"))?;
         out.extend_from_slice(&byte_len.to_le_bytes());
         for unit in units {
             out.extend_from_slice(&unit.to_le_bytes());
@@ -539,7 +539,7 @@ fn encode_path(path: &Path, out: &mut Vec<u8>) -> Result<()> {
     {
         let text = path
             .to_str()
-            .ok_or_else(|| eyre::eyre!("non-UTF-8 path in ledger"))?;
+            .ok_or_else(|| jdx_err::err!("non-UTF-8 path in ledger"))?;
         encode_bytes(text.as_bytes(), out)
     }
 }

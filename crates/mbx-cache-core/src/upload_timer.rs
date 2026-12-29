@@ -9,8 +9,8 @@
 
 use crate::TransientRequest;
 use bytes::Bytes;
-use eyre::Result;
 use futures_util::{Stream, StreamExt};
+use jdx_err::Result;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -73,7 +73,7 @@ impl UploadTimer {
                 return result;
             }
             if self.progressed_at.lock().unwrap().elapsed() >= self.idle {
-                return Err(eyre::Report::new(TransientRequest::Other(
+                return Err(jdx_err::Report::new(TransientRequest::Other(
                     "the upload stopped making progress",
                 ))
                 .wrap_err(format!("upload made no progress for {:?}", self.idle)));
