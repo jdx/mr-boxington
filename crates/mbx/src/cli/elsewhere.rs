@@ -302,7 +302,8 @@ fn names_program(name: &str) -> bool {
 
 /// A Cargo configuration file outside the checkout that can change a build:
 /// its flags, its compiler, or how tests run. It stays on its machine, while
-/// one in the checkout goes along with the project.
+/// one in the checkout goes along with the project. A worktree inside another
+/// checkout also gets that one's file, which says nothing new if it is the same.
 fn personal_configuration(directory: &Path) -> Option<PathBuf> {
     const HARMLESS: [&str; 13] = [
         "alias",
@@ -319,7 +320,7 @@ fn personal_configuration(directory: &Path) -> Option<PathBuf> {
         "source",
         "term",
     ];
-    let harmless = |config: toml::Table| {
+    let harmless = |config: &toml::Table| {
         config.iter().all(|(name, value)| match value.as_table() {
             Some(build) if name == "build" => build.keys().all(|key| key == "jobs"),
             _ => HARMLESS.contains(&name.as_str()),
@@ -329,14 +330,13 @@ fn personal_configuration(directory: &Path) -> Option<PathBuf> {
         .ancestors()
         .find(|parent| parent.join(".git").exists())
         .unwrap_or(directory);
-    cargo_config2::Walk::new(directory)
-        .filter(|path| !path.starts_with(checkout))
-        .find(|path| {
-            let config = std::fs::read_to_string(path)
-                .ok()
-                .and_then(|text| text.parse::<toml::Table>().ok());
-            !config.is_some_and(harmless)
-        })
+    let read = |path: &PathBuf| std::fs::read_to_string(path).ok()?.parse().ok();
+    let (ours, others): (Vec<_>, Vec<_>) =
+        cargo_config2::Walk::new(directory).partition(|path| path.starts_with(checkout));
+    let ours: Vec<toml::Table> = ours.iter().filter_map(read).collect();
+    others.into_iter().find(|path| {
+        !read(path).is_some_and(|config: toml::Table| ours.contains(&config) || harmless(&config))
+    })
 }
 
 /// Whether a variable changes what Cargo, the compiler or a test runner does.

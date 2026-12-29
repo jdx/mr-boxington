@@ -277,6 +277,16 @@ fn personal_cargo_configuration_keeps_the_command_here() {
         assert_eq!(code, Some(0), "{text}");
         assert_eq!(world.runner_started(), goes, "{config}: {text}");
     }
+    // A worktree inside its main checkout: Cargo reads the file of both.
+    let config = "[env]\nMINE = 'yes'\n";
+    world.write(".cargo/config.toml", config);
+    for (own, goes) in [("[env]\nMINE = 'no'\n", false), (config, true)] {
+        let _ = std::fs::remove_file(world.path("started"));
+        world.write("app/.cargo/config.toml", own);
+        let (code, text) = run(&mut world.mbx(&["check"]));
+        assert_eq!(code, Some(0), "{text}");
+        assert_eq!(world.runner_started(), goes, "{own}: {text}");
+    }
     // Only the other machine has it.
     std::fs::remove_file(world.path(".cargo/config.toml")).unwrap();
     world.script(
