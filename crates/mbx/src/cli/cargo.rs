@@ -1792,7 +1792,18 @@ pub(super) fn build_rustc_configured(working_dir: &Path, arguments: &[String]) -
             return true;
         }
     }
-    match cargo_config2::Config::load_with_cwd(invocation_dir(working_dir, arguments)) {
+    let directory = invocation_dir(working_dir, arguments);
+    // The loader below does not follow an `include`, and Cargo does.
+    let includes = cargo_config2::Walk::new(&directory).any(|path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.parse::<toml::Table>().ok())
+            .is_some_and(|table| table.contains_key("include"))
+    });
+    if includes {
+        return true;
+    }
+    match cargo_config2::Config::load_with_cwd(directory) {
         Ok(config) => config.build.rustc.is_some(),
         // Cargo will not run with configuration it cannot read either.
         Err(_) => true,
