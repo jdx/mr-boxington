@@ -21,6 +21,7 @@ mod cargo_invocation;
 mod clean;
 mod doctor;
 mod edit;
+mod elsewhere;
 mod exec;
 mod explain;
 mod gc;
@@ -236,6 +237,19 @@ enum Commands {
     /// first out once they pass `gc.build_server_max_size` or go unused for
     /// 14 days. Removing one never disturbs a compilation that is using it.
     BuildServer,
+    /// Run a Cargo command that another machine handed over. Started by a runner.
+    ///
+    /// A machine whose `elsewhere.command` setting names a runner has it start
+    /// this command here, in a copy of the checkout. There is no reason to type
+    /// it.
+    ///
+    /// If this machine's Rust compiler is not the one in `--rustc`, nothing is
+    /// run and the exit code is 75, which tells the other machine to run the
+    /// command itself. Otherwise the exit code is the command's own. One that
+    /// ends with 75, 125, 126, or 127 is reported as 101, because the other
+    /// machine takes those for a failure of the runner. The command is never
+    /// handed on to a third machine.
+    RunReceived(elsewhere::ReceivedArgs),
     #[usage(external_subcommand)]
     Cargo(Vec<String>),
 }
@@ -283,6 +297,8 @@ fn compiles_nothing(command: &Commands) -> Option<&'static str> {
         // It compiles with the toolchain each sender names, never one of
         // this command line's choosing.
         Commands::BuildServer => Some("build-server"),
+        // The toolchain comes with the command it was typed for.
+        Commands::RunReceived(_) => Some("run-received"),
         Commands::Doctor(_) | Commands::Explain(_) | Commands::Prefetch(_) | Commands::Cargo(_) => {
             None
         }
@@ -315,6 +331,12 @@ pub fn run() -> Result<ExitCode> {
     if let Commands::Reserve(args) = &mut cli.command {
         args.command = original_reserve_arguments(&original)?;
     }
+    if let Commands::RunReceived(args) = &mut cli.command {
+        args.arguments = original_received_arguments(&original)?;
+        // Before the configuration is loaded: the command that this one starts
+        // loads it, with the environment that came along.
+        return elsewhere::receive(args);
+    }
     if let Commands::Doctor(args) = &cli.command {
         // Doctor describes the toolchain selected at this invocation site.
         // In particular, a mise Cargo wrapper is what resolves a project-local
@@ -342,6 +364,9 @@ pub fn run() -> Result<ExitCode> {
             unreachable!("completion was handled before configuration loading")
         }
         Commands::Doctor(_) => unreachable!("doctor was handled before configuration loading"),
+        Commands::RunReceived(_) => {
+            unreachable!("run-received was handled before configuration loading")
+        }
         Commands::Edit => unreachable!("edit was handled before configuration loading"),
         Commands::Settings(_) => {
             unreachable!("settings were handled before configuration loading")
@@ -461,6 +486,15 @@ fn original_reserve_arguments(arguments: &[std::ffi::OsString]) -> Result<Vec<St
         rest = &rest[1..];
     }
     strings(rest)
+}
+
+/// Recover what follows the first `--` of `mbx run-received`. The parser would
+/// take a later one, which Cargo needs, as well.
+fn original_received_arguments(arguments: &[std::ffi::OsString]) -> Result<Vec<String>> {
+    let Some(index) = arguments.iter().position(|argument| argument == "--") else {
+        eyre::bail!("run-received needs -- before the Cargo command's arguments");
+    };
+    strings(&arguments[index + 1..])
 }
 
 fn original_prefetch_arguments(arguments: &[std::ffi::OsString]) -> Result<Vec<String>> {

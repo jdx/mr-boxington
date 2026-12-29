@@ -96,10 +96,53 @@ pub(super) fn passthrough_leases(
     (view_lease, plain_lease)
 }
 
-/// Run Cargo with managed target placement and a cache session, reusing
+/// Run a Cargo command elsewhere if [`super::elsewhere`] says so, and otherwise
+/// here.
+///
+/// Here means with managed target placement and a cache session, reusing
 /// previously resolved roots when supplied. Scope placement to this invocation
 /// so tests and build scripts do not inherit an mbx-selected target directory.
 fn cargo_with_settings_bypass_log_and_roots(
+    config: &Config,
+    settings: &CliSettings,
+    arguments: &[String],
+    bypass_log: Option<&Path>,
+    roots: Option<Roots>,
+) -> Result<ExitCode> {
+    // A caller with a log wants to know what happened to each compilation,
+    // which only a build on this machine can say.
+    if !config.elsewhere.configured() || bypass_log.is_some() {
+        return cargo_on_this_machine(config, settings, arguments, bypass_log, roots);
+    }
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let expanded = super::cargo_invocation::expanded_arguments(&cargo, arguments);
+    let roots = match (&expanded, roots) {
+        (Some(expanded), None) if super::elsewhere::kind(expanded).is_some() => cargo_roots(
+            &cargo,
+            arguments,
+            std::env::var_os(CARGO_TARGET_DIR_ENV).as_deref(),
+        ),
+        (_, roots) => roots,
+    };
+    let mut history = None;
+    if let (Some(expanded), Some(roots)) = (&expanded, &roots) {
+        let mut config = config.clone();
+        config.apply_workspace_policy(&roots.workspace_root)?;
+        match super::elsewhere::offer(&config, &cargo, expanded, roots)? {
+            super::elsewhere::Outcome::Ran(code) => return Ok(code),
+            super::elsewhere::Outcome::Here(here) => history = here,
+        }
+    }
+    // The decision was about this command. One that runs inside of it, in a
+    // test for example, is part of it.
+    // SAFETY: no other thread of this process has started yet.
+    unsafe { std::env::set_var(super::elsewhere::SWITCH_ENV, "0") };
+    super::elsewhere::timed(history, || {
+        cargo_on_this_machine(config, settings, arguments, bypass_log, roots)
+    })
+}
+
+fn cargo_on_this_machine(
     config: &Config,
     settings: &CliSettings,
     arguments: &[String],
@@ -1696,7 +1739,7 @@ pub(super) fn configured_build_targets_with(
 /// [`compiler_for_cargo`] for this invocation, which also leaves the choice to
 /// a `+toolchain` argument and to a compiler Cargo's configuration names
 /// (`build.rustc`): the injected RUSTC would override either.
-fn selected_compiler(cargo: &std::ffi::OsStr, arguments: &[String]) -> Option<PathBuf> {
+pub(super) fn selected_compiler(cargo: &std::ffi::OsStr, arguments: &[String]) -> Option<PathBuf> {
     if mbx_cache_cargo::cargo_arguments(arguments)
         .iter()
         .any(|argument| argument.starts_with('+'))

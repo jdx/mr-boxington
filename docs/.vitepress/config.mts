@@ -66,7 +66,7 @@ export default defineConfig({
         text: "Docs",
         link: "/guide",
         activeMatch:
-          "^/(guide|getting-started|installation|setup|cookbook/local-development|scheduling|build-servers|incremental|linkers|managed-targets|standalone-builds|tui|stats|troubleshooting|analyze|cache-results|how-it-works|limits|faq|song|acknowledgements)",
+          "^/(guide|getting-started|installation|setup|cookbook/local-development|scheduling|build-servers|elsewhere|incremental|linkers|managed-targets|standalone-builds|tui|stats|troubleshooting|analyze|cache-results|how-it-works|limits|faq|song|acknowledgements)",
       },
       {
         text: "CI & sharing",
@@ -102,6 +102,7 @@ export default defineConfig({
           { text: "Managed targets", link: "/managed-targets" },
           { text: "Parallel builds", link: "/scheduling" },
           { text: "Build servers", link: "/build-servers" },
+          { text: "Running commands elsewhere", link: "/elsewhere" },
           { text: "Incremental builds", link: "/incremental" },
           { text: "Managed linkers", link: "/linkers" },
           { text: "Watching builds", link: "/tui" },

@@ -71,6 +71,7 @@ accept values such as `30s`, `15m`, `1h`, and `30d`.
 | Keep live targets longer | `mbx settings set target.max_age 60d`; [managed target directories](/managed-targets#collection) |
 | Stop cleaning a target directory that `CARGO_TARGET_DIR` names | `mbx settings set target.keep /path/to/target`; [ordinary target directories](/managed-targets#ordinary-target-opt-out) |
 | Collect agent worktrees' targets first | `mbx settings set target.evict_first .claude/worktrees`; [managed targets](/managed-targets#keep-or-evict-specific-checkouts) |
+| Run tests and lints on another machine while this one is busy | [Running commands elsewhere](/elsewhere) |
 | Use factual savings messages | `mbx settings set savings plain` |
 | Print more cache detail | `mbx settings set summary full`; [cache results](/cache-results) |
 | Share results with CI | [Remote cache](/remote-cache) |
@@ -377,6 +378,8 @@ A repository may check in a `.mbx.toml` containing only these settings:
 - `scheduler.enabled`, `scheduler.cpus`, `scheduler.reserve_cpus`,
   `scheduler.memory`, `scheduler.priority`, `scheduler.pressure`, and
   `scheduler.tests`
+- `elsewhere.enabled`, to keep the project's commands on
+  [this machine](/elsewhere)
 
 For example:
 

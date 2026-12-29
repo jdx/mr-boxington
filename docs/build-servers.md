@@ -21,6 +21,9 @@ compilations find room here while dependencies compile on the server.
 build_servers = ["buildbox"]
 ```
 
+To run whole test, Clippy, and check commands on another machine instead, see
+[Running commands elsewhere](/elsewhere).
+
 Each entry is an SSH destination. Servers are asked in the order listed.
 
 ## Setting up a server

@@ -86,6 +86,7 @@ fn lease_test_config(root: &Path, views: bool) -> Config {
         share_out_dir: false,
         restore_hardlink: true,
         build_servers: Vec::new(),
+        elsewhere: Default::default(),
         store_hardlink: None,
         share_workspace_root: false,
         build_script_execution: false,

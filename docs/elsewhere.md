@@ -1,0 +1,137 @@
+---
+description: Run whole Cargo test, Clippy, and check commands on another machine while this one is busy.
+---
+# Running commands elsewhere
+
+When many agents or worktrees share one machine, their tests and lints compete
+for its cores. mbx can hand whole commands to a second machine while the first
+is busy. You keep typing `cargo test`; the output and the exit code come back as
+if it had run here.
+
+mbx does not reach the other machine itself. You name a **runner**: a program
+that runs the command it is given on another machine, in a copy of the current
+checkout. This is off until you configure it:
+
+```toml
+# ~/.config/mbx/config.toml
+[elsewhere]
+command = ["run-on-oak"]            # your runner, and its first arguments
+projects = ["github.com/acme/*"]    # whose commands may go
+```
+
+From then on, a busy machine says where a command went:
+
+```text
+$ cargo test --workspace
+mbx[elsewhere]: the load is 41 on 32 CPUs, so `run-on-oak` runs this cargo test (MBX_ELSEWHERE=0 keeps it here)
+```
+
+This differs from a [build server](/build-servers), which takes single
+compilations of a build that runs here. Tests, links, and Clippy always stay
+with that build. Both can be configured at the same time.
+
+## What goes, and when
+
+A command is handed over when all of this is true:
+
+- It is `cargo test`, `cargo nextest run`, `cargo clippy`, or `cargo check`.
+  Their result is their output and their exit code. Files that a command writes
+  there do not come back, so `build`, `run`, `install`, `doc`, and `bench` stay
+  here. So does a command with an option such as `--fix`, `--no-run`,
+  `--message-format`, or `--target-dir`, one with an absolute path in its
+  arguments, and one that is told to update snapshots (`INSTA_UPDATE`,
+  `UPDATE_EXPECT`, `TRYBUILD`, and similar variables).
+- The project's `origin` remote matches `elsewhere.projects`. The other machine
+  runs the project's build scripts and tests, so list only code you trust there.
+- The load average of the last minute is at least `elsewhere.min_load` for each
+  CPU. The default is 1.0, which is a load of 32 on a machine with 32 CPUs.
+- It is not known to be quick. mbx remembers how long each of the four kinds
+  last took here in each workspace, and keeps those under
+  `elsewhere.min_duration` (20 seconds).
+- Fewer than `elsewhere.max_jobs` commands (2) are away already. More of them
+  would only wait there.
+
+`MBX_ELSEWHERE=0` keeps one command here. A repository can opt out in its
+`.mbx.toml` with `enabled = false` under `[elsewhere]`; it cannot choose the
+runner. Commands inside a handed-over command, or inside one that stays here,
+are never handed over themselves.
+
+## When it does not work
+
+mbx runs a command here instead only if it certainly never started there. It
+says so, and gives the command `elsewhere.local_cpus` CPUs, a quarter of the
+machine's by default, since the machine is busy:
+
+```text
+mbx[elsewhere]: `run-on-oak` did not start it; running it here on 8 CPUs
+```
+
+On Linux the command and everything it starts are held to that many CPUs.
+Elsewhere mbx sets the job and test thread counts instead.
+
+If the runner fails later, for example because the connection breaks, the
+command may have run already. mbx does not run it a second time. It reports that
+there is no result, and ends with the runner's exit code.
+
+## What the other machine needs
+
+- **mbx on the runner's `PATH`,** in a version that has this feature. mbx puts
+  the runner in front of [`mbx run-received`](/cli/run-received).
+- **The same Rust compiler:** the same version, commit, and host. mbx compares
+  them before Cargo starts, and runs the command here if they differ.
+- **The system libraries and tools that the project needs.** mbx does not
+  compare these. If one is missing, the build fails there with its own message.
+
+Variables that are options of Cargo, rustc, or a test runner go along, such as
+`RUSTFLAGS`, `CARGO_PROFILE_*`, `RUST_BACKTRACE`, and `CI`. Others stay here,
+because they may be credentials. Name those that your tests need:
+
+```toml
+[elsewhere]
+env = ["DATABASE_URL"]
+```
+
+Their values are visible in the runner's command line on both machines. Cargo
+configuration outside the checkout, such as `~/.cargo/config.toml`, does not go
+along either.
+
+## Writing a runner
+
+mbx starts the runner in the current directory and adds the command to its
+arguments. A runner has to:
+
+1. copy the checkout as it is now, uncommitted changes included. A file that
+   changed must look newer to Cargo than anything built there before, or the
+   check passes without compiling it;
+2. run the command in the same directory of that copy;
+3. pass on its output and exit code;
+4. end with **exit code 75** if the command was not started, and only then. An
+   unreachable machine is one reason, and too long a queue can be another;
+5. stop the command when it gets `SIGINT`, `SIGTERM`, `SIGHUP`, or `SIGQUIT`.
+
+Any other failure of the runner should give 125, as `env` and `docker run` do. A
+handed-over command never ends with 75, 125, 126, or 127 itself: mbx reports 101
+in those cases, so a failing test cannot be mistaken for a failing runner.
+
+Limits belong in the runner as well. On a machine with systemd, it can start the
+command like this:
+
+```sh
+systemd-run --user --scope -q -p CPUQuota=1200% -p MemoryMax=40G nice -n 19 "$@"
+```
+
+To try a runner, hand over a command whatever the load:
+
+```sh
+MBX_ELSEWHERE_MIN_LOAD=0 MBX_ELSEWHERE_MIN_DURATION=0s mbx check
+```
+
+`MBX_LOG=debug` says why a command stayed here.
+
+## Limits
+
+- Linux and macOS only. On Windows nothing is handed over.
+- A command that would change `Cargo.lock` changes it only in the copy. Use
+  `--locked` where that matters.
+- Path dependencies outside the checkout are not there, unless the runner copies
+  them too.
