@@ -1431,7 +1431,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "mbx"
-version = "2.6.1"
+version = "2.7.0"
 dependencies = [
  "blake3",
  "bytesize",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-cargo"
-version = "0.3.33"
+version = "0.3.34"
 dependencies = [
  "dirs",
  "log",
@@ -1497,7 +1497,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-cc"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "blake3",
  "mbx-cache-core",
@@ -1512,7 +1512,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-core"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "async-compression",
  "base64",
@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-protocol"
-version = "0.5.25"
+version = "0.5.26"
 dependencies = [
  "blake3",
  "hex",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-rustc"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "mbx-cache-core",
  "serde",
@@ -1572,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "mbx-cache-store"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "filetime",
  "fslock",

@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.0](https://github.com/jdx/mr-boxington/compare/v2.6.1...v2.7.0) - 2026-12-29
+
+### Added
+
+- *(cargo)* hand tests and lints to another machine while this one is busy ([#1441](https://github.com/jdx/mr-boxington/pull/1441))
+- *(scheduler)* explain memory pressure in long wait warnings ([#1431](https://github.com/jdx/mr-boxington/pull/1431))
+
+### Fixed
+
+- *(cache)* rebuild crates in a new checkout when files their proc macros read differ ([#1443](https://github.com/jdx/mr-boxington/pull/1443))
+- *(gc)* evict incremental units from deleted checkouts first under size pressure ([#1436](https://github.com/jdx/mr-boxington/pull/1436))
+- *(config)* omit sensitive source lines from global TOML errors ([#1434](https://github.com/jdx/mr-boxington/pull/1434))
+- *(cc)* cache OpenH264 compilations with the dynamic lookup flag ([#1433](https://github.com/jdx/mr-boxington/pull/1433))
+- *(cache)* keep private build-script output private in the shared copy ([#1422](https://github.com/jdx/mr-boxington/pull/1422))
+- *(cache)* recompile C and C++ when a new header shadows one through a symlink or the sysroot ([#1426](https://github.com/jdx/mr-boxington/pull/1426))
+- *(doc)* render documentation again after a custom target or sysroot changes ([#1424](https://github.com/jdx/mr-boxington/pull/1424))
+- *(build-server)* keep a client's environment off the server's command lines ([#1421](https://github.com/jdx/mr-boxington/pull/1421))
+- *(cc)* notice a header added to a directory a Clang configuration file names ([#1423](https://github.com/jdx/mr-boxington/pull/1423))
+- *(cache)* rerun build scripts whose generated package files are missing ([#1419](https://github.com/jdx/mr-boxington/pull/1419))
+- *(scheduler)* stop small nextest runs from reserving most of the machine's memory ([#1417](https://github.com/jdx/mr-boxington/pull/1417))
+- *(cache)* cache a crate that has inline assembly and a field named include ([#1412](https://github.com/jdx/mr-boxington/pull/1412))
+
+### Other
+
+- migrate from eyre to jdx-err ([#1439](https://github.com/jdx/mr-boxington/pull/1439))
+- require Rust 1.95 to build from source ([#1418](https://github.com/jdx/mr-boxington/pull/1418))
+
 ## [2.6.1](https://github.com/jdx/mr-boxington/compare/v2.6.0...v2.6.1) - 2026-12-27
 
 ### Fixed

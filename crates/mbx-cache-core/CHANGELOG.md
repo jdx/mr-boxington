@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.27.0...mbx-cache-core-v0.27.1) - 2026-12-29
+
+### Fixed
+
+- *(cache)* look up crates on later runs when their results were already in the remote cache ([#1440](https://github.com/jdx/mr-boxington/pull/1440))
+
+### Other
+
+- migrate from eyre to jdx-err ([#1439](https://github.com/jdx/mr-boxington/pull/1439))
+- require Rust 1.95 to build from source ([#1418](https://github.com/jdx/mr-boxington/pull/1418))
+
 ## [0.27.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.26.1...mbx-cache-core-v0.27.0) - 2026-12-27
 
 ### Fixed

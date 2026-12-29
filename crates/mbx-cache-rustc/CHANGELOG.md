@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.27.0...mbx-cache-rustc-v0.27.1) - 2026-12-29
+
+### Fixed
+
+- *(cache)* rebuild crates in a new checkout when files their proc macros read differ ([#1443](https://github.com/jdx/mr-boxington/pull/1443))
+- *(cache)* skip CMake, Make, and Ninja metadata in native search directories ([#1429](https://github.com/jdx/mr-boxington/pull/1429))
+
 ## [0.27.0](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.26.1...mbx-cache-rustc-v0.27.0) - 2026-12-27
 
 ### Fixed
