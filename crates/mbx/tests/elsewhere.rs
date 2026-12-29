@@ -228,7 +228,7 @@ fn another_compiler_there_keeps_the_command_here() {
     );
     let (code, text) = run(&mut world.mbx(&TEST_COMMAND));
     assert_eq!(code, Some(0), "{text}");
-    assert!(text.contains("chooses its own compiler"), "{text}");
+    assert!(text.contains("own CARGO_BUILD_RUSTC may change"), "{text}");
     assert_eq!(world.runs(), ["app", "app"], "{text}");
 }
 
@@ -260,6 +260,33 @@ fn a_chosen_compiler_or_target_directory_keeps_the_command_here() {
     let (code, text) = run(world.mbx(&["check"]).env("OTHER", not_text));
     assert_eq!(code, Some(0), "{text}");
     assert!(world.runner_started(), "{text}");
+}
+
+#[test]
+fn personal_cargo_configuration_keeps_the_command_here() {
+    let world = World::new();
+    // Outside of the checkout, and of both copies of it.
+    for (config, goes) in [
+        ("[target.'cfg(all())']\nrunner = 'env'\n", false),
+        ("[build]\nrustflags = ['--cfg=mine']\n", false),
+        ("[build]\njobs = 2\n[term]\nquiet = false\n", true),
+    ] {
+        let _ = std::fs::remove_file(world.path("started"));
+        world.write(".cargo/config.toml", config);
+        let (code, text) = run(&mut world.mbx(&["check"]));
+        assert_eq!(code, Some(0), "{text}");
+        assert_eq!(world.runner_started(), goes, "{config}: {text}");
+    }
+    // Only the other machine has it.
+    std::fs::remove_file(world.path(".cargo/config.toml")).unwrap();
+    world.script(
+        "runner",
+        &RUNNER.replace("exec env", "mkdir -p \"@/home\"; echo '[env]' >\"@/home/config.toml\"\nCARGO_HOME=\"@/home\"\nexec env"),
+    );
+    let (code, text) = run(&mut world.mbx(&["check"]));
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("home/config.toml may change"), "{text}");
+    assert!(text.contains("running it here"), "{text}");
 }
 
 #[test]

@@ -102,6 +102,14 @@ pub(super) fn offer(
         );
         return Ok(Outcome::Here(None));
     }
+    let directory = super::cargo::invocation_dir(&working_dir, arguments);
+    if let Some(path) = personal_configuration(&directory) {
+        log::debug!(
+            "not handing over cargo {kind}: {} may change the build and does not go along",
+            path.display()
+        );
+        return Ok(Outcome::Here(None));
+    }
     if let Some(reason) =
         needs_this_machine(arguments, &environment, &working_dir, &roots.workspace_root)
     {
@@ -270,27 +278,65 @@ fn needs_this_machine(
         if UPDATES.contains(&name.as_str()) && !["", "0", "no"].contains(&value.as_str()) {
             return Some(format!("{name} makes tests write files"));
         }
-        // Cargo has two names for each.
-        let program = name.strip_prefix("CARGO_BUILD_").unwrap_or(name);
-        if [
-            "RUSTC",
-            "RUSTDOC",
-            "RUSTC_WRAPPER",
-            "RUSTC_WORKSPACE_WRAPPER",
-        ]
-        .contains(&program)
-            && !value.is_empty()
-        {
-            return Some(format!("{name} names a program of this machine"));
-        }
-        if name.starts_with("CARGO_TARGET_")
-            && (name.ends_with("_RUNNER") || name.ends_with("_LINKER"))
-        {
+        if names_program(name) && !value.is_empty() {
             return Some(format!("{name} names a program of this machine"));
         }
     }
     (!working_dir.starts_with(workspace_root))
         .then(|| "the current directory is outside the workspace".to_owned())
+}
+
+/// Whether a variable chooses a program that builds or runs the tests.
+fn names_program(name: &str) -> bool {
+    // Cargo has two names for each.
+    [
+        "RUSTC",
+        "RUSTDOC",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+    ]
+    .contains(&name.strip_prefix("CARGO_BUILD_").unwrap_or(name))
+        || (name.starts_with("CARGO_TARGET_")
+            && (name.ends_with("_RUNNER") || name.ends_with("_LINKER")))
+}
+
+/// A Cargo configuration file outside the checkout that can change a build:
+/// its flags, its compiler, or how tests run. It stays on its machine, while
+/// one in the checkout goes along with the project.
+fn personal_configuration(directory: &Path) -> Option<PathBuf> {
+    const HARMLESS: [&str; 13] = [
+        "alias",
+        "cache",
+        "cargo-new",
+        "credential-alias",
+        "doc",
+        "future-incompat-report",
+        "http",
+        "install",
+        "net",
+        "registries",
+        "registry",
+        "source",
+        "term",
+    ];
+    let harmless = |config: toml::Table| {
+        config.iter().all(|(name, value)| match value.as_table() {
+            Some(build) if name == "build" => build.keys().all(|key| key == "jobs"),
+            _ => HARMLESS.contains(&name.as_str()),
+        })
+    };
+    let checkout = directory
+        .ancestors()
+        .find(|parent| parent.join(".git").exists())
+        .unwrap_or(directory);
+    cargo_config2::Walk::new(directory)
+        .filter(|path| !path.starts_with(checkout))
+        .find(|path| {
+            let config = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.parse::<toml::Table>().ok());
+            !config.is_some_and(harmless)
+        })
 }
 
 /// Whether a variable changes what Cargo, the compiler or a test runner does.
@@ -686,13 +732,18 @@ pub(super) fn receive(args: &ReceivedArgs) -> Result<ExitCode> {
     }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     // The other machine only looked at its own settings, and would not know
-    // which compiler this is.
-    let chosen = ["RUSTC", "CARGO_BUILD_RUSTC"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-        || super::cargo::build_rustc_configured(&std::env::current_dir()?, &args.arguments);
-    if chosen {
-        say("this machine's environment or Cargo configuration chooses its own compiler");
+    // what these do to the command.
+    let chosen = std::env::vars_os()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .find(|name| names_program(name))
+        .or_else(|| {
+            let directory = std::env::current_dir().ok()?;
+            let directory = super::cargo::invocation_dir(&directory, &args.arguments);
+            personal_configuration(&directory).map(|path| path.display().to_string())
+        });
+    if let Some(chosen) = chosen {
+        say(&format!("this machine's own {chosen} may change the build"));
         return Ok(ExitCode::from(NOT_STARTED as u8));
     }
     let ours = compiler(&cargo, &args.arguments);

@@ -44,6 +44,8 @@ A command is handed over when all of this is true:
   - a target directory, a compiler, or a compiler wrapper chosen in the
     environment or in Cargo's configuration;
   - a linker or a test runner chosen in the environment;
+  - Cargo configuration outside the checkout, such as `~/.cargo/config.toml`,
+    with settings that can change a build;
   - a file for mbx's own report, such as `MBX_BYPASS_LOG` or `stats_report`;
   - a variable that makes tests update snapshots, such as `INSTA_UPDATE`,
     `UPDATE_EXPECT`, or `TRYBUILD`.
@@ -86,8 +88,9 @@ there is no result, and ends with the runner's exit code.
 - **mbx on the runner's `PATH`,** in a version that has this feature. mbx puts
   the runner in front of [`mbx run-received`](/cli/run-received).
 - **The same Rust compiler:** the same version, commit, and host. mbx compares
-  them before Cargo starts, and runs the command here if they differ or if the
-  other machine's Cargo configuration names a compiler of its own.
+  them before Cargo starts, and runs the command here if they differ. It
+  does the same if the other machine's environment names a compiler, wrapper,
+  linker or test runner, or if its own Cargo configuration can change a build.
 - **The system libraries and tools that the project needs.** mbx does not
   compare these. If one is missing, the build fails there with its own message.
 
@@ -101,9 +104,7 @@ because it may be a credential. Name those that your commands need:
 env = ["DATABASE_URL"]
 ```
 
-Their values are visible in the runner's command line on both machines. Cargo
-configuration outside the checkout, such as `~/.cargo/config.toml`, does not go
-along either.
+Their values are visible in the runner's command line on both machines.
 
 ## Writing a runner
 
