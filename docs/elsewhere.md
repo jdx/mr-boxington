@@ -37,12 +37,15 @@ A command is handed over when all of this is true:
 - It is `cargo test`, `cargo nextest run`, `cargo clippy`, or `cargo check`.
   Their result is their output and their exit code. Files that a command writes
   there do not come back, so `build`, `run`, `install`, `doc`, and `bench` stay
-  here. So does a command with an option such as `--fix`, `--no-run`,
-  `--message-format`, or `--target-dir`, one with a target directory or a
-  compiler chosen in the environment or in Cargo's configuration, one with a
-  linker, a compiler wrapper, or a test runner chosen in the environment, one with an
-  absolute path in its arguments, and one that is told to update snapshots (`INSTA_UPDATE`,
-  `UPDATE_EXPECT`, `TRYBUILD`, and similar variables).
+  here.
+- Nothing about it needs this machine. A command stays here if it has:
+  - an option such as `--fix`, `--no-run`, `--message-format`, or
+    `--target-dir`, or an absolute path in its arguments;
+  - a target directory or a compiler chosen in the environment or in Cargo's
+    configuration;
+  - a linker, a compiler wrapper, or a test runner chosen in the environment;
+  - a variable that makes tests update snapshots, such as `INSTA_UPDATE`,
+    `UPDATE_EXPECT`, or `TRYBUILD`.
 - The project's `origin` remote matches `elsewhere.projects`. The other machine
   runs the project's build scripts and tests, so list only code you trust there.
 - The load average of the last minute is at least `elsewhere.min_load` for each
