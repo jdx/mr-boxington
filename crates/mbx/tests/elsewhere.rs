@@ -234,10 +234,24 @@ fn a_chosen_compiler_or_target_directory_keeps_the_command_here() {
     assert_eq!(code, Some(0), "{text}");
     assert!(!world.runner_started(), "{text}");
     std::fs::remove_file(world.path("app/.cargo/config.toml")).unwrap();
+    let (_, text) = run(world.mbx(&["check"]).env("CARGO_BUILD_RUSTC", not_text));
+    assert!(!world.runner_started(), "{text}");
     // One that nobody asked for makes no difference.
     let (code, text) = run(world.mbx(&["check"]).env("OTHER", not_text));
     assert_eq!(code, Some(0), "{text}");
     assert!(world.runner_started(), "{text}");
+}
+
+#[test]
+fn a_program_that_cargo_launches_plainly_keeps_the_switch() {
+    let world = World::new();
+    world.write(
+        "app/src/main.rs",
+        "fn main() { println!(\"switch={:?}\", std::env::var(\"MBX_ELSEWHERE\")); }",
+    );
+    let (code, text) = run(&mut world.mbx(&["run", "--config", "build.jobs=1"]));
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains(r#"switch=Ok("0")"#), "{text}");
 }
 
 #[test]

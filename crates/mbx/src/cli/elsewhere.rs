@@ -73,15 +73,13 @@ pub(super) fn offer(
     };
     let mut environment = Vec::new();
     for (name, value) in std::env::vars_os() {
-        match (name.into_string(), value.into_string()) {
-            (Ok(name), Ok(value)) => environment.push((name, value)),
-            (Ok(name), Err(_)) if is_build_option(&name) || settings.env.contains(&name) => {
-                log::debug!("not handing over cargo {kind}: {name} is not text");
-                return Ok(Outcome::Here(None));
-            }
-            // It would not go along anyway.
-            _ => {}
+        let name = name.to_string_lossy().into_owned();
+        if value.to_str().is_none() && (is_build_option(&name) || settings.env.contains(&name)) {
+            log::debug!("not handing over cargo {kind}: {name} is not text");
+            return Ok(Outcome::Here(None));
         }
+        // What is left of other values is enough to decide, and is not sent.
+        environment.push((name, value.to_string_lossy().into_owned()));
     }
     // What is named on purpose is often read by something else afterwards.
     if roots.target_dir_requested {
@@ -660,8 +658,15 @@ pub(super) fn receive(args: &ReceivedArgs) -> Result<ExitCode> {
         .args(&args.arguments)
         // It arrived here, so it stays here.
         .env(SWITCH_ENV, "0");
-    // A runner may stop only this process, and Cargo has to stop with it.
-    let status = match wait_for(command, Whom::Tree).wrap_err("failed to run mbx")? {
+    // A runner may stop only this process, and Cargo has to stop with it. With
+    // a terminal, only its foreground group may read, and that group gets the
+    // terminal's signals.
+    let whom = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        Whom::Program
+    } else {
+        Whom::Tree
+    };
+    let status = match wait_for(command, whom).wrap_err("failed to run mbx")? {
         Ended::By(status) => status,
         Ended::Interrupted(code) => return Ok(code),
     };
