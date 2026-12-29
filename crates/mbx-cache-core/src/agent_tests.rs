@@ -3113,7 +3113,8 @@ async fn a_store_without_conditional_writes_keeps_a_concurrent_writers_predictio
         .persist_task_manifest(&TaskActionManifest {
             version: TASK_ACTION_MANIFEST_VERSION,
             task: task.clone(),
-            predictions: predictions[..2].to_vec(),
+            // The manifest lists the larger entry first.
+            predictions: vec![predictions[1].clone(), predictions[0].clone()],
         })
         .unwrap();
     let (_, selector) = CacheAgent::task_manifest_selector(&task).unwrap();
@@ -5825,6 +5826,11 @@ async fn a_task_manifest_names_actions_the_remote_served_intact() {
         output_root: None,
         version: 1,
     };
+    // Restored before the commit, which takes it out of the pending results.
+    let restored = RemoteActionResult {
+        action: CacheDigest::blake3(b"restored action"),
+        ..served.clone()
+    };
     let broken = RemoteActionResult {
         action: CacheDigest::blake3(b"broken action"),
         metadata: Some(lost_blob.clone()),
@@ -5832,7 +5838,7 @@ async fn a_task_manifest_names_actions_the_remote_served_intact() {
         version: 1,
     };
     let unknown = CacheDigest::blake3(b"action the remote never had");
-    for result in [&served, &broken] {
+    for result in [&served, &restored, &broken] {
         server
             .mock("GET", action_path(&result.action).as_str())
             .with_status(200)
@@ -5847,16 +5853,17 @@ async fn a_task_manifest_names_actions_the_remote_served_intact() {
             .create_async()
             .await;
     }
-    let predictions: Vec<ActionPrediction> = [&served.action, &broken.action, &unknown]
-        .into_iter()
-        .enumerate()
-        .map(|(index, action)| ActionPrediction {
-            invocation: CacheDigest::blake3(format!("invocation {index}").as_bytes()),
-            action: action.clone(),
-            adapter: "rustc".into(),
-            payload: "{}".into(),
-        })
-        .collect();
+    let predictions: Vec<ActionPrediction> =
+        [&served.action, &restored.action, &broken.action, &unknown]
+            .into_iter()
+            .enumerate()
+            .map(|(index, action)| ActionPrediction {
+                invocation: CacheDigest::blake3(format!("invocation {index}").as_bytes()),
+                action: action.clone(),
+                adapter: "rustc".into(),
+                payload: "{}".into(),
+            })
+            .collect();
     let (_, selector) = CacheAgent::task_manifest_selector(&task).unwrap();
     server
         .mock("GET", action_manifest_path(&selector).as_str())
@@ -5869,7 +5876,8 @@ async fn a_task_manifest_names_actions_the_remote_served_intact() {
             canonical_json(&TaskActionManifest {
                 version: TASK_ACTION_MANIFEST_VERSION,
                 task: task.clone(),
-                predictions: vec![predictions[0].clone()],
+                // The manifest lists the larger entry first.
+                predictions: vec![predictions[1].clone(), predictions[0].clone()],
             })
             .unwrap(),
         )
@@ -5891,6 +5899,28 @@ async fn a_task_manifest_names_actions_the_remote_served_intact() {
             })
             .await;
     }
+    agent
+        .cas
+        .store_bytes(&restored.action, b"restored action")
+        .unwrap();
+    assert!(matches!(
+        agent
+            .respond(AgentRequest::RecordActionHit {
+                action: restored.action.clone(),
+                restore: RestoreStats::default(),
+                crate_name: None,
+                metadata: None,
+            })
+            .await,
+        AgentResponse::ActionHitRecorded
+    ));
+    assert!(
+        !agent
+            .pending_remote_actions
+            .lock()
+            .unwrap()
+            .contains_key(&restored.action)
+    );
     agent
         .respond(AgentRequest::FindBlobs {
             digests: vec![lost_blob],
