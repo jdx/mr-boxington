@@ -38,8 +38,10 @@ A command is handed over when all of this is true:
   Their result is their output and their exit code. Files that a command writes
   there do not come back, so `build`, `run`, `install`, `doc`, and `bench` stay
   here. So does a command with an option such as `--fix`, `--no-run`,
-  `--message-format`, or `--target-dir`, one with an absolute path in its
-  arguments, and one that is told to update snapshots (`INSTA_UPDATE`,
+  `--message-format`, or `--target-dir`, one with a target directory or a
+  compiler chosen in the environment or in Cargo's configuration, one with a
+  linker or a test runner chosen in the environment, one with an
+  absolute path in its arguments, and one that is told to update snapshots (`INSTA_UPDATE`,
   `UPDATE_EXPECT`, `TRYBUILD`, and similar variables).
 - The project's `origin` remote matches `elsewhere.projects`. The other machine
   runs the project's build scripts and tests, so list only code you trust there.
@@ -82,9 +84,10 @@ there is no result, and ends with the runner's exit code.
 - **The system libraries and tools that the project needs.** mbx does not
   compare these. If one is missing, the build fails there with its own message.
 
-Variables that are options of Cargo, rustc, or a test runner go along, such as
-`RUSTFLAGS`, `CARGO_PROFILE_*`, `RUST_BACKTRACE`, and `CI`. Others stay here,
-because they may be credentials. Name those that your tests need:
+Common options of Cargo, rustc, and test runners go along: `RUSTFLAGS`,
+`CARGO_PROFILE_*`, `CARGO_BUILD_TARGET`, `RUST_TEST_THREADS`, `RUST_BACKTRACE`,
+`RUST_LOG`, `CI`, and others like them. Every other variable is left out,
+because it may be a credential. Name those that your commands need:
 
 ```toml
 [elsewhere]
@@ -107,7 +110,9 @@ arguments. A runner has to:
 3. pass on its output and exit code;
 4. end with **exit code 75** if the command was not started, and only then. An
    unreachable machine is one reason, and too long a queue can be another;
-5. stop the command when it gets `SIGINT`, `SIGTERM`, `SIGHUP`, or `SIGQUIT`.
+5. stop the command when it gets `SIGINT`, `SIGTERM`, `SIGHUP`, or `SIGQUIT`,
+   also when it gets the signal twice. mbx passes on signals that the runner may
+   have received already.
 
 Any other failure of the runner should give 125, as `env` and `docker run` do. A
 handed-over command never ends with 75, 125, 126, or 127 itself: mbx reports 101

@@ -109,20 +109,25 @@ fn cargo_with_settings_bypass_log_and_roots(
     bypass_log: Option<&Path>,
     roots: Option<Roots>,
 ) -> Result<ExitCode> {
-    // A caller with a log wants to know what happened to each compilation,
-    // which only a build on this machine can say.
-    if !config.elsewhere.configured() || bypass_log.is_some() {
+    if !config.elsewhere.configured() {
         return cargo_on_this_machine(config, settings, arguments, bypass_log, roots);
     }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let expanded = super::cargo_invocation::expanded_arguments(&cargo, arguments);
-    let roots = match (&expanded, roots) {
-        (Some(expanded), None) if super::elsewhere::kind(expanded).is_some() => cargo_roots(
+    // A caller with a log wants to know what happened to each compilation,
+    // which only a build on this machine can say.
+    let expanded = bypass_log
+        .is_none()
+        .then(|| super::cargo_invocation::expanded_arguments(&cargo, arguments))
+        .flatten()
+        .filter(|expanded| super::elsewhere::kind(expanded).is_some());
+    let roots = match &expanded {
+        // An alias can name another manifest, and with it another project.
+        Some(expanded) if roots.is_none() || expanded != arguments => cargo_roots(
             &cargo,
-            arguments,
+            expanded,
             std::env::var_os(CARGO_TARGET_DIR_ENV).as_deref(),
         ),
-        (_, roots) => roots,
+        _ => roots,
     };
     let mut history = None;
     if let (Some(expanded), Some(roots)) = (&expanded, &roots) {

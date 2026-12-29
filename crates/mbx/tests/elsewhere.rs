@@ -217,6 +217,51 @@ fn another_compiler_there_keeps_the_command_here() {
 }
 
 #[test]
+fn a_chosen_compiler_or_target_directory_keeps_the_command_here() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let world = World::new();
+    let not_text = std::ffi::OsStr::from_bytes(b"\xff");
+    let (code, text) = run(world
+        .mbx(&["check"])
+        .env("CARGO_TARGET_DIR", world.path("wanted")));
+    assert_eq!(code, Some(0), "{text}");
+    assert!(world.path("wanted").exists(), "{text}");
+    // It cannot be sent, and the command must not go without it.
+    let (_, text) = run(world.mbx(&["check"]).env("RUST_LOG", not_text));
+    assert!(!world.runner_started(), "{text}");
+    world.write("app/.cargo/config.toml", "build.rustc = 'rustc'\n");
+    let (code, text) = run(&mut world.mbx(&["check"]));
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!world.runner_started(), "{text}");
+    std::fs::remove_file(world.path("app/.cargo/config.toml")).unwrap();
+    // One that nobody asked for makes no difference.
+    let (code, text) = run(world.mbx(&["check"]).env("OTHER", not_text));
+    assert_eq!(code, Some(0), "{text}");
+    assert!(world.runner_started(), "{text}");
+}
+
+#[test]
+fn an_alias_for_another_project_is_judged_by_that_project() {
+    let world = World::new();
+    world.write(
+        "app/other/Cargo.toml",
+        "[package]\nname='other'\nversion='0.0.0'\nedition='2021'\n[workspace]\n",
+    );
+    world.write("app/other/src/lib.rs", "");
+    world.write("app/other/.mbx.toml", "[elsewhere]\nenabled = false\n");
+    world.write(
+        "app/.cargo/config.toml",
+        "[alias]\nother = 'check --manifest-path other/Cargo.toml'\nmine = 'check'\n",
+    );
+    let (code, text) = run(&mut world.mbx(&["other"]));
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!world.runner_started(), "{text}");
+    let (code, text) = run(&mut world.mbx(&["mine"]));
+    assert_eq!(code, Some(0), "{text}");
+    assert!(world.runner_started(), "{text}");
+}
+
+#[test]
 fn nothing_leaves_without_a_reason() {
     let world = World::new();
     for (name, value) in [
@@ -274,4 +319,41 @@ fn stopping_mbx_stops_the_runner_and_starts_nothing_here() {
     assert_eq!(status.code(), Some(128 + libc::SIGTERM));
     assert!(world.path("told").exists());
     assert!(world.runs().is_empty());
+}
+
+#[test]
+fn stopping_a_received_command_stops_cargo_too() {
+    let world = World::new();
+    world.write(
+        "app/tests/it.rs",
+        "#[test] fn it() { std::fs::write(std::env::var(\"RUNS\").unwrap(), std::process::id().to_string()).unwrap(); std::thread::sleep(std::time::Duration::from_secs(120)); }",
+    );
+    let rustc = Command::new("rustc").arg("-vV").output().unwrap();
+    let text = String::from_utf8(rustc.stdout).unwrap();
+    let host = text.lines().find_map(|line| line.strip_prefix("host: "));
+    let rustc = format!("{} {}", text.lines().next().unwrap(), host.unwrap());
+    let mut child = world
+        .mbx(&["run-received", "--rustc", &rustc, "--", "test"])
+        .spawn()
+        .unwrap();
+    let begin = Instant::now();
+    let test = loop {
+        let text = std::fs::read_to_string(world.path("runs")).unwrap_or_default();
+        if let Ok(id) = text.parse::<i32>() {
+            break id;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // SAFETY: the child has not been waited for, and signal 0 only asks.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    assert!(!child.wait().unwrap().success());
+    let begin = Instant::now();
+    while unsafe { libc::kill(test, 0) } == 0 {
+        assert!(
+            begin.elapsed() < Duration::from_secs(20),
+            "the test goes on"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

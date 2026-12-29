@@ -2145,7 +2145,12 @@ impl Config {
         };
         let elsewhere = ElsewhereSettings {
             enabled: raw.elsewhere.enabled,
-            command: list(raw.elsewhere.command),
+            // An empty argument can have a meaning, but a program needs a name.
+            command: raw
+                .elsewhere
+                .command
+                .filter(|command| command.first().is_some_and(|name| !name.trim().is_empty()))
+                .unwrap_or_default(),
             projects: list(raw.elsewhere.projects),
             min_load: Some(raw.elsewhere.min_load)
                 .filter(|load| *load >= 0.0)

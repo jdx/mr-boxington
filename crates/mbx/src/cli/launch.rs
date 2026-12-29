@@ -34,7 +34,8 @@ pub fn remember_caller() {
         // Guard state belongs to Cargo execution, not applications launched
         // after building. Plain launches and live CLI recovery explicitly
         // preserve the active guard independently of this caller snapshot.
-        for name in super::shim::CARGO_GUARD_ENV {
+        let guards = super::shim::CARGO_GUARD_ENV.into_iter();
+        for name in guards.chain([super::elsewhere::SWITCH_ENV]) {
             environment.remove(OsStr::new(name));
         }
         environment.remove(OsStr::new("MBX_CARGO_SHIM_MODE"));

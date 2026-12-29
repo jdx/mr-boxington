@@ -68,10 +68,30 @@ pub(super) fn offer(
         return Ok(Outcome::Here(None));
     }
     let working_dir = std::env::current_dir()?;
-    let environment = std::env::vars().collect::<Vec<_>>();
     let Some(kind) = kind(arguments) else {
         return Ok(Outcome::Here(None));
     };
+    let mut environment = Vec::new();
+    for (name, value) in std::env::vars_os() {
+        match (name.into_string(), value.into_string()) {
+            (Ok(name), Ok(value)) => environment.push((name, value)),
+            (Ok(name), Err(_)) if is_build_option(&name) || settings.env.contains(&name) => {
+                log::debug!("not handing over cargo {kind}: {name} is not text");
+                return Ok(Outcome::Here(None));
+            }
+            // It would not go along anyway.
+            _ => {}
+        }
+    }
+    // What is named on purpose is often read by something else afterwards.
+    if roots.target_dir_requested {
+        log::debug!("not handing over cargo {kind}: a target directory is chosen for it");
+        return Ok(Outcome::Here(None));
+    }
+    if super::cargo::build_rustc_configured(&working_dir, arguments) {
+        log::debug!("not handing over cargo {kind}: Cargo's configuration names a compiler");
+        return Ok(Outcome::Here(None));
+    }
     if let Some(reason) =
         needs_this_machine(arguments, &environment, &working_dir, &roots.workspace_root)
     {
@@ -126,7 +146,7 @@ pub(super) fn offer(
         "the load is {load:.0} on {cpus} CPUs, so `{runner}` runs this cargo {kind} \
          ({SWITCH_ENV}=0 keeps it here)"
     ));
-    let why = match wait_for(command) {
+    let why = match wait_for(command, Whom::Program) {
         Err(error) => format!("`{runner}` could not be started: {error}"),
         Ok(Ended::Interrupted(code)) => return Ok(Outcome::Ran(code)),
         Ok(Ended::By(status)) if status.code() == Some(NOT_STARTED) => {
@@ -224,8 +244,13 @@ fn needs_this_machine(
         if UPDATES.contains(&name.as_str()) && !["", "0", "no"].contains(&value.as_str()) {
             return Some(format!("{name} makes tests write files"));
         }
-        if ["RUSTC", "RUSTDOC", "RUSTC_WORKSPACE_WRAPPER"].contains(&name.as_str())
-            && !value.is_empty()
+        // Cargo has two names for each.
+        let program = name.strip_prefix("CARGO_BUILD_").unwrap_or(name);
+        if ["RUSTC", "RUSTDOC", "RUSTC_WORKSPACE_WRAPPER"].contains(&program) && !value.is_empty() {
+            return Some(format!("{name} names a program of this machine"));
+        }
+        if name.starts_with("CARGO_TARGET_")
+            && (name.ends_with("_RUNNER") || name.ends_with("_LINKER"))
         {
             return Some(format!("{name} names a program of this machine"));
         }
@@ -483,17 +508,28 @@ enum Ended {
 }
 
 #[cfg(not(unix))]
-fn wait_for(mut command: Command) -> std::io::Result<Ended> {
+fn wait_for(mut command: Command, _whom: Whom) -> std::io::Result<Ended> {
     command.status().map(Ended::By)
 }
 
-/// Run the runner to its end, and pass on signals that only reached this
-/// process. The runner needs them to stop the command on the other machine.
+/// Who gets the signals that [`wait_for`] passes on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Whom {
+    /// The runner, which knows what to do with them.
+    Program,
+    /// Everything the command started. Cargo does not stop the tests that it
+    /// runs when it is stopped itself.
+    Tree,
+}
+
+/// Run a command to its end, and pass on signals that only reached this
+/// process. A runner needs them to stop the command on the other machine.
 #[cfg(unix)]
-fn wait_for(mut command: Command) -> std::io::Result<Ended> {
+fn wait_for(mut command: Command, whom: Whom) -> std::io::Result<Ended> {
     use std::sync::atomic::{AtomicI32, Ordering};
     static RECEIVED: AtomicI32 = AtomicI32::new(0);
-    static RUNNER: AtomicI32 = AtomicI32::new(0);
+    /// A process, or a group of them if negative, as `kill` takes it.
+    static TARGET: AtomicI32 = AtomicI32::new(0);
 
     extern "C" fn pass_on(
         signal: libc::c_int,
@@ -501,22 +537,17 @@ fn wait_for(mut command: Command) -> std::io::Result<Ended> {
         _context: *mut libc::c_void,
     ) {
         RECEIVED.store(signal, Ordering::SeqCst);
-        let runner = RUNNER.load(Ordering::SeqCst);
+        let target = TARGET.load(Ordering::SeqCst);
         // SAFETY: the kernel passes a valid `info`, and `kill` is
         // async-signal-safe.
         unsafe {
-            // A terminal signals the whole group, the runner included, and the
-            // kernel is the sender then. A second signal could make the runner
-            // give up at once instead of stopping the command.
-            #[cfg(target_os = "linux")]
-            let from_terminal = (*info).si_code > 0;
-            #[cfg(not(target_os = "linux"))]
-            let from_terminal = {
-                let _ = info;
-                libc::isatty(0) == 1 && signal != libc::SIGTERM
-            };
-            if runner > 0 && !from_terminal {
-                libc::kill(runner, signal);
+            // A terminal signals the whole group, the runner included, and Linux
+            // says that the kernel is the sender then. Nothing tells whether
+            // the runner got any other signal too. One that it gets twice still
+            // stops the command, and one that it never gets does not.
+            let from_terminal = cfg!(target_os = "linux") && (*info).si_code > 0;
+            if target < 0 || (target > 0 && !from_terminal) {
+                libc::kill(target, signal);
             }
         }
     }
@@ -557,16 +588,22 @@ fn wait_for(mut command: Command) -> std::io::Result<Ended> {
             });
         }
     }
+    if whom == Whom::Tree {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
     let status = command.spawn().and_then(|mut child| {
-        RUNNER.store(child.id() as i32, Ordering::SeqCst);
+        let id = child.id() as i32;
+        let target = if whom == Whom::Tree { -id } else { id };
+        TARGET.store(target, Ordering::SeqCst);
         let early = RECEIVED.load(Ordering::SeqCst);
         if early != 0 {
             // It came before the handler knew whom to tell.
             // SAFETY: the child has not been waited for, so the number is its.
-            unsafe { libc::kill(child.id() as i32, early) };
+            unsafe { libc::kill(target, early) };
         }
         let status = child.wait();
-        RUNNER.store(0, Ordering::SeqCst);
+        TARGET.store(0, Ordering::SeqCst);
         status
     });
     for (signal, old) in previous {
@@ -593,7 +630,7 @@ pub(super) struct ReceivedArgs {
     #[usage(long, value_name = "NAME=VALUE")]
     env: Vec<String>,
     /// The Cargo command's arguments.
-    #[usage(value_name = "ARGUMENT", required = true, double_dash = "automatic")]
+    #[usage(value_name = "ARGUMENT", required = true, double_dash = "required")]
     pub(super) arguments: Vec<String>,
 }
 
@@ -618,12 +655,16 @@ pub(super) fn receive(args: &ReceivedArgs) -> Result<ExitCode> {
         return Ok(ExitCode::from(NOT_STARTED as u8));
     }
     let mbx = std::env::current_exe().wrap_err("failed to find the mbx executable")?;
-    let status = Command::new(mbx)
+    let mut command = Command::new(mbx);
+    command
         .args(&args.arguments)
         // It arrived here, so it stays here.
-        .env(SWITCH_ENV, "0")
-        .status()
-        .wrap_err("failed to run mbx")?;
+        .env(SWITCH_ENV, "0");
+    // A runner may stop only this process, and Cargo has to stop with it.
+    let status = match wait_for(command, Whom::Tree).wrap_err("failed to run mbx")? {
+        Ended::By(status) => status,
+        Ended::Interrupted(code) => return Ok(code),
+    };
     if let Some(code) = status.code()
         && RUNNER_CODES.contains(&code)
     {
