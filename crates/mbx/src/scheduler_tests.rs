@@ -1119,6 +1119,49 @@ fn pressure_blocks_unknown_demands_but_keeps_idle_progress() {
     // Even a demand with no history, or an expired prediction gate, waits.
     CLOCK.store(2_000, Ordering::SeqCst);
     assert!(pool.try_admit(1, None).unwrap().is_none());
+    let mut state = AdmissionState::new(0);
+    state.feedback_due = true;
+    let request = Resources {
+        cpu: 1,
+        memory_bytes: 100,
+    };
+    let mut wait_message = |pool: &Pool| {
+        assert!(
+            pool.try_admit_state(request, 1, None, &mut state, None)
+                .unwrap()
+                .is_none()
+        );
+        state
+            .feedback
+            .as_ref()
+            .unwrap()
+            .message("normal", state.last_gate)
+    };
+    let message = wait_message(&pool);
+    assert!(
+        message.contains("waiting for memory pressure to ease"),
+        "{message}"
+    );
+    assert!(
+        message.contains("100 B of 400 B pool memory; 0 B available at last sample"),
+        "{message}"
+    );
+    // The first healthy sample starts recovery but does not admit work yet.
+    pool.pressure_probe = || crate::pressure::Reading {
+        total: Some(100),
+        available: Some(50),
+        ..Default::default()
+    };
+    CLOCK.store(2_500, Ordering::SeqCst);
+    let message = wait_message(&pool);
+    assert!(
+        message.contains("waiting for memory pressure recovery"),
+        "{message}"
+    );
+    assert!(
+        message.contains("50 B available at last sample"),
+        "{message}"
+    );
     drop(first);
     let first = pool.try_admit(1, None).unwrap().unwrap();
     pool.pressure = false;
@@ -6037,6 +6080,7 @@ fn admission_feedback_tracks_live_peers_without_decision_logging() {
             .message("normal", second.last_gate)
             .contains("not queued; waiting for available-memory")
     );
+    assert_eq!(snapshot.available, Some(0));
     drop((held, low));
 }
 

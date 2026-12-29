@@ -231,6 +231,14 @@ fn full_total(text: &str) -> Option<u64> {
 }
 
 impl State {
+    pub(crate) fn available_bytes(&self) -> Option<u64> {
+        self.reading.available
+    }
+
+    pub(crate) fn recovering(&self) -> bool {
+        self.healthy_since.is_some() || self.recovered_ms.is_some()
+    }
+
     /// Where memory is short, as `util::short_scopes` reports it.
     ///
     /// Pressure can come from any figure: a cgroup's headroom, the host's, or
