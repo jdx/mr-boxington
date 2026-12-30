@@ -18,7 +18,7 @@ use mbx_cache_core::{
 };
 use mbx_cache_rustc::PathMapping;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
@@ -75,6 +75,10 @@ struct Action<'a> {
     binary_action: &'a CacheDigest,
     /// Digests from [`environment_digest`], like `environment`.
     cargo_environment: &'a BTreeMap<String, Option<String>>,
+    /// What the paths in `DEP_*` variables hold, from [`dependency_paths`].
+    /// Absent from the key of a script given none, which stays as it was.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    dependency_paths: &'a BTreeMap<String, InputState>,
     /// The package directory of a result kept per checkout. Checkouts that
     /// share one target directory share `OUT_DIR` too, so that alone does not
     /// tell them apart. Absent from every other key, which stays as it was.
@@ -1483,6 +1487,9 @@ fn build_action(
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     let cargo_environment = cargo_environment(&mappings);
+    let Some(dependency_paths) = dependency_path_states(&mappings) else {
+        return Ok(None);
+    };
     let link_dirs = prediction
         .link_dirs
         .iter()
@@ -1564,6 +1571,7 @@ fn build_action(
         archive_timestamps: archive_timestamps.as_deref(),
         binary_action,
         cargo_environment: &cargo_environment,
+        dependency_paths: &dependency_paths,
         checkout: checkout.as_deref(),
         embedded_roots: &embedded_roots,
         environment: &environment,
@@ -2347,6 +2355,11 @@ fn declared_inputs_changed_since(prediction: &Prediction, started: SystemTime) -
             Vec::new()
         };
         if modified_since(&path, &excluded, since, 0)? {
+            return Ok(true);
+        }
+    }
+    for path in dependency_paths(|name| std::env::var_os(name), std::env::vars_os()) {
+        if modified_since(&path, &default_package_exclusions(&path)?, since, 0)? {
             return Ok(true);
         }
     }
@@ -3451,6 +3464,106 @@ fn cargo_environment(mappings: &[PathMapping]) -> BTreeMap<String, Option<String
         .collect()
 }
 
+/// The paths a script's dependencies hand it in `DEP_*` variables, of those a
+/// build can change.
+///
+/// Cargo runs a script again whenever the script of a dependency with `links`
+/// ran, so a script need not declare what it reads through these variables,
+/// and the variables hold the same text after the files behind them change.
+///
+/// Files outside every package, checkout and build directory, such as
+/// `/usr/include`, are left out, as are the sources in Cargo's home, which do
+/// not change under one path. Those paths still count by name.
+fn dependency_paths(
+    environment: impl Fn(&str) -> Option<OsString>,
+    variables: impl Iterator<Item = (OsString, OsString)>,
+) -> BTreeSet<PathBuf> {
+    let cargo_home = cargo_home(|name| environment(name).map(PathBuf::from));
+    let cargo_homes = cargo_home
+        .iter()
+        .cloned()
+        .chain(cargo_home.as_ref().and_then(|home| plain_canonical(home)))
+        .collect::<Vec<_>>();
+    // A target directory, even one inside Cargo's home, is written by builds.
+    let target = environment(session::TARGET_DIR_ENV).map(PathBuf::from);
+    variables
+        .filter(|(name, _)| name.to_str().is_some_and(|name| name.starts_with("DEP_")))
+        .flat_map(|(_, value)| {
+            // One path may itself hold the separator of a list.
+            if Path::new(&value).is_absolute() && Path::new(&value).exists() {
+                vec![PathBuf::from(value)]
+            } else {
+                std::env::split_paths(&value).collect()
+            }
+        })
+        .filter(|path| path.is_absolute())
+        .filter(|path| {
+            if target
+                .as_ref()
+                .is_some_and(|target| path.starts_with(target))
+            {
+                return true;
+            }
+            !cargo_homes.iter().any(|home| path.starts_with(home))
+                && path.ancestors().any(|directory| {
+                    // Cargo marks its target and build directories with the tag.
+                    ["Cargo.toml", ".git", "CACHEDIR.TAG"]
+                        .iter()
+                        .any(|marker| directory.join(marker).exists())
+                })
+        })
+        .collect()
+}
+
+/// What [`dependency_paths`] hold, by their portable names. `None` when that
+/// cannot be keyed: a path cannot be read, or it is a directory around this
+/// package or its `OUT_DIR`, which changes with the build itself.
+fn dependency_path_states(mappings: &[PathMapping]) -> Option<BTreeMap<String, InputState>> {
+    let own = ["CARGO_MANIFEST_DIR", "OUT_DIR"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .flat_map(|path| [plain_canonical(&path), Some(path)])
+        .flatten()
+        .collect::<Vec<_>>();
+    // One dependency often names both a directory and one inside it.
+    let mut digests = HashMap::<PathBuf, CacheDigest>::new();
+    let mut states = BTreeMap::new();
+    for path in dependency_paths(|name| std::env::var_os(name), std::env::vars_os()) {
+        let excluded = default_package_exclusions(&path).ok()?;
+        let real = plain_canonical(&path);
+        if own.iter().any(|own| {
+            (own.starts_with(&path) || real.as_ref().is_some_and(|real| own.starts_with(real)))
+                && !excluded.iter().any(|excluded| own.starts_with(excluded))
+        }) {
+            return None;
+        }
+        let state = InputTree::read(&path, mappings, &excluded, &[], 0)
+            .and_then(|tree| {
+                tree.state(&mut |file| {
+                    if let Some(digest) = digests.get(file) {
+                        return Ok(digest.clone());
+                    }
+                    let digest = CacheDigest::blake3_file(file)?;
+                    digests.insert(file.to_path_buf(), digest.clone());
+                    Ok(digest)
+                })
+            })
+            .inspect_err(|error| {
+                log::debug!(
+                    "cannot key {} for a build script: {error:#}",
+                    path.display()
+                );
+            })
+            .ok()?;
+        states.insert(
+            normalize_environment_value(&path.to_string_lossy(), mappings),
+            state,
+        );
+    }
+    Some(states)
+}
+
 /// Copies run at once while restoring one OUT_DIR. Each copy is cheap on its
 /// own, but where an on-access scanner holds every new file it is the wait
 /// that dominates, and that overlaps.
@@ -4325,6 +4438,49 @@ mod tests {
             .unwrap();
         assert!(parsed.default_package);
         assert_eq!(parsed.inputs, ["${build_script_manifest_dir}"]);
+    }
+
+    #[test]
+    fn dependency_paths_are_those_a_build_can_change() {
+        let root = tempfile::tempdir().unwrap();
+        let at = |path: &str| root.path().join(path);
+        for package in ["dep", "home/registry/src/index/sys-1.0.0"] {
+            std::fs::create_dir_all(at(package).join("include")).unwrap();
+            std::fs::write(at(package).join("Cargo.toml"), "").unwrap();
+        }
+        for directory in ["system/include", "home/target/out", "build/debug"] {
+            std::fs::create_dir_all(at(directory)).unwrap();
+        }
+        std::fs::write(at("build/CACHEDIR.TAG"), "").unwrap();
+        let environment = |name: &str| match name {
+            "CARGO_HOME" => Some(at("home").into_os_string()),
+            session::TARGET_DIR_ENV => Some(at("home/target").into_os_string()),
+            _ => None,
+        };
+        let list = std::env::join_paths([at("dep/include"), at("system/include")]).unwrap();
+        let variables = [
+            ("DEP_A_INCLUDE", list),
+            ("DEP_A_MISSING", at("dep/later.h").into_os_string()),
+            ("DEP_B_VERSION", "1.2.3".into()),
+            ("DEP_B_RELATIVE", "dep/include".into()),
+            (
+                "DEP_C_INCLUDE",
+                at("home/registry/src/index/sys-1.0.0/include").into_os_string(),
+            ),
+            ("DEP_C_ROOT", at("home/target/out").into_os_string()),
+            ("DEP_D_ROOT", at("build/debug").into_os_string()),
+            ("OTHER", at("dep").into_os_string()),
+        ]
+        .map(|(name, value)| (OsString::from(name), value));
+        assert_eq!(
+            dependency_paths(environment, variables.into_iter()),
+            BTreeSet::from([
+                at("dep/include"),
+                at("dep/later.h"),
+                at("home/target/out"),
+                at("build/debug"),
+            ])
+        );
     }
 
     #[test]

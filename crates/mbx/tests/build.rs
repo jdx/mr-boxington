@@ -7112,6 +7112,99 @@ fn a_missing_build_script_watch_reruns_instead_of_replaying_outputs() {
     }
 }
 
+/// Cargo runs a script again when the script of a dependency with `links` ran,
+/// so what a script reads through a `DEP_*` path needs no declaration.
+#[test]
+fn changed_file_behind_a_dependency_path_executes_build_script_again() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    // As Cargo names it, where the temporary directory is behind a link.
+    let root = root.path().canonicalize().unwrap();
+    let project = root.join("app");
+    let value = root.join("dep/include/value.txt");
+    for directory in ["dep/src", "dep/include", "app/src"] {
+        std::fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    for (path, contents) in [
+        (
+            "dep/Cargo.toml",
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"native\"\n",
+        ),
+        ("dep/src/lib.rs", ""),
+        (
+            "dep/build.rs",
+            r#"fn main() {
+    let package = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    println!("cargo:rerun-if-changed=include/value.txt");
+    println!("cargo:include={package}/include");
+}
+"#,
+        ),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        ),
+        (
+            "app/build.rs",
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let include = std::env::var("DEP_NATIVE_INCLUDE").unwrap();
+    let value = std::fs::read_to_string(format!("{include}/value.txt")).unwrap();
+    println!("cargo:rustc-env=VALUE={}", value.trim());
+    let runs = std::path::Path::new(&include).join("../../runs");
+    let earlier = std::fs::read_to_string(&runs).unwrap_or_default();
+    std::fs::write(runs, earlier + "x").unwrap();
+}
+"#,
+        ),
+        (
+            "app/src/main.rs",
+            "fn main() { println!(\"{}\", env!(\"VALUE\")); }\n",
+        ),
+    ] {
+        std::fs::write(root.join(path), contents).unwrap();
+    }
+    let build = |name: &str| {
+        build_with(
+            &project,
+            store.path(),
+            &reports.path().join(name),
+            &[("MBX_TARGET_VIEWS", "false")],
+        );
+        let program = project
+            .join("target/debug/app")
+            .with_extension(std::env::consts::EXE_EXTENSION);
+        let output = Command::new(program).output().unwrap();
+        let printed = String::from_utf8(output.stdout).unwrap();
+        let runs = std::fs::read_to_string(root.join("runs")).unwrap().len();
+        (printed.trim().to_string(), runs)
+    };
+    let write = |contents: &str| {
+        std::fs::write(&value, contents).unwrap();
+        // Cargo compares times, and some file systems keep whole seconds.
+        filetime::set_file_mtime(
+            &value,
+            filetime::FileTime::from_unix_time(
+                filetime::FileTime::now().unix_seconds() - 60
+                    + contents.trim().parse::<i64>().unwrap(),
+                0,
+            ),
+        )
+        .unwrap();
+    };
+    write("1");
+    assert_eq!(build("cold"), ("1".into(), 1));
+    std::fs::remove_dir_all(project.join("target")).unwrap();
+    assert_eq!(build("unchanged"), ("1".into(), 1), "restored");
+    write("2");
+    std::fs::remove_dir_all(project.join("target")).unwrap();
+    assert_eq!(build("changed"), ("2".into(), 2));
+    write("1");
+    std::fs::remove_dir_all(project.join("target")).unwrap();
+    assert_eq!(build("changed-back"), ("1".into(), 2), "restored");
+}
+
 #[test]
 fn changed_declared_environment_executes_build_script_again() {
     let store = tempfile::tempdir().unwrap();
