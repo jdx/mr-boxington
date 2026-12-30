@@ -235,15 +235,7 @@ impl Reachability {
     /// against it, so neither a miss nor one slow request reads as an outage.
     pub(crate) async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         self.check()?;
-        let sent = request.send().await.map_err(|mut error| {
-            // The error names the URL, and the query of an address a registry
-            // redirected to can hold the signature that authorizes it.
-            if let Some(url) = error.url_mut() {
-                url.set_query(None);
-            }
-            error
-        });
-        match sent {
+        match request.send().await.map_err(crate::without_error_query) {
             Ok(response) => {
                 self.state.failed_connections.store(0, Ordering::Relaxed);
                 if self.is_unreachable() {

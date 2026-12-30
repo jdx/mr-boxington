@@ -781,13 +781,15 @@ async fn serve_with_realm(registry: Arc<Registry>) -> String {
 /// upload address, and these errors end up in build logs.
 #[tokio::test]
 async fn a_failed_upload_does_not_print_the_query_of_its_address() {
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_addr = closed.local_addr().unwrap();
-    drop(closed);
-    for (location, shown) in [
+    let refusing = crate::reachability::tests::refusing_url();
+    for (location, shown, answered) in [
         // Answered with 404, then not answered at all.
-        ("/refused/1?sig=canary".to_string(), "/refused/1"),
-        (format!("http://{closed_addr}/gone/1?sig=canary"), "/gone/1"),
+        ("/refused/1?sig=canary".to_string(), "/refused/1", true),
+        (
+            refusing.join("/gone/1?sig=canary").unwrap().to_string(),
+            "/gone/1",
+            false,
+        ),
     ] {
         let registry = Registry::new();
         *registry.upload_location.lock().unwrap() = Some(location);
@@ -805,5 +807,10 @@ async fn a_failed_upload_does_not_print_the_query_of_its_address() {
             assert!(!text.contains("canary"), "{text}");
         }
         assert!(format!("{error:#}").contains(shown), "{error:#}");
+        assert_eq!(
+            error.chain().any(|cause| cause.is::<reqwest::Error>()),
+            !answered,
+            "{error:?}"
+        );
     }
 }

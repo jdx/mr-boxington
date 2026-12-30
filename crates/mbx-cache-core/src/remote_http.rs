@@ -1830,10 +1830,12 @@ impl GithubActionsOidcCredential {
                     .get(self.request_url.clone())
                     .header(AUTHORIZATION, self.request_token.clone())
                     .send()
-                    .await?
-                    .error_for_status()?
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(crate::without_error_query)?
                     .json()
-                    .await?)
+                    .await
+                    .map_err(crate::without_error_query)?)
             })
             .await
             .map_err(|err| {

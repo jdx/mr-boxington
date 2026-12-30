@@ -1068,6 +1068,26 @@ const MAX_THROTTLED_RETRIES: u32 = 100;
 const MAX_UNBUDGETED_THROTTLE_WAIT: Duration = Duration::from_secs(30);
 const MAX_UNBUDGETED_THROTTLE_TOTAL: Duration = Duration::from_secs(300);
 
+/// `url` as an error may show it. A registry can put a signature or a session
+/// token in the query of the upload address it hands out.
+pub(crate) fn without_query(url: &Url) -> Url {
+    let mut url = url.clone();
+    // These fail only for a URL that cannot hold credentials.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url
+}
+
+/// `error` without the query of the URL it names, for the same reason.
+pub(crate) fn without_error_query(mut error: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = error.url_mut() {
+        url.set_query(None);
+    }
+    error
+}
+
 async fn retry_async<F, Fut, T>(verb: &str, url: &Url, retries: i64, operation: F) -> Result<T>
 where
     F: FnMut() -> Fut,
@@ -1166,7 +1186,8 @@ where
                     && wait > longest
                 {
                     warn!(
-                        "HTTP {verb} {url} attempt {attempt} failed: {error}; not retrying, because the remote asked for a {wait:?} wait"
+                        "HTTP {verb} {} attempt {attempt} failed: {error}; not retrying, because the remote asked for a {wait:?} wait",
+                        without_query(url)
                     );
                     return Err(error);
                 }
@@ -1195,7 +1216,8 @@ where
                     delay
                 };
                 warn!(
-                    "HTTP {verb} {url} attempt {attempt} failed after {:?} (transient): {error}; retrying in {delay:?}",
+                    "HTTP {verb} {} attempt {attempt} failed after {:?} (transient): {error}; retrying in {delay:?}",
+                    without_query(url),
                     started_at.elapsed()
                 );
                 // Sliced, so a session whose uploads were abandoned meanwhile
