@@ -361,7 +361,7 @@ fn install(
     }
     fs::create_dir_all(&install_dir)?;
     let lock_path = install_dir.join("install.lock");
-    let mut lock = fslock::LockFile::open(&lock_path)?;
+    let mut lock = mbx_cache_core::open_shared_lock(&lock_path)?;
     lock.lock()?;
     if executable.is_file() {
         return Ok(executable);
@@ -520,7 +520,7 @@ fn rust_lld(target: Option<&str>, cache_dir: &Path, cargo_arguments: &[String]) 
     let shim = shim_dir.join(flavor);
     #[cfg(unix)]
     {
-        let mut lock = fslock::LockFile::open(&shim_dir.join("install.lock"))?;
+        let mut lock = mbx_cache_core::open_shared_lock(&shim_dir.join("install.lock"))?;
         lock.lock()?;
         if fs::read_link(&shim).is_ok_and(|target| target == path) {
             return Ok(shim);

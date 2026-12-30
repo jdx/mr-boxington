@@ -239,7 +239,7 @@ pub(super) fn append_line(
     std::fs::create_dir_all(dir)?;
     let path = dir.join(filename);
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_BYTES) {
-        let mut lock = fslock::LockFile::open(&dir.join(lockname))?;
+        let mut lock = mbx_cache_core::open_shared_lock(&dir.join(lockname))?;
         if lock.try_lock()? && std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_BYTES) {
             // Replaces the previous generation. A writer that already opened
             // the old inode can lose its line if another rotation overtakes it.

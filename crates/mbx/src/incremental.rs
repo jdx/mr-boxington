@@ -121,7 +121,7 @@ fn discard_pre_copy_state(root: &Path) -> Result<()> {
     }
     let registrar_path = registrar_path(root);
     std::fs::create_dir_all(registrar_path.parent().expect("registrar has a parent"))?;
-    let mut registrar = fslock::LockFile::open(&registrar_path)?;
+    let mut registrar = mbx_cache_core::open_shared_lock(&registrar_path)?;
     registrar.lock()?;
     let state = read_epoch(root);
     let state = match state {
@@ -271,7 +271,7 @@ pub(crate) struct ActiveLease {
 
 impl Drop for ActiveLease {
     fn drop(&mut self) {
-        let mut registrar = fslock::LockFile::open(&self.registrar_path).ok();
+        let mut registrar = mbx_cache_core::open_shared_lock(&self.registrar_path).ok();
         if let Some(registrar) = &mut registrar {
             let _ = registrar.lock();
         }
@@ -1797,7 +1797,7 @@ fn acquire_lease(root: &Path, key: &str) -> Result<ActiveLease> {
     let locks = lock_dir(root, key);
     let registrar_path = registrar_path(root);
     std::fs::create_dir_all(registrar_path.parent().expect("registrar has a parent"))?;
-    let mut registrar = fslock::LockFile::open(&registrar_path)?;
+    let mut registrar = mbx_cache_core::open_shared_lock(&registrar_path)?;
     registrar.lock()?;
     std::fs::create_dir_all(&locks)?;
     // PIDs repeat across namespaces. Never wait on another session's lease
@@ -1872,7 +1872,7 @@ fn deletion_guard(root: &Path, key: &str, cleanup: bool) -> Result<DeletionGuard
     // against preview lock acquisition does not apply here. The registrar
     // makes probing safe against a lease being created but not yet locked.
     std::fs::create_dir_all(registrar_path.parent().expect("registrar has a parent"))?;
-    let mut registrar = fslock::LockFile::open(&registrar_path)?;
+    let mut registrar = mbx_cache_core::open_shared_lock(&registrar_path)?;
     registrar.lock()?;
     let active = probe_leases(&locks, cleanup)?;
     Ok(DeletionGuard {

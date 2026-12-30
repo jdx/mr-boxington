@@ -13739,3 +13739,44 @@ fn export_leaves_out_crates_whose_macros_read_files(
     );
     stats
 }
+
+/// Accounts that share a cache through a group each open its locks for writing.
+#[cfg(unix)]
+#[test]
+fn lock_files_in_the_cache_follow_the_umask() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    write_execution_cached_project(project.path(), true);
+    let mut command = isolated_cargo_command(
+        mbx_command(),
+        project.path(),
+        store.path(),
+        &reports.path().join("report.json"),
+        &["build", "--offline"],
+        &[],
+    );
+    // SAFETY: `umask` is async-signal-safe and cannot fail.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o002);
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    // rustc makes the locks of its own incremental sessions.
+    let locks = find_files(store.path(), |path| {
+        let name = path.file_name().unwrap().to_string_lossy();
+        (name.ends_with(".lock") || name == ".registrar") && !name.starts_with("s-")
+    });
+    let names = |wanted: &str| locks.iter().any(|path| path.ends_with(wanted));
+    assert!(names("shims/rust/.registrar"), "{locks:?}");
+    assert!(names("scheduler/pool.lock"), "{locks:?}");
+    for lock in locks {
+        let mode = std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o664, "{}", lock.display());
+    }
+}

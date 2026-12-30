@@ -271,7 +271,8 @@ impl Candidate {
         let directory = self.state.join("slots").join(slug);
         std::fs::create_dir_all(&directory).ok()?;
         (0..SLOTS).find_map(|slot| {
-            let mut lock = fslock::LockFile::open(&directory.join(slot.to_string())).ok()?;
+            let mut lock =
+                mbx_cache_core::open_shared_lock(&directory.join(slot.to_string())).ok()?;
             lock.try_lock().ok()?.then_some((slot, lock))
         })
     }

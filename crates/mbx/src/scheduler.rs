@@ -2317,7 +2317,7 @@ pub(crate) fn prune_test_history(cache_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(scheduler.join(TEST_HISTORY_DIR)) else {
         return;
     };
-    let Ok(mut lock) = fslock::LockFile::open(&scheduler.join(TEST_HISTORY_LOCK)) else {
+    let Ok(mut lock) = mbx_cache_core::open_shared_lock(&scheduler.join(TEST_HISTORY_LOCK)) else {
         return;
     };
     if !lock.try_lock().is_ok_and(|taken| taken) {
@@ -2475,7 +2475,7 @@ fn flight_at_inner(
     std::fs::create_dir_all(&dir)
         .wrap_err_with(|| format!("failed to create {}", dir.display()))?;
     let path = dir.join(format!("{adapter}-{invocation}"));
-    let mut lock = fslock::LockFile::open(&path)?;
+    let mut lock = mbx_cache_core::open_shared_lock(&path)?;
     let waited = !lock.try_lock()?;
     let started = Instant::now();
     if waited {
@@ -3259,7 +3259,7 @@ impl Pool {
     /// Who holds this pool's capacity, the most cores first, with every lease
     /// of one name counted together.
     pub(crate) fn holders(&self) -> Result<Vec<Holder>> {
-        let mut registrar = fslock::LockFile::open(&self.scope_dir().join(POOL_LOCK))?;
+        let mut registrar = mbx_cache_core::open_shared_lock(&self.scope_dir().join(POOL_LOCK))?;
         registrar.lock()?;
         let live = scan_leases(&self.scope_dir().join(LEASES_DIR))?;
         drop(registrar);
@@ -3305,7 +3305,7 @@ impl Pool {
         else {
             return;
         };
-        let Ok(mut registrar) = fslock::LockFile::open(&self.dir.join(POOL_LOCK)) else {
+        let Ok(mut registrar) = mbx_cache_core::open_shared_lock(&self.dir.join(POOL_LOCK)) else {
             return;
         };
         if registrar.lock().is_err() {
@@ -3723,7 +3723,7 @@ impl Pool {
         }
         let mut events = Vec::new();
         let mut scan = || -> Result<u64> {
-            let mut registrar = fslock::LockFile::open(&scope.join(POOL_LOCK))?;
+            let mut registrar = mbx_cache_core::open_shared_lock(&scope.join(POOL_LOCK))?;
             registrar.lock()?;
             let leases = scope.join(LEASES_DIR);
             let held = if leases.is_dir() {
@@ -4069,7 +4069,7 @@ impl Pool {
         std::fs::create_dir_all(&leases)
             .wrap_err_with(|| format!("failed to create {}", leases.display()))?;
         let registrar_path = self.scope_dir().join(POOL_LOCK);
-        let mut registrar = fslock::LockFile::open(&registrar_path)?;
+        let mut registrar = mbx_cache_core::open_shared_lock(&registrar_path)?;
         registrar.lock()?;
         let (live, held) = scan_leases_named(&leases)?;
         if state.feedback_due {
@@ -4659,7 +4659,7 @@ impl Pool {
             return Ok(());
         }
         std::fs::create_dir_all(&self.dir)?;
-        let mut lock = fslock::LockFile::open(&self.dir.join(LEDGER_LOCK))?;
+        let mut lock = mbx_cache_core::open_shared_lock(&self.dir.join(LEDGER_LOCK))?;
         lock.lock()?;
         let mut ledger = read_ledger(&self.ledger_path());
         if let Some(sample) = sample {
@@ -4736,7 +4736,7 @@ impl Pool {
         std::fs::create_dir_all(&dir)
             .wrap_err_with(|| format!("failed to create {}", dir.display()))?;
         let path = test_history_path(&dir, binary);
-        let mut lock = fslock::LockFile::open(&self.dir.join(TEST_HISTORY_LOCK))?;
+        let mut lock = mbx_cache_core::open_shared_lock(&self.dir.join(TEST_HISTORY_LOCK))?;
         lock.lock()?;
 
         let hash = test_history_hash(test);
@@ -4816,7 +4816,7 @@ impl Pool {
         // Plain native keys collide across libraries and never teach windows.
         let sample = sample.filter(|_| links);
         std::fs::create_dir_all(&self.dir)?;
-        let mut lock = fslock::LockFile::open(&self.dir.join(LEDGER_LOCK))?;
+        let mut lock = mbx_cache_core::open_shared_lock(&self.dir.join(LEDGER_LOCK))?;
         lock.lock()?;
         let path = self.ledger_path();
         let mut ledger = read_ledger(&path);
@@ -4872,7 +4872,7 @@ impl Pool {
     fn record_cpu(&self, name: &str, cores: u64) -> Result<()> {
         std::fs::create_dir_all(&self.dir)
             .wrap_err_with(|| format!("failed to create {}", self.dir.display()))?;
-        let mut lock = fslock::LockFile::open(&self.dir.join(LEDGER_LOCK))?;
+        let mut lock = mbx_cache_core::open_shared_lock(&self.dir.join(LEDGER_LOCK))?;
         lock.lock()?;
         let path = self.ledger_path();
         let mut ledger = read_ledger(&path);
@@ -4928,7 +4928,7 @@ impl Pool {
         }
         std::fs::create_dir_all(&self.dir)
             .wrap_err_with(|| format!("failed to create {}", self.dir.display()))?;
-        let mut lock = fslock::LockFile::open(&self.dir.join(LEDGER_LOCK))?;
+        let mut lock = mbx_cache_core::open_shared_lock(&self.dir.join(LEDGER_LOCK))?;
         lock.lock()?;
         let mut ledger = read_ledger(&path);
         let Some(next) = change(&ledger) else {

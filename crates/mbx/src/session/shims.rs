@@ -1155,7 +1155,9 @@ static SHIM_LEASE_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 fn shims_registrar(persistent_shims: &Path) -> Result<fslock::LockFile> {
     let rust = persistent_shims.join("rust");
     std::fs::create_dir_all(&rust)?;
-    let mut lock = fslock::LockFile::open(&rust.join(SHIM_REGISTRAR))?;
+    let path = rust.join(SHIM_REGISTRAR);
+    let mut lock = mbx_cache_core::open_shared_lock(&path)
+        .wrap_err_with(|| format!("failed to open {}", path.display()))?;
     lock.lock()?;
     Ok(lock)
 }
@@ -1187,7 +1189,7 @@ impl ShimLease {
             std::process::id(),
             SHIM_LEASE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let mut lock = fslock::LockFile::open(&path)?;
+        let mut lock = mbx_cache_core::open_shared_lock(&path)?;
         if !lock.try_lock()? {
             jdx_err::bail!("the shim lease {} is already held", path.display());
         }
