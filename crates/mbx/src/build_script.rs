@@ -3525,9 +3525,19 @@ fn dependency_paths(
 /// What to leave out of one of the [`dependency_paths`]. Unlike a package root,
 /// it can hold an ordinary directory named `target`, such as headers for each
 /// target, so that one is left out only when Cargo marked it as its own.
+///
+/// A path that is a link is followed first, spelled as [`InputTree::read`] and
+/// [`modified_since`] spell it, because they compare what they find by name.
 fn dependency_path_exclusions(path: &Path) -> Result<Vec<PathBuf>> {
+    let mut path = path.to_path_buf();
+    for _ in 0..64 {
+        let Ok(target) = std::fs::read_link(&path) else {
+            break;
+        };
+        path = path.parent().unwrap_or_else(|| Path::new("")).join(target);
+    }
     let named_target = path.join("target");
-    let mut excluded = default_package_exclusions(path)?;
+    let mut excluded = default_package_exclusions(&path)?;
     if !named_target.join("CACHEDIR.TAG").exists() {
         excluded.retain(|directory| *directory != named_target);
     }
@@ -4522,6 +4532,44 @@ mod tests {
         let tagged = state();
         std::fs::write(&header, "three").unwrap();
         assert_eq!(state(), tagged, "build output does not count");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_dependency_path_leaves_out_the_same_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("dep/include/target");
+        std::fs::create_dir_all(&target).unwrap();
+        let header = target.join("config.h");
+        std::fs::write(&header, "one").unwrap();
+        // One link names its target from the root, the other beside itself.
+        let absolute = directory.path().join("absolute");
+        std::os::unix::fs::symlink(directory.path().join("dep/include"), &absolute).unwrap();
+        let relative = directory.path().join("dep/relative");
+        std::os::unix::fs::symlink("../absolute", &relative).unwrap();
+        let hour = std::time::Duration::from_secs(3600);
+        let since = SystemTime::now() + hour;
+        for path in [&absolute, &relative] {
+            let state = || {
+                let excluded = dependency_path_exclusions(path).unwrap();
+                input_state_at(path, &[], &excluded, 0).unwrap()
+            };
+            let _ = std::fs::remove_file(target.join("CACHEDIR.TAG"));
+            let first = state();
+            std::fs::write(&header, format!("ordinary {}", path.display())).unwrap();
+            assert_ne!(state(), first, "headers in an ordinary `target` count");
+
+            std::fs::write(target.join("CACHEDIR.TAG"), "").unwrap();
+            let tagged = state();
+            std::fs::write(&header, format!("output {}", path.display())).unwrap();
+            assert_eq!(state(), tagged, "build output does not count");
+
+            // Only the build output is newer than the run.
+            crate::filetime_compat::set_file_mtime(&header, (since + hour).into()).unwrap();
+            let excluded = dependency_path_exclusions(path).unwrap();
+            assert!(!modified_since(path, &excluded, since, 0).unwrap());
+            assert!(modified_since(path, &[], since, 0).unwrap());
+        }
     }
 
     #[cfg(unix)]
