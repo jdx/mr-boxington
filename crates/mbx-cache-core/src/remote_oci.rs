@@ -1624,6 +1624,18 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
     }
 }
 
+/// `url` as an error may show it. A registry can put a signature or a session
+/// token in the query of the upload address it hands out.
+fn without_query(url: &Url) -> Url {
+    let mut url = url.clone();
+    // These fail only for a URL that cannot hold credentials.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url
+}
+
 struct FailedRequest {
     status: StatusCode,
     retry_after: Option<Duration>,
@@ -1663,7 +1675,7 @@ impl FailedRequest {
     }
 
     fn report(&self, verb: &str, url: &Url) -> jdx_err::Report {
-        let detail = format!("failed to {verb} {url}: {}", self.status);
+        let detail = format!("failed to {verb} {}: {}", without_query(url), self.status);
         if self.is_retryable() {
             return jdx_err::Report::new(TransientRequest::Registry {
                 throttled: self.status == StatusCode::TOO_MANY_REQUESTS,

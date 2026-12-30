@@ -776,3 +776,34 @@ async fn serve_with_realm(registry: Arc<Registry>) -> String {
     });
     format!("http://{addr}/")
 }
+
+/// A registry can put a signature or a session token in the query of the
+/// upload address, and these errors end up in build logs.
+#[tokio::test]
+async fn a_failed_upload_does_not_print_the_query_of_its_address() {
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed.local_addr().unwrap();
+    drop(closed);
+    for (location, shown) in [
+        // Answered with 404, then not answered at all.
+        ("/refused/1?sig=canary".to_string(), "/refused/1"),
+        (format!("http://{closed_addr}/gone/1?sig=canary"), "/gone/1"),
+    ] {
+        let registry = Registry::new();
+        *registry.upload_location.lock().unwrap() = Some(location);
+        let url = serve_with_realm(registry).await;
+        let store = OciRemoteCache::new(config(&url, Some("secret"))).unwrap();
+        let contents = b"refused object";
+        let error = store
+            .put_blob(&BlobUpload {
+                digest: CacheDigest::blake3(contents),
+                source: BlobSource::Bytes(contents.to_vec()),
+            })
+            .await
+            .unwrap_err();
+        for text in [format!("{error:#}"), format!("{error:?}")] {
+            assert!(!text.contains("canary"), "{text}");
+        }
+        assert!(format!("{error:#}").contains(shown), "{error:#}");
+    }
+}
