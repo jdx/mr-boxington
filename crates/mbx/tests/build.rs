@@ -7183,7 +7183,7 @@ fn changed_file_behind_a_dependency_path_executes_build_script_again() {
     let write = |contents: &str| {
         std::fs::write(&value, contents).unwrap();
         // Cargo compares times, and some file systems keep whole seconds.
-        filetime::set_file_mtime(
+        filetime_compat::set_file_mtime(
             &value,
             filetime::FileTime::from_unix_time(
                 filetime::FileTime::now().unix_seconds() - 60
@@ -7203,6 +7203,11 @@ fn changed_file_behind_a_dependency_path_executes_build_script_again() {
     write("1");
     std::fs::remove_dir_all(project.join("target")).unwrap();
     assert_eq!(build("changed-back"), ("1".into(), 2), "restored");
+    // An ordinary rebuild, where Cargo has to see a file newer than its last.
+    write("3");
+    let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    filetime_compat::set_file_mtime(&value, filetime::FileTime::from_system_time(newer)).unwrap();
+    assert_eq!(build("kept-target"), ("3".into(), 3));
 }
 
 #[test]

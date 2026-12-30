@@ -3486,6 +3486,23 @@ fn dependency_paths(
         .collect::<Vec<_>>();
     // A target directory, even one inside Cargo's home, is written by builds.
     let target = environment(session::TARGET_DIR_ENV).map(PathBuf::from);
+    let targets = target
+        .iter()
+        .cloned()
+        .chain(target.as_ref().and_then(|target| plain_canonical(target)))
+        .collect::<Vec<_>>();
+    let can_change = |path: &Path| {
+        if targets.iter().any(|target| path.starts_with(target)) {
+            return true;
+        }
+        !cargo_homes.iter().any(|home| path.starts_with(home))
+            && path.ancestors().any(|directory| {
+                // Cargo marks its target and build directories with the tag.
+                ["Cargo.toml", ".git", "CACHEDIR.TAG"]
+                    .iter()
+                    .any(|marker| directory.join(marker).exists())
+            })
+    };
     variables
         .filter(|(name, _)| name.to_str().is_some_and(|name| name.starts_with("DEP_")))
         .flat_map(|(_, value)| {
@@ -3497,20 +3514,10 @@ fn dependency_paths(
             }
         })
         .filter(|path| path.is_absolute())
+        // Either spelling will do: a link outside every package can lead into
+        // one, and a link in a package can lead out of it.
         .filter(|path| {
-            if target
-                .as_ref()
-                .is_some_and(|target| path.starts_with(target))
-            {
-                return true;
-            }
-            !cargo_homes.iter().any(|home| path.starts_with(home))
-                && path.ancestors().any(|directory| {
-                    // Cargo marks its target and build directories with the tag.
-                    ["Cargo.toml", ".git", "CACHEDIR.TAG"]
-                        .iter()
-                        .any(|marker| directory.join(marker).exists())
-                })
+            can_change(path) || plain_canonical(path).is_some_and(|real| can_change(&real))
         })
         .collect()
 }
@@ -3533,8 +3540,7 @@ fn dependency_path_states(mappings: &[PathMapping]) -> Option<BTreeMap<String, I
         let excluded = default_package_exclusions(&path).ok()?;
         let real = plain_canonical(&path);
         if own.iter().any(|own| {
-            (own.starts_with(&path) || real.as_ref().is_some_and(|real| own.starts_with(real)))
-                && !excluded.iter().any(|excluded| own.starts_with(excluded))
+            own.starts_with(&path) || real.as_ref().is_some_and(|real| own.starts_with(real))
         }) {
             return None;
         }
@@ -4480,6 +4486,38 @@ mod tests {
                 at("home/target/out"),
                 at("build/debug"),
             ])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dependency_path_counts_as_what_its_links_lead_to() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let at = |path: &str| root.join(path);
+        for directory in ["dep/include", "home/target/out", "system", "links"] {
+            std::fs::create_dir_all(at(directory)).unwrap();
+        }
+        std::fs::write(at("dep/Cargo.toml"), "").unwrap();
+        symlink(at("dep/include"), at("links/include")).unwrap();
+        symlink(at("system"), at("links/system")).unwrap();
+        symlink(at("home/target"), at("links/target")).unwrap();
+        // The target directory is known by its link, and named by its real path.
+        let environment = |name: &str| match name {
+            "CARGO_HOME" => Some(at("home").into_os_string()),
+            session::TARGET_DIR_ENV => Some(at("links/target").into_os_string()),
+            _ => None,
+        };
+        let variables = [
+            ("DEP_A_INCLUDE", at("links/include")),
+            ("DEP_B_INCLUDE", at("links/system")),
+            ("DEP_C_ROOT", at("home/target/out")),
+        ]
+        .map(|(name, value)| (OsString::from(name), value.into_os_string()));
+        assert_eq!(
+            dependency_paths(environment, variables.into_iter()),
+            BTreeSet::from([at("links/include"), at("home/target/out")])
         );
     }
 
