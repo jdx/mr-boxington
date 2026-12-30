@@ -406,7 +406,7 @@ pub(super) fn shared_connection(
     std::fs::create_dir_all(note.parent().expect("a note has a directory"))?;
     // One attempt at a time: whoever holds this starts it, and everyone else
     // finds the note it leaves.
-    let mut lock = fslock::LockFile::open(&beside(".lock"))?;
+    let mut lock = mbx_cache_core::open_shared_lock(&beside(".lock"))?;
     if !lock.try_lock()? || hint_active(note) {
         return Ok(Shared::Starting);
     }
