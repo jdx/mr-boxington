@@ -1,9 +1,9 @@
 # Security policy
 
 Report vulnerabilities through [private vulnerability reporting][report]. Read
-[What counts as a vulnerability](#what-counts-as-a-vulnerability) first. Report
-other bugs, including wrong or outdated build results, as an ordinary
-[issue][issues]. For setup questions, use
+[What counts as a vulnerability](#what-counts-as-a-vulnerability) first. If you
+run into another bug, including a wrong or outdated build result, report it as an
+ordinary [issue][issues]. For setup questions, use
 [Discussions](https://github.com/jdx/mr-boxington/discussions).
 
 ## Supported versions
@@ -21,6 +21,7 @@ public issue. Send one report per problem, and include:
   operating system;
 - steps that reproduce the problem, and what happened when you ran them;
 - who the attacker is, what access they start with, and what they gain;
+- the setup it needs, and why people would really have that setup;
 - any relevant cache, remote-server or build-server configuration.
 
 Remove bearer tokens, OIDC credentials, and private source paths from logs and
@@ -30,9 +31,22 @@ We close reports that come only from reading the source and were not reproduced,
 and lists of hardening suggestions. If one item in such a list is a
 vulnerability, reproduce it and report it on its own.
 
+We also close reports that name no attacker. Do not send an ordinary bug
+privately so that we see it first.
+
 You should receive an acknowledgement within seven days. We will coordinate
 validation, remediation, and disclosure with you. Please do not publish the
 report before a fix or mitigation is available.
+
+## Severity and advisories
+
+We set the severity, and may change the one in the report. It follows what an
+attacker gains in a setup people really use, not the worst case the code allows.
+A problem is usually low when it needs an uncommon setup, a mistake by the
+victim, or good timing, or when it exposes little.
+
+We publish an advisory when users of a released version need to act on it. We may
+fix a problem, and thank you for the report, without publishing one.
 
 [report]: https://github.com/jdx/mr-boxington/security/advisories/new
 [issues]: https://github.com/jdx/mr-boxington/issues/new/choose
@@ -105,7 +119,8 @@ already have. Examples:
   chooses what a build restores from it;
 - another local user reads your private build data or credentials, or changes
   files mbx uses;
-- mbx discloses a credential, for example in its output or to the wrong server;
+- mbx discloses a usable credential, for example in its output or to the wrong
+  server;
 - restoring cache data writes outside the directories it restores into.
 
 ### Ordinary bugs
@@ -123,4 +138,6 @@ an [issue][issues] when you run into one:
   outside the restored directories.
 - Denial of service that requires control of the same local user account.
 - Problems that do not reproduce on the latest release or current `main`.
-- Hardening suggestions with no demonstrated attack.
+- Hardening suggestions with no demonstrated attack. This includes a value that
+  could be a credential, shown only with a made-up one from a test server, when
+  no real service is known to put a usable credential there.
