@@ -507,7 +507,8 @@ fn slot(directory: &Path, count: u64) -> Result<Option<fslock::LockFile>> {
     std::fs::create_dir_all(directory)
         .wrap_err_with(|| format!("failed to create {}", directory.display()))?;
     for index in 0..count {
-        let mut lock = fslock::LockFile::open(&directory.join(format!("slot-{index}.lock")))?;
+        let mut lock =
+            mbx_cache_core::open_shared_lock(&directory.join(format!("slot-{index}.lock")))?;
         if lock.try_lock()? {
             return Ok(Some(lock));
         }

@@ -1323,7 +1323,7 @@ pub(crate) fn spawn_collector_from(executable: &Path, config: &Config) -> Result
 pub(super) fn collector_lock(store: &Path) -> Result<fslock::LockFile> {
     let path = store.join(COLLECTOR_LOCK);
     std::fs::create_dir_all(path.parent().expect("the collector lock has a parent"))?;
-    Ok(fslock::LockFile::open(&path)?)
+    Ok(mbx_cache_core::open_shared_lock(&path)?)
 }
 
 /// The sweep a build scheduled: `mbx gc --automatic`.

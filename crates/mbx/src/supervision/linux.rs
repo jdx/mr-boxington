@@ -100,7 +100,7 @@ pub(super) fn prepare(command: &mut Command, pool: &Path, root: &Path) -> Result
     let state = pool.join(format!("supervision-{}", &root_key[..24]));
     std::fs::create_dir_all(&state)?;
     // Serialize launches; the helper also holds a lifetime election lock.
-    let mut launch = fslock::LockFile::open(&state.join("launch.lock"))?;
+    let mut launch = mbx_cache_core::open_shared_lock(&state.join("launch.lock"))?;
     let startup = Instant::now();
     while !launch.try_lock()? {
         if startup.elapsed() > Duration::from_secs(2) {
@@ -139,7 +139,7 @@ pub(super) fn prepare(command: &mut Command, pool: &Path, root: &Path) -> Result
     let id = super::key(crate::util::random_string(32).as_bytes())[..24].to_owned();
     let path = group.join(&heartbeat.generation).join(&id);
     let lease_path = registry.join(format!("{id}.lease"));
-    let mut lease = fslock::LockFile::open(&lease_path)?;
+    let mut lease = mbx_cache_core::open_shared_lock(&lease_path)?;
     lease.lock()?;
     std::fs::create_dir(&path)?;
     let membership = std::fs::OpenOptions::new()
@@ -314,7 +314,7 @@ pub(super) fn dispatch() -> Result<()> {
 }
 
 fn supervisor(state: &Path, group: &Path) -> Result<()> {
-    let mut election = fslock::LockFile::open(&state.join("supervisor.lock"))?;
+    let mut election = mbx_cache_core::open_shared_lock(&state.join("supervisor.lock"))?;
     // An exiting predecessor holds the lock until its watchdog exits, briefly
     // after it stops accepting registrations. Wait that out, within the
     // launcher's readiness timeout, rather than leave the compile unsupervised.
@@ -419,7 +419,7 @@ fn supervise(
         if clean_orphans(registry, actions)? > 0 {
             idle = Instant::now();
         } else if idle.elapsed() > Duration::from_secs(5) {
-            let mut launch = fslock::LockFile::open(&state.join("launch.lock"))?;
+            let mut launch = mbx_cache_core::open_shared_lock(&state.join("launch.lock"))?;
             if launch.try_lock()? && clean_orphans(registry, actions)? == 0 {
                 // Publish shutdown while holding the same lock as registration.
                 std::fs::write(registry.join("disabled"), "idle shutdown")?;
@@ -498,7 +498,7 @@ fn watchdog(state: &Path, group: &Path, generation: &str) -> Result<()> {
             let replaced = heartbeat
                 .as_ref()
                 .is_some_and(|h| h.generation != generation && fresh(h.time));
-            let mut election = fslock::LockFile::open(&state.join("supervisor.lock"))?;
+            let mut election = mbx_cache_core::open_shared_lock(&state.join("supervisor.lock"))?;
             if (replaced || election.try_lock()?) && clean_orphans(&registry, &actions)? == 0 {
                 return Ok(());
             }
@@ -534,7 +534,7 @@ fn control(
         .parent()
         .ok_or_else(|| jdx_err::err!("missing scheduler pool"))?;
     let now = crate::pressure::now_ms();
-    let mut registrar = fslock::LockFile::open(&pool.join("pool.lock"))?;
+    let mut registrar = mbx_cache_core::open_shared_lock(&pool.join("pool.lock"))?;
     // Never block the control heartbeat behind an admission process.
     if !registrar.try_lock()? {
         return Ok(false);

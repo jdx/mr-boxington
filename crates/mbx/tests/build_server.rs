@@ -911,3 +911,52 @@ fn a_compilation_offered_first_waits_for_the_ssh_connection_being_opened() {
     assert_eq!(served.len(), 1, "{records:?}");
     assert_eq!(served[0]["outcome"], "remote", "{records:?}");
 }
+
+/// Accounts that share a cache through a group each open its locks for writing.
+#[test]
+fn locks_for_reaching_a_server_follow_the_umask() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let application = fixture(&root);
+    let mut command = mbx(&root, &application, "");
+    command
+        .env_remove("MBX_BUILD_SERVER_COMMAND")
+        // No connection can be made, so everything compiles here.
+        .env("MBX_BUILD_SERVER_SSH", "false")
+        .args(["build", "--release"]);
+    // SAFETY: `umask` is async-signal-safe and cannot fail.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o002);
+            Ok(())
+        });
+    }
+    let build = command.output().unwrap();
+    assert!(build.status.success(), "{build:?}");
+
+    let files = |directory: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+    let client = root.join("cache/build-server/client");
+    let connections: Vec<_> = files(&client.join("hints"))
+        .into_iter()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "lock")
+        })
+        .collect();
+    let slots: Vec<_> = files(&client.join("slots"))
+        .iter()
+        .flat_map(|server| files(server))
+        .collect();
+    assert!(!connections.is_empty() && !slots.is_empty());
+    for lock in connections.iter().chain(&slots) {
+        let mode = std::fs::metadata(lock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o664, "{}", lock.display());
+    }
+}
