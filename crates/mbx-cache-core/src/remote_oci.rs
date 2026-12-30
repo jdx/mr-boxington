@@ -1663,7 +1663,11 @@ impl FailedRequest {
     }
 
     fn report(&self, verb: &str, url: &Url) -> jdx_err::Report {
-        let detail = format!("failed to {verb} {url}: {}", self.status);
+        let detail = format!(
+            "failed to {verb} {}: {}",
+            crate::without_query(url),
+            self.status
+        );
         if self.is_retryable() {
             return jdx_err::Report::new(TransientRequest::Registry {
                 throttled: self.status == StatusCode::TOO_MANY_REQUESTS,

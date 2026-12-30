@@ -1539,6 +1539,37 @@ async fn github_actions_oidc_tokens_are_acquired_and_cached() {
     request.assert_async().await;
 }
 
+#[tokio::test]
+async fn a_failed_oidc_request_does_not_print_the_query_of_its_address() {
+    let mut server = mockito::Server::new_async().await;
+    let refused = server
+        .mock("GET", "/oidc")
+        .match_query(mockito::Matcher::Any)
+        .with_status(403)
+        .create_async()
+        .await;
+    for base in [
+        server.url().parse::<Url>().unwrap(),
+        crate::reachability::tests::refusing_url(),
+    ] {
+        let credential = GithubActionsOidcCredential::new(
+            "cache",
+            base.join("/oidc?canary=1").unwrap(),
+            "request-token",
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_millis(200))
+                .build()
+                .unwrap(),
+            0,
+        )
+        .unwrap();
+        let error = format!("{:?}", credential.authorization().await.unwrap_err());
+        assert!(error.contains("/oidc"), "{error}");
+        assert!(!error.contains("canary"), "{error}");
+    }
+    refused.assert_async().await;
+}
+
 #[test]
 fn oidc_request_urls_require_https_except_for_loopback() {
     validate_oidc_request_url(&"https://example.com/oidc".parse().unwrap()).unwrap();
