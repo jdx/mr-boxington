@@ -85,6 +85,15 @@ name such as `CHECKO~1`. When a file in `OUT_DIR` names the checkout, the result
 is reused only at that path. mbx does not recognize a path that shortens only
 some of the checkout's directory names.
 
+A dependency with a `links` key can hand a script paths in `DEP_*` variables,
+such as the directory of its headers. Cargo runs the script again when the
+dependency's own script ran, so mbx keys the result on the contents of those
+paths, declared or not. This covers a variable holding one absolute path, or a
+list separated as in `PATH`, that leads into a package, a Git checkout or a build
+directory. A path anywhere else, such as `/usr/include`, and one into the sources
+in `CARGO_HOME` count by name alone. A script given a directory that contains its
+own package or `OUT_DIR` runs on every build that Cargo asks for it.
+
 A script that emits neither kind of rerun directive uses Cargo's package-wide
 default. mbx hashes the package tree into the action key, excluding the target
 directory and version-control metadata. This content key is stricter than
