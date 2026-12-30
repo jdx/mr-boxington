@@ -13749,14 +13749,46 @@ fn lock_files_in_the_cache_follow_the_umask() {
     let store = tempfile::tempdir().unwrap();
     let reports = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    write_execution_cached_project(project.path(), true);
+    std::fs::create_dir(project.path().join("src")).unwrap();
+    std::fs::write(
+        project.path().join("Cargo.toml"),
+        "[package]\nname = \"locks\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.path().join("src/lib.rs"), "").unwrap();
+    // A session removes its shim lease when it ends, so the mode has to be
+    // read while one runs.
+    std::fs::write(
+        project.path().join("build.rs"),
+        r#"use std::os::unix::fs::PermissionsExt;
+fn main() {
+    let mut modes = String::new();
+    for shims in std::fs::read_dir(std::env::var("TEST_RUST_SHIMS").unwrap()).unwrap() {
+        let Ok(leases) = std::fs::read_dir(shims.unwrap().path().join(".mbx-leases")) else {
+            continue;
+        };
+        for lease in leases {
+            let mode = lease.unwrap().metadata().unwrap().permissions().mode() & 0o777;
+            modes.push_str(&format!("{mode:o}\n"));
+        }
+    }
+    std::fs::write(std::env::var("TEST_LEASE_MODES").unwrap(), modes).unwrap();
+}
+"#,
+    )
+    .unwrap();
+    let lease_modes = reports.path().join("lease-modes");
+    let shims = store.path().join("shims/rust");
     let mut command = isolated_cargo_command(
         mbx_command(),
         project.path(),
         store.path(),
         &reports.path().join("report.json"),
         &["build", "--offline"],
-        &[],
+        &[
+            ("TEST_RUST_SHIMS", shims.to_str().unwrap()),
+            ("TEST_LEASE_MODES", lease_modes.to_str().unwrap()),
+        ],
     );
     // SAFETY: `umask` is async-signal-safe and cannot fail.
     unsafe {
@@ -13767,6 +13799,7 @@ fn lock_files_in_the_cache_follow_the_umask() {
     }
     let output = command.output().unwrap();
     assert!(output.status.success(), "{output:?}");
+    assert_eq!(std::fs::read_to_string(lease_modes).unwrap(), "664\n");
     // rustc makes the locks of its own incremental sessions.
     let locks = find_files(store.path(), |path| {
         let name = path.file_name().unwrap().to_string_lossy();
