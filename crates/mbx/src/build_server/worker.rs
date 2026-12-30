@@ -1021,20 +1021,27 @@ impl Sandbox<'_> {
 ///
 /// Accounts that share a cache through a group need to write there, so a group
 /// that cannot is not one of those and loses its access too. A directory
-/// another account made is that account's to close.
+/// another account made is that account's to close, and a link another account
+/// made could lead to any directory of this one's.
 fn keep_other_accounts_out(directory: &Path) -> std::io::Result<()> {
-    let metadata = std::fs::metadata(directory)?;
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    let account = unsafe { libc::geteuid() };
+    if std::fs::symlink_metadata(directory)?.uid() != account {
+        return Ok(());
+    }
+    // One handle to look and to change, so both are about one directory.
+    let directory = std::fs::File::open(directory)?;
+    let metadata = directory.metadata()?;
     let mode = metadata.permissions().mode() & 0o7777;
     let closed = if mode & 0o020 == 0 {
         mode & !0o077
     } else {
         mode & !0o007
     };
-    // SAFETY: `geteuid` takes no arguments and cannot fail.
-    if closed == mode || metadata.uid() != unsafe { libc::geteuid() } {
+    if closed == mode || metadata.uid() != account {
         return Ok(());
     }
-    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(closed))
+    directory.set_permissions(std::fs::Permissions::from_mode(closed))
 }
 
 /// Inputs clients have sent, named by content.
