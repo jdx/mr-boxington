@@ -2359,7 +2359,7 @@ fn declared_inputs_changed_since(prediction: &Prediction, started: SystemTime) -
         }
     }
     for path in dependency_paths(|name| std::env::var_os(name), std::env::vars_os()) {
-        if modified_since(&path, &default_package_exclusions(&path)?, since, 0)? {
+        if modified_since(&path, &dependency_path_exclusions(&path)?, since, 0)? {
             return Ok(true);
         }
     }
@@ -3522,6 +3522,18 @@ fn dependency_paths(
         .collect()
 }
 
+/// What to leave out of one of the [`dependency_paths`]. Unlike a package root,
+/// it can hold an ordinary directory named `target`, such as headers for each
+/// target, so that one is left out only when Cargo marked it as its own.
+fn dependency_path_exclusions(path: &Path) -> Result<Vec<PathBuf>> {
+    let named_target = path.join("target");
+    let mut excluded = default_package_exclusions(path)?;
+    if !named_target.join("CACHEDIR.TAG").exists() {
+        excluded.retain(|directory| *directory != named_target);
+    }
+    Ok(excluded)
+}
+
 /// What [`dependency_paths`] hold, by their portable names. `None` when that
 /// cannot be keyed: a path cannot be read, or it is a directory around this
 /// package or its `OUT_DIR`, which changes with the build itself.
@@ -3537,7 +3549,7 @@ fn dependency_path_states(mappings: &[PathMapping]) -> Option<BTreeMap<String, I
     let mut digests = HashMap::<PathBuf, CacheDigest>::new();
     let mut states = BTreeMap::new();
     for path in dependency_paths(|name| std::env::var_os(name), std::env::vars_os()) {
-        let excluded = default_package_exclusions(&path).ok()?;
+        let excluded = dependency_path_exclusions(&path).ok()?;
         let real = plain_canonical(&path);
         if own.iter().any(|own| {
             own.starts_with(&path) || real.as_ref().is_some_and(|real| own.starts_with(real))
@@ -4487,6 +4499,29 @@ mod tests {
                 at("build/debug"),
             ])
         );
+    }
+
+    #[test]
+    fn a_dependency_path_leaves_out_only_a_target_directory_of_cargo() {
+        let directory = tempfile::tempdir().unwrap();
+        let include = directory.path().join("include");
+        let target = include.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let header = target.join("config.h");
+        let state = || {
+            let excluded = dependency_path_exclusions(&include).unwrap();
+            input_state_at(&include, &[], &excluded, 0).unwrap()
+        };
+
+        std::fs::write(&header, "one").unwrap();
+        let first = state();
+        std::fs::write(&header, "two").unwrap();
+        assert_ne!(state(), first, "headers in an ordinary `target` count");
+
+        std::fs::write(target.join("CACHEDIR.TAG"), "").unwrap();
+        let tagged = state();
+        std::fs::write(&header, "three").unwrap();
+        assert_eq!(state(), tagged, "build output does not count");
     }
 
     #[cfg(unix)]
