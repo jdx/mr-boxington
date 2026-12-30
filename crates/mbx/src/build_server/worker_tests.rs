@@ -618,3 +618,22 @@ fn a_copy_made_where_a_link_cannot_be_appears_only_whole() {
     );
     assert!(!scratch.path().join("never").exists(), "nothing partial");
 }
+
+#[test]
+fn what_clients_send_is_closed_to_accounts_the_cache_is_not_shared_with() {
+    let scratch = tempfile::tempdir().unwrap();
+    let directory = scratch.path().join("build-server");
+    std::fs::create_dir(&directory).unwrap();
+    for (before, after) in [
+        (0o755, 0o700),
+        (0o775, 0o770),
+        (0o2775, 0o2770),
+        (0o750, 0o700),
+        (0o700, 0o700),
+    ] {
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(before)).unwrap();
+        keep_other_accounts_out(&directory).unwrap();
+        let mode = std::fs::metadata(&directory).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, after, "{before:o} became {mode:o}");
+    }
+}

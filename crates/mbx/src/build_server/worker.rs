@@ -45,6 +45,13 @@ const SYSTEM_DIRECTORIES: [&str; 7] = ["usr", "bin", "sbin", "lib", "lib64", "li
 /// under `input_budget` (`gc.build_server_max_size`).
 pub(crate) fn serve(config: &Config, input_budget: Option<u64>) -> Result<ExitCode> {
     let state = super::inputs::state_dir(&config.cache_dir);
+    std::fs::create_dir_all(&state)?;
+    if let Err(error) = keep_other_accounts_out(&state) {
+        log::warn!(
+            "other accounts may be able to read what clients send to {}: {error}",
+            state.display()
+        );
+    }
     // A private handle, so the thread that later watches for the client going
     // away shares no buffer with the reader below.
     let input = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
@@ -1006,6 +1013,28 @@ impl Sandbox<'_> {
         }
         Ok(command)
     }
+}
+
+/// Close `directory` to accounts it is not shared with. The inputs below it are
+/// clients' sources, in files anyone who reaches them can read, and a server
+/// set up by an earlier mbx left the way to them open.
+///
+/// Accounts that share a cache through a group need to write there, so a group
+/// that cannot is not one of those and loses its access too. A directory
+/// another account made is that account's to close.
+fn keep_other_accounts_out(directory: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::metadata(directory)?;
+    let mode = metadata.permissions().mode() & 0o7777;
+    let closed = if mode & 0o020 == 0 {
+        mode & !0o077
+    } else {
+        mode & !0o007
+    };
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    if closed == mode || metadata.uid() != unsafe { libc::geteuid() } {
+        return Ok(());
+    }
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(closed))
 }
 
 /// Inputs clients have sent, named by content.
