@@ -208,22 +208,28 @@ fn loads(contents: &[u8], finder: &memchr::memmem::Finder<'_>, sources: &[PathBu
         return true;
     };
     file.sections().any(|section| {
+        // A dynamic library carries its crate metadata in a section whose kind
+        // depends on the object format.
+        let metadata = section.name() == Ok(crate::proc_macro_identity::METADATA_SECTION);
+        if !metadata
+            && matches!(
+                section.kind(),
+                SectionKind::Debug
+                    | SectionKind::DebugString
+                    | SectionKind::Metadata
+                    | SectionKind::Other
+                    | SectionKind::OtherString
+            )
+        {
+            return false;
+        }
         let Ok(data) = section.data() else {
             return true;
         };
-        // A dynamic library carries its crate metadata in a section whose kind
-        // depends on the object format.
-        if section.name() == Ok(crate::proc_macro_identity::METADATA_SECTION) {
+        if metadata {
             return metadata_names(data, finder, sources);
         }
-        !matches!(
-            section.kind(),
-            SectionKind::Debug
-                | SectionKind::DebugString
-                | SectionKind::Metadata
-                | SectionKind::Other
-                | SectionKind::OtherString
-        ) && finder
+        finder
             .find_iter(data)
             .any(|start| !names_program_database(&data[..start]))
     })
