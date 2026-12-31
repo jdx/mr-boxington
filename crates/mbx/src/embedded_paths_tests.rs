@@ -122,22 +122,34 @@ fn a_program_that_cannot_be_searched_is_an_error() {
 
 const MANIFEST_VALUE: &str = "/checkout";
 
-/// An object file holding `text` in its read-only data or its debug strings.
-fn object_holding(text: &str, kind: SectionKind) -> Vec<u8> {
+/// An object file holding `contents` in a section of this name and kind.
+fn object_with(
+    format: object::BinaryFormat,
+    name: &str,
+    kind: SectionKind,
+    contents: &[u8],
+) -> Vec<u8> {
     use object::write;
     let mut object = write::Object::new(
-        object::BinaryFormat::Elf,
+        format,
         object::Architecture::X86_64,
         object::Endianness::Little,
     );
+    let segment = object.segment_name(write::StandardSegment::Data).to_vec();
+    let section = object.add_section(segment, name.into(), kind);
+    object.append_section_data(section, contents, 1);
+    object.write().unwrap()
+}
+
+/// An object file holding `text` in its read-only data or its debug strings.
+fn object_holding(text: &str, kind: SectionKind) -> Vec<u8> {
     let name = if kind == SectionKind::ReadOnlyData {
         ".rodata"
     } else {
         ".debug_str"
     };
-    let section = object.add_section(Vec::new(), name.into(), kind);
-    object.append_section_data(section, format!("\0{text}\0").as_bytes(), 1);
-    object.write().unwrap()
+    let contents = format!("\0{text}\0");
+    object_with(object::BinaryFormat::Elf, name, kind, contents.as_bytes())
 }
 
 /// An archive with these members, whose names are at most 15 bytes long.
@@ -209,15 +221,28 @@ fn a_package_directory_in_a_program_counts_outside_debug_information() {
 #[test]
 fn a_package_directory_in_metadata_counts_unless_it_names_a_source() {
     for (metadata, embedded) in [
-        ("\0/checkout/src/lib.rs\0/checkout/src/child.rs", false),
+        (
+            &b"\0/checkout/src/lib.rs\xc1/checkout/src/child.rs\xc1"[..],
+            false,
+        ),
+        (b"\0/checkout/src/lib.rs.asset\xc1", true),
+        (b"\0/checkout/src/lib.rs\0", true),
         // Where rustc ran, when the package is the workspace root.
-        ("\0/checkout\0", false),
-        ("\0/checkout-two/assets\0", false),
-        ("\0/checkout/src/lib.rs\0/checkout/assets", true),
+        (b"\0/checkout\xc1\x14/checkout/src/lib.rs\xc1", false),
+        (b"\0/checkout\xc1\x94\x00/checkout/src/lib.rs\xc1", false),
+        (b"\0/checkout\xc1\x0d/out/child.rs\xc1", false),
+        (b"\0/checkout\xc1\x0c/out/other.rs\xc1", true),
+        (b"\0/checkout\xc1\x0c/out/child.rs\xc1", true),
+        (b"\0/checkout\xc1\x08child.rs\xc1", true),
+        (b"\0/checkout\xc1\x7f/out/child.rs\xc1", true),
+        // The directory alone, as a constant or in a generic function.
+        (b"\0/checkout\xc1", true),
+        (b"\0/checkout\0\0\x01", true),
+        (b"\0/checkout/src/lib.rs\xc1/checkout/assets", true),
     ] {
-        let library = archive(&[("lib.rmeta", metadata.as_bytes())]);
+        let library = archive(&[("lib.rmeta", metadata)]);
         assert_eq!(
-            records_manifest_directory(true, "libpaths.rmeta", metadata.as_bytes()),
+            records_manifest_directory(true, "libpaths.rmeta", metadata),
             embedded,
             "{metadata:?}"
         );
@@ -231,7 +256,7 @@ fn a_package_directory_in_metadata_counts_unless_it_names_a_source() {
 
 #[test]
 fn a_package_directory_in_a_library_is_found_in_its_objects() {
-    let metadata: &[u8] = b"\0/checkout/src/lib.rs\0";
+    let metadata: &[u8] = b"\0/checkout/src/lib.rs\xc1";
     for (kind, embedded) in [
         (SectionKind::ReadOnlyData, true),
         (SectionKind::DebugString, false),
@@ -243,8 +268,68 @@ fn a_package_directory_in_a_library_is_found_in_its_objects() {
             embedded,
             "{kind:?}"
         );
+        assert_eq!(
+            records_manifest_directory(true, "libpaths.a", &library),
+            embedded,
+            "{kind:?}"
+        );
     }
     let mut cut = archive(&[("paths.o", b"/checkout/assets")]);
     cut.truncate(cut.len() - 1);
     assert!(records_manifest_directory(true, "libpaths.rlib", &cut));
+}
+
+#[test]
+fn metadata_in_a_dynamic_library_is_searched_as_metadata() {
+    for format in [
+        object::BinaryFormat::Elf,
+        object::BinaryFormat::MachO,
+        object::BinaryFormat::Coff,
+    ] {
+        for (metadata, embedded) in [
+            (&b"\0/checkout\xc1\x14/checkout/src/lib.rs\xc1"[..], false),
+            (b"\0/checkout/assets\xc1", true),
+        ] {
+            let library = object_with(format, ".rustc", SectionKind::Data, metadata);
+            assert_eq!(
+                records_manifest_directory(true, "libpaths.so", &library),
+                embedded,
+                "{format:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn where_a_windows_program_keeps_its_debug_information_does_not_count() {
+    let record = [
+        &b"\0\0\0\0RSDS"[..],
+        &[7; 20],
+        b"/checkout/target/debug/deps/paths.pdb\0",
+    ]
+    .concat();
+    let program = |contents: &[u8]| {
+        object_with(
+            object::BinaryFormat::Coff,
+            ".rdata",
+            SectionKind::ReadOnlyData,
+            contents,
+        )
+    };
+    assert!(!records_manifest_directory(
+        true,
+        "paths.exe",
+        &program(&record)
+    ));
+    let both = [&record[..], b"/checkout/assets\0"].concat();
+    assert!(records_manifest_directory(
+        true,
+        "paths.exe",
+        &program(&both)
+    ));
+    assert!(!records_manifest_directory(
+        true,
+        "paths.pdb",
+        b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0/checkout/src/lib.rs\0"
+    ));
 }

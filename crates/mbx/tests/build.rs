@@ -12936,8 +12936,8 @@ fn a_test_holding_paths_a_proc_macro_read_is_not_restored_in_another_checkout() 
     }
 }
 
-/// A workspace whose `direct`, `generic` and `app` members put their package
-/// directory into generated code, while `plain` does not.
+/// A workspace whose `direct`, `generic`, `constant` and `app` members put their
+/// package directory into generated code, while `plain` does not.
 fn write_workspace_with_macro_read_directories(path: &Path) {
     let member = |name: &str, dependencies: &str, source: (&str, &str)| {
         let root = path.join(name);
@@ -12953,7 +12953,7 @@ fn write_workspace_with_macro_read_directories(path: &Path) {
     };
     std::fs::write(
         path.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"macros\", \"direct\", \"generic\", \"plain\", \"app\"]\nresolver = \"2\"\n",
+        "[workspace]\nmembers = [\"macros\", \"direct\", \"generic\", \"constant\", \"plain\", \"app\"]\nresolver = \"2\"\n",
     )
     .unwrap();
     member(
@@ -12961,7 +12961,7 @@ fn write_workspace_with_macro_read_directories(path: &Path) {
         "[lib]\nproc-macro = true\n",
         (
             "src/lib.rs",
-            "#[proc_macro]\npub fn directory(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    format!(\"{:?}\", std::env::var(\"CARGO_MANIFEST_DIR\").unwrap() + \"/assets\").parse().unwrap()\n}\n",
+            "#[proc_macro]\npub fn directory(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    format!(\"{:?}\", std::env::var(\"CARGO_MANIFEST_DIR\").unwrap() + \"/assets\").parse().unwrap()\n}\n\n#[proc_macro]\npub fn package(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    format!(\"{:?}\", std::env::var(\"CARGO_MANIFEST_DIR\").unwrap()).parse().unwrap()\n}\n",
         ),
     );
     let macros = "[dependencies]\nmacros = { path = \"../macros\" }\n";
@@ -12981,6 +12981,15 @@ fn write_workspace_with_macro_read_directories(path: &Path) {
             "pub fn directory<T: From<&'static str>>() -> T {\n    macros::directory!().into()\n}\n",
         ),
     );
+    // Only the metadata of this one holds the directory.
+    member(
+        "constant",
+        macros,
+        (
+            "src/lib.rs",
+            "pub const DIRECTORY: &str = macros::package!();\n",
+        ),
+    );
     member(
         "plain",
         "",
@@ -12992,11 +13001,11 @@ fn write_workspace_with_macro_read_directories(path: &Path) {
     member(
         "app",
         &format!(
-            "{macros}direct = {{ path = \"../direct\" }}\ngeneric = {{ path = \"../generic\" }}\nplain = {{ path = \"../plain\" }}\n"
+            "{macros}direct = {{ path = \"../direct\" }}\ngeneric = {{ path = \"../generic\" }}\nconstant = {{ path = \"../constant\" }}\nplain = {{ path = \"../plain\" }}\n"
         ),
         (
             "src/main.rs",
-            "fn main() {\n    plain::first(&[1]);\n    println!(\"{}\", direct::directory());\n    println!(\"{}\", generic::directory::<String>());\n    println!(\"{}\", macros::directory!());\n}\n",
+            "fn main() {\n    plain::first(&[1]);\n    println!(\"{}\", direct::directory());\n    println!(\"{}\", generic::directory::<String>());\n    println!(\"{}/assets\", constant::DIRECTORY);\n    println!(\"{}\", macros::directory!());\n}\n",
         ),
     );
     generate_lockfile(path);
@@ -13004,28 +13013,40 @@ fn write_workspace_with_macro_read_directories(path: &Path) {
 
 #[test]
 fn a_crate_holding_its_directory_from_a_proc_macro_is_not_restored_in_another_checkout() {
-    let store = tempfile::tempdir().unwrap();
-    let reports = tempfile::tempdir().unwrap();
-    let checkouts = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    for (index, checkout) in checkouts.iter().enumerate() {
-        write_workspace_with_macro_read_directories(checkout.path());
-        let (stats, _) = cargo_with(
-            checkout.path(),
-            store.path(),
-            &reports.path().join(format!("{index}.json")),
-            &["build", "--offline"],
-            &[],
-        );
-        // `macros` and `plain` hold no path of this checkout.
-        assert_eq!(count(&stats, "hits"), 2 * index as u64, "{stats}");
-        let output = std::process::Command::new(checkout.path().join("target/debug/app"))
-            .output()
-            .unwrap();
-        let printed = String::from_utf8(output.stdout).unwrap();
-        let expected: Vec<String> = ["direct", "generic", "app"]
-            .map(|member| format!("{}/assets", checkout.path().join(member).display()))
-            .to_vec();
-        assert_eq!(printed.lines().collect::<Vec<_>>(), expected);
+    // Cargo marks only `app` as selected, and without the scheduler nothing else
+    // says which packages are in the workspace.
+    for scheduler in ["1", "0"] {
+        let store = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let checkouts = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        for (index, checkout) in checkouts.iter().enumerate() {
+            write_workspace_with_macro_read_directories(checkout.path());
+            let (stats, _) = cargo_with(
+                checkout.path(),
+                store.path(),
+                &reports.path().join(format!("{index}.json")),
+                &["build", "--offline", "-p", "app"],
+                &[("MBX_SCHEDULER", scheduler)],
+            );
+            // `macros` and `plain` hold no path of this checkout.
+            assert_eq!(count(&stats, "hits"), 2 * index as u64, "{stats}");
+            let output = std::process::Command::new(checkout.path().join("target/debug/app"))
+                .output()
+                .unwrap();
+            let printed = String::from_utf8(output.stdout).unwrap();
+            // Cargo may spell the way to the checkout differently.
+            let printed: Vec<PathBuf> = printed
+                .lines()
+                .map(|line| {
+                    Path::new(line.strip_suffix("/assets").unwrap())
+                        .canonicalize()
+                        .unwrap()
+                })
+                .collect();
+            let expected = ["direct", "generic", "constant", "app"]
+                .map(|member| checkout.path().join(member).canonicalize().unwrap());
+            assert_eq!(printed, expected);
+        }
     }
 }
 

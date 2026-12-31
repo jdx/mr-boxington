@@ -30,7 +30,7 @@ const KIND: &str = "proc-macro";
 const SUFFIX: &str = ".mbx-action";
 /// Where rustc looks for a dynamic library's crate metadata, in every object
 /// format it writes.
-const METADATA_SECTION: &str = ".rustc";
+pub(crate) const METADATA_SECTION: &str = ".rustc";
 
 /// The record kept beside a proc macro.
 #[derive(Serialize, Deserialize)]

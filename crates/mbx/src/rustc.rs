@@ -1335,7 +1335,7 @@ fn compile_cached(
             .filter(|path| path.is_file());
         embedded_paths_failure = crate::embedded_paths::record_embedded(
             &invocation,
-            session::workspace::compiling_member(),
+            crate::embedded_paths::moves_with_checkout(),
             std::env::vars_os(),
             files,
             &working_dir.join(&outputs.dep_info),
@@ -5272,7 +5272,7 @@ fn unrecorded_inputs(
         .environment
         .extend(crate::embedded_paths::key_entries(
             invocation,
-            session::workspace::compiling_member(),
+            crate::embedded_paths::moves_with_checkout(),
             std::env::vars_os(),
         ));
     unrecorded

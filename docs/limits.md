@@ -304,9 +304,9 @@ compiles them under the rules above.
 
 rustc does not report a variable that a proc macro reads with `std::env::var`,
 so the key does not cover it. The paths that Cargo sets for this checkout are the
-exception: `CARGO_MANIFEST_DIR` in a workspace crate, and `CARGO_TARGET_TMPDIR`
-and `CARGO_BIN_EXE_<name>` in an integration test or benchmark. mbx searches what
-rustc wrote for them:
+exception: `CARGO_MANIFEST_DIR` in a workspace or path crate, and
+`CARGO_TARGET_TMPDIR` and `CARGO_BIN_EXE_<name>` in an integration test or
+benchmark. mbx searches what rustc wrote for them:
 
 - A crate that contains one of them is keyed by it, so another checkout compiles
   its own. A crate that contains none is still shared. The paths of source files
