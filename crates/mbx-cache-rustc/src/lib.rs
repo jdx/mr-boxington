@@ -45,7 +45,8 @@ mod dep_info;
 const NIX_STORE_ROOT: &str = "/nix/store";
 
 pub use dep_info::{
-    DepInfoCommand, DiscoveredInputs, RustcDepInfo, redact_environment, restore_environment,
+    DepInfoCommand, DiscoveredInputs, RustcDepInfo, environment_record_line, redact_environment,
+    restore_environment,
 };
 
 /// Schema version embedded in canonical rustc action descriptors.
@@ -608,6 +609,15 @@ impl RustcInvocation {
             })
     }
 
+    /// Whether this invocation links a program, such as a test, rather than a
+    /// library or proc macro.
+    pub fn links_program(&self) -> bool {
+        matches!(
+            self.link_output,
+            LinkOutput::NativeExecutable | LinkOutput::WasmExecutable
+        )
+    }
+
     /// Whether this invocation links a native artifact, whose key must
     /// therefore describe the linker that produced it.
     pub fn links_natively(&self) -> bool {
@@ -871,6 +881,20 @@ impl RustcInvocation {
                 _ => None,
             })
             == Some("native")
+    }
+
+    /// Whether rustc is asked to optimize. The last setting wins, as it does in
+    /// rustc, where `-O` is `opt-level=3`.
+    pub fn is_optimized(&self) -> bool {
+        self.arguments
+            .iter()
+            .rev()
+            .find_map(|argument| match argument {
+                Argument::Plain(value) if value == "-O" => Some("3"),
+                Argument::Plain(value) => value.strip_prefix("--codegen=opt-level="),
+                _ => None,
+            })
+            .is_some_and(|level| level != "0")
     }
 
     /// Whether the crate can name `name` as a dependency of its own.

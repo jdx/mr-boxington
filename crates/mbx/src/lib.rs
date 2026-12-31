@@ -30,6 +30,7 @@ pub mod cli;
 pub mod config;
 #[doc(hidden)]
 pub mod doctor;
+mod embedded_paths;
 pub(crate) mod events;
 #[doc(hidden)]
 pub mod explain;

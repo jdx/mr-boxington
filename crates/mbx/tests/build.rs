@@ -12838,6 +12838,197 @@ fn damaged_shared_out_dir_falls_back_in_a_second_checkout() {
     }
 }
 
+/// A package whose `paths` test holds two paths that a proc macro read from
+/// Cargo's environment, which rustc does not report, and whose `plain` test
+/// holds neither.
+fn write_project_with_macro_read_paths(path: &Path) {
+    for directory in ["src", "tests", "macros/src"] {
+        std::fs::create_dir_all(path.join(directory)).unwrap();
+    }
+    for (file, contents) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmacros = { path = \"macros\" }\n",
+        ),
+        ("src/main.rs", "fn main() {}\n"),
+        (
+            "macros/Cargo.toml",
+            "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+        ),
+        (
+            "macros/src/lib.rs",
+            r#"use proc_macro::{Literal, TokenStream, TokenTree};
+
+#[proc_macro]
+pub fn variable(name: TokenStream) -> TokenStream {
+    let value = std::env::var(name.to_string()).unwrap();
+    TokenTree::Literal(Literal::string(&value)).into()
+}
+"#,
+        ),
+        (
+            "tests/paths.rs",
+            r#"#[test]
+fn paths_are_in_this_checkout() {
+    // Cargo sets this again when it runs a test.
+    let checkout = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    for path in [
+        macros::variable!(CARGO_TARGET_TMPDIR),
+        macros::variable!(CARGO_BIN_EXE_tool),
+    ] {
+        assert!(path.starts_with(&checkout), "{path} is not in {checkout}");
+    }
+}
+"#,
+        ),
+        ("tests/plain.rs", "#[test]\nfn passes() {}\n"),
+    ] {
+        std::fs::write(path.join(file), contents).unwrap();
+    }
+    generate_lockfile(path);
+}
+
+#[test]
+fn a_test_holding_paths_a_proc_macro_read_is_not_restored_in_another_checkout() {
+    // The optimizer can hide a path from the search, so an optimized test is
+    // compiled in each checkout whether or not it holds one.
+    for (profile, hits, misses) in [(None, 3, 1), (Some("--release"), 2, 2)] {
+        let store = tempfile::tempdir().unwrap();
+        let reports = tempfile::tempdir().unwrap();
+        let checkouts = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let arguments: Vec<&str> = ["test", "--offline", "--test", "paths", "--test", "plain"]
+            .into_iter()
+            .chain(profile)
+            .collect();
+        for checkout in &checkouts {
+            write_project_with_macro_read_paths(checkout.path());
+        }
+        cargo_with(
+            checkouts[0].path(),
+            store.path(),
+            &reports.path().join("first.json"),
+            &arguments,
+            &[],
+        );
+        let (stats, _) = cargo_with(
+            checkouts[1].path(),
+            store.path(),
+            &reports.path().join("second.json"),
+            &arguments,
+            &[],
+        );
+        assert_eq!(
+            (count(&stats, "hits"), count(&stats, "misses")),
+            (hits, misses),
+            "{profile:?}: {stats}"
+        );
+
+        // The first checkout's own results still answer for it.
+        wipe_target(checkouts[0].path());
+        let (stats, _) = cargo_with(
+            checkouts[0].path(),
+            store.path(),
+            &reports.path().join("again.json"),
+            &arguments,
+            &[],
+        );
+        assert_eq!(count(&stats, "hits"), 4, "{profile:?}: {stats}");
+    }
+}
+
+/// A workspace whose `direct`, `generic` and `app` members put their package
+/// directory into generated code, while `plain` does not.
+fn write_workspace_with_macro_read_directories(path: &Path) {
+    let member = |name: &str, dependencies: &str, source: (&str, &str)| {
+        let root = path.join(name);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n{dependencies}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join(source.0), source.1).unwrap();
+    };
+    std::fs::write(
+        path.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"macros\", \"direct\", \"generic\", \"plain\", \"app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        "macros",
+        "[lib]\nproc-macro = true\n",
+        (
+            "src/lib.rs",
+            "#[proc_macro]\npub fn directory(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    format!(\"{:?}\", std::env::var(\"CARGO_MANIFEST_DIR\").unwrap() + \"/assets\").parse().unwrap()\n}\n",
+        ),
+    );
+    let macros = "[dependencies]\nmacros = { path = \"../macros\" }\n";
+    member(
+        "direct",
+        macros,
+        (
+            "src/lib.rs",
+            "pub fn directory() -> String {\n    macros::directory!().to_string()\n}\n",
+        ),
+    );
+    member(
+        "generic",
+        macros,
+        (
+            "src/lib.rs",
+            "pub fn directory<T: From<&'static str>>() -> T {\n    macros::directory!().into()\n}\n",
+        ),
+    );
+    member(
+        "plain",
+        "",
+        (
+            "src/lib.rs",
+            "pub fn first(values: &[u8]) -> u8 {\n    values[0]\n}\n",
+        ),
+    );
+    member(
+        "app",
+        &format!(
+            "{macros}direct = {{ path = \"../direct\" }}\ngeneric = {{ path = \"../generic\" }}\nplain = {{ path = \"../plain\" }}\n"
+        ),
+        (
+            "src/main.rs",
+            "fn main() {\n    plain::first(&[1]);\n    println!(\"{}\", direct::directory());\n    println!(\"{}\", generic::directory::<String>());\n    println!(\"{}\", macros::directory!());\n}\n",
+        ),
+    );
+    generate_lockfile(path);
+}
+
+#[test]
+fn a_crate_holding_its_directory_from_a_proc_macro_is_not_restored_in_another_checkout() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let checkouts = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    for (index, checkout) in checkouts.iter().enumerate() {
+        write_workspace_with_macro_read_directories(checkout.path());
+        let (stats, _) = cargo_with(
+            checkout.path(),
+            store.path(),
+            &reports.path().join(format!("{index}.json")),
+            &["build", "--offline"],
+            &[],
+        );
+        // `macros` and `plain` hold no path of this checkout.
+        assert_eq!(count(&stats, "hits"), 2 * index as u64, "{stats}");
+        let output = std::process::Command::new(checkout.path().join("target/debug/app"))
+            .output()
+            .unwrap();
+        let printed = String::from_utf8(output.stdout).unwrap();
+        let expected: Vec<String> = ["direct", "generic", "app"]
+            .map(|member| format!("{}/assets", checkout.path().join(member).display()))
+            .to_vec();
+        assert_eq!(printed.lines().collect::<Vec<_>>(), expected);
+    }
+}
+
 /// A proc macro linked twice from the same inputs need not have the same bytes,
 /// and a checkout holding the other copy must still hit for what expands it.
 #[test]

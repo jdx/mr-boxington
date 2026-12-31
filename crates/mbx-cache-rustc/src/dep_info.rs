@@ -1441,6 +1441,16 @@ pub fn restore_environment(
     Ok(restored)
 }
 
+/// The `# env-dep:` line rustc would write for a crate that read `value` from
+/// the variable `name`.
+pub fn environment_record_line(name: &str, value: &str) -> String {
+    format!(
+        "# env-dep:{}={}\n",
+        escape_environment(name),
+        escape_environment(value)
+    )
+}
+
 /// The escaped name, escaped value, and line ending of an `# env-dep:` record
 /// that carries a value.
 fn environment_record(line: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {

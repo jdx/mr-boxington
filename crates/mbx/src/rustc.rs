@@ -1324,6 +1324,24 @@ fn compile_cached(
             "dep-info still names its outputs relatively: {error}"
         ));
     }
+    // Before anything builds a key from the dep-info. Without the record the
+    // key would let another checkout restore an output that names this one.
+    let mut embedded_paths_failure = None;
+    if output.status.success() {
+        let files = outputs
+            .files
+            .iter()
+            .map(|path| working_dir.join(path))
+            .filter(|path| path.is_file());
+        embedded_paths_failure = crate::embedded_paths::record_embedded(
+            &invocation,
+            session::workspace::compiling_member(),
+            std::env::vars_os(),
+            files,
+            &working_dir.join(&outputs.dep_info),
+        )
+        .err();
+    }
     // The linker was given the output directory through `target`, which the
     // debug map's prefix does not cover. Name those objects as it would have,
     // before anything reads or stores the program. A program that could not be
@@ -1803,6 +1821,9 @@ fn compile_cached(
                         record_learned_baseline(&compilation, &discovered);
                     }
                     prefix_linkers.require_unchanged()?;
+                    if let Some(error) = &embedded_paths_failure {
+                        bail!("it may hold a path that its key does not: {error:#}");
+                    }
                     if let Some(error) = &debug_map_failure {
                         bail!("its debug map was not made relative: {error:#}");
                     }
@@ -5247,6 +5268,13 @@ fn unrecorded_inputs(
     unrecorded
         .inputs
         .extend(crate::macro_files::package_input(invocation, working_dir)?);
+    unrecorded
+        .environment
+        .extend(crate::embedded_paths::key_entries(
+            invocation,
+            session::workspace::compiling_member(),
+            std::env::vars_os(),
+        ));
     unrecorded
         .environment
         .extend(compiler_files(rustc, working_dir, invocation)?);
