@@ -300,6 +300,30 @@ An [exported cache](/github-action#closure-bundles-for-action-transports) leaves
 out Cargo's scheduler state for these crates. The next build restores or
 compiles them under the rules above.
 
+## Proc macros that read a path from the environment
+
+rustc does not report a variable that a proc macro reads with `std::env::var`,
+so the key does not cover it. The paths that Cargo sets for this checkout are the
+exception: `CARGO_MANIFEST_DIR` in a workspace or path crate, and
+`CARGO_TARGET_TMPDIR` and `CARGO_BIN_EXE_<name>` in an integration test or
+benchmark. mbx searches what rustc wrote for them:
+
+- A crate that contains one of them is keyed by it, so another checkout compiles
+  its own. A crate that contains none is still shared. The paths of source files
+  that rustc itself writes, such as those in debug information, do not count.
+- An optimized test or benchmark is always keyed by its test directory and
+  program paths, because the optimizer can hide a path from the search. It is
+  shared only between checkouts whose target directories have the same path.
+
+Two cases are not noticed, and a restored crate can then hold another checkout's
+path:
+
+- The macro changes the path first, such as by taking its parent directory.
+- An optimized crate holds `CARGO_MANIFEST_DIR` in a form the search misses.
+
+Read the variable with `env!` in the crate itself where you can: rustc reports
+that.
+
 ## Cached results can contain environment values
 
 A Rust compilation's key covers each variable it reads, through `env!` or

@@ -39,7 +39,7 @@ mbx-cache-cargo = { path = "../mbx-cache-cargo", version = "0.3.34", default-fea
 mbx-cache-cc = { path = "../mbx-cache-cc", version = "0.27.1", default-features = false }
 mbx-cache-rustc = { path = "../mbx-cache-rustc", version = "0.27.1", default-features = false }
 mbx-cache-store = { path = "../mbx-cache-store", version = "0.3.9", default-features = false }
-object = { version = "0.41", default-features = false, features = ["read_core", "std", "elf", "macho", "pe"] }
+object = { version = "0.41", default-features = false, features = ["read_core", "std", "archive", "elf", "macho", "pe"] }
 rand = "0.10"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 reflink-copy = "0.1"
