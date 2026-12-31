@@ -97,8 +97,10 @@ successful releases:
 - **`RELEASE_PLZ_TOKEN`** — a PAT with `contents: write` and
   `pull-requests: write`. The default `GITHUB_TOKEN` cannot be used: pushes made
   with it do not trigger workflows, so the release PR would never run CI.
-- **`ANTHROPIC_API_KEY`** — optional, used by Communiqué to replace the draft's
-  release-plz changelog with editorialized release notes. Without it (or when
+- **`ANTHROPIC_FEDERATION_RULE_ID`** and **`ANTHROPIC_ORGANIZATION_ID`** —
+  optional repository variables that let Communiqué sign in to Claude through
+  GitHub OIDC. It replaces the draft's release-plz changelog with
+  editorialized release notes. Without them (or when
   generation fails), publishing continues with the original notes. Communiqué
   is locked in `mise.lock`; update that pin deliberately with `mise lock`.
 - **`CERTIFICATES_P12`** and **`CERTIFICATES_P12_PASS`** — the base64-encoded
