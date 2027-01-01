@@ -20,7 +20,7 @@ on:
         description: Project to build
         required: true
         type: choice
-        options: [hk, aube, mise]
+        options: [hk, aube, mise, guichet, entrepot]
       trials:
         description: Measured jobs per tool and case
         required: false

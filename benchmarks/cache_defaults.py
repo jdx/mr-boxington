@@ -12,27 +12,13 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-import ci_caches
+from ci_caches import SUBJECTS, TOOLCHAIN
 
 REPO = "jdx/mr-boxington"
 WORKFLOW = "bench-ci-caches.yml"
 ROWS = ("cargo", "released", "candidate")
 # A Rust edit with the same dependency key, then a different lockfile. Use
 # the same controls as the published comparison, without changing its schema.
-SUBJECTS = {
-    **ci_caches.SUBJECTS,
-    "guichet": {
-        "repository": "jdx/guichet",
-        "parent": "13d498266d766fb120f82b774ed240ff289992ba",
-        # Includes the deletion of cliff.toml beside the unchanged lockfile.
-        "child": "c16af348807fa00d05760440b4fb9d29cc7d2e84",
-    },
-    "entrepot": {
-        "repository": "jdx/entrepot",
-        "parent": "b9170d795a149233a8803635cf783aa1c28b7bec",
-        "child": "6eb43a7acc21819fcdebc5a7281ea31d31fa1471",
-    },
-}
 DEPENDENCIES = {
     # Guichet rolls back one dependency change from its seed.
     "guichet": "80b24cb6e3ae4b632ebdac6c7f48269d9ad032af",
@@ -70,7 +56,7 @@ def plan(experiment):
             scenario=scenario,
             repository=SUBJECTS[subject]["repository"],
             ref=scenarios(subject)[scenario],
-            toolchain=ci_caches.TOOLCHAIN,
+            toolchain=TOOLCHAIN,
             row=row,
             generation=f"ci-defaults-{nonce}-{row}",
             suffix=suffix,
@@ -153,7 +139,9 @@ def entries(nonce, branch):
 def dispatch(branch, sha, experiment):
     run = api(
         f"actions/workflows/{WORKFLOW}/dispatches",
-        "-f", f"ref={branch}", "-f", f"inputs[defaults]={experiment}",
+        "-f", f"ref={branch}",
+        "-f", f"inputs[subject]={experiment.split('/')[0]}",
+        "-f", f"inputs[defaults]={experiment}",
         "-F", "return_run_details=true",
     )
     print(experiment, run["html_url"], flush=True)
