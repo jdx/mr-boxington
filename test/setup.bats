@@ -642,6 +642,8 @@ document() {
 }
 
 @test "path installs preserve build fingerprints with shared target directories" {
+  # Use Cargo’s per-crate status lines to detect unexpected rebuilds.
+  export MBX_DISPLAY=plain
   unset CC CXX HOST_CC HOST_CXX RUSTC_WRAPPER CARGO_TARGET_DIR
   export MBX_CC=true
   local project="$BATS_TEST_TMPDIR/install-project"

@@ -597,6 +597,8 @@ EOF
   run env CI=true MBX_STATS_REPORT="$PWD/stats.json" "$MBX_BIN" check --offline
   assert_success
   refute_output --partial "first build on this machine"
+  assert_output --partial "mbx[build]: finished"
+  refute_output --partial "Checking ci-output"
   assert_output --partial "object cache:"
   assert_output --partial "no usable prior inputs or matching prediction"
   assert_output --partial "Cargo artifact reuse and CI cache archive transfers"
@@ -727,6 +729,8 @@ JSON
 }
 
 @test "an adopted target directory keeps its build fresh" {
+  # Use Cargo’s per-crate status lines to detect unexpected rebuilds.
+  export MBX_DISPLAY=plain
   cargo init --lib --vcs none fresh-project
   cd fresh-project
   # Placement off, so the build fills a real directory for adopt to move.
@@ -749,6 +753,8 @@ JSON
 }
 
 @test "a build adopts an existing target directory without prompting" {
+  # Use Cargo’s per-crate status lines to detect unexpected rebuilds.
+  export MBX_DISPLAY=plain
   cargo init --lib --vcs none built-project
   cd built-project
   MBX_TARGET_VIEWS=false run "$MBX_BIN" build
