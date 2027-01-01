@@ -32,7 +32,11 @@ chk = "check"
             r#"fn main() {assert_eq!(std::env::var("CLX_PARENT_ID").unwrap(), "compile");}"#,
             true,
         ),
-        ("check", "fn broken(", false),
+        (
+            "check",
+            r#"compile_error!("private-diagnostic"); fn main() {}"#,
+            false,
+        ),
     ] {
         fs::write(root.join("src/main.rs"), source).unwrap();
         let mut cmd = Command::new("sh");
@@ -49,16 +53,25 @@ chk = "check"
             .env("CLX_PARENT_ID", "compile")
             .env_remove("CLX_NO_PROGRESS")
             .env_remove("CARGO_TERM_PROGRESS_WHEN")
-            .env_remove("RUST_LOG")
+            .env("MBX_LOG", "info")
             .output()
             .unwrap();
-        assert_eq!(output.status.success(), success, "{output:?}");
+        assert_eq!(
+            output.status.code(),
+            Some(if success { 0 } else { 101 }),
+            "{output:?}"
+        );
+        if !success {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("private-diagnostic"), "{stderr}");
+        }
         let wire = String::from_utf8(output.stdout).unwrap();
         if command == "c" {
             assert!(wire.is_empty(), "quiet alias emitted {wire}");
             continue;
         }
         assert!(!wire.contains("private-project"));
+        assert!(!wire.contains("private-diagnostic"));
         let events: Vec<serde_json::Value> = wire
             .lines()
             .map(|s| serde_json::from_str(s).unwrap())
