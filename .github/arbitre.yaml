@@ -5,3 +5,9 @@ self-hosted-runner:
     - namespace-profile-endev-linux-arm64;overrides.cache-tag=cache
     - namespace-profile-endev-macos-arm64;overrides.cache-tag=cache
     - namespace-profile-endev-linux-amd64-xlarge;overrides.cache-tag=cache
+
+rules:
+  unpinned-uses:
+    policies:
+      # Our own shared workflows follow `v1`, which moves with each release.
+      jdx/workflows: ref-pin
