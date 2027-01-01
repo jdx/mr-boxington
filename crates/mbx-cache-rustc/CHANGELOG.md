@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.2](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.27.1...mbx-cache-rustc-v0.27.2) - 2027-01-01
+
+### Fixed
+
+- *(cache)* keep proc macros' checkout paths out of other checkouts ([#1459](https://github.com/jdx/mr-boxington/pull/1459))
+
 ## [0.27.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-rustc-v0.27.0...mbx-cache-rustc-v0.27.1) - 2026-12-29
 
 ### Fixed

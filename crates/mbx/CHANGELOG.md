@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.2](https://github.com/jdx/mr-boxington/compare/v2.7.1...v2.7.2) - 2027-01-01
+
+### Fixed
+
+- *(cache)* keep proc macros' checkout paths out of other checkouts ([#1459](https://github.com/jdx/mr-boxington/pull/1459))
+- *(cache)* rebuild when a file behind a DEP_* path changes ([#1450](https://github.com/jdx/mr-boxington/pull/1450))
+- *(build-server)* keep other local users out of clients' sources ([#1453](https://github.com/jdx/mr-boxington/pull/1453))
+- *(cache)* let accounts in one group share a cache ([#1451](https://github.com/jdx/mr-boxington/pull/1451))
+
+### Other
+
+- *(deps)* update usage to v8 ([#1446](https://github.com/jdx/mr-boxington/pull/1446))
+
 ## [2.7.1](https://github.com/jdx/mr-boxington/compare/v2.7.0...v2.7.1) - 2026-12-29
 
 ### Fixed
