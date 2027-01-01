@@ -188,12 +188,9 @@ fn parse_stat_ticks(stat: &str) -> Option<u64> {
         .try_fold(0u64, |sum, value| Some(sum.saturating_add(value?)))
 }
 
-/// The children of every thread of `pid`.
-///
-/// Read from `/proc/<pid>/task/<tid>/children` where the kernel offers it,
-/// and otherwise from every process's parent in `/proc/<pid>/stat`.
+/// Best-effort lookup without scanning unrelated processes.
 #[cfg(target_os = "linux")]
-fn children(pid: u32) -> Vec<u32> {
+pub(crate) fn task_children(pid: u32) -> Option<Vec<u32>> {
     if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
         let mut found = Vec::new();
         let mut listed = false;
@@ -207,8 +204,20 @@ fn children(pid: u32) -> Vec<u32> {
             }
         }
         if listed {
-            return found;
+            return Some(found);
         }
+    }
+    None
+}
+
+/// The children of every thread of `pid`.
+///
+/// Read from `/proc/<pid>/task/<tid>/children` where the kernel offers it,
+/// and otherwise from every process's parent in `/proc/<pid>/stat`.
+#[cfg(target_os = "linux")]
+fn children(pid: u32) -> Vec<u32> {
+    if let Some(children) = task_children(pid) {
+        return children;
     }
     let Ok(processes) = std::fs::read_dir("/proc") else {
         return Vec::new();

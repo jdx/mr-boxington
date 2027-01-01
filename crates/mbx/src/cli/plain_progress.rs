@@ -12,6 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+pub(super) mod compact;
+#[cfg(unix)]
+mod linker;
+
 const MAX_SCAN_LINE_BYTES: usize = 4096;
 /// Upper bound on bytes forwarded after Cargo exits, well above any OS pipe
 /// buffer + channel queue Cargo could leave behind, so a slow consumer never
@@ -199,6 +204,30 @@ fn run_cargo_watching_stderr(
     if should_preserve_terminal_color(cwd, expanded, &environment) {
         environment.insert("CARGO_TERM_COLOR".into(), "always".into());
     }
+    let mut out = std::io::stderr();
+    stream_stderr(
+        cargo,
+        arguments,
+        environment,
+        Some(stop_progress),
+        |_, bytes| {
+            if !bytes.is_empty() {
+                let _ = out.write_all(bytes);
+                let _ = out.flush();
+            }
+        },
+    )
+}
+
+// The callback also receives empty ticks while Cargo is quiet. Both displays
+// share the same post-exit limits for descendants that retain stderr.
+fn stream_stderr(
+    cargo: &OsStr,
+    arguments: &[String],
+    environment: BTreeMap<String, String>,
+    stop_progress: Option<ProgressStop>,
+    mut consume: impl FnMut(u32, &[u8]),
+) -> Result<ExitCode> {
     let mut command = Command::new(cargo);
     command.args(arguments);
     command.envs(environment);
@@ -211,15 +240,17 @@ fn run_cargo_watching_stderr(
         std::thread::spawn(move || {
             let mut buffer = [0u8; 8192];
             let mut scanner = BuildPhaseScanner::default();
-            let mut stopped = false;
+            let mut stop = stop_progress;
             loop {
                 match stderr.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(n) => {
                         let chunk = &buffer[..n];
-                        if !stopped && scanner.feed(chunk) {
-                            stopped = true;
-                            stop_progress.stop();
+                        if stop.is_some()
+                            && scanner.feed(chunk)
+                            && let Some(handle) = stop.take()
+                        {
+                            handle.stop();
                         }
                         if chunks_tx.send(chunk.to_vec()).is_err() {
                             break;
@@ -234,7 +265,7 @@ fn run_cargo_watching_stderr(
         drop(chunks_tx);
     }
 
-    let mut out = std::io::stderr();
+    let pid = child.id();
     let mut exit_status = None;
     let mut post_exit_idle = Duration::ZERO;
     let mut post_exit_wait = Duration::ZERO;
@@ -257,8 +288,7 @@ fn run_cargo_watching_stderr(
                     post_exit_idle = Duration::ZERO;
                     post_exit_bytes = post_exit_bytes.saturating_add(chunk.len());
                 }
-                let _ = out.write_all(&chunk);
-                let _ = out.flush();
+                consume(pid, &chunk);
                 if exit_status.is_some()
                     && (post_exit_wait >= Duration::from_secs(5)
                         || post_exit_bytes >= MAX_POST_EXIT_BYTES)
@@ -267,14 +297,14 @@ fn run_cargo_watching_stderr(
                         let Ok(queued) = chunks_rx.try_recv() else {
                             break;
                         };
-                        let _ = out.write_all(&queued);
-                        let _ = out.flush();
+                        consume(pid, &queued);
                     }
                     break;
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                consume(pid, &[]);
                 if exit_status.is_some() {
                     let waited = wait_started.elapsed();
                     post_exit_idle += waited;

@@ -853,8 +853,14 @@ fn cargo_on_this_machine(
                 )
         };
         #[cfg(unix)]
+        let compact = !settings.plain_output
+            && progress_eligible()
+            && super::plain_progress::compact::enabled(
+                &invocation_dir(&working_dir, &expanded), &expanded, &environment,
+            );
+        #[cfg(unix)]
         let hosted = (clx_protocol::descriptor().is_some() && progress_eligible())
-            .then(|| clx_protocol::Activity::start("mbx cache"))
+            .then(|| clx_protocol::Activity::start(if compact { "Cargo" } else { "mbx cache" }))
             .flatten();
         // Check before any runner can spawn Cargo. The pretty and plain
         // runners spawn it themselves, bypassing run_cargo's check.
@@ -862,13 +868,25 @@ fn cargo_on_this_machine(
             Ok(ExitCode::from(INTERRUPTED_EXIT_CODE))
         } else {
             #[cfg(unix)]
-            let hosted_status = hosted.as_ref().map(|job| {
-                super::plain_progress::hosted(
-                    job,
+            let hosted_status = if compact {
+                Some(super::plain_progress::compact::run(
+                    &cargo,
+                    &invocation_dir(&working_dir, &expanded),
+                    cargo_arguments,
+                    &expanded,
+                    environment.clone(),
+                    hosted.as_ref(),
                     || session.progress_stats(),
-                    || run_cargo(&cargo, cargo_arguments, environment.clone()),
-                )
-            });
+                ))
+            } else {
+                hosted.as_ref().map(|job| {
+                    super::plain_progress::hosted(
+                        job,
+                        || session.progress_stats(),
+                        || run_cargo(&cargo, cargo_arguments, environment.clone()),
+                    )
+                })
+            };
             #[cfg(not(unix))]
             let hosted_status: Option<Result<ExitCode>> = None;
             if let Some(status) = hosted_status {
@@ -922,6 +940,17 @@ fn cargo_on_this_machine(
 
         let stats = match session.finish().await {
             Ok(stats) => {
+                // Keep standalone CI's cache diagnostics, explicitly requested
+                // summaries and the on-disk stats report.
+                #[cfg(unix)]
+                let summary = if compact
+                    && (hosted.is_some() || !policy::is_ci())
+                    && matches!(summary, SummaryStyle::Auto)
+                {
+                    SummaryStyle::Off
+                } else {
+                    summary
+                };
                 crate::session::display_stats(&stats, config, summary);
                 Some(stats)
             }

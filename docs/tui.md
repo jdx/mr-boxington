@@ -212,7 +212,7 @@ mbx uses the display only when all of these hold:
   `--color`, or `--config` option.
 - `MBX_LOG` does not enable debug logging.
 
-Otherwise, or if mbx cannot start the display, Cargo prints its usual output. To
+Outside the compact mode below, Cargo prints its usual output if mbx cannot start the display. To
 turn the display off, set [`display`](/configuration#display) to `plain` with
 `mbx settings set display plain`, or set `MBX_DISPLAY=plain` for one command.
 Plain output also hides Cargo's own progress bar.
@@ -233,9 +233,36 @@ Set [`pretty_inspect`](/configuration#pretty-inspect) to `true`
 (`MBX_PRETTY_INSPECT=1`) to open the browser after successful builds with
 warnings too. Compiler errors and warnings stay in the scrollback either way.
 
+### Cargo progress in mise and CI
+
+On Unix, [route Cargo through mbx](/setup) and run a normal `cargo build`,
+`cargo check`, or `cargo clippy` in a CLX-enabled mise task. The task display
+gets Cargo's completed and total build units, along with cache hits and misses.
+A crate can have several units. Fast builds may finish before Cargo reports a
+total. In that case mbx leaves the count out. Recorded CLX events contain
+aggregate progress only. Crate names, paths and compiler diagnostics stay
+out of the events.
+
+In CI and agent sessions (`AI_AGENT`, `CODEX_THREAD_ID`, or `CLAUDECODE`), mbx
+prints milestones to stderr when Cargo first reports a total and as the build
+crosses each quarter. Longer builds get periodic updates. Each line shows up
+to three of the longest-running targets visible in Cargo's current progress
+bar. A target's timer starts when it appears and resets if Cargo drops it from
+the list. A percentage measures completed units across the build. The timer
+for a single crate measures elapsed time.
+
+On Linux and macOS, mbx samples the build's child processes about once a
+second. A `linking` label means mbx observed a linker running under rustc.
+Short links and unrecognized linkers can pass between samples.
+
+Warnings, errors and stdout pass through. Quiet, verbose and explicit
+message formats bypass compact progress. Use `MBX_DISPLAY=plain` to keep
+Cargo's status lines. Use `MBX_SUMMARY=ci` for a detailed cache report even
+inside mise.
+
 ### Progress lines in logs
 
-When stderr is not a terminal, as in a CI log or a pipe, or when `display` is
+Outside compact mode, when stderr is a pipe or `display` is
 `plain`, mbx prints a progress line to stderr while `build`, `check`, `clippy`,
 `run`, or `test` compiles (stopping once tests start running):
 

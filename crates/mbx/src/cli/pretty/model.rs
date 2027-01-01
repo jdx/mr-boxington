@@ -240,39 +240,18 @@ impl Model {
     pub fn status(&mut self, line: &str) -> bool {
         // Cargo right-aligns these labels in twelve columns and follows them
         // with a package name and version. Leave ordinary child output alone.
-        for verb in ["   Compiling ", "    Checking "] {
-            if let Some(package) = line.strip_prefix(verb) {
-                let package = package.split(" (").next().unwrap_or(package).trim();
-                let Some((name, version)) = package.split_once(" v") else {
-                    return false;
-                };
-                if name.is_empty()
-                    || !name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                    || semver::Version::parse(version).is_err()
-                {
-                    return false;
-                }
-                if !self.live.contains_key(package)
-                    && let Some(slot) = self.slots.iter_mut().find(|slot| slot.is_none())
-                {
-                    *slot = Some(package.to_string());
-                }
-                self.live
-                    .entry(package.to_string())
-                    .or_insert_with(Instant::now);
-                return true;
+        if let Some(package) = cargo_package(line) {
+            if !self.live.contains_key(package)
+                && let Some(slot) = self.slots.iter_mut().find(|slot| slot.is_none())
+            {
+                *slot = Some(package.to_string());
             }
+            self.live
+                .entry(package.to_string())
+                .or_insert_with(Instant::now);
+            return true;
         }
-        if line.starts_with("    Building [")
-            && let Some((_, tail)) = line.split_once(']')
-            && let Some(count) = tail.split_whitespace().next()
-            && let Some((done, total)) = count.trim_end_matches(':').split_once('/')
-            && let (Ok(done), Ok(total)) = (done.parse::<usize>(), total.parse::<usize>())
-            && total > 0
-            && done <= total
-        {
+        if let Some((done, total, _)) = cargo_units(line) {
             self.units_done = done;
             self.units_total = Some(total);
             return true;
@@ -442,4 +421,31 @@ fn artifact_unit_key(message: &Value, target: &str) -> Option<String> {
             .map(|kind| kind.as_str().map(str::to_string))
             .collect::<Option<Vec<_>>>()?,
     )
+}
+
+pub(in crate::cli) fn cargo_package(line: &str) -> Option<&str> {
+    for verb in ["   Compiling ", "    Checking "] {
+        if let Some(package) = line.strip_prefix(verb) {
+            let package = package.split(" (").next().unwrap_or(package).trim();
+            let (name, version) = package.split_once(" v")?;
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                || semver::Version::parse(version).is_err()
+            {
+                return None;
+            }
+            return Some(package);
+        }
+    }
+    None
+}
+
+pub(in crate::cli) fn cargo_units(line: &str) -> Option<(usize, usize, &str)> {
+    let (_, tail) = line.strip_prefix("    Building [")?.split_once(']')?;
+    let (count, active) = tail.trim().split_once(':').unwrap_or((tail.trim(), ""));
+    let (done, total) = count.split_once('/')?;
+    let (done, total) = (done.parse().ok()?, total.parse().ok()?);
+    (total > 0 && done <= total).then_some((done, total, active.trim()))
 }
