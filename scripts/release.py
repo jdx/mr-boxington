@@ -19,6 +19,7 @@ The crates promise different things, so they don't share a version:
 """
 
 import datetime
+import functools
 import os
 import re
 import subprocess
@@ -103,17 +104,27 @@ def workspace():
     return crates
 
 
+def changes_metadata(commit):
+    """Whether a commit changes what every crate takes from the workspace, like `rust-version`."""
+    old, new = (tomllib.loads(run("git", "show", f"{at}:Cargo.toml"))["workspace"].get("package")
+                for at in (f"{commit}^", commit))
+    return old != new
+
+
 def find_changes(crates):
+    metadata = functools.cache(changes_metadata)
     for crate in crates.values():
         if subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/{crate.tag}^{{commit}}"],
                           stdout=subprocess.DEVNULL).returncode:
             fail(f"{crate.name} is at {crate.version}, but the tag {crate.tag} doesn't exist. "
                  "Repeat the job that published it")
-        log = run("git", "log", "--no-merges", "--format=%H%x00%s%x00%b%x1e",
-                  f"refs/tags/{crate.tag}..HEAD", "--", *crate.paths())
+        new = f"refs/tags/{crate.tag}..HEAD"
+        own = set(run("git", "rev-list", "--no-merges", new, "--", *crate.paths()).split())
+        log = run("git", "log", "--no-merges", "--format=%H%x00%s%x00%b%x1e", new,
+                  "--", "Cargo.toml", *crate.paths())
         for entry in log.split("\x1e")[:-1]:
             commit, title, body = entry.strip("\n").split("\0")
-            if not RELEASE.match(title):
+            if not RELEASE.match(title) and (commit in own or metadata(commit)):
                 crate.commits.append((commit, title, body))
         # The published binaries are built with it.
         if crate.name == MAIN:

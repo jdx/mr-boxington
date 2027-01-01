@@ -106,6 +106,13 @@ class ReleaseTest(unittest.TestCase):
     def changelog(self, name):
         return (self.root / f"crates/{name}/CHANGELOG.md").read_text()
 
+    def test_workspace_manifest(self):
+        text = (self.root / "Cargo.toml").read_text()
+        self.change("Cargo.toml", text + "\n[profile.release]\nlto = true\n")
+        self.assertEqual(self.prepare(), {})
+        self.change("Cargo.toml", text + '\n[workspace.package]\nrust-version = "1.95"\n')
+        self.assertEqual(self.prepare().keys(), VERSIONS.keys())
+
     def test_nothing(self):
         self.change("docs/guide.md", "docs: explain it")
         self.assertEqual(self.prepare(), {})

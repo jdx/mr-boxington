@@ -56,6 +56,8 @@ gh workflow run start-release.yml -R jdx/mr-boxington -f replace=true
 ```
 
 If a check of the release pull request failed, the next start does that by itself.
+When the next version is another one than before, such as after a first `feat`, both
+stop and say so. Close the old pull request then, and start again.
 
 To give up on a release, reject it and close its pull request. The next start makes
 the same version again.
@@ -86,8 +88,8 @@ commit, regardless of scope. Isolate a breaking pre-1.0 subcrate change from
 requires explicit maintainer agreement; see [AGENTS.md](AGENTS.md).
 
 `scripts/release.py prepare` computes each line from the commits since the crate's
-last tag that touched its folder, the README that every crate contains, or, for
-`mbx`, `Cargo.lock`:
+last tag that touched its folder, the README and the `[workspace.package]` fields that
+every crate contains, or, for `mbx`, `Cargo.lock`:
 
 | Biggest change | `mbx` | The libraries, on `0.x` |
 | --- | --- | --- |
