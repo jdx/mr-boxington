@@ -840,11 +840,11 @@ fn cargo_on_this_machine(
             !matches!(settings.summary, SummaryStyle::Off)
                 && log::max_level() < log::LevelFilter::Debug
                 && super::plain_progress::eligible(
-                    arguments,
+                    &expanded,
                     std::env::var("CARGO_TERM_PROGRESS_WHEN").ok().as_deref(),
                     super::plain_progress::cargo_term_quiet(
                         &invocation_dir(&working_dir, &expanded),
-                        arguments,
+                        &expanded,
                         &environment,
                     ),
                 )

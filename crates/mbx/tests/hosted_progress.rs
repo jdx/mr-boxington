@@ -14,14 +14,29 @@ fn compiler_cache_reports_public_counters_and_preserves_cargo_outcome() {
         "[package]\nname='private-project'\nversion='0.0.1'\nedition='2024'\n",
     )
     .unwrap();
-    for (source, success) in [("fn main() {}", true), ("fn broken(", false)] {
+    fs::create_dir(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        r#"[alias]
+c = "check --quiet"
+chk = "check"
+"#,
+    )
+    .unwrap();
+    for (command, source, success) in [
+        ("c", "fn main() {}", true),
+        ("chk", "fn main() {}", true),
+        ("check", "fn main() {}", true),
+        ("check", "fn broken(", false),
+    ] {
         fs::write(root.join("src/main.rs"), source).unwrap();
         let mut cmd = Command::new("sh");
         support::isolate_host(&mut cmd);
         let output = cmd
             .current_dir(root)
-            .args(["-c", r#"exec 9>&1; exec "$0" check --offline >/dev/null"#])
+            .args(["-c", r#"exec 9>&1; exec "$0" "$1" --offline >/dev/null"#])
             .arg(env!("CARGO_BIN_EXE_mbx"))
+            .arg(command)
             .env("MBX_CACHE_DIR", root.join("cache"))
             .env("CARGO_TARGET_DIR", root.join("target"))
             .env("CLX_PROGRESS_FD", "9")
@@ -34,6 +49,10 @@ fn compiler_cache_reports_public_counters_and_preserves_cargo_outcome() {
             .unwrap();
         assert_eq!(output.status.success(), success, "{output:?}");
         let wire = String::from_utf8(output.stdout).unwrap();
+        if command == "c" {
+            assert!(wire.is_empty(), "quiet alias emitted {wire}");
+            continue;
+        }
         assert!(!wire.contains("private-project"));
         let events: Vec<serde_json::Value> = wire
             .lines()

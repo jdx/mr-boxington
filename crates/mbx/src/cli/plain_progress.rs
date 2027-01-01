@@ -102,21 +102,27 @@ pub(super) fn sample(job: &clx_protocol::Activity, stats: &AgentStats) {
     let misses = session::cache_misses(stats);
     let _ = job.report(
         &format!("{} hits · {misses} misses", stats.hits),
-        [
-            ("hits".into(), stats.hits),
-            ("misses".into(), misses),
-            ("bypassed".into(), session::unexpected_bypasses(stats)),
-            ("unconsulted".into(), stats.unconsulted),
-            ("remote_hits".into(), stats.remote_hits.hits),
-            ("downloaded_bytes".into(), stats.downloaded_bytes),
-            ("uploaded_bytes".into(), stats.uploaded_bytes),
-            (
-                "saved_ms".into(),
-                stats.avoided_compiler_duration_ns / 1_000_000,
-            ),
-        ]
-        .into(),
+        metrics(stats),
     );
+}
+
+#[cfg(unix)]
+fn metrics(stats: &AgentStats) -> clx_protocol::Metrics {
+    let misses = session::cache_misses(stats);
+    [
+        ("hits".into(), stats.hits),
+        ("misses".into(), misses),
+        ("bypassed".into(), session::unexpected_bypasses(stats)),
+        ("unconsulted".into(), stats.unconsulted),
+        ("remote_hits".into(), stats.remote_hits.hits),
+        ("downloaded_bytes".into(), stats.downloaded_bytes),
+        ("uploaded_bytes".into(), stats.uploaded_bytes),
+        (
+            "saved_ms".into(),
+            stats.avoided_compiler_duration_ns / 1_000_000,
+        ),
+    ]
+    .into()
 }
 
 pub(super) fn run(
@@ -480,6 +486,36 @@ fn line(elapsed: Duration, stats: &AgentStats) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn hosted_counters_keep_their_names_and_units() {
+        let mut stats = AgentStats::default();
+        stats.hits = 11;
+        stats
+            .compiler
+            .insert("miss".into(), mbx_cache_core::CompilerStats::new(7, 0));
+        stats.bypasses.insert("unsupported".into(), 5);
+        stats.unconsulted = 3;
+        stats.remote_hits.hits = 2;
+        stats.downloaded_bytes = 1024;
+        stats.uploaded_bytes = 2048;
+        stats.avoided_compiler_duration_ns = 1_234_567_890;
+        assert_eq!(
+            metrics(&stats),
+            [
+                ("hits".into(), 11),
+                ("misses".into(), 7),
+                ("bypassed".into(), 5),
+                ("unconsulted".into(), 3),
+                ("remote_hits".into(), 2),
+                ("downloaded_bytes".into(), 1024),
+                ("uploaded_bytes".into(), 2048),
+                ("saved_ms".into(), 1234),
+            ]
+            .into()
+        );
+    }
 
     #[test]
     fn long_commands_report_without_changing_the_result_or_using_terminal_controls() {
