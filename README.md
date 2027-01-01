@@ -54,10 +54,15 @@ bypasses, and estimated compiler time saved. The build bar doubles as a cache
 breakdown: green for hits, yellow for misses, and grey for bypasses and
 compilations not looked up.
 
-Cargo remains in charge of `run`, tests, doctests, and configured runners. CI,
-redirected output, and explicit output formats keep Cargo's normal output.
-Set `MBX_DISPLAY=plain`, or run `mbx settings set display plain`, to turn the
-display off.
+In a CLX-enabled mise task on Unix, `cargo build` can share mise's progress
+bar. In CI and agent logs, mbx prints milestones with Cargo's completed units,
+active crates, and cache counts. On Linux and macOS it also reports when it
+sees a linker running under rustc. [Build output](https://mr-boxington.jdx.dev/tui#cargo-progress-in-mise-and-ci)
+explains the counts and timing.
+
+Cargo remains in charge of `run`, tests, doctests, and configured runners.
+Explicit output formats keep Cargo's normal output. Set `MBX_DISPLAY=plain`,
+or run `mbx settings set display plain`, to turn the display off.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/public/screenshots/cargo-pretty.png">

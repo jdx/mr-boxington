@@ -13,6 +13,8 @@ use jdx_err::{Context, Result};
 use mbx_cache_core::AgentStats;
 use model::Model;
 pub(super) use model::strip_ansi;
+#[cfg(unix)]
+pub(super) use model::{cargo_package, cargo_units};
 use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
 use ratatui::crossterm::{
     SynchronizedUpdate, cursor,
