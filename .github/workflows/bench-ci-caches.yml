@@ -26,6 +26,10 @@ on:
         required: false
         type: string
         default: "5"
+      defaults:
+        description: Reserved for benchmarks/cache_defaults.py (separate runs for cold and saving jobs)
+        required: false
+        type: string
   pull_request:
     types: [labeled]
     paths:
@@ -38,18 +42,26 @@ permissions: {}
 # Per subject, so two subjects can run side by side. Starting a subject again
 # cancels its run under way; the rows' cleanup jobs still delete their entries.
 concurrency:
-  group: bench-ci-caches-${{ github.event.pull_request.number || github.ref }}-${{ github.event.label.name || inputs.subject }}
-  cancel-in-progress: true
+  group: bench-ci-caches-${{ github.event.pull_request.number || github.ref }}-${{ inputs.defaults && github.run_id || github.event.label.name || inputs.subject }}
+  cancel-in-progress: ${{ !inputs.defaults }}
 
 defaults:
   run:
     shell: bash
 
 jobs:
+  defaults:
+    if: github.event_name == 'workflow_dispatch' && inputs.defaults != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/bench-ci-defaults.yml
+    with:
+      experiment: ${{ inputs.defaults }}
+
   plan:
     name: Plan
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_dispatch' && !inputs.defaults) ||
       (startsWith(github.event.label.name, 'bench-ci-caches:') &&
       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-26.04

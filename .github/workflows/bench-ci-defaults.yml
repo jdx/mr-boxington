@@ -1,0 +1,87 @@
+name: bench-ci-defaults
+
+# The driver dispatches a separate run for each case. A seed and a saving
+# job in the same run would compete for the same immutable incremental key.
+on:
+  workflow_call:
+    inputs:
+      experiment:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          EXPERIMENT: ${{ inputs.experiment }}
+        run: python3 benchmarks/cache_defaults.py plan "$EXPERIMENT" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: defaults-${{ matrix.row }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
+      ROW: ${{ matrix.row }}
+      SUBJECT: ${{ matrix.subject }}
+      SCENARIO: ${{ matrix.scenario }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          if [[ "$SCENARIO" == sibling ]]; then
+            rustup target add wasm32-unknown-unknown
+          fi
+          echo "benchmark image $ImageOS/$ImageVersion"
+          echo "benchmark commit $(git rev-parse HEAD)"
+      - name: Released action
+        if: matrix.row == 'released'
+        uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          version: "2.7.2"
+          cache-generation: ${{ matrix.generation }}
+          cache-key-suffix: ${{ matrix.suffix }}
+          save-on-workflow-dispatch: ${{ matrix.save }}
+      - name: Candidate action
+        if: matrix.row == 'candidate'
+        uses: jdx/mr-boxington-action@ba4db2ea1e4695df3aaeb609270120dcf439bc31 # fix/ci-cache-reuse
+        with:
+          version: "2.7.2"
+          cache-generation: ${{ matrix.generation }}
+          cache-key-suffix: ${{ matrix.suffix }}
+          save-on-workflow-dispatch: ${{ matrix.save }}
+      - name: Fetch
+        run: cargo fetch --locked
+      - name: Build
+        run: |
+          driver=mbx
+          if [[ "$ROW" == cargo ]]; then driver=cargo; fi
+          case "$SUBJECT/$SCENARIO" in
+            guichet/sibling) "$driver" build --locked --release --target wasm32-unknown-unknown -p guichet-worker ;;
+            guichet/*|entrepot/*) "$driver" test --locked --workspace --no-run ;;
+            *) "$driver" build --locked ;;
+          esac
