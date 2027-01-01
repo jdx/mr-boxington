@@ -291,6 +291,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "clx-protocol"
+version = "4.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7197fbcb17d2626b1a68deff4249da2df7969b2cda72e7ca25030187fd8e4dfb"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1436,6 +1447,7 @@ dependencies = [
  "blake3",
  "bytesize",
  "cargo-config2",
+ "clx-protocol",
  "demand",
  "dirs",
  "dotenvy",

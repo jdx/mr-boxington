@@ -822,6 +822,9 @@ fn cargo_on_this_machine(
         if settings.plain_output {
             environment.insert("CARGO_TERM_PROGRESS_WHEN".into(), "never".into());
         }
+        // The cache reports its own work. Leave Cargo's CLX parent alone:
+        // applications and tests can outlive the cache session, and a
+        // Cargo alias may launch a program without going through our shim.
         super::launch::record_overlay(&mut environment)?;
         // Placement must affect this Cargo invocation, not the environment
         // inherited by tests and build scripts. Their nested Cargo builds
@@ -836,38 +839,60 @@ fn cargo_on_this_machine(
         } else {
             arguments
         };
-        // Checked before choosing a runner: the pretty and plain-progress
-        // runners spawn Cargo themselves and would not reach run_cargo's check.
+        let progress_eligible = || {
+            !matches!(settings.summary, SummaryStyle::Off)
+                && log::max_level() < log::LevelFilter::Debug
+                && super::plain_progress::eligible(
+                    &expanded,
+                    std::env::var("CARGO_TERM_PROGRESS_WHEN").ok().as_deref(),
+                    super::plain_progress::cargo_term_quiet(
+                        &invocation_dir(&working_dir, &expanded),
+                        &expanded,
+                        &environment,
+                    ),
+                )
+        };
+        #[cfg(unix)]
+        let hosted = (clx_protocol::descriptor().is_some() && progress_eligible())
+            .then(|| clx_protocol::Activity::start("mbx cache"))
+            .flatten();
+        // Check before any runner can spawn Cargo. The pretty and plain
+        // runners spawn it themselves, bypassing run_cargo's check.
         let status = if interrupted() {
             Ok(ExitCode::from(INTERRUPTED_EXIT_CODE))
-        } else if !settings.plain_output && super::pretty::enabled(arguments) {
-            match super::pretty::run(&cargo, cargo_arguments, &environment, settings.pretty_inspect, || session.progress_stats()) {
-                Ok(Some(status)) => Ok(status),
-                Ok(None) => run_cargo(&cargo, cargo_arguments, environment),
-                Err(error) => Err(error),
-            }
-        } else if super::plain_progress::eligible(
-            arguments,
-            std::env::var("CARGO_TERM_PROGRESS_WHEN").ok().as_deref(),
-            super::plain_progress::cargo_term_quiet(
-                &invocation_dir(&working_dir, &expanded),
-                arguments,
-                &environment,
-            ),
-        )
-            && !matches!(settings.summary, SummaryStyle::Off)
-            && log::max_level() < log::LevelFilter::Debug
-            && (settings.plain_output || !std::io::stderr().is_terminal())
-        {
-            super::plain_progress::run(
-                &cargo,
-                &invocation_dir(&working_dir, &expanded),
-                cargo_arguments,
-                environment,
-                || session.progress_stats(),
-            )
         } else {
-            run_cargo(&cargo, cargo_arguments, environment)
+            #[cfg(unix)]
+            let hosted_status = hosted.as_ref().map(|job| {
+                super::plain_progress::hosted(
+                    job,
+                    || session.progress_stats(),
+                    || run_cargo(&cargo, cargo_arguments, environment.clone()),
+                )
+            });
+            #[cfg(not(unix))]
+            let hosted_status: Option<Result<ExitCode>> = None;
+            if let Some(status) = hosted_status {
+                status
+            } else if !settings.plain_output && super::pretty::enabled(arguments) {
+                match super::pretty::run(&cargo, cargo_arguments, &environment, settings.pretty_inspect, || session.progress_stats()) {
+                    Ok(Some(status)) => Ok(status),
+                    Ok(None) => run_cargo(&cargo, cargo_arguments, environment),
+                    Err(error) => Err(error),
+                }
+            } else if progress_eligible()
+                && (settings.plain_output || !std::io::stderr().is_terminal())
+            {
+                super::plain_progress::run(
+                    &cargo,
+                    &invocation_dir(&working_dir, &expanded),
+                    cargo_arguments,
+                    &expanded,
+                    environment,
+                    || session.progress_stats(),
+                )
+            } else {
+                run_cargo(&cargo, cargo_arguments, environment)
+            }
         };
         // Cargo has exited, successfully or not: stop reading the compiler and
         // learn which parts of it the build used. An interrupted build only
@@ -905,6 +930,17 @@ fn cargo_on_this_machine(
                 None
             }
         };
+        #[cfg(unix)]
+        if let Some(job) = hosted {
+            if let Some(stats) = &stats {
+                super::plain_progress::sample(&job, stats);
+            }
+            job.finish(match &status {
+                Ok(code) if *code == ExitCode::SUCCESS => clx_protocol::Completion::Success,
+                Ok(code) if *code == ExitCode::from(INTERRUPTED_EXIT_CODE) => clx_protocol::Completion::Cancelled,
+                _ => clx_protocol::Completion::Failure,
+            });
+        }
         if let Some(note) = warm_report.and_then(|report| report.note())
             && !matches!(summary.resolve(policy::is_ci()), SummaryStyle::Off)
         {
