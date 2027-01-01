@@ -1623,9 +1623,9 @@ pub(crate) const DEFAULT_EVENTS_MAX_SIZE: u64 = 16 * 1024 * 1024;
 ///
 /// `Config` is a public struct callers can construct, so a knob the binary
 /// alone reads does not belong on it: adding a field there changes an API this
-/// crate does not mean to offer. release-plz no longer runs cargo-semver-checks
-/// over `mbx` (see `release-plz.toml`), so nothing enforces this; keep the
-/// knob off `Config` anyway.
+/// crate does not mean to offer. Releases run cargo-semver-checks over the
+/// libraries only (see `scripts/release.py`), so nothing enforces this; keep
+/// the knob off `Config` anyway.
 #[derive(Debug, Clone)]
 pub(crate) struct CliSettings {
     pub retention: RetentionSettings,

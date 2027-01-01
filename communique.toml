@@ -19,3 +19,15 @@ Credit only people other than @jdx. @jdx maintains mr boxington and writes most 
 
 [defaults]
 emoji = false
+
+[release]
+# Each crate has a version of its own. The release is named after the one of `mbx`.
+version_command = "scripts/release.py prepare"
+title = "chore: release v{version}"
+labels = ["release"]
+# Passes only if every job of ci.yml did.
+checks = ["final"]
+# The daily run of start-release.yml starts a release only then. Half a day is
+# subtracted, so a release from just after that run's time isn't late.
+every = "7d"
+types = ["feat", "fix"]

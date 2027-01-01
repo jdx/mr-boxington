@@ -24,7 +24,7 @@ them to one crate. Because pull requests are squash-merged, do not use `!` or a
 itself requires a major release. A breaking CLI change requires exceptional
 justification and explicit maintainer agreement before using either marker. A
 breaking API change confined to a pre-1.0 subcrate should be isolated from
-`mbx` changes so release-plz can give that subcrate its permitted 0.x minor
+`mbx` changes so the release can give that subcrate its permitted 0.x minor
 bump without triggering an `mbx` major bump.
 
 Allowed types are `bench`, `chore`, `ci`, `docs`, `feat`, `fix`, `perf`,
@@ -37,15 +37,49 @@ imperative mood and breaking-change details remain review rules.
 
 ## Versions
 
-Never bump a crate version in an ordinary pull request. Release-plz computes
-versions from the commits touching each crate and writes the bumps in its
-release pull request. This includes breaking API changes: describe the break in
-the commit and pull request, then let release-plz choose the version.
+Never bump a crate version in an ordinary pull request. `scripts/release.py`
+computes versions from the commits touching each crate and writes the bumps on
+the release branch. This includes breaking API changes: describe the break in
+the commit and pull request, then let the release choose the version.
+
+## Releases
+
+A release is made from one commit of `main` on a branch of its own. Later merges go
+into the next one. [RELEASING.md](RELEASING.md) has the details.
+
+1. `start-release.yml` takes the newest commit on `main` whose `final` check passed,
+   sets the versions, pushes `release/<version>` and opens a pull request. It runs
+   daily, but starts a release only if the last one is about a week old and a `feat`
+   or `fix` was merged since. By hand it starts one at any time; `-f dry-run=true`
+   only shows the versions and the changed files.
+2. `release-plz.yml`, on `main`, tests exactly that commit, builds the files and
+   crates without any key, writes the notes and has Claude review the changes.
+3. The maintainer confirms that commit with a passkey on
+   <https://releases.jdx.dev>. Every job that signs or publishes is in the environment
+   `release`, which waits for this.
+4. The files are signed, the crates and the GitHub release are published, and the
+   branch is merged back into `main` with a merge commit.
+
+Rules:
+
+- **Never tag, publish or confirm a release yourself, and never merge, squash, rebase
+  or force-push a release pull request.** The tag has to stay in `main`'s history.
+- **Don't push a branch called `release`.** Git can't store it next to
+  `release/<version>`, so no release could start.
+- **Keep the names `release-plz.yml` and `release.yml`.** crates.io accepts the crates
+  only from the first, and installers such as mise remember that the second signed the
+  packslip. release-plz itself isn't used.
+- **Don't compile anything in a job that can sign, publish or push.** Build scripts of
+  dependencies would run next to its keys.
+- To change a release that isn't out yet, merge the fix into `main`, wait for `final`,
+  and run `start-release.yml` with `-f replace=true` once its waiting run is rejected.
+- If a run stops halfway, repeat its failed jobs. What is out already isn't published
+  twice.
 
 ## Changelogs
 
-- Do not edit `CHANGELOG.md` files in ordinary pull requests. The release-plz
-  workflow generates changelog entries in release pull requests.
+- Do not edit `CHANGELOG.md` files in ordinary pull requests. `scripts/release.py`
+  generates changelog entries in release pull requests.
 - Only edit a changelog when the user explicitly requests it or when working on
   the release process itself.
 

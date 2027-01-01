@@ -13,7 +13,7 @@ members = [
 [workspace.package]
 # `version` is deliberately absent: the crates here do not share one number.
 # What each crate's version promises differs, so each carries its own. See the
-# version tiers in release-plz.toml.
+# version tiers in scripts/release.py.
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"

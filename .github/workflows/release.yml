@@ -1,79 +1,63 @@
 name: release
 
-# Builds a binary per target and attaches them to an existing release.
+# Builds the files of a release, waits for the maintainer's confirmation, signs them,
+# and attaches everything to a draft. release-plz.yml calls this and publishes the
+# draft.
 #
-# Normally called by release-plz.yml against the draft it just created, so the
-# release is only published once its assets are in place. `workflow_dispatch`
-# is there for re-running a build that failed after the tag already existed.
+# Keep the name of this file, and sign releases nowhere else: installers such as mise
+# remember that this workflow file signed the packslip.
+#
+# Started by hand, it only builds: from the branch that you start it on, without
+# signing or uploading anything to a release.
 
 permissions: {}
 
 on:
   workflow_call:
     inputs:
+      branch:
+        description: Release branch
+        required: true
+        type: string
       tag:
+        required: true
+        type: string
+      commit:
+        description: The release commit
         required: true
         type: string
     secrets:
+      # The environment `release` can supply these. GitHub gives the jobs an empty
+      # value unless the caller also passes them by name. A missing one stops
+      # release-sign.
       CERTIFICATES_P12:
-        required: true
+        required: false
       CERTIFICATES_P12_PASS:
-        required: true
+        required: false
       APPLE_API_KEY_P8:
-        required: true
+        required: false
       APPLE_API_KEY_ID:
-        required: true
+        required: false
       APPLE_API_ISSUER_ID:
-        required: true
+        required: false
+    outputs:
+      files:
+        description: All files of the draft with their checksums
+        value: ${{ jobs.packslip.outputs.files }}
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag to attach binaries to, e.g. v0.1.0"
-        required: true
-        type: string
 
-# One asset upload per tag. `release-plz.yml` already serializes the runs it
-# starts itself, so this is about the dispatch entry point: re-running a failed
-# build by hand while the automated release is still uploading would have two
-# runs writing the same asset names. `--clobber` keeps that from erroring, but
-# the release would briefly carry a mix of two builds' files.
-#
-# Keyed by tag so re-running v0.1.0 never waits on v0.2.0, and not cancelling,
-# because a half-uploaded set of assets is the thing being avoided.
 concurrency:
-  group: release-assets-${{ inputs.tag }}
+  group: release-assets-${{ inputs.tag || github.run_id }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  source:
-    name: Resolve release source
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    outputs:
-      commit: ${{ steps.source.outputs.commit }}
-      skill: ${{ steps.source.outputs.skill }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ format('refs/tags/{0}', inputs.tag) }}
-          persist-credentials: false
-      - name: Pin the binaries and skill to one commit
-        id: source
-        run: |
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          # Manual recovery can target a release from before skills shipped.
-          if [[ -s skills/mbx/SKILL.md ]]; then
-            echo "skill=skill/mbx=repo:skills/mbx" >> "$GITHUB_OUTPUT"
-          fi
-
+  # Build scripts of dependencies run here, so this job has no key and no token that
+  # can write.
   build:
     name: ${{ matrix.target }}
-    needs: source
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
@@ -120,27 +104,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.source.outputs.commit }}
+          ref: ${{ inputs.commit || github.sha }}
           persist-credentials: false
-
-      # A manual recovery deliberately runs today's workflow against an older
-      # tag. Build helpers belong to the workflow revision, not necessarily to
-      # that tag: v0.7.1, for example, predates the PGO scripts. Keep the
-      # product checkout pinned to the release while loading only the trusted
-      # helpers from the commit that defined this workflow.
-      - name: Load release build helpers
-        if: matrix.pgo
-        shell: bash
-        env:
-          WORKFLOW_SHA: ${{ github.workflow_sha }}
-        run: |
-          automation_dir="$RUNNER_TEMP/mbx-release-automation"
-          git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
-          mkdir -p "$automation_dir"
-          git show "$WORKFLOW_SHA:benchmarks/pgo.bash" > "$automation_dir/pgo.bash"
-          git show "$WORKFLOW_SHA:benchmarks/train-pgo.bash" > "$automation_dir/train-pgo.bash"
-          git show "$WORKFLOW_SHA:.github/macos/entitlements.plist" > "$automation_dir/entitlements.plist"
-          chmod +x "$automation_dir"/*.bash
 
       # The Namespace Linux image's own Rust can lag behind the workspace's
       # `rust-version`, so build with the current stable release instead.
@@ -212,7 +177,6 @@ jobs:
         env:
           MBX_PGO_BUILD_TOOL: ${{ matrix.cross && 'cross' || 'cargo' }}
           MBX_PGO_TARGET: ${{ matrix.target }}
-          MBX_PGO_REPO_ROOT: ${{ github.workspace }}
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
           # cc-rs mirrors Rust's PGO flags into the C compiler. Apple clang's
@@ -220,112 +184,7 @@ jobs:
           # dependencies out of this Rust profile on macOS.
           CFLAGS: ${{ runner.os == 'macOS' && '-fno-profile-generate -fno-profile-use' || '' }}
           CXXFLAGS: ${{ runner.os == 'macOS' && '-fno-profile-generate -fno-profile-use' || '' }}
-        run: |
-          "$RUNNER_TEMP/mbx-release-automation/pgo.bash"
-
-      # After every build: dependencies' build scripts and procedural macros run
-      # in those, and none of them should find the signing identity in a keychain.
-      - name: Import macOS signing certificate
-        if: runner.os == 'macOS'
-        uses: apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7.2.0
-        with:
-          p12-file-base64: ${{ secrets.CERTIFICATES_P12 }}
-          p12-password: ${{ secrets.CERTIFICATES_P12_PASS }}
-
-      - name: Sign macOS binary
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          IDENTITY: "Developer ID Application: Jeffrey Dickey (4993Y37DX6)"
-          BINARY: target/${{ matrix.target }}/release/${{ matrix.bin }}
-        run: |
-          set -euo pipefail
-
-          # Hardened runtime makes dyld drop DYLD_* variables from the
-          # process environment. mbx spawns rustc tools such as rust-objcopy
-          # that locate libLLVM through the DYLD_* path cargo supplies, so the
-          # entitlement below lets those variables reach the processes it runs.
-          codesign --force --sign "$IDENTITY" --options runtime --timestamp \
-            --entitlements "$RUNNER_TEMP/mbx-release-automation/entitlements.plist" \
-            --prefix dev.jdx. "$BINARY"
-          codesign --verify --verbose=2 "$BINARY"
-          value="$(codesign -d --entitlements - --xml "$BINARY" 2>/dev/null \
-            | plutil -extract 'com\.apple\.security\.cs\.allow-dyld-environment-variables' raw -o - - 2>/dev/null || true)"
-          if [ "$value" != "true" ]; then
-            echo "::error::signed binary is missing or has disabled the DYLD environment entitlement"
-            exit 1
-          fi
-
-      # Signing alone is not enough for an archive a browser downloaded:
-      # quarantine makes Gatekeeper demand a notarization ticket, and without
-      # one it blocks the binary behind a "cannot be verified" dialog that only
-      # a deliberate override gets past. A `curl`-installed tarball is never
-      # quarantined and never consults a ticket either way, so this covers the
-      # release-page download rather than the documented install.
-      #
-      # The ticket stays on Apple's side: `stapler` writes tickets into
-      # bundles, disk images, and installer packages, and a bare Mach-O is none
-      # of those. Gatekeeper resolves it online instead, which is why nothing
-      # here staples and why the shipped archive is byte-identical to the
-      # signed binary above -- touching it after notarization would invalidate
-      # the signature the ticket is keyed to.
-      - name: Notarize macOS binary
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-          BINARY: target/${{ matrix.target }}/release/${{ matrix.bin }}
-        run: |
-          set -euo pipefail
-
-          if [ -z "$APPLE_API_KEY_P8" ] || [ -z "$APPLE_API_KEY_ID" ] || [ -z "$APPLE_API_ISSUER_ID" ]; then
-            echo "::error title=Notarization credentials missing::App Store Connect credentials are required for macOS releases. See RELEASING.md."
-            exit 1
-          fi
-
-          # Outside the workspace, so no later step can sweep the key into an
-          # artifact, and removed even when notarization fails.
-          key="$(mktemp -t mbx-notary-key)"
-          submission="$(mktemp -d -t mbx-notary)/mbx.zip"
-          trap 'rm -rf "$key" "$(dirname "$submission")"' EXIT
-          printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$key"
-
-          # notarytool takes a container, never a bare executable. Dropping
-          # resource forks and xattrs keeps the zip to the one entry that
-          # matters; the ticket is keyed to the Mach-O's cdhash, which this
-          # cannot change.
-          ditto -c -k --norsrc --noextattr "$BINARY" "$submission"
-
-          # `--wait` alone is not a gate: parse the reported status rather than
-          # trusting the exit code to distinguish Accepted from Invalid.
-          # plutil reads JSON and ships with macOS, so this needs no jq.
-          result="$(xcrun notarytool submit "$submission" \
-            --key "$key" \
-            --key-id "$APPLE_API_KEY_ID" \
-            --issuer "$APPLE_API_ISSUER_ID" \
-            --output-format json \
-            --timeout 30m \
-            --wait)"
-          echo "$result"
-
-          status="$(printf '%s' "$result" | plutil -extract status raw -o - -)"
-          id="$(printf '%s' "$result" | plutil -extract id raw -o - -)"
-          if [ "$status" != "Accepted" ]; then
-            echo "::error::notarization returned $status for submission $id"
-            xcrun notarytool log "$id" \
-              --key "$key" \
-              --key-id "$APPLE_API_KEY_ID" \
-              --issuer "$APPLE_API_ISSUER_ID" || true
-            exit 1
-          fi
-          echo "notarized: submission $id"
-
-          # Informational. A ticket takes a moment to reach the service spctl
-          # asks, so a fresh negative here is not evidence of a bad build --
-          # the submission status above is the gate.
-          spctl --assess --type exec -vv "$BINARY" || true
+        run: benchmarks/pgo.bash
 
       - name: Check the binary runs
         # The x86_64 GNU PGO binary is host-runnable too. Execute the finished
@@ -347,101 +206,41 @@ jobs:
       - name: Archive
         if: runner.os != 'Windows'
         run: |
-          notices=(LICENSE)
-          # Recovery builds may target releases predating third-party UI code.
-          if [[ -f NOTICE ]]; then notices+=(NOTICE); fi
-          cp "${notices[@]}" "target/${{ matrix.target }}/release/"
-          tar -czf "mbx-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" ${{ matrix.bin }} "${notices[@]}"
+          cp LICENSE NOTICE "target/${{ matrix.target }}/release/"
+          tar -czf "mbx-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" ${{ matrix.bin }} LICENSE NOTICE
 
       - name: Archive
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          notices=(LICENSE)
-          # Recovery builds may target releases predating third-party UI code.
-          if [[ -f NOTICE ]]; then notices+=(NOTICE); fi
-          cp "${notices[@]}" "target/${{ matrix.target }}/release/"
+          cp LICENSE NOTICE "target/${{ matrix.target }}/release/"
           cd "target/${{ matrix.target }}/release"
-          7z a "$GITHUB_WORKSPACE/mbx-${{ matrix.target }}.zip" ${{ matrix.bin }} "${notices[@]}"
+          7z a "$GITHUB_WORKSPACE/mbx-${{ matrix.target }}.zip" ${{ matrix.bin }} LICENSE NOTICE
 
+      # The macOS archive isn't part of the release until its program is signed.
+      #
+      # "Re-run failed jobs" doesn't rebuild the jobs that passed, so it needs their
+      # artifacts, and a release can wait 30 days for its confirmation.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: binary-${{ matrix.target }}
+          name: ${{ runner.os == 'macOS' && 'unsigned' || 'files' }}-${{ matrix.target }}
           path: mbx-${{ matrix.target }}.*
-          # Only needed long enough for the attach job to collect them.
-          retention-days: 1
           if-no-files-found: error
+          overwrite: true
+          retention-days: 35
 
-  attach:
-    name: Attach to release
-    # Needs every target: a release carrying only some of its archives is worse
-    # than one that arrives late, and the draft stays unpublished either way.
-    needs: [source, build]
-    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
-    timeout-minutes: 10
+  completions:
+    name: CLI specification and completions
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
-      contents: write
-      # The packslip is signed with this job's OIDC identity and its
-      # artifacts are attested; neither is possible without these.
-      id-token: write
-      attestations: write
+      contents: read
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: artifacts
-          pattern: binary-*
-          merge-multiple: true
-
-      - name: Collect assets
-        run: |
-          mkdir -p release-assets
-          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) \
-            -exec mv {} release-assets/ \;
-          ls -la release-assets/
-          # An empty upload would silently produce a release with no binaries.
-          [ -n "$(ls -A release-assets/)" ] || {
-            echo "::error::no binaries were produced"; exit 1; }
-
-      - name: Generate checksums
-        run: |
-          cd release-assets
-          sha256sum -- * > SHA256SUMS
-          cat SHA256SUMS
-
-      # Called from release-plz.yml the release always exists, drafted, and
-      # `gh` resolves a draft by tag fine. Dispatched by hand it may not: the
-      # documented recovery is for a tag that exists whose release does not,
-      # because release-plz failed after tagging or someone deleted the draft.
-      # Uploading into nothing would fail there, so create it first. Same guard
-      # as jdx/mbx-cache. `--verify-tag` keeps a mistyped tag from conjuring a
-      # release for a ref that does not exist.
-      - name: Attach to release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag }}
-        run: |
-          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "$TAG" \
-              --repo "${{ github.repository }}" \
-              --draft \
-              --generate-notes \
-              --title "$TAG" \
-              --verify-tag
-          fi
-          if [[ $(gh release view "$TAG" --repo "${{ github.repository }}" --json isDraft --jq .isDraft) != true ]]; then
-            echo "::error::refusing to replace assets on published release $TAG"
-            exit 1
-          fi
-          gh release upload "$TAG" release-assets/* --repo "${{ github.repository }}" --clobber
-
-      # SHA256SUMS says the files did not change in transit; the packslip
-      # says who built them. It is one signed document holding every
-      # archive's digest, the executable inside it, the shared objects it
-      # needs from the host, and the build provenance of each file, signed
-      # keylessly with this job's identity, so a download is checked against
-      # jdx/mr-boxington's identity with no key to distribute. Runs after the
-      # upload above, which is what guarantees the release exists.
-      # See https://packslip.dev.
+          name: files-x86_64-unknown-linux-gnu
+          path: dist
       - name: Install completion syntax checkers
         timeout-minutes: 5
         run: |
@@ -454,14 +253,17 @@ jobs:
           if ! command -v pwsh >/dev/null 2>&1; then
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y powershell
           fi
-      - name: Publish the CLI specification and completions
+      - name: Make the CLI specification and completions
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
-          REPO: ${{ github.repository }}
         run: |
           mkdir -p bin
-          tar -xzf release-assets/mbx-x86_64-unknown-linux-gnu.tar.gz -C bin
+          tar -xzf dist/mbx-x86_64-unknown-linux-gnu.tar.gz -C bin
+          version=$(bin/mbx --version)
+          if [[ -n "$TAG" && "$version" != "mbx ${TAG#v}" ]]; then
+            echo "::error::the program says it is $version, not ${TAG#v}"
+            exit 1
+          fi
           bin/mbx __usage_spec__ > mbx.usage.kdl
           for shell in bash zsh fish powershell; do
             bin/mbx completion "$shell" > mbx.$shell
@@ -482,42 +284,159 @@ jobs:
           }
           POWERSHELL
           pwsh -NoProfile -NonInteractive -File completion-syntax-check.ps1
-          gh release upload "$TAG" mbx.usage.kdl mbx.bash mbx.zsh mbx.fish mbx.powershell --repo "$REPO" --clobber
-      - uses: jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041 # v1.12.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          tag: ${{ inputs.tag }}
-          commit: ${{ needs.source.outputs.commit }}
-          artifacts: release-assets/mbx-*.tar.gz release-assets/mbx-*.zip
+          name: files-completions
+          path: |
+            mbx.usage.kdl
+            mbx.bash
+            mbx.zsh
+            mbx.fish
+            mbx.powershell
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 35
+
+  # Waits until the maintainer confirms this commit on the release site. Then it
+  # signs the finished program and has Apple check it. Nothing is compiled or started
+  # next to the keys.
+  #
+  # Without Apple's check, Gatekeeper blocks a program that a browser downloaded. The
+  # ticket stays with Apple, because it can't be attached to a bare program.
+  sign-macos:
+    name: Sign for macOS
+    needs: [build, completions]
+    if: inputs.commit != ''
+    environment: release
+    runs-on: macos-latest
+    # Apple may take 30 minutes.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-aarch64-apple-darwin
+          path: dist
+      # The hardened runtime makes dyld drop DYLD_* variables. mbx starts rustc tools
+      # such as rust-objcopy that find libLLVM through the DYLD_* path cargo supplies,
+      # so the entitlement lets those variables through.
+      - uses: jdx/communique/release-sign@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          archives: dist/mbx-aarch64-apple-darwin.tar.gz
+          bins: mbx
+          identity: "Developer ID Application: Jeffrey Dickey (4993Y37DX6)"
+          identifier: "dev.jdx.{{ bin_name }}"
+          entitlements: .github/macos/entitlements.plist
+          certificate: ${{ secrets.CERTIFICATES_P12 }}
+          certificate-password: ${{ secrets.CERTIFICATES_P12_PASS }}
+          notary-key: ${{ secrets.APPLE_API_KEY_P8 }}
+          notary-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          notary-issuer: ${{ secrets.APPLE_API_ISSUER_ID }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files-aarch64-apple-darwin
+          path: dist/mbx-aarch64-apple-darwin.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 35
+
+  # A signature can also keep a program from starting. This job has no keys.
+  try-macos:
+    name: Try the signed macOS program
+    needs: sign-macos
+    runs-on: macos-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: files-aarch64-apple-darwin
+          path: dist
+      - run: |
+          tar -xzf dist/mbx-aarch64-apple-darwin.tar.gz -C dist
+          codesign --verify --strict --verbose=2 dist/mbx
+          dist/mbx --version
+
+  # The draft gets exactly these files.
+  files:
+    name: List the files
+    needs: [build, completions, try-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      files: ${{ steps.sums.outputs.files }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: files-*
+          path: dist
+          merge-multiple: true
+      # 7 archives, 4 completions and the spec.
+      - name: List the files with their checksums
+        id: sums
+        working-directory: dist
+        run: |
+          set -o pipefail
+          rm -f SHA256SUMS # of an earlier attempt
+          ls -la
+          test "$(find . -type f | wc -l)" = 12
+          sha256sum -- *.tar.gz *.zip > SHA256SUMS
+          {
+            echo 'files<<END'
+            sha256sum -- *
+            echo END
+          } | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files-checksums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 35
+
+  # SHA256SUMS says the files did not change in transit; the packslip says who built
+  # them. It is one signed document holding every archive's digest, the executable
+  # inside it, the shared objects it needs from the host, and the build provenance of
+  # each file, signed keylessly with this job's identity, so a download is checked
+  # against jdx/mr-boxington's identity with no key to distribute.
+  # See https://packslip.dev.
+  packslip:
+    name: Draft and packslip
+    needs: files
+    # The confirmation that let the program be signed also counts here, for a day.
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      files: ${{ steps.stage.outputs.files }}
+    steps:
+      # Everything is attached before the release goes public. After that, GitHub
+      # doesn't let anybody change its files.
+      - uses: jdx/communique/release-stage@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        id: stage
+        with:
+          branch: ${{ inputs.branch }}
+          commit: ${{ inputs.commit }}
+          artifacts: files-*
+          files: ${{ needs.files.outputs.files }}
+          signer: .github/workflows/release.yml@refs/heads/main
           bin: mbx
           resources: |
-            ${{ needs.source.outputs.skill }}
+            skill/mbx=repo:skills/mbx
             cli-spec/usage=asset:mbx.usage.kdl
             completion/bash=asset:mbx.bash
             completion/zsh=asset:mbx.zsh
             completion/fish=asset:mbx.fish
             completion/powershell=asset:mbx.powershell
-
-      # Called from release-plz.yml, undrafting is that workflow's job — it
-      # happens after this one returns. Run by hand, nothing else will do it,
-      # and the release would sit drafted forever. Since manual dispatch is the
-      # documented recovery for a build that failed after the tag existed, that
-      # would leave the recovery path itself broken.
-      - name: Publish the release
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag }}
-        run: gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false
-
-  comment-release-fixes:
-    needs: attach
-    if: ${{ github.event_name == 'workflow_dispatch' && needs.attach.result == 'success' }}
-    permissions:
-      contents: read
-      pull-requests: read
-      issues: write
-      discussions: write
-    uses: jdx/workflows/.github/workflows/comment-release-fixes.yml@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
-    with:
-      tag: ${{ inputs.tag }}
-      marker_prefix: mr-boxington-fixed-in

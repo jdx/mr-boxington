@@ -1,0 +1,112 @@
+# Cuts release/<version> from the newest commit on main that passed CI, and starts
+# release-plz.yml, which publishes it. Later merges don't change the branch. See
+# RELEASING.md.
+name: start-release
+
+on:
+  schedule:
+    # Every day, but only if a release is due. communique.toml says when.
+    - cron: "0 10 * * *"
+  # By hand, a release starts whenever the crates have changed.
+  workflow_dispatch:
+    inputs:
+      replace:
+        description: Replace an unpublished release even if none of its checks failed
+        type: boolean
+        default: false
+      dry-run:
+        description: Only show the versions and the changed files
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: start-release
+  cancel-in-progress: false
+
+jobs:
+  # The versions of the libraries depend on whether their API breaks something, which
+  # only shows when they are compiled. Build scripts of dependencies run then, so this
+  # job can't push. It only reads, and hands over the names of the crates.
+  check-api:
+    name: Check the API of the libraries
+    if: github.repository == 'jdx/mr-boxington' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      checks: read
+      contents: read
+      pull-requests: read
+      statuses: read
+    outputs:
+      status: ${{ steps.release.outputs.status }}
+      result: ${{ steps.check.outputs.result }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Find the commit to release
+        id: release
+        uses: jdx/communique/release-start@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          token: ${{ github.token }}
+          replace: ${{ inputs.replace || false }}
+          dry-run: true
+          if-due: ${{ github.event_name == 'schedule' }}
+        env:
+          RELEASE_API_CHECK: skip
+      - name: Install stable Rust
+        if: steps.release.outputs.status == 'dry-run'
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        if: steps.release.outputs.status == 'dry-run'
+        with:
+          tool: cargo-semver-checks@0.52.0
+      - name: Compare with the last release
+        id: check
+        if: steps.release.outputs.status == 'dry-run'
+        env:
+          SOURCE: ${{ steps.release.outputs.source }}
+        run: |
+          git checkout --quiet --detach "$SOURCE"
+          result=$(scripts/release.py api-check)
+          echo "result=$result" | tee -a "$GITHUB_OUTPUT"
+
+  start:
+    name: Start the release
+    needs: check-api
+    # `exists` continues a release whose publishing didn't start.
+    if: needs.check-api.outputs.status == 'dry-run' || needs.check-api.outputs.status == 'exists'
+    # Shared with publishing, so that a release isn't replaced while it goes out.
+    concurrency:
+      group: release-branch
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write # starts release-plz.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Setting the versions compiles nothing, so no build script of a dependency runs
+      # next to this token.
+      #
+      # GitHub starts no workflows for what the built-in token pushes, so CI wouldn't
+      # run on the release pull request.
+      - uses: jdx/communique/release-start@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          token: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          replace: ${{ inputs.replace || false }}
+          dry-run: ${{ inputs.dry-run || false }}
+          if-due: ${{ github.event_name == 'schedule' }}
+          publish-workflow: release-plz.yml
+        env:
+          RELEASE_API_CHECK: ${{ needs.check-api.outputs.result }}

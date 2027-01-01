@@ -190,7 +190,7 @@ does not currently enforce API compatibility. Wire format changes still require
 the protocol-version steps in [Shim/agent protocol](#shim-agent-protocol) and
 [Remote cache protocol](#remote-cache-protocol).
 
-Release-plz chooses version bumps from Conventional Commits. Declare a breaking
+Releases choose version bumps from Conventional Commits. Declare a breaking
 API change with `!` and a `BREAKING CHANGE:` footer. Keep pre-1.0 subcrate
 breaks out of commits that change `mbx`, because a breaking marker applies to
 every crate the commit touches, whatever the commit's scope.
