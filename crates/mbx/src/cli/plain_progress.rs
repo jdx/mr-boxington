@@ -70,6 +70,55 @@ fn short_opt_out(flags: &str) -> bool {
     false
 }
 
+// A host owns the display. Cargo retains its normal streams and exit status.
+// Sample aggregate counters only, never Cargo arguments, paths or stderr.
+#[cfg(unix)]
+pub(super) fn hosted<T>(
+    job: &clx_protocol::Activity,
+    stats: impl Fn() -> AgentStats + Sync,
+    run: impl FnOnce() -> T,
+) -> T {
+    std::thread::scope(|scope| {
+        let (stop, rx) = mpsc::channel::<()>();
+        let stats = &stats;
+        let _worker = std::thread::Builder::new()
+            .name("mbx-clx".into())
+            .spawn_scoped(scope, move || {
+                while matches!(
+                    rx.recv_timeout(Duration::from_millis(500)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    sample(job, &stats());
+                }
+            });
+        let result = run();
+        drop(stop);
+        result
+    })
+}
+
+#[cfg(unix)]
+pub(super) fn sample(job: &clx_protocol::Activity, stats: &AgentStats) {
+    let misses = session::cache_misses(stats);
+    let _ = job.report(
+        &format!("{} hits · {misses} misses", stats.hits),
+        [
+            ("hits".into(), stats.hits),
+            ("misses".into(), misses),
+            ("bypassed".into(), session::unexpected_bypasses(stats)),
+            ("unconsulted".into(), stats.unconsulted),
+            ("remote_hits".into(), stats.remote_hits.hits),
+            ("downloaded_bytes".into(), stats.downloaded_bytes),
+            ("uploaded_bytes".into(), stats.uploaded_bytes),
+            (
+                "saved_ms".into(),
+                stats.avoided_compiler_duration_ns / 1_000_000,
+            ),
+        ]
+        .into(),
+    );
+}
+
 pub(super) fn run(
     cargo: &OsStr,
     cwd: &Path,
