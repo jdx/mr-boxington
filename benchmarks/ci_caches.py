@@ -95,6 +95,19 @@ SUBJECTS: dict[str, dict[str, str]] = {
         "parent": "809489d68c0f7a0c2eca0dd55d3757f6072b072b",
         "child": "603ddb87b8d49e82e0284da29f2daadc251fd9dd",
     },
+    "guichet": {
+        "description": "jdx/guichet, a workspace with separate test and worker builds",
+        "repository": "jdx/guichet",
+        "parent": "13d498266d766fb120f82b774ed240ff289992ba",
+        # Includes the deletion of cliff.toml beside the unchanged lockfile.
+        "child": "c16af348807fa00d05760440b4fb9d29cc7d2e84",
+    },
+    "entrepot": {
+        "description": "jdx/entrepot, a remote build worker and client",
+        "repository": "jdx/entrepot",
+        "parent": "b9170d795a149233a8803635cf783aa1c28b7bec",
+        "child": "6eb43a7acc21819fcdebc5a7281ea31d31fa1471",
+    },
 }
 
 

@@ -179,3 +179,49 @@ storage is shared with CI. So after a failed job, use "Re-run all jobs".
 "Re-run failed jobs" keeps the job that saved the cache and reruns only the
 measured job, which then has nothing to restore, and the collector fails the
 run for it instead of publishing a cold build as a cached row.
+
+## Comparing two mbx action revisions
+
+Use [cache_defaults.py](cache_defaults.py) to measure the whole job, including
+post-job cache uploads. It compares plain Cargo with the two action commits in
+[bench-ci-defaults.yml](../.github/workflows/bench-ci-defaults.yml). Both
+actions use the same mbx release and Rust toolchain. To compare another change,
+update the candidate pin and the Actions lockfile together.
+
+Use Python 3.11 or newer and [GitHub CLI 2.97.0](https://github.com/cli/cli/releases/tag/v2.97.0)
+or newer. The driver checks for `gh api --allow-escape-sequences` before
+dispatching jobs so it can read their logs. Sign in with permission to
+dispatch workflows and delete this experiment's caches. From a clean
+checkout of the pushed benchmark branch, run
+
+```sh
+python3 benchmarks/cache_defaults.py entrepot --ref "$(git branch --show-current)" \
+  --output /tmp/entrepot-defaults.json
+```
+
+The default is three trials. Use `--trials 1` to check the wiring. Run one
+subject at a time because both action revisions use the repository's cache
+allowance. The driver waits for each dispatch to finish and deletes only
+entries under that trial's random cache generations on that branch. An
+interrupted run can leave entries behind. The trial identifier is the last
+part of the experiment name printed alongside each run URL.
+
+Each trial uses fresh Ubuntu runners. The cold build saves a target. Two
+restore-only builds test a Rust edit and a different dependency graph. A
+final build at the original commit can save, so the timing includes any
+incremental upload on an unchanged checkout. Each case needs a separate run
+because two saving jobs in one dispatch would use the same incremental key.
+
+Guichet and Entrepôt compile workspace tests with `--no-run`. Guichet also
+seeds a newer `test-worker` target by building the release Wasm worker. The
+dependency case then shows which job supplied the fallback. For hk, aube
+and mise, the command is the same `build --locked` used in the published
+comparison. These are Rust build measurements. Other workflow steps such
+as running the tests and packaging the worker are outside the experiment.
+
+The JSON retains each job URL, runner image, restored key, step times and
+compressed cache bytes reported by the actions. Job time runs from runner
+start to completion. Each reported difference subtracts the released result
+from the candidate in the same trial before taking the median. Check the
+individual jobs and images before treating a small difference as a regression.
+These results stay separate from the website's restore-plus-build timings.

@@ -20,6 +20,10 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
+    '.github/workflows/bench-ci-defaults.yml':
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'jdx/mr-boxington-action@ba4db2ea1e4695df3aaeb609270120dcf439bc31'
+        - 'jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed'
     '.github/workflows/bench-refresh.yml':
         - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -155,6 +159,11 @@ dependencies:
         commit: 'sha1-c722c743dbd892aaee8cd40b27c07c71f159aa28'
         owner_id: 216188
         repo_id: 738284564
+    'jdx/mr-boxington-action@ba4db2ea1e4695df3aaeb609270120dcf439bc31':
+        ref: 'fix/ci-cache-reuse'
+        commit: 'sha1-ba4db2ea1e4695df3aaeb609270120dcf439bc31'
+        owner_id: 216188
+        repo_id: 1345301886
     'jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed':
         ref: 'v1.10.2'
         commit: 'sha1-fa2438baea736deb5fc7c78eb80d1d1625f34bed'
