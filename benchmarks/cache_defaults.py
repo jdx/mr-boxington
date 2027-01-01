@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Run paired cache experiments, including the action's completed post step."""
 
 import argparse
@@ -51,17 +50,17 @@ def plan(experiment):
     if subject == "guichet":
         suffix = "test-worker" if scenario == "sibling" else "test"
     return [
-        dict(
-            subject=subject,
-            scenario=scenario,
-            repository=SUBJECTS[subject]["repository"],
-            ref=scenarios(subject)[scenario],
-            toolchain=TOOLCHAIN,
-            row=row,
-            generation=f"ci-defaults-{nonce}-{row}",
-            suffix=suffix,
-            save=scenario in ("cold", "sibling", "unchanged"),
-        )
+        {
+            "subject": subject,
+            "scenario": scenario,
+            "repository": SUBJECTS[subject]["repository"],
+            "ref": scenarios(subject)[scenario],
+            "toolchain": TOOLCHAIN,
+            "row": row,
+            "generation": f"ci-defaults-{nonce}-{row}",
+            "suffix": suffix,
+            "save": scenario in ("cold", "sibling", "unchanged"),
+        }
         for row in ROWS
         if not (scenario == "sibling" and row == "cargo")
     ]
@@ -69,50 +68,69 @@ def plan(experiment):
 
 def seconds(item):
     return (
-        datetime.fromisoformat(item["completed_at"].replace("Z", "+00:00"))
-        - datetime.fromisoformat(item["started_at"].replace("Z", "+00:00"))
+        datetime.fromisoformat(item["completed_at"])
+        - datetime.fromisoformat(item["started_at"])
     ).total_seconds()
 
 
-def record(spec, job, log, sizes):
+def record(spec, job, log):
     """Use completed runner timings. A zero-second step is different from a missing one."""
     row, case = spec["row"], spec["scenario"]
     steps = {s["name"]: s for s in job["steps"] if s["conclusion"] == "success"}
     if job["conclusion"] != "success" or f"benchmark commit {spec['ref']}" not in log:
         raise ValueError(f"{job['html_url']}: failed build or wrong checkout")
-    image = re.search(r"benchmark image (\S+)", log)
+    # The log also contains the shell command with unexpanded variables.
+    image = re.search(r"benchmark image ([\w.-]+/[\w.-]+)", log)
     if not image:
         raise ValueError("missing runner image")
-    result = dict(
-        row=row, scenario=case, commit=spec["ref"], job=job["html_url"],
-        image=image[1], job_s=seconds(job), build_s=seconds(steps["Build"]),
-        fetch_s=seconds(steps["Fetch"]), setup_s=0, post_s=0,
-        downloaded=0, uploaded=0,
-    )
+    result = {
+        "row": row,
+        "scenario": case,
+        "commit": spec["ref"],
+        "job": job["html_url"],
+        "image": image[1],
+        "job_s": seconds(job),
+        "build_s": seconds(steps["Build"]),
+        "fetch_s": seconds(steps["Fetch"]),
+        "setup_s": 0,
+        "post_s": 0,
+        "downloaded": 0,
+        "uploaded": 0,
+    }
     if row == "cargo":
         return result
     name = row.capitalize() + " action"
     result["setup_s"] = seconds(steps[name])
     result["post_s"] = seconds(steps["Post " + name])
-    # The SDK prints each archive's size once. The action's parallel
-    # incremental downloader instead names the entry it used.
+    # Both the action's parallel downloader and the SDK log one Cache Size
+    # line per archive. The subsequent "downloaded ahead" line is a receipt.
     result["downloaded"] = sum(map(int, re.findall(r"Cache Size: .*?\((\d+) B\)", log)))
-    for key in re.findall(r"Restored the incremental state (\S+), downloaded ahead", log):
-        result["downloaded"] += sizes[key]
     result["uploaded"] = sum(map(int, re.findall(r"Sent (\d+) of \1 \(100\.0%\)", log)))
     restored = re.search(r"Restored mbx cache from (\S+)", log)
     result["restored"] = restored[1] if restored else None
     result["skipped_state"] = "Not downloading the incremental state:" in log
     generation = spec["generation"]
+    if case in ("cold", "sibling"):
+        saved = re.search(r"Saved mbx target cache (\S+) \(ID (\d+)\)", log)
+        if not saved or f"-mbx-{generation}-" not in saved[1]:
+            raise ValueError(f"{row}: {case} did not seed a fresh target")
     if case == "cold":
-        if restored or "Saved mbx target cache " not in log:
-            raise ValueError(f"{row}: cold job did not seed a fresh target")
+        if restored:
+            raise ValueError(f"{row}: cold job reused an existing target")
     elif not restored or f"-mbx-{generation}-" not in restored[1]:
         raise ValueError(f"{row}/{case}: missing or foreign restore")
     else:
-        digest = re.search(r"Keying the cache on dependencies \((deps-[0-9a-f]+)\)", log)
+        digest = re.search(
+            r"Keying the cache on dependencies \((deps-[0-9a-f]+)\)", log
+        )
         if not digest or ((digest[1] in restored[1]) != (case != "dependencies")):
             raise ValueError(f"{row}/{case}: unexpected dependency key")
+        if spec["suffix"]:
+            result["source_job"] = (
+                "test-worker" if "test-worker" in restored[1] else "test"
+            )
+            if case != "dependencies" and result["source_job"] != "test":
+                raise ValueError(f"{row}/{case}: restored a different job's target")
     return result
 
 
@@ -130,19 +148,26 @@ def entries(nonce, branch):
     prefix = f"linux-x64-mbx-ci-defaults-{nonce}-"
     response = api(f"actions/caches?key={prefix}&per_page=100")
     return [
-        entry for entry in response["actions_caches"]
+        entry
+        for entry in response["actions_caches"]
         if entry["ref"] == f"refs/heads/{branch}"
-        and entry["key"].startswith(tuple(prefix + row + "-target-" for row in ROWS[1:]))
+        and entry["key"].startswith(
+            tuple(prefix + row + "-target-" for row in ROWS[1:])
+        )
     ]
 
 
 def dispatch(branch, sha, experiment):
     run = api(
         f"actions/workflows/{WORKFLOW}/dispatches",
-        "-f", f"ref={branch}",
-        "-f", f"inputs[subject]={experiment.split('/')[0]}",
-        "-f", f"inputs[defaults]={experiment}",
-        "-F", "return_run_details=true",
+        "-f",
+        f"ref={branch}",
+        "-f",
+        f"inputs[subject]={experiment.split('/')[0]}",
+        "-f",
+        f"inputs[defaults]={experiment}",
+        "-F",
+        "return_run_details=true",
     )
     print(experiment, run["html_url"], flush=True)
     endpoint = f"actions/runs/{run['workflow_run_id']}"
@@ -160,23 +185,29 @@ def dispatch(branch, sha, experiment):
 def trial(subject, branch, sha):
     nonce = secrets.token_hex(8)
     results = []
-    sizes = {}
     try:
         for case in scenarios(subject):
             experiment = f"{subject}/{case}/{nonce}"
             jobs = dispatch(branch, sha, experiment)
-            for item in entries(nonce, branch):
-                sizes[item["key"]] = item["size_in_bytes"]
             for spec in plan(experiment):
                 job = jobs["defaults-" + spec["row"]]
                 log = gh(
-                    "api", "--allow-escape-sequences",
+                    "api",
+                    "--allow-escape-sequences",
                     f"repos/{REPO}/actions/jobs/{job['id']}/logs",
                 )
-                row = record(spec, job, log, sizes)
+                row = record(spec, job, log)
                 results.append(row)
-                print(row["row"], row["job_s"], "s", row["downloaded"],
-                      "B down", row["uploaded"], "B up", flush=True)
+                print(
+                    row["row"],
+                    row["job_s"],
+                    "s",
+                    row["downloaded"],
+                    "B down",
+                    row["uploaded"],
+                    "B up",
+                    flush=True,
+                )
         return results
     finally:
         for entry in entries(nonce, branch):
@@ -221,6 +252,9 @@ def main():
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if api(f"git/ref/heads/{args.ref}")["object"]["sha"] != sha:
         parser.error("local HEAD and the remote benchmark branch must match")
+    if args.output.exists():
+        parser.error("choose a new results file")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     results = {"subject": args.subject, "benchmark": sha, "trials": []}
     for _ in range(args.trials):
         results["trials"].append(trial(args.subject, args.ref, sha))
