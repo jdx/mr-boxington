@@ -52,7 +52,9 @@ app = "run"
             .env("CLX_PROTOCOL_VERSION", "1")
             .env("CLX_PARENT_ID", "compile")
             .env_remove("CLX_NO_PROGRESS")
-            .env_remove("CARGO_TERM_PROGRESS_WHEN")
+            .env("CARGO_TERM_PROGRESS_WHEN", "auto")
+            .env("CARGO_TERM_VERBOSE", "false")
+            .env("CARGO_TERM_QUIET", "false")
             .env("MBX_LOG", "info")
             .output()
             .unwrap();
@@ -140,7 +142,9 @@ fn build_reports_cargo_units_and_keeps_explicit_formats_intact() {
             .env("CI", "true")
             .env("MBX_LOG", "info")
             .env_remove("CLX_NO_PROGRESS")
-            .env_remove("CARGO_TERM_PROGRESS_WHEN")
+            .env("CARGO_TERM_PROGRESS_WHEN", "auto")
+            .env("CARGO_TERM_VERBOSE", "false")
+            .env("CARGO_TERM_QUIET", "false")
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
