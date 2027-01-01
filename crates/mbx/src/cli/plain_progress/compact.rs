@@ -149,7 +149,8 @@ fn timed(label: &str, duration: Duration) -> String {
 #[derive(Default)]
 struct Build {
     pending: Vec<u8>,
-    overflow: bool,
+    passthrough: bool,
+    last_read: Duration,
     count: Option<(usize, usize)>,
     active: BTreeMap<String, Duration>,
 }
@@ -203,13 +204,26 @@ impl Build {
     }
 
     fn feed(&mut self, bytes: &[u8], now: Duration, out: &mut impl Write) {
+        // A wrapper can be waiting for input without ever writing a newline.
+        // Let split Cargo frames coalesce briefly, then stream the rest of a
+        // partial line verbatim so a later status-like suffix cannot eat it.
+        if bytes.is_empty() {
+            if !self.pending.is_empty() && now - self.last_read >= Duration::from_millis(100) {
+                let _ = out.write_all(&self.pending);
+                let _ = out.flush();
+                self.pending.clear();
+                self.passthrough = true;
+            }
+            return;
+        }
+        self.last_read = now;
         for piece in bytes.split_inclusive(|c| matches!(c, b'\r' | b'\n')) {
             let end = matches!(piece.last(), Some(b'\r' | b'\n'));
-            if self.overflow || self.pending.len() + piece.len() > MAX_SCAN_LINE_BYTES {
+            if self.passthrough || self.pending.len() + piece.len() > MAX_SCAN_LINE_BYTES {
                 let _ = out.write_all(&self.pending);
                 self.pending.clear();
                 let _ = out.write_all(piece);
-                self.overflow = !end;
+                self.passthrough = !end;
                 continue;
             }
             self.pending.extend_from_slice(piece);
@@ -287,6 +301,29 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("foo"));
+    }
+
+    #[test]
+    fn idle_ticks_reveal_prompts_and_short_pauses_preserve_cargo_redraws() {
+        let mut build = Build::default();
+        let mut out = Vec::new();
+        build.feed(b"    Buil", Duration::ZERO, &mut out);
+        build.feed(b"", Duration::from_millis(20), &mut out);
+        build.feed(
+            b"ding [==> ] 2/3: lib\rPassword: ",
+            Duration::from_millis(30),
+            &mut out,
+        );
+        assert!(out.is_empty());
+        assert_eq!(build.count, Some((2, 3)));
+        build.feed(b"", Duration::from_millis(150), &mut out);
+        assert_eq!(out, b"Password: ");
+        build.feed(
+            b"   Compiling a v1.0.0\n   Compiling b v1.0.0\n",
+            Duration::from_millis(160),
+            &mut out,
+        );
+        assert_eq!(out, b"Password:    Compiling a v1.0.0\n");
     }
 
     #[test]

@@ -238,6 +238,10 @@ warnings too. Compiler errors and warnings stay in the scrollback either way.
 On Unix, [route Cargo through mbx](/setup) and run a normal `cargo build`,
 `cargo check`, or `cargo clippy` in a CLX-enabled mise task. The task display
 gets Cargo's completed and total build units, along with cache hits and misses.
+For continuous redraws use `mise run --output prefix build` with a task named
+`build`. In interleaved mode a child can write directly to the terminal, so
+mise prints periodic snapshots to avoid drawing over diagnostics.
+
 A crate can have several units. Fast builds may finish before Cargo reports a
 total. In that case mbx leaves the count out. Recorded CLX events contain
 aggregate progress only. Crate names, paths and compiler diagnostics stay
