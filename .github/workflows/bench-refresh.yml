@@ -298,7 +298,7 @@ jobs:
       - name: Create or update the pull request
         if: steps.dirty.outputs.dirty == 'true'
         env:
-          # The same credential release-plz uses to open its pull requests.
+          # The same credential start-release.yml uses to open its pull requests.
           # The default token cannot: this repository does not let Actions
           # create them, and one it opened would not start CI anyway.
           GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}

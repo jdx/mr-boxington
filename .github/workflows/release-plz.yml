@@ -1,163 +1,87 @@
-name: release-plz
+# Tests the commit of a release branch, publishes it once the maintainer has confirmed
+# it on the release site, and merges it back into main. start-release.yml makes the
+# branch and starts this. release.yml makes the files. See RELEASING.md.
+#
+# This runs on main, not on the release branch.
+#
+# This doesn't use release-plz. The file keeps its name because crates.io only lets
+# this workflow file publish the crates.
+#
+# If a run stops halfway, repeat its failed jobs: what is out already isn't published
+# twice. To change a release that isn't out, merge the fix into main and run
+# start-release.yml with `replace`. Once the tag exists, a run only tests the branch and
+# merges it back, so a conflict with main can be resolved on the release branch,
+# followed by a new run.
+name: Publish release
 
-# release-plz watches main, opens a release PR that bumps versions and writes
-# the changelog, and on merge tags, publishes to crates.io and drafts the
-# GitHub release. `release.yml` then attaches binaries and this workflow
-# publishes the draft.
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Release branch, such as release/2.8.0
+        required: true
+        type: string
 
 permissions: {}
 
-on:
-  push:
-    branches: [main]
-  workflow_dispatch:
-
-# One run at a time. Two runs would both publish: the release job creates tags
-# and pushes crates to crates.io, and a second run reaching that step while the
-# first is mid-publish either duplicates a version or fails half-way through a
-# workspace, leaving some crates released and some not. A queued run is also
-# correct on its own terms -- it re-reads main and finds the work already done.
-#
-# `cancel-in-progress: false` is the whole point: cancelling a publish is worse
-# than waiting for one. Merges to main are rare enough that the queue is short.
-#
-# Deliberately at workflow level rather than per job, so it also covers the
-# release job racing the *next* run's release-pr job, which rewrites the very
-# branch the release reads. One group here replaces the job-level guard the
-# release-pr job used to carry; repeating the same group name on a job inside a
-# run that already holds it risks the job waiting on its own run's lock.
+# A run that waits for its confirmation holds this. Reject it there to let a newer one
+# through.
 concurrency:
-  group: release-plz-${{ github.ref }}
+  group: publish-release
   cancel-in-progress: false
+  queue: max
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_SITE: https://releases.jdx.dev
 
 jobs:
-  release-plz-release:
-    name: Release
-    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
-    timeout-minutes: 30
-    # Forks should never attempt to publish.
-    if: ${{ github.repository_owner == 'jdx' }}
+  # Tells the release site which commit this run publishes. All later jobs use it.
+  plan:
+    if: github.repository == 'jdx/mr-boxington' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
-      contents: write
-      # Required for crates.io trusted publishing: the OIDC token proves this
-      # workflow, in this repository, is the configured publisher. No
-      # long-lived CARGO_REGISTRY_TOKEN exists anywhere.
-      id-token: write
-      pull-requests: read
+      contents: read
+      id-token: write # signs in to the release site
     outputs:
-      tag: ${{ steps.mbx-tag.outputs.tag }}
+      tag: ${{ steps.release.outputs.tag }}
+      commit: ${{ steps.release.outputs.commit }}
+      publish: ${{ steps.release.outputs.publish }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/communique/release-commit@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        id: release
         with:
-          fetch-depth: 0
-          persist-credentials: false
+          branch: ${{ inputs.branch }}
+          site: ${{ env.RELEASE_SITE }}
 
-      - name: Find the merged release PR
-        id: release-pr
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          number=$(gh api \
-            "repos/${{ github.repository }}/commits/${{ github.sha }}/pulls" \
-            --jq '[.[] | select(.merged_at != null) | select(.head.ref | startswith("release-plz-"))][0].number // ""')
-          echo "number=$number" >> "$GITHUB_OUTPUT"
-
-      # The Namespace Linux image's own Rust can lag behind the workspace's
-      # `rust-version`, so build with the current stable release instead.
-      - name: Install stable Rust
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-
-      # Exchanges the OIDC token for a short-lived crates.io token. Each crate
-      # needs a Trusted Publisher naming this repository and this workflow
-      # file, so renaming this file breaks publishing.
-      - name: Authenticate with crates.io
-        id: crates-io-auth
-        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-
-      - name: Run release-plz
-        id: release-plz
-        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
-        with:
-          command: release
-        env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
-          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
-
-      # This is a workspace: a run can release `mbx`, any library, or all of
-      # them, in whatever order release-plz reports. Taking `releases[0]` would
-      # sometimes hand the binary-upload job a library's tag — attaching `mbx`
-      # binaries to the wrong release and leaving the real one drafted forever.
-      # Select by name instead.
-      - name: Find the mbx tag
-        id: mbx-tag
-        env:
-          RELEASES: ${{ steps.release-plz.outputs.releases }}
-        run: |
-          tag=""
-          if [ -n "$RELEASES" ]; then
-            tag=$(jq -r '[.[] | select(.package_name == "mbx")][0].tag // ""' <<<"$RELEASES")
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "mbx tag: ${tag:-<none released>}"
-
-      # An empty result is expected when re-running a completed release.
-      # Verify the desired end state instead of rejecting that idempotent case.
-      - name: Verify an empty release result for a merged release PR
-        if: steps.mbx-tag.outputs.tag == '' && steps.release-pr.outputs.number != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          user_agent="mr-boxington release workflow (https://github.com/${{ github.repository }})"
-          failed=false
-
-          while read -r crate version; do
-            endpoint="https://crates.io/api/v1/crates/$crate/$version"
-            if ! curl --fail --silent --show-error --user-agent "$user_agent" "$endpoint" >/dev/null; then
-              echo "::error::$crate $version is not published on crates.io"
-              failed=true
-            fi
-          done < <(cargo metadata --no-deps --format-version 1 | jq -r '
-            .workspace_members as $members
-            | .packages[]
-            | select(.id as $id | $members | index($id))
-            | select(.publish == null or (.publish | length > 0))
-            | [.name, .version]
-            | @tsv')
-
-          mbx_version=$(cargo metadata --no-deps --format-version 1 |
-            jq -r '.packages[] | select(.name == "mbx").version')
-          if ! gh release view "v$mbx_version" --repo "${{ github.repository }}" >/dev/null; then
-            echo "::error::GitHub release v$mbx_version does not exist"
-            failed=true
-          fi
-
-          if [ "$failed" = true ]; then
-            exit 1
-          fi
-
-  # Binaries are attached to the draft, then the draft is published — so a
-  # release is never visible without its assets.
-  upload-assets:
-    name: Upload assets
-    needs: release-plz-release
-    if: ${{ needs.release-plz-release.outputs.tag != '' }}
+  test:
+    name: Test
+    needs: plan
     permissions:
-      contents: write
-      # release.yml declares the manual-only release notifier. Reusable
-      # workflows may not elevate above this caller even when that job skips.
-      pull-requests: read
-      issues: write
-      discussions: write
-      # A called workflow's token can only be narrower than its caller's, so
-      # the packslip's signing and attestation permissions are granted here.
-      id-token: write
-      attestations: write
-    uses: ./.github/workflows/release.yml
+      contents: read
+    uses: $/.github/workflows/ci.yml
     with:
-      tag: ${{ needs.release-plz-release.outputs.tag }}
+      ref: ${{ needs.plan.outputs.commit }}
+
+  # Builds the files, and then waits in the environment `release` before it signs
+  # anything.
+  assets:
+    name: Assets
+    needs: [plan, test]
+    if: needs.plan.outputs.publish == 'true'
+    # What the jobs of the called file ask for together. Each gets less.
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+    uses: $/.github/workflows/release.yml
+    with:
+      branch: ${{ inputs.branch }}
+      tag: ${{ needs.plan.outputs.tag }}
+      commit: ${{ needs.plan.outputs.commit }}
+    # The environment `release` can supply these instead. They have to be passed by
+    # name all the same, or the jobs get an empty value.
     secrets:
       CERTIFICATES_P12: ${{ secrets.CERTIFICATES_P12 }}
       CERTIFICATES_P12_PASS: ${{ secrets.CERTIFICATES_P12_PASS }}
@@ -165,155 +89,148 @@ jobs:
       APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
       APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
 
-  # release-plz gives the draft a serviceable changelog body. Communiqué
-  # replaces it with prose informed by the commits, PRs, and diffs while the
-  # binary matrix runs. Waiting keeps the raw notes from briefly going live;
-  # immutable releases separately lock the tag and assets at publication.
-  #
-  # This is an enhancement rather than a release gate. A missing provider key
-  # or transient model failure leaves the original release-plz notes intact.
-  enhance-release:
-    name: Enhance release notes
-    needs: release-plz-release
-    if: ${{ needs.release-plz-release.outputs.tag != '' }}
-    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
-    timeout-minutes: 15
-    continue-on-error: true
+  # Compiles the crates as crates.io will get them. Build scripts of dependencies run
+  # here, so this job has no token to publish or sign with.
+  crates:
+    name: Crates
+    needs: [plan, test]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
-      id-token: write # signs in to Claude
+    outputs:
+      sums: ${{ steps.crates.outputs.sums }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Communiqué diffs this tag against its predecessor.
-          fetch-depth: 0
+          ref: ${{ needs.plan.outputs.commit }}
+          fetch-depth: 2 # the versions are compared with the commit before
           persist-credentials: false
-
-      # MISE_LOCKED prevents a future `latest` from silently replacing the
-      # reviewed Communiqué build. Bump it deliberately with `mise lock`.
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-        with:
-          minimum_release_age: 0s
-          install_args: communique
-          cache: false
-        env:
-          MISE_LOCKED: "1"
-
-      # The PAT is intentional: GitHub's release-by-tag endpoint hides drafts,
-      # so Communiqué falls back to listing releases, which needs write access.
-      - name: Rewrite the draft release body with Communiqué
-        env:
-          TAG: ${{ needs.release-plz-release.outputs.tag }}
-          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
-          # The rule only accepts this workflow on main.
-          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
-          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+      # Each crate has a version of its own. One that keeps its version is out already,
+      # and would be packed to another checksum.
+      - name: List the crates with a new version
+        id: list
         run: |
-          if [ -z "$ANTHROPIC_FEDERATION_RULE_ID" ]; then
-            echo "::warning title=Communiqué skipped::ANTHROPIC_FEDERATION_RULE_ID is not configured; keeping the release-plz notes"
-            exit 0
-          fi
-          # communique writes the review report before it updates the release,
-          # so add the report to the summary even when that update fails.
-          append_coverage() {
-            if [[ -f "$RUNNER_TEMP/communique-coverage.md" ]]; then
-              cat "$RUNNER_TEMP/communique-coverage.md" >> "$GITHUB_STEP_SUMMARY" ||
-                echo "::warning::could not add the communique coverage report to the job summary"
-            fi
-          }
-          trap append_coverage EXIT
-          communique generate "$TAG" --github-release --review-report "$RUNNER_TEMP/communique-coverage.md"
-
-  publish-release:
-    name: Publish release
-    needs: [release-plz-release, upload-assets, enhance-release]
-    if: ${{ needs.release-plz-release.outputs.tag != '' }}
-    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - name: Undraft the GitHub release
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
-          TAG: ${{ needs.release-plz-release.outputs.tag }}
-        run: gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false
-
-  release-plz-pr:
-    name: Release PR
-    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
-    timeout-minutes: 20
-    if: ${{ github.repository_owner == 'jdx' }}
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          token: ${{ secrets.RELEASE_PLZ_TOKEN }}
-
-      # Everything below the release-plz step races a human merging the release
-      # PR: once that PR is merged, a docs commit pushed to its branch is lost,
-      # and `main` ships a `docs/cli` that disagrees with the version that was
-      # just released. Regenerating the reference needs a built `mbx` to dump
-      # the usage spec, so the cache and the warm build are deliberately hoisted
-      # above the step that opens the PR. They cost the same either way; the
-      # difference is whether they are spent before the PR exists or inside the
-      # window where merging it drops the result. That is how v0.5.4 shipped
-      # with a 0.5.3 reference: the PR was merged 37s after it opened, and the
-      # render was still compiling dependencies at 57s.
-      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
-        with:
-          cache: rust
-
+          crates=$(scripts/release.py crates)
+          echo "crates=$crates" | tee -a "$GITHUB_OUTPUT"
       - name: Install stable Rust
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
-
-      - name: Install documentation tools
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - uses: jdx/communique/release-crates@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        id: crates
         with:
-          minimum_release_age: 0s
+          commit: ${{ needs.plan.outputs.commit }}
+          packages: ${{ steps.list.outputs.crates }}
 
-      # Builds `mbx` at the version currently on `main`. The release branch
-      # differs only in version numbers and changelogs, so the render below
-      # rebuilds the workspace crates whose versions moved and reuses every
-      # cached dependency.
-      - name: Warm the documentation build
-        run: mise run bootstrap
-
-      - name: Run release-plz
-        id: release-plz
-        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+  # Its own job, so that repeating a failed publish doesn't pay for new notes.
+  notes:
+    name: Release notes
+    needs: [plan, test]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # signs in to Claude and to the release site
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: jdx/communique/release-notes@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
         with:
-          command: release-pr
+          tag: ${{ needs.plan.outputs.tag }}
+          commit: ${{ needs.plan.outputs.commit }}
+          site: ${{ env.RELEASE_SITE }}
         env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          # The rule only accepts this workflow file on main.
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
 
-      - name: Update generated documentation in the release PR
-        if: steps.release-plz.outputs.prs_created == 'true'
+  # Looks for obvious malware and shows its report on the release site, never in this
+  # log. It only informs, so nothing waits for it.
+  review:
+    name: Review
+    needs: [plan, test]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # signs in to Claude and to the release site
+    steps:
+      - uses: jdx/communique/release-review@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          commit: ${{ needs.plan.outputs.commit }}
+          site: ${{ env.RELEASE_SITE }}
+          max-cost: "5"
         env:
-          RELEASE_PR: ${{ steps.release-plz.outputs.pr }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+
+  # First the crates, then the draft with the files, which also makes the tag.
+  publish:
+    name: Publish
+    needs: [plan, test, assets, crates, notes]
+    # The confirmation that let the files be signed also counts here, for a day.
+    environment: release
+    # Shared with start-release, so that this release isn't replaced meanwhile.
+    concurrency:
+      group: release-branch
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # crates.io trusted publishing
+    steps:
+      # Checks first that the branch is still at this commit. The built-in token may
+      # not make the tag, and comment-release-fixes.yml wouldn't start.
+      - uses: jdx/communique/release-publish@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          token: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          branch: ${{ inputs.branch }}
+          commit: ${{ needs.plan.outputs.commit }}
+          crates: ${{ needs.crates.outputs.sums }}
+          files: ${{ needs.assets.outputs.files }}
+          # Installers accept only this workflow.
+          signer: .github/workflows/release.yml@refs/heads/main
+          notes: notes
+      # The next release counts from these tags. The action above has checked out the
+      # release commit, without the one before.
+      - name: Tag the libraries
+        env:
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          GH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
         run: |
-          branch=$(jq -r '.head_branch' <<<"$RELEASE_PR")
-          git fetch origin "$branch"
-          git switch --force-create "$branch" FETCH_HEAD
-          mise run render:docs
+          git fetch --no-tags --depth=2 origin "$COMMIT"
+          scripts/release.py tag-crates
 
-          if git diff --quiet -- docs/cli &&
-            test -z "$(git status --porcelain --untracked-files=all -- docs/cli)"; then
-            echo "Generated documentation is already current"
-            exit 0
-          fi
-
-          git add docs/cli
-          # release-plz preserves maintainer commits by closing and recreating
-          # its PR instead of force-pushing over them. Mark this generated
-          # commit as automation so the next run can update the existing PR.
-          git \
-            -c user.name="github-actions[bot]" \
-            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit -m "docs: update generated CLI reference"
-          git push origin "HEAD:$branch"
+  finish:
+    name: Merge back
+    needs: [plan, test, publish]
+    if: >-
+      !cancelled() && needs.test.result == 'success' &&
+      (needs.publish.result == 'success' ||
+      (needs.publish.result == 'skipped' && needs.plan.outputs.publish == 'false'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      # Only the tested commit is merged, with a merge commit. With the built-in token,
+      # the merge would start no checks on main, and the next release couldn't start
+      # from it.
+      - uses: jdx/communique/release-finish@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          token: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          release: ${{ needs.plan.outputs.tag }}
+          tested-commit: ${{ needs.plan.outputs.commit }}
+          wait: true
+          wait-minutes: "50"
