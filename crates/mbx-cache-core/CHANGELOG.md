@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.2](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.27.1...mbx-cache-core-v0.27.2) - 2027-01-01
+
+### Fixed
+
+- *(remote)* keep upload address queries out of OCI errors ([#1452](https://github.com/jdx/mr-boxington/pull/1452))
+
 ## [0.27.1](https://github.com/jdx/mr-boxington/compare/mbx-cache-core-v0.27.0...mbx-cache-core-v0.27.1) - 2026-12-29
 
 ### Fixed

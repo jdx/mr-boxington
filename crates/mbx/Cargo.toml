@@ -1,6 +1,6 @@
 [package]
 name = "mbx"
-version = "2.7.1"
+version = "2.7.2"
 description = "A build cache for Rust projects"
 edition.workspace = true
 rust-version.workspace = true
@@ -34,11 +34,11 @@ unicode-segmentation = "1.13.3"
 unicode-width = "0.2.2"
 portable-pty = "0.9"
 proc-macro2 = { version = "1", default-features = false }
-mbx-cache-core = { path = "../mbx-cache-core", version = "0.27.1", default-features = false }
-mbx-cache-cargo = { path = "../mbx-cache-cargo", version = "0.3.34", default-features = false }
-mbx-cache-cc = { path = "../mbx-cache-cc", version = "0.27.1", default-features = false }
-mbx-cache-rustc = { path = "../mbx-cache-rustc", version = "0.27.1", default-features = false }
-mbx-cache-store = { path = "../mbx-cache-store", version = "0.3.9", default-features = false }
+mbx-cache-core = { path = "../mbx-cache-core", version = "0.27.2", default-features = false }
+mbx-cache-cargo = { path = "../mbx-cache-cargo", version = "0.3.35", default-features = false }
+mbx-cache-cc = { path = "../mbx-cache-cc", version = "0.27.2", default-features = false }
+mbx-cache-rustc = { path = "../mbx-cache-rustc", version = "0.27.2", default-features = false }
+mbx-cache-store = { path = "../mbx-cache-store", version = "0.3.10", default-features = false }
 object = { version = "0.41", default-features = false, features = ["read_core", "std", "archive", "elf", "macho", "pe"] }
 rand = "0.10"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
