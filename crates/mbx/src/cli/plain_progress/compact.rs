@@ -68,7 +68,6 @@ pub(in crate::cli) fn run(
     let mut next = Duration::ZERO;
     let mut next_log = cadence(Duration::ZERO);
     let mut next_probe = Duration::from_secs(1);
-    let mut linking = None;
     let mut last_count = None;
     let mut milestone = None;
     let logs = host.is_none() || log_mode();
@@ -79,18 +78,17 @@ pub(in crate::cli) fn run(
             return;
         }
         next = now + Duration::from_millis(250);
-        let was_linking = linking.is_some();
         if now >= next_probe {
             next_probe = now + Duration::from_secs(1);
-            linking = super::linker::running(pid).then(|| linking.unwrap_or(now));
+            build.observe_linker(super::linker::running(pid), now);
         }
-        let link_time = linking.map(|since| now - since);
+        let link_time = build.linking.map(|since| now - since);
         let quarter = build
             .count
             .map(|(done, total)| done.saturating_mul(4) / total);
         let report = logs
             && build.at_line_boundary()
-            && (now >= next_log || quarter > milestone || (!was_linking && linking.is_some()));
+            && (now >= next_log || quarter > milestone || build.pending_link);
         if host.is_none() && !report {
             return;
         }
@@ -122,7 +120,7 @@ pub(in crate::cli) fn run(
             next_log = now + cadence(now);
         }
     });
-    let _ = output.write_all(&build.pending);
+    build.flush_tail(&mut output, logs);
     let success = matches!(status, Ok(code) if code == ExitCode::SUCCESS);
     if let Some((_, total)) = build.count
         && success
@@ -135,7 +133,7 @@ pub(in crate::cli) fn run(
     {
         build.progress(host);
     }
-    if logs && build.at_line_boundary() {
+    if logs {
         let outcome = if success { "finished" } else { "failed" };
         crate::logging::note(&build.line(Some(outcome), start.elapsed(), None, &stats()));
     }
@@ -155,6 +153,8 @@ struct Build {
     pending: Vec<u8>,
     passthrough: bool,
     last_read: Duration,
+    linking: Option<Duration>,
+    pending_link: bool,
     count: Option<(usize, usize)>,
     active: BTreeMap<String, Duration>,
 }
@@ -163,6 +163,22 @@ impl Build {
     // Never split a prompt or a diagnostic with a progress or summary line.
     fn at_line_boundary(&self) -> bool {
         self.pending.is_empty() && !self.passthrough
+    }
+
+    fn observe_linker(&mut self, running: bool, now: Duration) {
+        // Remember a transition even if the linker exits before the next
+        // safe opportunity to write a line.
+        self.pending_link |= running && self.linking.is_none();
+        self.linking = running.then(|| self.linking.unwrap_or(now));
+    }
+
+    fn flush_tail(&mut self, output: &mut impl Write, logs: bool) {
+        let _ = output.write_all(&self.pending);
+        if logs && !self.at_line_boundary() {
+            let _ = output.write_all(b"\n");
+        }
+        self.pending.clear();
+        self.passthrough = false;
     }
 
     fn progress(&self, job: &Activity) {
@@ -178,7 +194,7 @@ impl Build {
     }
 
     fn line(
-        &self,
+        &mut self,
         outcome: Option<&str>,
         now: Duration,
         linking: Option<Duration>,
@@ -198,7 +214,10 @@ impl Build {
         line.push_str(&format_clock(now));
         if let Some(time) = linking {
             line.push_str(&format!(" · {}", timed("linking", time)));
+        } else if self.pending_link {
+            line.push_str(" · linking observed");
         }
+        self.pending_link = false;
         let mut active: Vec<_> = self.active.iter().collect();
         active.sort_by_key(|(_, start)| **start);
         for (name, start) in active.into_iter().take(3) {
@@ -336,6 +355,32 @@ mod tests {
         );
         assert!(build.at_line_boundary());
         assert_eq!(out, b"Password:    Compiling a v1.0.0\n");
+    }
+
+    #[test]
+    fn linking_during_a_partial_line_survives_until_the_next_report() {
+        for flush in [false, true] {
+            let mut build = Build::default();
+            let mut out = Vec::new();
+            build.feed(b"error: no newline", Duration::ZERO, &mut out);
+            build.observe_linker(true, Duration::from_secs(1));
+            if flush {
+                build.feed(b"", Duration::from_secs(1), &mut out);
+            }
+            build.observe_linker(false, Duration::from_secs(2));
+            assert!(build.pending_link && !build.at_line_boundary());
+            build.flush_tail(&mut out, true);
+            assert_eq!(out, b"error: no newline\n");
+            assert!(build.at_line_boundary());
+            let line = build.line(
+                Some("failed"),
+                Duration::from_secs(2),
+                None,
+                &AgentStats::default(),
+            );
+            assert!(line.contains("linking observed"));
+            assert!(!build.pending_link);
+        }
     }
 
     #[test]
