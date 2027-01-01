@@ -450,7 +450,7 @@ prints to stderr after a build:
 
 | Value | Prints |
 | --- | --- |
-| `auto` (default) | [Compact progress](/tui#cargo-progress-in-mise-and-ci) includes the counters in a CLX host or agent. Standalone CI keeps the `ci` report. Other builds use `short`. |
+| `auto` (default) | When [compact progress](/tui#cargo-progress-in-mise-and-ci) is active, a CLX host or a local agent gets the counters inline. Otherwise, including standalone CI, mbx uses `ci` in CI and `short` elsewhere. |
 | `short` | One line; routine compiler probes (`compiler-query`, `standard-input`, and their `cc-` counterparts) are left out of its bypass count |
 | `ci` | The `short` line plus session timing, estimated compiler time avoided, explanations for compilations not looked up, and bypass reasons |
 | `full` | Detailed timing, compiler, bypass, transfer, and output-restoration figures |

@@ -140,6 +140,7 @@ fn build_reports_cargo_units_and_keeps_explicit_formats_intact() {
             .env("CLX_PARENT_ID", "compile")
             .env("CLX_PROGRESS_FD", "9")
             .env("CI", "true")
+            .env("CARGO_TERM_COLOR", "never")
             .env("MBX_LOG", "info")
             .env_remove("CLX_NO_PROGRESS")
             .env("CARGO_TERM_PROGRESS_WHEN", "auto")
@@ -171,15 +172,19 @@ fn build_reports_cargo_units_and_keeps_explicit_formats_intact() {
             .lines()
             .map(|s| serde_json::from_str(s).unwrap())
             .collect();
-        let counts: Vec<_> = events.iter().filter(|v| v["event"] == "progress").collect();
-        assert!(
-            counts
-                .iter()
-                .any(|v| v["done"].as_u64() < v["total"].as_u64()),
-            "{wire}"
-        );
-        let last = counts.last().unwrap();
-        assert_eq!(last["done"], last["total"]);
-        assert_eq!(last["id"], events[0]["id"]);
+        let counts: Vec<_> = events
+            .iter()
+            .filter(|v| v["event"] == "progress")
+            .map(|v| {
+                let done = v["done"].as_u64().expect("numeric completed unit count");
+                let total = v["total"].as_u64().expect("numeric total unit count");
+                assert!(total > 0 && done <= total, "{wire}");
+                assert_eq!(v["id"], events[0]["id"]);
+                (done, total)
+            })
+            .collect();
+        assert!(counts.iter().any(|(done, total)| done < total), "{wire}");
+        let (done, total) = counts.last().unwrap();
+        assert_eq!(done, total);
     }
 }

@@ -595,6 +595,7 @@ EOF
   # normally opts out of progress or enables verbose logging.
   export MBX_DISPLAY=auto MBX_SUMMARY=auto MBX_LOG=info
   export CARGO_TERM_PROGRESS_WHEN=auto CARGO_TERM_QUIET=false CARGO_TERM_VERBOSE=false
+  export CARGO_TERM_COLOR=never
   unset CLX_PROTOCOL_VERSION CLX_PROGRESS_FD CLX_PARENT_ID
   cargo init --lib --vcs none ci-output
   cd ci-output
