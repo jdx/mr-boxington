@@ -59,6 +59,9 @@ pub(in crate::cli) fn run(
     }
     env.insert("CARGO_TERM_PROGRESS_WHEN".into(), "always".into());
     env.insert("CARGO_TERM_PROGRESS_WIDTH".into(), "160".into());
+    // Like the interactive display, restore presentation overrides before
+    // a nested Cargo invocation launches an application.
+    launch::record_overlay(&mut env)?;
     let start = Instant::now();
     let mut build = Build::default();
     let mut output = io::stderr();
@@ -85,8 +88,9 @@ pub(in crate::cli) fn run(
         let quarter = build
             .count
             .map(|(done, total)| done.saturating_mul(4) / total);
-        let report =
-            logs && (now >= next_log || quarter > milestone || (!was_linking && linking.is_some()));
+        let report = logs
+            && build.at_line_boundary()
+            && (now >= next_log || quarter > milestone || (!was_linking && linking.is_some()));
         if host.is_none() && !report {
             return;
         }
@@ -131,7 +135,7 @@ pub(in crate::cli) fn run(
     {
         build.progress(host);
     }
-    if logs {
+    if logs && build.at_line_boundary() {
         let outcome = if success { "finished" } else { "failed" };
         crate::logging::note(&build.line(Some(outcome), start.elapsed(), None, &stats()));
     }
@@ -156,6 +160,11 @@ struct Build {
 }
 
 impl Build {
+    // Never split a prompt or a diagnostic with a progress or summary line.
+    fn at_line_boundary(&self) -> bool {
+        self.pending.is_empty() && !self.passthrough
+    }
+
     fn progress(&self, job: &Activity) {
         // CLX 4.2 exposes the activity ID through its child environment.
         if let Some((done, total)) = self.count
@@ -316,13 +325,16 @@ mod tests {
         );
         assert!(out.is_empty());
         assert_eq!(build.count, Some((2, 3)));
+        assert!(!build.at_line_boundary());
         build.feed(b"", Duration::from_millis(150), &mut out);
         assert_eq!(out, b"Password: ");
+        assert!(!build.at_line_boundary());
         build.feed(
             b"   Compiling a v1.0.0\n   Compiling b v1.0.0\n",
             Duration::from_millis(160),
             &mut out,
         );
+        assert!(build.at_line_boundary());
         assert_eq!(out, b"Password:    Compiling a v1.0.0\n");
     }
 
