@@ -361,12 +361,12 @@ jobs:
       - test
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
     timeout-minutes: 1
-    # Run on success or upstream failure but skip when the workflow is cancelled
-    # — `always()` would override `cancel-in-progress` and waste a runner.
-    if: ${{ !cancelled() }}
+    # GitHub accepts a skipped required check. Evaluate the results even on cancellation.
+    if: ${{ always() }}
     steps:
       - name: Check job results
         if: |
+          cancelled() ||
           needs.fuzz.result != 'success' ||
           needs.lint.result != 'success' ||
           needs.lint-windows.result != 'success' ||
@@ -376,4 +376,3 @@ jobs:
           needs.nightly.result != 'success' ||
           needs.test.result != 'success'
         run: exit 1
-      - run: echo "All CI jobs completed successfully"
