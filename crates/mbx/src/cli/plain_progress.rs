@@ -129,17 +129,26 @@ pub(super) fn run(
     cargo: &OsStr,
     cwd: &Path,
     arguments: &[String],
+    expanded: &[String],
     environment: BTreeMap<String, String>,
     stats: impl Fn() -> AgentStats + Sync,
 ) -> Result<ExitCode> {
-    let watch_stderr = runs_tests(arguments);
+    // Inspect the resolved alias but let Cargo execute the original invocation.
+    let watch_stderr = runs_tests(expanded);
     with_progress(
         cadence,
         stats,
         |line| crate::logging::note(&line),
         |stop_progress| {
             if watch_stderr {
-                run_cargo_watching_stderr(cargo, cwd, arguments, environment, stop_progress)
+                run_cargo_watching_stderr(
+                    cargo,
+                    cwd,
+                    arguments,
+                    expanded,
+                    environment,
+                    stop_progress,
+                )
             } else {
                 super::cargo::run_cargo(cargo, arguments, environment)
             }
@@ -178,6 +187,7 @@ fn run_cargo_watching_stderr(
     cargo: &OsStr,
     cwd: &Path,
     arguments: &[String],
+    expanded: &[String],
     mut environment: BTreeMap<String, String>,
     stop_progress: ProgressStop,
 ) -> Result<ExitCode> {
@@ -186,7 +196,7 @@ fn run_cargo_watching_stderr(
     }
     // Preserve Cargo's automatic stderr colors when piping stderr from a real
     // terminal, without overriding explicit color settings or Cargo config.
-    if should_preserve_terminal_color(cwd, arguments, &environment) {
+    if should_preserve_terminal_color(cwd, expanded, &environment) {
         environment.insert("CARGO_TERM_COLOR".into(), "always".into());
     }
     let mut command = Command::new(cargo);

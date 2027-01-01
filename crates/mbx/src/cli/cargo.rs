@@ -889,6 +889,7 @@ fn cargo_on_this_machine(
                     &cargo,
                     &invocation_dir(&working_dir, &expanded),
                     cargo_arguments,
+                    &expanded,
                     environment,
                     || session.progress_stats(),
                 )
