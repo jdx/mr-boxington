@@ -27,6 +27,11 @@ chk = "check"
         ("c", "fn main() {}", true),
         ("chk", "fn main() {}", true),
         ("check", "fn main() {}", true),
+        (
+            "run",
+            r#"fn main() {assert_eq!(std::env::var("CLX_PARENT_ID").unwrap(), "compile");}"#,
+            true,
+        ),
         ("check", "fn broken(", false),
     ] {
         fs::write(root.join("src/main.rs"), source).unwrap();
