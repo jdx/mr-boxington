@@ -822,6 +822,10 @@ fn cargo_on_this_machine(
         if settings.plain_output {
             environment.insert("CARGO_TERM_PROGRESS_WHEN".into(), "never".into());
         }
+        // The cache reports its own work. Leave Cargo's CLX parent alone:
+        // applications and tests can outlive the cache session, and a
+        // Cargo alias may launch a program without going through our shim.
+        super::launch::record_overlay(&mut environment)?;
         // Placement must affect this Cargo invocation, not the environment
         // inherited by tests and build scripts. Their nested Cargo builds
         // resolve their own targets, including any caller-specified setting.
@@ -835,7 +839,7 @@ fn cargo_on_this_machine(
         } else {
             arguments
         };
-        let progress_eligible = |env: &BTreeMap<String, String>| {
+        let progress_eligible = || {
             !matches!(settings.summary, SummaryStyle::Off)
                 && log::max_level() < log::LevelFilter::Debug
                 && super::plain_progress::eligible(
@@ -844,21 +848,14 @@ fn cargo_on_this_machine(
                     super::plain_progress::cargo_term_quiet(
                         &invocation_dir(&working_dir, &expanded),
                         &expanded,
-                        env,
+                        &environment,
                     ),
                 )
         };
         #[cfg(unix)]
-        let hosted = (clx_protocol::descriptor().is_some() && progress_eligible(&environment))
+        let hosted = (clx_protocol::descriptor().is_some() && progress_eligible())
             .then(|| clx_protocol::Activity::start("mbx cache"))
             .flatten();
-        // The cache activity is a build overlay. A captured application
-        // must see its caller's parent after the build completes.
-        #[cfg(unix)]
-        if let Some(vars) = hosted.as_ref().and_then(clx_protocol::Activity::child_env) {
-            environment.extend(vars.map(|(k, v)| (k.to_owned(), v)));
-        }
-        super::launch::record_overlay(&mut environment)?;
         // Check before any runner can spawn Cargo. The pretty and plain
         // runners spawn it themselves, bypassing run_cargo's check.
         let status = if interrupted() {
@@ -882,7 +879,7 @@ fn cargo_on_this_machine(
                     Ok(None) => run_cargo(&cargo, cargo_arguments, environment),
                     Err(error) => Err(error),
                 }
-            } else if progress_eligible(&environment)
+            } else if progress_eligible()
                 && (settings.plain_output || !std::io::stderr().is_terminal())
             {
                 super::plain_progress::run(

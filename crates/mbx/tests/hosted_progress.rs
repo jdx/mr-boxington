@@ -20,18 +20,18 @@ fn compiler_cache_reports_public_counters_and_preserves_cargo_outcome() {
         r#"[alias]
 c = "check --quiet"
 chk = "check"
+app = "run"
 "#,
     )
     .unwrap();
+    let application =
+        r#"fn main() {assert_eq!(std::env::var("CLX_PARENT_ID").unwrap(), "compile");}"#;
     for (command, source, success) in [
         ("c", "fn main() {}", true),
         ("chk", "fn main() {}", true),
         ("check", "fn main() {}", true),
-        (
-            "run",
-            r#"fn main() {assert_eq!(std::env::var("CLX_PARENT_ID").unwrap(), "compile");}"#,
-            true,
-        ),
+        ("run", application, true),
+        ("app", application, true),
         (
             "check",
             r#"compile_error!("private-diagnostic"); fn main() {}"#,
