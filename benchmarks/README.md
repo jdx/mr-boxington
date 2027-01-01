@@ -188,8 +188,11 @@ post-job cache uploads. It compares plain Cargo with the two action commits in
 actions use the same mbx release and Rust toolchain. To compare another change,
 update the candidate pin and the Actions lockfile together.
 
-From a clean checkout of the pushed benchmark branch, with a GitHub CLI
-signed in to dispatch workflows and delete this experiment's caches, run
+Use Python 3.11 or newer and [GitHub CLI 2.97.0](https://github.com/cli/cli/releases/tag/v2.97.0)
+or newer. The driver checks for `gh api --allow-escape-sequences` before
+dispatching jobs so it can read their logs. Sign in with permission to
+dispatch workflows and delete this experiment's caches. From a clean
+checkout of the pushed benchmark branch, run
 
 ```sh
 python3 benchmarks/cache_defaults.py entrepot --ref "$(git branch --show-current)" \

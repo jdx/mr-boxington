@@ -249,6 +249,10 @@ def main():
     parser.add_argument("--trials", type=int, choices=range(1, 10), default=3)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    # Discover CLI incompatibility before paying for a cold build. The logs
+    # contain ANSI command echoes, even when the build uses plain output.
+    if "--allow-escape-sequences" not in gh("api", "--help"):
+        parser.error("GitHub CLI 2.97.0 or newer is required to read job logs")
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if api(f"git/ref/heads/{args.ref}")["object"]["sha"] != sha:
         parser.error("local HEAD and the remote benchmark branch must match")

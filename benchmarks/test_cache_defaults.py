@@ -1,3 +1,5 @@
+import contextlib
+import io
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +13,19 @@ def jobs(subject="guichet", case="cold"):
 
 
 class PlanTest(unittest.TestCase):
+    def test_missing_log_flag_stops_before_dispatch(self):
+        args = ["cache_defaults.py", "hk", "--ref", "bench", "--output", "results.json"]
+        with (
+            patch("sys.argv", args),
+            patch.object(bench, "gh", return_value="Usage: gh api") as gh,
+            contextlib.redirect_stderr(io.StringIO()) as err,
+            self.assertRaises(SystemExit) as failure,
+        ):
+            bench.main()
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn("GitHub CLI 2.97.0", err.getvalue())
+        gh.assert_called_once_with("api", "--help")
+
     def test_matched_commits_isolated_keys_and_separate_saves(self):
         for subject in bench.SUBJECTS:
             with self.subTest(subject=subject):
