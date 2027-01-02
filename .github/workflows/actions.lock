@@ -40,7 +40,7 @@ workflows:
         - 'taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e'
     '.github/workflows/comment-release-fixes.yml': []
     '.github/workflows/dependency-updates.yml':
-        - 'jdx/mise-action@07c5325d915d50684e8c22864376431935456163'
+        - 'jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f'
         - 'jdx/octroi@ff3c001d449283c2187fe657694486b99e0c840e'
     '.github/workflows/docs.yml':
         - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
@@ -161,9 +161,9 @@ dependencies:
         commit: 'sha1-b3fba6c0438d6b73908147e62312d0504a9e4249'
         owner_id: 216188
         repo_id: 1518666504
-    'jdx/mise-action@07c5325d915d50684e8c22864376431935456163':
-        ref: 'fix/upgrade-oidc'
-        commit: 'sha1-07c5325d915d50684e8c22864376431935456163'
+    'jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f':
+        ref: 'v5.9.1'
+        commit: 'sha1-bc30249b41c81d3b2b854c6d75811b645312ae9f'
         owner_id: 216188
         repo_id: 738284564
         uses:
