@@ -3903,7 +3903,7 @@ fn demand_vectors_keep_legacy_weights_and_unmeasured_memory_guesses() {
         },
         "a narrowed run may have recorded that peak"
     );
-    pool.record_suite_history(&suite.name, None, Some(GIB), Some(3), true)
+    pool.record_suite_history(&suite.name, None, Some(2 * GIB), Some(3), true)
         .unwrap();
     assert_eq!(
         pool.demand_vector(&suite).resources,
