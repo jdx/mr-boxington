@@ -42,18 +42,13 @@ jobs:
     timeout-minutes: 5
     outputs:
       own: ${{ steps.route.outputs.own }}
+      run: ${{ steps.route.outputs.run }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          sparse-checkout: scripts/own_linux.py
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
       - id: route
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        # A failure here only means that Namespace does all of it.
-        run: python3 scripts/own_linux.py route >> "$GITHUB_OUTPUT" || true
+        continue-on-error: true # then Namespace does all of it
+        uses: jdx/workflows/own-runner/route@v1
+        with:
+          jobs: lint linux linux-musl
 
   # Lint, policy, and documentation checks. They share no state with the Linux
   # tests below, so the two jobs run side by side instead of one after the other.
@@ -284,9 +279,21 @@ jobs:
       - name: Run the end-to-end tests under nightly Cargo
         run: RUSTUP_TOOLCHAIN=nightly "$(cat build-test-binary)"
 
+  # Waits for the jobs that our machines took. Needs the slowest jobs too, so that it
+  # mostly has nothing left to wait for.
+  own-result:
+    needs: [route, test]
+    if: ${{ !cancelled() && (needs.route.outputs.own || '[]') != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: jdx/workflows/own-runner/result@v1
+        with:
+          jobs: ${{ needs.route.outputs.own }}
+          run: ${{ needs.route.outputs.run }}
+
   final:
-    permissions:
-      contents: read
+    permissions: {}
     needs:
       - compatibility
       - fuzz
@@ -296,18 +303,18 @@ jobs:
       - linux-musl
       - linux-old-glibc
       - nightly
+      - own-result
       - route
       - test
-    runs-on: ubuntu-latest
-    # The jobs on our machines have at most 30 minutes, and mostly finish long before
-    # Windows does.
-    timeout-minutes: 35
+    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
+    timeout-minutes: 1
     # GitHub accepts a skipped required check. Evaluate the results even on cancellation.
     if: ${{ always() }}
     env:
       OWN: ${{ needs.route.outputs.own || '[]' }}
     steps:
       - name: Check job results
+        # A job may only be skipped if our machines took it, and then `own-result` counts.
         if: |
           cancelled() ||
           needs.fuzz.result != 'success' ||
@@ -316,19 +323,8 @@ jobs:
           needs.compatibility.result != 'success' ||
           needs.nightly.result != 'success' ||
           needs.test.result != 'success' ||
-          (needs.lint.result != 'success' && !contains(fromJSON(env.OWN), 'lint')) ||
-          (needs.linux.result != 'success' && !contains(fromJSON(env.OWN), 'linux')) ||
-          (needs.linux-musl.result != 'success' && !contains(fromJSON(env.OWN), 'linux-musl'))
+          (env.OWN != '[]' && needs.own-result.result != 'success') ||
+          (needs.lint.result != 'success' && !(needs.lint.result == 'skipped' && contains(fromJSON(env.OWN), 'lint'))) ||
+          (needs.linux.result != 'success' && !(needs.linux.result == 'skipped' && contains(fromJSON(env.OWN), 'linux'))) ||
+          (needs.linux-musl.result != 'success' && !(needs.linux-musl.result == 'skipped' && contains(fromJSON(env.OWN), 'linux-musl')))
         run: exit 1
-      - if: env.OWN != '[]'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          sparse-checkout: scripts/own_linux.py
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - name: Check the jobs on our machines
-        if: env.OWN != '[]'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: python3 scripts/own_linux.py result "$OWN"
