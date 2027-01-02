@@ -26,6 +26,22 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # A squash merge usually puts a tree on main that its pull request has tested. Then
+  # only the jobs that save caches run again: `linux`, `test`, `lint-windows` and `fuzz`.
+  # It only works if the branch was up to date with main. Otherwise everything runs.
+  reuse:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'jdx'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.reuse.outputs.run }}
+    steps:
+      - id: reuse
+        continue-on-error: true # then everything runs
+        uses: jdx/workflows/reuse-pr-ci@v1
+        with:
+          jobs: final
+
   # own-linux.yml tries the three longest Linux jobs on our own machines. This waits
   # until each has started there or can't any more, two minutes at most. What they
   # don't take runs here on Namespace. Without OWN_LINUX, all of it does, at once.
@@ -33,11 +49,10 @@ jobs:
   route:
     if: >-
       vars.OWN_LINUX == 'true' && github.run_attempt == 1 &&
+      github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') &&
       contains(fromJSON('["jdx", "mise-en-dev"]'), github.actor) &&
-      (github.event_name == 'push' ||
-        (github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          contains(fromJSON('["jdx", "mise-en-dev"]'), github.event.pull_request.user.login)))
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON('["jdx", "mise-en-dev"]'), github.event.pull_request.user.login)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -53,8 +68,8 @@ jobs:
   # Lint, policy, and documentation checks. They share no state with the Linux
   # tests below, so the two jobs run side by side instead of one after the other.
   lint:
-    needs: route
-    if: ${{ !cancelled() && !contains(fromJSON(needs.route.outputs.own || '[]'), 'lint') }}
+    needs: [reuse, route]
+    if: ${{ !cancelled() && !needs.reuse.outputs.run && !contains(fromJSON(needs.route.outputs.own || '[]'), 'lint') }}
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
     timeout-minutes: 20
     steps:
@@ -87,8 +102,8 @@ jobs:
   # about 20 minutes against 5 for x86_64 and set the length of the whole workflow,
   # and macOS arm64 already covers the aarch64 code paths.
   linux-musl:
-    needs: route
-    if: ${{ !cancelled() && !contains(fromJSON(needs.route.outputs.own || '[]'), 'linux-musl') }}
+    needs: [reuse, route]
+    if: ${{ !cancelled() && !needs.reuse.outputs.run && !contains(fromJSON(needs.route.outputs.own || '[]'), 'linux-musl') }}
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
     timeout-minutes: 30
     steps:
@@ -103,6 +118,8 @@ jobs:
   # which has fewer functions than the one the jobs above use. A debug build is
   # enough to notice a missing one before a release does.
   linux-old-glibc:
+    needs: reuse
+    if: ${{ !cancelled() && !needs.reuse.outputs.run }}
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
     timeout-minutes: 20
     steps:
@@ -195,6 +212,8 @@ jobs:
       - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
   compatibility:
+    needs: reuse
+    if: ${{ !cancelled() && !needs.reuse.outputs.run }}
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
     timeout-minutes: 15
     env:
@@ -251,6 +270,8 @@ jobs:
   # stable; the fixtures it drives build under the latest nightly, so upcoming
   # Cargo changes reach mbx here before they reach a stable release.
   nightly:
+    needs: reuse
+    if: ${{ !cancelled() && !needs.reuse.outputs.run }}
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
     timeout-minutes: 20
     steps:
@@ -304,27 +325,32 @@ jobs:
       - linux-old-glibc
       - nightly
       - own-result
+      - reuse
       - route
       - test
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
     timeout-minutes: 1
     # GitHub accepts a skipped required check. Evaluate the results even on cancellation.
     if: ${{ always() }}
-    env:
-      OWN: ${{ needs.route.outputs.own || '[]' }}
     steps:
       - name: Check job results
-        # A job may only be skipped if our machines took it, and then `own-result` counts.
-        if: |
-          cancelled() ||
-          needs.fuzz.result != 'success' ||
-          needs.lint-windows.result != 'success' ||
-          needs.linux-old-glibc.result != 'success' ||
-          needs.compatibility.result != 'success' ||
-          needs.nightly.result != 'success' ||
-          needs.test.result != 'success' ||
-          (env.OWN != '[]' && needs.own-result.result != 'success') ||
-          (needs.lint.result != 'success' && !(needs.lint.result == 'skipped' && contains(fromJSON(env.OWN), 'lint'))) ||
-          (needs.linux.result != 'success' && !(needs.linux.result == 'skipped' && contains(fromJSON(env.OWN), 'linux'))) ||
-          (needs.linux-musl.result != 'success' && !(needs.linux-musl.result == 'skipped' && contains(fromJSON(env.OWN), 'linux-musl')))
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          OWN: ${{ needs.route.outputs.own || '[]' }}
+          REUSE: ${{ needs.reuse.outputs.run }}
+        # A job may be skipped if our machines took it, and then `own-result` counts, or if
+        # the pull request's run passed it. Without `route` and `reuse`, everything runs.
+        run: |
+          jq -e '
+            (env.OWN | fromjson) as $own |
+            del(.route, .reuse) | map_values(.result) | with_entries(select(
+              .value != "success" and
+              (.value != "skipped" or (.key | IN($own[]) | not)) and
+              (.value != "skipped" or .key != "own-result" or $own != []) and
+              (.value != "skipped" or env.REUSE == "" or
+               (.key | IN("lint", "linux-musl", "linux-old-glibc", "compatibility", "nightly") | not))
+            )) | ., . == {}
+          ' <<< "$NEEDS"
+      - name: Fail if the run was cancelled
+        if: cancelled()
         run: exit 1
