@@ -1014,6 +1014,64 @@ fn quick() {
     }
 }
 
+/// A filtered run is remembered as its filter: repeating it costs one core and
+/// one memory share, another filter still gets the guess, and only a complete
+/// run shows that less than a share is enough.
+#[cfg(unix)]
+#[test]
+fn a_filtered_run_is_measured_without_standing_in_for_its_suite() {
+    let root = tempfile::tempdir().unwrap();
+    project(
+        root.path(),
+        "fn main() {}\n#[test] fn alpha() {}\n#[test] fn beta() {}\n",
+    );
+    for filter in [&["alpha"][..], &["alpha"], &["beta"], &[], &["alpha"]] {
+        let output = mbx(root.path())
+            .env("MBX_SCHEDULER_CPUS", "8")
+            .env("MBX_SCHEDULER_MEMORY", "8GiB")
+            .env("MBX_SCHEDULER_TESTS", "1")
+            // The peak is charged per thread, so the width of the machine
+            // running this must not decide it.
+            .env("RUST_TEST_THREADS", "2")
+            .args(["test", "--offline"])
+            .args(filter)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let observations =
+        std::fs::read_to_string(root.path().join("cache/scheduler/observations.jsonl")).unwrap();
+    let runs: Vec<serde_json::Value> = observations
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|run: &serde_json::Value| run["kind"] == "test-binary")
+        .collect();
+    assert_eq!(runs.len(), 5, "{observations}");
+    let number = |run: usize, field: &str| runs[run][field].as_u64().unwrap();
+    let share = number(0, "bytes_per_permit");
+    let guess = (number(0, "charged_cpu"), number(0, "charged_memory_bytes"));
+    assert_eq!(guess.1, guess.0 * share);
+    let charged = |run| {
+        (
+            number(run, "charged_cpu"),
+            number(run, "charged_memory_bytes"),
+        )
+    };
+    assert_eq!(charged(1), (1, share), "the same filter again");
+    assert_eq!(charged(2), guess, "a filter never seen");
+    assert_eq!(charged(3), guess, "the whole suite");
+    let (cpu, memory) = charged(4);
+    assert_eq!(cpu, 1);
+    assert!(
+        memory >= number(4, "peak_bytes") && memory < share,
+        "charged {memory} of a {share} byte share: {observations}"
+    );
+}
+
 #[test]
 fn cargo_run_reads_an_empty_rustc_wrapper_as_none() {
     let root = tempfile::tempdir().unwrap();

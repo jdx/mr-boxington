@@ -49,6 +49,9 @@ mod accuracy;
 mod decisions;
 #[path = "scheduler_memory.rs"]
 mod memory;
+#[path = "scheduler_suites.rs"]
+mod suites;
+pub(crate) use suites::Selection;
 
 use crate::config::{Config, SchedulerPriority};
 use jdx_err::{Context, Result};
@@ -353,6 +356,10 @@ pub(crate) struct Demand {
     profile: Option<String>,
     /// A nextest test whose measurements belong in its separate history file.
     per_test: Option<TestIdentity>,
+    /// The tests a `cargo test` binary was narrowed to; `None` for its suite.
+    selection: Option<Selection>,
+    /// The most tests a `cargo test` binary runs at once.
+    width: u64,
     compile_mode: Option<String>,
     /// Another wrapper may have returned a cache hit without running rustc.
     count_compile_samples: bool,
@@ -389,6 +396,8 @@ impl Demand {
             memory_features: std::cell::Cell::new(None),
             sibling_features: std::cell::Cell::new(None),
             per_test: None,
+            selection: None,
+            width: 1,
         }
     }
 
@@ -526,6 +535,16 @@ impl Demand {
             memory_features: std::cell::Cell::new(None),
             sibling_features: std::cell::Cell::new(None),
             per_test: None,
+            selection: None,
+            width: threads
+                .or_else(|| {
+                    // What libtest itself defaults to.
+                    std::thread::available_parallelism()
+                        .ok()
+                        .map(|threads| threads.get() as u64)
+                })
+                .unwrap_or(1)
+                .max(1),
         }
     }
 
@@ -549,7 +568,16 @@ impl Demand {
                 test: test.to_owned(),
                 known: std::cell::Cell::new(None),
             }),
+            selection: None,
+            width: 1,
         }
+    }
+
+    /// Plan and remember this `cargo test` binary as only the tests its
+    /// arguments select, when they narrow it.
+    pub(crate) fn selecting(mut self, selection: Option<Selection>) -> Self {
+        self.selection = selection;
+        self
     }
 }
 
@@ -2305,7 +2333,7 @@ pub(crate) fn prune_flights(cache_dir: &Path) {
     }
 }
 
-/// Drop nextest history no test binary has updated for a month.
+/// Drop test history no test binary has used for a month.
 ///
 /// Every history file is written under the one [`TEST_HISTORY_LOCK`], which
 /// is never removed, so a sweep holding it cannot race a writer: age is read
@@ -3051,18 +3079,16 @@ pub(crate) fn record_compiler_cpu(
 }
 
 /// Record what a finished test binary or nextest test cost, for its next
-/// admission: its peak memory, and the average cores it kept busy when
-/// `cores` says it ran long enough and completely enough to tell.
+/// admission: its peak memory, and the average cores it kept busy when it
+/// exited on its own.
 pub(crate) fn record_test_run(demand: &Demand, status: &ExitStatus, cores: Option<u64>) {
     let Some(pool) = pool() else {
         return;
     };
     let Some(identity) = &demand.per_test else {
         pool.note_compilation(demand, status);
-        if let Some(cores) = cores
-            && let Err(error) = pool.record_cpu(&demand.name, cores)
-        {
-            debug!("test CPU use was not recorded: {error:#}");
+        if let Err(error) = pool.record_suite_run(demand, status, child_peak_rss_bytes(), cores) {
+            debug!("test measurements were not recorded: {error:#}");
         }
         return;
     };
@@ -3885,18 +3911,15 @@ impl Pool {
                 },
             };
         }
-        // What a test binary was measured using beats what it said or what
-        // its harness would default to: libtest starts a thread per CPU
-        // whether or not the tests keep them busy. A compiler measured
-        // keeping more than one core busy is charged for what it kept busy.
-        let learned = if demand.learns_cpu {
-            ledger.cpus.get(&demand.name).copied()
-        } else {
-            demand
-                .cpu_key()
-                .and_then(|key| ledger.compiler_cpus.get(&key).copied())
-                .map(|cores| cores.min(self.domain_capacity))
-        };
+        if demand.learns_cpu {
+            return self.suite_plan(demand, ledger);
+        }
+        // A compiler measured keeping more than one core busy is charged for
+        // what it kept busy.
+        let learned = demand
+            .cpu_key()
+            .and_then(|key| ledger.compiler_cpus.get(&key).copied())
+            .map(|cores| cores.min(self.domain_capacity));
         let threads = learned
             .or(demand.threads)
             .unwrap_or_else(|| self.domain_capacity.div_ceil(2))
@@ -3932,16 +3955,6 @@ impl Pool {
                 None
             });
             prediction
-        } else if demand.learns_cpu {
-            let peak = ledger.crates.get(&key).copied();
-            (
-                peak,
-                if peak.is_some() {
-                    "test-history"
-                } else {
-                    "unmeasured"
-                },
-            )
         } else if demand.links {
             let estimate = memory::estimate(ledger, &key, "link");
             demand.memory_features.set(Some(
