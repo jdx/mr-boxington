@@ -1,0 +1,56 @@
+name: musl tests
+description: Builds and tests x86_64 musl, the target of the Linux release binaries. Needs a checkout with submodules.
+
+inputs:
+  own:
+    description: The job runs on one of our own machines, which keep their home directory. Leaves out the other caches.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      with:
+        minimum_release_age: 0s
+        cache: ${{ inputs.own != 'true' }}
+    - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+      if: inputs.own != 'true'
+      with:
+        cache: rust
+    # rustls brings in aws-lc-sys, which compiles C: cc-rs looks for a
+    # target-prefixed compiler, and Debian's musl-tools only ships `musl-gcc`.
+    - name: Install the musl toolchain
+      shell: bash
+      run: |
+        if ! command -v musl-gcc; then
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+        fi
+        echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+    # The tests run Clippy, which the minimal profile omits.
+    - name: Install stable Rust
+      shell: bash
+      run: |
+        rustup toolchain install stable --profile minimal --component clippy --no-self-update
+        rustup default stable
+        rustup target add wasm32-unknown-unknown x86_64-unknown-linux-musl
+    - name: Bootstrap mbx
+      shell: bash
+      run: |
+        cargo build --package mbx --target-dir target/mbx-bootstrap-build --target x86_64-unknown-linux-musl
+        mkdir -p target/mbx-bootstrap
+        cp target/mbx-bootstrap-build/x86_64-unknown-linux-musl/debug/mbx target/mbx-bootstrap/mbx
+    - name: Build
+      shell: bash
+      run: ./target/mbx-bootstrap/mbx build --workspace --all-targets --target x86_64-unknown-linux-musl
+    - name: Test
+      shell: bash
+      run: ./target/mbx-bootstrap/mbx test --workspace --target x86_64-unknown-linux-musl
+    - name: Run Bats behavioral tests
+      shell: bash
+      env:
+        MBX_BIN: ${{ github.workspace }}/target/mbx-bootstrap/mbx
+        # mise installs mbx from GitHub during the setup tests; anonymous
+        # requests share the runner's 60-per-hour rate limit.
+        MISE_GITHUB_TOKEN: ${{ github.token }}
+      run: test/bats/bin/bats --jobs 4 --parallel-binary-name rush test

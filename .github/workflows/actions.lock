@@ -33,8 +33,8 @@ workflows:
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/ci.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'embarkstudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa'
         - 'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28'
+        - 'jdx/workflows@v1'
         - 'namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
         - 'taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e'
@@ -58,6 +58,14 @@ workflows:
         - 'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/notify-docs-failure.yml': []
+    '.github/workflows/own-linux-cleanup.yml':
+        - 'jdx/workflows@v1'
+    '.github/workflows/own-linux.yml':
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28'
+        - 'jdx/workflows@v1'
+        - 'namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
+        - 'taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e'
     '.github/workflows/perf-pr-closed.yml': []
     '.github/workflows/perf-pr-preflight.yml': []
     '.github/workflows/perf-pr.yml':
@@ -140,11 +148,6 @@ dependencies:
         repo_id: 496012378
         uses:
             - 'actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a'
-    'embarkstudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa':
-        ref: 'v2.1.5'
-        commit: 'sha1-bb119f768ea239e765aeaef5769558d4f21213aa'
-        owner_id: 44887257
-        repo_id: 228054692
     'jdx/communique@f15a0595252d3ef3b58cf1c48d82680421cc0917':
         ref: 'v1.19.0'
         commit: 'sha1-f15a0595252d3ef3b58cf1c48d82680421cc0917'
@@ -206,6 +209,11 @@ dependencies:
         commit: 'sha1-66f8e9fa2c4dc1d4e3e1b2018a2cd8161ae41288'
         owner_id: 227648351
         repo_id: 1159487598
+    'jdx/workflows@v1':
+        ref: 'v1'
+        commit: 'sha1-c2fa8e8f904574a8f4de9f1fa7d0540fe48fc0e1'
+        owner_id: 216188
+        repo_id: 1396646262
     'namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9':
         ref: 'v1.7.0'
         commit: 'sha1-1124a6f3ce44e5cf84cc22111530961f4d2a15f9'

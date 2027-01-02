@@ -1,0 +1,98 @@
+# Tries the three longest Linux jobs of ci.yml on our own machines. A job that they
+# can't take at once ends here without doing anything, and ci.yml runs it on
+# Namespace instead (its jobs `route` and `own-result`). See
+# https://github.com/jdx/workflows#own-runner
+#
+# Apart from ci.yml, so that a machine that is off can't hold that up: a job that no
+# runner picks up waits for a day. own-linux-cleanup.yml cancels it.
+#
+# Nothing with a secret, no release and no benchmark belongs here. Forks never get here,
+# and neither does main: a machine keeps its home directory between jobs, and nothing
+# from a pull request may get into a build of main.
+name: own-linux
+# `route` in ci.yml finds the run by this name.
+run-name: own-runner ${{ github.event.pull_request.number }}
+
+on:
+  pull_request:
+
+concurrency:
+  group: own-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    # The same as `route` in ci.yml. The machines check it again themselves.
+    if: &trusted >-
+      vars.OWN_LINUX == 'true' &&
+      contains(fromJSON('["jdx", "mise-en-dev"]'), github.actor) &&
+      contains(fromJSON('["jdx", "mise-en-dev"]'), github.triggering_actor) &&
+      !startsWith(github.head_ref, 'release/') &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON('["jdx", "mise-en-dev"]'), github.event.pull_request.user.login)
+    runs-on: jdx-linux-v1
+    timeout-minutes: 20
+    steps:
+      # The machine refuses when it is busy, or when `route` has stopped waiting.
+      - &permit
+        id: permit
+        uses: jdx/workflows/own-runner/permit@v1
+      # `route` looks for this step, so it must not take long.
+      - &admitted
+        name: Admitted
+        if: steps.permit.outputs.admitted == 'true'
+        run: "true"
+      # The home directory stays between jobs. No build may find an earlier one's cache.
+      - &clean
+        if: steps.permit.outputs.admitted == 'true'
+        run: rm -rf ~/.cache/mbx ~/.config/mbx
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.permit.outputs.admitted == 'true'
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - uses: $/.github/actions/lint
+        if: steps.permit.outputs.admitted == 'true'
+        with:
+          own: "true"
+
+  linux:
+    if: *trusted
+    runs-on: jdx-linux-v1
+    timeout-minutes: 20
+    steps:
+      - *permit
+      - *admitted
+      - *clean
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.permit.outputs.admitted == 'true'
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: $/.github/actions/linux-tests
+        if: steps.permit.outputs.admitted == 'true'
+        with:
+          own: "true"
+
+  linux-musl:
+    if: *trusted
+    runs-on: jdx-linux-v1
+    timeout-minutes: 30
+    steps:
+      - *permit
+      - *admitted
+      - *clean
+      - *checkout
+      - uses: $/.github/actions/musl-tests
+        if: steps.permit.outputs.admitted == 'true'
+        with:
+          own: "true"

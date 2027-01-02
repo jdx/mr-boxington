@@ -1,0 +1,85 @@
+name: Lint
+description: Lint, policy and documentation checks. Needs a checkout with the history and submodules.
+
+inputs:
+  own:
+    description: The job runs on one of our own machines, which keep their home directory. Leaves out the other caches.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      with:
+        minimum_release_age: 0s
+        cache: ${{ inputs.own != 'true' }}
+    - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+      if: inputs.own != 'true'
+      with:
+        cache: rust
+    # The Namespace Linux image's own Rust can lag behind the workspace's
+    # `rust-version`, so build with the current stable release instead.
+    - name: Install stable Rust
+      shell: bash
+      run: |
+        rustup toolchain install stable --profile minimal --no-self-update
+        rustup default stable
+    - name: Install Rust lint components and test target
+      shell: bash
+      run: |
+        rustup component add rustfmt clippy
+        rustup target add wasm32-unknown-unknown
+    - name: Run hk checks
+      shell: bash
+      run: hk check --all
+      # online arbitre checks (impostor commits, known-vulnerable actions, ...) run in CI only
+      env:
+        ARBITRE_ONLINE: 1
+        GITHUB_TOKEN: ${{ github.token }}
+    - name: Test benchmark driver
+      shell: bash
+      run: python3 -m unittest discover -s benchmarks -p 'test_*.py'
+    - name: Test release and CI scripts
+      shell: bash
+      run: python3 -m unittest discover -s scripts -p 'test_*.py'
+    # Not cargo-deny-action: it needs Docker, which our own machines don't give to
+    # jobs. --all-features is that action's default.
+    - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+      with:
+        tool: cargo-deny
+    # Bans, licenses, and sources are policy over the manifests, so they always
+    # gate. The advisory database changes on its own, so a PR is held to it only
+    # when it touches the dependency graph; the daily advisories workflow
+    # reports new advisories against main otherwise.
+    - name: Check bans, licenses, and sources
+      shell: bash
+      run: cargo deny --all-features check bans licenses sources
+    - name: Detect dependency changes
+      id: deps
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        deps_changed=true
+        if [ "$EVENT_NAME" = "pull_request" ]; then
+          deps_changed=false
+          changed=$(git diff --name-only "$BASE_SHA...$HEAD_SHA")
+          if grep -qE '(^|/)(Cargo\.lock|Cargo\.toml|deny\.toml)$' <<<"$changed"; then
+            deps_changed=true
+          fi
+        fi
+        echo "deps-changed=$deps_changed" >> "$GITHUB_OUTPUT"
+    - name: Check advisories
+      if: steps.deps.outputs.deps-changed == 'true'
+      shell: bash
+      run: |
+        rm -rf ~/.cargo/advisory-dbs
+        cargo deny --all-features check advisories
+    - name: Run lint and documentation checks
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        mise run lint ::: check:docs ::: check:links

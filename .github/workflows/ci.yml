@@ -26,9 +26,50 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # A squash merge usually puts a tree on main that its pull request has tested. Then
+  # only the jobs that save caches run again: `linux`, `test`, `lint-windows` and `fuzz`.
+  # It only works if the branch was up to date with main. Otherwise everything runs.
+  reuse:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'jdx'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.reuse.outputs.run }}
+    steps:
+      - id: reuse
+        continue-on-error: true # then everything runs
+        uses: jdx/workflows/reuse-pr-ci@v1
+        with:
+          jobs: final
+
+  # own-linux.yml tries the three longest Linux jobs on our own machines. This waits
+  # until each has started there or can't any more, two minutes at most. What they
+  # don't take runs here on Namespace. Without OWN_LINUX, all of it does, at once.
+  # A repeated run doesn't ask them again, nor does a release.
+  route:
+    if: >-
+      vars.OWN_LINUX == 'true' && github.run_attempt == 1 &&
+      github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') &&
+      contains(fromJSON('["jdx", "mise-en-dev"]'), github.actor) &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON('["jdx", "mise-en-dev"]'), github.event.pull_request.user.login)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      own: ${{ steps.route.outputs.own }}
+      run: ${{ steps.route.outputs.run }}
+    steps:
+      - id: route
+        continue-on-error: true # then Namespace does all of it
+        uses: jdx/workflows/own-runner/route@v1
+        with:
+          jobs: lint linux linux-musl
+
   # Lint, policy, and documentation checks. They share no state with the Linux
   # tests below, so the two jobs run side by side instead of one after the other.
   lint:
+    needs: [reuse, route]
+    if: ${{ !cancelled() && !needs.reuse.outputs.run && !contains(fromJSON(needs.route.outputs.own || '[]'), 'lint') }}
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
     timeout-minutes: 20
     steps:
@@ -38,69 +79,12 @@ jobs:
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
-        with:
-          minimum_release_age: 0s
-      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
-        with:
-          cache: rust
-      # The Namespace Linux image's own Rust can lag behind the workspace's
-      # `rust-version`, so build with the current stable release instead.
-      - name: Install stable Rust
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-      - name: Install Rust lint components and test target
-        run: |
-          rustup component add rustfmt clippy
-          rustup target add wasm32-unknown-unknown
-      - name: Run hk checks
-        run: hk check --all
-        # online arbitre checks (impostor commits, known-vulnerable actions, ...) run in CI only
-        env:
-          ARBITRE_ONLINE: 1
-          GITHUB_TOKEN: ${{ github.token }}
-      - name: Test benchmark driver
-        run: python3 -m unittest discover -s benchmarks -p 'test_*.py'
-      - name: Test release script
-        run: python3 -m unittest discover -s scripts -p 'test_*.py'
-      # Bans, licenses, and sources are policy over the manifests, so they always
-      # gate. The advisory database changes on its own, so a PR is held to it only
-      # when it touches the dependency graph; the daily advisories workflow
-      # reports new advisories against main otherwise.
-      - name: Check bans, licenses, and sources
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check bans licenses sources
-      - name: Detect dependency changes
-        id: deps
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          deps_changed=true
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            deps_changed=false
-            changed=$(git diff --name-only "$BASE_SHA...$HEAD_SHA")
-            if grep -qE '(^|/)(Cargo\.lock|Cargo\.toml|deny\.toml)$' <<<"$changed"; then
-              deps_changed=true
-            fi
-          fi
-          echo "deps-changed=$deps_changed" >> "$GITHUB_OUTPUT"
-      - name: Check advisories
-        if: steps.deps.outputs.deps-changed == 'true'
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check advisories
-      - name: Run lint and documentation checks
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          mise run lint ::: check:docs ::: check:links
+      - uses: $/.github/actions/lint
 
   # Build and test on the host Linux target; musl, macOS, and Windows follow below.
   linux:
+    needs: route
+    if: ${{ !cancelled() && !contains(fromJSON(needs.route.outputs.own || '[]'), 'linux') }}
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
     timeout-minutes: 20
     steps:
@@ -109,28 +93,33 @@ jobs:
           ref: ${{ inputs.ref }}
           submodules: recursive
           persist-credentials: false
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - uses: $/.github/actions/linux-tests
+
+  # Every Linux binary a release ships is musl, while the Linux job above builds
+  # gnu. Without this, the shipped configuration would reach users having only ever
+  # run `--version`. File locks, unix sockets, and the reflink ioctls are where a
+  # musl-only divergence would hide. Only x86_64 runs here: the aarch64 musl job took
+  # about 20 minutes against 5 for x86_64 and set the length of the whole workflow,
+  # and macOS arm64 already covers the aarch64 code paths.
+  linux-musl:
+    needs: [reuse, route]
+    if: ${{ !cancelled() && !needs.reuse.outputs.run && !contains(fromJSON(needs.route.outputs.own || '[]'), 'linux-musl') }}
+    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          minimum_release_age: 0s
-      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
-        with:
-          cache: rust
-      # The tests run Clippy, which the minimal profile omits.
-      - name: Install stable Rust
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy --no-self-update
-          rustup default stable
-      - name: Install Rust test target
-        run: rustup target add wasm32-unknown-unknown
-      - name: Run build and tests
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: mise run test
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: $/.github/actions/musl-tests
 
   # The GNU release binaries are linked against an old glibc (see Cross.toml),
   # which has fewer functions than the one the jobs above use. A debug build is
   # enough to notice a missing one before a release does.
   linux-old-glibc:
+    needs: reuse
+    if: ${{ !cancelled() && !needs.reuse.outputs.run }}
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
     timeout-minutes: 20
     steps:
@@ -158,28 +147,8 @@ jobs:
             runner: namespace-profile-endev-macos-arm64;overrides.cache-tag=cache
           - os: windows-latest
             runner: windows-latest
-          # Every Linux binary a release ships is musl, while the Linux job
-          # above builds gnu. Without this, the shipped configuration would
-          # reach users having only ever run `--version`. File locks, unix sockets,
-          # and the reflink ioctls are where a musl-only divergence would hide.
-          # Only x86_64 runs here: the aarch64 musl job took about 20 minutes
-          # against 5 for x86_64 and set the length of the whole workflow, and
-          # macOS arm64 already covers the aarch64 code paths.
-          - os: ubuntu-latest
-            runner: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
-            target: x86_64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    env:
-      # Empty for the host-target jobs, which pass no `--target` at all and
-      # keep cargo's default directory layout.
-      TARGET: ${{ matrix.target }}
-      # rustls brings in aws-lc-sys, which compiles C: cc-rs looks for a
-      # target-prefixed compiler, and Debian's musl-tools only ships
-      # `musl-gcc`. Naming it for both musl targets is harmless elsewhere,
-      # since nothing else consults these variables.
-      CC_x86_64_unknown_linux_musl: musl-gcc
-      CC_aarch64_unknown_linux_musl: musl-gcc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -198,42 +167,21 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install the musl toolchain
-        if: endsWith(matrix.target, '-musl')
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-      # The tests run Clippy, which the minimal profile omits.
-      - name: Install stable Rust
-        if: runner.os == 'Linux'
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy --no-self-update
-          rustup default stable
-      - run: rustup target add wasm32-unknown-unknown ${{ matrix.target }}
+      - run: rustup target add wasm32-unknown-unknown
       - name: Bootstrap mbx
         shell: bash
         run: |
-          target_flags=()
-          [[ -n "$TARGET" ]] && target_flags+=(--target "$TARGET")
-          cargo build --package mbx --target-dir target/mbx-bootstrap-build "${target_flags[@]}"
-          # A `--target` build nests its artifacts one level deeper.
-          build_dir="target/mbx-bootstrap-build${TARGET:+/$TARGET}/debug"
+          cargo build --package mbx --target-dir target/mbx-bootstrap-build
           mkdir -p target/mbx-bootstrap
           if [[ "${{ runner.os }}" == "Windows" ]]; then
-            cp "$build_dir/mbx.exe" target/mbx-bootstrap/mbx.exe
+            cp target/mbx-bootstrap-build/debug/mbx.exe target/mbx-bootstrap/mbx.exe
           else
-            cp "$build_dir/mbx" target/mbx-bootstrap/mbx
+            cp target/mbx-bootstrap-build/debug/mbx target/mbx-bootstrap/mbx
           fi
       - shell: bash
-        run: |
-          target_flags=()
-          [[ -n "$TARGET" ]] && target_flags+=(--target "$TARGET")
-          ./target/mbx-bootstrap/mbx${{ runner.os == 'Windows' && '.exe' || '' }} build --workspace --all-targets "${target_flags[@]}"
+        run: ./target/mbx-bootstrap/mbx${{ runner.os == 'Windows' && '.exe' || '' }} build --workspace --all-targets
       - shell: bash
-        run: |
-          target_flags=()
-          [[ -n "$TARGET" ]] && target_flags+=(--target "$TARGET")
-          ./target/mbx-bootstrap/mbx${{ runner.os == 'Windows' && '.exe' || '' }} test --workspace "${target_flags[@]}"
+        run: ./target/mbx-bootstrap/mbx${{ runner.os == 'Windows' && '.exe' || '' }} test --workspace
       - name: Run Bats behavioral tests
         if: runner.os != 'Windows'
         env:
@@ -264,6 +212,8 @@ jobs:
       - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
   compatibility:
+    needs: reuse
+    if: ${{ !cancelled() && !needs.reuse.outputs.run }}
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
     timeout-minutes: 15
     env:
@@ -320,6 +270,8 @@ jobs:
   # stable; the fixtures it drives build under the latest nightly, so upcoming
   # Cargo changes reach mbx here before they reach a stable release.
   nightly:
+    needs: reuse
+    if: ${{ !cancelled() && !needs.reuse.outputs.run }}
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
     timeout-minutes: 20
     steps:
@@ -348,6 +300,19 @@ jobs:
       - name: Run the end-to-end tests under nightly Cargo
         run: RUSTUP_TOOLCHAIN=nightly "$(cat build-test-binary)"
 
+  # Waits for the jobs that our machines took. Needs the slowest jobs too, so that it
+  # mostly has nothing left to wait for.
+  own-result:
+    needs: [route, test]
+    if: ${{ !cancelled() && (needs.route.outputs.own || '[]') != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: jdx/workflows/own-runner/result@v1
+        with:
+          jobs: ${{ needs.route.outputs.own }}
+          run: ${{ needs.route.outputs.run }}
+
   final:
     permissions: {}
     needs:
@@ -356,8 +321,12 @@ jobs:
       - lint
       - lint-windows
       - linux
+      - linux-musl
       - linux-old-glibc
       - nightly
+      - own-result
+      - reuse
+      - route
       - test
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
     timeout-minutes: 1
@@ -365,14 +334,23 @@ jobs:
     if: ${{ always() }}
     steps:
       - name: Check job results
-        if: |
-          cancelled() ||
-          needs.fuzz.result != 'success' ||
-          needs.lint.result != 'success' ||
-          needs.lint-windows.result != 'success' ||
-          needs.linux.result != 'success' ||
-          needs.linux-old-glibc.result != 'success' ||
-          needs.compatibility.result != 'success' ||
-          needs.nightly.result != 'success' ||
-          needs.test.result != 'success'
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          OWN: ${{ needs.route.outputs.own || '[]' }}
+          REUSE: ${{ needs.reuse.outputs.run }}
+        # A job may be skipped if our machines took it, and then `own-result` counts, or if
+        # the pull request's run passed it. Without `route` and `reuse`, everything runs.
+        run: |
+          jq -e '
+            (env.OWN | fromjson) as $own |
+            del(.route, .reuse) | map_values(.result) | with_entries(select(
+              .value != "success" and
+              (.value != "skipped" or (.key | IN($own[]) | not)) and
+              (.value != "skipped" or .key != "own-result" or $own != []) and
+              (.value != "skipped" or env.REUSE == "" or
+               (.key | IN("lint", "linux-musl", "linux-old-glibc", "compatibility", "nightly") | not))
+            )) | ., . == {}
+          ' <<< "$NEEDS"
+      - name: Fail if the run was cancelled
+        if: cancelled()
         run: exit 1
