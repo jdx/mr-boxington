@@ -469,9 +469,9 @@ For Cargo test, each test binary waits for permits before it starts:
   cores, and otherwise the binary asks for half the CPU budget, rounded up.
 - Memory is charged separately. Before a measurement exists, the binary is
   charged one memory share (`scheduler.memory` divided by the CPU budget) for
-  each of those cores. Once a complete run has succeeded, the binary is
-  charged its measured peak. A peak below one share is charged for each test
-  thread, and never more than the shares charged without a measurement.
+  each of those cores. Once a complete run has succeeded, the binary is charged
+  its measured peak for each test thread, up to that same number of shares for
+  the cores it asks for. It is never charged less than the peak itself.
 
 A run narrowed by a test name, `--skip`, `--ignored`, or `--include-ignored` is
 measured as that filter, not as the suite:

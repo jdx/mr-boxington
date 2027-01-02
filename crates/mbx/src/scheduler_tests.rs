@@ -3893,7 +3893,8 @@ fn demand_vectors_keep_legacy_weights_and_unmeasured_memory_guesses() {
     assert_eq!(plan.weight, 4);
     pool.record_cpu(&Demand::test("suite", None).name, 3)
         .unwrap();
-    let suite = Demand::test("suite", None);
+    let mut suite = Demand::test("suite", None);
+    suite.width = 1;
     pool.record_peak(&suite.name, 2 * GIB, false).unwrap();
     assert_eq!(
         pool.demand_vector(&suite).resources,
