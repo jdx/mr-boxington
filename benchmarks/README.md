@@ -187,6 +187,8 @@ post-job cache uploads. It compares plain Cargo with the two action commits in
 [bench-ci-defaults.yml](../.github/workflows/bench-ci-defaults.yml). Both
 actions use the same mbx release and Rust toolchain. To compare another change,
 update the candidate pin and the Actions lockfile together.
+Pin a branch commit only on your own branch: on `main`, use a release or a
+commit on the action's `main`, because a temporary branch can be deleted.
 
 Use Python 3.11 or newer and [GitHub CLI 2.97.0](https://github.com/cli/cli/releases/tag/v2.97.0)
 or newer. The driver checks for `gh api --allow-escape-sequences` before
