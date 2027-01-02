@@ -51,6 +51,9 @@ struct SuiteHistory {
     /// The largest peak of a complete, successful run.
     #[serde(default)]
     suite_peak: Option<u64>,
+    /// The largest peak of any run of the whole suite, which is a minimum.
+    #[serde(default)]
+    suite_minimum: Option<u64>,
     /// Least recently used first.
     #[serde(default)]
     selections: Vec<Measured>,
@@ -108,7 +111,8 @@ impl SuiteHistory {
         passed: bool,
     ) -> bool {
         let Some(selection) = selection else {
-            return raise(&mut self.suite_peak, peak);
+            return raise(&mut self.suite_minimum, peak)
+                | raise(&mut self.suite_peak, peak.filter(|_| passed));
         };
         if peak.is_none() && cores.is_none() {
             return false;
@@ -215,18 +219,24 @@ impl Pool {
         };
         // What only failed, stopped or narrowed runs reached adds a minimum to
         // that. It never replaces the peak the charge is worked out from.
-        let suite = history
-            .suite_peak
-            .filter(|_| bounded)
-            .map(|peak| charge(peak, suite_cores).max(recorded.unwrap_or(0)));
-        let predicted = own.peak.or(recorded);
+        let suite = history.suite_peak.filter(|_| bounded).map(|peak| {
+            let minimum = history.suite_minimum.unwrap_or(0);
+            charge(peak, suite_cores)
+                .max(charge(minimum, suite_cores))
+                .max(recorded.unwrap_or(0))
+        });
+        // A small peak of tests that never passed predicts nothing.
+        let predicted = own
+            .peak
+            .filter(|peak| own.passed_peak.is_some() || *peak > self.bytes_per_permit)
+            .or(recorded);
         let memory_bytes = match (selection, own.passed_peak, suite) {
             (None, _, Some(suite)) => suite,
             // A filter that matched nothing measures next to nothing, and may
             // match a heavy test after the next edit. Only the suite's own
             // measurement shows that less than a share is enough.
             (Some(_), Some(peak), suite) => charge(peak, cores)
-                .max(own.peak.unwrap_or(0))
+                .max(charge(own.peak.unwrap_or(0), cores))
                 .max(suite.unwrap_or(u64::MAX).min(self.bytes_per_permit)),
             (Some(_), None, Some(suite)) => {
                 suite.max(own.peak.unwrap_or(0)).max(self.bytes_per_permit)
@@ -276,17 +286,17 @@ impl Pool {
         {
             self.record_cpu(&demand.name, cores)?;
         }
-        // A failure shows only that the tests are heavy, as for a link, and
-        // a suite that failed may not have run to its end.
+        // A run killed for its memory needed more than it reached. The peak
+        // of any other run is at least a minimum, however small: a measured
+        // binary can be charged less than a share.
         let peak = measured
             .filter(|peak| *peak > 0 && self.bytes_per_permit > 0)
-            .filter(|_| selection.is_some() || status.success())
             .and_then(|measured| {
                 ledger_peak(
                     measured,
                     oom_killed(status),
                     true,
-                    status.success(),
+                    true,
                     self.bytes_per_permit,
                 )
             });
@@ -488,6 +498,20 @@ mod tests {
                 assert_eq!(charged(&pool, selection.clone()), (2, 1800));
                 finish(&pool, selection.clone(), status, 2500, 1);
                 assert_eq!(charged(&pool, selection), (2, 2500));
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_runs_small_peak_still_raises_a_smaller_charge() {
+        for status in [INTERRUPTED, FAILED] {
+            for selection in [None, part("a")] {
+                let (_directory, pool) = setup();
+                finish(&pool, None, PASSED, 20, 1);
+                finish(&pool, selection.clone(), PASSED, 10, 1);
+                assert_eq!(charged(&pool, selection.clone()), (1, 40));
+                finish(&pool, selection.clone(), status, 300, 1);
+                assert_eq!(charged(&pool, selection), (1, 600));
             }
         }
     }
