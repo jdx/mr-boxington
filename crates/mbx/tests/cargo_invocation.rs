@@ -464,18 +464,188 @@ fn inline_alias_config_matches_cargo_for_recursive_alias_lookup() {
     f.assert_delegated_or_storage_rejected(&["x"]);
 }
 
-/// Unresolved aliases may be refused before wrapper resolution. Otherwise
-/// delegation must preserve Cargo's result and external-command behavior.
 #[test]
-fn configuration_includes_do_not_guess_aliases() {
+fn aliases_from_included_files_match_cargo() {
     let f = Fixture::new();
-    std::fs::write(f.outside.join(".cargo/extra.toml"), "[alias]\nx='probe'\n").unwrap();
-    f.config("include=['extra.toml']\n");
-    f.assert_delegated_or_storage_rejected(&["x"]);
-    f.assert_behavior_matches_cargo(&["probe"]);
+    std::fs::write(
+        f.outside.join(".cargo/extra.toml"),
+        "[alias]\nx='probe'\ny='build'\nlist=['probe', 'a b']\n",
+    )
+    .unwrap();
+    f.config("include=['extra.toml']\n[alias]\ny='probe own'\nlist=['own']\n");
+    for command in ["x", "y", "list", "probe"] {
+        f.assert_behavior_matches_cargo(&[command]);
+    }
     f.config("include=['missing.toml']\n[alias]\nx='probe'\n");
     f.assert_delegated_or_storage_rejected(&["x"]);
 }
+
+/// The build script fails outside a cache session. Each case has a project and
+/// a cache of its own, so that it has to run there.
+#[test]
+fn a_build_alias_beside_or_inside_an_include_is_cached() {
+    let f = Fixture::new();
+    let alias = "[alias]\nbf='build --package alias-fixture'\n";
+    let optional = format!("include=[{{path='host.toml',optional=true}}]\n{alias}");
+    for (name, config, included) in [
+        ("beside", optional.as_str(), None),
+        ("inside", "include=['host.toml']\n", Some(alias)),
+    ] {
+        for shim in [false, true] {
+            let project = f.project(&format!("{name}-{shim}"));
+            let cargo = project.join(".cargo");
+            std::fs::create_dir(&cargo).unwrap();
+            std::fs::write(cargo.join("config.toml"), config).unwrap();
+            if let Some(included) = included {
+                std::fs::write(cargo.join("host.toml"), included).unwrap();
+            }
+            let ran = project.join("build-script-ran");
+            std::fs::write(
+                project.join("build.rs"),
+                r#"fn main() {
+    assert!(std::env::var_os("MBX_SOCKET").is_some(), "unmanaged build");
+    std::fs::write("build-script-ran", "").unwrap();
+}
+"#,
+            )
+            .unwrap();
+            let output = f
+                .command(shim)
+                .current_dir(&project)
+                .env("MBX_CACHE_DIR", f.root.join(format!("cache-{name}-{shim}")))
+                .arg("bf")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            succeeded(output);
+            assert!(ran.is_file(), "{stderr}");
+            assert!(!stderr.contains("without the cache"), "{stderr}");
+        }
+    }
+}
+
+/// Cargo before 1.94 ignores `include`, so an alias that only mbx finds there,
+/// or that means something else there, is not one to act on.
+#[test]
+fn an_included_alias_that_cargo_does_not_list_runs_uncached() {
+    let f = Fixture::new();
+    let project = f.project("project");
+    std::fs::remove_file(project.join("build.rs")).unwrap();
+    std::fs::create_dir(project.join(".cargo")).unwrap();
+    std::fs::write(
+        project.join(".cargo/config.toml"),
+        "include=['extra.toml']\n[alias]\nx=['--quiet']\n",
+    )
+    .unwrap();
+    std::fs::write(project.join(".cargo/extra.toml"), "[alias]\nx=['build']\n").unwrap();
+    executable(
+        &f.cargo,
+        r#"#!/bin/sh
+for arg do
+  if [ "$arg" = --list ]; then
+    printf 'Installed Commands:\n    b    alias: build\n    x    alias: --quiet\n'
+    exit 0
+  fi
+done
+exec "$REAL_CARGO" "$@"
+"#,
+    );
+    // The listing joins the words, so it shows neither a blank one nor the
+    // space at the end of one.
+    for (command, included) in [("x", "build"), ("x", ""), ("b", "build ")] {
+        std::fs::write(
+            project.join(".cargo/extra.toml"),
+            format!("[alias]\n{command}=['{included}']\n"),
+        )
+        .unwrap();
+        let output = f
+            .command(true)
+            .current_dir(&project)
+            .arg(command)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "could not expand the Cargo alias `{command}`; running it without the cache"
+            )),
+            "{included:?}: {stderr}"
+        );
+    }
+}
+
+/// Cargo expands the alias before it applies `--config`, but its listing shows
+/// the configuration with it. The build script fails outside a cache session.
+#[test]
+fn a_config_override_does_not_hide_an_included_alias() {
+    let f = Fixture::new();
+    for (name, global) in [
+        ("separate", &["--config", "alias.bf='probe'"][..]),
+        ("joined", &["--config=alias.bf='probe'"]),
+    ] {
+        let project = f.project(name);
+        std::fs::create_dir(project.join(".cargo")).unwrap();
+        std::fs::write(
+            project.join(".cargo/config.toml"),
+            "include=['extra.toml']\n",
+        )
+        .unwrap();
+        std::fs::write(project.join(".cargo/extra.toml"), "[alias]\nbf='build'\n").unwrap();
+        let output = f
+            .command(true)
+            .current_dir(&project)
+            .env("MBX_CACHE_DIR", f.root.join(format!("cache-{name}")))
+            .args(global)
+            .arg("bf")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        succeeded(output);
+        assert!(!stderr.contains("without the cache"), "{stderr}");
+    }
+    assert!(!f.root.join("external-ran").exists());
+}
+
+#[test]
+fn only_an_alias_mbx_cannot_expand_warns_that_it_runs_uncached() {
+    let f = Fixture::new();
+    let project = f.project("project");
+    std::fs::remove_file(project.join("build.rs")).unwrap();
+    std::fs::create_dir(project.join(".cargo")).unwrap();
+    std::fs::write(
+        project.join(".cargo/config.toml"),
+        "[alias]\nx=['build','--config','build.jobs=1']\n",
+    )
+    .unwrap();
+    let run = |arguments: &[&str]| {
+        let output = f
+            .command(true)
+            .current_dir(&project)
+            .args(arguments)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{arguments:?}: {stderr}");
+        stderr
+    };
+    let stderr = run(&["x"]);
+    assert!(
+        stderr.contains("could not expand the Cargo alias `x`; running it without the cache"),
+        "{stderr}"
+    );
+    for quiet in [
+        &["x", "--quiet"][..],
+        // An installed subcommand is no alias, whether or not mbx reads past
+        // its flags.
+        &["probe"],
+        &["probe", "-Z", "x"],
+        &["build"],
+    ] {
+        let stderr = run(quiet);
+        assert!(!stderr.contains("without the cache"), "{quiet:?}: {stderr}");
+    }
+}
+
 #[test]
 fn manifest_aliases_global_flags_and_builtin_shadowing_are_checked() {
     let f = Fixture::new();

@@ -2,9 +2,11 @@
 //!
 //! `cargo --list` is a command inventory, not an argument serialization format.
 //! Never parse its alias descriptions: an array element containing whitespace
-//! is indistinguishable there from several elements. Unsupported configuration
+//! is indistinguishable there from several elements. A description can only
+//! contradict an alias that was read from configuration. Unsupported configuration
 //! leaves the invocation unresolved, so failed metadata cannot authorize a build.
 
+use super::cargo_alias::{Alias, Aliases, environment_key};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -22,59 +24,21 @@ pub(super) struct Invocation {
     pub kind: Kind,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum Alias {
-    String(String),
-    Array(Vec<String>),
-}
-
-impl Alias {
-    fn arguments(self) -> Vec<OsString> {
-        match self {
-            Self::String(value) => value.split_whitespace().map(OsString::from).collect(),
-            Self::Array(value) => value.into_iter().map(OsString::from).collect(),
-        }
-    }
-}
-
-// cargo-config2 implements Cargo's hierarchy, legacy config-file precedence,
-// and array merging. Its unresolved representation retains string vs array,
-// allowing Cargo's alias-specific whitespace rule to be applied to strings.
-// It does not implement includes; never silently ignore those.
-//
-// Nothing where the configuration cannot be read in full. An `include` can
-// define an alias or redefine one, so an alias read past it could name a
-// different package, and the shorthand names are configuration that an
-// include can redefine too. The caller reads nothing from configuration in
-// that case and lets the listing answer, which refuses whatever Cargo calls
-// an alias. A command that is no alias at all is unaffected: no include turns
-// `cargo binstall` into something else.
-fn aliases(cwd: &Path) -> Option<BTreeMap<String, Alias>> {
-    for path in cargo_config2::Walk::new(cwd) {
-        let value: toml::Value = toml::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-        if value.get("include").is_some() {
-            return None;
-        }
-    }
-    let config = cargo_config2::de::Config::load_with_cwd(cwd).ok()?;
-    serde_json::from_value(serde_json::to_value(config.alias).ok()?).ok()
+/// The aliases Cargo's configuration files define here.
+///
+/// Nothing where they cannot be read in full. An `include` that cannot be
+/// followed can define an alias or redefine one, so an alias read past it could
+/// name a different package, and the shorthand names are configuration that an
+/// include can redefine too. The caller reads nothing from configuration in
+/// that case and lets the listing answer, which refuses whatever Cargo calls
+/// an alias. A command that is no alias at all is unaffected: no include turns
+/// `cargo binstall` into something else.
+fn aliases(cwd: &Path) -> Option<Aliases> {
+    Aliases::load(cwd, super::launch::cargo_home_for(cwd, &BTreeMap::new()))
 }
 
 fn builtin(command: &str) -> bool {
     mbx_cache_cargo::is_builtin_command(command)
-}
-
-fn default_alias(command: &str) -> Option<&'static str> {
-    match command {
-        "b" => Some("build"),
-        "c" => Some("check"),
-        "d" => Some("doc"),
-        "r" => Some("run"),
-        "t" => Some("test"),
-        "rm" => Some("remove"),
-        _ => None,
-    }
 }
 
 fn unsupported(arguments: &[OsString]) -> bool {
@@ -160,32 +124,21 @@ fn resolve_with(cargo: &OsStr, arguments: &[OsString], classify: bool) -> Option
         // even a shorthand: the environment merges onto what a file declared,
         // and an unread file leaves nothing to merge onto. The listing below
         // then classifies the command and refuses any alias among them.
-        let alias = match aliases.as_mut()?.as_mut() {
-            None => None,
-            Some(aliases) => {
-                // Cargo looks up the environment by normalized key, including
-                // aliases not present in any file. Do not enumerate uppercase
-                // names as commands.
-                let key = format!("CARGO_ALIAS_{}", command.replace('-', "_").to_uppercase());
-                let configured = aliases.remove(command);
-                match (configured, std::env::var_os(key)) {
-                    (Some(Alias::Array(mut words)), Some(value)) => {
-                        // Cargo concatenates environment values onto configured
-                        // arrays, whereas strings are replaced by the environment.
-                        words.extend(
-                            value
-                                .into_string()
-                                .ok()?
-                                .split_whitespace()
-                                .map(str::to_owned),
-                        );
-                        Some(Alias::Array(words))
-                    }
-                    (_, Some(value)) => Some(Alias::String(value.into_string().ok()?)),
-                    (value, None) => value.or_else(|| {
-                        default_alias(command).map(|value| Alias::String(value.to_owned()))
-                    }),
-                }
+        let configured = aliases.as_ref()?.as_ref();
+        // Cargo looks up the environment by normalized key, including aliases
+        // not present in any file. Do not enumerate uppercase names as
+        // commands.
+        let (alias, without_includes) = match configured {
+            None => (None, None),
+            Some(configured) => {
+                let value = match std::env::var_os(environment_key(command)) {
+                    Some(value) => Some(value.into_string().ok()?),
+                    None => None,
+                };
+                (
+                    configured.get(command, value.clone()),
+                    configured.get_without_includes(command, value),
+                )
             }
         };
         if let Some(alias) = alias {
@@ -197,7 +150,20 @@ fn resolve_with(cargo: &OsStr, arguments: &[OsString], classify: bool) -> Option
             if expanded.len() == 32 || !expanded.insert(command.to_owned()) {
                 return None;
             }
-            let expansion = alias.arguments();
+            let words = alias.words();
+            // Cargo before 1.94 ignores `include`, so there the command stands
+            // for something else, or for nothing. Its listing says which,
+            // unless both read the same in it.
+            let without_includes = without_includes.map(Alias::words).unwrap_or_default();
+            // The listing applies `--config`, and alias expansion does not.
+            let globals = without_config(&arguments[..index]);
+            if words != without_includes
+                && (listed_words(&words).eq(listed_words(&without_includes))
+                    || !listed_as(cargo, &globals, command, &words))
+            {
+                return None;
+            }
+            let expansion = words.into_iter().map(OsString::from).collect::<Vec<_>>();
             if expansion.is_empty() || config_override(&expansion) {
                 return None;
             }
@@ -216,31 +182,90 @@ fn resolve_with(cargo: &OsStr, arguments: &[OsString], classify: bool) -> Option
         // Only classification comes from the listing. If Cargo sees an alias
         // our supported configuration did not, refuse rather than interpreting
         // the human-readable body. Carry the selected toolchain/global flags.
-        let output = Command::new(cargo)
-            .args(&arguments[..index])
-            .args(["--color=never", "--list"])
-            .output()
-            .ok()?;
-        let listing = std::str::from_utf8(&output.stdout).ok()?;
-        if !output.status.success()
-            || listing
-                .lines()
-                .next()
-                .is_none_or(|line| line != "Installed Commands:")
-        {
-            return None;
-        }
-        let entry = listing.lines().skip(1).find_map(|line| {
-            let line = line.trim();
-            let end = line.find(char::is_whitespace).unwrap_or(line.len());
-            (&line[..end] == command).then(|| line[end..].trim())
-        });
-        let kind = match entry {
-            Some(description) if description.starts_with("alias:") => return None,
+        let entry = listing_entry(cargo, &arguments[..index], command)?;
+        let kind = match &entry {
+            Some(description) if description.starts_with(ALIAS) => return None,
             Some(_) if super::shim::cargo_proxy_passthrough(&arguments) => Kind::Proxy,
             Some(_) => Kind::External,
             None => Kind::Unknown,
         };
         return Some(Invocation { arguments, kind });
+    }
+}
+
+const ALIAS: &str = "alias:";
+
+/// How Cargo's listing describes `command`. The inner `None` means it does not
+/// list it, and the outer one that the listing cannot be read. `globals` are
+/// the arguments before the command, such as the toolchain.
+fn listing_entry(cargo: &OsStr, globals: &[OsString], command: &str) -> Option<Option<String>> {
+    let output = Command::new(cargo)
+        .args(globals)
+        .args(["--color=never", "--list"])
+        .output()
+        .ok()?;
+    let listing = std::str::from_utf8(&output.stdout).ok()?;
+    let mut lines = listing.lines();
+    if !output.status.success() || lines.next() != Some("Installed Commands:") {
+        return None;
+    }
+    Some(lines.find_map(|line| {
+        let line = line.trim();
+        let end = line.find(char::is_whitespace).unwrap_or(line.len());
+        (&line[..end] == command).then(|| line[end..].trim().to_owned())
+    }))
+}
+
+/// `globals`, the arguments before a command, without the `--config` options.
+fn without_config(globals: &[OsString]) -> Vec<OsString> {
+    let mut kept = Vec::new();
+    let mut globals = globals.iter();
+    while let Some(argument) = globals.next() {
+        if argument == "--config" {
+            globals.next();
+        } else if !argument.to_string_lossy().starts_with("--config=") {
+            kept.push(argument.clone());
+        }
+    }
+    kept
+}
+
+/// What a listing shows of an alias for `words`. It joins them with spaces, so
+/// it does not show where one ends, or a blank one at all.
+fn listed_words(words: &[String]) -> impl Iterator<Item = &str> {
+    words.iter().flat_map(|word| word.split_whitespace())
+}
+
+/// Whether Cargo lists `command` as an alias for `words`, as far as a listing
+/// can say.
+fn listed_as(cargo: &OsStr, globals: &[OsString], command: &str, words: &[String]) -> bool {
+    let Some(Some(description)) = listing_entry(cargo, globals, command) else {
+        return false;
+    };
+    description
+        .strip_prefix(ALIAS)
+        .is_some_and(|listed| listed.split_whitespace().eq(listed_words(words)))
+}
+
+/// Say that an alias [`expanded_arguments`] could not expand runs without a
+/// cache session, because it otherwise looks like a slow build. Cargo decides
+/// what is an alias, so an installed `cargo-foo` is never reported.
+pub(super) fn warn_unresolved_alias(cargo: &OsStr, arguments: &[String]) {
+    if super::cargo::cargo_is_quiet(arguments) {
+        return;
+    }
+    let Some((index, command)) = super::launch::cargo_subcommand_at(arguments) else {
+        return;
+    };
+    let globals = arguments[..index]
+        .iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+    if let Some(Some(description)) = listing_entry(cargo, &globals, command)
+        && description.starts_with(ALIAS)
+    {
+        log::warn!(
+            "could not expand the Cargo alias `{command}`; running it without the cache. Run the command it stands for instead to use the cache"
+        );
     }
 }

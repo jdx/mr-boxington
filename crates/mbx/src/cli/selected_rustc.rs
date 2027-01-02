@@ -209,34 +209,6 @@ fn lookup_env(environment: &BTreeMap<String, String>, name: &str) -> Option<OsSt
         .filter(|value| !value.is_empty())
 }
 
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum Alias {
-    String(String),
-    Array(Vec<String>),
-}
-
-impl Alias {
-    fn words(self) -> Vec<String> {
-        match self {
-            Self::String(value) => value.split_whitespace().map(str::to_owned).collect(),
-            Self::Array(value) => value,
-        }
-    }
-}
-
-fn default_alias(command: &str) -> Option<&'static str> {
-    match command {
-        "b" => Some("build"),
-        "c" => Some("check"),
-        "d" => Some("doc"),
-        "r" => Some("run"),
-        "t" => Some("test"),
-        "rm" => Some("remove"),
-        _ => None,
-    }
-}
-
 /// Expand Cargo aliases so compiler options inside an alias (`--config
 /// build.rustc=...`, `-C <dir>`, `install --path ...`) are visible before
 /// deciding which `rustc` Cargo will invoke. Returns `None` when a non-builtin
@@ -273,28 +245,13 @@ fn expand_aliases(
         }
         let directory = invocation_dir(working_dir, &current[..index]);
         let home = super::launch::cargo_home_for(&directory, environment);
-        if config_files_include_others(&directory, home.as_deref()) {
-            return None;
-        }
-        let config = super::launch::load_de_config_for(&directory, environment).ok()?;
-        let mut configured: BTreeMap<String, Alias> =
-            serde_json::from_value(serde_json::to_value(config.alias).ok()?).ok()?;
-        let env_key = format!("CARGO_ALIAS_{}", command.replace('-', "_").to_uppercase());
-        let env_value = lookup_env(environment, &env_key).map(|v| v.into_string().ok());
-        let env_value = match env_value {
-            Some(Some(text)) => Some(text),
-            Some(None) => return None,
-            None => None,
-        };
-        let alias = match (configured.remove(&command), env_value) {
-            (Some(Alias::Array(mut words)), Some(extra)) => {
-                words.extend(extra.split_whitespace().map(str::to_owned));
-                Some(Alias::Array(words))
-            }
-            (_, Some(extra)) => Some(Alias::String(extra)),
-            (Some(alias), None) => Some(alias),
-            (None, None) => default_alias(&command).map(|target| Alias::String(target.to_owned())),
-        };
+        let configured = super::cargo_alias::Aliases::load(&directory, home)?;
+        let environment_value =
+            match lookup_env(environment, &super::cargo_alias::environment_key(&command)) {
+                Some(value) => Some(value.into_string().ok()?),
+                None => None,
+            };
+        let alias = configured.get(&command, environment_value);
         let Some(alias) = alias else {
             if expanded.contains(&command) {
                 return None;
@@ -759,7 +716,7 @@ mod tests {
             );
         }
 
-        // Unresolvable alias configuration (`include`) declines rather than
+        // Unresolvable alias configuration (a missing `include`) declines rather than
         // falling back to the default `rustc`, unless `RUSTC` already settles it.
         std::fs::write(
             directory.path().join(".cargo/config.toml"),

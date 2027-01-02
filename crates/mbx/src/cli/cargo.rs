@@ -233,6 +233,7 @@ fn cargo_on_this_machine(
         }
         wrappers
     });
+    let alias_unresolved = expanded.is_none();
     let expanded = expanded.unwrap_or_else(|| arguments.to_vec());
     let mut roots = match roots {
         Some(roots) => roots,
@@ -368,6 +369,9 @@ fn cargo_on_this_machine(
         repair_launchers_for_plain_launch(&roots, &expanded);
         // An earlier build may have restored outputs here.
         unshare_for_unwrapped_compilers(&roots.target_dir, roots.build_dir.as_deref(), &expanded);
+        if alias_unresolved {
+            super::cargo_invocation::warn_unresolved_alias(&cargo, arguments);
+        }
         // `arguments` carries any install scratch directory checked above.
         let outcome = super::launch::plain_launch(&cargo, arguments, rustc.as_deref());
         if view_lease.is_some() {
