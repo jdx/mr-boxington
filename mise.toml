@@ -195,14 +195,15 @@ cargo = ["*"]
 bump = true
 breaking = "separate"
 
-# Preserve the shared exclusions and the unreleased commit pinned in CI.
+# Preserve the shared exclusions and the two action versions that
+# bench-ci-defaults.yml compares.
 [upgrade_prs.groups.github-actions]
 exclude_packages = [
   "jdx/workflows/.github/workflows/comment-release-fixes.yml",
   "jdx/workflows/.github/workflows/draft-limit.yml",
   "jdx/workflows/.github/workflows/link-discussions.yml",
   "jdx/workflows/.github/workflows/upgrade-fixup.yml",
-  # Remove once fix/ci-cache-reuse ships. Until then update the released
-  # benchmark pins by hand because this exclusion applies to every ref.
+  # An update would move both sides of that comparison to the same version.
+  # This applies to every ref, so update the other pins by hand.
   "jdx/mr-boxington-action",
 ]

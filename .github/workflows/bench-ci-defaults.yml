@@ -68,7 +68,7 @@ jobs:
           save-on-workflow-dispatch: ${{ matrix.save }}
       - name: Candidate action
         if: matrix.row == 'candidate'
-        uses: jdx/mr-boxington-action@ba4db2ea1e4695df3aaeb609270120dcf439bc31 # fix/ci-cache-reuse
+        uses: jdx/mr-boxington-action@0ff597cb7a26a917e133084777f9eac911932457 # v1.10.3
         with:
           version: "2.7.2"
           cache-generation: ${{ matrix.generation }}
