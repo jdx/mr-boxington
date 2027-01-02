@@ -1961,7 +1961,8 @@ fn compile_cached(
         // incremental session directory as it exits, so the file a pipelined
         // dependent snapshotted changes its metadata token without changing a
         // byte. `snapshot_compiler_inputs` therefore snapshots artifacts by
-        // content, which still rejects a replaced or rewritten one.
+        // content, which still rejects a rewritten one, and a replaced one
+        // unless Cargo put an identical stored copy in its place.
         //
         // Holding the output back until here never changed any of that: the
         // notification travels on standard error, which this branch always

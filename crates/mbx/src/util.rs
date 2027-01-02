@@ -180,10 +180,11 @@ pub(crate) fn filter_paths(
 /// dependent Cargo pipelines behind a crate's metadata reads the `.rmeta`
 /// while that crate's rustc is still running, and rustc hardlinks the file
 /// into its incremental session directory when it finishes, which changes the
-/// token without changing a byte. Nothing rewrites an artifact in place while
-/// Cargo holds the build directory, so bytes, length, and file object are the
-/// comparison that describes what the dependent actually read. The `source`
-/// is always a source, whatever its extension is spelled like.
+/// token without changing a byte. Cargo can also replace it with an identical
+/// stored copy then (`-Z shared-object-storage`). Nothing rewrites an artifact
+/// in place while Cargo holds the build directory, so its bytes and how it was
+/// replaced describe what the dependent actually read. The `source` is always
+/// a source, whatever its extension is spelled like.
 #[cfg(unix)]
 pub(crate) fn snapshot_compiler_inputs<'a>(
     paths: impl IntoIterator<Item = &'a Path>,
