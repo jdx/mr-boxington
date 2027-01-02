@@ -574,6 +574,38 @@ exec "$REAL_CARGO" "$@"
     }
 }
 
+/// Cargo expands the alias before it applies `--config`, but its listing shows
+/// the configuration with it. The build script fails outside a cache session.
+#[test]
+fn a_config_override_does_not_hide_an_included_alias() {
+    let f = Fixture::new();
+    for (name, global) in [
+        ("separate", &["--config", "alias.bf='probe'"][..]),
+        ("joined", &["--config=alias.bf='probe'"]),
+    ] {
+        let project = f.project(name);
+        std::fs::create_dir(project.join(".cargo")).unwrap();
+        std::fs::write(
+            project.join(".cargo/config.toml"),
+            "include=['extra.toml']\n",
+        )
+        .unwrap();
+        std::fs::write(project.join(".cargo/extra.toml"), "[alias]\nbf='build'\n").unwrap();
+        let output = f
+            .command(true)
+            .current_dir(&project)
+            .env("MBX_CACHE_DIR", f.root.join(format!("cache-{name}")))
+            .args(global)
+            .arg("bf")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        succeeded(output);
+        assert!(!stderr.contains("without the cache"), "{stderr}");
+    }
+    assert!(!f.root.join("external-ran").exists());
+}
+
 #[test]
 fn only_an_alias_mbx_cannot_expand_warns_that_it_runs_uncached() {
     let f = Fixture::new();

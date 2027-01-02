@@ -155,9 +155,15 @@ fn resolve_with(cargo: &OsStr, arguments: &[OsString], classify: bool) -> Option
             // for something else, or for nothing. Its listing says which,
             // unless both read the same in it.
             let without_includes = without_includes.map(Alias::words).unwrap_or_default();
+            // The listing applies `--config`, and the first expansion does not.
+            let globals = if expanded.len() == 1 {
+                without_config(&arguments[..index])
+            } else {
+                arguments[..index].to_vec()
+            };
             if words != without_includes
                 && (listed_words(&words).eq(listed_words(&without_includes))
-                    || !listed_as(cargo, &arguments[..index], command, &words))
+                    || !listed_as(cargo, &globals, command, &words))
             {
                 return None;
             }
@@ -212,6 +218,20 @@ fn listing_entry(cargo: &OsStr, globals: &[OsString], command: &str) -> Option<O
         let end = line.find(char::is_whitespace).unwrap_or(line.len());
         (&line[..end] == command).then(|| line[end..].trim().to_owned())
     }))
+}
+
+/// `globals`, the arguments before a command, without the `--config` options.
+fn without_config(globals: &[OsString]) -> Vec<OsString> {
+    let mut kept = Vec::new();
+    let mut globals = globals.iter();
+    while let Some(argument) = globals.next() {
+        if argument == "--config" {
+            globals.next();
+        } else if !argument.to_string_lossy().starts_with("--config=") {
+            kept.push(argument.clone());
+        }
+    }
+    kept
 }
 
 /// What a listing shows of an alias for `words`. It joins them with spaces, so
