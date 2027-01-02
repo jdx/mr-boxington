@@ -155,12 +155,8 @@ fn resolve_with(cargo: &OsStr, arguments: &[OsString], classify: bool) -> Option
             // for something else, or for nothing. Its listing says which,
             // unless both read the same in it.
             let without_includes = without_includes.map(Alias::words).unwrap_or_default();
-            // The listing applies `--config`, and the first expansion does not.
-            let globals = if expanded.len() == 1 {
-                without_config(&arguments[..index])
-            } else {
-                arguments[..index].to_vec()
-            };
+            // The listing applies `--config`, and alias expansion does not.
+            let globals = without_config(&arguments[..index]);
             if words != without_includes
                 && (listed_words(&words).eq(listed_words(&without_includes))
                     || !listed_as(cargo, &globals, command, &words))
