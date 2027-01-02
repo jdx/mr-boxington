@@ -480,34 +480,45 @@ fn aliases_from_included_files_match_cargo() {
     f.assert_delegated_or_storage_rejected(&["x"]);
 }
 
-/// The project's build script fails outside a cache session.
+/// The build script fails outside a cache session. Each case has a project and
+/// a cache of its own, so that it has to run there.
 #[test]
 fn a_build_alias_beside_or_inside_an_include_is_cached() {
     let f = Fixture::new();
-    let project = f.project("project");
-    let cargo = project.join(".cargo");
-    std::fs::create_dir(&cargo).unwrap();
     let alias = "[alias]\nbf='build --package alias-fixture'\n";
-    for (config, included) in [
-        (
-            format!("include=[{{path='host.toml',optional=true}}]\n{alias}"),
-            None,
-        ),
-        ("include=['host.toml']\n".to_owned(), Some(alias)),
+    let optional = format!("include=[{{path='host.toml',optional=true}}]\n{alias}");
+    for (name, config, included) in [
+        ("beside", optional.as_str(), None),
+        ("inside", "include=['host.toml']\n", Some(alias)),
     ] {
-        std::fs::write(cargo.join("config.toml"), config).unwrap();
-        if let Some(included) = included {
-            std::fs::write(cargo.join("host.toml"), included).unwrap();
-        }
         for shim in [false, true] {
+            let project = f.project(&format!("{name}-{shim}"));
+            let cargo = project.join(".cargo");
+            std::fs::create_dir(&cargo).unwrap();
+            std::fs::write(cargo.join("config.toml"), config).unwrap();
+            if let Some(included) = included {
+                std::fs::write(cargo.join("host.toml"), included).unwrap();
+            }
+            let ran = project.join("build-script-ran");
+            std::fs::write(
+                project.join("build.rs"),
+                r#"fn main() {
+    assert!(std::env::var_os("MBX_SOCKET").is_some(), "unmanaged build");
+    std::fs::write("build-script-ran", "").unwrap();
+}
+"#,
+            )
+            .unwrap();
             let output = f
                 .command(shim)
                 .current_dir(&project)
+                .env("MBX_CACHE_DIR", f.root.join(format!("cache-{name}-{shim}")))
                 .arg("bf")
                 .output()
                 .unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             succeeded(output);
+            assert!(ran.is_file(), "{stderr}");
             assert!(!stderr.contains("without the cache"), "{stderr}");
         }
     }
@@ -539,18 +550,25 @@ done
 exec "$REAL_CARGO" "$@"
 "#,
     );
-    let output = f
-        .command(true)
-        .current_dir(&project)
-        .arg("x")
-        .output()
+    // The listing joins the words, so a blank one cannot be seen in it.
+    for included in ["build", ""] {
+        std::fs::write(
+            project.join(".cargo/extra.toml"),
+            format!("[alias]\nx=['{included}']\n"),
+        )
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("could not expand the Cargo alias `x`; running it without the cache"),
-        "{stderr}"
-    );
+        let output = f
+            .command(true)
+            .current_dir(&project)
+            .arg("x")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("could not expand the Cargo alias `x`; running it without the cache"),
+            "{included:?}: {stderr}"
+        );
+    }
 }
 
 #[test]

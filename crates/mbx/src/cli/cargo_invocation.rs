@@ -209,8 +209,11 @@ fn listing_entry(cargo: &OsStr, globals: &[OsString], command: &str) -> Option<O
 }
 
 /// Whether Cargo lists `command` as an alias for `words`, as far as a listing
-/// can say: it joins them with spaces.
+/// can say: it joins them with spaces, so a blank word does not show in it.
 fn listed_as(cargo: &OsStr, globals: &[OsString], command: &str, words: &[String]) -> bool {
+    if words.iter().any(|word| word.trim().is_empty()) {
+        return false;
+    }
     let Some(Some(description)) = listing_entry(cargo, globals, command) else {
         return false;
     };
