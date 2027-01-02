@@ -51,6 +51,7 @@ app = "run"
             .env("CLX_PROGRESS_FD", "9")
             .env("CLX_PROTOCOL_VERSION", "1")
             .env("CLX_PARENT_ID", "compile")
+            .env_remove("MBX_CLX_TARGETS")
             .env_remove("CLX_NO_PROGRESS")
             .env("CARGO_TERM_PROGRESS_WHEN", "auto")
             .env("CARGO_TERM_VERBOSE", "false")
@@ -118,7 +119,7 @@ fn build_reports_cargo_units_and_keeps_explicit_formats_intact() {
         root.join("build.rs"),
         r#"fn main() {
         println!("cargo:warning=private-warning");
-        std::thread::sleep(std::time::Duration::from_millis(1200));
+        std::thread::sleep(std::time::Duration::from_millis(2500));
     }"#,
     )
     .unwrap();
@@ -142,6 +143,7 @@ fn build_reports_cargo_units_and_keeps_explicit_formats_intact() {
             .env("CI", "true")
             .env("CARGO_TERM_COLOR", "never")
             .env("MBX_LOG", "info")
+            .env_remove("MBX_CLX_TARGETS")
             .env_remove("CLX_NO_PROGRESS")
             .env("CARGO_TERM_PROGRESS_WHEN", "auto")
             .env("CARGO_TERM_VERBOSE", "false")
@@ -172,6 +174,20 @@ fn build_reports_cargo_units_and_keeps_explicit_formats_intact() {
             .lines()
             .map(|s| serde_json::from_str(s).unwrap())
             .collect();
+        let target = events
+            .iter()
+            .find(|row| {
+                row["label"]
+                    .as_str()
+                    .is_some_and(|label| label.starts_with("Cargo target #"))
+            })
+            .unwrap_or_else(|| panic!("missing anonymous target: {wire}"));
+        assert_eq!(target["parent"], events[0]["id"]);
+        assert!(
+            events
+                .iter()
+                .any(|row| row["event"] == "finish" && row["id"] == target["id"])
+        );
         let counts: Vec<_> = events
             .iter()
             .filter(|v| v["event"] == "progress")

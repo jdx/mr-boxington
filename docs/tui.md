@@ -238,14 +238,27 @@ warnings too. Compiler errors and warnings stay in the scrollback either way.
 On Unix, [route Cargo through mbx](/setup) and run a normal `cargo build`,
 `cargo check`, or `cargo clippy` in a CLX-enabled mise task. The task display
 gets Cargo's completed and total build units, along with cache hits and misses.
-For continuous redraws use `mise run --output prefix build` with a task named
-`build`. In interleaved mode a child can write directly to the terminal, so
+Recent versions of mise redraw automatically. For older releases use
+`mise run --output prefix build` with a task named `build`. In interleaved mode a child can write directly to the terminal, so
 mise prints periodic snapshots to avoid drawing over diagnostics.
 
 A crate can have several units. Fast builds may finish before Cargo reports a
-total. In that case mbx leaves the count out. Recorded CLX events contain
-aggregate progress only. Crate names, paths and compiler diagnostics stay
-out of the events.
+total. In that case mbx leaves the count out. After a second in Cargo's visible list, up to three active targets get
+individual rows. These measure time visible in the list. A row disappearing
+does not imply compilation succeeded. A separate linking row appears while
+mbx observes a linker. It makes no guess about which crate is linking.
+
+Targets have numbered labels by default. Set `MBX_CLX_TARGETS=1` to use Cargo
+target names instead. Only enable this when names can be shared with the
+host and saved in its recordings. Paths and diagnostics stay out of events.
+
+After two successful builds lasting at least three seconds with matching
+arguments, directory and total units, mbx can estimate remaining time. It
+uses median time remaining from the current tenth of the build, subtracts
+time already spent there, and hides expired or very short estimates.
+`build-times` in the mbx cache stores up to five timing curves per invocation
+under a digest. The file contains numbers only. A change in cache warmth or
+the amount of linking can make an estimate inaccurate.
 
 In CI and agent sessions (`AI_AGENT`, `CODEX_THREAD_ID`, or `CLAUDECODE`), mbx
 prints milestones to stderr when Cargo first reports a total and as the build
