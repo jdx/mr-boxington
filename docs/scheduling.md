@@ -483,6 +483,8 @@ measured as that filter, not as the suite:
   memory share. If no complete run has been measured, it starts with the same
   guess as the suite. Filters with `--ignored` or `--include-ignored` always
   start with that guess, because a complete run leaves those tests out.
+- A filter that failed asks for the cores it used, but keeps its memory guess
+  until it has passed once.
 - A filtered run never lowers what the suite or another filter asks for.
 
 For example, on an 8-core pool with a 24 GiB budget:

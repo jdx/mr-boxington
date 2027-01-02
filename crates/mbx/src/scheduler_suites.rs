@@ -63,6 +63,10 @@ struct Measured {
     peak: Option<u64>,
     #[serde(default)]
     cores: Option<u64>,
+    /// Whether `peak` covers a run that succeeded. Otherwise it is only a
+    /// minimum: the tests may need more once they get past the failure.
+    #[serde(default)]
+    passed: bool,
 }
 
 fn raise(known: &mut Option<u64>, value: Option<u64>) -> bool {
@@ -100,6 +104,7 @@ impl SuiteHistory {
         selection: Option<&Selection>,
         peak: Option<u64>,
         cores: Option<u64>,
+        passed: bool,
     ) -> bool {
         let Some(selection) = selection else {
             return raise(&mut self.suite_peak, peak);
@@ -118,7 +123,9 @@ impl SuiteHistory {
             },
             |index| self.selections[index].clone(),
         );
-        let raised = raise(&mut entry.peak, peak) | raise(&mut entry.cores, cores);
+        let passed = passed && peak.is_some() && !entry.passed;
+        entry.passed |= passed;
+        let raised = raise(&mut entry.peak, peak) | raise(&mut entry.cores, cores) | passed;
         // Using an entry renews it, but only once it is halfway to eviction,
         // so that most runs write nothing.
         let old = position.is_some_and(|index| self.selections.len() - index > MAX_SELECTIONS / 2);
@@ -159,13 +166,15 @@ impl Pool {
         // What a binary was measured using beats what it said or what its
         // harness would default to: libtest starts a thread per CPU whether or
         // not the tests keep them busy.
-        let suite_cores = ledger.cpus.get(&demand.name).copied();
-        let cores = own
-            .cores
-            .or(suite_cores.filter(|_| bounded))
+        let suite_cores = ledger
+            .cpus
+            .get(&demand.name)
+            .copied()
+            .filter(|_| bounded)
             .or(demand.threads)
             .unwrap_or_else(|| self.domain_capacity.div_ceil(2))
             .max(1);
+        let cores = own.cores.unwrap_or(suite_cores).max(1);
         if self.bytes_per_permit == 0 {
             return Plan {
                 resources: Resources {
@@ -178,52 +187,76 @@ impl Pool {
             };
         }
 
-        // The ledger's peak can come from a narrowed run, which raises it but
-        // records no cores. Until a complete run has, it is only a minimum.
+        // The ledger's peak can come from a narrowed or failed run. Until a
+        // complete run has succeeded, it is only a minimum.
         let recorded = ledger
             .crates
             .get(&ledger_key(&demand.name, false))
             .copied()
-            .max(history.suite_peak);
-        let suite_complete = suite_cores.is_some() || history.suite_peak.is_some();
-        let predicted = own.peak.or(recorded);
-        let weight = predicted
-            .map_or(1, |bytes| bytes.div_ceil(self.bytes_per_permit))
-            .max(cores)
-            .clamp(1, self.domain_capacity);
-        let guess = weight.saturating_mul(self.bytes_per_permit);
+            .max(history.suite_peak)
+            .filter(|_| bounded);
+        let shares = |cores: u64| {
+            cores
+                .min(self.domain_capacity)
+                .saturating_mul(self.bytes_per_permit)
+        };
         // A peak is the largest single process, and each of the harness's
         // threads can start one. Below one share, allow every thread that
         // peak, up to the whole shares charged without a measurement.
-        let charge = |peak: u64| {
+        let charge = |peak: u64, cores: u64| {
             if peak > self.bytes_per_permit {
                 peak
             } else {
-                peak.saturating_mul(demand.width).min(guess).max(peak)
+                peak.saturating_mul(demand.width)
+                    .min(shares(cores))
+                    .max(peak)
             }
         };
-        let suite = recorded.filter(|_| suite_complete && bounded).map(charge);
-        let memory_bytes = match (selection, own.peak, suite) {
-            (None, _, Some(suite)) => suite,
+        let suite = recorded
+            .filter(|_| history.suite_peak.is_some())
+            .map(|peak| charge(peak, suite_cores));
+        let predicted = own.peak.or(recorded);
+        let (memory_bytes, measured) = match (selection, own.peak, suite) {
+            (None, _, Some(suite)) => (suite, true),
             // A filter that matched nothing measures next to nothing, and may
             // match a heavy test after the next edit. Only the suite's own
             // measurement shows that less than a share is enough.
-            (Some(_), Some(peak), suite) if own.cores.is_some() => {
-                charge(peak).max(suite.map_or(self.bytes_per_permit, |suite| {
-                    suite.min(self.bytes_per_permit)
-                }))
+            (Some(_), Some(peak), suite) if own.passed => {
+                let floor = suite.unwrap_or(u64::MAX).min(self.bytes_per_permit);
+                (charge(peak, cores).max(floor), true)
             }
-            (Some(_), None, Some(suite)) => suite.max(self.bytes_per_permit),
-            _ => predicted.unwrap_or(0).max(guess),
+            (Some(_), peak, Some(suite)) => (
+                suite.max(peak.unwrap_or(0)).max(self.bytes_per_permit),
+                true,
+            ),
+            // The cores a failed filter used say nothing about the memory it
+            // needs once it passes, so they do not shrink this guess.
+            _ => {
+                let minimum = own.peak.max(recorded).unwrap_or(0);
+                let whole = minimum
+                    .div_ceil(self.bytes_per_permit)
+                    .max(suite_cores)
+                    .max(cores);
+                (minimum.max(shares(whole)), false)
+            }
+        };
+        // The scalar charge older versions read.
+        let permits = if measured {
+            predicted.unwrap_or(0)
+        } else {
+            memory_bytes
         };
         Plan {
             resources: Resources {
                 cpu: cores,
                 memory_bytes,
             },
-            weight,
+            weight: permits
+                .div_ceil(self.bytes_per_permit)
+                .max(cores)
+                .clamp(1, self.domain_capacity),
             predicted,
-            source: if own.peak.is_some() || (bounded && recorded.is_some()) {
+            source: if predicted.is_some() {
                 "test-history"
             } else {
                 "unmeasured"
@@ -260,7 +293,7 @@ impl Pool {
                     self.bytes_per_permit,
                 )
             });
-        self.record_suite_history(&demand.name, selection, peak, cores)
+        self.record_suite_history(&demand.name, selection, peak, cores, status.success())
     }
 
     pub(super) fn record_suite_history(
@@ -269,9 +302,10 @@ impl Pool {
         selection: Option<&Selection>,
         peak: Option<u64>,
         cores: Option<u64>,
+        passed: bool,
     ) -> Result<()> {
         let path = self.suite_history_path(name);
-        if !SuiteHistory::read(&path, name).record(selection, peak, cores) {
+        if !SuiteHistory::read(&path, name).record(selection, peak, cores, passed) {
             return Ok(());
         }
         std::fs::create_dir_all(&self.dir)
@@ -279,7 +313,7 @@ impl Pool {
         let mut lock = mbx_cache_core::open_shared_lock(&self.dir.join(TEST_HISTORY_LOCK))?;
         lock.lock()?;
         let mut history = SuiteHistory::read(&path, name);
-        if !history.record(selection, peak, cores) {
+        if !history.record(selection, peak, cores, passed) {
             return Ok(());
         }
         crate::util::write_advisory(&path, &serde_json::to_vec(&history)?)
@@ -399,16 +433,40 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_run_shows_only_that_its_tests_are_heavy() {
+    fn a_failed_filter_keeps_its_memory_guess_until_it_passes() {
         let (_directory, pool) = setup();
-        finish(&pool, part("red"), FAILED, 2, 2);
-        assert_eq!(charged(&pool, part("red")), (2, 2 * SHARE));
-        finish(&pool, part("red"), FAILED, 3500, 1);
-        assert_eq!(charged(&pool, part("red")), (2, 3500));
+        finish(&pool, part("red"), FAILED, 2, 1);
+        assert_eq!(charged(&pool, part("red")), (1, 4 * SHARE));
+        finish(&pool, part("red"), FAILED, 1500, 1);
+        assert_eq!(charged(&pool, part("red")), (1, 4 * SHARE), "a minimum");
+        finish(&pool, part("red"), FAILED, 5500, 1);
+        assert_eq!(charged(&pool, part("red")), (1, 6 * SHARE));
+        finish(&pool, part("red"), PASSED, 2, 1);
+        assert_eq!(charged(&pool, part("red")), (1, 5500));
 
         let (_directory, pool) = setup();
-        finish(&pool, None, FAILED, 2, 2);
-        assert_eq!(charged(&pool, None), (2, 2 * SHARE));
+        finish(&pool, part("red"), FAILED, 2, 1);
+        finish(&pool, part("red"), PASSED, 2, 1);
+        assert_eq!(charged(&pool, part("red")), (1, SHARE));
+    }
+
+    #[test]
+    fn a_failed_suite_does_not_make_a_filters_peak_its_own() {
+        let (_directory, pool) = setup();
+        finish(&pool, None, FAILED, 2, 3);
+        finish(&pool, part("heavy"), PASSED, 1500, 1);
+        assert_eq!(charged(&pool, None), (3, 3 * SHARE));
+        assert_eq!(charged(&pool, part("new")), (3, 3 * SHARE));
+        finish(&pool, None, PASSED, 1500, 3);
+        assert_eq!(charged(&pool, None), (3, 1500));
+    }
+
+    #[test]
+    fn ignored_tests_do_not_inherit_the_suites_peak() {
+        let (_directory, pool) = setup();
+        finish(&pool, None, PASSED, 6500, 1);
+        assert_eq!(charged(&pool, None), (1, 6500));
+        assert_eq!(charged(&pool, ignored()), GUESS);
     }
 
     #[test]
@@ -433,7 +491,7 @@ mod tests {
         assert_eq!(charged(&pool, None), (4, 0));
         // A budget set later must not take that run for a measurement.
         let pool = pool_at(directory.path(), 8, SHARE);
-        assert_eq!(charged(&pool, part("a")), (1, SHARE));
+        assert_eq!(charged(&pool, part("a")), (1, 4 * SHARE));
         assert_eq!(pool.demand_vector(&demand(part("a"))).source, "unmeasured");
     }
 
@@ -452,9 +510,15 @@ mod tests {
         finish(&pool, None, PASSED, 20, 1);
         for index in 0..MAX_SELECTIONS * 2 {
             let peak = Some(5000 - index as u64);
-            pool.record_suite_history(&name, part(&index.to_string()).as_ref(), peak, Some(1))
-                .unwrap();
-            pool.record_suite_history(&name, part("0").as_ref(), Some(1), Some(1))
+            pool.record_suite_history(
+                &name,
+                part(&index.to_string()).as_ref(),
+                peak,
+                Some(1),
+                true,
+            )
+            .unwrap();
+            pool.record_suite_history(&name, part("0").as_ref(), Some(1), Some(1), true)
                 .unwrap();
         }
         let path = pool.suite_history_path(&name);

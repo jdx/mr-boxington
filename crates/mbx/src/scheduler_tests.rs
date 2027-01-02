@@ -3899,6 +3899,16 @@ fn demand_vectors_keep_legacy_weights_and_unmeasured_memory_guesses() {
         pool.demand_vector(&suite).resources,
         Resources {
             cpu: 3,
+            memory_bytes: 3 * GIB
+        },
+        "a narrowed run may have recorded that peak"
+    );
+    pool.record_suite_history(&suite.name, None, Some(GIB), Some(3), true)
+        .unwrap();
+    assert_eq!(
+        pool.demand_vector(&suite).resources,
+        Resources {
+            cpu: 3,
             memory_bytes: 2 * GIB
         }
     );
