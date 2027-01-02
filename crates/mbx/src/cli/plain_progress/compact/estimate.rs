@@ -1,12 +1,13 @@
 //! Store only a bounded set of numeric build curves, never paths or arguments.
 use std::{
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
 type Curve = [u64; 11];
 pub(super) struct Estimate {
     file: Option<PathBuf>,
+    key: [u8; 32],
     history: Vec<Curve>,
     curve: Curve,
     sampled: usize,
@@ -15,6 +16,10 @@ pub(super) struct Estimate {
 
 impl Estimate {
     pub fn new(cwd: &Path, args: &[String]) -> Self {
+        Self::with_root(cwd, args, mbx_cache_cargo::cache_root())
+    }
+
+    fn with_root(cwd: &Path, args: &[String], root: Option<PathBuf>) -> Self {
         let mut hash = blake3::Hasher::new();
         for key in std::iter::once(cwd.as_os_str().as_encoded_bytes())
             .chain(args.iter().map(|s| s.as_bytes()))
@@ -22,14 +27,17 @@ impl Estimate {
             hash.update(key);
             hash.update(&[0]);
         }
-        let file = mbx_cache_cargo::cache_root()
-            .filter(|p| p.is_absolute())
-            .map(|p| {
-                p.join("build-times")
-                    .join(hash.finalize().to_hex().as_str())
-            });
+        let key = *hash.finalize().as_bytes();
+        // Direct-mapped cache. A collision evicts one key, never borrows
+        // another invocation's timings, and caps storage at 256 files.
+        let file = root.filter(|p| !p.as_os_str().is_empty()).map(|p| {
+            cwd.join(p)
+                .join("build-times")
+                .join(format!("{:02x}", key[0]))
+        });
         Self {
             file,
+            key,
             history: vec![],
             curve: [0; 11],
             sampled: 0,
@@ -54,8 +62,9 @@ impl Estimate {
                         .take(4096)
                         .read_to_end(&mut data)
                         .ok()?;
-                    let (units, rows): (usize, Vec<Curve>) = serde_json::from_slice(&data).ok()?;
-                    (units == total && rows.len() <= 5).then_some(rows)
+                    let (key, units, rows): ([u8; 32], usize, Vec<Curve>) =
+                        serde_json::from_slice(&data).ok()?;
+                    (key == self.key && units == total && rows.len() <= 5).then_some(rows)
                 })
                 .unwrap_or_default();
         }
@@ -89,12 +98,8 @@ impl Estimate {
         self.history.insert(0, self.curve);
         self.history.truncate(5);
         let file = self.file.as_ref()?;
-        let dir = file.parent()?;
-        std::fs::create_dir_all(dir).ok()?;
-        let mut temp = tempfile::NamedTempFile::new_in(dir).ok()?;
-        temp.write_all(&serde_json::to_vec(&(self.total, &self.history)).ok()?)
-            .ok()?;
-        temp.persist(file).ok()?;
+        let data = serde_json::to_vec(&(self.key, self.total, &self.history)).ok()?;
+        crate::util::write_atomic_shared(file, &data).ok()?;
         Some(())
     }
 }
@@ -102,18 +107,18 @@ impl Estimate {
 #[test]
 fn estimates_use_matching_builds_and_expire() {
     let dir = tempfile::tempdir().unwrap();
-    let new = || Estimate {
-        file: Some(dir.path().join("times")),
-        history: vec![],
-        curve: [0; 11],
-        sampled: 0,
-        total: 0,
-    };
+    let new = || Estimate::with_root(dir.path(), &[], Some("cache".into()));
+    let file = new().file.unwrap();
+    assert_eq!(file.parent().unwrap(), dir.path().join("cache/build-times"));
+    assert_eq!(file.file_name().unwrap().len(), 2);
     for _ in 0..2 {
         let mut e = new();
         assert_eq!(e.update((7, 10), Duration::from_secs(9)), None);
         e.save(Duration::from_secs(22)).unwrap();
     }
+    let mut collision = new();
+    collision.key[1] ^= 1;
+    assert_eq!(collision.update((7, 10), Duration::from_secs(8)), None);
     let mut e = new();
     assert_eq!(
         e.update((7, 10), Duration::from_secs(8)),

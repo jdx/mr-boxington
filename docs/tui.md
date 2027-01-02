@@ -257,7 +257,8 @@ arguments, directory and total units, mbx can estimate remaining time. It
 uses median time remaining from the current tenth of the build, subtracts
 time already spent there, and hides expired or very short estimates.
 `build-times` in the mbx cache stores up to five timing curves per invocation
-under a digest. The file contains numbers only. A change in cache warmth or
+in 256 shared slots. Each file contains a numeric digest and timings only.
+A slot collision replaces the previous history. A change in cache warmth or
 the amount of linking can make an estimate inaccurate.
 
 In CI and agent sessions (`AI_AGENT`, `CODEX_THREAD_ID`, or `CLAUDECODE`), mbx
