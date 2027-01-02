@@ -9,6 +9,9 @@
 # Nothing with a secret, no release and no benchmark belongs here. Forks never get here,
 # and neither does main: a machine keeps its home directory between jobs, and nothing
 # from a pull request may get into a build of main.
+#
+# Runs only while the repository variable OWN_LINUX is `true`. Delete the variable to turn
+# it off; every job then runs on Namespace.
 name: own-linux
 # `route` in ci.yml finds the run by this name.
 run-name: own-runner ${{ github.event.pull_request.number }}
@@ -52,7 +55,10 @@ jobs:
       # The home directory stays between jobs. No build may find an earlier one's cache.
       - &clean
         if: steps.permit.outputs.admitted == 'true'
-        run: rm -rf ~/.cache/mbx ~/.config/mbx
+        # mbx makes some of its directories read-only.
+        run: |
+          chmod -R u+rwX ~/.cache/mbx 2>/dev/null || true
+          rm -rf ~/.cache/mbx ~/.config/mbx
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.permit.outputs.admitted == 'true'
         with:
