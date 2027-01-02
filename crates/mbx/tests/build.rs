@@ -745,6 +745,93 @@ fn a_mid_compilation_input_edit_discards_the_result_of_a_crate_that_is_not_cache
     );
 }
 
+/// Check a crate and its dependent, running `replace` in the shell with the
+/// dependency's `.rmeta` in `$rmeta` once the dependent's compiler has read it
+/// and before mbx looks at it again. Return what the build printed.
+#[cfg(unix)]
+fn check_while_replacing_a_dependency(replace: &str) -> Output {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    write_dependent_project(project.path());
+    let wrapper = project.path().join("replacing-rustc");
+    let replaced = project.path().join("replaced");
+    std::fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+"$TEST_REAL_RUSTC" "$@" || exit
+case " $* " in *" --crate-name above "*)
+  for argument in "$@"; do
+    case "$argument" in base=*.rmeta)
+      set -e
+      rmeta=${{argument#base=}}
+      {replace}
+      : > "$TEST_REPLACED";;
+    esac
+  done;;
+esac
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = isolated_cargo_command(
+        mbx_command(),
+        project.path(),
+        store.path(),
+        &project.path().join("report.json"),
+        &["check", "--offline"],
+        &[("MBX_TARGET_VIEWS", "0")],
+    )
+    .env("RUSTC", &wrapper)
+    .env("TEST_REAL_RUSTC", which::which("rustc").unwrap())
+    .env("TEST_REPLACED", &replaced)
+    .output()
+    .unwrap();
+    assert!(replaced.exists(), "nothing was replaced: {output:?}");
+    output
+}
+
+/// With `-Z shared-object-storage`, Cargo links an equal stored object over a
+/// dependency's `.rmeta` while pipelined dependents compile.
+#[cfg(unix)]
+#[test]
+fn an_identical_stored_copy_of_a_dependency_keeps_the_result() {
+    let output = check_while_replacing_a_dependency(
+        r#"cp "$rmeta" "$rmeta.stored"
+      touch -t 203001010000 "$rmeta.stored"
+      ln "$rmeta.stored" "$rmeta.staged"
+      mv -f "$rmeta.staged" "$rmeta""#,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("was discarded"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dependency_changed_or_written_again_mid_compilation_discards_the_result() {
+    // The same length, and linked like a stored copy: only the bytes tell.
+    let changed = r#"LC_ALL=C tr a b < "$rmeta" > "$rmeta.stored"
+      ln "$rmeta.stored" "$rmeta.staged"
+      mv -f "$rmeta.staged" "$rmeta""#;
+    // The same bytes, but a newly written file, which may have held others meanwhile.
+    let written_again = r#"cp "$rmeta" "$rmeta.staged"
+      touch -t 203001010000 "$rmeta.staged"
+      mv -f "$rmeta.staged" "$rmeta""#;
+    for replace in [changed, written_again] {
+        let output = check_while_replacing_a_dependency(replace);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{replace}: {stderr}");
+        assert!(
+            stderr.contains("compilation result was discarded: compiler input was modified"),
+            "{replace}: {stderr}"
+        );
+    }
+}
+
 /// Edit a crate that ends with `assembly` while rustc compiles it.
 #[cfg(unix)]
 fn mid_compilation_input_edit_discards_the_result(assembly: &str) {

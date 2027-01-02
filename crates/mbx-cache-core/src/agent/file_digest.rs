@@ -190,6 +190,9 @@ pub struct FileSnapshot {
     identity: FileIdentity,
     content: Option<CacheDigest>,
     require_full_identity: bool,
+    /// Taken of a compiler artifact, which Cargo may replace with another copy
+    /// of the same bytes; see [`Self::matches_replacement`].
+    artifact: bool,
 }
 
 impl FileSnapshot {
@@ -217,7 +220,8 @@ impl FileSnapshot {
     /// emitted into its incremental session directory when it finishes, which
     /// bumps the change token of a file a pipelined dependent is already
     /// reading. Comparing the bytes, length, and file object instead accepts
-    /// that and still rejects a replacement or a rewrite.
+    /// that and still rejects a rewrite. [`Self::matches_replacement`] says
+    /// which replacements are accepted.
     pub fn capture_content_with_cache(
         path: &Path,
         digests: &dyn FileDigestCache,
@@ -228,7 +232,12 @@ impl FileSnapshot {
         // the ordinary identity and looking up under the NFS one would miss
         // every time, and every dependent would re-hash the artifact.
         let unreliable = metadata_identity_is_unreliable(path, &metadata)?;
-        capture_file_snapshot(path, digests, unreliable, true, metadata, observed_at)
+        let snapshot =
+            capture_file_snapshot(path, digests, unreliable, true, metadata, observed_at)?;
+        Ok(snapshot.map(|snapshot| Self {
+            artifact: true,
+            ..snapshot
+        }))
     }
 
     /// Whether `identity` and `content` still describe this snapshot.
@@ -256,6 +265,49 @@ impl FileSnapshot {
                     })
             },
         )
+    }
+
+    /// Whether another file took the place of this artifact without changing
+    /// what a compiler reads at its path. `metadata` is the current file's,
+    /// and `identity` and `content` describe it as for [`Self::matches`].
+    ///
+    /// With `-Z shared-object-storage`, Cargo renames a copy of an equal
+    /// stored object over a dependency's outputs once its compiler exits, while
+    /// pipelined dependents may still be reading the `.rmeta`. Whichever file
+    /// they opened held the same bytes.
+    ///
+    /// Equal bytes at both ends cannot show that other bytes were there in
+    /// between, so only the two ways Cargo places a copy are accepted: a clone
+    /// given the old modification time, or another name for a stored file. A
+    /// file written again and then restored has neither, and is refused. One
+    /// that imitates them is not detected, as for a rewrite in place.
+    #[cfg(unix)]
+    pub fn matches_replacement(
+        &self,
+        identity: Option<&FileIdentity>,
+        content: &CacheDigest,
+        metadata: &std::fs::Metadata,
+    ) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+
+        self.artifact
+            && self.content.as_ref() == Some(content)
+            && identity.is_some_and(|after| {
+                after.path == self.identity.path
+                    && after.len == self.identity.len
+                    && (after.modified == self.identity.modified || metadata.nlink() > 1)
+            })
+    }
+
+    /// Artifacts have no snapshots where files have no Unix identity.
+    #[cfg(not(unix))]
+    pub fn matches_replacement(
+        &self,
+        _identity: Option<&FileIdentity>,
+        _content: &CacheDigest,
+        _metadata: &std::fs::Metadata,
+    ) -> bool {
+        false
     }
 
     /// Whether `identity` differs from this metadata snapshot in its change
@@ -290,6 +342,7 @@ impl From<FileIdentity> for FileSnapshot {
             identity,
             content: None,
             require_full_identity: true,
+            artifact: false,
         }
     }
 }
@@ -407,6 +460,7 @@ fn capture_file_snapshot(
         identity,
         content,
         require_full_identity: !unreliable && !content_identity,
+        artifact: false,
     }))
 }
 
@@ -1077,6 +1131,53 @@ mod tests {
         assert!(!by_content.matches(Some(&after), &rewritten));
     }
 
+    /// Cargo's shared object storage renames a clone or a hard link of equal
+    /// bytes over an artifact. Other bytes are still refused, and so is a file
+    /// written again with the old ones, since it may have held others meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn an_artifact_snapshot_accepts_only_the_copies_cargo_puts_in_place() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("libdep.rmeta");
+        let staged = directory.path().join("staged");
+        let stored = directory.path().join("stored");
+        std::fs::write(&path, b"metadata").unwrap();
+        // Keeps the first file's inode from being given to a replacement.
+        std::fs::hard_link(&path, directory.path().join("original")).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let later = modified + std::time::Duration::from_secs(5);
+        let artifact = FileSnapshot::capture_content_with_cache(&path, &NoFileDigestCache)
+            .unwrap()
+            .unwrap();
+        let source = FileSnapshot::capture(&path).unwrap().unwrap();
+        // Replace the file, and say whether either snapshot accepts the new one.
+        let replace = |bytes: &[u8], modified: SystemTime, linked: bool| {
+            let _ = std::fs::remove_file(&stored);
+            std::fs::write(&staged, bytes).unwrap();
+            let file = std::fs::File::options().write(true).open(&staged).unwrap();
+            file.set_modified(modified).unwrap();
+            if linked {
+                std::fs::hard_link(&staged, &stored).unwrap();
+            }
+            std::fs::rename(&staged, &path).unwrap();
+            let metadata = std::fs::metadata(&path).unwrap();
+            let after = FileIdentity::describe(&path, &metadata);
+            let digest = CacheDigest::blake3_file(&path).unwrap();
+            assert!(!source.matches(after.as_ref(), &digest));
+            assert!(!source.matches_replacement(after.as_ref(), &digest, &metadata));
+            artifact.matches(after.as_ref(), &digest)
+                || artifact.matches_replacement(after.as_ref(), &digest, &metadata)
+        };
+
+        assert!(replace(b"metadata", modified, false), "a clone");
+        assert!(replace(b"metadata", later, true), "a hard link");
+        assert!(!replace(b"metadata", later, false), "written again");
+        for linked in [false, true] {
+            assert!(!replace(b"METADATA", modified, linked), "other bytes");
+            assert!(!replace(b"longer metadata", modified, linked));
+        }
+    }
+
     #[cfg(unix)]
     struct RecordingDigestCache {
         answer: Option<CacheDigest>,
@@ -1534,6 +1635,7 @@ mod tests {
             identity: identity.clone(),
             content: Some(digest.clone()),
             require_full_identity: false,
+            artifact: false,
         };
         // Client/server reconciliation can move either timestamp in either
         // direction. None of these observations proves another write.

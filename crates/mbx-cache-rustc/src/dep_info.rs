@@ -524,7 +524,9 @@ impl DiscoveredInputs {
                         message: error.to_string(),
                     })?
                     .or_else(|| FileIdentity::describe(&input.path, &metadata));
-                if previous.matches(identity.as_ref(), &input.digest) {
+                if previous.matches(identity.as_ref(), &input.digest)
+                    || previous.matches_replacement(identity.as_ref(), &input.digest, &metadata)
+                {
                     continue;
                 }
                 if previous.differs_only_in_change_token(identity.as_ref()) {
