@@ -15,6 +15,12 @@ if ! [[ $pins =~ ^([^[:space:]]+)\ ([a-f0-9]{64})$ ]]; then
 fi
 tag=${BASH_REMATCH[1]}
 old=${BASH_REMATCH[2]}
+for file in "$@"; do
+  if grep -qvE -- "-img${old:0:8}\$" < <(grep -E '^ *TAK_RUNNER:' "$file"); then
+    echo "TAK_RUNNER in $file does not name the image it runs on" >&2
+    exit 1
+  fi
+done
 token=$(curl -fsSL --retry 3 "https://ghcr.io/token?scope=repository:${image}:pull" | jq -r .token)
 new=$(curl -fsSI --retry 3 -H "Authorization: Bearer $token" \
   -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
@@ -28,10 +34,6 @@ if [ "$new" = "$old" ]; then
   exit 0
 fi
 for file in "$@"; do
-  if grep -qvE -- "-img${old:0:8}\$" < <(grep -E '^ *TAK_RUNNER:' "$file"); then
-    echo "TAK_RUNNER in $file does not name the image it runs on" >&2
-    exit 1
-  fi
   sed -i.bak -E \
     -e "s/^( *TAK_RUNNER: .*-img)${old:0:8}\$/\1${new:0:8}/" \
     -e "s/${old}/${new}/g" "$file"
