@@ -1,0 +1,488 @@
+//! What `cargo test` binaries were measured using, one small file per binary.
+//!
+//! A run narrowed to some of a binary's tests is remembered under what it
+//! selected, never as the suite: its measurements say nothing about the tests
+//! it left out. The suite's own peak is kept here as well, because the shared
+//! ledger keeps its heaviest entries and would soon evict a small suite's.
+use super::*;
+
+const VERSION: u8 = 1;
+/// Selections remembered for one test binary. The least recently used go
+/// first, so someone trying many different filters cannot grow the file, and
+/// a light filter is not evicted for being light.
+pub(super) const MAX_SELECTIONS: usize = 128;
+
+/// The part of a suite a run was narrowed to by its harness arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Selection {
+    /// A digest of the arguments that select tests.
+    key: String,
+    /// Whether an ordinary complete run includes all of these tests, so that
+    /// its cost bounds theirs. Not so for ignored tests, or for arguments
+    /// whose meaning is unknown.
+    within_suite: bool,
+}
+
+impl Selection {
+    pub(crate) fn new(selectors: &[String], within_suite: bool) -> Self {
+        use sha2::Digest as _;
+        let mut digest = sha2::Sha256::new();
+        for selector in selectors {
+            digest.update((selector.len() as u64).to_le_bytes());
+            digest.update(selector.as_bytes());
+        }
+        Self {
+            key: hex::encode(&digest.finalize()[..8]),
+            within_suite,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn within_suite(&self) -> bool {
+        self.within_suite
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SuiteHistory {
+    version: u8,
+    /// The demand this is about, which the file name is only a digest of.
+    name: String,
+    /// The largest peak of a complete, successful run.
+    #[serde(default)]
+    suite_peak: Option<u64>,
+    /// Least recently used first.
+    #[serde(default)]
+    selections: Vec<Measured>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Measured {
+    selection: String,
+    #[serde(default)]
+    peak: Option<u64>,
+    #[serde(default)]
+    cores: Option<u64>,
+}
+
+fn raise(known: &mut Option<u64>, value: Option<u64>) -> bool {
+    let raised = value > *known;
+    if raised {
+        *known = value;
+    }
+    raised
+}
+
+impl SuiteHistory {
+    /// Anything unreadable, from another version or about another binary is
+    /// no history.
+    fn read(path: &Path, name: &str) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .filter(|history| history.version == VERSION && history.name == name)
+            .unwrap_or_else(|| Self {
+                version: VERSION,
+                name: name.to_owned(),
+                ..Self::default()
+            })
+    }
+
+    fn selection(&self, selection: &Selection) -> Option<&Measured> {
+        self.selections
+            .iter()
+            .find(|known| known.selection == selection.key)
+    }
+
+    /// Raise what is known. `false` when there is nothing worth writing.
+    fn record(
+        &mut self,
+        selection: Option<&Selection>,
+        peak: Option<u64>,
+        cores: Option<u64>,
+    ) -> bool {
+        let Some(selection) = selection else {
+            return raise(&mut self.suite_peak, peak);
+        };
+        if peak.is_none() && cores.is_none() {
+            return false;
+        }
+        let position = self
+            .selections
+            .iter()
+            .position(|known| known.selection == selection.key);
+        let mut entry = position.map_or_else(
+            || Measured {
+                selection: selection.key.clone(),
+                ..Measured::default()
+            },
+            |index| self.selections[index].clone(),
+        );
+        let raised = raise(&mut entry.peak, peak) | raise(&mut entry.cores, cores);
+        // Using an entry renews it, but only once it is halfway to eviction,
+        // so that most runs write nothing.
+        let old = position.is_some_and(|index| self.selections.len() - index > MAX_SELECTIONS / 2);
+        if !raised && !old {
+            return false;
+        }
+        if let Some(index) = position {
+            self.selections.remove(index);
+        }
+        self.selections.push(entry);
+        let surplus = self.selections.len().saturating_sub(MAX_SELECTIONS);
+        self.selections.drain(..surplus);
+        true
+    }
+}
+
+impl Pool {
+    pub(super) fn suite_history_path(&self, name: &str) -> PathBuf {
+        test_history_path(&self.dir.join(TEST_HISTORY_DIR), name).with_extension("json")
+    }
+
+    /// Plan a `cargo test` binary.
+    ///
+    /// Only a complete run can lower the guess for the suite. A selection is
+    /// planned from its own measurements, then from the suite it is part of,
+    /// then from the guess.
+    pub(super) fn suite_plan(&self, demand: &Demand, ledger: &MemoryLedger) -> Plan {
+        let path = self.suite_history_path(&demand.name);
+        let history = SuiteHistory::read(&path, &demand.name);
+        refresh_test_history(&path);
+        let selection = demand.selection.as_ref();
+        let own = selection
+            .and_then(|selection| history.selection(selection))
+            .cloned()
+            .unwrap_or_default();
+        let bounded = selection.is_none_or(|selection| selection.within_suite);
+
+        // What a binary was measured using beats what it said or what its
+        // harness would default to: libtest starts a thread per CPU whether or
+        // not the tests keep them busy.
+        let suite_cores = ledger.cpus.get(&demand.name).copied();
+        let cores = own
+            .cores
+            .or(suite_cores.filter(|_| bounded))
+            .or(demand.threads)
+            .unwrap_or_else(|| self.domain_capacity.div_ceil(2))
+            .max(1);
+        if self.bytes_per_permit == 0 {
+            return Plan {
+                resources: Resources {
+                    cpu: cores,
+                    memory_bytes: 0,
+                },
+                weight: cores.min(self.domain_capacity),
+                predicted: None,
+                source: "unmeasured",
+            };
+        }
+
+        // The ledger's peak can come from a narrowed run, which raises it but
+        // records no cores. Until a complete run has, it is only a minimum.
+        let recorded = ledger
+            .crates
+            .get(&ledger_key(&demand.name, false))
+            .copied()
+            .max(history.suite_peak);
+        let suite_complete = suite_cores.is_some() || history.suite_peak.is_some();
+        let predicted = own.peak.or(recorded);
+        let weight = predicted
+            .map_or(1, |bytes| bytes.div_ceil(self.bytes_per_permit))
+            .max(cores)
+            .clamp(1, self.domain_capacity);
+        let guess = weight.saturating_mul(self.bytes_per_permit);
+        // A peak is the largest single process, and each of the harness's
+        // threads can start one. Below one share, allow every thread that
+        // peak, up to the whole shares charged without a measurement.
+        let charge = |peak: u64| {
+            if peak > self.bytes_per_permit {
+                peak
+            } else {
+                peak.saturating_mul(demand.width).min(guess).max(peak)
+            }
+        };
+        let suite = recorded.filter(|_| suite_complete && bounded).map(charge);
+        let memory_bytes = match (selection, own.peak, suite) {
+            (None, _, Some(suite)) => suite,
+            // A filter that matched nothing measures next to nothing, and may
+            // match a heavy test after the next edit. Only the suite's own
+            // measurement shows that less than a share is enough.
+            (Some(_), Some(peak), suite) if own.cores.is_some() => {
+                charge(peak).max(suite.map_or(self.bytes_per_permit, |suite| {
+                    suite.min(self.bytes_per_permit)
+                }))
+            }
+            (Some(_), None, Some(suite)) => suite.max(self.bytes_per_permit),
+            _ => predicted.unwrap_or(0).max(guess),
+        };
+        Plan {
+            resources: Resources {
+                cpu: cores,
+                memory_bytes,
+            },
+            weight,
+            predicted,
+            source: if own.peak.is_some() || (bounded && recorded.is_some()) {
+                "test-history"
+            } else {
+                "unmeasured"
+            },
+        }
+    }
+
+    /// Record a finished `cargo test` binary. `cores` is known only for a run
+    /// that exited on its own.
+    pub(super) fn record_suite_run(
+        &self,
+        demand: &Demand,
+        status: &ExitStatus,
+        measured: Option<u64>,
+        cores: Option<u64>,
+    ) -> Result<()> {
+        let selection = demand.selection.as_ref();
+        if selection.is_none()
+            && let Some(cores) = cores
+        {
+            self.record_cpu(&demand.name, cores)?;
+        }
+        // A failure shows only that the tests are heavy, as for a link, and
+        // a suite that failed may not have run to its end.
+        let peak = measured
+            .filter(|peak| *peak > 0 && self.bytes_per_permit > 0)
+            .filter(|_| selection.is_some() || status.success())
+            .and_then(|measured| {
+                ledger_peak(
+                    measured,
+                    oom_killed(status),
+                    true,
+                    status.success(),
+                    self.bytes_per_permit,
+                )
+            });
+        self.record_suite_history(&demand.name, selection, peak, cores)
+    }
+
+    pub(super) fn record_suite_history(
+        &self,
+        name: &str,
+        selection: Option<&Selection>,
+        peak: Option<u64>,
+        cores: Option<u64>,
+    ) -> Result<()> {
+        let path = self.suite_history_path(name);
+        if !SuiteHistory::read(&path, name).record(selection, peak, cores) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&self.dir)
+            .wrap_err_with(|| format!("failed to create {}", self.dir.display()))?;
+        let mut lock = mbx_cache_core::open_shared_lock(&self.dir.join(TEST_HISTORY_LOCK))?;
+        lock.lock()?;
+        let mut history = SuiteHistory::read(&path, name);
+        if !history.record(selection, peak, cores) {
+            return Ok(());
+        }
+        crate::util::write_advisory(&path, &serde_json::to_vec(&history)?)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::tests::pool_at;
+    use super::*;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    const SHARE: u64 = 1000;
+    const PASSED: i32 = 0;
+    const FAILED: i32 = 101 << 8;
+    const KILLED: i32 = 9;
+    const INTERRUPTED: i32 = 2;
+
+    fn part(name: &str) -> Option<Selection> {
+        Some(Selection::new(&[name.to_owned()], true))
+    }
+
+    fn ignored() -> Option<Selection> {
+        Some(Selection::new(&["--ignored".to_owned()], false))
+    }
+
+    /// Two threads, on a pool of eight permits of `SHARE` bytes.
+    fn demand(selection: Option<Selection>) -> Demand {
+        let mut demand = Demand::test("suite", None).selecting(selection);
+        demand.width = 2;
+        demand
+    }
+
+    fn charged(pool: &Pool, selection: Option<Selection>) -> (u64, u64) {
+        let resources = pool.demand_vector(&demand(selection)).resources;
+        (resources.cpu, resources.memory_bytes)
+    }
+
+    /// What a finished run records, as `record_test_run` does.
+    fn finish(pool: &Pool, selection: Option<Selection>, status: i32, peak: u64, cores: u64) {
+        let status = ExitStatus::from_raw(status);
+        let demand = demand(selection);
+        if let Some(peak) = ledger_peak(peak, oom_killed(&status), false, status.success(), SHARE) {
+            pool.record_peak(&demand.name, peak, false).unwrap();
+        }
+        let cores = status.code().map(|_| cores);
+        pool.record_suite_run(&demand, &status, Some(peak), cores)
+            .unwrap();
+    }
+
+    fn setup() -> (tempfile::TempDir, Pool) {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = pool_at(directory.path(), 8, SHARE);
+        (directory, pool)
+    }
+
+    const GUESS: (u64, u64) = (4, 4 * SHARE);
+
+    #[test]
+    fn a_filtered_run_teaches_only_its_own_filter() {
+        let (_directory, pool) = setup();
+        assert_eq!(charged(&pool, part("light")), GUESS);
+        finish(&pool, part("light"), PASSED, 2, 1);
+        assert_eq!(charged(&pool, part("light")), (1, SHARE));
+        assert_eq!(charged(&pool, part("other")), GUESS);
+        assert_eq!(charged(&pool, None), GUESS);
+        assert_eq!(charged(&pool, ignored()), GUESS);
+    }
+
+    #[test]
+    fn a_heavy_filter_raises_the_suite_without_replacing_its_guess() {
+        let (_directory, pool) = setup();
+        finish(&pool, part("heavy"), PASSED, 1500, 1);
+        assert_eq!(charged(&pool, part("heavy")), (1, 1500));
+        assert_eq!(charged(&pool, None), GUESS, "1500 bytes is only a minimum");
+        finish(&pool, part("heavier"), PASSED, 6500, 2);
+        assert_eq!(charged(&pool, None), (4, 7 * SHARE));
+        assert_eq!(charged(&pool, part("other")), (4, 7 * SHARE));
+    }
+
+    #[test]
+    fn a_complete_run_is_charged_its_peak_on_every_thread() {
+        let (_directory, pool) = setup();
+        finish(&pool, None, PASSED, 20, 3);
+        assert_eq!(charged(&pool, None), (3, 40));
+        assert_eq!(
+            charged(&pool, part("new")),
+            (3, SHARE),
+            "a filter never seen keeps a whole share"
+        );
+        finish(&pool, part("new"), PASSED, 10, 1);
+        assert_eq!(charged(&pool, part("new")), (1, 40));
+        assert_eq!(
+            charged(&pool, ignored()),
+            GUESS,
+            "a complete run leaves ignored tests out"
+        );
+        // Many threads never cost more than the shares charged before.
+        finish(&pool, None, PASSED, 900, 1);
+        assert_eq!(charged(&pool, None), (3, 1800));
+        let mut wide = demand(None);
+        wide.width = 64;
+        assert_eq!(pool.demand_vector(&wide).resources.memory_bytes, 3 * SHARE);
+        // Above a share, the peak itself.
+        finish(&pool, None, PASSED, 1200, 1);
+        assert_eq!(charged(&pool, None), (3, 1200));
+    }
+
+    #[test]
+    fn a_filter_is_never_charged_less_than_it_measured() {
+        let (_directory, pool) = setup();
+        finish(&pool, None, PASSED, 20, 1);
+        finish(&pool, part("grown"), PASSED, 700, 1);
+        assert_eq!(charged(&pool, part("grown")), (1, SHARE));
+        finish(&pool, part("grown"), PASSED, 5, 1);
+        assert_eq!(charged(&pool, part("grown")), (1, SHARE));
+    }
+
+    #[test]
+    fn a_failed_run_shows_only_that_its_tests_are_heavy() {
+        let (_directory, pool) = setup();
+        finish(&pool, part("red"), FAILED, 2, 2);
+        assert_eq!(charged(&pool, part("red")), (2, 2 * SHARE));
+        finish(&pool, part("red"), FAILED, 3500, 1);
+        assert_eq!(charged(&pool, part("red")), (2, 3500));
+
+        let (_directory, pool) = setup();
+        finish(&pool, None, FAILED, 2, 2);
+        assert_eq!(charged(&pool, None), (2, 2 * SHARE));
+    }
+
+    #[test]
+    fn a_signal_never_lowers_the_guess() {
+        for selection in [None, part("stopped")] {
+            let (_directory, pool) = setup();
+            finish(&pool, selection.clone(), INTERRUPTED, 2, 1);
+            assert_eq!(charged(&pool, selection.clone()), GUESS);
+            finish(&pool, selection.clone(), KILLED, 3000, 1);
+            assert_eq!(charged(&pool, selection), (4, 6 * SHARE));
+        }
+    }
+
+    #[test]
+    fn cores_are_learned_per_selection_without_a_memory_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = pool_at(directory.path(), 8, 0);
+        let passed = ExitStatus::from_raw(PASSED);
+        pool.record_suite_run(&demand(part("a")), &passed, Some(5), Some(1))
+            .unwrap();
+        assert_eq!(charged(&pool, part("a")), (1, 0));
+        assert_eq!(charged(&pool, None), (4, 0));
+        // A budget set later must not take that run for a measurement.
+        let pool = pool_at(directory.path(), 8, SHARE);
+        assert_eq!(charged(&pool, part("a")), (1, SHARE));
+        assert_eq!(pool.demand_vector(&demand(part("a"))).source, "unmeasured");
+    }
+
+    #[test]
+    fn a_stated_thread_count_keeps_its_own_filters() {
+        let (_directory, pool) = setup();
+        finish(&pool, part("a"), PASSED, 2, 1);
+        let narrow = Demand::test("suite", Some(3)).selecting(part("a"));
+        assert_eq!(pool.demand_vector(&narrow).resources.cpu, 3);
+    }
+
+    #[test]
+    fn history_keeps_the_filters_used_last() {
+        let (_directory, pool) = setup();
+        let name = demand(None).name;
+        finish(&pool, None, PASSED, 20, 1);
+        for index in 0..MAX_SELECTIONS * 2 {
+            let peak = Some(5000 - index as u64);
+            pool.record_suite_history(&name, part(&index.to_string()).as_ref(), peak, Some(1))
+                .unwrap();
+            pool.record_suite_history(&name, part("0").as_ref(), Some(1), Some(1))
+                .unwrap();
+        }
+        let path = pool.suite_history_path(&name);
+        let history = SuiteHistory::read(&path, &name);
+        assert_eq!(history.suite_peak, Some(20));
+        assert_eq!(history.selections.len(), MAX_SELECTIONS);
+        let known = |name: &str| history.selection(&part(name).unwrap()).is_some();
+        assert!(known("0"), "a filter in use is renewed");
+        assert!(known(&(MAX_SELECTIONS * 2 - 1).to_string()));
+        assert!(!known("1"));
+        assert!(std::fs::metadata(path).unwrap().len() < 16 * 1024);
+    }
+
+    #[test]
+    fn unreadable_or_foreign_history_is_ignored_and_replaced() {
+        let (_directory, pool) = setup();
+        let path = pool.suite_history_path(&demand(None).name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for contents in [
+            "",
+            "{",
+            r#"{"version":2,"name":"suite [test]","suite_peak":1}"#,
+            r#"{"version":1,"name":"another [test]","suite_peak":1}"#,
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            assert_eq!(charged(&pool, None), GUESS, "{contents}");
+        }
+        finish(&pool, part("a"), PASSED, 2, 1);
+        assert_eq!(charged(&pool, part("a")), (1, SHARE));
+    }
+}

@@ -15,7 +15,7 @@ fn wait_until(description: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
-fn pool_at(dir: &Path, capacity: u64, bytes_per_permit: u64) -> Pool {
+pub(super) fn pool_at(dir: &Path, capacity: u64, bytes_per_permit: u64) -> Pool {
     let mut pool = Pool::new(
         dir.to_path_buf(),
         capacity,

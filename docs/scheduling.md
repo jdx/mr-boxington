@@ -467,14 +467,42 @@ For Cargo test, each test binary waits for permits before it starts:
   kept busy: CPU time divided by wall time, rounded to the nearest core.
 - Before that, `--test-threads=N` or `RUST_TEST_THREADS=N` asks for `N`
   cores, and otherwise the binary asks for half the CPU budget, rounded up.
-- Memory is charged separately using the binary's measured peak. Before a
-  measurement exists, its memory guess preserves the old thread-based charge.
+- Memory is charged separately. Before a measurement exists, the binary is
+  charged one memory share (`scheduler.memory` divided by the CPU budget) for
+  each of those cores. Once a complete run has succeeded, the binary is
+  charged its measured peak. A peak below one share is charged for each test
+  thread, and never more than the shares charged without a measurement.
 
-For Cargo test, cores are measured only from complete suite runs, not from a run
-narrowed by a test name, `--skip`, or `--ignored`. A run under a second is too
-short to average, so the binary is recorded as one core. A recorded core count
-only goes up, because a suite measured on a busy machine gets fewer cores than
-it would use.
+A run narrowed by a test name, `--skip`, `--ignored`, or `--include-ignored` is
+measured as that filter, not as the suite:
+
+- The same filter again asks for the cores it kept busy and at least one memory
+  share. It asks for less than a share only when a complete run has shown that
+  the whole suite needs less.
+- A filter mbx has not seen uses the suite's measurements, with at least one
+  memory share. If no complete run has been measured, it starts with the same
+  guess as the suite. Filters with `--ignored` or `--include-ignored` always
+  start with that guess, because a complete run leaves those tests out.
+- A filtered run never lowers what the suite or another filter asks for.
+
+For example, on an 8-core pool with a 24 GiB budget:
+
+```sh
+mbx test parser   # first time: 4 cores and 12 GiB
+mbx test parser   # measured: 1 core and 3 GiB
+mbx test lexer    # another filter: 4 cores and 12 GiB
+mbx test          # the suite has not been measured: 4 cores and 12 GiB
+mbx test parser   # a small suite: 1 core and a few MiB
+```
+
+The order of several filters does not matter, and neither do options that only
+change output, such as `--nocapture`. mbx remembers the last 128 filters of each
+test binary.
+
+Cores are measured from every run that exits on its own. A run under a second is
+too short to average, so it is recorded as one core. Recorded cores and peaks
+only go up, because a test measured on a busy machine gets fewer cores than it
+would use.
 
 On Linux, a running test gives back cores it is not using. Every second, mbx
 measures the CPU time of the test binary and every process it starts. It
@@ -498,9 +526,9 @@ mbx: this test binary has waited 10s for scheduler capacity; held by app [test] 
 
 History is kept per Git repository, package, and test binary. Worktrees of one
 repository share it; separate clones and unrelated projects do not. Outside
-Git, projects that share a package and test name share history. A run with a
-stated thread count keeps its history apart from runs at the default thread
-count.
+Git, projects that share a package and test name share history. Rebuilding a
+test binary keeps its history. A run with a stated thread count keeps its
+history apart from runs at the default thread count.
 
 Nextest history is kept separately for each Git repository, nextest binary ID,
 and test name. A test with history uses its own measurements. A new test uses
