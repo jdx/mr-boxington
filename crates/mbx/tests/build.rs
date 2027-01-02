@@ -1167,6 +1167,9 @@ fn isolated_cargo_command(
         .env_remove("CARGO_INCREMENTAL")
         .env_remove("CI")
         .env_remove("GITHUB_ACTIONS")
+        // These fixtures exercise standalone CI output. An inherited mise
+        // progress pipe routes cache diagnostics to a host instead.
+        .env_remove("CLX_PROGRESS_FD")
         .env_remove("MBX_RELEASE")
         // Same reason: a test asserting the default cross-checkout behaviour
         // must not read an answer out of the developer's environment.
