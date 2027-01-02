@@ -30,11 +30,10 @@ impl Estimate {
         let key = *hash.finalize().as_bytes();
         // Direct-mapped cache. A collision evicts one key, never borrows
         // another invocation's timings, and caps storage at 256 files.
-        let file = root.filter(|p| !p.as_os_str().is_empty()).map(|p| {
-            cwd.join(p)
-                .join("build-times")
-                .join(format!("{:02x}", key[0]))
-        });
+        let file = root
+            .filter(|p| !p.as_os_str().is_empty())
+            .and_then(|p| std::path::absolute(p).ok())
+            .map(|p| p.join("build-times").join(format!("{:02x}", key[0])));
         Self {
             file,
             key,
@@ -107,7 +106,12 @@ impl Estimate {
 #[test]
 fn estimates_use_matching_builds_and_expire() {
     let dir = tempfile::tempdir().unwrap();
-    let new = || Estimate::with_root(dir.path(), &[], Some("cache".into()));
+    let relative = Estimate::with_root(dir.path(), &[], Some("cache".into()));
+    assert_eq!(
+        relative.file.unwrap().parent().unwrap(),
+        std::env::current_dir().unwrap().join("cache/build-times")
+    );
+    let new = || Estimate::with_root(dir.path(), &[], Some(dir.path().join("cache")));
     let file = new().file.unwrap();
     assert_eq!(file.parent().unwrap(), dir.path().join("cache/build-times"));
     assert_eq!(file.file_name().unwrap().len(), 2);
