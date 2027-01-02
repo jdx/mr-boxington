@@ -9,6 +9,9 @@
 # Nothing with a secret, no release and no benchmark belongs here. Forks never get here,
 # and neither does main: a machine keeps its home directory between jobs, and nothing
 # from a pull request may get into a build of main.
+#
+# Runs only while the repository variable OWN_LINUX is `true`. Delete the variable to turn
+# it off; every job then runs on Namespace.
 name: own-linux
 # `route` in ci.yml finds the run by this name.
 run-name: own-runner ${{ github.event.pull_request.number }}
