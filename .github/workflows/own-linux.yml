@@ -1,0 +1,103 @@
+# Tries the three longest Linux jobs of ci.yml on our own machines. A job that they
+# can't take at once ends here without doing anything, and ci.yml runs it on
+# Namespace instead (its jobs `route` and `final`).
+#
+# Apart from ci.yml, so that a machine that is off can't hold that up: a job that no
+# runner picks up waits for a day. own-linux-cleanup.yml cancels it.
+#
+# Nothing with a secret, no release and no benchmark belongs here. Forks never get here.
+name: own-linux
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: own-linux-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    # The same as `route` in ci.yml. The machines check it again themselves.
+    if: &trusted >-
+      vars.OWN_LINUX == 'true' &&
+      contains(fromJSON('["jdx", "mise-en-dev"]'), github.actor) &&
+      contains(fromJSON('["jdx", "mise-en-dev"]'), github.triggering_actor) &&
+      (github.event_name == 'push' ||
+        (!startsWith(github.head_ref, 'release/') &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(fromJSON('["jdx", "mise-en-dev"]'), github.event.pull_request.user.login)))
+    # Pull requests and main go to different machines. A machine keeps its home
+    # directory, and nothing from a pull request may get into a build of main.
+    runs-on: &machine ${{ github.event_name == 'push' && 'jdx-linux-trusted-v1' || 'jdx-linux-rented-v1' }}
+    timeout-minutes: 20
+    steps:
+      # The machine refuses when it is busy. 90 seconds after the run began is too late,
+      # because ci.yml has stopped waiting then (DEADLINE in scripts/own_linux.py).
+      - &permit
+        id: permit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          started=$(curl -fsS --retry 2 --max-time 10 -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" |
+            jq -er '.run_started_at | fromdate') || started=0
+          answer=$(/usr/local/libexec/mise-ci/permit)
+          if [[ "$answer" == admitted=true ]] && (( $(date +%s) < started + 90 )); then
+            echo admitted=true >> "$GITHUB_OUTPUT"
+          fi
+      # scripts/own_linux.py looks for this step.
+      - &admitted
+        name: Admitted
+        if: steps.permit.outputs.admitted == 'true'
+        # No build here may find what an earlier one left in mbx's cache.
+        run: rm -rf ~/.cache/mbx ~/.config/mbx
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.permit.outputs.admitted == 'true'
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - uses: $/.github/actions/lint
+        if: steps.permit.outputs.admitted == 'true'
+        with:
+          own: "true"
+
+  linux:
+    if: *trusted
+    runs-on: *machine
+    timeout-minutes: 20
+    steps:
+      - *permit
+      - *admitted
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.permit.outputs.admitted == 'true'
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: $/.github/actions/linux-tests
+        if: steps.permit.outputs.admitted == 'true'
+        with:
+          own: "true"
+
+  linux-musl:
+    if: *trusted
+    runs-on: *machine
+    timeout-minutes: 30
+    steps:
+      - *permit
+      - *admitted
+      - *checkout
+      - uses: $/.github/actions/musl-tests
+        if: steps.permit.outputs.admitted == 'true'
+        with:
+          own: "true"

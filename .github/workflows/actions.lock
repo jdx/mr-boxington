@@ -33,7 +33,6 @@ workflows:
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/ci.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'embarkstudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa'
         - 'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28'
         - 'namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
@@ -58,6 +57,12 @@ workflows:
         - 'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/notify-docs-failure.yml': []
+    '.github/workflows/own-linux-cleanup.yml': []
+    '.github/workflows/own-linux.yml':
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28'
+        - 'namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
+        - 'taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e'
     '.github/workflows/perf-pr-closed.yml': []
     '.github/workflows/perf-pr-preflight.yml': []
     '.github/workflows/perf-pr.yml':
@@ -140,11 +145,6 @@ dependencies:
         repo_id: 496012378
         uses:
             - 'actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a'
-    'embarkstudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa':
-        ref: 'v2.1.5'
-        commit: 'sha1-bb119f768ea239e765aeaef5769558d4f21213aa'
-        owner_id: 44887257
-        repo_id: 228054692
     'jdx/communique@f15a0595252d3ef3b58cf1c48d82680421cc0917':
         ref: 'v1.19.0'
         commit: 'sha1-f15a0595252d3ef3b58cf1c48d82680421cc0917'
