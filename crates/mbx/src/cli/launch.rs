@@ -216,19 +216,6 @@ pub(super) fn load_invocation_config(
     ))
 }
 
-/// Load unresolved Cargo configuration for `cwd` (preserving raw `[alias]`
-/// string vs. array forms) using the invocation's environment and Cargo home.
-pub(super) fn load_de_config_for(
-    cwd: &Path,
-    environment: &BTreeMap<String, String>,
-) -> Result<cargo_config2::de::Config> {
-    let environment = effective_environment(environment);
-    let cargo_home = cargo_home(cwd, &environment);
-    Ok(cargo_config2::de::Config::load_with_options(
-        cwd, cargo_home,
-    )?)
-}
-
 #[derive(Default)]
 pub(super) struct ConfiguredWrappers {
     pub rustc: Option<String>,
@@ -423,7 +410,6 @@ fn included_file_is_supported(
     depth: usize,
     allowed: fn(&toml::Value) -> bool,
 ) -> bool {
-    const MAX_INCLUDE_DEPTH: usize = 16;
     let Ok(source) = std::fs::read_to_string(path) else {
         return false;
     };
@@ -433,38 +419,56 @@ fn included_file_is_supported(
     if depth > 0 && !allowed(&config) {
         return false;
     }
+    included_files(path, &config, depth).is_some_and(|files| {
+        files
+            .iter()
+            .all(|file| included_file_is_supported(file, depth + 1, allowed))
+    })
+}
+
+/// The files that `config`, read from `path`, names in its `include`, in the
+/// order Cargo loads them. Each is relative to the file naming it. One that is
+/// missing is left out when it is optional. `None` means the list cannot be
+/// read, or that `depth` files already led here, as in a cycle.
+///
+/// Cargo is stricter about the list and the names, and fails on what it
+/// refuses before it builds anything, so this does not repeat those checks.
+pub(super) fn included_files(
+    path: &Path,
+    config: &toml::Value,
+    depth: usize,
+) -> Option<Vec<PathBuf>> {
+    const MAX_INCLUDE_DEPTH: usize = 16;
     let Some(include) = config.get("include") else {
-        return true;
+        return Some(Vec::new());
     };
     if depth == MAX_INCLUDE_DEPTH {
-        return false;
+        return None;
     }
     let entries = match include {
-        toml::Value::Array(entries) => entries.iter().collect::<Vec<_>>(),
-        entry => vec![entry],
+        toml::Value::Array(entries) => entries.as_slice(),
+        entry => std::slice::from_ref(entry),
     };
     let base = path.parent().unwrap_or(Path::new(""));
-    entries.into_iter().all(|entry| {
+    let mut files = Vec::new();
+    for entry in entries {
         let (included, optional) = match entry {
             toml::Value::String(included) => (included.as_str(), false),
-            toml::Value::Table(table) => match table.get("path").and_then(toml::Value::as_str) {
-                Some(included) => (
-                    included,
-                    table
-                        .get("optional")
-                        .and_then(toml::Value::as_bool)
-                        .unwrap_or(false),
-                ),
-                None => return false,
-            },
-            _ => return false,
+            toml::Value::Table(table) => (
+                table.get("path")?.as_str()?,
+                table
+                    .get("optional")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false),
+            ),
+            _ => return None,
         };
         let included = base.join(included);
-        if optional && !included.exists() {
-            return true;
+        if !optional || included.exists() {
+            files.push(included);
         }
-        included_file_is_supported(&included, depth + 1, allowed)
-    })
+    }
+    Some(files)
 }
 
 /// The wrappers `--config` sets. The outer `None` leaves configuration files

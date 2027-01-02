@@ -120,7 +120,8 @@ When the probe fails for an alias, mbx reads the alias's arguments from Cargo
 configuration, keeping each array element intact, and retries workspace
 discovery for the package they name. This alias recovery supports:
 
-- aliases from the configuration hierarchy and `CARGO_HOME`
+- aliases from the configuration hierarchy and `CARGO_HOME`, including the
+  files that a configuration file names in `include`
 - `CARGO_ALIAS_*` environment variables
 - recursive aliases
 - Cargo's built-in shorthand commands, such as `b` and `t`
@@ -132,14 +133,21 @@ those options for Cargo to apply to the expanded command. If a command-line
 wrapper override cannot be resolved safely, mbx runs Cargo with the original
 invocation and caller environment, without an mbx cache session.
 
-Alias recovery still does not support configuration `include` files, directory
-changes such as `-C`, or unstable Cargo options (`-Z`).
+Included files are merged as
+[Cargo merges them](https://doc.rust-lang.org/cargo/reference/config.html#including-extra-configuration-files):
+later files win over earlier ones, and the file with the `include` wins over
+all of them. A missing file is skipped when it is `optional`.
+
+Alias recovery still does not support directory changes such as `-C` or
+unstable Cargo options (`-Z`).
 
 An unresolved alias can still be refused during the initial storage probe.
 If the invocation reaches wrapper resolution but configuration cannot be read
 in full, or the alias itself introduces `--config`, mbx delegates the original
 invocation to Cargo without a cache session. This preserves Cargo's wrapper
-and alias behavior rather than guessing at configuration precedence.
+and alias behavior rather than guessing at configuration precedence. For an
+alias, mbx then warns ``could not expand the Cargo alias `NAME`; running it
+without the cache``. Run the command that the alias stands for instead.
 
 A workspace wrapper set with `--config`, such as
 `--config 'build.rustc-workspace-wrapper="clippy-driver"'`, is resolved like

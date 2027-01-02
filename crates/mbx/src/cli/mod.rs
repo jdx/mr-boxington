@@ -17,6 +17,7 @@ mod analyze;
 mod blaze;
 mod cache;
 mod cargo;
+mod cargo_alias;
 mod cargo_invocation;
 mod clean;
 mod doctor;
