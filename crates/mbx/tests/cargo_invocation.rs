@@ -543,29 +543,32 @@ fn an_included_alias_that_cargo_does_not_list_runs_uncached() {
         r#"#!/bin/sh
 for arg do
   if [ "$arg" = --list ]; then
-    printf 'Installed Commands:\n    x    alias: --quiet\n'
+    printf 'Installed Commands:\n    b    alias: build\n    x    alias: --quiet\n'
     exit 0
   fi
 done
 exec "$REAL_CARGO" "$@"
 "#,
     );
-    // The listing joins the words, so a blank one cannot be seen in it.
-    for included in ["build", ""] {
+    // The listing joins the words, so it shows neither a blank one nor the
+    // space at the end of one.
+    for (command, included) in [("x", "build"), ("x", ""), ("b", "build ")] {
         std::fs::write(
             project.join(".cargo/extra.toml"),
-            format!("[alias]\nx=['{included}']\n"),
+            format!("[alias]\n{command}=['{included}']\n"),
         )
         .unwrap();
         let output = f
             .command(true)
             .current_dir(&project)
-            .arg("x")
+            .arg(command)
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("could not expand the Cargo alias `x`; running it without the cache"),
+            stderr.contains(&format!(
+                "could not expand the Cargo alias `{command}`; running it without the cache"
+            )),
             "{included:?}: {stderr}"
         );
     }

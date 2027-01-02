@@ -56,25 +56,32 @@ impl Aliases {
     }
 
     /// What `command` stands for, with the value of its `CARGO_ALIAS_*`
-    /// variable. Cargo appends that one to an array and replaces a string.
+    /// variable.
     pub fn get(&self, command: &str, environment: Option<String>) -> Option<Alias> {
-        match (self.included.get(command), environment) {
-            (Some(Alias::Array(words)), Some(extra)) => {
-                let mut words = words.clone();
-                words.extend(extra.split_whitespace().map(str::to_owned));
-                Some(Alias::Array(words))
-            }
-            (_, Some(value)) => Some(Alias::String(value)),
-            (Some(alias), None) => Some(alias.clone()),
-            (None, None) => shorthand(command).map(|target| Alias::String(target.to_owned())),
-        }
+        lookup(&self.included, command, environment)
     }
 
-    /// Whether an included file changes what `command` stands for. Cargo
-    /// before 1.94 ignores `include`, so there it would stand for something
-    /// else.
-    pub fn depends_on_include(&self, command: &str) -> bool {
-        self.included.get(command) != self.own.get(command)
+    /// What `command` stands for to Cargo before 1.94, which ignores `include`.
+    pub fn get_without_includes(
+        &self,
+        command: &str,
+        environment: Option<String>,
+    ) -> Option<Alias> {
+        lookup(&self.own, command, environment)
+    }
+}
+
+/// Cargo appends the environment's value to an array and replaces a string.
+fn lookup(aliases: &Table, command: &str, environment: Option<String>) -> Option<Alias> {
+    match (aliases.get(command), environment) {
+        (Some(Alias::Array(words)), Some(extra)) => {
+            let mut words = words.clone();
+            words.extend(extra.split_whitespace().map(str::to_owned));
+            Some(Alias::Array(words))
+        }
+        (_, Some(value)) => Some(Alias::String(value)),
+        (Some(alias), None) => Some(alias.clone()),
+        (None, None) => shorthand(command).map(|target| Alias::String(target.to_owned())),
     }
 }
 
@@ -173,7 +180,11 @@ mod tests {
         let optional = config("include = [{ path = \"host.toml\", optional = true }]");
         assert_eq!(optional.words("bf"), words("build --package toy"));
         assert_eq!(optional.words("b"), words("build"));
-        assert!(!optional.load().unwrap().depends_on_include("bf"));
+        let aliases = optional.load().unwrap();
+        assert_eq!(
+            aliases.get("bf", None),
+            aliases.get_without_includes("bf", None)
+        );
 
         for include in [
             "include = [\"host.toml\"]",
@@ -211,10 +222,14 @@ mod tests {
             Some(vec!["a 1".into(), "b".into(), "own".into()])
         );
         let aliases = tree.load().unwrap();
-        assert!(!aliases.depends_on_include("own"));
-        assert!(aliases.depends_on_include("both"));
-        assert!(aliases.depends_on_include("list"));
-        assert!(!aliases.depends_on_include("nextest"));
+        let without = |command| {
+            aliases
+                .get_without_includes(command, None)
+                .map(Alias::words)
+        };
+        assert_eq!(without("own"), words("own"));
+        assert_eq!(without("both"), None);
+        assert_eq!(without("list"), words("own"));
         // The environment still goes on top.
         assert_eq!(
             aliases.get("list", Some("x y".into())).unwrap().words(),

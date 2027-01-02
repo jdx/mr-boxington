@@ -6,7 +6,7 @@
 //! contradict an alias that was read from configuration. Unsupported configuration
 //! leaves the invocation unresolved, so failed metadata cannot authorize a build.
 
-use super::cargo_alias::{Aliases, environment_key};
+use super::cargo_alias::{Alias, Aliases, environment_key};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -128,14 +128,17 @@ fn resolve_with(cargo: &OsStr, arguments: &[OsString], classify: bool) -> Option
         // Cargo looks up the environment by normalized key, including aliases
         // not present in any file. Do not enumerate uppercase names as
         // commands.
-        let alias = match configured {
-            None => None,
+        let (alias, without_includes) = match configured {
+            None => (None, None),
             Some(configured) => {
                 let value = match std::env::var_os(environment_key(command)) {
                     Some(value) => Some(value.into_string().ok()?),
                     None => None,
                 };
-                configured.get(command, value)
+                (
+                    configured.get(command, value.clone()),
+                    configured.get_without_includes(command, value),
+                )
             }
         };
         if let Some(alias) = alias {
@@ -149,9 +152,12 @@ fn resolve_with(cargo: &OsStr, arguments: &[OsString], classify: bool) -> Option
             }
             let words = alias.words();
             // Cargo before 1.94 ignores `include`, so there the command stands
-            // for something else, or for nothing. Its listing says which.
-            if configured.is_some_and(|aliases| aliases.depends_on_include(command))
-                && !listed_as(cargo, &arguments[..index], command, &words)
+            // for something else, or for nothing. Its listing says which,
+            // unless both read the same in it.
+            let without_includes = without_includes.map(Alias::words).unwrap_or_default();
+            if words != without_includes
+                && (listed_words(&words).eq(listed_words(&without_includes))
+                    || !listed_as(cargo, &arguments[..index], command, &words))
             {
                 return None;
             }
@@ -208,20 +214,21 @@ fn listing_entry(cargo: &OsStr, globals: &[OsString], command: &str) -> Option<O
     }))
 }
 
+/// What a listing shows of an alias for `words`. It joins them with spaces, so
+/// it does not show where one ends, or a blank one at all.
+fn listed_words(words: &[String]) -> impl Iterator<Item = &str> {
+    words.iter().flat_map(|word| word.split_whitespace())
+}
+
 /// Whether Cargo lists `command` as an alias for `words`, as far as a listing
-/// can say: it joins them with spaces, so a blank word does not show in it.
+/// can say.
 fn listed_as(cargo: &OsStr, globals: &[OsString], command: &str, words: &[String]) -> bool {
-    if words.iter().any(|word| word.trim().is_empty()) {
-        return false;
-    }
     let Some(Some(description)) = listing_entry(cargo, globals, command) else {
         return false;
     };
-    description.strip_prefix(ALIAS).is_some_and(|listed| {
-        listed
-            .split_whitespace()
-            .eq(words.iter().flat_map(|word| word.split_whitespace()))
-    })
+    description
+        .strip_prefix(ALIAS)
+        .is_some_and(|listed| listed.split_whitespace().eq(listed_words(words)))
 }
 
 /// Say that an alias [`expanded_arguments`] could not expand runs without a
