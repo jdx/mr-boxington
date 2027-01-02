@@ -15,7 +15,7 @@ fn wait_until(description: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
-fn pool_at(dir: &Path, capacity: u64, bytes_per_permit: u64) -> Pool {
+pub(super) fn pool_at(dir: &Path, capacity: u64, bytes_per_permit: u64) -> Pool {
     let mut pool = Pool::new(
         dir.to_path_buf(),
         capacity,
@@ -3893,8 +3893,19 @@ fn demand_vectors_keep_legacy_weights_and_unmeasured_memory_guesses() {
     assert_eq!(plan.weight, 4);
     pool.record_cpu(&Demand::test("suite", None).name, 3)
         .unwrap();
-    let suite = Demand::test("suite", None);
+    let mut suite = Demand::test("suite", None);
+    suite.width = 1;
     pool.record_peak(&suite.name, 2 * GIB, false).unwrap();
+    assert_eq!(
+        pool.demand_vector(&suite).resources,
+        Resources {
+            cpu: 3,
+            memory_bytes: 3 * GIB
+        },
+        "a narrowed run may have recorded that peak"
+    );
+    pool.record_suite_history(&suite.name, None, Some(2 * GIB), Some(3), true)
+        .unwrap();
     assert_eq!(
         pool.demand_vector(&suite).resources,
         Resources {

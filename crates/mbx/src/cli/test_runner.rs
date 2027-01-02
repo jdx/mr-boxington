@@ -12,6 +12,7 @@
 //! compile-fail suites, mbx's own integration tests -- would hold permits
 //! while its compilers waited for more, and two of them could hold the whole
 //! pool between them and wait on each other forever.
+use crate::scheduler::Selection;
 use jdx_err::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -21,7 +22,7 @@ use std::process::{Command, ExitCode};
 
 const SHIM: &str = "mbx-test-runner";
 /// Shortest run whose CPU use is worth measuring. Below this, start-up
-/// dominates the average, so a complete run is remembered as one core.
+/// dominates the average, so the run is remembered as one core.
 const MIN_CPU_SAMPLE: std::time::Duration = std::time::Duration::from_secs(1);
 /// The [`Overlay`] the shim reads back.
 const RUNNERS: &str = "MBX_TEST_RUNNERS";
@@ -674,6 +675,7 @@ pub fn dispatch() -> Option<ExitCode> {
                 &ledger_name(overlay.project.as_deref(), package.as_deref(), &name),
                 test_threads(&rest, std::env::var("RUST_TEST_THREADS").ok().as_deref()),
             )
+            .selecting(selection(&rest))
         });
         let demand = nextest_identity
             .as_ref()
@@ -730,28 +732,26 @@ pub fn dispatch() -> Option<ExitCode> {
             .wrap_err_with(|| format!("failed to run {}", Path::new(&executable).display()))?;
         let wall = started.elapsed();
         if let Some((demand, permit)) = permit {
-            // A run that exited on its own, failing tests included, ran the
-            // whole suite; one a signal stopped, or one narrowed to some of
-            // its tests, says little about what the suite costs. A nextest
-            // test is always run narrowed to itself, which is what it is
-            // remembered as.
+            // A run that exited on its own, failing tests included, ran all
+            // the tests it was asked for; one a signal stopped says little
+            // about what they cost. A narrowed run is remembered as what it
+            // selected, never as the whole suite.
             //
             // A suite this quick cannot keep cores busy long enough to
             // matter, but unrecorded it would ask for half the pool on every
             // run. Weigh it one core; a longer run raises that. Where CPU
             // time cannot be measured nothing could raise it, so nothing is
             // recorded.
-            let cores = (status.code().is_some()
-                && (nextest_identity.is_some() || !narrows_suite(&rest)))
-            .then(crate::scheduler::child_cpu_time)
-            .flatten()
-            .map(|cpu| {
-                if wall < MIN_CPU_SAMPLE {
-                    1
-                } else {
-                    crate::scheduler::average_cores(cpu, wall)
-                }
-            });
+            let cores = status
+                .code()
+                .and_then(|_| crate::scheduler::child_cpu_time())
+                .map(|cpu| {
+                    if wall < MIN_CPU_SAMPLE {
+                        1
+                    } else {
+                        crate::scheduler::average_cores(cpu, wall)
+                    }
+                });
             crate::scheduler::record_test_run(demand, &status, cores);
             drop(permit);
         }
@@ -835,24 +835,59 @@ fn test_threads(arguments: &[OsString], environment: Option<&str>) -> Option<u64
     stated.or_else(|| environment?.parse().ok())
 }
 
-/// Whether the harness arguments run only part of the suite: a name filter,
-/// `--skip`, or `--ignored`.
-fn narrows_suite(arguments: &[OsString]) -> bool {
-    let mut arguments = arguments.iter().map(|arg| arg.to_string_lossy());
+/// The tests the harness arguments select, or `None` for the whole suite.
+///
+/// Arguments that change only how tests run or print are left out, so the same
+/// filter with and without `--nocapture` is one selection. libtest runs a test
+/// that any filter matches, so neither their order nor repeats matter.
+fn selection(arguments: &[OsString]) -> Option<Selection> {
+    let all: Vec<String> = arguments
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let mut selectors = Vec::new();
+    let (mut exact, mut ignored) = (false, false);
+    let mut arguments = all.iter().map(String::as_str);
     while let Some(argument) = arguments.next() {
-        match argument.as_ref() {
-            "--" => return arguments.next().is_some(),
-            "--skip" | "--ignored" => return true,
-            argument if argument.starts_with("--skip=") => return true,
-            // libtest's options that take a separate value.
-            "--test-threads" | "--format" | "--logfile" | "--color" | "--shuffle-seed" | "-Z" => {
-                arguments.next();
+        let (option, value) = match argument.split_once('=') {
+            Some((option, value)) if option.starts_with("--") => (option, Some(value)),
+            _ => (argument, None),
+        };
+        match option {
+            "--" => selectors.extend(arguments.by_ref().map(|name| format!("run {name}"))),
+            "--skip" => {
+                let name = value.or_else(|| arguments.next()).unwrap_or_default();
+                selectors.push(format!("skip {name}"));
             }
-            argument if !argument.starts_with('-') => return true,
-            _ => {}
+            "--exact" => exact = true,
+            "--ignored" | "--include-ignored" => {
+                ignored = true;
+                selectors.push(option.to_owned());
+            }
+            // libtest's options that take a value and select nothing.
+            "--test-threads" | "--format" | "--logfile" | "--color" | "--shuffle-seed" | "-Z" => {
+                if value.is_none() {
+                    arguments.next();
+                }
+            }
+            "--nocapture" | "--no-capture" | "--show-output" | "--quiet" | "-q" | "--shuffle"
+            | "--report-time" | "--test" => {}
+            _ if !argument.starts_with('-') => selectors.push(format!("run {argument}")),
+            _ if argument.starts_with("-Z") => {}
+            // An option of a newer libtest or another harness can select
+            // anything, and its value cannot be told from a name.
+            _ => return Some(Selection::new(&all, false)),
         }
     }
-    false
+    if selectors.is_empty() {
+        return None;
+    }
+    if exact {
+        selectors.push("--exact".to_owned());
+    }
+    selectors.sort_unstable();
+    selectors.dedup();
+    Some(Selection::new(&selectors, !ignored))
 }
 
 fn lists_tests(arguments: &[OsString]) -> bool {
@@ -1469,19 +1504,64 @@ mod tests {
 
     #[test]
     fn narrowed_runs_are_recognised() {
-        assert!(!narrows_suite(&os(&[])));
-        assert!(!narrows_suite(&os(&["--test-threads", "4", "--nocapture"])));
-        assert!(!narrows_suite(&os(&[
-            "--format",
-            "json",
-            "--include-ignored"
-        ])));
-        assert!(narrows_suite(&os(&["parser"])));
-        assert!(narrows_suite(&os(&["--exact", "parser::tokens"])));
-        assert!(narrows_suite(&os(&["--skip", "slow"])));
-        assert!(narrows_suite(&os(&["--skip=slow"])));
-        assert!(narrows_suite(&os(&["--ignored"])));
-        assert!(narrows_suite(&os(&["--", "parser"])));
+        let selection = |args: &[&str]| selection(&os(args));
+        for whole in [
+            &[][..],
+            &["--test-threads", "4", "--nocapture"],
+            &["--test-threads=4", "--format=json", "-q"],
+            &["--format", "json", "--show-output"],
+            &["--exact"],
+        ] {
+            assert_eq!(selection(whole), None, "{whole:?}");
+        }
+        for part in [
+            &["parser"][..],
+            &["--exact", "parser::tokens"],
+            &["--skip", "slow"],
+            &["--skip=slow"],
+            &["--", "parser"],
+        ] {
+            assert!(selection(part).unwrap().within_suite(), "{part:?}");
+        }
+        // A complete run leaves these out, or nothing is known about them.
+        for other in [
+            &["--ignored"][..],
+            &["--include-ignored"],
+            &["parser", "--ignored"],
+            &["--sample-size", "10"],
+        ] {
+            assert!(!selection(other).unwrap().within_suite(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_selection_is_the_tests_it_runs() {
+        let selection = |args: &[&str]| selection(&os(args));
+        for (left, right) in [
+            (&["a", "b"][..], &["b", "a", "a"][..]),
+            (&["a"], &["--nocapture", "a", "--test-threads", "2"]),
+            (&["a"], &["--", "a"]),
+            (&["--skip", "a"], &["--skip=a"]),
+        ] {
+            assert_eq!(selection(left), selection(right), "{left:?} {right:?}");
+        }
+        let different = [
+            &["a"][..],
+            &["b"],
+            &["a", "b"],
+            &["a b"],
+            &["--exact", "a"],
+            &["--skip", "a"],
+            &["--ignored", "a"],
+            &["--include-ignored", "a"],
+            &["a", "--skip", "b"],
+            &["--other", "a"],
+        ];
+        for (index, left) in different.iter().enumerate() {
+            for right in &different[index + 1..] {
+                assert_ne!(selection(left), selection(right), "{left:?} {right:?}");
+            }
+        }
     }
 
     #[test]
