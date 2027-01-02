@@ -51,7 +51,9 @@ pub fn isolate_host(command: &mut Command) -> &mut Command {
 fn scrub_settings(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
         let key = name.to_string_lossy().to_ascii_uppercase();
-        if key.starts_with("MBX_") && key != "MBX_LOG" {
+        // Running the suite under mise must not turn a standalone CI
+        // fixture into a hosted build. Hosted tests install their own pipe.
+        if (key.starts_with("MBX_") && key != "MBX_LOG") || key.starts_with("CLX_") {
             command.env_remove(&name);
         }
     }

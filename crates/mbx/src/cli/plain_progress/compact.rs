@@ -1,5 +1,7 @@
 //! Compact Cargo progress for a CLX host or an append-only build log.
 //! Cargo owns stdout. Only consume recognizable Cargo status records on stderr.
+mod estimate;
+mod targets;
 use super::{MAX_SCAN_LINE_BYTES, cadence, metrics, should_preserve_terminal_color, stream_stderr};
 use crate::cli::{launch, pretty};
 use crate::session;
@@ -64,6 +66,8 @@ pub(in crate::cli) fn run(
     launch::record_overlay(&mut env)?;
     let start = Instant::now();
     let mut build = Build::default();
+    let mut targets = targets::Targets::new();
+    let mut estimate = estimate::Estimate::new(cwd, expanded);
     let mut output = io::stderr();
     let mut next = Duration::ZERO;
     let mut next_log = cadence(Duration::ZERO);
@@ -82,6 +86,7 @@ pub(in crate::cli) fn run(
             next_probe = now + Duration::from_secs(1);
             build.observe_linker(super::linker::running(pid), now);
         }
+        build.eta = build.count.and_then(|count| estimate.update(count, now));
         let link_time = build.linking.map(|since| now - since);
         let quarter = build
             .count
@@ -98,7 +103,7 @@ pub(in crate::cli) fn run(
                 build.progress(job);
                 last_count = build.count;
             }
-            // Keep names, paths and Cargo diagnostics out of progress recordings.
+            targets.sample(job, &build, now);
             let mut detail = format!(
                 "{} hits · {} misses",
                 stats.hits,
@@ -112,7 +117,16 @@ pub(in crate::cli) fn run(
                     detail.push_str(&format!(" · longest {}", format_clock(now - *since)));
                 }
             }
-            let _ = job.report(&detail, metrics(&stats));
+            let mut counters = metrics(&stats);
+            if let Some(eta) = build.eta {
+                detail = format!("~{} left · {detail}", format_clock(eta));
+                counters.insert("eta_s".into(), eta.as_secs());
+            }
+            let saved = Duration::from_nanos(stats.avoided_compiler_duration_ns);
+            if saved.as_secs() > 0 {
+                detail.push_str(&format!(" · {} saved", format_clock(saved)));
+            }
+            let _ = job.report(&detail, counters);
         }
         if report {
             crate::logging::note(&build.line(None, now, link_time, &stats));
@@ -122,6 +136,10 @@ pub(in crate::cli) fn run(
     });
     build.flush_tail(&mut output, logs);
     let success = matches!(status, Ok(code) if code == ExitCode::SUCCESS);
+    targets.finish(success);
+    if success {
+        let _ = estimate.save(start.elapsed());
+    }
     if let Some((_, total)) = build.count
         && success
     {
@@ -150,6 +168,7 @@ fn timed(label: &str, duration: Duration) -> String {
 
 #[derive(Default)]
 struct Build {
+    eta: Option<Duration>,
     pending: Vec<u8>,
     passthrough: bool,
     last_read: Duration,
@@ -212,6 +231,11 @@ impl Build {
             ));
         }
         line.push_str(&format_clock(now));
+        if outcome.is_none()
+            && let Some(eta) = self.eta
+        {
+            line.push_str(&format!(" · ~{} left", format_clock(eta)));
+        }
         if let Some(time) = linking {
             line.push_str(&format!(" · {}", timed("linking", time)));
         } else if self.pending_link {
